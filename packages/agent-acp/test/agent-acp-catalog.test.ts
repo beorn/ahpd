@@ -247,13 +247,19 @@ it('answers the session with the server\'s models, modes and options in its stat
 it('passes the _meta the server answered opening the conversation through on the session state', async () => {
   const { agent } = backend(['--says-meta']);
   const opened = await start(agent, 'meta-new');
-  expect(opened.session.sessionState()._meta).toEqual({ fixture: { answered: 'session/new' } });
+  expect(opened.session.sessionState()._meta).toEqual({
+    fixture: { answered: 'session/new' },
+    'ahpd/unshownUpdateCount': 0,
+  });
 
   const loaded = await start(agent, 'meta-load', { resume: 'kept-conversation' });
-  expect(loaded.session.sessionState()._meta).toEqual({ fixture: { answered: 'session/load' } });
+  expect(loaded.session.sessionState()._meta).toEqual({
+    fixture: { answered: 'session/load' },
+    'ahpd/unshownUpdateCount': 0,
+  });
 
   const { agent: silent } = backend();
-  expect((await start(silent, 'meta-none')).session.sessionState()._meta).toBeUndefined();
+  expect((await start(silent, 'meta-none')).session.sessionState()._meta).toEqual({ 'ahpd/unshownUpdateCount': 0 });
 });
 
 // #38499: whether the session was offered the host's tools sits beside the server's own word, which stays untouched.
@@ -264,6 +270,7 @@ it('puts the host-tools answer beside the server\'s own opening _meta, never int
   expect(opened.session.sessionState()._meta).toEqual({
     fixture: { answered: 'session/new' },
     'ahpd/hostTools': { available: true },
+    'ahpd/unshownUpdateCount': 0,
   });
 });
 

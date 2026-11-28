@@ -1838,7 +1838,17 @@ const promptScript = async (id, params) => {
     ownTurn(text);
   }
   respond(id, { stopReason: stopReasonOf(text), ...countedFor(text) });
-  if (text.includes('selfturn') && !together) setTimeout(() => { ownTurn(text); }, 5);
+  if (text === 'selfturn stray three') {
+    // The client releases these updates once its prompt has ended.
+    const release = setInterval(() => {
+      if (!existsSync(`${cwd}/send-stray-updates`)) return;
+      clearInterval(release);
+      ownTurn(text);
+    }, 5);
+    release.unref();
+  } else if (text.includes('selfturn') && !together) {
+    setTimeout(() => { ownTurn(text); }, 5);
+  }
   if (together) {
     const lines = burst;
     burst = null;

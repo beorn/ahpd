@@ -365,12 +365,12 @@ export function acpSession(
         config: { schema: ctx.schemaOf(), values: { ...values } },
         // The server's own word on opening the conversation, untouched (#37272),
         // beside the host's own answer on whether the session was offered its tools.
-        ...(ctx.openedMeta !== undefined || ctx.hostTools !== undefined ? {
-          _meta: {
-            ...(ctx.openedMeta === undefined ? {} : structuredClone(ctx.openedMeta)),
-            ...(ctx.hostTools === undefined ? {} : { 'ahpd/hostTools': { ...ctx.hostTools } }),
-          },
-        } : {}),
+        _meta: {
+          ...(ctx.openedMeta === undefined ? {} : structuredClone(ctx.openedMeta)),
+          ...(ctx.hostTools === undefined ? {} : { 'ahpd/hostTools': { ...ctx.hostTools } }),
+          /** Updates this bridge could not show. Resets when the bridge process restarts. */
+          'ahpd/unshownUpdateCount': ctx.outsideTurn,
+        },
       };
     },
 
