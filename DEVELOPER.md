@@ -90,10 +90,12 @@ A test that is POSIX by nature, such as one that sends a signal or reads a file 
 | --- | --- |
 | `pnpm boundary` | Each package imports only what it declares. Run it first when a change moves code between packages: a host that imports a backend passes every other check and is still wrong. |
 | `pnpm typecheck` | `tsc --noEmit` over the workspace. |
-| `pnpm test` | `node tools/schema.mjs`, then the vitest suite. |
+| `pnpm test` | Regenerate the schema and run Vitest. Pass a test path to focus the run. |
 | `pnpm schema` | Regenerate `tools/ahp.strict.schema.json` from the protocol package's own types, every object closed. |
 | `pnpm wire -- <capture>` | Check a `--wire` recording against that schema. |
 | `pnpm build` | Every package compiles, into what `files` would publish. |
+
+On the shared Linux host, `pnpm test` runs Vitest under Inhab and removes that run's scratch and home after the process tree exits. The package test commands use the same launcher. Standalone runs and CI use Vitest directly.
 
 ### The boundary between the packages
 

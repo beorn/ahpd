@@ -54,7 +54,7 @@
   },
   "scripts": {
     "prepack": "tsc -p .",
-    "test": "cd ../.. && vitest run packages/activepieces/test"
+    "test": "cd ../.. && node tools/test-run.mjs packages/activepieces/test"
   },
   "peerDependencies": {
     "@ahpd/sdk": ">=0.15.0 <0.16.0-0"
