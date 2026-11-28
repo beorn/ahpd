@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,9 +90,11 @@ async function afterTurn(text: string, then?: string) {
     },
   });
   await client.handle({ method: 'createSession', params: { channel: uri, provider: 'acp', workingDirectories: [uriOf(path)] } });
-  const chatUri = ((await client.handle({ method: 'subscribe', params: { channel: uri } })) as {
-    snapshot: { state: { defaultChat: string } };
-  }).snapshot.state.defaultChat;
+  const readSession = async () => ((await client.handle({ method: 'subscribe', params: { channel: uri } })) as {
+    snapshot: { state: { defaultChat: string; _meta?: Record<string, unknown> } };
+  }).snapshot.state;
+  const initialSession = await readSession();
+  const chatUri = initialSession.defaultChat;
   await client.handle({ method: 'subscribe', params: { channel: chatUri } });
   opened.push({ client, uri });
   void client.handle({
@@ -115,7 +117,7 @@ async function afterTurn(text: string, then?: string) {
   // A turn a later one took the place of ends in no client's state, so the last prompt's end is the one waited for.
   const last = then === undefined ? 't1' : 't2';
   await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === last));
-  return { p, client, chatUri, logged, uri };
+  return { p, client, chatUri, logged, uri, path, initialSession, readSession };
 }
 
 const of = (notes: Note[], turnId: string): Note[] => notes.filter((e) => e.action.turnId === turnId);
@@ -184,10 +186,12 @@ it('counts and logs the end of a turn that never opened, rather than dropping it
   expect(logged.find((one) => one.line.includes('never opened here'))?.level).toBe('warn');
 });
 
-it('logs updates outside every turn once a minute at most, with the running count, and the session\'s tally at its close', async () => {
-  const { client, logged, uri } = await afterTurn('selfturn stray three');
-  await until(() => logged.some((one) => one.line.includes('outside every turn')));
-  await new Promise((r) => { setTimeout(r, 50); });
+it('reports the count of unshown updates in session snapshots and rate-limits the warnings', async () => {
+  const { client, logged, uri, path, initialSession, readSession } = await afterTurn('selfturn stray three');
+  expect(initialSession._meta?.['ahpd/unshownUpdateCount']).toBe(0);
+  // Release the agent's strays after the client saw the prompt complete.
+  writeFileSync(join(path, 'send-stray-updates'), '');
+  await expect.poll(async () => (await readSession())._meta?.['ahpd/unshownUpdateCount'], { timeout: WAIT_MS }).toBe(3);
   expect(logged.filter((one) => one.line.includes('so far outside every turn'))).toHaveLength(1);
   opened.splice(0);
   await client.handle({ method: 'disposeSession', params: { channel: uri } });
