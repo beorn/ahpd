@@ -60,7 +60,7 @@
   },
   "scripts": {
     "prepack": "tsc -p .",
-    "test": "cd ../.. && vitest run packages/agent-claude/test"
+    "test": "cd ../.. && node tools/test-run.mjs packages/agent-claude/test"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.325",

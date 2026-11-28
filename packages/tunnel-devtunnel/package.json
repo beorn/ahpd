@@ -55,7 +55,7 @@
   },
   "scripts": {
     "prepack": "tsc -p .",
-    "test": "cd ../.. && vitest run packages/tunnel-devtunnel/test"
+    "test": "cd ../.. && node tools/test-run.mjs packages/tunnel-devtunnel/test"
   },
   "dependencies": {
     "@microsoft/dev-tunnels-connections": "^1.3.61",

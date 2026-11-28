@@ -30,7 +30,7 @@
   "scripts": {
     "build:bin": "bun build src/bin.ts --target=node --outfile dist/bin.js",
     "prepack": "tsc -p . && bun run build:bin",
-    "test": "cd ../.. && vitest run packages/deploy/test"
+    "test": "cd ../.. && node tools/test-run.mjs packages/deploy/test"
   },
   "files": [
     "dist",

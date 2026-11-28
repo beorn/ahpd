@@ -26,7 +26,7 @@
   },
   "scripts": {
     "prepack": "tsc -p .",
-    "test": "cd ../.. && vitest run packages/services/test"
+    "test": "cd ../.. && node tools/test-run.mjs packages/services/test"
   },
   "ahpd": {
     "entry": "./dist/index.js",

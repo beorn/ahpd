@@ -148,7 +148,7 @@ jobs:
       # start a real container skip, because this runner's engine runs no
       # Linux image.
       - name: Computer tests
-        run: timeout 450 pnpm exec vitest run packages/computer/ --shard=${{ matrix.shard }}/4
+        run: timeout 450 node tools/test-run.mjs packages/computer/ --shard=${{ matrix.shard }}/4
         shell: bash
 
       # Last, because it is the slowest and the only one that writes anything.
