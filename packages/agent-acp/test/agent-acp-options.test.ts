@@ -72,6 +72,7 @@ it('lists its options and a record\'s fields by purpose', async () => {
     'spawnGuard',
     'authenticate',
     'honoursTrust',
+    'mcpServers',
     'machine',
     'portFailures',
     'cutTurns',
