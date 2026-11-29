@@ -37,7 +37,7 @@ import type { HeldTerminal, SessionContext } from './context.js';
 /** Everything the server sends this session: its updates, its requests and the answers to them. */
 export interface Handlers {
   sessionUpdate(sessionId: string, update: SessionUpdate): void;
-  requestPermission(request: RequestPermissionRequest): Promise<PermissionAnswer>;
+  requestPermission(request: RequestPermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer>;
   askElicitation(request: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse>;
   heardElicitationComplete(notification: CompleteElicitationNotification): void;
   answerElicitation(requestId: string, accepted: boolean, answers: Bag, response?: 'accept' | 'decline' | 'cancel'): boolean;
@@ -624,7 +624,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeInteractiveTools.ts#L32-L47
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L8640
    */
-  const requestPermission = async (request: RequestPermissionRequest): Promise<PermissionAnswer> => {
+  const requestPermission = async (request: RequestPermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer> => {
     const option = (kind: PermissionOptionKind): string | undefined =>
       request.options.find((one) => one.kind === kind)?.optionId;
     const allow = option('allow_once');
@@ -640,6 +640,8 @@ export function createHandlers(ctx: SessionContext): Handlers {
       ctx.options.log?.(`${ctx.provider}: refusing a permission with no turn running: ${request.toolCall.toolCallId}`, 'warn');
       return 'cancelled';
     }
+    // Asked after this client stopped waiting for the answer: nobody is shown it.
+    if (signal?.aborted === true) return 'cancelled';
     const offered = request.toolCall.kind === 'switch_mode' ? confirmationOptions(request.options) : [];
     const toolCallId = request.toolCall.toolCallId;
     const requestId = `${toolCallId}:permission`;
@@ -750,6 +752,37 @@ export function createHandlers(ctx: SessionContext): Handlers {
     const held = permissions.get(toolCallId);
     if (held !== undefined) held.entry = entry;
     emit('session', { type: 'session/inputNeededSet', request: entry });
+    /*
+     * The question this client gave up on (#39441): its `toolRequestBoundMs`
+     * passed, the server was answered with that bound's error, and nothing
+     * waits on the person any more. Left drawn, it is a decision a person can
+     * still make and nobody receives. So the call is said confirmed as
+     * `skipped`, the protocol's reason for a confirmation the person was never
+     * let give, which moves the chat's call off `pending-confirmation` and the
+     * host takes the session's entry down from that. Not `denied`: nobody
+     * refused it, so the failure the server reports for the call is not a
+     * denial either. Nothing happens if an answer or a stop ended it first.
+     */
+    signal?.addEventListener('abort', () => {
+      if (held === undefined || permissions.get(toolCallId) !== held) return;
+      permissions.delete(toolCallId);
+      const part = ctx.mapping === undefined ? undefined : callPartOf(ctx.mapping, toolCallId);
+      if (part !== undefined) {
+        const moved = bag(bag(part).toolCall);
+        moved.status = 'cancelled';
+        moved.reason = 'skipped';
+        delete moved.options;
+        delete moved.confirmationTitle;
+      }
+      const mapped = ctx.mapping?.calls.get(toolCallId);
+      if (mapped !== undefined) {
+        mapped.asked = false;
+        mapped.readied = held.readied;
+      }
+      ctx.options.log?.(`${ctx.provider}: took a permission nobody answered in time off the chat: ${toolCallId}`, 'warn');
+      emit('chat', { type: 'chat/toolCallConfirmed', turnId, toolCallId, approved: false, reason: 'skipped' });
+      held.settle('cancelled');
+    }, { once: true });
     return answered;
   };
 
