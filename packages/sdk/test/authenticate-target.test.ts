@@ -203,7 +203,7 @@ it('never starts a session on a token aimed at a server, even one that shares th
 });
 
 it('withdraws a targeted token and keeps the one pushed for the resource', async () => {
-  const { client } = await twoSessions();
+  const { client, two } = await twoSessions();
   await client.handle({
     method: 'authenticate',
     params: { channel: ROOT, resource: ANTHROPIC, token: 'sk-agent' },
@@ -213,10 +213,13 @@ it('withdraws a targeted token and keeps the one pushed for the resource', async
     params: { channel: ROOT, resource: ANTHROPIC, token: 'sk-keys', target: at(TWO, serverId('keys')) },
   });
   await settle(8);
+  expect(header(two, 'keys')).toBe('Bearer sk-keys');
   await expect(client.handle({
     method: 'authenticate',
     params: { channel: ROOT, resource: ANTHROPIC, token: '', target: at(TWO, serverId('keys')) },
   })).resolves.toEqual({});
+  await settle(8);
+  expect(header(two, 'keys')).toBeUndefined();
 
   await client.handle({
     method: 'createSession',
