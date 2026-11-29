@@ -27,7 +27,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { INVALID_PARAMS } from '../rpc.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { BoundTool } from '../types/agent.js';
-import type { ClientCallAnswer } from './clientcalls.js';
+import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS, type ClientCallAnswer } from './clientcalls.js';
 
 /** Where these endpoints are served, on the host's own listener. */
 export const TOOLS_PREFIX = '/ahp-mcp';
@@ -151,6 +151,16 @@ export interface ToolsServerOptions {
   name?: string;
   /** Its version, likewise. */
   version?: string;
+  /**
+   * How long a host tool may run before its call is failed, in milliseconds.
+   *
+   * The same bound a client's tool call has, from `clientToolTimeoutMs`, so a
+   * tool that never settles ends the call either way. Unset is ten minutes;
+   * zero is no limit.
+   */
+  timeoutMs?: number;
+  /** Where a call that ran out is said, once. */
+  onProblem?: (message: string) => void;
 }
 
 /**
@@ -381,6 +391,10 @@ export interface ToolsServing {
   mayRun?: MayRunTool | undefined;
   /** The `GET` streams open for this serving, where it holds any. */
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
+  /** How long a host tool may run, in milliseconds: unset is ten minutes, zero is no limit. */
+  timeoutMs?: number | undefined;
+  /** Where a call that ran out is said, once. */
+  onProblem?: ((message: string) => void) | undefined;
 }
 
 /** What `initialize` answers as this server's name and version. */
@@ -459,6 +473,28 @@ const withinBudget = async <T>(name: string, work: T | Promise<T>): Promise<T> =
   }
 };
 
+/** What a host tool's run is when the bound came first. */
+const RAN_OUT = Symbol('ran out');
+
+/**
+ * A host tool's answer, or `RAN_OUT` when the bound came first.
+ *
+ * Zero or less is no bound, and the run is awaited as it is. A run that settles
+ * after the bound is dropped: the call has been answered by then, and a second
+ * answer to it would be one the model never asked for.
+ */
+const within = async (running: Promise<string> | string, ms: number): Promise<string | typeof RAN_OUT> => {
+  if (ms <= 0) return running;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const out = new Promise<typeof RAN_OUT>((resolve) => { timer = setTimeout(() => { resolve(RAN_OUT); }, ms); });
+  try {
+    return await Promise.race([Promise.resolve(running), out]);
+  }
+  finally {
+    clearTimeout(timer);
+  }
+};
+
 /** What one message asked for, answered against these tools. */
 const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): Promise<Record<string, unknown>> => {
   const params = (said.params ?? {}) as { name?: unknown; arguments?: unknown; _meta?: unknown };
@@ -504,7 +540,18 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
       const content = toMcpContent(answer, String(said.id ?? ''));
       return result(said.id, answer.ok ? { content } : { content, isError: true });
     }
-    const text = await withinBudget(String(params.name), run(input));
+    /*
+     * Raced against the bound a client's call has, so a host tool that never
+     * settles fails the call the same way one a client runs does, rather than
+     * holding the turn that made it.
+     */
+    const timeoutMs = serving.timeoutMs ?? ANSWER_BUDGET_MS;
+    const text = await within(run(input), timeoutMs);
+    if (text === RAN_OUT) {
+      const why = `${String(params.name)} did not answer within ${Math.round(timeoutMs / 1000)} s`;
+      serving.onProblem?.(`${why}, so its call was failed`);
+      return result(said.id, { content: [{ type: 'text', text: why }], isError: true });
+    }
     return result(said.id, { content: [{ type: 'text', text }] });
   }
   catch (error: unknown) {
@@ -590,6 +637,8 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         toolsChanged: toolsChanged ?? 'list',
         mayRun,
         streams: new Set(),
+        timeoutMs: options.timeoutMs,
+        onProblem: options.onProblem,
       });
       return {
         url: `${origin.replace(/\/$/, '')}${path}`,

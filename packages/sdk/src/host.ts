@@ -1042,6 +1042,22 @@ export function createHost(options: HostOptions): Host {
       if (held?.kind === 'chat' && ((held.state.activeTurn as Record<string, unknown> | undefined)?.id === action.turnId
         || turns.some((turn) => turn.id === action.turnId))) return;
     }
+    /*
+     * A start while a turn the backend opened itself runs ends that turn as
+     * complete first, as its backend would have, so it goes into the chat's
+     * history above the turn that starts: the protocol's reducer replaces the
+     * active turn with the one a start names, and the agent's own work would
+     * be in no history at all. The backend's own end of it is then stale. A
+     * turn a client or this host started is replaced, as the protocol says.
+     */
+    if (action.type === 'chat/turnStarted') {
+      const chat = states.get(channel);
+      const running = chat?.kind === 'chat' ? chat.state.activeTurn as Record<string, unknown> | undefined : undefined;
+      if (running !== undefined && running.id !== action.turnId && ctx.ownTurns.get(channel) === running.id) {
+        const ran = Date.now() - Date.parse(String(running.startedAt));
+        dispatch(channel, { type: 'chat/turnComplete', turnId: running.id, duration: Number.isFinite(ran) ? Math.max(0, ran) : 0 });
+      }
+    }
     const held = states.get(channel);
     const active = held?.kind === 'chat' ? (held.state.activeTurn as Record<string, unknown> | undefined)?.id : undefined;
     const ends = action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled' || action.type === 'chat/error';
@@ -1055,6 +1071,7 @@ export function createHost(options: HostOptions): Host {
       asks.clearTurn(channel, String(action.turnId ?? ''));
       // And a resumed turn is over, its time with it.
       ctx.resumedTurns.delete(`${channel}\n${String(action.turnId ?? '')}`);
+      if (ctx.ownTurns.get(channel) === action.turnId) ctx.ownTurns.delete(channel);
       for (const key of ctx.inputTurns.keys()) {
         if (key.startsWith(`${channel}\n`)) ctx.inputTurns.delete(key);
       }
@@ -1141,7 +1158,7 @@ export function createHost(options: HostOptions): Host {
       if (meta === undefined) delete action._meta;
       else action._meta = meta;
     }
-    ctx.stirred(channel, action);
+    ctx.stirred(channel, action, origin);
     if (deltas.push(channel, action, origin)) {
       // A streamed delta is an action of the turn, which hands the chat's pending steering on.
       if (states.get(channel)?.kind === 'chat') ctx.observed(channel, action, origin);
@@ -1717,12 +1734,14 @@ export function createHost(options: HostOptions): Host {
     ],
     replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
     leadOf, wheres, worktrees, worktreeOf, githubFacts, kept, offered, decided, about, terminals,
-    madeFrom, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), cancelledTurns: new Map(), inputTurns: new Map(), learned, starting,
+    madeFrom, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), inputTurns: new Map(), learned, starting,
     logs, detached, refuse,
     serverSeq: 0,
     closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
     watches, marksOf, placesOf, restoredSessions, activeClientsOf, markAnnotation, shared, resourceAnnotations,
     restartNeeded: false,
+    // What an agent turned off does to its sessions, read at each one.
+    agentOffSessions: options.agentOffSessions ?? 'sleep',
     markRestart: () => {
       if (ctx.restartNeeded) return;
       ctx.restartNeeded = true;
@@ -1752,6 +1771,9 @@ export function createHost(options: HostOptions): Host {
     asks,
     letStateGo,
   } as HostContext;
+  // What becomes of a client silent after a ping, from the host's own option:
+  // set here because `accept` is where it is read.
+  ctx.silentClients = options.silentClients ?? 'close';
   // Before any area is built, because everything a person or a backend does
   // goes out through `emit`, which folds into this stream on the way.
   ctx.sessionEvents = createSessionEvents(ctx);
@@ -2276,18 +2298,34 @@ export function createHost(options: HostOptions): Host {
         catch (error) { log.error(`ending ${uri} for ${provider} failed: ${reason(error)}`); }
       }
     },
-    stopSessionsOf: async (agent) => {
+    agentTurnedOff: async (agent) => {
       const provider = typeof agent === 'string' ? agent : agent.provider;
-      for (const uri of [...sessions.keys()]) {
-        const held = sessions.get(uri);
-        if (held === undefined) continue;
+      const finish = ctx.agentOffSessions === 'finish';
+      /*
+       * Every session with a chat on it, as `endSessionsOf` picks them, put to
+       * sleep together. Under `finish`, a session with a running turn sleeps
+       * once its turns have ended. A session that refuses is said by the
+       * sleep, and one whose sleep fails is said here: it runs on.
+       */
+      const sleeping: Promise<unknown>[] = [];
+      for (const [uri, held] of [...sessions]) {
         const onIt = held.agent.provider === provider
           || [...held.backends.values()].some((backend) => backend.agent.provider === provider);
         if (!onIt) continue;
-        // Slept, not removed: the row and the conversation stay, and a turn in
-        // flight ends before the session goes quiet. A stop that fails is said.
-        try { await ctx.stopWhenQuiet(uri); }
-        catch (error) { log.error(`stopping ${uri} for ${provider} failed: ${reason(error)}`); }
+        sleeping.push((finish ? ctx.sleepAfterTurn(uri) : ctx.sleep(uri, 'agentOff')).catch((error: unknown) => {
+          log.error(`${uri} did not sleep for its agent turned off: ${reason(error)}`);
+        }));
+      }
+      await Promise.all(sleeping);
+    },
+    agentTurnedOn: async (agent) => {
+      const provider = typeof agent === 'string' ? agent : agent.provider;
+      // Every session with a chat on it, as `agentTurnedOff` picks them, kept
+      // awake where a disable left it to sleep after its turns.
+      for (const [uri, held] of sessions) {
+        const onIt = held.agent.provider === provider
+          || [...held.backends.values()].some((backend) => backend.agent.provider === provider);
+        if (onIt) ctx.cancelSleepAfterTurn(uri);
       }
     },
     connections: () => connections.size,
@@ -2622,6 +2660,16 @@ export function createHost(options: HostOptions): Host {
          * that every one is classified in `GATE`.
          */
         methods: Object.keys(handlers),
+        /*
+         * What becomes of this client when it stays silent after a ping, asked
+         * by the listener at each timeout, so a value pushed while the host
+         * runs applies to the next one. The line is named for the connection,
+         * as the queue limit's is.
+         */
+        silent: {
+          clients: () => ctx.silentClients,
+          log: (line) => { ctx.log(`${connection.clientId || 'a client'}: ${line}`); },
+        },
         async handle(request) {
           /*
            * A request that throws is a refusal, counted on the connection for

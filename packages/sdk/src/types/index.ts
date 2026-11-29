@@ -29,10 +29,10 @@ export type {
 } from './events.js';
 export type { Page } from './paging.js';
 export type {
-  Admission, Connected, Door, DoorOptions, NodeDoor, OnConnect, Opened, Raw, Runtime, Listener, ListenOptions, NodeRequestListener, RequestHandler, RequestsListener, RequestsOptions, StdioOptions, Tap,
+  Admission, Connected, Door, DoorOptions, NodeDoor, OnConnect, Opened, Raw, Runtime, Listener, Silent, ListenOptions, NodeRequestListener, RequestHandler, RequestsListener, RequestsOptions, StdioOptions, Tap,
 } from './listen.js';
 export type { Account, Offered } from './probe.js';
-export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
+export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ConfiguredMcpServer, ConfiguredHttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
 export type { ManagedSettingsPermissions, PermissionKind } from './permissions.js';
 export type {
   SandboxConfigValue, SandboxEnabledValue, SandboxFileSystemSetting, SandboxMaskedCredentials, SandboxUserConfiguredPaths,
@@ -70,9 +70,9 @@ export type {
 } from './connectors.js';
 export type { ChannelOperation, KindOperation, Operation, OperationScope, OperationStatus } from './kinds.js';
 export type {
-  ListDeclaration, ListFilter, ListFilterType, ListKind, ListKindHandle, ListProcess, ListProcesses, ListQuery, ListRelation, ListRow, ListRows,
+  ListDeclaration, ListFilter, ListFilterType, ListInstance, ListKind, ListKindHandle, ListOperation, ListOperationHandle, ListProcess, ListProcesses, ListQuery, ListRelation, ListRow, ListRows,
   ProcessLifecycle, ProcessReport, ProcessWork,
-  ServedList, ServedListDeclaration, ServedListKind,
+  ServedList, ServedListDeclaration, ServedListKind, ServedListOperation,
 } from './lists.js';
 export type {
   ReportTunnel, ServedTunnelKind, Tunnel, TunnelKind, TunnelPurpose, TunnelReport, TunnelStatus, TunnelSystemContext,

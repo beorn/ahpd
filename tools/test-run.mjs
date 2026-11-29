@@ -1,102 +1,100 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { createConnection, createServer } from 'node:net';
+import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import { reap, TEST_RUN } from './test-reap.ts';
+import { removeRun, TEST_RUN_DIR } from './test-tmpdir.ts';
 
-const here = fileURLToPath(import.meta.url);
-const vitest = fileURLToPath(new URL('../node_modules/vitest/vitest.mjs', import.meta.url));
-const signalPath = (id) => `\0ahpd-test-${id}`;
+/*
+ * Every test run: `node tools/test-run.mjs <vitest args>` runs `vitest run`
+ * with those arguments as its child, and cleans up after it however it exits.
+ *
+ * The cleanup of `test-tmpdir.ts` runs inside vitest, so a vitest killed with
+ * `SIGKILL` or out of memory runs none of it. This process outlives vitest and
+ * does it again from outside: it stops every process carrying the run's name
+ * and removes the run's Docker objects - `test-reap.ts` - then the run's
+ * folder. It exits with vitest's code, or 128 and the signal that ended it.
+ *
+ * The run gets a folder of its own and a name of its own, which the setup
+ * takes, and a home of its own in that folder: `HOME`, `USERPROFILE` on
+ * Windows, and the config, cache and state folders name it, so a test reads
+ * and writes none of the person's own.
+ */
 
-async function runVitest(args) {
-  process.argv = [process.execPath, vitest, 'run', ...args];
-  await import(pathToFileURL(vitest).href);
-}
+/** Vitest's own entry, run by this Node. */
+const VITEST = fileURLToPath(new URL('../node_modules/vitest/vitest.mjs', import.meta.url));
 
-async function supervisedVitest(id, args) {
-  // Inhab runs this exact process. Having it signal itself avoids signaling a
-  // different process if Vitest exits and its PID is reused during cleanup.
-  const control = createConnection(signalPath(id));
-  await once(control, 'connect');
-  control.once('data', (message) => {
-    const signal = message.toString() === 'I' ? 'SIGINT' : 'SIGTERM';
-    // An interrupt queued during startup can arrive before Vitest registers
-    // its handlers. Inhab needs the code in that case, not a raw signal exit.
-    if (process.listenerCount(signal) === 0) process.exit(128 + constants.signals[signal]);
-    process.kill(process.pid, signal);
-  });
-  control.unref();
-  await runVitest(args);
-}
+/*
+ * Windows has no process groups. Its vitest shares this console, so a Ctrl-C
+ * reaches it there directly, and a second one stops its tree with `taskkill`.
+ */
+const POSIX = process.platform !== 'win32';
 
-async function runOnSharedHost(args) {
-  const id = randomUUID();
-  let scratch;
-  let connection;
-  let requested;
-  const forward = () => {
-    if (requested && connection && !connection.destroyed && !connection.writableEnded) connection.end(requested);
-  };
-  const request = (signal) => {
-    requested ??= signal;
-    forward();
-  };
-  const interrupt = () => request('I');
-  const terminate = () => request('T');
-  const server = createServer((socket) => {
-    connection = socket;
-    socket.on('error', (error) => {
-      // Vitest may have already exited when cancellation reaches the socket.
-      if (error.code !== 'EPIPE' && error.code !== 'ECONNRESET') console.error(error);
-    });
-    forward();
-  });
+const run = randomUUID();
+// By its long name, as the setup makes its own: Windows hands out 8.3 short ones.
+const folder = realpathSync.native(mkdtempSync(join(tmpdir(), 'ahpd-test-run-')));
+const home = join(folder, 'home');
+mkdirSync(home);
 
-  process.on('SIGINT', interrupt);
-  process.on('SIGTERM', terminate);
-  try {
-    scratch = realpathSync.native(mkdtempSync(join(tmpdir(), 'ahpd-test-run-')));
-    const home = join(scratch, 'home');
-    mkdirSync(home);
-    server.listen(signalPath(id));
-    await once(server, 'listening');
-    // Inhab stays alive through interrupts so it can finish stopping adopted
-    // descendants. A separate group keeps Ctrl-C directed at this launcher.
-    const child = spawn('inhab', ['--restart', 'never', '--', process.execPath, here, '--inside-inhab', id, ...args], {
-      detached: true,
-      stdio: ['ignore', 'inherit', 'inherit'],
-      env: {
-        ...process.env,
-        TMPDIR: scratch,
-        TMP: scratch,
-        TEMP: scratch,
-        HOME: home,
-        XDG_CONFIG_HOME: join(home, '.config'),
-        XDG_CACHE_HOME: join(home, '.cache'),
-        XDG_STATE_HOME: join(scratch, 'state'),
-        HAB_SUPERVISOR_STATE_ROOT: join(scratch, 'inhab'),
-      },
-    });
-    const [code, signal] = await once(child, 'exit');
-    process.exitCode = code ?? 128 + constants.signals[signal];
-  } finally {
-    connection?.destroy();
-    server.close();
-    if (scratch) rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', terminate);
+/*
+ * Vitest in a process group of its own, so a Ctrl-C at the terminal reaches
+ * this process only, which passes it on and is still there when vitest has
+ * gone. No input: a process outside the terminal's group that reads it is
+ * stopped.
+ */
+const child = spawn(process.execPath, [VITEST, 'run', ...process.argv.slice(2)], {
+  detached: POSIX,
+  stdio: ['ignore', 'inherit', 'inherit'],
+  windowsHide: true,
+  env: {
+    ...process.env,
+    [TEST_RUN]: run,
+    [TEST_RUN_DIR]: folder,
+    TMPDIR: folder,
+    TEMP: folder,
+    TMP: folder,
+    HOME: home,
+    /*
+     * Windows reads its home from `USERPROFILE`: `os.homedir()` takes it
+     * before it asks the system, and needs no `HOMEDRIVE` or `HOMEPATH`.
+     */
+    ...(POSIX ? {} : { USERPROFILE: home }),
+    XDG_CONFIG_HOME: join(folder, 'config'),
+    XDG_CACHE_HOME: join(folder, 'cache'),
+    XDG_STATE_HOME: join(folder, 'state'),
+  },
+});
+
+/** Whether vitest has exited, after which its pid may be another process's. */
+const ended = () => child.exitCode !== null || child.signalCode !== null;
+
+/*
+ * The first `SIGINT` or `SIGTERM` goes to vitest's group, which stops the run
+ * as a Ctrl-C at the terminal would. A second one stops the group at once.
+ */
+let asked = 0;
+const pass = (signal) => {
+  asked += 1;
+  if (ended() || child.pid === undefined) return;
+  if (POSIX) {
+    try { process.kill(-child.pid, asked === 1 ? signal : 'SIGKILL'); }
+    catch { /* gone already */ }
+    return;
   }
-}
+  if (asked > 1) spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore', windowsHide: true });
+};
+process.on('SIGINT', pass);
+process.on('SIGTERM', pass);
 
-const args = process.argv.slice(2);
-if (args[0] === '--inside-inhab') {
-  await supervisedVitest(args[1], args.slice(2));
-} else if (process.platform === 'linux' && realpathSync.native(here).startsWith('/hh/')) {
-  await runOnSharedHost(args);
-} else {
-  console.error('test tree not owned: inhab absent, detached children may outlive the run');
-  await runVitest(args);
-}
+const [code, signal] = await new Promise((done) => {
+  child.once('exit', (exitCode, exitSignal) => { done([exitCode, exitSignal]); });
+  child.once('error', (error) => {
+    console.error(`test-run: vitest did not start: ${error.message}`);
+    done([1, null]);
+  });
+});
+reap(run);
+removeRun(folder);
+process.exitCode = code ?? 128 + (constants.signals[signal] ?? 0);

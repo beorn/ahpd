@@ -15,8 +15,10 @@ import { archiveOf } from '../src/parts.js';
 import type { Npm } from '../src/hostcopy.js';
 import type { Part } from '../src/parts.js';
 import { quote, sshRuntime } from '../src/ssh.js';
+import { boxesOf } from './support/sshboxes.js';
 import type { SshMachine } from '../src/ssh.js';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -39,7 +41,7 @@ const FIXTURE = fileURLToPath(new URL('./fixtures/ssh.mjs', import.meta.url));
 /** A temporary directory removed after the test that made it. */
 let loose: string | undefined;
 afterEach(() => {
-  if (loose !== undefined) rmSync(loose, { recursive: true, force: true });
+  if (loose !== undefined) clearFolder(loose);
   loose = undefined;
 });
 /** The server a case's Node download is on, for a host that reads it by HTTP. */
@@ -114,7 +116,7 @@ const box = (parts: Part[], options: { env?: Record<string, string>; machine?: P
       NPM_LOG: join(temp(), 'npm.log'),
       ...options.env,
     },
-    machines: { dev02: { destination: 'dev02', ...options.machine } },
+    boxes: boxesOf({ dev02: { destination: 'dev02', ...options.machine } }),
     parts,
     lock: LOCK,
     copy: { cache: join(temp(), 'copies'), npm: options.npm ?? (async () => ({ code: 1, stderr: 'this host has no npm' })) },

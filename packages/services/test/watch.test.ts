@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { listServices, type ComposeMachine } from '../src/compose.js';
 import { driftFacts } from '../src/drift.js';
 import { CUT_COMMAND_REF, GAVE_UP_REF, SCHEDULED_FAILED_REF, readOutcomes, watchAlerts, writeOutcomes } from '../src/watch.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * @cto 8f8fafce, the #38120 supervisor ruling: process-compose stays the format,
@@ -18,7 +19,7 @@ import { CUT_COMMAND_REF, GAVE_UP_REF, SCHEDULED_FAILED_REF, readOutcomes, watch
  */
 
 let dir: string;
-afterEach(() => { if (dir !== undefined) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { if (dir !== undefined) clearFolder(dir); });
 
 const machineFor = (text: string, socket = 'unused.sock'): ComposeMachine => {
   dir = mkdtempSync(join(tmpdir(), 'pcw-'));

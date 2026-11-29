@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { testRunFlags } from './testrun.js';
 
 /**
  * A dev container's user state: the volume it lives on, and the links into it.
@@ -247,7 +248,7 @@ export const ensureStateVolume = async (
     return name;
   }
   checked(
-    await docker(['volume', 'create', ...stateVolumeLabels(idLabels, extraLabels).flatMap((label) => ['--label', label]), name]),
+    await docker(['volume', 'create', ...stateVolumeLabels(idLabels, extraLabels).flatMap((label) => ['--label', label]), ...testRunFlags(), name]),
     `docker volume create ${name}`,
   );
   return name;

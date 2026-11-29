@@ -940,13 +940,32 @@ export interface Session {
    *
    * `server` is the customization id of the server a client's `target` named.
    * The token is then that server's alone: another server waiting for the
-   * same resource is not given it. With no `server`, the backend gives it to
-   * a server waiting for the resource.
+   * same resource is not given it, and a server that has already signed in
+   * takes it as the renewal of its token. With no `server`, the backend gives
+   * it to a server waiting for the resource.
+   *
+   * `expiresIn` is the client's `expiresIn`, in seconds, when it sent one. The
+   * host keeps the clock and calls `expired` when it runs out; a session that
+   * hands the token on to another host hands the seconds on with it.
    *
    * Optional: a backend that cannot re-declare a server leaves it out, and the
    * host then advertises no resource for one to be signed into.
    */
-  authenticated?(resource: string, token: string, server?: string): Promise<boolean>;
+  authenticated?(resource: string, token: string, server?: string, expiresIn?: number): Promise<boolean>;
+
+  /**
+   * A token a client aimed at one of this session's MCP servers has run out.
+   *
+   * `server` is the customization id the token's `target` named. Answers
+   * whether the backend took the token away from that server, which it then
+   * draws as `authRequired` with reason `expired`: the action stream is where
+   * the protocol says an MCP server's requirement, so a host told true sends
+   * the client no `auth/required`.
+   *
+   * Optional: where this is absent, or every chat answers false, the host
+   * tells the client with `auth/required` on the session instead.
+   */
+  expired?(resource: string, server: string): Promise<boolean>;
 
   /**
    * A client's token aimed at one MCP server ran out, as the host's clock says.

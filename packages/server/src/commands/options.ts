@@ -17,8 +17,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { ArgumentError, CofoldError, check, type Field, type JsonSchema, type OptionSpec } from '@cofold/commands';
-import { isRecord, secretRef } from '@ahpd/sdk';
-import type { IssuerVerify, ManagedSettingsPermissions, McpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv } from '@ahpd/sdk';
+import { isRecord, scopeOf, secretRef } from '@ahpd/sdk';
+import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv } from '@ahpd/sdk';
 import type { Config, HttpSetting, RoutesSetting } from '../config.js';
 import { asSpec, configDir, configPath, eligibilityProblems, loadConfig, managedPermissionsProblems, shellEnvProblems } from '../config.js';
 import { READY_TIMEOUT_MS } from '../daemon.js';
@@ -118,6 +118,10 @@ export interface Options {
   nodeRestart: 'end' | 'reconnect';
   /** How the merged sessions pass learns the state of a pull request. */
   pullRequestLookup: 'url' | 'branch';
+  /** What becomes of a client that stays silent after a ping. */
+  silentClients: 'close' | 'keep';
+  /** What turning an agent off does to the sessions running on it. */
+  agentOffSessions: 'sleep' | 'finish';
   /** How the zsh folder shell integration points zsh at is taken when it is there already. */
   zshFolder: 'owned' | 'asFound';
   /** How a plugin whose entry points outside its own package is taken. */
@@ -270,7 +274,7 @@ export interface Options {
    * The host's own, by the name a person gave them; a session merges its
    * enabled client plugins' servers over these.
    */
-  mcpServers: Record<string, McpServer>;
+  mcpServers: Record<string, ConfiguredMcpServer>;
   /** Plugins to load, in the order they apply. */
   plugins: PluginSpec[];
   /** The plugins `--plugin` named, which every reload of the file's list adds again. */
@@ -358,7 +362,9 @@ export const programGlobals: readonly OptionSpec[] = [
  *
  * VS Code's two shapes, with `env` and `headers` marked `writeOnly`: a value in
  * either is a credential more often than not, and a header always is, so a
- * client is told it is set and never what it says.
+ * client is told it is set and never what it says. A header may be
+ * `{ "$secret": "<name>" }` instead, which the host reads from the vault when a
+ * session opens and which answers as written, being a name and not a value.
  *
  * Typed as it is rather than as a `JsonSchema` because that type has no
  * `writeOnly` and its `additionalProperties` is a switch; the check below is
@@ -373,13 +379,37 @@ export const mcpServerSchema: Record<string, unknown> = {
     env: { type: 'object', additionalProperties: { type: 'string', writeOnly: true } },
     cwd: { type: 'string' },
     url: { type: 'string', minLength: 1 },
-    headers: { type: 'object', additionalProperties: { type: 'string', writeOnly: true } },
-    requiresClientToken: {
-      type: 'boolean',
-      description: 'This server needs a person\'s token. The session starts waiting for one and publishes authRequired with the server\'s URL as the resource; a client\'s authenticate becomes the Authorization header on the next call. For an http server only (#39198).',
+    headers: {
+      type: 'object',
+      additionalProperties: {
+        anyOf: [
+          { type: 'string' },
+          { type: 'object', properties: { $secret: { type: 'string', minLength: 1 } }, required: ['$secret'], additionalProperties: false },
+        ],
+        writeOnly: true,
+      },
     },
   },
   required: ['type'],
+};
+
+/**
+ * What is wrong with one entry's headers, or `undefined` when nothing is.
+ *
+ * Held here because `check` copies a map value without holding it to the
+ * value schema: each header is text, or a reference whose name is one of the
+ * three a secret name may be. The refusal names the header and never its value.
+ */
+const headersProblem = (headers: unknown, label: string): string | undefined => {
+  if (headers === undefined) return undefined;
+  for (const [header, value] of Object.entries(isRecord(headers) ? headers : {})) {
+    if (typeof value === 'string') continue;
+    const named = secretRef(value);
+    if (named === undefined) return `${label}.headers.${header} must be text or { "$secret": "<name>" }; ignored`;
+    try { scopeOf(named); }
+    catch (why: unknown) { return `${label}.headers.${header}: ${why instanceof Error ? why.message : String(why)}; ignored`; }
+  }
+  return undefined;
 };
 
 /**
@@ -517,8 +547,8 @@ export const splitPluginOption = (
 export const mcpServers = (
   held: unknown,
   source: (key: string) => string,
-): { servers: Record<string, McpServer>; warnings: string[] } => {
-  const servers: Record<string, McpServer> = {};
+): { servers: Record<string, ConfiguredMcpServer>; warnings: string[] } => {
+  const servers: Record<string, ConfiguredMcpServer> = {};
   const warnings: string[] = [];
   for (const [name, entry] of Object.entries(isRecord(held) ? held : {})) {
     const label = `${source('mcpServers')}: mcpServers.${name}`;
@@ -535,7 +565,12 @@ export const mcpServers = (
       warnings.push(`${label} is a ${shape} server with no ${needed}; ignored`);
       continue;
     }
-    servers[name] = entry as McpServer;
+    const headers = headersProblem((entry as Record<string, unknown>)['headers'], label);
+    if (headers !== undefined) {
+      warnings.push(headers);
+      continue;
+    }
+    servers[name] = entry as ConfiguredMcpServer;
   }
   return { servers, warnings };
 };
@@ -581,7 +616,7 @@ const mcpServersField: MapSchema = {
   type: 'object',
   title: 'MCP servers',
   additionalProperties: mcpServerSchema as JsonSchema,
-  description: 'The MCP servers every session is offered, by the name a person gave them: a stdio server is a command an agent starts, and an http one is an endpoint it calls. An env or a header is a credential wherever it is, so each answers <set>. A session adds the servers of its own client plugins over these. Set in the configuration file only.',
+  description: 'The MCP servers every session is offered, by the name a person gave them: a stdio server is a command an agent starts, and an http one is an endpoint it calls. An env or a header is a credential wherever it is, so each answers <set>; a header may be {"$secret": "<name>"} instead, read from the vault when a session opens. An agent record that lists mcpServers is offered only the ones it names. A session adds the servers of its own client plugins over these. Set in the configuration file only.',
 };
 
 /** Every flag a run takes, as the fields help and the parser read. */
@@ -752,6 +787,16 @@ export const serverFields = {
     type: 'string',
     enum: ['url', 'branch'],
     description: 'How merged sessions learn the state of a pull request: url asks for each pull request by its page, branch asks for the pull requests of the session\'s branch.',
+  },
+  silentClients: {
+    type: 'string',
+    enum: ['close', 'keep'],
+    description: 'What becomes of a client that stays silent for 20 s after a ping: close, the default, closes it, as VS Code does; keep keeps it, goes on pinging it and logs once per connection that it was kept.',
+  },
+  agentOffSessions: {
+    type: 'string',
+    enum: ['sleep', 'finish'],
+    description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish. Either way a session resumes its conversation when the agent is on again.',
   },
   zshFolder: {
     type: 'string',
@@ -1570,6 +1615,8 @@ const noCwd = input['noCwd'] === true;
     archiveDirtyWorktree: given('archiveDirtyWorktree') ?? 'keep',
     nodeRestart: given('nodeRestart') ?? 'end',
     pullRequestLookup: given('pullRequestLookup') ?? 'url',
+    silentClients: given('silentClients') ?? 'close',
+    agentOffSessions: given('agentOffSessions') ?? 'sleep',
     zshFolder: given('zshFolder') ?? 'owned',
     pluginEntryOutside: given('pluginEntryOutside') ?? 'refuse',
     rootConfigWrite: given('rootConfigWrite') ?? 'merged',

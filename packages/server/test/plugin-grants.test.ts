@@ -16,7 +16,7 @@
  * stand in for each other.
  */
 
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -24,6 +24,7 @@ import { loadPlugins } from '../src/plugins.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { HostOptions } from '../../sdk/src/types/host.js';
 import type { PluginSpec } from '../../sdk/src/types/plugin.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 const base = (configDir: string): HostOptions => ({ path: configDir, agents: [echo({ path: configDir })] });
 
@@ -73,7 +74,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(loaded[0]?.manifest?.callerGrants).toEqual(['probe:list', 'probe:put']);
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -89,7 +90,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(problems.filter((line) => line.includes('which no entry of ahpd.grants lists'))).toEqual([]);
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -102,7 +103,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(said).toContain('probe:put');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -121,7 +122,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(said).toContain('declares callerGrants probe:nuke, but nothing it registers on probe asks for it');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -136,7 +137,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(problems.join('\n')).toContain("session:teleport is not one of session's operations");
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -147,7 +148,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(problems.join('\n')).toContain('PLUGIN_GRANTS_UNDECLARED');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -164,7 +165,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(options.grants?.probe?.operations).toEqual(expect.arrayContaining(['list', 'put']));
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -195,7 +196,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(loaded.problems.join('\n')).toContain('probe:*');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -234,7 +235,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(loaded.problems.join('\n')).toContain('declares callerGrants notes:pin, but nothing it registers on notes asks for it');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -250,7 +251,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(said[0]).toContain('"callerGrants": ["probe:list", "probe:put"]');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -261,7 +262,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(problems.join('\n')).toContain('that probe is not <subject>:<operation>');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -272,7 +273,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(problems.join('\n')).toContain('which is a wildcard');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 
@@ -285,7 +286,7 @@ describe('a plugin declares what its callers are asked for', () => {
       expect(problems.join('\n')).toContain('which is a wildcard');
     }
     finally {
-      rmSync(configDir, { recursive: true, force: true });
+      clearFolder(configDir);
     }
   });
 });
@@ -322,6 +323,6 @@ it('closes what the plugin opened when its declaration refuses it', async () => 
     expect(existsSync(join(configDir, 'closed.txt'))).toBe(true);
   }
   finally {
-    rmSync(configDir, { recursive: true, force: true });
+    clearFolder(configDir);
   }
 });

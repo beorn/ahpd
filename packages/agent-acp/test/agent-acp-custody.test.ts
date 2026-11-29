@@ -9,7 +9,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -25,6 +25,7 @@ import { loggerOf } from '../../sdk/src/log.js';
 import { sdkVersion } from '../../sdk/src/version.js';
 import { admitCustody, readCustody as readRecord } from '../src/session/custody.js';
 import * as connectionPort from '../src/connection.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-server.mjs', import.meta.url));
 const PROBE = fileURLToPath(new URL('./fixtures/flock-probe.mjs', import.meta.url));
@@ -37,7 +38,7 @@ const folders: string[] = [];
 afterEach(async () => {
   await Promise.allSettled(hosts.splice(0).map((host) => host.close()));
   await Promise.allSettled(sessions.splice(0).map((session) => session.close()));
-  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+  for (const folder of folders.splice(0)) clearFolder(folder);
 });
 
 it.skipIf(!linux)('refuses six retained plugin conversations when only the managed probe has process authority', async () => {

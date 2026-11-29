@@ -35,17 +35,20 @@
  * not checked: the agents open before the connectors do.
  *
  * Six commands serve an agent. `x-ahpd/agents/put` takes
- * `{ id, engine, owner, name, description?, icon?, tags?, model?, config }`, checks
- * `config` against the engine's schema, writes the record, calls the engine's
- * `open` with each secret read back, and folds the new agent list into the
- * running host. `x-ahpd/agents/remove` takes `{ id }`, ends the sessions that
+ * `{ id, engine, owner, name, description?, icon?, tags?, model?, mcpServers?, config }`,
+ * checks `config` against the engine's schema, writes the record, calls the
+ * engine's `open` with each secret read back, and folds the new agent list into
+ * the running host. `mcpServers` names the host's own MCP servers the agent's
+ * sessions are offered, and a record without it is offered every one.
+ * `x-ahpd/agents/remove` takes `{ id }`, ends the sessions that
  * run on it, takes its secrets out of the vault and takes the record out. Both
  * answer the row a client now holds. `x-ahpd/agents/check` takes `{ id }`,
  * builds the backend again, asks its probe and answers the row with its alerts.
  * `x-ahpd/agents/disable` takes `{ id }` and writes `mode: disabled`, so the
- * record is no longer opened, its sessions are kept and slept once they are
- * quiet (never removed), and the row reads `disabled`; `x-ahpd/agents/enable`
- * writes `mode: enabled` and opens it again.
+ * record is no longer opened, its sessions are kept, and the row reads
+ * `disabled`; the host's `agentOffSessions` says whether its running sessions
+ * sleep at once or finish what they run. `x-ahpd/agents/enable` writes
+ * `mode: enabled` and opens it again.
  * `x-ahpd/agents/pause` writes `mode: paused`: the record stays open and its
  * sessions and alerts are kept, and the host starts nothing new on it. All
  * three answer the row.
@@ -165,13 +168,17 @@ export interface AgentsChannelOptions {
   /** End every session running on one agent, before its record is removed. */
   endSessionsOf(id: string): Promise<void>;
   /**
-   * Stop every session running on one agent, without removing it.
-   *
-   * What a disable owes its sessions: a quiet one sleeps now, and one with a
-   * turn in flight sleeps when that turn ends. The row, its chats and the
-   * backend id stay, so the conversation resumes on the next turn.
+   * Told of one agent turned off, before the fold that drops it: the host does
+   * with its running sessions what its `agentOffSessions` says. Absent on an
+   * embedder that lets them finish.
    */
-  stopSessionsOf?(id: string): Promise<void>;
+  turnedOff?(id: string): Promise<void>;
+  /**
+   * Told of one agent turned on again, after the fold that opens it: the host
+   * keeps awake the sessions a disable had left to sleep after their turns.
+   * Absent on an embedder that defers no sleep.
+   */
+  turnedOn?(id: string): Promise<void>;
   /**
    * What already serves an agent id this store does not hold, if anything.
    *
@@ -202,6 +209,7 @@ interface OpenView {
   icon: Icon | undefined;
   tags: string[];
   model: string | undefined;
+  mcpServers: string[] | undefined;
   config: Record<string, unknown>;
 }
 
@@ -254,6 +262,14 @@ export interface AgentsChannel {
   owners(): ReadonlyMap<string, AgentOwner | undefined>;
   /** The tags of an open agent, read live, so an edit counts from the next record written; empty for any other id. */
   tagsOf(id: string): readonly string[];
+  /**
+   * The names of the host's `mcpServers` an open agent's sessions are offered,
+   * read live, so an edit reaches the next session started.
+   *
+   * `undefined` for a record that lists none, which is offered every one, and
+   * for any id that is not an open record.
+   */
+  mcpServersOf(id: string): readonly string[] | undefined;
   /**
    * The ids of the stored records whose mode is `disabled`, as the last read
    * of the collection found them.
@@ -505,6 +521,20 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   };
 
   /**
+   * The server names a stored record lists, or `undefined` when it lists none.
+   *
+   * A put refuses anything but a list of names, so a value of another shape
+   * was written by hand: it is read as the names among it, and as none at all
+   * when it is not a list, so a record nobody could read offers no server
+   * rather than every one.
+   */
+  const serverNamesOf = (value: unknown): string[] | undefined => {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) return [];
+    return value.filter((one): one is string => typeof one === 'string' && one !== '');
+  };
+
+  /**
    * How many writes a record has taken.
    *
    * The host's to count and nobody else's, because a client that could set it
@@ -561,6 +591,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     icon: isRecord(record.icon) ? record.icon as unknown as Icon : undefined,
     tags: tagsOf(record.tags),
     model: typeof record.model === 'string' ? record.model : undefined,
+    mcpServers: serverNamesOf(record.mcpServers),
     config: {},
   });
 
@@ -580,6 +611,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     view.icon = isRecord(record.icon) ? record.icon as unknown as Icon : undefined;
     view.tags = tagsOf(record.tags);
     view.model = typeof record.model === 'string' ? record.model : undefined;
+    view.mcpServers = serverNamesOf(record.mcpServers);
     view.config = config;
   };
 
@@ -699,6 +731,8 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
    */
   const sync = async (): Promise<Agent[]> => {
     const before = new Map(open);
+    // The ids that were off before this read, so one opened again is seen.
+    const wasOff = disabledIds;
     const records = await stored();
     const engines = options.engines();
     const agents: Agent[] = [];
@@ -791,13 +825,33 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
      */
     for (const [id, was] of before) {
       if (open.get(id) === was) continue;
-      // A record turned off or paused leaves the open list, and keeps its
-      // sessions: the host holds their backend until the last one ends.
-      if (disabledIds.has(id) || pausedIds.has(id)) continue;
+      /*
+       * A record turned off or paused leaves the open list, and keeps its
+       * sessions: the host holds their backend until the last one ends. One
+       * turned off has the host told first, which may put them to sleep.
+       */
+      if (disabledIds.has(id)) {
+        try {
+          await options.turnedOff?.(id);
+        } catch (error) {
+          problem(`${id}'s sessions could not be put to sleep: ${reason(error)}`);
+        }
+        continue;
+      }
+      if (pausedIds.has(id)) continue;
       try {
         await options.endSessionsOf(id);
       } catch (error) {
         problem(`${id}'s sessions could not be ended: ${reason(error)}`);
+      }
+    }
+    // A record that was off and is open again has the host told.
+    for (const id of wasOff) {
+      if (!open.has(id)) continue;
+      try {
+        await options.turnedOn?.(id);
+      } catch (error) {
+        problem(`${id}'s sessions could not be kept awake: ${reason(error)}`);
       }
     }
     return agents;
@@ -969,6 +1023,16 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     return tagsOf(value);
   };
 
+  /** The optional server names, each once, refused when one is not a name. */
+  const mcpServersParam = (params: Record<string, unknown>, command: string): string[] | undefined => {
+    const value = params.mcpServers;
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value) || value.some((one) => typeof one !== 'string' || one === '')) {
+      throw new RpcError(INVALID_PARAMS, `${command} takes mcpServers as a list of server names, or nothing`);
+    }
+    return [...new Set(value as string[])];
+  };
+
   /**
    * Refuse a team's or a person's record that sets a field only the host may.
    *
@@ -1108,6 +1172,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     const model = optionalString(params, 'model', PUT);
     const icon = iconParam(params, PUT);
     const tags = tagsParam(params, PUT);
+    const mcpServers = mcpServersParam(params, PUT);
     // Before anything of this write is prepared: a stale put has no business
     // moving secrets or opening a backend.
     if (ifRevision !== undefined) refuseStale(id, ifRevision, before);
@@ -1165,6 +1230,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       ...(tags === undefined || tags.length === 0 ? {} : { tags }),
       ...(model === undefined ? {} : { model }),
       ...(delegates === undefined ? keptDelegates(before, was) : delegates.length === 0 ? {} : { delegates }),
+      ...(mcpServers === undefined ? {} : { mcpServers }),
       ...keptMode(before),
       config: moved,
       // Every write counts, and the caller's number is never what is written:
@@ -1362,11 +1428,11 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   /**
    * Put one record in one mode, once its turn comes.
    *
-   * A record that is off is not opened, and its sessions are stopped but never
-   * removed: a quiet one sleeps now and one mid-turn sleeps when its turn ends,
-   * so the conversation stays and resumes on the next turn. Turning it on or
-   * paused opens it again, or keeps it open. The record keeps every other field
-   * it held. The answer is the record's row.
+   * A record that is off is not opened, so turning one off leaves the backend a
+   * running session holds to the host, which sleeps the session or lets it
+   * finish, and ends nothing; turning it on or paused opens
+   * it again, or keeps it open. The record keeps every other field it held. The
+   * answer is the record's row.
    */
   const toggleOne = async (
     command: string,
@@ -1400,16 +1466,6 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       throw new RpcError(INTERNAL_ERROR, `${id} is ${mode}, but the host did not take the new list: ${reason(error)}`);
     }
     await channel.refresh();
-    /*
-     * A record that is off keeps its sessions, but not their work: a quiet one
-     * sleeps now and one mid-turn sleeps when its turn ends, so turning an
-     * agent off does not leave it spending against a record nobody serves. A
-     * stop that failed is said, never swallowed.
-     */
-    if (mode === 'disabled') {
-      try { await options.stopSessionsOf?.(id); }
-      catch (error) { options.onProblem?.(`${id} is disabled, but its sessions could not be stopped: ${reason(error)}`); }
-    }
     return row(record);
   };
 
@@ -1510,6 +1566,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     },
     owners: ownersFor,
     tagsOf: (id) => open.get(id)?.view.tags ?? [],
+    mcpServersOf: (id) => open.get(id)?.view.mcpServers,
     disabled: () => disabledIds,
     paused: () => pausedIds,
     handed,

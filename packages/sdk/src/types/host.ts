@@ -4,7 +4,7 @@ import type { ServedList } from './lists.js';
 import type { AnnotationsAction, AnnotationsState, ProjectInfo, ToolDefinition, ToolResultContent } from '@microsoft/agent-host-protocol';
 import type { LogLevel } from '../log.js';
 import type { OnWire } from './wire.js';
-import type { Agent, BoundTool, McpServer, ToolEffects } from './agent.js';
+import type { Agent, BoundTool, ConfiguredMcpServer, ToolEffects } from './agent.js';
 import type { ToolsServers } from '../tools/server.js';
 import type { HostHandlers } from './events.js';
 import type { ResourceProvider, ResourceStore } from './resources.js';
@@ -38,7 +38,7 @@ import type { Vault } from './vault.js';
 import type { Peer, Request } from './rpc.js';
 import type { ManagedSettingsPermissions } from './permissions.js';
 import type { SessionSandboxPolicy } from './sandbox.js';
-import type { Opened } from './listen.js';
+import type { Opened, Silent } from './listen.js';
 import type { Summary } from './catalog.js';
 import type { Bag } from './common.js';
 import type { SessionConfigAnswerer } from './completions.js';
@@ -572,10 +572,9 @@ export interface HostOptions {
    * The people who may use this host, when there are any.
    *
    * Left out, there are none: the host advertises no sign-in resource, every
-   * gate it has is inert for people, and the connection token is the whole of
-   * who may be here - which is what every install that has not configured a
-   * directory gets. A plugin's own connection is the exception: it is held to
-   * its entry's grants either way (#38446). `fileUsers()` is the one that ships, and the daemon uses it when the
+   * gate it has is inert, and the connection token is the whole of who may be
+   * here - which is what every install that has not configured a directory
+   * gets. `fileUsers()` is the one that ships, and the daemon uses it when the
    * configuration names a file.
    */
   users?: Users;
@@ -784,10 +783,25 @@ export interface HostOptions {
    * setting. Each session is handed these merged with the servers its own
    * enabled client plugins contribute, a client plugin winning a name clash.
    *
+   * A header of an `http` server may be `{ "$secret": "<name>" }`, read from
+   * `vault` when each session opens, for that session's work: a name of a
+   * scope the session may not read, or one the vault does not hold, fails the
+   * session, naming the server, the header and the secret.
+   *
    * Left out, no session is offered one, and a backend that speaks ACP opens
    * with an empty list rather than a list nobody configured.
    */
-  mcpServers?: Record<string, McpServer>;
+  mcpServers?: Record<string, ConfiguredMcpServer>;
+  /**
+   * The names of `mcpServers` the sessions of the agent with this id are
+   * offered, read as each session starts.
+   *
+   * `undefined` offers every one, which is what an agent whose record lists
+   * none and an agent that is not a record get; an empty list offers none. A
+   * name `mcpServers` does not hold fails the session, naming the agent and
+   * the server. The servers of a session's client plugins are not narrowed.
+   */
+  agentMcpServers?(id: string): readonly string[] | undefined;
   /**
    * Where a client's plugins are copied to, so a backend here can open them.
    *
@@ -966,6 +980,24 @@ export interface HostOptions {
    * `byUrl`. `branch` asks `PullRequests.forBranch` for the session's branch.
    */
   pullRequestLookup?: 'url' | 'branch';
+  /**
+   * What becomes of a client that stays silent after a ping.
+   *
+   * `close`, which is the default, closes it, as VS Code's host does. `keep`
+   * keeps it: the host goes on pinging it and says once per connection that
+   * it was kept. A socket that closes on its own is closed under either.
+   */
+  silentClients?: 'close' | 'keep';
+  /**
+   * What turning an agent off does to the sessions running on it.
+   *
+   * `sleep`, which is the default, puts each one to sleep at once: a running
+   * turn is stopped, and the session stays, as a session asleep stays. `finish`
+   * lets a running turn finish, and then puts the session to sleep. A session
+   * with no running turn sleeps at once under either. Either way a session
+   * resumes its conversation when the agent is on again.
+   */
+  agentOffSessions?: 'sleep' | 'finish';
   /**
    * How long a call a client runs may wait before the host calls it failed.
    *
@@ -2355,6 +2387,8 @@ export interface Host {
     handle(request: Request): Promise<unknown>;
     /** Drop this client's subscriptions and state. */
     close(): void;
+    /** What becomes of this client when it stays silent after a ping, by `silentClients`. */
+    silent: Silent;
     /**
      * The names of the handlers this connection is served from.
      *
@@ -2459,14 +2493,21 @@ export interface Host {
    */
   endSessionsOf(agent: Agent | string): Promise<void>;
   /**
-   * Stop every session running on one agent, without removing it.
+   * Do with the sessions running on one agent what `agentOffSessions` says,
+   * for an agent that was just turned off.
    *
-   * What turning an agent off owes its sessions: a quiet one sleeps now, and
-   * one with a turn in flight sleeps when that turn ends. The row, its chats
-   * and the backend id stay, so the next turn resumes the conversation. A stop
-   * that fails is logged rather than stopping the rest.
+   * Under `sleep` each one is put to sleep, its running turn stopped and its
+   * row, its chats and its backend's id kept, and one that could not be is
+   * logged with why. Under `finish` one with a running turn is put to sleep
+   * once its turns have ended, unless a wake or a person's message comes
+   * first, and any other one at once.
    */
-  stopSessionsOf(agent: Agent | string): Promise<void>;
+  agentTurnedOff(agent: Agent | string): Promise<void>;
+  /**
+   * Keep awake the sessions on one agent that was just turned on again, where
+   * `agentTurnedOff` under `finish` left them to sleep once their turns end.
+   */
+  agentTurnedOn(agent: Agent | string): Promise<void>;
   /**
    * Say that a restart is what puts the configuration in force.
    *

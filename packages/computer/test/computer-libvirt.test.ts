@@ -1,5 +1,5 @@
 import { posix } from '../../../tools/posix.ts';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { fileResources } from '../../sdk/src/resources/resources.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { closeAll, keeping } from './support/closing.js';
+import { openServers } from './support/sshboxes.js';
 import type { HostOptions } from '../../sdk/src/types/host.js';
 import type { Usage, UsageEntry, UsageTotal } from '../../sdk/src/types/usage.js';
 import { addressFrom, domainsFrom, labelsFrom, libvirtRuntime, metadataOf, userDataOf, VM_HOST, volumesFrom } from '../src/libvirt.js';
@@ -16,7 +17,9 @@ import type { MachineSpec } from '../src/runtime.js';
 import type { SshReach } from '../src/ssh.js';
 import { partsFromDocker } from '../src/template.js';
 import type { TemplateParts } from '../src/template.js';
+import { testRunFlags } from '../src/testrun.js';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -40,7 +43,7 @@ const LABEL = 'ahpd.computer=1';
 let loose: string | undefined;
 afterEach(async () => {
   await closeAll();
-  if (loose !== undefined) rmSync(loose, { recursive: true, force: true });
+  if (loose !== undefined) clearFolder(loose);
   loose = undefined;
 });
 
@@ -155,6 +158,15 @@ it.skipIf(!posix)('starts a nested host from where the template puts ahpd', asyn
   expect(how?.args).toEqual(expect.arrayContaining(['-J', 'ops@kvm1:2222', 'ahpd@192.168.122.10']));
   expect(how?.args.at(-1)).toContain('/opt/ahpd/ahpd/bin/ahpd');
   expect(how?.args.at(-1)).toContain('--stdio');
+});
+
+it.skipIf(!posix)('reaches a VM through a server whose login holds its key in an agent, with that agent', async () => {
+  const vms = runtime({ profiles: { vm: { server: 'kvm1', box: { destination: 'ops@kvm1', port: '2222', env: { SSH_AUTH_SOCK: '/run/ahpd-ssh/agent.sock' } } } } });
+  await vms.run(spec());
+  const how = await vms.how?.('vm-1', { command: 'true' });
+  // The jump is the server, so the reach through it carries the server's agent.
+  expect(how?.env).toEqual({ SSH_AUTH_SOCK: '/run/ahpd-ssh/agent.sock' });
+  expect(how?.args).toEqual(expect.arrayContaining(['-J', 'ops@kvm1:2222']));
 });
 
 /*
@@ -376,7 +388,7 @@ it.skipIf(!posix)('streams the parts out of the joined image into the VM, and re
   const parts = partsFromDocker({ command: process.execPath, args: [docker], env: { LOG: log } }, async () => 'ahpd-agents:abc');
   await parts.into('ahpd-agents:abc', reach);
   expect(got).toEqual([{ command: ['sudo', 'tar', '-x', '-C', '/opt'], input: 'the tar of /opt/ahpd' }]);
-  expect(calls(log)).toEqual([['create', 'ahpd-agents:abc'], ['cp', 'c0ffee:/opt/ahpd', '-'], ['rm', '-f', 'c0ffee']]);
+  expect(calls(log)).toEqual([['create', ...testRunFlags(), 'ahpd-agents:abc'], ['cp', 'c0ffee:/opt/ahpd', '-'], ['rm', '-f', 'c0ffee']]);
 });
 
 it.skipIf(!posix)('refuses a file put into a VM, which is not done yet', async () => {
@@ -421,7 +433,7 @@ const load = async (profiles: Record<string, unknown>, kvm = 'yes', usage?: Usag
           VIRSH_FAKE_LOG: virshLog(),
           PATH: `${cloudInit()}${delimiter}${process.env.PATH ?? ''}`,
         },
-        ssh: { command: process.execPath, args: [SSH], machines: { dev02: { destination: 'dev02' } } },
+        ssh: { command: process.execPath, args: [SSH] },
         libvirt: { template: TEMPLATE, virsh: [process.execPath, VIRSH, 'virsh'], virtInstall: [process.execPath, VIRSH, 'virt-install'] },
         profiles,
       },
@@ -429,6 +441,7 @@ const load = async (profiles: Record<string, unknown>, kvm = 'yes', usage?: Usag
     { base, configDir: join(dir(), 'state'), cwd: join(import.meta.dirname, '../../..'), log: (line) => { lines.push(line); }, hostId: 'host-a' },
   );
   keeping(result.options);
+  openServers(result.options, { dev02: { destination: 'dev02' } });
   const provider = result.options.resourceProviders?.computer as {
     write(uri: string, content: { data: string; encoding: string }, owner?: string): Promise<void>;
     read(uri: string): Promise<{ data: string }>;

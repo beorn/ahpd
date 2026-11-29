@@ -31,8 +31,6 @@ import { run as runProgram } from './install.js';
 import type { Runner } from './install.js';
 import { describePlugin } from './plugins.js';
 import type { PluginRow } from './plugins.js';
-import { pluginFailuresPath, readPluginFailures } from './pluginfailures.js';
-import type { PluginFailures } from './pluginfailures.js';
 import { fileRecords } from './records.js';
 import { installFile, serviceOn } from './service.js';
 import { updateLine } from './update.js';
@@ -78,11 +76,6 @@ export interface DoctorFacts {
   version?: string;
   /** The daemon's record. Defaults to `running`. */
   record?(): Running | undefined;
-  /**
-   * What the last fold could not load, from the record beside the
-   * configuration. Defaults to `readPluginFailures(configDir())`.
-   */
-  pluginFailures?(): PluginFailures | undefined;
   /** Open a WebSocket and settle when it opened. Defaults to `openSocket`. */
   open?(url: string): Promise<void>;
   /** Whether a file is there. Defaults to `existsSync`. */
@@ -270,16 +263,36 @@ export const serviceCheck = (facts: DoctorFacts): Check | undefined => {
   return { name: 'Service', result: 'ok', line: `the ${service} file is at ${file}` };
 };
 
+/** A value as an object of keys, or nothing when it is not one. */
+const keysOf = (value: unknown): Record<string, unknown> | undefined =>
+  (typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined);
+
 /**
- * Every plugin the configuration names, and whether it would load.
+ * The paths of the options a plugin's schema does not name, such as
+ * `ssh.machines`.
  *
- * Two questions, and the second is the one a healthy-looking host gets wrong:
- * what the configuration names (read without importing anything), and what the
- * fold now running actually loaded. A plugin that applied and then threw is
- * absent from the running host but present and importable in the configuration,
- * so the static answer alone is a false green - the record beside the
- * configuration is what says the difference.
+ * Only where the schema names its keys: a node whose `additionalProperties`
+ * is a schema or `true` takes any key, and its values are walked against that
+ * schema instead. A key the loader accepts but no schema names is one a plugin
+ * ignores, which is a setting its operator believes does something.
  */
+export const undeclaredOptions = (options: unknown, schema: unknown, at = ''): string[] => {
+  const given = keysOf(options);
+  const node = keysOf(schema);
+  if (given === undefined || node === undefined) return [];
+  const named = keysOf(node.properties);
+  const extra = node.additionalProperties;
+  const open = extra === true || keysOf(extra) !== undefined;
+  return Object.entries(given).flatMap(([key, value]) => {
+    const path = at === '' ? key : `${at}.${key}`;
+    const declared = named?.[key];
+    if (declared !== undefined) return undeclaredOptions(value, declared, path);
+    if (keysOf(extra) !== undefined) return undeclaredOptions(value, extra, path);
+    return open || named === undefined ? [] : [path];
+  });
+};
+
+/** Every plugin the configuration names, and whether it would load. */
 export const pluginCheck = async (facts: DoctorFacts): Promise<Check> => {
   let plugins: PluginSpec[];
   try {
@@ -291,36 +304,6 @@ export const pluginCheck = async (facts: DoctorFacts): Promise<Check> => {
       result: 'fail',
       line: `the configuration does not load: ${reason(error)}`,
       fix: 'fix the configuration, then run ahpd doctor again',
-    };
-  }
-  /*
-   * What the fold now running could not load.
-   *
-   * Read first as a fact about the daemon, because it survives the config
-   * change that has not been applied yet: a host whose plan no longer names the
-   * plugin is still a host missing that plugin's work until it restarts.
-   */
-  let last: PluginFailures | undefined;
-  try { last = (facts.pluginFailures ?? (() => readPluginFailures(configDir())))(); }
-  catch (error) {
-    return {
-      name: 'Plugins',
-      result: 'fail',
-      line: `the record of what the last start loaded is unreadable: ${reason(error)}`,
-      fix: `remove ${pluginFailuresPath(configDir())}, then start the daemon again`,
-    };
-  }
-  if (last !== undefined && last.failures.length > 0) {
-    const count = last.failures.length;
-    return {
-      name: 'Plugins',
-      result: 'fail',
-      line: withoutUserinfoIn(
-        `the start at ${last.at} skipped ${String(count)} ${count === 1 ? 'plugin' : 'plugins'}: `
-        + last.failures.map((failure) => `${failure.plugin}: ${failure.line}`).join('; '),
-      ),
-      fix: 'install the build the plugin needs, or point its source at one that supports what the configuration declares, '
-        + "then restart the daemon; until then the host is up without that plugin's work",
     };
   }
   if (plugins.length === 0) {
@@ -351,6 +334,19 @@ export const pluginCheck = async (facts: DoctorFacts): Promise<Check> => {
   }
   const off = rows.filter((row) => row.state === 'disabled').length;
   const live = rows.length - off;
+  const undeclared = rows.flatMap((row) => {
+    const options = typeof row.spec === 'string' ? undefined : row.spec.options;
+    const schema = row.manifest?.optionsSchema;
+    return options === undefined || schema === undefined ? [] : undeclaredOptions(options, schema).map((path) => `${row.name}: ${path} is not an option`);
+  });
+  if (undeclared.length > 0) {
+    return {
+      name: 'Plugins',
+      result: 'warn',
+      line: withoutUserinfoIn(undeclared.join('; ')),
+      fix: 'remove it from the configuration',
+    };
+  }
   return {
     name: 'Plugins',
     result: 'ok',

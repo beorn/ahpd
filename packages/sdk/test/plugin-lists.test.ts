@@ -54,9 +54,10 @@ describe('registerList', () => {
     expect(() => host.registerList({} as never)).toThrow(/alpha.*registerList.*name/);
   });
 
-  it('refuses instances and a page, naming the step that builds each', () => {
+  it('refuses instances that are not a boolean, and a page, naming the step that builds it', () => {
     const { host } = pluginHost('alpha', context());
-    expect(() => host.registerList(todoList({ instances: true }))).toThrow(/registerList.*instances.*later step/);
+    expect(() => host.registerList(todoList({ instances: 'yes' as never }))).toThrow(/registerList.*instances/);
+    expect(() => host.registerList(todoList({ name: 'todo-i', instances: true }))).not.toThrow();
     expect(() => host.registerList(todoList({ page: { size: 50 } }))).toThrow(/registerList.*page.*merged cursor/);
   });
 
@@ -99,11 +100,12 @@ describe('registerKind', () => {
     expect(() => host.registerKind({} as never)).toThrow(/alpha.*registerKind.*channel/);
   });
 
-  it('refuses a kind with no rows or no invoke, and a runtime class', () => {
+  it('refuses a kind with no rows or no invoke, and a runtime kind with no start', () => {
     const { host } = pluginHost('alpha', context());
     expect(() => host.registerKind(todoKind({ rows: { list: () => [] } as never }))).toThrow(/registerKind.*rows\.read/);
     expect(() => host.registerKind(todoKind({ invoke: undefined as never }))).toThrow(/registerKind.*invoke/);
-    expect(() => host.registerKind(todoKind({ class: 'runtime' }))).toThrow(/registerKind.*class.*later step/);
+    // A runtime kind needs start, stop and processes, which this todo kind lacks.
+    expect(() => host.registerKind(todoKind({ class: 'runtime' }))).toThrow(/registerKind.*start/);
   });
 
   it('refuses an operation the host serves for every kind, and a relation with neither one nor many', () => {

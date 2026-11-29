@@ -15,13 +15,15 @@ export const GREETINGS = new Set(['initialize', 'reconnect', 'ping']);
  *
  * The host's root connection never is. A host with a users directory holds
  * every other connection to them. A host with none trusts whoever reaches it,
- * as documented - except a plugin's own connection, which is held to the
- * grants its entry names whether or not there is a directory (#38446, @cto
- * 89be3ef1): a Hightea-joined host has no directory, and its Hightea pipe is a
- * plugin. Every grant check that a host with no directory skips asks this, so
+ * as `docs/sdk/USERS.md` says, except a plugin's own connection: its entry's
+ * `grants` are what it may do, and a one-person host is no reason to let it do
+ * more. Every grant check that a host with no directory skips asks this, so
  * the exception is written once.
+ *
+ * It takes a connection, or a sessionless tool's caller, which has the same
+ * two fields.
  */
-export const heldToGrants = (connection: Connection | undefined, directory: boolean): boolean =>
+export const heldToGrants = (connection: { root?: boolean; principal?: Principal | undefined } | undefined, directory: boolean): boolean =>
   connection?.root !== true && (directory || connection?.principal?.plugin !== undefined);
 
 /** One entry of a table by method name, reading only the table's own keys, so `constructor` names no method. */
@@ -434,7 +436,8 @@ export const computerNeeds = (action: Record<string, unknown>): Grant | undefine
  * what is behind it is every key the daemon holds, not one of them.
  * The host's own root holds every grant, as it does at every other gate. A
  * host with no people directory serves the whole root config to every
- * connection, as the reference host serves it to every client.
+ * connection but a plugin's own, as the reference host serves it to every
+ * client; a plugin there is held to its grants (`heldToGrants`).
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4307-L4317
  */
 export const seesConfig = (connection: Connection | undefined, directory: boolean): boolean =>
@@ -449,8 +452,8 @@ export const seesConfig = (connection: Connection | undefined, directory: boolea
  * `account:read` is shown none of it - decision
  * `an-agent-account-is-shown-to-account-readers`, against a remote guest. A
  * host with no directory has no guests, and serves the account to every
- * connection, as the reference host serves an agent's account in the root
- * config every client reads.
+ * connection but a plugin's own, as the reference host serves an agent's
+ * account in the root config every client reads.
  *
  * `account:status`, the operation, rather than the read group: a role that
  * holds the group covers it, as a role holding `config:read` covers the

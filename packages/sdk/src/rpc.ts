@@ -18,19 +18,18 @@ export const PARSE_ERROR = -32700;
 export const INVALID_REQUEST = -32600;
 export const METHOD_NOT_FOUND = -32601;
 export const INVALID_PARAMS = -32602;
-export const INTERNAL_ERROR = -32603;
 
-/*
- * Two refusals a host makes about ONE saved session, whose `data.reason` names
- * them for a client that has never heard of the number (#39008).
+/**
+ * The two codes a session store answers about its own rows.
  *
- * A restart can meet a mapping saved before the host recorded enough to resume
- * it, and that must not take down every other session the host was asked to
- * bring back: the client parks the session it cannot resume and says so. Both
- * codes mean "this session", never "this host".
+ * `OWNED_CREATION_NOT_FOUND` is a row a create-or-fail put was told it owned and
+ * that is not there any more; `RESUME_METADATA_MISSING` is a row parked for a
+ * resume whose metadata a restart could not bring back. Both codes mean "this
+ * session", never "this host".
  */
 export const OWNED_CREATION_NOT_FOUND = -32013;
 export const RESUME_METADATA_MISSING = -32014;
+export const INTERNAL_ERROR = -32603;
 
 /**
  * An error carrying a JSON-RPC code, and whatever the client needs to act.
@@ -163,58 +162,64 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
   let bound = bounding;
 
   /*
-   * The frames written and not yet known to have been handed on, oldest
-   * first, and the bytes this host has given the wire in all.
+   * What each frame still in the socket weighs in bytes, oldest first, and
+   * what they weigh together.
    *
-   * The queue the socket reports holds frames, not bytes, and the frame at its
-   * head is the one being written. Counting that frame is what closed every
-   * client whose session snapshot outweighs the limit: the snapshot was sent,
-   * the next frame found the queue past it and closed a connection that was
-   * reading. So the sizes are kept here, to set the frame in flight aside.
+   * Kept because the socket reports only its total, and the total cannot say
+   * which frame the client is reading: one snapshot larger than the limit is
+   * a client taking a large frame, not a client that stopped. Only a wire
+   * that reports a total keeps these, because only it is ever read against
+   * one.
    */
   const sizes: number[] = [];
-  let written = 0;
+  let sized = 0;
 
   /**
-   * How far behind this client is, once the frame being written is set aside.
+   * The frames the socket has handed over, let go of: a frame is gone once
+   * the frames after it account for everything the socket still holds.
+   * `held` is what the socket holds now.
+   */
+  const drained = (held: number): void => {
+    while (sizes.length > 0 && sized - (sizes[0] ?? 0) >= held) sized -= sizes.shift() ?? 0;
+  };
+
+  /** One frame written to the socket, weighed in the bytes it goes out as. */
+  const wrote = (text: string): void => {
+    const held = wire.buffered?.();
+    if (held === undefined) return;
+    drained(held);
+    const size = Buffer.byteLength(text, 'utf8');
+    sizes.push(size);
+    sized += size;
+  };
+
+  /**
+   * Whether this client is already holding more than it may.
    *
    * The wire's own number rather than a count kept here, because it is what
    * the socket has not handed over yet: a frame the client read is a client
-   * keeping up, whatever this host has sent it. What it is measured against is
-   * the queue behind one frame, not the queue whole: a frame larger than the
-   * limit still goes out, and a client that reads it is never closed for
-   * having been sent it.
+   * keeping up, whatever this host has sent it. Less the oldest frame still
+   * in the socket, which is the one the client is reading: what counts is
+   * what waits behind it, so a single frame larger than the limit is sent
+   * whole and a client that stops reading after it is closed on the next.
    *
    * False for a wire that cannot say - the in-process pair - and for a peer
    * nobody bounded: a connection with no queue behind it cannot fall behind.
    */
   const behind = (): number | undefined => {
     if (bound === undefined) return undefined;
-    const queued = wire.buffered?.();
-    if (queued === undefined) return undefined;
-    // What the socket has handed on in all. A wire that counts its own framing
-    // can answer a little more than was written; a frame not yet reached
-    // simply stays at the head.
-    // Nothing of this host's has gone out when the wire holds more than was
-    // written (its own framing), so the count of ours is floored at none.
-    let flushed = Math.max(0, written - queued);
-    while (sizes.length > 1 && (sizes[0] ?? 0) <= flushed) flushed -= sizes.shift() ?? 0;
-    const inFlight = sizes[0] ?? 0;
-    // What is left of the frame being written is still the socket's, not the
-    // client's backlog: `flushed` is how much of it has already gone out, so
-    // the part still queued is `inFlight - flushed`. Counting the whole frame
-    // out of the queue would let a stalled client keep one frame's worth past
-    // the limit.
-    const holding = Math.max(0, inFlight - flushed);
-    const held = Math.max(0, queued - holding);
-    return held > bound.limit() ? held : undefined;
+    const held = wire.buffered?.();
+    if (held === undefined) return undefined;
+    drained(held);
+    const queued = held - (sizes[0] ?? 0);
+    return queued > bound.limit() ? queued : undefined;
   };
 
   const peer: Peer = {
     send: (message) => {
       if (!wire.isOpen()) return;
-      const held = behind();
-      if (held !== undefined && bound !== undefined) {
+      const queued = behind();
+      if (queued !== undefined && bound !== undefined) {
         /*
          * Closed rather than queued behind the frames already held, and the
          * frame dropped with them: a client this far behind is not reading
@@ -222,16 +227,12 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
          * more for somebody who has stopped. What it missed is what a
          * reconnect is answered with.
          */
-        bound.log?.(`held ${held} bytes behind the frame in flight for a client that is not reading, past the ${bound.limit()} it is allowed, and was closed`, 'warn');
+        bound?.log?.(`held ${queued} bytes for a client that is not reading, past the ${bound.limit()} it is allowed, and was closed`, 'warn');
         peer.close();
         return;
       }
       const text = JSON.stringify(message);
-      if (wire.buffered !== undefined) {
-        const size = Buffer.byteLength(text, 'utf8');
-        written += size;
-        sizes.push(size);
-      }
+      wrote(text);
       wire.send(text);
     },
     notify: (method, params) => {
@@ -241,6 +242,7 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     // frame: it was written by the host on the other end of a relayed one.
     raw: (text) => {
       if (!wire.isOpen()) return;
+      wrote(text);
       wire.send(text);
     },
     request: (method, params, timeoutMs = ANSWER_TIMEOUT) => new Promise((resolve, reject) => {

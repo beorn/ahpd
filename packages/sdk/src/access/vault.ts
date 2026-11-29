@@ -122,6 +122,20 @@ export const readSecrets = async (host: PluginHost, env: unknown, by: string): P
 };
 
 /**
+ * Whether this work may read the secret of this name.
+ *
+ * `host:` is read for anything, `team:` for work charged to that team and
+ * `user:` for that person's own work. A name that is not one of the three
+ * forms is thrown, as `scopeOf` throws it.
+ */
+export const mayRead = (name: string, work: SecretWork = {}): boolean => {
+  const scope = scopeOf(name);
+  return scope.scope === 'host'
+    || (scope.scope === 'team' && work.team === scope.team)
+    || (scope.scope === 'user' && work.owner === `user:${scope.user}`);
+};
+
+/**
  * The value of one secret, for the work that may read it.
  *
  * The scope is checked before the vault is asked, so a name out of scope is
@@ -131,11 +145,7 @@ export const readSecrets = async (host: PluginHost, env: unknown, by: string): P
  * it rather than by pretending it is there.
  */
 export const readSecret = async (vault: Vault, name: string, work: SecretWork = {}): Promise<string> => {
-  const scope = scopeOf(name);
-  const may = scope.scope === 'host'
-    || (scope.scope === 'team' && work.team === scope.team)
-    || (scope.scope === 'user' && work.owner === `user:${scope.user}`);
-  if (!may) throw new Error(`${name} is not a secret this work may read`);
+  if (!mayRead(name, work)) throw new Error(`${name} is not a secret this work may read`);
 
   const value = await vault.get(name);
   if (value === undefined) throw new Error(`the vault holds no ${name}`);

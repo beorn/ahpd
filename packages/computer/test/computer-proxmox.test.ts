@@ -1,6 +1,6 @@
 import { posix } from '../../../tools/posix.ts';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:https';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { fileResources } from '../../sdk/src/resources/resources.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { closeAll, keeping } from './support/closing.js';
+import { openServers } from './support/sshboxes.js';
 import type { HostOptions } from '../../sdk/src/types/host.js';
 import type { Vault } from '../../sdk/src/types/vault.js';
 import { agentAddressOf, labelsOfNotes, proxmoxRuntime } from '../src/proxmox.js';
@@ -17,6 +18,7 @@ import type { ProxmoxOptions } from '../src/proxmox.js';
 import { keygenWith } from '../src/keys.js';
 import type { MachineSpec } from '../src/runtime.js';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -81,14 +83,14 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((resolve) => { if (server === undefined) resolve(); else server.close(() => { resolve(); }); });
-  if (certs !== undefined) rmSync(certs, { recursive: true, force: true });
+  if (certs !== undefined) clearFolder(certs);
 });
 
 /** A temporary directory removed after the test that made it. */
 let loose: string | undefined;
 afterEach(async () => {
   await closeAll();
-  if (loose !== undefined) rmSync(loose, { recursive: true, force: true });
+  if (loose !== undefined) clearFolder(loose);
   loose = undefined;
   api.vms.clear();
   api.calls.length = 0;
@@ -369,7 +371,7 @@ const load = async (vault: Vault) => {
         command: process.execPath,
         args: [fileURLToPath(new URL('./fixtures/docker.mjs', import.meta.url))],
         env: { DOCKER_FAKE_STATE: join(dir(), 'docker.json'), SSH_FAKE_LOG: sshLog(), PATH: `${cloudInit()}${delimiter}${process.env.PATH ?? ''}` },
-        ssh: { command: process.execPath, args: [SSH], machines: { jump: { destination: 'ops@jump' } } },
+        ssh: { command: process.execPath, args: [SSH] },
         proxmox: { url, tokenId: TOKEN, secret: { $secret: 'host:proxmox' }, node: NODE, storage: 'local-lvm', bridge: 'vmbr0', template: TEMPLATE, ca: caFile },
         profiles: { pve: { runtime: 'proxmox', server: 'jump' } },
       },
@@ -377,6 +379,7 @@ const load = async (vault: Vault) => {
     { base, configDir: join(dir(), 'state'), cwd: join(import.meta.dirname, '../../..'), log: (line) => { logged.push(line); }, hostId: 'host-a' },
   );
   keeping(result.options);
+  openServers(result.options, { jump: { destination: 'ops@jump' } });
   const provider = result.options.resourceProviders?.computer as {
     write(uri: string, content: { data: string; encoding: string }, owner?: string): Promise<void>;
     list(uri: string): Promise<{ name: string }[]>;

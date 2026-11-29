@@ -49,6 +49,10 @@ export interface McpOptions {
   otherwise(request: Request): Promise<Response>;
   /** What `initialize` answers as this server's version. */
   version: string;
+  /** How long a tool may run before its call is failed, in milliseconds: unset is ten minutes, zero is no limit. */
+  timeoutMs?: number;
+  /** Where a call that ran out is said, once. */
+  onProblem?: (message: string) => void;
 }
 
 /**
@@ -90,12 +94,14 @@ export function mcpHandler(options: McpOptions): RequestHandler {
         challenge: bearerChallenge(true),
       });
     }
+    const bound = { timeoutMs: options.timeoutMs, onProblem: options.onProblem };
     if (called.caller.kind === 'root') {
-      return answerTools(request, { tools: options.tools({ root: true }), toolsChanged: 'list' }, { name: 'ahpd', version: options.version });
+      return answerTools(request, { tools: options.tools({ root: true }), toolsChanged: 'list', ...bound }, { name: 'ahpd', version: options.version });
     }
     return answerTools(request, {
       tools: options.tools({ principal: called.caller.principal }),
       toolsChanged: 'list',
+      ...bound,
     }, { name: 'ahpd', version: options.version });
   });
 }

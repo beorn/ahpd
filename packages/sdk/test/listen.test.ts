@@ -1,6 +1,4 @@
-import { WAIT_MS } from '../../../tools/wait.ts';
 import { afterEach, expect, it, vi } from 'vitest';
-import { once } from 'node:events';
 import { connect, type Socket } from 'node:net';
 import { WebSocket } from 'ws';
 import { echo } from '../../../examples/echo/agent.js';
@@ -122,50 +120,6 @@ it('hands a tap every frame in both directions, numbered by connection', async (
   expect(JSON.parse(seen[0]?.text ?? '{}')).toMatchObject({ id: 1, method: 'ping' });
   expect(JSON.parse(seen[1]?.text ?? '{}')).toMatchObject({ id: 1, result: { pong: true } });
   expect(JSON.parse(seen[3]?.text ?? '{}')).toMatchObject({ id: 7, result: { pong: true } });
-});
-
-it('keeps an idle client that answers WebSocket pings and names a real heartbeat timeout', async () => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
-  try {
-    running = await listen({ port: 0 }, nothing);
-    const url = `ws://127.0.0.1:${running.port}`;
-    const greet = async (socket: WebSocket): Promise<void> => {
-      await once(socket, 'open');
-      const answer = once(socket, 'message');
-      socket.send(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }));
-      const [message] = await answer;
-      expect(JSON.parse(String(message))).toMatchObject({ id: 1, result: {} });
-    };
-    const answering = new WebSocket(url);
-    const silent = new WebSocket(url, { autoPong: false });
-    await Promise.all([greet(answering), greet(silent)]);
-    const firstProbe = Promise.race([
-      once(answering, 'ping').then(() => 'WebSocket ping'),
-      once(answering, 'message').then(() => 'application message'),
-    ]);
-    const silentClose = once(silent, 'close');
-    let pings = 0;
-    answering.on('ping', () => { pings++; });
-
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(await firstProbe).toBe('WebSocket ping');
-    // Run real socket I/O between clock advances so the host can receive each pong.
-    for (let seconds = 0; seconds < 30; seconds++) {
-      await new Promise((resolve) => { setImmediate(resolve); });
-      await vi.advanceTimersByTimeAsync(1_000);
-    }
-
-    const [code, reason] = await silentClose;
-    expect({ code, reason: String(reason) }).toEqual({ code: 1001, reason: 'WebSocket heartbeat timed out' });
-    expect(pings).toBeGreaterThan(1);
-    expect(answering.readyState).toBe(WebSocket.OPEN);
-    const answer = once(answering, 'message');
-    answering.send(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping', params: { channel: 'ahp-root://' } }));
-    const [message] = await answer;
-    expect(JSON.parse(String(message))).toMatchObject({ id: 2, result: {} });
-  } finally {
-    vi.useRealTimers();
-  }
 });
 
 it('refuses plain requests on Node without the Node listener they are served through', async () => {
@@ -473,7 +427,7 @@ it('closes a client that stops reading once its queue is past the limit, and say
     for (let i = 0; i < 200 && said.length === 0; i++) peer.notify('action', { frame });
     expect(said).toHaveLength(1);
     // The queue it was closed at, which is over the limit and named with it.
-    const [, held] = /^held (\d+) bytes behind the frame in flight for a client that is not reading/u.exec(said[0] ?? '') ?? [];
+    const [, held] = /^held (\d+) bytes for a client that is not reading/u.exec(said[0] ?? '') ?? [];
     expect(Number(held)).toBeGreaterThan(LIMIT);
     expect(said[0]).toContain(`past the ${LIMIT} it is allowed, and was closed`);
     // And the wire really was closed, not merely given up on: the close frame
@@ -529,29 +483,44 @@ it('goes on serving the client that reads, past the one it closed', async () => 
   }
 });
 
-it('delivers a frame larger than the limit to a client that reads, and keeps serving it', async () => {
+/*
+ * A frame larger than the limit is a client reading something large, not a
+ * client that stopped: a session's snapshot can weigh more than the queue a
+ * client is allowed, and closing on the frame after it would leave that client
+ * reconnecting into the same snapshot for ever.
+ */
+// Windows' loopback takes a 16 MB frame whole, so the socket never holds what this case needs to hold.
+it.skipIf(process.platform === 'win32')('keeps a client that reads one frame larger than the limit, and the frame after it', async () => {
   const said: string[] = [];
-  const peers: Peer[] = [];
+  let handOver = (_peer: Peer): void => undefined;
+  const handed = new Promise<Peer>((resolve) => { handOver = resolve; });
   running = await listen(
     { port: 0, clientQueueBytes: () => LIMIT, log: (line) => { said.push(line); } },
-    (peer) => { peers.push(peer); return nothing(); },
+    (peer) => { handOver(peer); return nothing(); },
   );
   const reader = new WebSocket(`ws://127.0.0.1:${running.port}`);
-  const frames: Record<string, unknown>[] = [];
-  reader.on('message', (raw) => { frames.push(JSON.parse(String(raw)) as Record<string, unknown>); });
+  const taken: Record<string, unknown>[] = [];
+  const both = new Promise<void>((resolve) => {
+    reader.on('message', (raw) => {
+      taken.push(JSON.parse(String(raw)) as Record<string, unknown>);
+      if (taken.length === 2) resolve();
+    });
+  });
   await new Promise((opened) => { reader.on('open', opened); });
+  const peer = await handed;
   try {
-    while (peers.length < 1) await new Promise((turn) => { setImmediate(turn); });
     /*
-     * The shape of #38703: one frame past the limit, as a session snapshot is,
-     * and a frame behind it written before the snapshot can have drained. The
-     * second frame is the one that used to close this client and start the
-     * reconnect loop, and it is also the one that proves the connection is
-     * still being served rather than merely left open.
+     * Large enough that the kernel cannot take it all at once: the socket
+     * keeps more than the limit of it, which is what the frame after it is
+     * weighed against, and what closed this client before.
      */
-    peers[0]?.notify('action', { frame: 'x'.repeat(4 * LIMIT) });
-    peers[0]?.notify('ping', {});
-    await vi.waitFor(() => expect(frames.some((frame) => frame.method === 'ping')).toBe(true), { timeout: WAIT_MS });
+    peer.notify('snapshot', { frame: 'x'.repeat(16 * LIMIT) });
+    expect(peer.buffered?.() ?? 0).toBeGreaterThan(LIMIT);
+    // Written in the same turn, so the large frame is still in the queue when
+    // this one is weighed against the limit.
+    peer.notify('ping', {});
+    await both;
+    expect(taken.map((message) => message.method)).toEqual(['snapshot', 'ping']);
     expect(said).toEqual([]);
     expect(reader.readyState).toBe(WebSocket.OPEN);
   }

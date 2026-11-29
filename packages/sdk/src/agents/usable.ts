@@ -9,6 +9,7 @@
  */
 
 import { onTeam } from '../channels/owners.js';
+import { heldToGrants } from '../host/gate.js';
 import type { AgentOwner } from '../types/agents.js';
 import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
@@ -52,8 +53,10 @@ export const ownershipOf = (
  * a host agent, and there is nobody it could be given to.
  *
  * A host with no users directory has nobody to ask, so every agent is the
- * daemon's and every caller keeps it. A root connection is the daemon rather
- * than somebody, and keeps every agent too.
+ * daemon's and every caller keeps it, except a plugin's own connection, which
+ * is held to its grants there too (`heldToGrants`): a host agent takes its
+ * `session:write`. A root connection is the daemon rather than somebody, and
+ * keeps every agent too.
  *
  * A caller that has not signed in is told about the host's agents alone. Those
  * are the ones anybody who may use this host may use, and the list is where an
@@ -66,7 +69,7 @@ export const mayUseAgent = (
   where: { root: boolean; hasDirectory: boolean },
 ): boolean => {
   if (agent.recorded && agent.owner === undefined) return false;
-  if (!where.hasDirectory || where.root) return true;
+  if (!heldToGrants({ root: where.root, principal }, where.hasDirectory)) return true;
   const owner = agent.owner;
   if (principal === undefined) return !agent.recorded || owner === 'host';
   if (owner === undefined || owner === 'host') return principal.can('session:write');

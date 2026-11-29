@@ -66,6 +66,9 @@ Upstream status is one of:
 
 ## Patches
 
+### Release: the published tarballs run on node 22
+- (this branch) · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
+
 ### Host: a cancelled turn drains the chat's queue
 - (this branch) · a cancelled turn ends as `chat/turnCancelled` with `reason: 'cancelled'` unless a person's stop asked for it (`reason: 'interrupted'`), and the queue drain starts the head after the first and nothing after the second; before, only `chat/turnComplete` drained, so a wake queued behind a cancelled turn waited for a turn nothing would start · #39357 · upstream ask not written (the reference host's queueDrainContribution has no cancel branch either; the ask needs the reason field first)
 
@@ -135,8 +138,9 @@ Upstream status is one of:
 
 ### acp: prompt and opening silence bounds
 - `bdfc82e75` (merge; hh/integration `1690a1487`) · one clock is always armed (`LAST_RESORT_TURN_MS`, 60 min), so a turn whose only open thing is a tool call or a request this client owes cannot wait for ever · #38919 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
-- `0023153d4` (merge; hh/integration `0023153d`) · a request this client owes the server carries its own bound (`TOOL_REQUEST_BOUND_MS`, 15 min by default, `toolRequestBounds` per protocol method): armed where the request opens, cleared by its answer, and on expiry that request is answered with a typed error naming the method and the wait so the agent goes on - while the 60-minute last resort above stays the outer clock · #39045 (@cto ruling 2026-11-27) · upstream ask not written (no bound on a request the client owes upstream)
+- `0023153d4` (merge; PR #107) · a request this client owes the server carries its own bound (`TOOL_REQUEST_BOUND_MS`, 15 min by default, `toolRequestBounds` per protocol method): armed where the request opens, cleared by its answer, and on expiry that request is answered with a typed error naming the method and the wait so the agent goes on - while the 60-minute last resort above stays the outer clock · #39045 (@cto ruling 2026-11-27) · upstream ask not written (no bound on a request the client owes upstream)
 - `618fbb1e8` · a permission nobody answered inside its tool-request bound leaves the chat when that bound answers the server: the call is said confirmed as `skipped` and the session's entry for it goes, rather than staying drawn as a decision nothing would receive; and a session's own connection keeps the record's `toolRequestBoundMs` and `toolRequestBounds`, which it used to drop for the 15-minute default · #39441 · upstream ask not written (the bound itself is ours, #39045 above; upstream 0.16.0-rc.2 takes a withdrawn form question off the chat, and a form question's expiry comes with that merge)
+- `cfb6e7da6` (on PR #143) · a form question nobody answered inside its tool-request bound leaves the chat when that bound answers the server: the question is completed as `cancel` and the session's entry for it goes, as a question the server withdraws does; the give-up signal is combined with the server's own (`AbortSignal.any`), so neither path is lost · #39441 · upstream ask not written (upstream v0.16.0-rc.2 takes a withdrawn form question off the chat; the bound that expires it is ours, #39045 above)
 - `63213b86b`, `130b99603`, `84b2752b1` · a turn is the chat's running turn only once its prompt began; a server that never answers the handshake, `session/new`, `session/load` or `session/resume` fails its turn by name after `startAnswerMs` of silence (60 s; the clock restarts on every chunk) · #38705 · upstream ask not written (`startAnswerMs`, `promptBegun` absent upstream)
 - `436268cd8`, `ff51a9ad7`, `ab776c51f`, `ddfddb621`, `54efa8483` · bound `session/prompt` too: a prompt the server goes quiet on ends its turn by name and frees the chat; no clock while the server waits on us or runs a tool it reported; ten times the bound once the prompt has begun to answer; a comment names the Gateway deadlines the bounds stay under (@dev/6, PR #73) · #38786 · upstream ask not written (no prompt bound upstream)
 - `a12418e7c` (merge) · a stop whose server never answers the prompt it stopped ends here: `STOP_END_BOUND_MS` (30 s, a named constant - no record setting, @cto 2026-11-27) ends the turn `cancelled` with one warn line naming the session, turn, wait and pid, then lets that server go on the failed-send path so the next turn opens its own · #38889 · upstream ask not written (no stop bound upstream)
@@ -239,6 +243,32 @@ Upstream status is one of:
 
 ### Superseded
 - `d17130bbf` · remove per-turn git checkpoint capture, keeping `removeCheckpoints` · #35139 (@cto ruling C 1e5710d0) · superseded by `535303cf5` (#38158, PR pending card: an unreferenced in-memory baseline tree; no baseline reads unknown, never 0); on `main` through `bdfc82e75` (hh/integration `535303cf5`). Upstream's test "shows a file a shell command wrote in the session's own changeset" (packages/sdk/test/changes-refresh.test.ts) needs these checkpoints and is skipped on `main` with this reason (#463 sync, `0f92e1c41`), so the next sync shows it again
+
+## Not carried from the 0.16.0-rc.2 merge (2026-11-29, @dev/7, #38500)
+
+`1e7de111f` (upstream 0.16.0-rc.2) came with three test files that are not carried, because each drives a
+scripted-fixture mode this fork's `agent-acp` test server does not have. The two fixtures diverged before this
+merge: upstream's `acp-server.mjs` grew `--silent=`, `--own-after`, `scriptgate` and the `owed` permission
+script, and ours is the fork's own scripted server, which took the merge as it was.
+
+| upstream test | why not carried, and what covers it |
+|---|---|
+| `agent-acp-quiet.test.ts` | drives `openingQuietMs`/`promptQuietMs`/`stopGraceMs`, which the fork binds as `startAnswerMs`/`toolCallSilenceMs`/`lastResortMs` plus `STOP_END_BOUND_MS`. Covered by `agent-acp-failure.test.ts` (a handshake the server never answers, `session/new`, the prompt, and a bound of 0 waiting for ever) and `agent-acp-turn.test.ts` ("ends a stopped turn here when the server never answers the prompt it stopped", #38889). |
+| `agent-acp-own-turn.test.ts` | drives `ownTurnQuietMs`, a quiet clock on unmarked updates. The fork's own turns are mark-driven (`_meta['ahpd/agentTurn']`), covered by `agent-acp-agent-turn.test.ts`. |
+| `agent-acp-owed.test.ts` | drives the `owed` permission script. Connection-level tool-request bounds are covered by `agent-acp-failure.test.ts` (`toolRequestBoundMs`, `toolRequestBounds`, and an answer inside the bound). |
+
+Two behaviours it asserts are not carried yet, and this note is where that debt is written down: a question put
+to a person is not taken off the chat when its `toolRequestBoundMs` expires (the server is answered with the
+typed error, and the client keeps a question nothing waits on), and the per-method `toolRequestBounds` has no
+host-level test. Both are follow-up work on #38500.
+
+Two upstream behaviours were adopted rather than kept as fork patches:
+
+- `glossOf` finds the first line that says anything and cuts it at `ROW_GLOSS_MAX` with the ellipsis counted
+  (eighty characters, was eighty-one), so a leading blank line in a title no longer draws an empty row.
+- A question the server withdraws with `$/cancel_request` is taken off the chat with `chat/inputCompleted`
+  `response: 'cancel'`, where the fork left it standing until the turn ended. The session's entry goes with it,
+  from the chat's own state.
 
 ## PR prepared (not carried)
 

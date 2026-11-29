@@ -1,7 +1,7 @@
 # Developing ahpd
 
 `ahpd` is a pnpm workspace: three packages published together, two examples, and the tools that check them.
-This owned fork requires Node 24 or later on Linux/macOS, or Bun 1.3.13 or later on those platforms. The SDK's shared entry imports the native writer-lock binding, so this requirement also applies to memory-only consumers of that entry. Native recovery is qualified only on the runtime/platform actually tested.
+Node 22 or later.
 The root manifest pins `pnpm@11.21.0`, so `corepack enable` is the shortest way to the right one.
 
 | Package | What it is |
@@ -90,12 +90,12 @@ A test that is POSIX by nature, such as one that sends a signal or reads a file 
 | --- | --- |
 | `pnpm boundary` | Each package imports only what it declares. Run it first when a change moves code between packages: a host that imports a backend passes every other check and is still wrong. |
 | `pnpm typecheck` | `tsc --noEmit` over the workspace. |
-| `pnpm test` | Regenerate the schema and run Vitest. Pass a test path to focus the run. |
+| `pnpm test` | `node tools/schema.mjs`, then the vitest suite through `tools/test-run.mjs`. Pass a test path to focus the run. |
 | `pnpm schema` | Regenerate `tools/ahp.strict.schema.json` from the protocol package's own types, every object closed. |
 | `pnpm wire -- <capture>` | Check a `--wire` recording against that schema. |
 | `pnpm build` | Every package compiles, into what `files` would publish. |
 
-On the shared Linux host, `pnpm test` runs Vitest under Inhab and removes that run's scratch and home after the process tree exits. The package test commands use the same launcher. Standalone runs and CI use Vitest directly.
+The root test scripts, each package's `pnpm test` and the CI computer shards run vitest through [`tools/test-run.mjs`](tools/test-run.mjs). The launcher gives the run a folder of its own as `TMPDIR`, a name of its own in `AHPD_TEST_RUN`, and a home of its own in that folder: `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `XDG_STATE_HOME` name it, so a test reads none of your own files. After vitest exits, also when it is killed or runs out of memory, the launcher stops every process that carries the run's name (on Windows, the process tree under it), removes the containers and volumes labelled with it, and removes the folder. It exits with vitest's code. A test that needs a home folder or a config folder makes its own. On Windows it also sets `USERPROFILE`, which `os.homedir()` reads there. Since the run's home has no global git config, the run sets `core.longpaths=true` for git, as CI sets it on the Windows runner.
 
 ### The boundary between the packages
 

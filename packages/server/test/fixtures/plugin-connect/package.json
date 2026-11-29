@@ -3,5 +3,5 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "ahpd": { "entry": "./index.ts", "title": "Connect plugin" }
+  "ahpd": { "entry": "./index.ts", "title": "Connect plugin", "grants": ["session:create", "session:write", "session:state", "chat:turns", "chat:send"] }
 }

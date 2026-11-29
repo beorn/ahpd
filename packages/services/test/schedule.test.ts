@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkSchedules, type ComposeMachine } from '../src/compose.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #39156 acceptance C, the catch-up half: process-compose keeps no last-run time, so a cron slot that passed while
@@ -91,7 +92,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await new Promise<void>((done) => server.close(() => done()));
-  rmSync(dir, { recursive: true, force: true });
+  clearFolder(dir);
 });
 
 const state = (): void => {

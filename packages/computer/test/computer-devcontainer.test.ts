@@ -1,7 +1,7 @@
 import { PROCESS_CASE_MS, WAIT_MS } from '../../../tools/wait.ts';
 import { posix } from '../../../tools/posix.ts';
 import { machinePathOf } from '@ahpd/sdk';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -23,7 +23,9 @@ import type { HostOptions, HostTool, ToolCall } from '../../sdk/src/types/host.j
 import type { MachineNeed } from '../../sdk/src/types/machine.js';
 import type { Peer } from '../../sdk/src/types/rpc.js';
 import type { Vault } from '../../sdk/src/types/vault.js';
+import { testRunFlags, testRunLabels } from '../src/testrun.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -51,7 +53,7 @@ afterEach(async () => {
   // still holding a nested host is a process writing into a folder the line
   // below takes away.
   await closeAll();
-  for (const one of loose.splice(0)) rmSync(one, { recursive: true, force: true });
+  for (const one of loose.splice(0)) clearFolder(one);
 });
 
 const temp = (): string => {
@@ -304,7 +306,7 @@ it('makes a computer from a folder\'s devcontainer.json, and lists it by its fol
    * only what this host adds: the CLI replaces the file rather than merging
    * with it, so an override naming no recipe would be refused by name.
    */
-  expect(overrideOf(devState)?.config).toEqual({ image: 'base', runArgs: ['--label', 'ahpd.name=box'] });
+  expect(overrideOf(devState)?.config).toEqual({ image: 'base', runArgs: ['--label', 'ahpd.name=box', ...testRunFlags()] });
   // Only its own user may read it while it holds environment values, and it is
   // gone once `up` is answered.
   // POSIX-only: Windows has no file mode to hold it to.
@@ -1027,7 +1029,7 @@ it('switches every route off when devcontainer is false', async () => {
     describe(): { manifest?: { properties?: Record<string, unknown> } };
   };
   expect(Object.keys(schema.describe().manifest?.properties ?? {}))
-    .toEqual(['runtime', 'image', 'cpus', 'memory', 'workdir']);
+    .toEqual(['runtime', 'connector', 'host', 'agents', 'image', 'cpus', 'memory', 'workdir']);
   await expect(provider.write('computer://box', {
     data: JSON.stringify({ devcontainer: { folder } }),
     encoding: 'utf-8',
@@ -1423,7 +1425,7 @@ it('records the agents a body was made for, and the limits, in the override conf
   });
 
   expect(overrideOf(devState)?.config).toMatchObject({
-    runArgs: ['--label', 'ahpd.name=box', '--cpus', '2', '--memory', '2g'],
+    runArgs: ['--label', 'ahpd.name=box', ...testRunFlags(), '--cpus', '2', '--memory', '2g'],
     // The working directory is where the folder lands in the container, which
     // is what `-w` reads back through the mount: `workspaceFolder` alone names
     // a directory the CLI does not mount the folder at.
@@ -1467,7 +1469,7 @@ it('gives a Compose definition its labels and limits in a Compose override of it
   if (posix) expect(compose?.mode).toBe(0o600);
   expect(compose?.config).toEqual({
     version: '3.8',
-    services: { app: { labels: { 'ahpd.name': 'box' }, cpus: '2', mem_limit: '2g' } },
+    services: { app: { labels: { 'ahpd.name': 'box', ...testRunLabels() }, cpus: '2', mem_limit: '2g' } },
   });
   expect(dockerHeld(dockerState).machines[0]?.labels).toMatchObject({ 'ahpd.name': 'box' });
   await answered(dockerState, 6);
@@ -1536,7 +1538,7 @@ it('gives a Compose definition naming no files its override after the files the 
   expect(overrideOf(devState)?.config.dockerComposeFile).toEqual([]);
   const files = devHeld(devState).composeFiles ?? [];
   expect(files.slice(0, 2)).toEqual([join(folder, 'docker-compose.yml'), join(folder, 'docker-compose.override.yml')]);
-  expect(devHeld(devState).composes?.[0]?.config).toEqual({ services: { app: { labels: { 'ahpd.name': 'box' } } } });
+  expect(devHeld(devState).composes?.[0]?.config).toEqual({ services: { app: { labels: { 'ahpd.name': 'box', ...testRunLabels() } } } });
   expect(dockerHeld(dockerState).machines[0]?.labels).toMatchObject({ 'ahpd.name': 'box' });
   await answered(dockerState, 6);
 });
@@ -1578,6 +1580,7 @@ it('answers the container its labels already name, and refuses a second name for
     'ahpd.devcontainer.folder': folder,
     'ahpd.name': 'box',
     'devcontainer.metadata': '[{"remoteUser":"dev"}]',
+    ...testRunLabels(),
   });
   await provider.delete('computer://box');
   expect(dockerHeld(dockerState).machines).toEqual([]);

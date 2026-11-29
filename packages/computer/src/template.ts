@@ -12,6 +12,7 @@
 
 import { spawn } from 'node:child_process';
 import { JOINED_PACKAGES } from './parts.js';
+import { testRunFlags } from './testrun.js';
 import type { SshReach } from './ssh.js';
 import type { LogLevel } from '@ahpd/sdk';
 
@@ -182,7 +183,7 @@ const docker = (program: DockerProgram, args: string[]): Promise<{ code: number;
 export const partsFromDocker = (program: DockerProgram, joined: () => Promise<string>): TemplateParts => ({
   joined,
   into: async (tag, reach) => {
-    const created = await docker(program, ['create', tag]);
+    const created = await docker(program, ['create', ...testRunFlags(), tag]);
     if (created.code !== 0) throw new Error(`docker create ${tag} exited ${String(created.code)}: ${created.stderr.trim()}`);
     const id = created.stdout.trim();
     try {

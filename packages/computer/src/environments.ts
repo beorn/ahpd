@@ -2,6 +2,7 @@ import { chmod, lstat, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerUserState, type Owner } from '@ahpd/sdk';
 import { sandboxRunArgs } from './sandbox.js';
+import { testRunFlags } from './testrun.js';
 import {
   buildLinkCommand,
   devContainerId,
@@ -257,6 +258,7 @@ const createEnvironmentVolume = async (
         '--label', `${ENVIRONMENT_VOLUME_LABEL}=true`,
         '--label', `${ENVIRONMENT_LABEL}=${environmentId}`,
         ...(owner === undefined ? [] : ['--label', `${ENVIRONMENT_OWNER_LABEL}=${owner}`]),
+        ...testRunFlags(),
         volumeName,
       ]),
       'docker volume create',
@@ -398,7 +400,7 @@ export const prepareEnvironment = async (
     // starts in it.
     checked(
       await commands.docker([
-        'run', '--rm',
+        'run', '--rm', ...testRunFlags(),
         '--mount', `type=volume,source=${volumeName},target=${ENVIRONMENT_VOLUME_TARGET}`,
         '--entrypoint', 'mkdir',
         source.image, '-p', workspace,
@@ -452,7 +454,10 @@ export const prepareEnvironment = async (
     // The volume is made for root and given to the remote user below; changing
     // the image user's ids to this host's would put the two out of step.
     updateRemoteUserUID: false,
-    ...(source.sandboxEnabled === true ? { runArgs: [...sandboxRunArgs] } : {}),
+    // And the test run's label, in a test run, so its teardown finds the container.
+    ...(source.sandboxEnabled === true || testRunFlags().length > 0
+      ? { runArgs: [...(source.sandboxEnabled === true ? sandboxRunArgs : []), ...testRunFlags()] }
+      : {}),
   }), { mode: 0o600 });
   const up = await commands.devcontainer([
     'up', '--log-level', 'debug',

@@ -101,4 +101,18 @@ describe('the host still checks each value itself', () => {
     expect(warnings[0]).toContain('/tmp/config.json: mcpServers.bad');
     expect(warnings[0]).not.toContain('undefined');
   });
+
+  it('takes a header that names a vault secret, and leaves out one that is neither text nor a reference', () => {
+    const named = { type: 'http', url: 'https://example.com/mcp', headers: { Authorization: { $secret: 'host:issues-token' } } };
+    const { servers, warnings } = mcpServers({
+      named,
+      number: { type: 'http', url: 'https://example.com/mcp', headers: { Authorization: 7 } },
+      unscoped: { type: 'http', url: 'https://example.com/mcp', headers: { Authorization: { $secret: 'issues-token' } } },
+    }, () => '/tmp/config.json');
+
+    expect(servers).toEqual({ named });
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toBe('/tmp/config.json: mcpServers.number.headers.Authorization must be text or { "$secret": "<name>" }; ignored');
+    expect(warnings[1]).toContain('/tmp/config.json: mcpServers.unscoped.headers.Authorization: issues-token is not a secret name');
+  });
 });

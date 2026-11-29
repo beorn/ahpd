@@ -19,6 +19,7 @@ import {
   REPLACED_IN, RETIRED, UNREADABLE_REF, apply, callerOf, showDrift,
   type ServicesChannelHandle, type ServicesHost, type ServicesMethod,
 } from '../src/plugin.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #38277: the services driver as the x-hh-services:// channel (ADR-004
@@ -84,7 +85,7 @@ afterEach(async () => {
   for (const client of processStates.clients) client.terminate();
   processStates.close();
   await new Promise<void>((done) => server.close(() => done()));
-  rmSync(dir, { recursive: true, force: true });
+  clearFolder(dir);
 });
 
 /** A host that keeps what the plugin registers. */

@@ -325,4 +325,21 @@ describe('plugin', () => {
     expect(() => JSON.parse(said.stdout) as unknown).not.toThrow();
     expect(said.stderr).toContain('npm noise');
   }, 20000);
+
+  // The stand-in npm is a shell script, which Windows does not run.
+  it.skipIf(!posix)('install --json asks for no grants and writes none', async () => {
+    put({});
+    const ahpd = JSON.stringify({ entry: './index.mjs', grants: ['session:read'] });
+    const said = await cli(
+      ['plugin', 'install', 'some-plugin', '--json', '--config-file', config],
+      { env: { ...fakeNpm(0), FAKE_NPM_AHPD: ahpd } },
+    );
+    expect(said.code).toBe(0);
+    expect(JSON.parse(said.stdout) as unknown).toMatchObject({
+      plugins: ['some-plugin'],
+      grants: { asked: { 'some-plugin': ['session:read'] }, declaredCallerGrants: {}, consented: false, granted: false },
+    });
+    expect(said.stderr).toContain('some-plugin asks for session:read.');
+    expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ plugins: ['some-plugin'] });
+  }, 20000);
 });

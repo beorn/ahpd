@@ -1,9 +1,10 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 import setup from '../../../tools/test-tmpdir.ts';
 
 /*
@@ -93,7 +94,7 @@ it.each(['refs', 'HEAD', 'index', 'unchanged'] as const)('checks checkout %s aft
   finally {
     for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
     Object.assign(process.env, env);
-    rmSync(dir, { recursive: true, force: true });
+    clearFolder(dir);
   }
 });
 
@@ -115,7 +116,7 @@ it('keeps a temporary non-repository from discovering the repository above the r
     finally {
       for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
       Object.assign(process.env, env);
-      rmSync(parent, { recursive: true, force: true });
+      clearFolder(parent);
     }
   }
 });

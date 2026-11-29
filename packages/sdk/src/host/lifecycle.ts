@@ -33,9 +33,9 @@ import type { Connection } from '../types/host.js';
 import type { Agent, SessionMachine } from '../types/agent.js';
 import type { StoredWorktree } from '../types/sessions.js';
 import type { Worktrees } from '../types/worktrees.js';
+import { heldToGrants } from './gate.js';
 import type { Held } from './state.js';
 import type { HostContext } from './context.js';
-import { heldToGrants } from './gate.js';
 import { refusalsOf } from './refusals.js';
 
 /** A move a session's agent asked for, waiting for its turn to end. */
@@ -2845,9 +2845,10 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * Whether the sender may read the session a referenced chat is in.
    *
    * Asked only where there is somebody to ask. A host with no user directory
-   * has no principal anywhere and refuses nothing, so every sender reads every
-   * transcript - and so does a socket on the deployment's own token, which is
-   * the host rather than a person on it.
+   * refuses nothing but a plugin's own connection, which is held to its grants
+   * (`heldToGrants`), so every other sender reads every transcript - and so
+   * does a socket on the deployment's own token, which is the host rather than
+   * a person on it.
    *
    * Otherwise it is the read group of the `session` subject rather than one
    * session's own, which is as narrow as the question can be made: a read grant

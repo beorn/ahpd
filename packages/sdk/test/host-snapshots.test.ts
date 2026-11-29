@@ -4,9 +4,8 @@ import { chatReducer } from '@microsoft/agent-host-protocol';
 import type { ChatState } from '@microsoft/agent-host-protocol';
 import { Status } from '../src/sessions/catalog.js';
 import { chatUriFor } from '../src/host/channels.js';
-import { memorySessions } from '../src/sessions/sessions.js';
-import { fileSessions } from './support/restart-stores.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { fileSessions, memorySessions } from '../src/sessions/sessions.js';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -18,6 +17,7 @@ import type { HostTool } from '../src/types/host.js';
 import type { Principal } from '../src/types/users.js';
 import { WORK, WORK_URI } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
 
@@ -266,7 +266,11 @@ describe('what it says it is doing', () => {
       // The write is coalesced onto the next tick.
       await new Promise((tick) => { setTimeout(tick, 5); });
 
-      // A second host on the same file, which is what a restart is.
+      // A restart is the first host stopping and the second opening the same
+      // file. It closes first because the writer lock (#37472) refuses two
+      // hosts on one store in a process; in production the first host is gone.
+      await first.close();
+
       const second = createHost({
         path: WORK, agents: [claude({ paths: [WORK] })], ...machine(), sessions: fileSessions({ dir }),
       });
@@ -282,7 +286,7 @@ describe('what it says it is doing', () => {
       expect(state.chats.find((one) => one.resource === peerChat)?.title).toBe('Tests');
     }
     finally {
-      rmSync(root, { recursive: true, force: true });
+      clearFolder(root);
     }
   });
 
@@ -513,12 +517,15 @@ describe('the fields a client reads by name', () => {
   it('keeps a running chat\'s draft in the session\'s record, which the chat opens with on the next process', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ahpd-draft-'));
     try {
-      const { client, chatUri } = await running({ sessions: fileSessions({ dir }) });
+      const { host: first, client, chatUri } = await running({ sessions: fileSessions({ dir }) });
       const draft = { text: 'half a thought', origin: { kind: 'user' } };
       client.handle({ method: 'dispatchAction', params: { channel: chatUri, clientSeq: 1, action: { type: 'chat/draftChanged', draft } } });
       await settle();
 
-      // The next process finds the conversation where its CLI keeps it.
+      // The next process finds the conversation where its CLI keeps it, so the
+      // first one stops first: the writer lock (#37472) allows one host a store.
+      await first.close();
+
       sdk.sessions.push({ sessionId: 'live', summary: 'Half done', lastModified: 1, cwd: WORK });
       const next = serving(WORK, [], { sessions: fileSessions({ dir }) });
       const back = next.accept(peer());
@@ -530,7 +537,7 @@ describe('the fields a client reads by name', () => {
       expect(state.draft).toEqual(draft);
     }
     finally {
-      rmSync(dir, { recursive: true, force: true });
+      clearFolder(dir);
     }
   });
 
@@ -1418,7 +1425,7 @@ describe('a session\'s annotations', () => {
   it('keeps the marks across a restart on the same store', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ahpd-marks-'));
     try {
-      const { client, uri } = await running({ sessions: fileSessions({ dir }) });
+      const { host: first, client, uri } = await running({ sessions: fileSessions({ dir }) });
       const marks = `${uri}/annotations`;
       await client.handle({ method: 'subscribe', params: { channel: marks } });
       await client.handle({
@@ -1432,7 +1439,10 @@ describe('a session\'s annotations', () => {
       // The write is coalesced onto the next tick.
       await new Promise((tick) => { setTimeout(tick, 5); });
 
-      // A second host on the same store, which is what a restart is.
+      // A restart is the first store closing and a second opening the same
+      // folder, which the writer lock (#37472) requires to be sequential.
+      await first.close();
+
       sdk.sessions.push({ sessionId: 'live', summary: 'Live', lastModified: 1, cwd: WORK });
       const second = serving(WORK, [], { sessions: fileSessions({ dir }) }).accept(peer());
       await second.handle(hello(['0.9.0']));
@@ -1443,7 +1453,7 @@ describe('a session\'s annotations', () => {
       expect(seen.snapshot.state.annotations.map((one) => [one.id, one.entries[0]?.text])).toEqual([['a1', 'kept']]);
     }
     finally {
-      rmSync(dir, { recursive: true, force: true });
+      clearFolder(dir);
     }
   });
 

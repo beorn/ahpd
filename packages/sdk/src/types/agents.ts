@@ -67,6 +67,14 @@ export interface AgentRecord {
   tags?: string[];
   /** The model it runs on, where the engine lets a record choose one. */
   model?: string;
+  /**
+   * The names of the host's own `mcpServers` its sessions are offered.
+   *
+   * Absent, they are offered every one, and an empty list offers none. A name
+   * the host does not hold fails the session that would have been offered it.
+   * The servers a session's client plugins bring are not named here.
+   */
+  mcpServers?: string[];
   /** The engine's own values, held to its schema. */
   config: Record<string, unknown>;
   /** Whether the agent is on, paused or off. A record that names none is enabled. */

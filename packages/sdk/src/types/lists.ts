@@ -11,6 +11,7 @@
  * instances and no paging, and kinds of class `data`.
  */
 
+import type { Catalogs } from '../i18n.js';
 import type { KindOperation } from './kinds.js';
 import type { Principal } from './users.js';
 
@@ -42,7 +43,11 @@ export interface ListDeclaration {
   title: string;
   description?: string;
   icon?: string;
-  /** Whether a row's URI carries an instance. Refused until the step that builds instances. */
+  /**
+   * Whether a row comes from one of several instances of its kind, such as
+   * one Desk connector each. A row is then `<name>://<instance>/<id>`, and a
+   * reader sees the rows of the instances whose owner lets them in.
+   */
   instances?: boolean;
   /** The filters a query may set, in the order a client draws them. */
   filters?: ListFilter[];
@@ -63,6 +68,8 @@ export interface ListDeclaration {
  */
 export interface ListQuery {
   filters: Record<string, string[]>;
+  /** In an instance list, the instances asked for; the host asks each kind once per instance, so a kind may leave this unread. */
+  instances?: string[];
   search?: string;
   sort?: string;
 }
@@ -75,6 +82,18 @@ export interface ListRow {
   owner?: string;
   /** The fields of the kind's schema, and only those. */
   record: Record<string, unknown>;
+  /** In an instance list, the instance it comes from. The host sets it on the row it hands `invoke`, `start` and `stop`. */
+  instance?: string;
+}
+
+/** One instance of a kind: a connector, a machine, an account. */
+export interface ListInstance {
+  /** Its id, with no slash: the part of a row's URI before the row's own id. */
+  id: string;
+  /** What a client shows for it. */
+  title: string;
+  /** Whose it is: `host`, `team:<team>` or `user:<id>`. Absent, a reader of the list reads it. */
+  owner?: string;
 }
 
 /**
@@ -110,7 +129,12 @@ export interface ListKind {
   title: string;
   description?: string;
   icon?: string;
-  /** `data`, a record a person reads and changes. `runtime` is refused until the step that builds its hooks. */
+  /**
+   * `data`, a record a person reads and changes, or `runtime`, a record of
+   * something that runs, such as a service. A runtime kind gives `start` and
+   * `stop`, and a person starts and stops each row; the host never starts one
+   * by itself.
+   */
   class?: 'data' | 'runtime';
   /** The fields a row has, as JSON Schema with AHP's `enumLabels`. Create and update take it as their form. */
   schema: Record<string, unknown>;
@@ -127,7 +151,8 @@ export interface ListKind {
    * `row` is the row it was pointed at, read with `rows.read`, and undefined
    * for an operation on the list as a whole, such as `create`. `input` is what
    * the host checked against the schema. A create answers the id of the row it
-   * made, so the host can answer the caller with it. A throw fails the call
+   * made, so the host can answer the caller with it: in a list with instances,
+   * `<instance>/<id>`. A throw fails the call
    * with its message. A row that changed is said with the handle's `changed`.
    */
   invoke(
@@ -143,6 +168,14 @@ export interface ListKind {
    * when an operation is `long`.
    */
   processes?: ListProcesses;
+  /**
+   * Run one row of a runtime kind, as a process: answer when what runs ends,
+   * such as when the service exits, and stop when `process.signal` aborts.
+   * The kind keeps the process under `process.id`.
+   */
+  start?(row: ListRow, process: ProcessWork): void | Promise<void>;
+  /** Bring one running row of a runtime kind down, such as `systemctl stop`. Called beside the abort of its process. */
+  stop?(row: ListRow): void | Promise<void>;
 }
 
 /** How a process is going: `running` is a resting state for a service and a passing one for a job. */
@@ -150,7 +183,7 @@ export type ProcessLifecycle = 'pending' | 'running' | 'completed' | 'failed' | 
 
 /** One process as a kind answers it. */
 export interface ListProcess {
-  /** Its id, unique in its kind, so its URI is `x-ahpd-processes://<list>/<kind>/<id>`. */
+  /** Its id, unique in its kind, so its URI is `x-ahpd-processes://<channel>/<kind>/<id>`. */
   id: string;
   /** What a client shows for it. */
   title?: string;
@@ -208,6 +241,48 @@ export interface ListKindHandle {
   changed(instance: string | undefined, id: string): void;
   /** Say one process changed, started or ended. The host reads it again with `processes.read` and tells its subscribers. */
   processChanged(id: string): void;
+  /** Add an instance of the kind, in a list with `instances`, or change one already added. */
+  addInstance(instance: ListInstance): void;
+  /** Remove an instance of the kind; its rows leave the list. */
+  removeInstance(id: string): void;
+}
+
+/**
+ * What `registerOperation` is given: an operation a plugin adds onto kinds of
+ * a list that other plugins registered, or onto the list as a whole.
+ */
+export interface ListOperation {
+  /** The channel of the list, such as `x-ahpd-services`. */
+  channel: string;
+  /** The kinds it lands on, each under its own id `<kind>/<operation>`. Absent, it is on the list as a whole, as `<plugin>/<operation>`. */
+  kinds?: string[];
+  /** The operation, as a kind's own is declared. Its `offered` narrows it to some rows. */
+  operation: KindOperation;
+  /** Run it on the row it was pointed at, or on the list when it has none. A long one gets its process. */
+  invoke(row: ListRow | undefined, input?: Record<string, unknown>, process?: ProcessWork): void | Promise<void>;
+  /** The processes it ran, which this plugin keeps. Required when the operation is long. */
+  processes?: ListProcesses;
+}
+
+/** What `registerOperation` answers: how the plugin tells the host one of its processes changed. */
+export interface ListOperationHandle {
+  processChanged(id: string): void;
+}
+
+/** One added operation as the fold keeps it. */
+export interface ServedListOperation extends ListOperation {
+  /** The plugin that added it. */
+  by: string;
+  /** The plugin's name without its scope, which names a list operation and the plugin's processes. */
+  owner: string;
+  /** The kinds it landed on, after the fold left out a kind whose own id it takes. */
+  onto?: string[];
+  /** A warning on the plugin's row. */
+  problem?: (line: string) => void;
+  /** The catalogs of that plugin, where the operation's words are translated. */
+  catalogs?: Catalogs;
+  /** Set by the host: how a `processChanged` reaches the channel of processes. */
+  processChanged?: (id: string) => void;
 }
 
 /** One `registerList` as the fold keeps it, with the plugin that declared it. */
@@ -222,8 +297,16 @@ export interface ServedListKind extends ListKind {
   changed?: (instance: string | undefined, id: string) => void;
   /** Set by the list channel once a host serves it: how a `processChanged` reaches it. */
   processChanged?: (id: string) => void;
+  /** The instances the kind added, by id. */
+  instances?: Map<string, ListInstance>;
+  /** Set by the list channel: whether its list takes instances. */
+  acceptsInstances?: boolean;
+  /** Set by the list channel: how an instance that came or went reaches it. */
+  instancesChanged?: (id: string, present: boolean) => void;
   /** A warning on the row of the plugin that registered it, for a kind that failed to answer. */
   problem?: (line: string) => void;
+  /** The catalogs of that plugin, where the kind's words and its own operations are translated. */
+  catalogs?: Catalogs;
 }
 
 /** One list as the fold joins it: the first declaration's words, every declaration's filters and sorts, and its kinds by name. */
@@ -234,4 +317,6 @@ export interface ServedList extends ListDeclaration {
   declaredBy: string[];
   /** The kinds in it, by name. */
   kinds: Record<string, ServedListKind>;
+  /** The operations other plugins added onto its kinds or onto it. */
+  operations?: ServedListOperation[];
 }

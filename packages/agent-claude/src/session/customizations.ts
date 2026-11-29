@@ -1,7 +1,7 @@
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServerState } from '@microsoft/agent-host-protocol';
-import { mcpServerCustomization, pluginPartsOf, uriOf, withSkillArgumentHintMeta } from '@ahpd/sdk';
+import { pluginPartsOf, uriOf, withSkillArgumentHintMeta } from '@ahpd/sdk';
 import type { Bag, OnWire } from '@ahpd/sdk';
 import { bag, list, str } from './common.js';
 import { frontmatterOf, projectDirOf } from './disk.js';
@@ -55,7 +55,7 @@ export const pluginRootOf = (plugin: Bag): string | undefined => {
  * is exactly too late. A session no CLI has answered yet hands in the names
  * its disk scan found, in the same shapes.
  */
-export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = [], wanted?: Map<string, Published>, plugins: unknown[] = [], ours?: Set<string>, off: Bag[] = [], disk?: Disk, stopRequested?: Set<string>, expired?: ReadonlySet<string>): Bag[] {
+export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = [], wanted?: Map<string, Published>, plugins: unknown[] = [], ours?: Set<string>, off: Bag[] = [], disk?: Disk, stopRequested?: Set<string>, lapsed?: Set<string>): Bag[] {
   const out: Bag[] = [];
 
   /*
@@ -473,33 +473,24 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
      * A server no CLI has reported on is one a file declares and nothing has
      * started, `stopped`, as VS Code's scan lists one before its session starts.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/customizations/scan/claudeMcpScan.ts#L43-L51
+     *
+     * A server in `lapsed` is one whose client's token ran out: it reads
+     * `authRequired` with reason `expired` while the CLI runs it, whether or
+     * not the CLI has noticed yet, until a token signs it in again.
      */
     const published = wanted?.get(name);
-    /*
-     * One shape for every sign-in a server needs, with the reason the spec's
-     * `McpAuthRequiredReason` gives: `required` when the CLI says the server
-     * asked, `expired` when a client's token for it ran out. An expired one is
-     * said at once, whatever the CLI reports, because the CLI still holds the
-     * dead header and only learns at the server's next 401.
-     */
-    const asked = (given: Published, reason: 'required' | 'expired'): OnWire<McpServerState> => ({
+    const expired = published !== undefined && lapsed?.has(name) === true
+      && reported !== 'disabled' && reported !== undefined && reported !== 'failed';
+    const required: OnWire<McpServerState> | undefined = published === undefined ? undefined : {
       kind: 'authRequired',
-      reason,
-      resource: given,
-      ...(Array.isArray(given.scopes_supported) && given.scopes_supported.length > 0
-        ? { requiredScopes: given.scopes_supported.filter((one): one is string => typeof one === 'string') }
+      reason: expired ? 'expired' : 'required',
+      resource: published,
+      ...(Array.isArray(published.scopes_supported) && published.scopes_supported.length > 0
+        ? { requiredScopes: published.scopes_supported.filter((one): one is string => typeof one === 'string') }
         : {}),
       ...(said !== undefined ? { description: said } : {}),
-    } as OnWire<McpServerState>);
-    /*
-     * A server that is still waiting for a person's token is said so, whatever
-     * the CLI reports (#39198): the pipe's tools server answers `initialize` 200
-     * with no token, so it reads `connected` there while every call is a 401.
-     * The wait is the honest state, and publishing it is what makes a client's
-     * sign-in possible at all.
-     */
-    const state: OnWire<McpServerState> = published !== undefined
-      ? asked(published, expired?.has(name) === true ? 'expired' : 'required')
+    };
+    const state: OnWire<McpServerState> = expired && required !== undefined ? required
       : reported === 'connected' ? { kind: 'ready' }
       : reported === 'disabled' || reported === undefined ? { kind: 'stopped' }
         : reported === 'failed'
@@ -508,8 +499,8 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
             error: { errorType: 'mcpServerFailed', message: said ?? 'The server did not start.' },
           }
           : reported === 'needs-auth'
-            ? (published !== undefined
-              ? asked(published, 'required')
+            ? (required !== undefined
+              ? required
               : {
                 kind: 'error',
                 error: {
@@ -518,7 +509,11 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
                 },
               })
             : { kind: 'starting' };
-    out.push(mcpServerCustomization(uri, name, state, {
+    out.push({
+      type: 'mcpServer',
+      id: `${uri.replaceAll('#', '%23')}#mcp=${encodeURIComponent(name)}`,
+      name,
+      uri,
       /*
        * `enablement`, not `enabled`.
        *
@@ -535,7 +530,8 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
        * leaves the enabled intent where it was.
        */
       enablement: [{ kind: 'session', enabled: reported === 'disabled' ? stopRequested?.has(name) === true : reported !== 'failed' }],
-    }));
+      state,
+    });
   }
 
   return out;

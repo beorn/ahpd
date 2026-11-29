@@ -1,7 +1,7 @@
 
 {
   "name": "@ahpd/agent-claude",
-  "version": "0.15.0",
+  "version": "0.16.0-rc.2",
   "type": "module",
   "os": ["linux", "darwin"],
   "description": "Claude Code integration. Use your Claude subscription or API key from an ahpd plugin, or directly with @ahpd/sdk.",
@@ -56,7 +56,7 @@
   ],
   "engines": {
     "bun": ">=1.3.13",
-    "node": ">=24"
+    "node": ">=22"
   },
   "scripts": {
     "prepack": "tsc -p .",
@@ -68,7 +68,7 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@ahpd/sdk": ">=0.15.0 <0.16.0-0",
+    "@ahpd/sdk": ">=0.16.0-rc.2 <0.17.0-0",
     "@microsoft/agent-host-protocol": "^1.1.0"
   },
   "devDependencies": {

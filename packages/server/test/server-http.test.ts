@@ -24,6 +24,7 @@ import { apiOrigins } from '../src/commands/run.js';
 import { servedRegistry, type ServedFacts } from '../src/commands/served.js';
 import { apiHandler, withoutApi } from '../src/http.js';
 import { version } from '../src/version.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 const REPO = join(import.meta.dirname, '../../..');
 const MAIN = 'packages/server/src/main.ts';
@@ -91,7 +92,7 @@ afterEach(async () => {
       one.child.once('exit', () => { clearTimeout(timer); done(); });
     });
   }
-  rmSync(home, { recursive: true, force: true });
+  clearFolder(home);
 });
 
 /**
@@ -661,32 +662,6 @@ describe('a request signs in', () => {
   }, 30000);
 
   // The stand-in npm is a shell script, which Windows does not run.
-  it.skipIf(!posix)('refuses a served install that would grant more than its caller holds', async () => {
-    writeFileSync(usersFile, JSON.stringify({ roles: { installer: ['plugin:install'] }, users: [] }));
-    const directory = fileUsers({ path: usersFile });
-    await directory.add('ivy', ['installer']);
-    const ivy = await directory.mint('ivy');
-    const one = await daemon(
-      { httpApi: true,plugins: [BACKEND] },
-      ['--connection-token', 'root-secret', '--users', usersFile],
-      fakeNpm({ FAKE_NPM_GRANTS: '["probe:write"]' }),
-    );
-    const url = `http://127.0.0.1:${String(one.port)}/api/plugin/install`;
-    // `plugin:install` is permission to install code, not to give it a grant
-    // the caller does not hold: the grant is named and the file is not written.
-    const refused = await post(url, ivy, { name: ['left-pad'], grant: true });
-    expect(refused.status).toBe(400);
-    expect((await refused.json() as { message: string }).message).toContain('asks for probe:write, which this caller does not hold');
-    const named = (existsSync(config) ? (JSON.parse(readFileSync(config, 'utf8')) as { plugins?: unknown[] }).plugins : undefined) ?? [];
-    expect(named).not.toContain('left-pad');
-    // The deployment token holds every grant, so the same install is its to grant.
-    const asRoot = await post(url, 'root-secret', { name: ['left-pad'], grant: true });
-    expect(asRoot.status).toBe(200);
-    expect((JSON.parse(readFileSync(config, 'utf8')) as { plugins: unknown[] }).plugins)
-      .toContainEqual({ source: 'left-pad', grants: ['probe:write'] });
-  }, 30000);
-
-  // The stand-in npm is a shell script, which Windows does not run.
   it.skipIf(!posix)('runs npm for an install an admin asks for, and names the package', async () => {
     const directory = fileUsers({ path: usersFile });
     await directory.add('root', ['admin']);
@@ -694,16 +669,17 @@ describe('a request signs in', () => {
     const one = await daemon(
       { httpApi: true,plugins: [BACKEND] },
       ['--connection-token', 'root-secret', '--users', usersFile],
-      fakeNpm(),
+      fakeNpm({ FAKE_NPM_AHPD: JSON.stringify({ entry: './index.mjs', grants: ['session:read'] }) }),
     );
     const answered = await post(`http://127.0.0.1:${String(one.port)}/api/plugin/install`, admin, { name: ['left-pad'] });
     expect(answered.status).toBe(200);
     // The row the file now names, and what the command answered about it: the
-    // package, and the grants its manifest asked for and nobody consented to.
+    // package, and the grants its manifest asked for. A served install has
+    // nobody to ask, so the entry holds none of them.
     expect((JSON.parse(readFileSync(config, 'utf8')) as { plugins: unknown[] }).plugins).toContain('left-pad');
     expect(await answered.json()).toEqual({
       plugins: ['left-pad'],
-      grants: { asked: {}, declaredCallerGrants: {}, consented: false, granted: false },
+      grants: { asked: { 'left-pad': ['session:read'] }, declaredCallerGrants: {}, consented: false, granted: false },
     });
   }, 30000);
 

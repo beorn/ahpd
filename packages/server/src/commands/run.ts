@@ -502,9 +502,19 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * `listen` as its request handler and a port of its own has to be bound
    * before the announcement names it.
    */
-  for (const key of ['httpApi', 'modelApi'] as const) {
-    if (options[key] !== undefined && options.stdio) {
-      stop(`${key} needs a listening port, and --stdio serves one connection on this process's own pipes.`);
+  /*
+   * A host on `--stdio` has no port, so it leaves out the keys that open one.
+   *
+   * They come from the configuration file only, and a box's host started by
+   * another host reads the box's own file, which may serve the box's own
+   * daemon. So the host starts without them, and says so once for each.
+   */
+  if (options.stdio) {
+    for (const key of ['httpApi', 'modelApi', 'routes'] as const) {
+      if (options[key] === undefined) continue;
+      stamp(`${key} is left out: --stdio serves one connection on this process's own pipes, and no port.`);
+      const { [key]: _left, ...rest } = options;
+      options = rest;
     }
   }
   /*
@@ -518,9 +528,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     if (options[key] !== undefined && token === undefined && users === undefined) {
       stop(`${key} needs a credential: pass --connection-token, --connection-token-file or --users.`);
     }
-  }
-  if (options.routes !== undefined && options.stdio) {
-    stop('routes needs a listening port, and --stdio serves one connection on this process\'s own pipes.');
   }
   const ownPort = options.httpApi?.port;
   /** The port of the routes' own listener, when `routes.port` gives them one. */
@@ -743,6 +750,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     origin: () => (options.stdio || boundPort === 0 ? undefined : `http://${urlHost(boundHost)}:${boundPort}`),
     name: 'ahpd',
     version: version(),
+    // A host tool's call has the bound a client's has, the server's ten minutes unless the operator said.
+    ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
+    onProblem: (message) => { stamp(message, 'warn'); },
   });
   /*
    * The model API, under `/v1` and at the root paths, only while `modelApi` is
@@ -792,6 +802,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     tools: (caller) => host.sessionlessTools(caller),
     otherwise: api,
     version: version(),
+    ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
+    onProblem: (message) => { stamp(message, 'warn'); },
   });
   /*
    * What one listener serves over HTTP: the model API when it is there, in
@@ -1200,6 +1212,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     check: (value, schema, label) => { check(value, schema as JsonSchema, label); },
     refold: (agents) => refoldAgents(agents),
     endSessionsOf: (id) => host.endSessionsOf(id),
+    // What a disable does to the agent's running sessions, by `agentOffSessions`.
+    turnedOff: (id) => host.agentTurnedOff(id),
+    // And an agent on again keeps awake the sessions a disable left to sleep.
+    turnedOn: (id) => host.agentTurnedOn(id),
     holderOf: agentHolder,
     // What a field marked `x-ahpd-connector` is checked against at a put.
     connectors: () => connectorLists.refs(),
@@ -1529,6 +1545,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * session without a restart.
      */
     get mcpServers() { return mcpServers; },
+    // Which of those an agent record's sessions are offered, where it names
+    // them, read as each session starts.
+    agentMcpServers: (id) => agentLists.mcpServersOf(id),
     /*
      * Where a plugin a client announces is copied, so a backend can open it.
      *
@@ -1574,6 +1593,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     agentOrchestrationLimitsScope: options.agentOrchestrationLimitsScope,
     archiveDirtyWorktree: options.archiveDirtyWorktree,
     pullRequestLookup: options.pullRequestLookup,
+    silentClients: options.silentClients,
+    agentOffSessions: options.agentOffSessions,
     // What a session on a joined node does when that node's join restarts.
     nodeRestart: options.nodeRestart,
     /*

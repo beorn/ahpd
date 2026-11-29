@@ -19,6 +19,7 @@ import type { HostOptions, HostTool } from '../../sdk/src/types/host.js';
 import type { MachineNeed } from '../../sdk/src/types/machine.js';
 import type { Vault } from '../../sdk/src/types/vault.js';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -45,9 +46,9 @@ afterEach(async () => {
   // folder goes: a load on its own has already read what is out there.
   vi.useRealTimers();
   await closeAll();
-  if (loose !== undefined) rmSync(loose, { recursive: true, force: true });
+  if (loose !== undefined) clearFolder(loose);
   loose = undefined;
-  if (home !== undefined) rmSync(home, { recursive: true, force: true });
+  if (home !== undefined) clearFolder(home);
   home = undefined;
 });
 
@@ -172,9 +173,10 @@ it('turns resolved needs into flags, a copy, a label and a same-path folder', as
 
   // A copy-in needs the container to exist and not be running, so the machine
   // is created, then copied into, then started. The inspect and the list before
-  // them are the create's own checks.
-  expect(held.calls.slice(-3).map((one) => one[0])).toEqual(['create', 'cp', 'start']);
-  expect(held.calls.slice(-2)[0]).toEqual(['cp', cli, 'box:/usr/local/bin/claude']);
+  // them are the create's own checks, and the inspect after them reads the
+  // machine back before the create answers.
+  expect(held.calls.slice(-4).map((one) => one[0])).toEqual(['create', 'cp', 'start', 'inspect']);
+  expect(held.calls.slice(-3)[0]).toEqual(['cp', cli, 'box:/usr/local/bin/claude']);
 
   // The port reads the same label back, which is what the host checks a
   // session against before it lets one enter.

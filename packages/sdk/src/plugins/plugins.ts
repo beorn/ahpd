@@ -25,7 +25,7 @@ import type { SessionStore } from '../types/sessions.js';
 import { servedList } from '../lists/channel.js';
 import { PROCESS_STOP, PROCESSES_SCHEME, servedProcesses } from '../lists/processes.js';
 import type { ServedTunnelKind } from '../types/tunnels.js';
-import type { ServedList, ServedListKind } from '../types/lists.js';
+import type { ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
 import type { Usage } from '../types/usage.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { Vault } from '../types/vault.js';
@@ -40,7 +40,7 @@ import { isRecordPath, isRecordSlug, RECORD_PATH, RECORD_SLUG } from '../resourc
 import type { Pair } from '../utils/pair.js';
 import { reason } from '../utils/values.js';
 import { readSecret } from '../access/vault.js';
-import { checkAdapter, checkAgent, checkEngine, checkChannel, checkChatRequest, checkGrants, checkMethod, checkPort, checkResourceProvider, checkRoute, checkScheme, checkSessionRequest, checkTool, listedOperations, checkTriggerType, checkTunnelKind, checkList, checkListKind, declared, miss, reservedName, type CheckedSchema } from './validate.js';
+import { checkAdapter, checkAgent, checkEngine, checkChannel, checkChatRequest, checkGrants, checkMethod, checkPort, checkResourceProvider, checkRoute, checkScheme, checkSessionRequest, checkTool, listedOperations, checkTriggerType, checkTunnelKind, checkList, checkListKind, checkListOperation, declared, miss, reservedName, type CheckedSchema } from './validate.js';
 import { checkView, VIEW_SURFACES } from './view.js';
 import { gapLine, schemaGaps } from './schemagaps.js';
 
@@ -782,6 +782,8 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
     return at < 0 ? -1 : at;
   };
   const lists: Record<string, ServedList> = { ...base.lists };
+  /** The closers of lists that hold runtime kinds. */
+  const listClosers: { by: string; close: () => Promise<void> }[] = [];
   for (const contribution of contributions) {
     for (const [name, declaration] of Object.entries(contribution.lists ?? {})) {
       const held = lists[name];
@@ -839,7 +841,56 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
         problems.push(`plugin ${kind.by} adds kind ${kind.name} to list ${list.name}, which plugin ${held.by} already added; the first stays`);
         continue;
       }
+      // The plugin's catalogs go with the kind, as a tunnel kind's do, for its words.
+      if (contribution.i18n !== undefined) kind.catalogs = contribution.i18n;
       list.kinds[kind.name] = kind;
+    }
+  }
+  /*
+   * The operations plugins add onto lists. One onto kinds lands on each named
+   * kind under `<kind>/<id>`; an id the kind already has, or one the host
+   * serves for every kind, is reported and that kind left out. A kind not
+   * loaded yet is skipped, and the operation lands on it at a later fold. One
+   * onto the list is `<plugin>/<id>`, and a plugin name that is a kind of the
+   * list is reported, because the two would share their ids.
+   */
+  for (const contribution of contributions) {
+    for (const added of Object.values(contribution.listOperations ?? {})) {
+      // The plugin's catalogs go with the operation, as a kind's do, for its words.
+      if (contribution.i18n !== undefined) added.catalogs = contribution.i18n;
+      const list = listOn.get(added.channel);
+      if (list === undefined) {
+        problems.push(`plugin ${added.by} adds operation ${added.operation.id} to ${added.channel}, which no plugin declared as a list; it is left out`);
+        continue;
+      }
+      if (added.kinds === undefined) {
+        if (list.kinds[added.owner] !== undefined) {
+          problems.push(`plugin ${added.by} adds operation ${added.owner}/${added.operation.id} to list ${list.name}, which has a kind called ${added.owner}; it is left out`);
+          continue;
+        }
+        (list.operations ??= []).push(added);
+        continue;
+      }
+      const onto: string[] = [];
+      for (const name of added.kinds) {
+        const kind = list.kinds[name];
+        if (kind === undefined) continue;
+        if (['create', 'update', 'remove', 'start', 'stop'].includes(added.operation.id) || (kind.operations ?? []).some((one) => one.id === added.operation.id)) {
+          problems.push(`plugin ${added.by} adds operation ${name}/${added.operation.id}, which kind ${name} of plugin ${kind.by} already has; the kind's own stays`);
+          continue;
+        }
+        if ((list.operations ?? []).some((one) => one.onto?.includes(name) && one.operation.id === added.operation.id)) {
+          problems.push(`plugin ${added.by} adds operation ${name}/${added.operation.id}, which another plugin already added; the first stays`);
+          continue;
+        }
+        onto.push(name);
+      }
+      if (added.processes !== undefined && list.kinds[added.owner] !== undefined) {
+        problems.push(`plugin ${added.by} adds operation ${added.operation.id} with processes to list ${list.name}, which has a kind called ${added.owner}; it is left out`);
+        continue;
+      }
+      added.onto = onto;
+      (list.operations ??= []).push(added);
     }
   }
   /*
@@ -854,7 +905,9 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
       delete lists[name];
       continue;
     }
-    const { served, provider } = servedList(base, list, undefined, servedProcesses(base));
+    const { served, provider, close } = servedList(base, list, undefined, servedProcesses(base));
+    // A runtime row the host started does not outlive the host.
+    if (Object.values(list.kinds).some((kind) => kind.class === 'runtime')) listClosers.push({ by: list.by, close });
     channels[list.channel] = served;
     schemes.set(name, list.by);
     resourceProviders[name] = provider as Schemes[string];
@@ -876,7 +929,8 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
    * of processes, its stop command and the grants they name. A plugin that
    * took the scheme or the command first keeps it, and is reported.
    */
-  if (Object.values(lists).some((list) => Object.values(list.kinds).some((kind) => kind.processes !== undefined))) {
+  if (Object.values(lists).some((list) => Object.values(list.kinds).some((kind) => kind.processes !== undefined)
+    || (list.operations ?? []).some((one) => one.processes !== undefined))) {
     const processes = servedProcesses(base);
     processes.update(lists);
     const heldChannel = channels[PROCESSES_SCHEME];
@@ -1130,6 +1184,7 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
    */
   const closers = [
     ...(base.closers ?? []),
+    ...listClosers,
     ...contributions.flatMap((contribution) => contribution.closers.map((close) => ({ by: contribution.by, close }))),
   ];
   if (closers.length > 0) options.closers = closers;
@@ -2416,6 +2471,33 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
      * reaches whichever list channel a host built over it, and one made before
      * any host did is told rather than dropped, as a channel's publish is.
      */
+    registerOperation(added) {
+      open();
+      const { channel, id, checked } = checkListOperation(added, by);
+      declared(by, options.contracts, 'operations', id);
+      const held = contribution.listOperations ??= {};
+      const key = `${channel} ${id}`;
+      if (held[key] !== undefined) {
+        throw new Error(miss(by, 'registerOperation', id, `an id no other operation of this plugin on ${channel} uses`));
+      }
+      reportGaps(checked);
+      const served: ServedListOperation = {
+        ...added,
+        channel,
+        by,
+        owner: by.slice(by.lastIndexOf('/') + 1),
+        problem: (line) => { options.alert?.({ level: 'warning', text: line }); },
+      };
+      held[key] = served;
+      return {
+        processChanged: (process) => {
+          if (typeof process !== 'string' || process === '') throw new Error(miss(by, 'processChanged', 'the id', 'a process id'));
+          const changed = served.processChanged;
+          if (changed === undefined) throw new Error(miss(by, 'processChanged', process, 'said once a host is built over this plugin'));
+          changed(process);
+        },
+      };
+    },
     registerKind(kind) {
       open();
       const { channel, name: named, checked } = checkListKind(kind, by);
@@ -2444,6 +2526,20 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
             throw new Error(miss(by, 'processChanged', id, 'said once a host is built over this plugin'));
           }
           changed(id);
+        },
+        addInstance: (instance) => {
+          const id = instance?.id;
+          if (typeof id !== 'string' || id === '' || id.includes('/')) throw new Error(miss(by, 'addInstance', 'the id', 'a non-empty id with no slash'));
+          if (typeof instance.title !== 'string') throw new Error(miss(by, 'addInstance', 'the title', 'a string'));
+          if (instance.owner !== undefined && !/^(?:host|team:[^/]+|user:[^/]+)$/u.test(instance.owner)) {
+            throw new Error(miss(by, 'addInstance', 'the owner', 'host, team:<team> or user:<id>, or nothing'));
+          }
+          if (served.acceptsInstances === false) throw new Error(miss(by, 'addInstance', id, `a list with instances, and ${channel} has none`));
+          (served.instances ??= new Map()).set(id, { id, title: instance.title, ...(instance.owner === undefined ? {} : { owner: instance.owner }) });
+          served.instancesChanged?.(id, true);
+        },
+        removeInstance: (id) => {
+          if (served.instances?.delete(id) === true) served.instancesChanged?.(id, false);
         },
       };
     },

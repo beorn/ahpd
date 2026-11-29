@@ -35,6 +35,7 @@ ahpd restart
 | --- | --- |
 | `ahpd plugin install <source>` | Install and add to `plugins` |
 | `ahpd plugin install <name> --no-enable` | Install only |
+| `ahpd plugin install <name> --grant` | Install, and write the grants its manifest asks for into its entry without asking |
 | `ahpd plugin remove <name>` | Remove from `plugins` and uninstall |
 | `ahpd plugin remove <name> --keep` | Remove from `plugins` only |
 | `ahpd plugin enable <name>` | Turn on |

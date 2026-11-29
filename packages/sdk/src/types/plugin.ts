@@ -28,7 +28,7 @@ import type { MachineNeed } from './machine.js';
 import type { CollectionOptions, RecordCollection } from './records.js';
 import type { ResourceProvider } from './resources.js';
 import type { TunnelKind, ServedTunnelKind } from './tunnels.js';
-import type { ListDeclaration, ListKind, ListKindHandle, ServedListDeclaration, ServedListKind } from './lists.js';
+import type { ListDeclaration, ListKind, ListKindHandle, ListOperation, ListOperationHandle, ServedListDeclaration, ServedListKind, ServedListOperation } from './lists.js';
 import type { Owner, UsageEntry } from './usage.js';
 import type { Grant, Principal } from './users.js';
 import type { SecretWork } from './vault.js';
@@ -367,7 +367,9 @@ export interface PluginChannel {
    * each kind's title, description, schema and every operation in full. A
    * channel that holds no kinds leaves it out.
    */
-  kinds?(): Record<string, unknown>;
+  kinds?(locale?: string): Record<string, unknown>;
+  /** The operations on the channel as a whole that no kind holds, each in full, read when the host advertises it. */
+  listOperations?(locale?: string): unknown[];
   /**
    * The operations this channel offers to `x-ahpd/invokeOperation`, which
    * serves them at `<scheme>://` beside the daemon's own channels. Only that
@@ -1744,6 +1746,13 @@ export interface PluginHost extends PluginContext {
    */
   registerKind(kind: ListKind): ListKindHandle;
   /**
+   * Add an operation onto kinds of a list that other plugins registered, or
+   * onto the list as a whole. It reaches every row of those kinds, and its
+   * `offered` may narrow it. A long one answers with a process this plugin
+   * keeps.
+   */
+  registerOperation(operation: ListOperation): ListOperationHandle;
+  /**
    * Subscribe to one of the host's own moments.
    *
    * The one method not named `register*`, because it contributes nothing to
@@ -1767,7 +1776,7 @@ export interface PluginLink {
  *
  * A key is the plural of the register method of that kind - `agents`, `tools`,
  * `channels`, `methods`, `routes`, `triggerTypes`, `adapters`, `engines`,
- * `tunnelKinds`, `lists`, `kinds` - and its entries are the names the method may be called with.
+ * `tunnelKinds`, `lists`, `kinds`, `operations` - and its entries are the names the method may be called with.
  * `ports` holds the singleton ports a plugin sets, such as `vault`. A
  * registration its contracts do not list is refused.
  */
@@ -1835,6 +1844,28 @@ export interface PluginManifest {
   links?: PluginLink[];
   /** The names each kind of registration may use. */
   contracts?: PluginContracts;
+  /**
+   * The grants the plugin's channels, methods and tunnel kinds require of a
+   * caller, as `<subject>:<operation>`.
+   *
+   * The set its surface introduces, said up front so a host lists it for the
+   * role editor before a caller is refused, and so a person reads what a plugin
+   * asks of roles before it is installed. The loader advertises each one in
+   * `ahpd.grants`, the catalogue a role editor draws.
+   *
+   * A manifest that carries the field is held to it: a registration asking for
+   * a grant the list does not name is refused at load
+   * (`PLUGIN_GRANTS_UNDECLARED`), so the list cannot under-declare the surface.
+   * A manifest with no field at all still loads, and one line names every grant
+   * its registrations need, so its author can add the list. Names one subject
+   * and one operation each; a wildcard is refused. A grant no registration here
+   * asks a caller for is reported and not advertised: the catalogue is drawn
+   * from what the plugin registers, so the list is not a way to widen another
+   * plugin's entry.
+   *
+   * Not the manifest's `grants`, which is what the plugin's own connection
+   * needs, and not the root's `ahpd.grants`, which is the catalogue itself.
+   */
   /**
    * What the plugin's own connection needs, as `<subject>:<operation>`.
    *
@@ -2044,6 +2075,8 @@ export interface Contribution {
   lists?: Record<string, ServedListDeclaration>;
   /** The kinds this plugin added to lists, keyed by `<channel> <name>`. Absent when it added none. */
   kinds?: Record<string, ServedListKind>;
+  /** The operations this plugin added onto lists, keyed by `<channel> <id>`. Absent when it added none. */
+  listOperations?: Record<string, ServedListOperation>;
   /** The commands this plugin serves, keyed by name. */
   methods: Record<string, ServedMethod>;
   /**

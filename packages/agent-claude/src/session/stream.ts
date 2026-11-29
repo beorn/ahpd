@@ -586,6 +586,12 @@ export function createStream(ctx: SessionContext): Stream {
       if (scope.failed !== true) scope.waiting.push(() => { results(message, parent, structured); });
       return;
     }
+    /*
+     * Whether a call of an MCP server failed in this message. The CLI moves a
+     * server whose token it refused to `needs-auth` itself, and says nothing
+     * of it, so the servers' status is read again once after such a result.
+     */
+    let refused = false;
     for (const raw of list(message.content)) {
       const block = bag(raw);
       if (str(block.type) !== 'tool_result') continue;
@@ -608,6 +614,7 @@ export function createStream(ctx: SessionContext): Stream {
        */
       const ok = block.is_error !== true;
       const text = resultText(block.content);
+      if (!ok && ctx.onServer.has(id)) refused = true;
       // Finished, so it is no longer waiting on anything - including a
       // sign-in nobody ever did.
       ctx.onServer.delete(id);
@@ -779,6 +786,7 @@ export function createStream(ctx: SessionContext): Stream {
       });
       settleSpawn(id);
     }
+    if (refused) void ctx.refreshMcp();
   };
 
   const editsStopped = (): void => {

@@ -10,6 +10,7 @@ import { approvalSetting, filePersonRules, personOf } from '../access/personrule
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import { readAgentPermissionResponseMeta } from '../vscode/agentpermissionresponsemeta.js';
 import { filterChatConfigValues, validateChatConfigWrite } from './chatconfig.js';
+import { heldToGrants } from './gate.js';
 import type { ConfigSchema } from './chatconfig.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
@@ -17,8 +18,6 @@ import type { Session } from '../types/session.js';
 import type { ClientCallAnswer } from '../tools/clientcalls.js';
 import type { Origin } from './state.js';
 import type { ConnectionContext, HostContext } from './context.js';
-import { refusalsOf } from './refusals.js';
-import { heldToGrants } from './gate.js';
 
 /**
  * Set or clear one of a session's own two bits, and say so.
@@ -55,52 +54,49 @@ export function sessionFlag(
 ): boolean {
   const before = ctx.kept.flags(idOf(uri));
   const after = on ? before | bit : before & ~bit;
-  const moved = after !== before;
-  if (moved) {
-    ctx.kept.setFlags(idOf(uri), after);
-    ctx.keepName(idOf(uri));
-    // Every client watching, and the catalogue: a flag one client sets is a flag
-    // the others have to see, which is what having a host for this buys over
-    // each client keeping its own.
-    ctx.dispatch(uri, action, origin);
-    ctx.markSummaryDirty(uri);
-    // Whether its chats may move, which an archived session's may not.
-    if (bit === Status.IsArchived) for (const chat of ctx.sessions.get(uri)?.chats.keys() ?? []) ctx.updateChatMovability(chat);
+  /*
+   * An archive offered again asks for the sleep again, as a sleep refused the
+   * first time, while a client watched, may be granted now. Nothing moved, so
+   * nobody is told.
+   */
+  if (after === before) {
+    if (bit === Status.IsArchived && on) archivedSleep(ctx, uri);
+    return false;
   }
+  ctx.kept.setFlags(idOf(uri), after);
+  ctx.keepName(idOf(uri));
+  // Every client watching, and the catalogue: a flag one client sets is a flag
+  // the others have to see, which is what having a host for this buys over
+  // each client keeping its own.
+  ctx.dispatch(uri, action, origin);
+  ctx.markSummaryDirty(uri);
+  // Whether its chats may move, which an archived session's may not.
+  if (bit === Status.IsArchived) for (const chat of ctx.sessions.get(uri)?.chats.keys() ?? []) ctx.updateChatMovability(chat);
   // Archived: asleep, or its tree given back where it is asleep already, and
   // let go by the residency where nothing holds it.
   // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L1457-L1464
-  if (bit === Status.IsArchived && on) {
-    // A stop says so on its own archive offer (#37426): the session is
-    // archived because the seat is being stopped, and a chat that never spoke
-    // has nothing to resume by, so that stop alone may sleep it. The flag is
-    // read here and passed to this one sleep; no other bit is written.
-    //
-    // Every offer asks, not only the one that moved the bit (@cto 2026-11-21,
-    // #37426): the host sleeps only a session no client watches, so a refusal is
-    // about the watchers of that moment and never a mark on the session. The
-    // bit's own latch above is about not waking clients for a message that moved
-    // nothing, and it stays where it is.
-    const stopping = action.stopping === true;
-    queueMicrotask(() => {
-      // A sleep that throws is a line of its own (#37577, @cto 2026-11-21): the
-      // refusal path names the watchers that held the sleep off, so a failure
-      // swallowed here would read as that same refusal, and the stop would end
-      // in its window with nothing in the log saying why.
-      void ctx.sleep(uri, stopping).catch((error: unknown) => {
-        const why = error instanceof Error ? error.message : String(error);
-        ctx.log.warn(`${uri}: the sleep this ${stopping ? 'stop' : 'archive'} asked for failed: ${why}`);
-      });
-      ctx.reconcile();
-    });
-  }
+  if (bit === Status.IsArchived && on) archivedSleep(ctx, uri);
   // Unarchived: the tree back before anything wakes the session into it, and
   // the session is no longer one the host archived.
-  if (bit === Status.IsArchived && !on && moved) {
+  if (bit === Status.IsArchived && !on) {
     ctx.kept.setAutoArchivedAt?.(idOf(uri), undefined);
     void ctx.restoreSessionWorktree(uri);
   }
-  return moved;
+  return true;
+}
+
+/**
+ * The sleep an archive asks for, once the action that archived the session is
+ * out, and the residency reconciled. A sleep refused is said by `sleep`, and
+ * one that fails is said here.
+ */
+function archivedSleep(ctx: HostContext, uri: string): void {
+  queueMicrotask(() => {
+    void ctx.sleep(uri, 'archive').catch((error: unknown) => {
+      ctx.log.warn(`${uri} did not sleep for its archive: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    ctx.reconcile();
+  });
 }
 
 /**
@@ -2284,7 +2280,6 @@ export function chatAction(
         break;
       }
       if (allowsAll && heldToGrants(connection, ctx.options.users !== undefined) && connection.principal?.can('session:configure') !== true) {
-        refusalsOf(ctx.log).refused({ principal: connection.principal?.id ?? '-', method: String(action.type), needs: 'session:configure', conn: connection.clientId || '-' });
         no(`${connection.principal?.id ?? 'This connection'} may not session:configure here`);
         break;
       }
@@ -2344,7 +2339,6 @@ export function chatAction(
        * a person with `config:permissions` writes them; anyone else's host
        * grant is kept in this session, as one for the session.
        */
-      // A plugin peer is held to its grants even with no user directory (#38446).
       const writesHost = !heldToGrants(connection, ctx.options.users !== undefined)
         || connection.principal?.can('config:permissions') === true;
       if (grant.scope === 'host' && writesHost) {

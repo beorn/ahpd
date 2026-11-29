@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import { gitVolumeOf } from '../src/gitdir.js';
 import { dockerRuntime } from '../src/runtime.js';
 import { gitSync } from '../../../tools/git.ts';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -27,7 +28,7 @@ const IMAGE = 'debian:bookworm-slim';
 
 let loose: string | undefined;
 afterEach(() => {
-  if (loose !== undefined) rmSync(loose, { recursive: true, force: true });
+  if (loose !== undefined) clearFolder(loose);
   loose = undefined;
 });
 
@@ -95,6 +96,23 @@ it('leaves no container when Docker refuses the run, and throws what Docker said
   // The volume was never made, so removing it fails, and that failure is said
   // rather than thrown: the caller is answered with the run's own error.
   expect(lines.filter((one) => one.includes(`the volume ${gitVolumeOf('one')} was not removed`))).toHaveLength(1);
+});
+
+/*
+ * A run Docker refuses because the name is taken made nothing, and the
+ * container of that name is another create's machine: it stays.
+ */
+it('leaves the machine that has the name when Docker refuses the run for it', async () => {
+  const dir = temp();
+  const path = state(dir, { machines: [{ name: 'one', image: IMAGE }] });
+  const docker = runtime(path);
+
+  await expect(docker.run({ name: 'one', image: IMAGE, label: LABEL }))
+    .rejects.toThrow('Conflict. The container name "/one" is already in use');
+
+  const after = held(path);
+  expect(after.machines.map((one) => one.name)).toEqual(['one']);
+  expect(after.calls).not.toContainEqual(['rm', '-f', 'one']);
 });
 
 it('removes the container and its git volume when the seed fails, and throws the seed\'s error', async () => {

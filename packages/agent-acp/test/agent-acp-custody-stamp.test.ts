@@ -5,13 +5,14 @@
  * the child's end is recorded: a stop or a successor then waits for that end instead of reading "no child".
  */
 import { fileURLToPath } from 'node:url';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { Session } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { acpAgent } from '../src/index.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 const writes: { state: string; landed: boolean }[] = [];
 vi.mock('@bearly/durable-file', async (original) => {
@@ -62,5 +63,5 @@ it.skipIf(process.platform !== 'linux')('a failed running stamp keeps spawning a
     expect(record.child?.pid).toBeGreaterThan(1);
     expect(existsSync(`/proc/${String(record.child?.pid)}/status`) && !readFileSync(`/proc/${String(record.child?.pid)}/stat`, 'utf8').includes(') Z ')).toBe(false);
   }
-  finally { await session?.close(); rmSync(folder, { recursive: true, force: true }); }
+  finally { await session?.close(); clearFolder(folder); }
 });

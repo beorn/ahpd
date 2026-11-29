@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { servicesState } from '../src/channel.js';
 import { listServices, type ComposeMachine } from '../src/compose.js';
 import { SCHEDULED_FAILED_REF, watchAlerts } from '../src/watch.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * @dev/21's #39156 C handshake: the scheduled incident has to survive the AHP snapshot, not just the watcher. The ref
@@ -13,7 +14,7 @@ import { SCHEDULED_FAILED_REF, watchAlerts } from '../src/watch.js';
  */
 
 let dir: string;
-afterEach(() => { if (dir !== undefined) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { if (dir !== undefined) clearFolder(dir); });
 
 const SCHEDULED = `processes:
   nightly:

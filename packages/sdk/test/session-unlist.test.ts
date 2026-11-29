@@ -11,7 +11,8 @@
  */
 
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { clearFolder } from '../../../tools/holders.ts';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -24,7 +25,7 @@ import type { SessionStore } from '../src/types/sessions.js';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'ahpd-unlist-')); });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { clearFolder(dir); });
 
 const peer = (): Peer & { notes: { method: string; params: unknown }[] } => {
   const notes: { method: string; params: unknown }[] = [];

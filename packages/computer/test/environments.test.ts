@@ -1,15 +1,17 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { devContainer } from '../src/devcontainer.js';
 import { ENVIRONMENT_OWNER_LABEL, devContainerId, environmentIdLabels, prepareEnvironment, removeEnvironment, stateVolumeName } from '../src/environments.js';
+import { testRunFlags, testRunLabels } from '../src/testrun.js';
 import { closeAll, keepingPort } from './support/closing.js';
 import type { ContainerConnectResult, ContainerSink } from '../../sdk/src/types/containers.js';
 import type { EnvironmentCommand, EnvironmentCommandResult, EnvironmentCommands } from '../src/environments.js';
 import { PROCESS_CASE_MS, WAIT_MS } from '../../../tools/wait.ts';
 import { posix } from '../../../tools/posix.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -33,7 +35,7 @@ let root: string;
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'ahpd-environments-')); });
 afterEach(async () => {
   await closeAll();
-  rmSync(root, { recursive: true, force: true });
+  clearFolder(root);
 });
 
 const answer = (stdout = ''): EnvironmentCommandResult => ({ code: 0, stdout, stderr: '' });
@@ -125,8 +127,9 @@ it('makes the first free volume, a folder in it, and a configuration for the ima
     volumeName: 'ubuntu',
     idLabels: environmentIdLabels('ubuntu'),
   });
+  // With the test run's label, which every volume and container made in a run carries.
   expect(commands.volumes.ubuntu).toEqual({
-    labels: { 'dev.container.volume': 'true', 'vscode.agents.environment': 'env-1' },
+    labels: { 'dev.container.volume': 'true', 'vscode.agents.environment': 'env-1', ...testRunLabels() },
     folders: [],
   });
   const config = JSON.parse(readFileSync(join(cache, 'devcontainer.json'), 'utf8')) as Record<string, unknown>;
@@ -135,6 +138,7 @@ it('makes the first free volume, a folder in it, and a configuration for the ima
     workspaceFolder: '/workspaces/ubuntu',
     workspaceMount: 'type=volume,source=ubuntu,target=/workspaces',
     updateRemoteUserUID: false,
+    runArgs: testRunFlags(),
   });
   // `0600` is a POSIX file mode. Windows keeps only a read-only flag.
   if (posix) expect(statSync(join(cache, 'devcontainer.json')).mode & 0o777).toBe(0o600);
@@ -258,6 +262,7 @@ it('writes the principal that made the volume, and refuses another on connect', 
     'dev.container.volume': 'true',
     'vscode.agents.environment': 'env-1',
     [ENVIRONMENT_OWNER_LABEL]: 'user:ana',
+    ...testRunLabels(),
   });
   await expect(prepareEnvironment({ environmentId: 'env-1', image: IMAGE, owner: 'user:beto' }, cache, commands))
     .rejects.toThrow("Dev Container environment 'env-1' was made by another user.");
@@ -338,6 +343,7 @@ it('relays a host inside a container made from the environment image', async () 
   expect(dockerHeld.volumes.ubuntu?.labels).toEqual({
     'dev.container.volume': 'true',
     'vscode.agents.environment': 'env-1',
+    ...testRunLabels(),
   });
   expect(dockerHeld.machines[0]?.labels).toMatchObject({
     'vsc.devcontainer.volume.name': 'ubuntu',

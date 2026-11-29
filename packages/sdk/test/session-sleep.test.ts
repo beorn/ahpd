@@ -16,14 +16,12 @@
  * the minute sweep by hand.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import { createHost } from '../src/host.js';
-import { sessionFlag } from '../src/host/chatactions.js';
-import { Status } from '../src/sessions/catalog.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { shellTerminals } from '../src/machines/terminals.js';
 import { echo } from '../../../examples/echo/agent.js';
@@ -34,21 +32,11 @@ import type { Session } from '../src/types/session.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Terminal } from '../src/types/terminals.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 let made: string[] = [];
-/** The host log the flag tests hand `sessionFlag`: every level lands in one list. */
-const logger = (lines: string[]) => {
-  const log = (line: string): void => { lines.push(line); };
-  return Object.assign(log, {
-    trace: log,
-    debug: log,
-    info: log,
-    warn: log,
-    error: log,
-  });
-};
 afterEach(() => {
-  for (const dir of made) rmSync(dir, { recursive: true, force: true });
+  for (const dir of made) clearFolder(dir);
   made = [];
 });
 
@@ -165,19 +153,23 @@ const clock = () => {
   };
 };
 
-type Options = Partial<Pick<HostOptions, 'sleepAfterMinutes' | 'sessionResidencyLimit' | 'terminals'>>;
+type Options = Partial<Pick<HostOptions, 'sleepAfterMinutes' | 'sessionResidencyLimit' | 'terminals' | 'onEvent' | 'agentOffSessions'>> & {
+  /** Agents served beside `echo`. */
+  also?: Agent[];
+};
 
 /** One host and one client watching the root. */
 async function serving(knobs: Knobs, options: Options = {}) {
   const dir = temp();
   const time = clock();
+  const { also = [], ...rest } = options;
   const host = createHost({
     path: dir,
-    agents: [wrapped(dir, knobs)],
+    agents: [wrapped(dir, knobs), ...also],
     sessions: memorySessions(),
     now: time.now,
     timer: time.timer,
-    ...options,
+    ...rest,
   });
   const client = host.accept(peer());
   await client.handle({
@@ -185,12 +177,12 @@ async function serving(knobs: Knobs, options: Options = {}) {
     params: { clientId: 'window', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] },
   });
 
-  /** A session, with one finished turn unless `spoke` is false, and the channels it is read on. */
-  const open = async (name: string, spoke = true) => {
+  /** A session on `provider` with one finished turn, and the channels it is read on. */
+  const open = async (name: string, provider = 'echo') => {
     const channel = `ahp-session:/${name}`;
     /** The session's own name, which the catalogue lists it by. */
     const resource = `ahp-session:/${name}`;
-    await client.handle({ method: 'createSession', params: { channel, provider: 'echo' } });
+    await client.handle({ method: 'createSession', params: { channel, provider } });
     const opened = await client.handle({ method: 'subscribe', params: { channel } }) as {
       snapshot: { state: { defaultChat: string } };
     };
@@ -204,7 +196,7 @@ async function serving(knobs: Knobs, options: Options = {}) {
       });
       for (let i = 0; i < 200 && await turns(chatUri) === before; i++) await settle(1);
     };
-    if (spoke) await say('hello');
+    await say('hello');
     /** Stop watching the session and its chat, which leaves it free to sleep. */
     const leave = async (): Promise<void> => {
       await client.handle({ method: 'unsubscribe', params: { channel: chatUri } });
@@ -239,7 +231,21 @@ async function serving(knobs: Knobs, options: Options = {}) {
     return rows.items.map((one) => one.resource);
   };
 
-  return { host, client, time, open, turns, active, awake, listed, dir };
+  /** A session nothing was said in yet, which its client does not watch. */
+  const draft = async (name: string): Promise<string> => {
+    const channel = `ahp-session:/${name}`;
+    await client.handle({ method: 'createSession', params: { channel, provider: 'echo' } });
+    return channel;
+  };
+  /** An archive of a session, as a client offers it. */
+  const archive = async (channel: string, clientSeq: number): Promise<void> => {
+    await client.handle({
+      method: 'dispatchAction',
+      params: { channel, clientSeq, action: { type: 'session/isArchivedChanged', isArchived: true } },
+    });
+  };
+
+  return { host, client, time, open, draft, archive, active, awake, listed, dir };
 }
 
 it('sleeps a session quiet for longer than the timeout', async () => {
@@ -735,162 +741,55 @@ it('sleeps an archived session at once', async () => {
   expect(awake()).toBe(0);
 });
 
-/*
- * A session archived before its first turn has nothing to resume by, but it
- * also has nothing to keep. The archive action sleeps it; refusing there
- * leaves the agent running until its window expires and the window reaps it.
- */
 it('sleeps an archived session whose chat never spoke', async () => {
   const knobs: Knobs = { closes: [] };
-  const { client, open, turns, awake } = await serving(knobs);
-  const one = await open('one', false);
-  expect(await turns(one.chatUri)).toBe(0);
-  await one.leave();
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: one.channel, clientSeq: 1, action: { type: 'session/isArchivedChanged', isArchived: true } },
-  });
-  await until(() => knobs.closes.length > 0);
-  expect(awake()).toBe(0);
-});
-
-/*
- * #37426: the stop does not just archive. It first cancels the seat's turn on
- * one connection, drops that connection, and offers the archive on another,
- * while it watches the child go. A never-spoken seat must sleep under that
- * ordering too, or the window expires and the child is reaped with SIGTERM.
- */
-it('sleeps a never-spoken session when a stop cancels a turn and then archives', async () => {
-  const knobs: Knobs = { closes: [] };
-  const { client, open, turns, awake } = await serving(knobs);
-  const one = await open('one', false);
-  expect(await turns(one.chatUri)).toBe(0);
-  // The stop's first act: cancel the seat's turn on a watched chat.
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: one.chatUri, clientSeq: 1, action: { type: 'chat/turnCancelled' } },
-  });
-  await settle();
-  await one.leave();
-  // And then the archive that asks the host to sleep it.
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: one.channel, clientSeq: 2, action: { type: 'session/isArchivedChanged', isArchived: true } },
-  });
-  await until(() => knobs.closes.length > 0);
-  expect(awake()).toBe(0);
-});
-
-it('sleeps a never-spoken archived session whose chat is not resumable', async () => {
-  const knobs: Knobs = { closes: [], resumable: false };
-  const { client, open, turns, awake } = await serving(knobs);
-  const one = await open('one', false);
-  expect(await turns(one.chatUri)).toBe(0);
-  await one.leave();
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: one.channel, clientSeq: 1, action: { type: 'session/isArchivedChanged', isArchived: true, stopping: true } },
-  });
-  await until(() => knobs.closes.length > 0, 2000);
-  expect(awake()).toBe(0);
-});
-
-/*
- * The stopping flag belongs to that stop alone: an archive that is not a stop
- * still keeps a chat with nothing to resume by awake, as it did before.
- */
-it('keeps a never-spoken archived session awake when the archive is not a stop', async () => {
-  const knobs: Knobs = { closes: [], resumable: false };
-  const { client, open, awake } = await serving(knobs);
-  const one = await open('one', false);
-  await one.leave();
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: one.channel, clientSeq: 1, action: { type: 'session/isArchivedChanged', isArchived: true } },
-  });
-  await settle(16);
-  expect(knobs.closes.length).toBe(0);
+  const { draft, archive, awake } = await serving(knobs);
+  const channel = await draft('quiet');
   expect(awake()).toBe(1);
+  await archive(channel, 1);
+  await until(() => knobs.closes.length > 0);
+  expect(awake()).toBe(0);
+});
+
+it('keeps a session whose chat never spoke awake past the timeout', async () => {
+  const knobs: Knobs = { closes: [] };
+  const { time, draft, awake } = await serving(knobs);
+  await draft('quiet');
+  time.pass(31);
+  await settle();
+  time.pass(31);
+  await settle();
+  expect(awake()).toBe(1);
+  expect(knobs.closes).toEqual([]);
+});
+
+it('asks for the sleep again when an archive is offered again, and says why the first was refused', async () => {
+  const knobs: Knobs = { closes: [] };
+  const said: string[] = [];
+  const { client, draft, archive, awake } = await serving(knobs, { onEvent: (line) => { said.push(line); } });
+  const channel = await draft('quiet');
+  await client.handle({ method: 'subscribe', params: { channel } });
+  await archive(channel, 1);
+  await settle();
+  expect(knobs.closes).toEqual([]);
+  expect(said).toContain(`${channel} did not sleep for its archive: a client watches it`);
+
+  // Nothing said in it, so the residency does not count it and lets nothing go.
+  await client.handle({ method: 'unsubscribe', params: { channel } });
+  await settle();
+  expect(awake()).toBe(1);
+
+  // The flag is set already, and the offer asks for the sleep all the same.
+  await archive(channel, 2);
+  await until(() => knobs.closes.length > 0);
+  expect(awake()).toBe(0);
 });
 
 /*
- * #37426, @cto 2026-11-21: an archive offer is a sleep request every time it is
- * made, not only the once the bit moved. A client watching at the first
- * evaluation refuses it - the host sleeps only a session nobody watches - and
- * that refusal is about the watchers of that moment, never a mark on the
- * session, so the next offer of the same bit asks again and sleeps it. The
- * bit's own latch stays: a repeated offer still dispatches nothing, because a
- * client is not woken for a message that moved nothing.
+ * VS Code's host refuses an archive of a default chat without restoring the
+ * session it is in.
+ * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L12120-L12122
  */
-it('asks again after a refused archive offer, and only the move dispatches', async () => {
-  const sleeps: string[] = [];
-  const dispatched: string[] = [];
-  const uri = 'ahp-session:/one';
-  let flag = 0;
-  let watched = true;
-  const ctx = {
-    kept: {
-      flags: () => flag,
-      setFlags: (_id: string, value: number): void => { flag = value; },
-    },
-    keepName: (): void => {},
-    log: logger([]),
-    dispatch: (channel: string): void => { dispatched.push(channel); },
-    markSummaryDirty: (): void => {},
-    sessions: new Map(),
-    updateChatMovability: (): void => {},
-    sleep: (target: string): Promise<boolean> => { sleeps.push(target); return Promise.resolve(!watched); },
-    reconcile: (): void => {},
-  };
-  const offer = { type: 'session/isArchivedChanged', isArchived: true, stopping: true };
-  const current = async (): Promise<{ moved: boolean; sleeps: number }> => {
-    const moved = sessionFlag(ctx as never, uri, Status.IsArchived, true, offer);
-    await new Promise((r) => { setTimeout(r, 0); });
-    return { moved, sleeps: sleeps.length };
-  };
-  const refused = await current();
-  expect(refused).toEqual({ moved: true, sleeps: 1 });
-  watched = false;
-  const taken = await current();
-  expect(taken).toEqual({ moved: false, sleeps: 2 });
-  expect(dispatched).toEqual([uri]);
-  expect(flag & Status.IsArchived).not.toBe(0);
-});
-
-/*
- * #37577 (@cto 2026-11-21): a sleep that throws is a line naming the session and
- * the reason. The refusal path names the watchers that held the sleep off, and
- * a failure swallowed here would read as that same refusal while the stop went
- * on to end its child in the window.
- */
-it('names a failed sleep, and reconciles anyway', async () => {
-  const uri = 'ahp-session:/one';
-  let flag = 0;
-  const logged: string[] = [];
-  let reconciled = 0;
-  const ctx = {
-    kept: {
-      flags: () => flag,
-      setFlags: (_id: string, value: number): void => { flag = value; },
-    },
-    keepName: (): void => {},
-    log: logger(logged),
-    dispatch: (): void => {},
-    markSummaryDirty: (): void => {},
-    sessions: new Map(),
-    updateChatMovability: (): void => {},
-    sleep: () => Promise.reject(new Error('backend said no')),
-    reconcile: (): void => { reconciled += 1; },
-  };
-  sessionFlag(ctx as never, uri, Status.IsArchived, true, { type: 'session/isArchivedChanged', isArchived: true, stopping: true });
-  await new Promise((r) => { setTimeout(r, 0); });
-  expect(reconciled).toBe(1);
-  expect(logged.length).toBe(1);
-  expect(logged[0]).toContain(uri);
-  expect(logged[0]).toContain('stop');
-  expect(logged[0]).toContain('backend said no');
-});
-
 it('wakes nothing for an archive of a sleeping session\'s default chat, and archives nothing', async () => {
   const knobs: Knobs = { closes: [] };
   const { client, time, open, awake } = await serving(knobs);
@@ -985,33 +884,30 @@ it('lists a sleeping session in the catalogue, and counts it among no sessions r
 });
 
 /*
- * Turning an agent off stops its sessions, and never removes them: the row,
- * its chats and the backend id stay. A session with nothing in hand sleeps at
- * once, and one with a turn in flight finishes that turn and sleeps at its
- * end, so a record nobody serves is not left spending against it.
+ * Under `agentOffSessions: finish`, turning an agent off lets a running turn
+ * finish and then puts the session to sleep. A session with no running turn
+ * sleeps at once, as under `sleep`.
  */
-it('stops a quiet session at once when its agent is turned off', async () => {
+it('puts a quiet session to sleep at once when its agent is turned off, under agentOffSessions finish', async () => {
   const knobs: Knobs = { closes: [] };
-  const { host, open, awake } = await serving(knobs);
-  const one = await open('one');
-  await one.leave();
+  const { host, open, awake } = await serving(knobs, { agentOffSessions: 'finish' });
+  await open('one');
   expect(awake()).toBe(1);
 
-  await host.stopSessionsOf('echo');
+  // A client that watches it does not keep it awake.
+  await host.agentTurnedOff('echo');
   expect(knobs.closes).toEqual(['stopping']);
   expect(awake()).toBe(0);
 });
 
-it('stops a session whose agent was turned off when its turn ends, not before', async () => {
+it('puts a session to sleep when its turn ends, not before, when its agent is turned off under agentOffSessions finish', async () => {
   const knobs: Knobs = { closes: [] };
-  const { host, time, open, awake } = await serving(knobs);
-  const one = await open('one');
+  const { host, time, open, awake } = await serving(knobs, { agentOffSessions: 'finish' });
+  await open('one');
   // `SessionStatus` 8, in progress: a turn running.
   knobs.status = 8;
-  await one.leave();
 
-  // A turn in flight is finished, never cut: the stop waits for its end.
-  await host.stopSessionsOf('echo');
+  await host.agentTurnedOff('echo');
   expect(knobs.closes).toEqual([]);
   expect(awake()).toBe(1);
 
@@ -1022,16 +918,38 @@ it('stops a session whose agent was turned off when its turn ends, not before', 
   expect(awake()).toBe(0);
 });
 
-it('stops nothing when no session runs on the agent that was turned off', async () => {
+it('keeps a session of another agent awake when one agent is turned off, under agentOffSessions finish', async () => {
   const knobs: Knobs = { closes: [] };
-  const { host, open, awake } = await serving(knobs);
-  const one = await open('one');
-  await one.leave();
+  const theirs: Knobs = { closes: [] };
+  const { host, open } = await serving(knobs, { agentOffSessions: 'finish', also: [{ ...wrapped(temp(), theirs), provider: 'other' }] });
+  await open('one');
+  await open('two', 'other');
 
-  // The base agent is not the one that was turned off, so its session stays.
-  await host.stopSessionsOf('somebody-else');
+  await host.agentTurnedOff('echo');
+  expect(knobs.closes).toEqual(['stopping']);
+  expect(theirs.closes).toEqual([]);
+});
+
+it('keeps awake a session a person sends a message to after its agent is turned off, under agentOffSessions finish', async () => {
+  const knobs: Knobs = { closes: [] };
+  const { host, time, open, awake } = await serving(knobs, { agentOffSessions: 'finish' });
+  const one = await open('one');
+  await open('two');
+  knobs.status = 8;
+  await host.agentTurnedOff('echo');
   expect(knobs.closes).toEqual([]);
+
+  // A message to `one` wants it to go on, so only `two` sleeps once the turns end.
+  await one.say('still here');
+  delete knobs.status;
+  time.pass(0);
+  await until(() => knobs.closes.length > 0);
+  await settle();
+  expect(knobs.closes).toEqual(['stopping']);
   expect(awake()).toBe(1);
+  // And `one` is the one still awake: a message to it wakes nothing.
+  await one.say('and again');
+  expect(knobs.starts).toBe(2);
 });
 
 it('never sleeps with sleepAfterMinutes 0 and sessionResidencyLimit 0', async () => {

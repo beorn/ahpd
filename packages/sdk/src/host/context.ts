@@ -451,6 +451,18 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * session's branch. A daemon key that takes hold while the daemon runs.
    */
   pullRequestLookup: 'url' | 'branch';
+  /**
+   * What becomes of a client that stays silent after a ping: `close`, as VS
+   * Code's host does, or `keep`. A daemon key that takes hold while the daemon
+   * runs, read at each timeout.
+   */
+  silentClients: 'close' | 'keep';
+  /**
+   * What turning an agent off does to its running sessions: `sleep` them, or
+   * let them `finish`. A daemon key that takes hold while the daemon runs,
+   * read at each agent turned off.
+   */
+  agentOffSessions: 'sleep' | 'finish';
   /** Every tool the host was given, before the permission was applied. */
   contributed: readonly HostTool[];
   /**
@@ -505,6 +517,12 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * stop, its usage and its end are said with.
    */
   resumedTurns: Map<string, { duration: number; since: number; usage?: Record<string, unknown> }>;
+  /**
+   * The turn each chat's backend opened itself and still runs, by the chat's
+   * URI: work the agent started with no client's start, which a client's start
+   * ends first so it stays in the chat's history.
+   */
+  ownTurns: Map<string, string>;
   /**
    * The turns stopped on each chat whose state this host holds, by the chat's
    * URI: a turn's send asks it before each step of its preparation and before

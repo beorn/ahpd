@@ -1180,8 +1180,8 @@ export const checkList = (value: unknown, by: string): string => {
       throw new Error(miss(by, method, member, 'a string, or nothing'));
     }
   }
-  if (object.instances !== undefined && object.instances !== false) {
-    throw new Error(miss(by, method, 'instances', 'false or nothing: instances wait for a later step of lists, which builds them'));
+  if (object.instances !== undefined && typeof object.instances !== 'boolean') {
+    throw new Error(miss(by, method, 'instances', 'true, false or nothing'));
   }
   if (object.page !== undefined) {
     throw new Error(miss(by, method, 'page', 'nothing: paging waits for a later step of lists, which builds the merged cursor'));
@@ -1216,8 +1216,34 @@ export const checkList = (value: unknown, by: string): string => {
   return name;
 };
 
+/**
+ * Check one `registerOperation` value, and answer its channel, its id and its
+ * schemas' gaps. The operation is checked as a kind's own, and a long one
+ * needs `processes`.
+ */
+export const checkListOperation = (value: unknown, by: string): { channel: string; id: string; checked: CheckedSchema[] } => {
+  const method = 'registerOperation';
+  const object = asObject(value, by, method, 'operation');
+  stringy(object, 'channel', by, method);
+  const channel = checkScheme(object.channel, by, method).toLowerCase();
+  if (object.kinds !== undefined && (!Array.isArray(object.kinds) || object.kinds.length === 0 || object.kinds.some((one) => typeof one !== 'string' || one === ''))) {
+    throw new Error(miss(by, method, 'kinds', 'a list of kind names, or nothing for the list as a whole'));
+  }
+  if (typeof object.invoke !== 'function') throw new Error(miss(by, method, 'invoke', 'a function the host calls'));
+  const checked: CheckedSchema[] = [];
+  checkKindOperations([object.operation], LIST_KIND_OPERATIONS, `operation on ${channel}`, by, method, checked);
+  const operation = object.operation as Record<string, unknown>;
+  if (operation.long === true) {
+    const processes = object.processes === undefined ? undefined : asObject(object.processes, by, method, 'processes');
+    if (processes === undefined || typeof processes.list !== 'function' || typeof processes.read !== 'function') {
+      throw new Error(miss(by, method, 'processes', 'list and read, because a long operation answers with a process'));
+    }
+  }
+  return { channel, id: operation.id as string, checked };
+};
+
 /** The operations the host serves for every kind of a list, which a kind may not take for its own. */
-const LIST_KIND_OPERATIONS: readonly string[] = ['create', 'update', 'remove'];
+const LIST_KIND_OPERATIONS: readonly string[] = ['create', 'update', 'remove', 'start', 'stop'];
 
 /**
  * Check one `registerKind` value against `ListKind`, and answer its channel,
@@ -1239,8 +1265,14 @@ export const checkListKind = (value: unknown, by: string): { channel: string; na
       throw new Error(miss(by, method, member, 'a string, or nothing'));
     }
   }
-  if (object.class !== undefined && object.class !== 'data') {
-    throw new Error(miss(by, method, 'class', 'data or nothing: a runtime kind waits for a later step of lists, which builds its start and stop'));
+  if (object.class !== undefined && object.class !== 'data' && object.class !== 'runtime') {
+    throw new Error(miss(by, method, 'class', 'data, runtime or nothing'));
+  }
+  if (object.class === 'runtime') {
+    for (const member of ['start', 'stop']) {
+      if (typeof object[member] !== 'function') throw new Error(miss(by, method, member, 'a function the host calls, because the kind is runtime'));
+    }
+    if (object.processes === undefined) throw new Error(miss(by, method, 'processes', 'list and read, because a runtime kind runs each row as a process'));
   }
   if (!right(object.schema, 'object')) {
     throw new Error(miss(by, method, 'schema', 'an object, the JSON Schema a client draws the form from'));

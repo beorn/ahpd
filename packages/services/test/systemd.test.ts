@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DRIVER } from '../src/channel.js';
 import { putUnit, type SystemdMachine, type UnitRun } from '../src/systemd.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #38277, @cto row 9: the second services driver is systemd --user units, behind
@@ -45,7 +46,7 @@ beforeEach(() => {
     },
   };
 });
-afterEach(() => rmSync(configDir, { recursive: true, force: true }));
+afterEach(() => clearFolder(configDir));
 
 const logLines = (): Array<Record<string, unknown>> =>
   (files.get(machine.changeLog) ?? '').trim().split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Record<string, unknown>);

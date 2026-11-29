@@ -2461,7 +2461,9 @@ it('draws a long tool title as one short line, and keeps the whole of it in the 
     sessionUpdate: 'tool_call', toolCallId: 'c1', title: command, name: 'exec_command', kind: 'execute', status: 'in_progress',
     rawInput: { command },
   } as unknown as SessionUpdate, 1_000);
-  const gloss = `${command.slice(0, 80)}…`;
+  // ROW_GLOSS_MAX counts the ellipsis, so a capped label is eighty characters
+  // with the cut text at seventy-nine.
+  const gloss = `${command.slice(0, 79)}…`;
   const start = sent.find((one) => one.type === 'chat/toolCallStart') as Bag;
   const ready = sent.find((one) => one.type === 'chat/toolCallReady') as Bag;
   expect(start.displayName).toBe(gloss);
@@ -2486,7 +2488,7 @@ it('draws a long tool title as one short line, and keeps the whole of it in the 
   const cut: AcpTurn = { turnId: 't4', parts: [], calls: new Map() }
   const cutSent = mapUpdate(cut, { sessionUpdate: 'tool_call', toolCallId: 'c4', title: wide, status: 'pending' } as unknown as SessionUpdate, 1_000);
   const shown = String((cutSent.find((one) => one.type === 'chat/toolCallStart') as Bag).displayName);
-  expect(Array.from(shown).length).toBe(81);
+  expect(Array.from(shown).length).toBe(80);
   expect(shown).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
 
 });

@@ -87,7 +87,7 @@ A client whose connections all close keeps its place in the session, and the cal
 
 ## MCP servers
 
-`mcpServers` is the host's own servers, by the name a person gave each, and every session is offered them whatever agent it runs. An entry is one of the two shapes VS Code uses.
+`mcpServers` is the host's own servers, by the name a person gave each, and every session is offered them whatever agent it runs, unless the agent's record names the ones it is offered. An entry is one of the two shapes VS Code uses.
 
 | Field | Shape | What it is |
 | --- | --- | --- |
@@ -97,7 +97,7 @@ A client whose connections all close keeps its place in the session, and the cal
 | `cwd` | `stdio` | The directory to start it in |
 | `env` | `stdio` | Variables for the process, over the host's own |
 | `url` | `http` | The endpoint to reach. Required |
-| `headers` | `http` | Headers to send with every request |
+| `headers` | `http` | Headers to send with every request, each a value or a vault reference |
 
 ```json
 "mcpServers": {
@@ -107,6 +107,20 @@ A client whose connections all close keeps its place in the session, and the cal
 ```
 
 An entry that is neither shape, or that is missing the one its own `type` needs, is one warning in the log and is left out: one server nobody can reach is a gap in one agent's reach, where a wrong `port` is a daemon that would not run at all. A value in `env` or in `headers` is a credential, so each answers `<set>` wherever root config is shown.
+
+A header may name a vault secret instead of holding its value: `{ "$secret": "<scope>:<name>" }`, with the scope and name a secret name takes. The host reads it from the vault when a session opens, for that session's work: a `host:` secret for any session, a `team:` one for a session charged to that team and a `user:` one for that person's own sessions. The value goes to the server the session's backend is handed and nowhere else - not into a file, a log line or root state, where the reference answers as written. A secret the session may not read, or one the vault does not hold, fails the session, and the error names the server, the header and the secret. A header that is neither text nor a reference with a secret name is one warning, and the entry is left out.
+
+```json
+"mcpServers": {
+  "issues": { "type": "http", "url": "https://example.com/mcp", "headers": { "Authorization": { "$secret": "host:issues-token" } } }
+}
+```
+
+An agent record may name the servers its sessions are offered, with `mcpServers` beside its `config`: a list of names from this map. A record with the list is offered exactly those, a record without it is offered every one, and an empty list offers none. The host narrows the map before any backend sees it, when a session is created and when one is read back and resumed, so every backend gets the same narrowing. A name this map does not hold fails the session, and the error names the record and the server. The servers of a session's client plugins are not narrowed: a client chose those. A secret of a server the record leaves out is not read.
+
+```json
+{ "id": "triage", "engine": "acp", "owner": "host", "name": "Triage", "mcpServers": ["issues"], "config": { "base": "copilot" } }
+```
 
 The map is read at each session's start rather than once when the host was built, so a change reaches the next session opened and a running one keeps the servers it started with. It is absent rather than empty when the host holds none. A server a client plugin contributes is merged over the host's, a client plugin winning a name clash. The Claude backend hands the map to its CLI as the SDK's own servers, beside the ones the CLI's own files name: the person's `~/.claude.json`, and a trusted project's `.mcp.json`. A name both use is handed over as the host's, and the CLI's own precedence settles it against its files, as VS Code's agent host leaves it. A stdio server whose `cwd` is not the session's folder is left out there and logged, because the CLI starts a stdio server in the session's folder. An ACP agent is handed the map on its `session/new`. A backend that cannot take MCP servers ignores it, which is what pi and cofold do - they reach the same servers through their own configuration.
 
@@ -161,7 +175,7 @@ A backend that cannot - an ACP agent, which asks its client for tools - is hande
 | `advancedTools` | `true` or `false` | `false` | Offer the tools that declare `advancedPermission` to every session's model. Applies live |
 | `sessionTools` | `true` or `false` | `true` | Whether the eleven session tools are offered at all. Applies live, and is worked out per session |
 | `sessionToolsProviders` | a list of provider ids | none | Offer the session tools to the sessions of these providers alone. Empty offers them to every provider. Applies live, and is worked out per session |
-| `mcpServers` | an object of server entries | none | The MCP servers every session is offered. Applies live, and is read again for each session opened |
+| `mcpServers` | an object of server entries | none | The MCP servers every session is offered, or the ones its agent record names. Applies live, and is read again for each session opened |
 | `clientToolTimeoutMs` | integer, milliseconds | `600000` (ten minutes) | How long a tool call a client runs may wait for that client. `0` waits for ever |
 | `clientToolCallDisconnectTimeoutMs` | integer, milliseconds | `30000` (thirty seconds) | How long a client whose connections all closed keeps its place in a session and the tool calls it owes there. `0` releases it at once |
 | `plugins.<name>.hostTools` | `true` or `false` | `true` | Whether a plugin's sessions are offered this host's own tools as one MCP server |

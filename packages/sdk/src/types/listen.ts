@@ -12,6 +12,23 @@ export interface Connected {
   handle(request: Request): Promise<unknown>;
   /** Release what the connection held. Called once, when it drops. */
   close(): void;
+  /** What becomes of this client when it stays silent after a ping. Left out, it is closed. */
+  silent?: Silent;
+}
+
+/**
+ * What a host does with a client that stays silent after a ping, and where it
+ * says it kept one.
+ *
+ * The listener runs the ping and knows nothing of root config, so this is a
+ * reader rather than a value, asked at each timeout: a value pushed while the
+ * host runs applies to the next one.
+ */
+export interface Silent {
+  /** `close`, as VS Code's host does, or `keep`, as it is set now. */
+  clients(): 'close' | 'keep';
+  /** Where a client kept while silent is said, once per connection. */
+  log(line: string): void;
 }
 
 /**

@@ -493,6 +493,36 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L729-L736
    */
   const serversAwaiting = new Map<string, string>();
+  /** A token handed to the host inside with an `expiresIn`, until the host out here asks about its expiry. */
+  interface Expiry {
+    server: string;
+    resource: string;
+    /** When the host inside runs it out at the earliest: the clock started before the token went in. */
+    due: number;
+    /** What the host inside said once it ran out: true when its server reads `expired`, false for `auth/required`. */
+    taken?: boolean;
+    /** The answer `expired` waits on, while the host inside has not said yet. */
+    settle?: (taken: boolean) => void;
+  }
+  /**
+   * The MCP server tokens handed to the host inside with an `expiresIn`, by
+   * `<server> <resource>`.
+   *
+   * The host inside keeps the same clock on each and asks its own backend when
+   * it runs out. Its server then reads `authRequired` with reason `expired`, or
+   * the host inside sends this session `auth/required`, and `expired` answers
+   * from which of the two it said. A host inside started again holds none of them.
+   */
+  const expiring = new Map<string, Expiry>();
+  /** What the host inside said of one token that ran out, kept for `expired` or handed to it. */
+  const ranOut = (key: string, taken: boolean): void => {
+    const one = expiring.get(key);
+    if (one === undefined || one.taken !== undefined) return;
+    if (one.settle === undefined) one.taken = taken;
+    else one.settle(taken);
+  };
+  /** The tokens whose clock inside has run out, and of which the host inside has said nothing yet. */
+  const due = (): [string, Expiry][] => [...expiring].filter(([, one]) => one.taken === undefined && one.due <= Date.now());
   /** A server's state as its sign-in: the resource it waits for, or nothing. */
   const signInOf = (state: unknown): string | undefined => {
     const held = (typeof state === 'object' && state !== null ? state : {}) as Bag;
@@ -1069,6 +1099,10 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
         if (event.type === 'authRequired') {
           const resource = (event.params.resource as { resource?: unknown } | undefined)?.resource;
           if (typeof resource === 'string' && resource !== '') awaited.add(resource);
+          // A token run out inside that its backend did not take, which the client out here is to be told of.
+          if (event.params.reason === 'expired') {
+            for (const [key, one] of due()) if (one.resource === resource) ranOut(key, false);
+          }
           continue;
         }
         if (event.type !== 'action') continue;
@@ -1120,6 +1154,14 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
         }
         catch (error) {
           log(`${provider}: kept the inner ${channel} action ${action.type} out of the snapshot: ${reason(error)}`, 'warn');
+        }
+        // A token run out inside that its backend took: its server now reads `expired`.
+        if (channel === 'session') {
+          for (const [key, one] of due()) {
+            const server = (session?.customizations ?? []).find((entry) => entry.type === 'mcpServer' && entry.id === one.server) as Bag | undefined;
+            const state = server?.state as Bag | undefined;
+            if (state?.kind === 'authRequired' && state.reason === 'expired' && signInOf(state) === one.resource) ranOut(key, true);
+          }
         }
         if (channel === 'chat') {
           if (action.type === 'chat/turnStarted') turn = action.turnId;
@@ -1278,6 +1320,8 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
     );
     const held = new AhpClient(transport, { requestTimeoutMs: timeoutMs });
     client = held;
+    for (const one of expiring.values()) one.settle?.(false);
+    expiring.clear();
     /*
      * The host inside may ask its client for what it serves; this host
      * publishes nothing to it, and says so rather than leaving the request
@@ -1759,30 +1803,80 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
      * One aimed at a server goes in aimed at the same server, which the
      * session inside publishes under the same id, so the host there gives it
      * to that server alone. The resource then stays awaited, because another
-     * server inside may still wait for it.
+     * server inside may still wait for it. A server named here need not wait:
+     * a token for one already signed in is its renewal, and the host inside
+     * refuses a server its session does not publish.
+     *
+     * `expiresIn` goes in with the token, so the host inside runs out the
+     * token on the same clock as the host out here.
      */
-    authenticated: async (resource: string, token: string, server?: string): Promise<boolean> => {
-      if (client === undefined || !ready || closed || ended !== undefined
-        || (!awaited.has(resource) && ![...serversAwaiting.values()].includes(resource))) return false;
+    authenticated: async (resource: string, token: string, server?: string, expiresIn?: number): Promise<boolean> => {
+      if (client === undefined || !ready || closed || ended !== undefined) return false;
+      if (server === undefined && !awaited.has(resource) && ![...serversAwaiting.values()].includes(resource)) return false;
       try {
         /*
          * Through a widened `request`, because the client is typed over the
          * 1.0.0 package and `target` came after it, with no version of its own.
          */
         const ask = client.request.bind(client) as unknown as (method: string, params: Record<string, unknown>) => Promise<unknown>;
+        const sent = Date.now();
         await ask('authenticate', {
           channel: ROOT,
           resource,
           token,
           ...(server === undefined ? {} : { target: { kind: 'mcpServer', session: innerSession, customizationId: server } }),
+          ...(expiresIn === undefined ? {} : { expiresIn }),
         });
         if (server === undefined) awaited.delete(resource);
+        else {
+          // The token it replaces is no longer run out inside.
+          const key = `${server} ${resource}`;
+          expiring.get(key)?.settle?.(false);
+          expiring.delete(key);
+          if (expiresIn !== undefined) expiring.set(key, { server, resource, due: sent + expiresIn * 1000 });
+        }
         return true;
       }
       catch (error) {
         log(`${provider} in computer://${id}: the host inside did not take the token for ${resource}: ${reason(error)}`, 'error');
         return false;
       }
+    },
+    /*
+     * A token aimed at one of the inner session's servers has run out.
+     *
+     * Answered from what the host inside says when its own clock runs out the
+     * token sent with its `expiresIn`: true once its server reads `authRequired`
+     * with reason `expired`, which reaches the clients out here as the
+     * session's own state, and false once it sends this session `auth/required`,
+     * because its backend took no expiry. The host inside runs the token out a
+     * moment after the host out here, so the answer waits for it, for
+     * `timeoutMs` at most. A token sent with no expiry, a host inside that has
+     * gone, and one that says nothing in time answer false, and the host out
+     * here says `auth/required`.
+     */
+    expired: async (resource: string, server: string): Promise<boolean> => {
+      const key = `${server} ${resource}`;
+      const one = expiring.get(key);
+      if (one === undefined || closed || ended !== undefined) {
+        expiring.delete(key);
+        return false;
+      }
+      if (one.taken !== undefined) {
+        expiring.delete(key);
+        return one.taken;
+      }
+      return await new Promise<boolean>((resolve) => {
+        const late = setTimeout(() => { one.settle?.(false); }, Math.max(0, one.due - Date.now()) + timeoutMs);
+        late.unref?.();
+        one.settle = (taken: boolean): void => {
+          clearTimeout(late);
+          if (expiring.get(key) === one) expiring.delete(key);
+          one.taken = taken;
+          delete one.settle;
+          resolve(taken);
+        };
+      });
     },
     ended: () => ended,
     settings: (): Record<string, unknown> => ({

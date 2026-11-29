@@ -553,7 +553,14 @@ export interface Manifest {
   links?: PluginLink[];
   /** `ahpd.contracts`, the names each kind of registration may use. */
   contracts?: PluginContracts;
-  /** `ahpd.grants`, what the plugin's own connection needs before anything grants it. */
+  /**
+   * `ahpd.grants`, the grants the plugin's own connection needs to do its work.
+   *
+   * `ahpd plugin install` prints them and writes them into the entry only on a
+   * person's consent. What the plugin gets on a host with no users directory
+   * when its entry names no `grants`. An entry that names them is held to its
+   * own list, on any host.
+   */
   grants?: Grant[];
   /** `ahpd.callerGrants`, what the plugin's registrations ask of a caller. */
   callerGrants?: Grant[];
@@ -719,7 +726,12 @@ const readI18n = (manifest: Manifest, folder: unknown, base: string, by: string)
  */
 const inlineManifestOf = (spec: PluginSpec, base: string | undefined, iconLimit: number = ICON_LIMIT): Manifest | undefined => {
   if (typeof spec === 'string' || spec.id === undefined) return undefined;
-  const inside = spec as unknown as Record<string, unknown>;
+  /*
+   * The entry's own `grants` is the list a person consented to, which may hold
+   * a wildcard, and not a manifest asking for one: it is read by the loader as
+   * the entry's, and left out of the manifest read from the same object.
+   */
+  const { grants: _held, ...inside } = spec as unknown as Record<string, unknown>;
   const at = `the entry for ${sourceOf(spec)}`;
   return standaloneOf(inside, at, base, iconLimit);
 };
@@ -828,13 +840,14 @@ const checkFields = (inside: Record<string, unknown>, named: (field: string) => 
 };
 
 /**
- * Both grant lists a package's `ahpd` field declares, or why one is not a list.
+ * Both grant lists a package's `ahpd` field declares, or why one is not a list:
+ * `grants` for its own connection, and `callerGrants` for its callers.
  *
  * Each is absent when its field is absent, which is every plugin written
- * before the fields existed. Shared with `plugin install`, which reads the same
- * file before the loader ever sees it: one reader means the lists install
- * prints and writes are the lists the loader holds the plugin to, and a list
- * the loader would refuse is refused before npm's install is kept.
+ * before the fields existed. Shared with `plugin install`, which reads the same file before
+ * the loader ever sees it: one reader means the lists install prints and writes
+ * are the lists the loader holds the plugin to, and a list the loader would
+ * refuse is refused before npm's install is kept.
  */
 export const manifestGrants = (
   manifest: Record<string, unknown>,
@@ -852,7 +865,7 @@ export const manifestGrants = (
   return lists;
 };
 
-/** Why a package's grants are not a list the loader would take, or nothing when they are. */
+/** What a package's manifest says about its grants that the loader would refuse, or `undefined`. */
 export const grantsProblem = (manifest: Record<string, unknown>, path: string): string | undefined => {
   const read = manifestGrants(manifest, path);
   return 'problem' in read ? read.problem : undefined;
@@ -878,7 +891,6 @@ const manifestFields = (manifest: Manifest): PluginManifest | undefined => {
     ...(manifest.categories === undefined ? {} : { categories: manifest.categories }),
     ...(manifest.links === undefined ? {} : { links: manifest.links }),
     ...(manifest.contracts === undefined ? {} : { contracts: manifest.contracts }),
-    ...(manifest.grants === undefined ? {} : { grants: manifest.grants }),
     ...(manifest.callerGrants === undefined ? {} : { callerGrants: manifest.callerGrants }),
     ...(manifest.icons === undefined ? {} : { icons: manifest.icons }),
     ...(manifest.optionsSchema === undefined ? {} : { optionsSchema: manifest.optionsSchema }),
@@ -949,8 +961,6 @@ export const checkShape = (module: unknown, url: string): string | undefined => 
 
 /** What one plugin is loaded with. */
 export interface LoadOneOptions {
-  /** Startup custody, available only to a plugin with a literal source binding grant. */
-  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
   /** The first directory the host serves, which a plugin reads as its `path`. */
   path: string;
   /** Every directory the host serves. */
@@ -1117,6 +1127,12 @@ export interface LoadOneOptions {
    * is the daemon's own runner.
    */
   run?: Runner;
+  /**
+   * Native startup's private service FILE pointer, exposed only through an
+   * exact binding grant (`HAB_ID_TOKEN_FILE`). Absent on a host whose plugins
+   * run with no service identity.
+   */
+  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
 }
 
 /** What one `loadOne` managed: a plugin, or the reasons it is not one. */
@@ -1668,11 +1684,18 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
    * character.
    */
   const listed = typeof spec === 'object' && spec !== null ? spec.grants : undefined;
+  /*
+   * An entry that names no grants, on a host with no users directory, gets
+   * what the plugin's manifest says it needs: that host has one person, who
+   * installed the plugin, and the plugin is still held to a list.
+   */
+  const asked = listed === undefined && options.users !== true ? manifest?.grants : undefined;
+  const from = asked === undefined ? `plugins.${name}.grants` : 'ahpd.grants';
   const grants: Grant[] = [];
-  for (const one of Array.isArray(listed) ? listed : []) {
+  for (const one of Array.isArray(listed) ? listed : asked ?? []) {
     const why = grantProblem(one);
     if (why === undefined) grants.push(one as Grant);
-    else problems.push(`plugin ${name}: plugins.${name}.grants: ${why}`);
+    else problems.push(`plugin ${name}: ${from}: ${why}`);
   }
   const plugin: Plugin = {
     name,
@@ -1714,13 +1737,13 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     ...(options.vault === undefined ? {} : { vault: options.vault }),
     ...(options.personKey === undefined ? {} : { personKey: options.personKey }),
     ...(options.acceptsToken === undefined ? {} : { acceptsToken: options.acceptsToken }),
-    ...(options.serviceIdentityEnvironment === undefined ? {} : { serviceIdentityEnvironment: options.serviceIdentityEnvironment }),
     ...(options.nodes === undefined ? {} : { nodes: options.nodes }),
     ...(options.alert === undefined ? {} : { alert: options.alert }),
     ...(options.clearAlert === undefined ? {} : { clearAlert: options.clearAlert }),
     ...(options.showView === undefined ? {} : { showView: options.showView }),
     ...(options.clearView === undefined ? {} : { clearView: options.clearView }),
     ...(options.setViewData === undefined ? {} : { setViewData: options.setViewData }),
+    ...(options.serviceIdentityEnvironment === undefined ? {} : { serviceIdentityEnvironment: options.serviceIdentityEnvironment }),
     ...(grants.length === 0 ? {} : { grants }),
     ...(declared?.contracts === undefined ? {} : { contracts: declared.contracts }),
     ...(manifest?.callerGrants === undefined ? {} : { callerGrants: manifest.callerGrants }),
@@ -1768,11 +1791,8 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
   catch (error) {
     // One failure path: whatever the registration check or the plugin itself
     // threw, the whole contribution is discarded and the plugin costs a line.
-    // A plugin that opened a connection before it threw is closed here, as one
-    // refused after it returned is: nothing else closes a plugin the set never
-    // holds.
     answered = true;
-    return { problems: [...problems, ...told, ...await abandon(contribution), `plugin ${name} failed${took()}: ${reason(error)}`] };
+    return { problems: [...problems, ...told, `plugin ${name} failed${took()}: ${reason(error)}`] };
   }
   /*
    * Registration is over: the fold takes the host's own copies of what this
@@ -1807,16 +1827,14 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
    *
    * A manifest that carries the field and serves one is refused, as an empty
    * list is: the declaration cannot name the wildcard, so the list would be
-   * read as covering nothing while the registration asks for everything, and
-   * leaving that to one advisory line would let a plugin load that no
-   * declaration can ever describe.
+   * read as covering nothing while the registration asks for everything.
    */
   const declaredCallable = needed.filter((one) => !one.includes('*'));
   const loose = needed.filter((one) => one.includes('*'));
-  if (loose.length > 0 && declaredCallers === undefined) {
-    problems.push(`plugin ${name} serves something that needs ${loose.join(', ')}, which a manifest cannot declare: a registration names the operation it requires, never a wildcard`);
-  }
   if (declaredCallers === undefined) {
+    if (loose.length > 0) {
+      problems.push(`plugin ${name} serves something that needs ${loose.join(', ')}, which a manifest cannot declare: a registration names the operation it requires, never a wildcard`);
+    }
     if (declaredCallable.length > 0) {
       problems.push(`plugin ${name} needs ${declaredCallable.join(', ')} when it is used, and its manifest declares no callerGrants; add "callerGrants": [${declaredCallable.map((one) => JSON.stringify(one)).join(', ')}] so a role editor lists them before a caller is refused`);
     }
@@ -1832,7 +1850,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     // What a role would hold is what `holds` answers for, so a declared group
     // (`push:read`) covers the operation it groups (`push:list`) here, as it
     // does at the gate.
-    const held = new Set(declaredCallers as Grant[]);
+    const held = new Set<string>(declaredCallers);
     const missing = declaredCallable.filter((one) => !holds(held, one));
     if (missing.length > 0) {
       answered = true;
@@ -1883,7 +1901,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
    */
   if (unwrapped.named && contribution.ports.vault !== undefined) {
     answered = true;
-    return { problems: [...problems, ...told, ...await abandon(contribution), `plugin ${name} skipped: a vault plugin's own options cannot name a secret`] };
+    return { problems: [...problems, ...told, `plugin ${name} skipped: a vault plugin's own options cannot name a secret`] };
   }
 
   // The absolute path is logged, so what ran is in the log even when a spec
@@ -1923,8 +1941,6 @@ export const optionsSchemaLoaded = (name: string): Record<string, unknown> | und
 
 /** What `loadPlugins` is given besides the specs. */
 export interface LoadOptions {
-  /** Startup custody, retained across plugin reloads without an ambient env fallback. */
-  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
   /** The options the daemon already built, which every contribution folds into. */
   base: HostOptions;
   /** Whether the daemon accepts a token, which a plugin asks through `acceptsToken`. */
@@ -1962,6 +1978,12 @@ export interface LoadOptions {
    * its own.
    */
   set?: PluginSet;
+  /**
+   * Native startup's private service FILE pointer, exposed only through an
+   * exact binding grant (`HAB_ID_TOKEN_FILE`). Absent on a host whose plugins
+   * run with no service identity.
+   */
+  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
   /**
    * One or more alerts changed after a load answered.
    *
@@ -2370,7 +2392,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
         resolved = resolvePlugin(spec, where);
       }
       catch (error) {
-        found.push({ spec, id: sourceOf(spec), unresolved: redactFailurePatterns(reason(error)), disabled });
+        found.push({ spec, id: sourceOf(spec), unresolved: reason(error), disabled });
         continue;
       }
       const named = await namePlugin(resolved, version);
@@ -2455,10 +2477,10 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       // this call, so a plugin that kept its host still reaches its own row.
       alert: (alert) => {
         if (current.get(id) !== self) return;
-        // An error is what the start's record keeps, so it is the line that
-        // must not quote the configuration. Every other level stays as the
-        // plugin said it: a served row clears it already.
-        const said = alert.level === 'error' ? withoutMarkedSecrets(alert.text, spec, schema) : alert.text;
+        // Every level is cleared, not only the error the start's record keeps:
+        // a warning lands in the log and on `ahpd doctor`'s screen, and the
+        // cost of clearing it is the same.
+        const said = withoutMarkedSecrets(alert.text, spec, schema);
         if (!answered.has(id)) raised.push(alert.text);
         addAlert(id, said === alert.text ? alert : { ...alert, text: said });
       },
@@ -2489,8 +2511,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     }
     for (const [at, line] of one.problems.entries()) {
       if (raised.includes(line)) continue;
-      const failed = refused && at === one.problems.length - 1;
-      addAlert(id, { level: failed ? 'error' : 'warning', text: withoutMarkedSecrets(line, spec, schema) });
+      addAlert(id, { level: refused && at === one.problems.length - 1 ? 'error' : 'warning', text: withoutMarkedSecrets(line, spec, schema) });
     }
     answered.add(id);
     if (one.loaded === undefined || one.contribution === undefined) {

@@ -879,9 +879,10 @@ export function createHandlers(ctx: SessionContext): Handlers {
      * Nothing happens if the question is no longer open: a person's answer, a
      * stop, or the server's own completion has already ended it, and a second
      * ending would be a second settle of a promise already settled. The chat
-     * is told nothing: no client sent a completion, and the reference host says
-     * none in nobody's name, so the question stays in its turn until a client
-     * answers it or the turn ends.
+     * is told the question is over with `cancel`, which is what the answer to
+     * the server is: a question whose asking stopped cannot be answered, and
+     * leaving it drawn is a person filling in a form nothing is waiting on.
+     * The session's entry goes with it, from the chat's own state.
      * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/reducer.ts#L172-L239
      */
     signal?.addEventListener('abort', () => {
@@ -889,6 +890,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
       if (open === undefined) return;
       elicitations.delete(id);
       open.settle({ action: 'cancel' });
+      emit('chat', { type: 'chat/inputCompleted', requestId: id, response: 'cancel' });
     }, { once: true });
     return answered;
   };

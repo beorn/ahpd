@@ -10,7 +10,7 @@
  * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/docs/guide/reconciliation.md
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -23,6 +23,7 @@ import type { HostOptions } from '../src/types/host.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Session } from '../src/types/session.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 const SESSION = 'ahp-session:/one';
 /** The session's chat, which the host mints: read off the session's state by `serving`. */
@@ -30,7 +31,7 @@ let CHAT = '';
 
 let dir: string;
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'ahpd-echo-origin-')); });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { clearFolder(dir); });
 
 /** An envelope as a client reads it. */
 interface Heard {
@@ -896,5 +897,39 @@ it('drops only what VS Code\'s host drops of what a backend says', async () => {
     ['chat/toolCallComplete', 't1'],
     ['chat/error', 't1'],
   ]);
+  await host.close();
+});
+
+/*
+ * A person's start while the agent's own turn runs ends that turn as complete
+ * first, so the agent's work is in the chat's history above the person's turn
+ * rather than replaced by it, and the backend's own late end of it is stale.
+ */
+it('ends the agent\'s own turn before a person\'s turn starts, and keeps it in the history', async () => {
+  let said: ((action: Bag) => void) | undefined;
+  const base = echo({ path: dir, pace: 0 });
+  const agent: Agent = {
+    ...base,
+    create: (start: Start): Session => {
+      said = (action) => { start.emit('chat', action); };
+      return { ...(base.create(start) as Session), sendMessage: () => undefined };
+    },
+  };
+  const { host, p, client, dispatch } = await serving(agent);
+  said?.({ type: 'chat/turnStarted', turnId: 'own-1', startedAt: new Date().toISOString(), message: { origin: { kind: 'agent' }, text: '' } });
+  said?.({ type: 'chat/responsePart', turnId: 'own-1', part: { kind: 'markdown', id: 'p0', content: 'on my own' } });
+  await settle();
+  p.heard.length = 0;
+  await dispatch(1, { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'go' } });
+  said?.({ type: 'chat/turnComplete', turnId: 'own-1', duration: 5 });
+  await settle();
+
+  expect(p.heard.filter((one) => one.channel === CHAT && one.action.turnId !== undefined).map((one) => [one.action.type, one.action.turnId, one.origin === undefined])).toEqual([
+    ['chat/turnComplete', 'own-1', true],
+    ['chat/turnStarted', 't1', false],
+  ]);
+  const chat = (await client.handle({ method: 'subscribe', params: { channel: CHAT } })) as { snapshot: { state: Bag } };
+  expect((chat.snapshot.state.turns as Bag[]).map((one) => [one.id, one.state])).toEqual([['own-1', 'complete']]);
+  expect((chat.snapshot.state.activeTurn as Bag).id).toBe('t1');
   await host.close();
 });

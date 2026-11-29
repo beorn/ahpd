@@ -1,10 +1,11 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { checkLandings, type ComposeMachine } from '../src/compose.js';
 import { ROUTES, pcRequest } from '../src/pc.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #39156 acceptance A, against the real supervisor: a resident is restarted onto a promoted landing, both pids are
@@ -14,7 +15,7 @@ import { ROUTES, pcRequest } from '../src/pc.js';
  */
 
 let dir: string;
-afterEach(() => { if (dir !== undefined) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { if (dir !== undefined) clearFolder(dir); });
 
 /** process-compose as the test's own proof: the real binary, if this machine can name it. */
 const processCompose = (): string | undefined => {

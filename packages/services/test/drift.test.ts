@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ComposeMachine } from '../src/compose.js';
 import { acknowledge, checkDrift, compareDrift, readKnown, type DriftFacts } from '../src/drift.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #38277 slice 2: drift (@cto). Reported, never repaired: each difference
@@ -99,7 +100,7 @@ describe('checkDrift against files and a process-compose socket', () => {
   });
   afterEach(async () => {
     await new Promise<void>((done) => server.close(() => done()));
-    rmSync(dir, { recursive: true, force: true });
+    clearFolder(dir);
   });
 
   it('takes the files as they are on the first check, then names a hand edit until it is acknowledged', async () => {

@@ -5,7 +5,7 @@ import type { ChatAction, ChatState } from '@microsoft/agent-host-protocol';
 import { CommandAutoApprover, DEFAULT_TERMINAL_AUTO_APPROVE_RULES, splitCommand } from '../access/commandautoapprover.js';
 import type { CommandSplit, CommandSplitter, SensitiveEditLocation, TerminalAutoApprovePatterns, TerminalAutoApproveRules } from '../access/commandautoapprover.js';
 import { RpcError, INTERNAL_ERROR } from '../rpc.js';
-import { bag, reason } from '../utils/values.js';
+import { bag, isRecord, reason } from '../utils/values.js';
 import { computerId, computersFor } from '../machines/computers.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { deepFreeze, frozenCopy } from '../utils/frozen.js';
@@ -14,6 +14,7 @@ import { nestedAgent } from '../sessions/nested.js';
 import type { NestedAsked } from '../sessions/nested.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
 import { meter } from '../usage/meter.js';
+import { rootServersFor } from './rootservers.js';
 import { linkIn } from '../automations/calllinks.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../tools/clientcalls.js';
 import { asSentAttachment } from './chatattachment.js';
@@ -1232,6 +1233,41 @@ export function createSpawn(ctx: HostContext): Spawn {
         }),
       })
       : agent;
+    /*
+     * Whether this session runs with nothing to call.
+     *
+     * A session opened for its words alone - a commit message, a pull request
+     * title - is one question answered by one model, and a tool call in the
+     * middle of it would be that model reading and writing the very tree the
+     * operation is about to commit. The host's own tools are left out by
+     * `boundTools`, which answers none for a URI in here, and the four fields
+     * below are the other ways a backend is handed something callable. It is
+     * asked before any of them, and it decides nothing else about the session.
+     */
+    const bare = ctx.bareSessions.has(uri);
+    /*
+     * The host's own MCP servers as this session takes them, read before
+     * anything of the session is kept, so a record that names a server the host
+     * does not hold, or a header whose secret cannot be read, fails the start
+     * and leaves nothing behind.
+     *
+     * The record narrows the host's map before any backend sees it, so every
+     * backend gets the same narrowing. Its client plugins' servers are not
+     * narrowed: a client chose those. A header's secret is read for this
+     * session's work, its owner and the team it is charged to.
+     */
+    const whose = kept.owner(idOf(uri));
+    const team = charged.get(uri)?.scope?.team;
+    const rootServers = bare ? {} : await rootServersFor({
+      servers: options.mcpServers,
+      agent: agent.provider,
+      named: options.agentMcpServers?.(agent.provider),
+      vault: options.vault,
+      work: {
+        ...(whose === undefined ? {} : { owner: whose }),
+        ...(team === undefined ? {} : { team }),
+      },
+    });
     if (ctx.closed) throw new RpcError(INTERNAL_ERROR, CLOSING);
     if (resuming?.resume !== undefined) restoredSessions.add(uri);
     /*
@@ -1276,18 +1312,6 @@ export function createSpawn(ctx: HostContext): Spawn {
       scope: () => charged.get(uri)?.scope,
     });
     /*
-     * Whether this session runs with nothing to call.
-     *
-     * A session opened for its words alone - a commit message, a pull request
-     * title - is one question answered by one model, and a tool call in the
-     * middle of it would be that model reading and writing the very tree the
-     * operation is about to commit. The host's own tools are left out by
-     * `boundTools`, which answers none for a URI in here, and the four fields
-     * below are the other ways a backend is handed something callable. It is
-     * asked before any of them, and it decides nothing else about the session.
-     */
-    const bare = ctx.bareSessions.has(uri);
-    /*
      * The MCP servers this session's agent is offered, read when the session
      * starts rather than held, so a daemon that edits the key while it runs
      * changes what the next session is given.
@@ -1296,7 +1320,7 @@ export function createSpawn(ctx: HostContext): Spawn {
      * reach every backend through here, including the ones that cannot load a
      * plugin at all.
      */
-    const servers = bare ? {} : ctx.mcpFor(uri);
+    const servers = bare ? {} : ctx.mcpFor(uri, rootServers);
     /*
      * The client plugin copies this chat's agent is handed, and a note of
      * which they were.
@@ -1712,6 +1736,8 @@ export function createSpawn(ctx: HostContext): Spawn {
           const held = ctx.stateOf(chatUri);
           const turns = Array.isArray(held?.turns) ? held.turns as Bag[] : [];
           if (String((held?.activeTurn as Bag | undefined)?.id ?? '') === turn || turns.some((one) => String(one.id ?? '') === turn)) return;
+          // The backend's own, which a client's start ends first.
+          ctx.ownTurns.set(chatUri, turn);
         }
         // A client's decision on a call is said once, as the client's.
         if (channel === 'chat' && decidedAlready(chatUri, action)) return;
@@ -1723,11 +1749,16 @@ export function createSpawn(ctx: HostContext): Spawn {
         // A turn the chat began, under its own id: the id a read after a
         // restart holds it by, unless the backend says it wrote it otherwise.
         // The origin goes with it where the turn was not a person's, so a turn
-        // an automation began reads back as one.
+        // an automation began reads back as one, and the attachments as this
+        // host rewrote them, so its message reads back with its files.
         if (channel === 'chat' && action.type === 'chat/turnStarted') {
-          const startedFrom = bag(bag(action.message).origin);
-          ctx.turnRecordedAs(uri, chatUri, turn, turn,
-            typeof startedFrom.kind === 'string' && startedFrom.kind !== 'user' ? startedFrom : undefined);
+          const message = bag(action.message);
+          const startedFrom = bag(message.origin);
+          const attachments = Array.isArray(message.attachments) ? (message.attachments as unknown[]).filter(isRecord) : [];
+          ctx.turnRecordedAs(uri, chatUri, turn, turn, {
+            ...(typeof startedFrom.kind === 'string' && startedFrom.kind !== 'user' ? { origin: startedFrom } : {}),
+            ...(attachments.length > 0 ? { attachments } : {}),
+          });
         }
         const sender = senderOf(turn);
         /*
@@ -2069,9 +2100,9 @@ export function createSpawn(ctx: HostContext): Spawn {
        */
       onTurnRecorded: (turnId, transcriptId) => {
         if (transcriptId === turnId) return;
-        // The origin the turn began with goes to the record under the id it
-        // will be read back by.
-        ctx.turnRecordedAs(uri, chatUri, turnId, transcriptId, ctx.turnOriginOf(chatUri, turnId));
+        // What the record keeps of the turn's message goes to the record
+        // under the id it will be read back by.
+        ctx.turnRecordedAs(uri, chatUri, turnId, transcriptId, ctx.turnSaidOf(chatUri, turnId));
         const sender = senderOf(turnId) ?? kept.sender(idOf(uri), turnId);
         if (sender !== undefined) kept.setSender(idOf(uri), transcriptId, sender);
       },

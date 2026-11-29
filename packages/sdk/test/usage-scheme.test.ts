@@ -12,7 +12,7 @@
  * nothing at all.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -23,6 +23,7 @@ import { mayRead, poolsFor } from '../src/usage/scopes.js';
 import type { Policy } from '../src/types/policies.js';
 import type { ComputerTime, ModelCall, ModelUse } from '../src/types/usage.js';
 import type { Principal } from '../src/types/users.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /** A Wednesday, mid-morning, in the middle of the month the cases are written in. */
 const NOW = '2026-10-07T12:00:00.000Z';
@@ -35,7 +36,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
-  rmSync(folder, { recursive: true, force: true });
+  clearFolder(folder);
 });
 
 const modelUse = (at: string, pools: string[], rest: Partial<ModelCall & ModelUse> = {}): ModelUse => ({
@@ -489,7 +490,7 @@ it('sums the records by user, team and project, each record once', async () => {
   expect(await provider.resolve('usage://groups?by=user')).toMatchObject({ type: 'file' });
 });
 
-it('sums the records by tag, a record in each of its tags, and keeps only the tags asked for', async () => {
+it('sums the records by tag, a record in each of its tags and one with none in a row with no tag, and keeps only the tags asked for', async () => {
   const usage = fileUsage({ folder });
   const tagged = (at: string, amount: number, tags?: string[]): ModelUse =>
     modelUse(at, ['user:soft'], { owner: 'user:soft', cost: { amount, currency: 'usd', from: 'harness' }, ...(tags === undefined ? {} : { tags }) });
@@ -504,10 +505,17 @@ it('sums the records by tag, a record in each of its tags, and keeps only the ta
 
   const byTag = await json(`usage://groups?by=tag&${october}`, undefined, provider);
   expect(byTag).toEqual([
+    // The record with no tag, in the row with no `tag`.
+    { keys: {}, names: {}, total: { usd: 8, providerUsd: 8, calls: 1 } },
     { keys: { tag: 'backup' }, names: { tag: 'backup' }, total: { usd: 4, providerUsd: 4, calls: 1 } },
     { keys: { tag: 'main' }, names: { tag: 'main' }, total: { usd: 1, providerUsd: 1, calls: 1 } },
     { keys: { tag: 'work' }, names: { tag: 'work' }, total: { usd: 3, providerUsd: 3, calls: 2 } },
   ]);
+
+  // By user and tag, the record with no tag is in its user's row with no `tag`.
+  const byUserTag = await json(`usage://groups?by=user,tag&${october}`, undefined, provider);
+  expect(byUserTag).toContainEqual({ keys: { user: 'user:soft' }, names: { user: 'soft' }, total: { usd: 8, providerUsd: 8, calls: 1 } });
+  expect(byUserTag).toHaveLength(4);
 
   // By user, the record with two tags counts once, and so does the one with none.
   expect(await json(`usage://groups?by=user&${october}`, undefined, provider))

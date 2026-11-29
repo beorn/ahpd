@@ -207,6 +207,7 @@ against its contract before it is recorded.
 | `registerResourceProvider(scheme, provider)` | register, open key | One host-owned URI scheme, routed beside the `file:` store |
 | `registerChannel(scheme, channel)` | register, open key | One channel a client subscribes to, under an `x-` scheme; answers a handle to publish on |
 | `registerList(list)` | register, joined by name | One list the host serves and no plugin owns: its channel, its row scheme, its filters and sorts. Every plugin's declaration of one name joins |
+| `registerOperation(operation)` | register, by list and id | One operation onto kinds of a list that other plugins registered, or onto the list as a whole; answers a handle whose `processChanged` tells a process's subscribers |
 | `registerKind(kind)` | register, by list and name | One kind of record in a list: its schema, its operations, where its rows are, and `invoke`; answers a handle whose `changed` tells the list's subscribers |
 | `registerAdapter(adapter)` | register, open key | One adapter, whose schema a client draws the form from, and the connectors a person makes of it |
 | `registerBindings(read)` | set | One function the host asks, synchronously, for the connectors a session may use, by alias - at each tool list and each call. `@ahpd/bot` answers a bot's for the sessions it started |
@@ -940,7 +941,7 @@ const todos = host.registerKind({
 todos.changed(undefined, 't-buy-milk');
 ```
 
-A list's `name` is the scheme of one row, `todo://<id>`, and the subject of its grants, `todo:get`, `todo:put` and `todo:delete`. Its `channel` is an `x-` scheme. A filter is `{ field, type }`, with `enum` or `boolean` as the type. `search` names the fields a free-text search reads, and `sorts` the fields a client may sort by, with `-` for descending. `instances`, `page`, a `range` or `uri` filter, and a kind with `class: 'runtime'` are refused for now, with the step of lists that builds each.
+A list's `name` is the scheme of one row, `todo://<id>`, and the subject of its grants, `todo:get`, `todo:put` and `todo:delete`. Its `channel` is an `x-` scheme. A filter is `{ field, type }`, with `enum` or `boolean` as the type. `search` names the fields a free-text search reads, and `sorts` the fields a client may sort by, with `-` for descending. `page`, and a `range` or `uri` filter, are refused for now, with the step of lists that builds each.
 
 Every declaration of one `name` joins: the first loaded gives the channel and the words, and the filters, search fields and sorts of each join. A later one with another channel or other words is a warning on its plugin's row. A list and a `registerChannel` on one scheme: the one loaded second is refused.
 
@@ -950,7 +951,15 @@ The host serves the list at its channel. A client subscribes to `x-ahpd-todos://
 
 The operations are each kind's `<kind>/create`, `<kind>/update` and `<kind>/remove`, with the kind's schema as their form, and the kind's own as `<kind>/<id>`. A client runs one with `x-ahpd/invokeOperation`, which checks the grant, the target and the input against the schema. `ahpd.channels` lists the list with `kinds`, one entry per kind with its title, description, schema and every operation in full. A kind that throws while it answers rows is left out of that answer, with a warning on its plugin's row.
 
-A process is something a list's record runs: a service, a deploy, a CI job. A kind that runs processes gives `processes`, whose `list(reader)` and `read(id, reader)` answer them from where the work lives - its own store, journalctl, a CI's API - and an optional `stop(id)` for one the host did not start. The host keeps no process. An operation with `long: true` answers its call with `{ process }` at once, and the kind's `invoke` gets a fourth argument, `{ id, report, signal }`: `report({ lifecycle, progress, line, error })` is passed on to the process's subscribers, and `signal` aborts when a person stops it. The kind keeps the process under that `id`, and calls the handle's `processChanged(id)` when it changes. A client follows a process at `x-ahpd-processes://<list>/<kind>/<id>`, lists every process it may read at `x-ahpd-processes://`, and stops one with `x-ahpd/processes/stop { process }`, under the grant of the operation that started it. A reader of a list may read its processes.
+A list with `instances: true` holds rows from several sources of one kind, such as one Desk connector each. The kind's handle adds one with `addInstance({ id, title, owner? })` and removes it with `removeInstance(id)`, at any time; a plugin usually adds each connector of its adapter in `open`, and removes it in the close `open` answers. An instance id has no slash. The host asks `rows.list(query, instance, reader)` once per instance, and a row is `<name>://<instance>/<id>`, with `instance` on the row in the channel and on the row handed to `invoke`. A call names it with `target.id` set to `<instance>/<id>`, and in such a list a create answers its row the same way. A query may set `instance`, with several values. A reader sees the rows of an instance by its owner, as connectors are read: their own, their teams', and the host's to anyone who reads the list; an instance with no owner is read by whoever reads the list. The snapshot lists the instances each reader may read, and an instance that comes or goes sends `<scheme>/instances` and its rows as `added` or `removed`.
+
+A process is something a list's record runs: a service, a deploy, a CI job. A kind that runs processes gives `processes`, whose `list(reader)` and `read(id, reader)` answer them from where the work lives - its own store, journalctl, a CI's API - and an optional `stop(id)` for one the host did not start. The host keeps no process. An operation with `long: true` answers its call with `{ process }` at once, and the kind's `invoke` gets a fourth argument, `{ id, report, signal }`: `report({ lifecycle, progress, line, error })` is passed on to the process's subscribers, and `signal` aborts when a person stops it. The kind keeps the process under that `id`, and calls the handle's `processChanged(id)` when it changes. A client follows a process at `x-ahpd-processes://<channel>/<kind>/<id>`, where `<channel>` is the scheme of the list's channel, lists every process it may read at `x-ahpd-processes://`, and stops one with `x-ahpd/processes/stop { process }`, under the grant of the operation that started it. A reader of a list may read its processes.
+
+A kind of `class: 'runtime'` holds records of something that runs, such as a service. It gives `start(row, process)`, which runs for as long as the service does and ends when `process.signal` aborts, `stop(row)`, which brings the service down, and `processes`. The host lists `<kind>/start` and `<kind>/stop` for every runtime kind, and offers start on a row that does not run and stop on one that does. A started row runs as a process, and the row carries `process: { uri, lifecycle }`. The host never starts a row by itself: a person starts it, and the host stops every running row when it closes - decision [a runtime kind starts only when asked](../../.project/decisions/a-runtime-kind-starts-only-when-asked.md). A field the schema marks `x-ahpd-live: true` is set by what runs, and a create or update that writes one is refused.
+
+A plugin may add an operation onto kinds that other plugins registered, with `registerOperation({ channel, kinds, operation, invoke, processes? })`. It lands on each named kind under that kind's id, such as `systemd/deploy`, and reaches every row of the kind; its `offered` narrows it to some rows. With no `kinds` it is on the list as a whole, as `<plugin>/<id>`, and `ahpd.channels` lists it in the list's `operations`. `invoke(row, input, process?)` is the adding plugin's. A long one keeps its processes in its own `processes`, at `x-ahpd-processes://<channel>/<plugin>/<id>`, and the handle's `processChanged(id)` says one changed. An id a kind already has is reported, and the kind's own stays. The contract key is `operations`.
+
+A list reaches each reader in their language. A kind's title and description are read at `kinds.<name>` in its plugin's catalogs, and its own operations at `operations.<id>`, as a tunnel kind's are. An added operation is read in the catalogs of the plugin that added it. The host translates update and remove, and names the kind in the remove question. A word no catalog has stays English.
 
 ### An engine of your own
 
@@ -1109,8 +1118,7 @@ host.registerMethod('x-notes/put', {
   description?, grant }`. The title is the name when there is no `describe`.
 
 A command is answered only after `initialize`, as every other command is. A
-host with no users directory lets every caller in except a plugin's own
-connection, which is held to its entry's grants (#38446). The daemon passes its own
+host with no users directory lets every caller in. The daemon passes its own
 commands in `HostOptions.methods`, and a plugin cannot take a name the daemon
 or another plugin serves: the later one is dropped with a problem line.
 
@@ -1236,10 +1244,8 @@ host.on('listening', async () => {
 });
 ```
 
-The connection is served as the principal `plugin:<name>`, and it may do what its configuration entry's `grants` say and nothing else.
-This holds on a host with no user directory too: such a host trusts its other connections with everything, but a plugin's own connection is still held to its entry's `grants` (#38446).
-Grants bound what a plugin's connection can do on behalf of the callers it relays; they are not a sandbox for the plugin's own code, which runs in the daemon's process with the daemon's reach.
-Every command the host answers with -32009, and every action it refuses for a grant, is also said in the host's log as one warn line, `grant refused: principal=<id> method=<method or action> needs=<grant, or the refusal's message> conn=<client id>`. Values are escaped (`\xNN` for control characters, space, `=` and backslash) and cut at 200 characters. Per principal and method, the first refusal is written at once and the rest of that minute as one line ending `(N more suppressed)`; a principal past 20 methods, or a host past 1,000 windows, counts under `method=*`. AHP and ACP define no audit event; the host's log reaches clients through `otlp/exportLogs`.
+The connection is served as the principal `plugin:<name>`, and it may do what its configuration entry's `grants` say and nothing else. Declare the grants your connection needs in the manifest's `grants`. `ahpd plugin install` prints them and writes them into the entry only with `--grant` or a yes at a terminal. On a host with no users directory, an entry that names no `grants` gets the manifest's list. An entry that names `grants` is held to its own list on any host.
+On a host with no user directory nothing is gated, as for any other connection.
 A session of an agent your plugin registered is your plugin's own, so its `session:` and `chat:` grants are not asked there: the bot plugin reads and writes its talks with no grant. A session of any other agent needs the grant, and so does a machine, a file or a terminal.
 What the host says reaches the plugin through `onMessage`, and what the plugin asks for settles a promise, so the connection is used exactly as a client's socket is.
 
@@ -1258,17 +1264,11 @@ const uri = await host.startSession({
 });
 ```
 
-The owner's own `session:create` is asked first, and a refusal reads exactly as it does at the door - `soft may not session:create here` - so a plugin cannot start work the person it names could not have started themselves. A host with no users directory gates nothing, here as anywhere else.
-
-An optional second argument, `named: (uri: string) => void | Promise<void>`, receives the actual URI before isolation or backend creation. Commit the caller's mapping there and return its promise. The host awaits it; a thrown or rejected callback rejects the start and creates no backend for that invocation. Receiving a name does not mean creation completed: retain the mapping if a later start fails, for owner-authorized recovery.
+The owner's own `session:create` is asked first, and a refusal reads exactly as it does at the door - `soft may not session:create here` - so a plugin cannot start work the person it names could not have started themselves. A host with no users directory gates nothing, here as anywhere else. The call answers a URI or refuses, and nothing in between, so ask before you keep the answer: a record saved over a start that failed would claim a session it has not got.
 
 `SessionRequest` carries what a `createSession` does, under the owner's name, and `owner` is the only field a caller must give. `provider` is a backend the host has and `workingDirectory` is where it works, both falling back to what a session with nothing said uses. `config` is the session's own settings and `model` is the protocol's `ModelSelection`, `{ id: 'claude-sonnet-5' }`, which rides on the session's first turn because a session has no model until a turn does. `title` is what the session is called where the plugin already knows, and a session with none is named after its first turn. `prompt` is that first turn, and leaving it out is a session that opens with nobody speaking, which is what a plugin whose new thing has nothing to open with asks for - an automation's empty message, by contrast, is an automation that does nothing. A `prompt` that is there and blank is a mistake rather than a quiet session, the same way a name written as spaces is not a name.
 
 Two reads go with it. `host.sessionKept(uri)` answers whether this host keeps the session at a URI, which is how a plugin decides whether a leftover machine is one of its own to adopt. `host.sessionOwner(uri)` answers whose that session is, or nothing where this host has none, which is how a plugin adopts a session somebody else started - a bot linking one its owner already has - without putting work into a place its writer has no business being. `host.sessionOpens(uri)` answers whether this host can open that session now: running, or restored from its catalogue. The store keeps a row longer than a session lasts, since a session that ran no turn leaves nothing a restart can read, so a plugin that hands a session back to a person, such as a bot answering a person's talk, asks `sessionOpens` and not `sessionKept`. All three are promises read when they are called, because the plugin that registers the store may load after yours.
-
-A durable creation reservation answers its saved owner at its exact canonical URI, including after `named` rejects. That read does not probe backend history, admit the reservation or start a provider. It is ownership metadata, not proof of a usable session. Required creation metadata that is missing or unreadable rejects the read rather than reporting an absent session.
-
-After validating its own authoritative saved mapping, an owner can explicitly use that original session with `host.startSession({ owner, resume: uri })`. Supply only `owner` and `resume`, without a naming callback or creation overrides. The host validates the exact canonical URI and owner, reconstructs the saved request and default chat, and serializes this use with any original start still finishing. A naming callback must not await a resume of its own session. The host never remints its URI or replays an already admitted or uncertain initial prompt. This API does not by itself qualify a provider's native crash recovery; that still requires its custody and persistence guarantees.
 
 ### Starting a chat on a backend
 
@@ -1343,8 +1343,6 @@ The entry names `pools` - the keys it is charged to - and the reader charges not
 Two hosts behave differently on purpose. One whose daemon carries a `usage` store keeps the record. One with no store records nothing and does not fail, because there is nowhere to write rather than a plugin that got it wrong. A store that *is* there and refuses the write throws at the caller, so say what to do with that inside your own plugin.
 
 ### Reading a secret
-
-`host.serviceIdentityEnvironment(binding)` returns only a frozen `{ HAB_ID_TOKEN_FILE: string }` for a trusted source's write child. The owner must declare the literal `service-env:<binding>` grant in that plugin's configuration entry; binding identifiers use letters, digits, `_`, `.` or `-`. Wildcards in this namespace are invalid, and broader grants such as `*:*` do not confer this capability. An absent exact grant throws `SERVICE_IDENTITY_NOT_GRANTED`; missing native startup custody or a missing host callback throws `SERVICE_IDENTITY_UNAVAILABLE`. Native startup consumes the private `AHPD_SERVICE_TOKEN_FILE` pointer before plugins evaluate and removes private and legacy Hab identity variables from ambient environment. Never put this result in agent records, connector options, a vault or default child environment. Request it only when spawning the declared source's write child; reads and feeds receive no service identity. In-process plugins are trusted code and can read the returned file path.
 
 `host.secret(name)` answers the value behind a name in the host's vault, and is how a plugin reads one at the moment it needs it rather than at load. The second argument says whose work is reading it:
 
@@ -1640,8 +1638,8 @@ holds both names.
 | `categories` | The groups a client files the plugin under, such as `agent` or `connector` |
 | `links` | Where a person reads more, each a `{ "title", "url" }` |
 | `contracts` | The names each kind of registration may use. See [the contracts](#the-contracts) |
-| `grants` | What the plugin's own connection needs, as `<subject>:<operation>`. `ahpd plugin install` prints them and writes them into the entry only with `--grant` or a yes at a terminal. See [Declaring the grants](#declaring-the-grants) |
-| `callerGrants` | What the plugin's channels, methods and tunnel kinds require of a caller, as `<subject>:<operation>`. Advertised in `ahpd.grants` at load, which is the list a role editor draws. See [Declaring the grants](#declaring-the-grants) |
+| `grants` | The grants the plugin's own connection needs, each `<subject>:<operation>`. `ahpd plugin install` prints them and writes them into the entry only with `--grant` or a yes at a terminal, and never asks on a pipe, with `--json` or served. On a host with no users directory, an entry with no `grants` gets these. This is not the root's `ahpd.grants`, which is the catalogue of grants a role editor draws. See [A plugin is a client of its own host](#a-plugin-is-a-client-of-its-own-host) |
+| `callerGrants` | The grants the plugin's channels, methods and tunnel kinds require of a caller, each `<subject>:<operation>`. The host advertises each one in the root's `ahpd.grants` at load, so a role editor lists it before a caller is refused, and `ahpd plugin install` prints them as `Roles that use <name> must hold ...`. A manifest with the field that serves something needing a grant the list does not name is refused at load with `PLUGIN_GRANTS_UNDECLARED`, and the refusal names the grant. A manifest without it loads, with one line that names every grant to add. A wildcard is refused, and a grant that nothing the plugin registers asks for is reported and not advertised |
 | `icons` | What a client draws beside the plugin's name and each adapter's title. See [icons](#icons) |
 | `optionsSchema` | A JSON Schema for the options `apply` receives: its `properties` are the option keys, and its `required` list is what the configuration must set before the plugin is `ready`. The daemon reads it with no import, so a plugin switched off is still listed with the form a client draws and its values are still checked. See [Declaring the options](#declaring-the-options) |
 | `peerDependencies["@ahpd/sdk"]` | The compatibility range, checked against the `@ahpd/sdk` the daemon ships **before** the module is imported. It states the oldest sdk the plugin needs. A first-party plugin names the sdk of its release up to the next minor, such as `>=0.15.0-rc.4 <0.16.0-0` |
@@ -1659,43 +1657,6 @@ no `peerDependencies` loads, because absent is not incompatible.
 The module is still the contract: `entry` says what to import, `apply` says what
 it is. The manifest is kept on the contribution, so the plugin channel lists it
 without importing the module again.
-
-### Declaring the grants
-
-A host keeps two different lists, and a manifest declares both.
-
-- **`grants`** is what the plugin's **own connection** needs: what it may do when it acts on the host, such as writing a session's state or reading its own service environment. The same list is `plugins.<name>.grants` in the configuration, and `ahpd plugin install` writes it there with a person's consent.
-- **`callerGrants`** is what the plugin's **surface** requires of a caller: a channel, a method and a tunnel kind's operation each name one, and a role must hold it to use what the plugin serves. At load the host advertises each one in `ahpd.grants`, the catalogue a role editor draws, so the operations exist before any caller is refused.
-
-The two are separate on purpose: a manifest that carried callers' grants where the entry means the plugin's own would hand the plugin's connection rights it never asked for.
-
-```json
-"ahpd": {
-  "entry": "./dist/index.js",
-  "grants": ["session:state", "x-notes:put"],
-  "callerGrants": ["x-notes:read", "x-notes:put"]
-}
-```
-
-Both lists name one subject and one operation each. A wildcard - `x-notes:*`, `*:read` or `*:*` - is refused, because it names nothing the loader can compare and a person reading it cannot tell which subject or operation the plugin means.
-
-A manifest that carries `callerGrants` is held to it: a registration needing a grant the list does not name is a refusal at load, and the plugin does not load. A list that under-declares is worse than none, because a person reads what the plugin asks of roles and it then asks for more.
-
-What a role editor draws is what the plugin's registrations ask a caller for, never what the list alone says: declaring a grant no channel, method or tunnel kind here asks for - on its own subject or another plugin's - is reported and left out of `ahpd.grants`, because a role would be offered an operation no gate asks for. A group covers what it groups, so `push:read` covers a channel at `push:list`.
-
-```
-PLUGIN_GRANTS_UNDECLARED: plugin notes serves something that needs x-notes:put, which its manifest's callerGrants do not declare; add "x-notes:put" to the list
-```
-
-A manifest with no `callerGrants` at all still loads - every plugin written before this field existed does - and one line names every grant its registrations need, with the whole list to paste, so its author can add the field:
-
-```
-plugin notes needs x-notes:read, x-notes:put when it is used, and its manifest declares no callerGrants; add "callerGrants": ["x-notes:read", "x-notes:put"] so a role editor lists them before a caller is refused
-```
-
-`ahpd plugin install` reads the manifest without applying the plugin and prints both lists: what the entry will gain, and `Roles that use <name> must hold ...` for the surface. It writes the first into the entry only when a person consents: `--grant`, or a yes at a terminal. The list is printed before the question is asked, an entry that already answers a grant is not asked about it again (a group or a wildcard the entry holds counts), and `--no-enable` writes nothing (`--grant --no-enable` is refused by name). The second list is the manifest's declaration, printed for a person to read; what load draws into the role catalogue is what the plugin registers for it, so a declared word nothing registers is reported there and is never written to the entry. On a pipe, with `--json`, and over HTTP nobody can answer, so the install writes nothing and prints the command that would; a served request may consent by naming `grant`, and the payload answers what each manifest asked, what it declares its callers need, whether anyone consented, and whether anything was written. A manifest never grants itself. To grant later, re-run the install with `--grant`; the entry keeps the grants it already has and gains the new ones.
-
-A served install hands out only what its caller holds: a manifest that asks the new entry for a grant the caller does not hold is refused by name before anything is written, because `plugin:install` is permission to install code and not permission to give it powers the caller itself lacks. The deployment's own token and a person holding every asked grant are unaffected, and the terminal's own run is the owner and is not bounded.
 
 ### Icons
 
@@ -1774,6 +1735,7 @@ that method may be called with:
 | `tunnelKinds` | `registerTunnelKind(kind)`, by the kind's name |
 | `lists` | `registerList(list)`, by the list's `name` |
 | `kinds` | `registerKind(kind)`, by the kind's name |
+| `operations` | `registerOperation(operation)`, by the operation's id |
 | `tools` | `registerTool(tool)`, by the tool's `name` |
 | `sessionConfigs` | `registerSessionConfig(key, ...)`, by key |
 | `providerConfigurations` | `registerProviderConfiguration(registration)`, by `provider` |
@@ -1781,7 +1743,6 @@ that method may be called with:
 | `resourceProviders` | `registerResourceProvider(scheme, provider)`, by scheme |
 | `channels` | `registerChannel(scheme, channel)`, by scheme |
 | `methods` | `registerMethod(name, method)`, by name |
-| `grants` | `registerGrants(subject, entry)`, by subject |
 | `adapters` | `registerAdapter(adapter)`, by adapter name |
 | `triggerTypes` | `registerTriggerType(definition)`, by type |
 | `sessionMeta` | `registerSessionMeta(key, read)`, by key |
@@ -2178,10 +2139,10 @@ Six commands serve an agent:
 
 | Method | Grant | What it does |
 | --- | --- | --- |
-| `x-ahpd/agents/put` | `agent:put`, and the owner's | Makes or changes `{ id, engine, owner, name, description?, icon?, model?, config }`, checks `config` against the engine's schema, moves each secret to the vault, writes the record, calls the engine's `open` and folds the new agent list into the running host. Answers the row |
+| `x-ahpd/agents/put` | `agent:put`, and the owner's | Makes or changes `{ id, engine, owner, name, description?, icon?, model?, mcpServers?, config }`, checks `config` against the engine's schema, moves each secret to the vault, writes the record, calls the engine's `open` and folds the new agent list into the running host. `mcpServers` is the list of the host's own [MCP servers](../sdk/TOOLS.md#mcp-servers) its sessions are offered. Answers the row |
 | `x-ahpd/agents/remove` | `agent:remove`, and the owner's | Ends the sessions that run on `{ id }`, takes its secrets out of the vault and takes the record out |
 | `x-ahpd/agents/check` | `agent:put`, and the owner's | Builds `{ id }` again, asks its probe and answers the row with its alerts. A probe that has not answered in 10 seconds is `unreachable`. A record that is off is refused |
-| `x-ahpd/agents/disable` | `agent:put`, and the owner's | Writes `mode: disabled` on `{ id }`, folds the new list and answers the row. The record is not opened, and its sessions are kept |
+| `x-ahpd/agents/disable` | `agent:put`, and the owner's | Writes `mode: disabled` on `{ id }`, folds the new list and answers the row. The record is not opened, and its sessions are kept: they sleep at once, or finish a running turn and then sleep, as the daemon's `agentOffSessions` says. A session whose turn still runs when the agent is enabled again stays awake |
 | `x-ahpd/agents/pause` | `agent:put`, and the owner's | Writes `mode: paused` on `{ id }`, folds the new list and answers the row. The record stays open with its alerts, and its sessions are kept |
 | `x-ahpd/agents/enable` | `agent:put`, and the owner's | Writes `mode: enabled` on `{ id }`, opens the record again, folds the new list and answers the row |
 
@@ -2191,18 +2152,6 @@ agent needs a membership of that team, and a `user:<id>` agent needs the caller
 to be that person. `agent:all` is the one grant that widens the rule: it reads
 every agent and removes any, whoever owns it, which is what an operator's role
 is given.
-
-Every row also carries `revision`: the number of writes the record has taken. The host writes it and never a caller, and it goes up by one on every write - `put`, `remove`'s record removal excepted, and each of `enable`, `pause` and `disable`. A record written before the host counted reads as `0`, so its first edit is revision 1.
-
-`put`, `remove`, `enable`, `pause` and `disable` take an optional `ifRevision`: the number the caller read. Omitted is last-writer-wins, which is what a caller written before the count was does. A number that disagrees with the record is refused, and the refusal carries what a form needs to draw again:
-
-```json
-{ "code": -32602,
-  "message": "alpha is at revision 4, not 2: re-read the agent and try again",
-  "data": { "staleRevision": 4, "row": { "id": "alpha", "revision": 4, "...": "the row as the channel lists it" } } }
-```
-
-A record that is not there refuses with `staleRevision: 0` and no `row`, so a client branches on one value: 0 means nothing holds the id, anything else comes with the current row beside it. `ifRevision: 0` on a `put` is therefore create-or-fail - it succeeds only where no record holds the id - and on a `remove` it can never succeed.
 
 An agent's id is unique across every owner, because a client names an agent by
 its id alone: a put never takes an id another record holds, and it never takes
@@ -2374,8 +2323,6 @@ What a plugin opens while it runs, it closes in a closer registered with `host.r
 An unload of a plugin that registered an agent ends every session running on that agent, before the closers run. The agent is gone from the root state afterwards, so disabling an agent plugin stops the work it served.
 
 The code a plugin points at can move while its entry stays as it was, which no change to the file can show. `ahpd plugin reload <name>` closes the plugin and imports its module again from a URL of its own, so the code on disk now runs. `ahpd plugin update` reloads each plugin it moved. An AHP client asks with `x-ahpd/plugins/reload`, which takes `{ id }`, and needs `plugin:reload`. A plugin with a port or a URI scheme cannot be swapped, so it answers `restart: true` as it does for new options.
-
-`ahpd plugin update` reads the manifest of each version it lands, the way install does. An update never grants or revokes, only reports. A version whose `grants` or `callerGrants` is a list the loader would refuse, or which has no `ahpd` field at all, is not kept: the version the package moved from goes back and the reason is named, because an update that lands something that cannot load is not an update. A call that moved nothing reads no new manifest, because the version on disk is the one that was there - a plugin list's own check still runs, since what a list names is not what npm installed. The update also says what the new manifest asks its entry for and the entry does not hold, and which grants the entry holds that the manifest no longer asks for - a grant is a decision a person made, so nothing removes one. A call that stops on a package it refused has still moved the ones before it: those are imported again first, so the daemon runs the code that is on disk.
 
 A name the file does not hold is a package a plugin uses. Its code has no entry to import again, so the daemon asks for a restart.
 

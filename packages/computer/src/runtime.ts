@@ -4,6 +4,7 @@ import { createWriteStream, existsSync, lstatSync, mkdtempSync, readdirSync, rea
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, posix, resolve } from 'node:path';
 import { hostPathOf, machinePathOf, ownerOf, partTarget } from '@ahpd/sdk';
+import type { SshBoxRecord } from './owners.js';
 import type { BroughtBack, Owner, ResolvedSeed, Spawn, SpawnOptions } from '@ahpd/sdk';
 import { parse as parseJsonc } from 'jsonc-parser';
 import type { ParseError } from 'jsonc-parser';
@@ -18,6 +19,7 @@ import type { GitGuard, GitMounts, SessionTree } from './gitdir.js';
 import { codeRouteOf } from './clone.js';
 import type { CodeRoute } from './clone.js';
 import { sandboxRunArgs, sandboxSecurityOptions } from './sandbox.js';
+import { testRunFlags, testRunLabels } from './testrun.js';
 import { bringBack, bundledInto, checkedOut, fetchedInto, followOfCopy, gitConfigOf, hostGit, keepUncommitted, movesOver } from './machinegit.js';
 import type { FarSeed, MachineGit, Ran } from './machinegit.js';
 import { absoluteOnHost, mountParts } from './manifest.js';
@@ -313,6 +315,11 @@ export interface MachineSpec {
    * features, the mounts or the user in there.
    */
   devcontainer?: string;
+  /**
+   * The box this machine is, when a create on `ssh` makes it: the connector it
+   * is reached with and what it is for. Nothing is made on the box.
+   */
+  ssh?: SshBoxRecord;
   /** The label every machine this provider made carries. */
   label: string;
   cpus?: string;
@@ -727,6 +734,15 @@ export interface ComputerRuntime {
    * which machines those are.
    */
   suspend?(id: string): Promise<void>;
+  /**
+   * What the runtime's own log of events says of one machine since `since`,
+   * an ISO time, one line each, oldest first.
+   *
+   * Read for a machine that a create made and that is gone, where nothing else
+   * can be asked of it: Docker keeps the container's events after it is
+   * removed. Absent where a runtime keeps no such log.
+   */
+  eventsOf?(id: string, since: string): Promise<string[]>;
   /** Let one suspended machine run again from where it was held. */
   resume?(id: string): Promise<void>;
   /**
@@ -1525,6 +1541,7 @@ const runOptionsOf = (spec: MachineSpec, guard: GitGuard, route?: PartRoute): {
       ...(spec.profile === undefined || spec.profile === '' ? {} : { [MACHINE_PROFILE]: spec.profile }),
       ...(spec.parts === undefined ? {} : { [MACHINE_PARTS]: partsLabel(spec.parts, spec.hostParts) }),
       ...((spec.states ?? []).length === 0 ? {} : { [MACHINE_STATE]: 'volume' }),
+      ...testRunLabels(),
     },
     ...(spec.cpus === undefined ? {} : { cpus: spec.cpus }),
     ...(spec.memory === undefined ? {} : { memory: spec.memory }),
@@ -2134,7 +2151,7 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
         const looking = helper();
         let filled = false;
         try {
-          await must(['create', '--name', looking, '-v', `${volume}:${at}`, part.tag, 'x']);
+          await must(['create', '--name', looking, ...testRunFlags(), '-v', `${volume}:${at}`, part.tag, 'x']);
           const read = await ran(options, ['cp', `${looking}:${at}/${FILLED_MARKER}`, '-']);
           filled = read.code === 0;
           const used = filled ? markerUsed(firstFileOf(Buffer.from(read.stdout, 'utf8'))?.toString('utf8') ?? '') : undefined;
@@ -2148,10 +2165,12 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
         if (filled) return volume;
         await must(['volume', 'rm', volume]);
       }
+      // Never the test run's label: a part volume is a cache every run on this
+      // Docker shares by name, and one run's teardown would take it from another.
       await must(['volume', 'create', '--label', `${PART_VOLUME_LABEL}=${part.tag}`, volume]);
       const filling = helper();
       try {
-        await must(['create', '--name', filling, '-v', `${volume}:${at}`, part.tag, 'x']);
+        await must(['create', '--name', filling, ...testRunFlags(), '-v', `${volume}:${at}`, part.tag, 'x']);
         await must(['cp', '-', `${filling}:${at}`], undefined, marker());
       }
       finally {
@@ -2242,7 +2261,7 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
     if (known !== undefined) return known;
     const reading = (async () => {
       const id = async (flag: string): Promise<string> =>
-        (await must(['run', '--rm', '--user', user, image, 'id', flag])).trim();
+        (await must(['run', '--rm', ...testRunFlags(), '--user', user, image, 'id', flag])).trim();
       try {
         const [uid, gid] = [await id('-u'), await id('-g')];
         return /^\d+$/.test(uid) && /^\d+$/.test(gid) ? { uid: Number(uid), gid: Number(gid) } : undefined;
@@ -2296,7 +2315,7 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
       const dir = posix.basename(at);
       if (dir === '') throw new Error(`${machine} cannot seed ${state.volume} at ${at}, which has no directory above it`);
       try {
-        if ('image' in into) await must(['create', '--name', container, '-v', `${state.volume}:${SEED_AT}`, into.image, 'x']);
+        if ('image' in into) await must(['create', '--name', container, ...testRunFlags(), '-v', `${state.volume}:${SEED_AT}`, into.image, 'x']);
         const out = await ran(options, ['cp', `${container}:${at}/${SEED_STAMP}`, '-']);
         let stamp: Record<string, unknown> | undefined;
         try {
@@ -2363,6 +2382,10 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
    * said in the log and not thrown: the first error is the one that says why
    * the machine was not made, and it is the one the caller is answered with.
    */
+  /** Whether Docker refused a make because a container already has the name, in Docker's own words. */
+  const nameTaken = (error: unknown): boolean =>
+    /Conflict\. The container name "[^"]*" is already in use/u.test(error instanceof Error ? error.message : String(error));
+
   const cleanUpFailed = async (container: string, volume: string | undefined): Promise<void> => {
     const gone = await ran(options, ['rm', '-f', container]);
     if (gone.code !== 0) {
@@ -3393,7 +3416,7 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
         : remote
           ? { binds: [], volume: machinePathOf(spec.repository ?? spec.folder), copy: true }
           : guardedMounts(spec.gitDir, spec.repository ?? spec.folder, stateDirOf(options), guard, tree);
-      const flags = ['--name', spec.name, '--label', spec.label];
+      const flags = ['--name', spec.name, '--label', spec.label, ...testRunFlags()];
       if (spec.agents !== undefined && spec.agents.length > 0) {
         flags.push('--label', `${MACHINE_AGENTS}=${spec.agents.join(',')}`);
       }
@@ -3557,7 +3580,12 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
         }
       }
       catch (error) {
-        await cleanUpFailed(spec.name, git !== undefined && guard === 'fetch' ? gitVolumeOf(spec.name) : undefined);
+        /*
+         * A run Docker refused because the name is taken made nothing: the
+         * container of that name is another create's machine, and is left as it
+         * is.
+         */
+        if (!nameTaken(error)) await cleanUpFailed(spec.name, git !== undefined && guard === 'fetch' ? gitVolumeOf(spec.name) : undefined);
         throw error;
       }
       return { id: spec.name, image, status: 'running', created: new Date().toISOString() };
@@ -3587,6 +3615,19 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
      * machine whose work cannot be read out is kept, with its volumes, and a
      * machine that is not up is started again for the commands that read it.
      */
+    /*
+     * The container's events, as `docker events` keeps them: what happened to
+     * it, with the exit code of a container that ended. Read by name, because a
+     * container that is gone is not there to locate.
+     */
+    eventsOf: async (id, since) => {
+      const held = await ran(options, [
+        'events', '--since', since, '--until', new Date().toISOString(), '--filter', `container=${id}`,
+        '--format', '{{.Action}}{{with index .Actor.Attributes "exitCode"}} exitCode={{.}}{{end}}',
+      ]);
+      return held.code === 0 ? held.stdout.split('\n').map((one) => one.trim()).filter((one) => one !== '') : [];
+    },
+
     remove: async (id) => {
       const held = await heldOrFail(id);
       const { at, record: found } = held;
@@ -3817,7 +3858,7 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
           if (typeof image === 'string' && (await ran(options, ['image', 'inspect', image])).code === 0) {
             const looking = `ahpd-part-fill-${randomUUID().slice(0, 8)}`;
             try {
-              await must(['create', '--name', looking, '-v', `${volume}:/opt/ahpd/part`, image, 'x']);
+              await must(['create', '--name', looking, ...testRunFlags(), '-v', `${volume}:/opt/ahpd/part`, image, 'x']);
               const read = await ran(options, ['cp', `${looking}:/opt/ahpd/part/${FILLED_MARKER}`, '-']);
               const marked = read.code === 0 ? markerUsed(firstFileOf(Buffer.from(read.stdout, 'utf8'))?.toString('utf8') ?? '') : undefined;
               if (marked !== undefined) used = Number.isNaN(used) ? marked : Math.max(used, marked);

@@ -6,7 +6,7 @@
  * when everything loads, and that a file holding something else is refused
  * rather than read as "nothing failed".
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -17,6 +17,7 @@ import {
   readPluginFailures,
   writePluginFailures,
 } from '../src/pluginfailures.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 let root: string;
 
@@ -25,7 +26,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  rmSync(root, { recursive: true, force: true });
+  clearFolder(root);
 });
 
 describe('pluginFailuresOf', () => {

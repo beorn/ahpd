@@ -262,6 +262,15 @@ it('closes every connection a plugin opened when the daemon stops', async () => 
 const refused = (lines: string[], method: string): string =>
   lines.find((line) => line.startsWith(`${BY} refused ${method}:`)) ?? '';
 
+it('holds a plugin to the grants its entry names over its manifest\'s grants, on a host with no users', async () => {
+  // The manifest asks for `session:create`; the entry's own list leaves it out.
+  const { lines } = await started({ name: SPEC, grants: ['session:state'] });
+  await until(() => refused(lines, 'createSession') !== '', 'the plugin to be refused a session');
+
+  expect(refused(lines, 'createSession')).toContain(`plugin:${BY} may not session:create here`);
+  expect(lines).not.toContain(`${BY} opened ${SESSION}`);
+});
+
 it('refuses a plugin whose entry grants it nothing the session it asks for', async () => {
   const { lines } = await started(SPEC, { users: directory() });
   await until(() => refused(lines, 'createSession') !== '', 'the plugin to be refused a session');

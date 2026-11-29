@@ -1,5 +1,5 @@
 import { posix } from '../../../tools/posix.ts';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,9 +7,11 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { devContainer } from '../src/devcontainer.js';
 import { isSandboxSupported, prepareSandboxOverride } from '../src/containersandbox.js';
 import { sandboxRunArgs, sandboxSecurityOptions } from '../src/sandbox.js';
+import { testRunFlags } from '../src/testrun.js';
 import { closeAll, keepingPort } from './support/closing.js';
 import type { ContainerSink } from '../../sdk/src/types/containers.js';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 // Each scripted CLI call is a process of its own: see `PROCESS_CASE_MS`.
 vi.setConfig({ testTimeout: PROCESS_CASE_MS });
@@ -29,7 +31,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await closeAll();
-  rmSync(root, { recursive: true, force: true });
+  clearFolder(root);
 });
 
 /** A folder that is a dev container, with the definition a test names. */
@@ -213,5 +215,5 @@ it.skipIf(!posix)('puts the sandbox options in an environment configuration and 
   expect(made.sandboxSupported).toBe(true);
   expect(where.sandboxes).toEqual([true]);
   const config = JSON.parse(readFileSync(join(root, 'environments', 'env-1', 'devcontainer.json'), 'utf8')) as { runArgs: string[] };
-  expect(config.runArgs).toEqual(sandboxRunArgs);
+  expect(config.runArgs).toEqual([...sandboxRunArgs, ...testRunFlags()]);
 });

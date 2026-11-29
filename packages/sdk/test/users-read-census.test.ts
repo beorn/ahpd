@@ -69,7 +69,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/spawn.ts', 'people: options.users !== undefined,', 'identity', 'whether the host has people'],
   ['host/tooling.ts', 'if (options.users === undefined) return undefined;', 'identity', "the person a chat's turn acts for"],
   ['host/tooling.ts', 'const hasDirectory = options.users !== undefined;', 'grant', 'mayUseAgent; with no directory every agent is the host’s'],
-  ['host/tooling.ts', 'if (options.users === undefined || caller.root === true) return true;', 'grant', 'callerMay: a tool caller, not a connection (806f0ee5)'],
+  ['host/tooling.ts', 'if (!heldToGrants(caller, options.users !== undefined)) return true;', 'grant', 'callerMay: a tool caller, not a connection (806f0ee5), through heldToGrants'],
 ];
 
 const key = (file: string, line: string): string => `${file}\u0000${line}`;

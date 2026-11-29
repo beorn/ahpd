@@ -87,48 +87,15 @@ export function createServers(ctx: SessionContext): Servers {
 
   /** What each server that needs signing in published about itself, by name. */
   const wanted = new Map<string, Published>();
+
   /**
-   * What each server a client signed in published, by name, kept after it
-   * leaves `wanted`: a renewal for the same resource is applied on arrival,
-   * not only once the old token has run out and the server asks again.
+   * What each server a client's token signed in published about itself, by
+   * name: the servers a later token for the same resource renews.
    */
   const signedIn = new Map<string, Published>();
-  /*
-   * A record's mark that this server needs a person's token (#39198, option A
-   * of @cto 871ffc8f/b8fa5918): the wait starts here, because the pipe's tools
-   * server answers `initialize` 200 with no token, so the CLI reports it
-   * `connected` and would never say `needs-auth` on its own. The resource is
-   * the entry's own URL, the identifier the MCP authorization spec names.
-   * Discovery below never overwrites one of these: it skips a name already in
-   * `wanted`.
-   */
-  for (const [name, entry] of Object.entries(mcpServers)) {
-    if (bag(entry)['requiresClientToken'] !== true) continue;
-    const url = urlOf(entry);
-    if (url === undefined) continue;
-    wanted.set(name, { resource: url, resource_name: name });
-  }
-  /**
-   * The servers this record declares, beside what the CLI reported (#39198).
-   *
-   * A declared entry exists before any CLI answers for it, and a marked one
-   * must be published `authRequired` from the session's first list rather than
-   * after a turn. A name the CLI did report keeps the CLI's row.
-   */
-  const withDeclared = (found: unknown[]): unknown[] => {
-    const seen = new Set(found.map((raw) => str(bag(raw).name) ?? ''));
-    return [...found, ...Object.keys(ctx.mcpServers).filter((name) => !seen.has(name)).map((name) => ({ name }))];
-  };
-  /** The servers whose client token ran out, by name: `authRequired` with reason `expired` until a new one arrives. */
+
+  /** The servers whose client's token ran out, by name, until a token signs each in again. */
   const lapsed = new Set<string>();
-  /** A server gone from the session's set holds no sign-in to renew or expire. */
-  const prune = (): void => {
-    for (const name of [...signedIn.keys(), ...lapsed]) {
-      if (ctx.mcpServers[name] !== undefined) continue;
-      signedIn.delete(name);
-      lapsed.delete(name);
-    }
-  };
 
   /**
    * The servers a client's stop switched off, by name.
@@ -215,7 +182,7 @@ export function createServers(ctx: SessionContext): Servers {
     const own = (given: unknown[]): unknown[] => given.filter((raw) => !skills.mine(str(bag(raw).name) ?? ''));
     ctx.customizations = customizationsOf(
       { ...reported.init, ...(Array.isArray(reported.init.commands) ? { commands: own(reported.init.commands) } : {}) },
-      withDeclared(reported.mcp), own(reported.skills), wanted, plugins, handed, off, diskNow(), stopRequested, lapsed,
+      reported.mcp, own(reported.skills), wanted, plugins, handed, off, diskNow(), stopRequested, lapsed,
     );
     skills.lay(ctx.customizations);
     if (JSON.stringify(ctx.customizations) !== was) {
@@ -261,13 +228,20 @@ export function createServers(ctx: SessionContext): Servers {
    *
    * Only the remote ones: a stdio server has no URL, so there is no protected
    * resource to describe and it stays an error. Cached by name, because the
-   * status is re-read on every refresh and the metadata does not move.
+   * status is re-read on every refresh and the metadata does not move: a
+   * signed-in server that asks again waits under what it published before.
    */
   const discover = async (servers: unknown[]): Promise<void> => {
     await Promise.all(servers.map(async (raw) => {
       const server = bag(raw);
       const name = str(server.name);
       if (name === undefined || str(server.status) !== 'needs-auth' || wanted.has(name)) return;
+      const before = signedIn.get(name);
+      if (before !== undefined) {
+        signedIn.delete(name);
+        wanted.set(name, before);
+        return;
+      }
       const url = urlOf(ctx.mcpServers[name] ?? server.config);
       if (url === undefined) return;
       wanted.set(name, await protectedResource(url, name).catch(() => ({ resource: url, resource_name: name })) as Published);
@@ -287,7 +261,6 @@ export function createServers(ctx: SessionContext): Servers {
   const refreshMcp = async (): Promise<void> => {
     const to = ctx.query;
     if (to === undefined) return;
-    prune();
     const found = await to.mcpServerStatus().then(reportedServers).catch(() => undefined);
     // A CLI that does not answer, or was put away meanwhile, says nothing of its servers.
     if (found === undefined || ctx.disposed || ctx.query !== to) return;
@@ -372,6 +345,12 @@ export function createServers(ctx: SessionContext): Servers {
      * redrawn whether or not anything moved.
      */
     const still = new Set(found.map((raw) => str(bag(raw).name) ?? ''));
+    for (const name of [...wanted.keys(), ...signedIn.keys()]) {
+      if (still.has(name)) continue;
+      wanted.delete(name);
+      signedIn.delete(name);
+      lapsed.delete(name);
+    }
     for (const entry of [...ctx.customizations]) {
       if (str(entry.type) !== 'mcpServer' || still.has(str(entry.name) ?? '')) continue;
       ctx.customizations.splice(ctx.customizations.indexOf(entry), 1);
@@ -575,7 +554,7 @@ export function createServers(ctx: SessionContext): Servers {
       .map((name) => ({ name }));
     const skills = named('skill');
     const handed = new Set((ctx.options.plugins ?? []).map((one) => one.path));
-    const scanned = customizationsOf({ commands: skills, agents: named('agent') }, withDeclared(named('mcpServer')), skills, wanted, [], handed, [], disk, stopRequested, lapsed);
+    const scanned = customizationsOf({ commands: skills, agents: named('agent') }, named('mcpServer'), skills, wanted, [], handed, [], disk, stopRequested, lapsed);
     const own = (ctx.options.seedCustomizations ?? []).filter((one) => str(one.type) !== 'mcpServer');
     const held = new Set(own.map((one) => str(one.id)));
     return [...own, ...scanned.filter((one) => !held.has(str(one.id)))].map((one) => {
@@ -824,9 +803,10 @@ export function createServers(ctx: SessionContext): Servers {
      * A token a client signed in with, put where the server will use it.
      *
      * The server the client's target named, or the first that waits for the
-     * resource when it named none. Either way only a server waiting for that
-     * resource takes it, and a named one takes it alone, even beside another
-     * server that waits for the same resource.
+     * resource when it named none. Only a server of that resource takes it,
+     * and a named one takes it alone, even beside another server that waits
+     * for the same resource. A named server takes it whether it waits or a
+     * token signed it in before, which makes the token its renewal.
      *
      * The whole set is re-declared, not the one server: `setMcpServers`
      * replaces the SDK's dynamic servers with what it is given, so sending one
@@ -834,13 +814,11 @@ export function createServers(ctx: SessionContext): Servers {
      * which is when the CLI tries the header.
      */
     authenticated: async (resource, token, server) => {
-      // A server waiting to sign in first, then one already signed in, whose
-      // token this renews.
       const named = server === undefined
-        ? [...wanted.entries(), ...signedIn.entries()].find(([, published]) => published.resource === resource)?.[0]
+        ? [...wanted.entries()].find(([, published]) => published.resource === resource)?.[0]
         : serverNamed(server);
       const to = ctx.query;
-      const published = named === undefined ? undefined : wanted.get(named) ?? signedIn.get(named);
+      const published = named === undefined ? undefined : wanted.get(named) ?? (server === undefined ? undefined : signedIn.get(named));
       if (named === undefined || published?.resource !== resource || to === undefined) return false;
       // The set the session holds now, its in-process servers among it: the
       // client tools' declarations replace the set the session started with.
@@ -853,19 +831,15 @@ export function createServers(ctx: SessionContext): Servers {
       try {
         await to.setMcpServers(ctx.mcpServers as never);
         await to.reconnectMcpServer(named);
-        // Discovered again next time: a server that connects is no longer one
-        // anybody needs to sign into. It is kept as signed in, so a renewal
-        // reaches it before the token it holds runs out. Recorded only once
-        // the reconnect has taken, so a failure leaves the server where it was
-        // instead of claiming a token it never got.
+        // A server that connects is no longer one anybody needs to sign
+        // into, and is kept for its renewal. One whose reconnect failed
+        // still waits.
         wanted.delete(named);
-        signedIn.set(named, published);
         lapsed.delete(named);
+        signedIn.set(named, published);
       }
       catch (error) {
-        // Said, not swallowed: a renewal that fails here leaves the server on
-        // a token that is about to run out.
-        ctx.options.log?.(`the token for ${named} was not applied: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+        ctx.options.log?.(`@ahpd/agent-claude: the MCP server ${named} did not reconnect with its token: ${error instanceof Error ? error.message : String(error)}`, 'warn');
         return false;
       }
       await refreshMcp();
@@ -873,36 +847,41 @@ export function createServers(ctx: SessionContext): Servers {
     },
 
     /*
-     * A client's token for one server ran out, as the host's clock says.
+     * A token a client aimed at one server has run out.
      *
-     * The spec's signal for an MCP server is its customization's state, not a
-     * notification: the server goes back to `authRequired` with reason
-     * `expired`, and the header that no longer works is taken out of the set
-     * the CLI holds. A token that arrives after it applies as a first one does.
+     * The server's `Authorization` header goes, the whole set is re-declared
+     * without it, and the server waits for a sign-in again under what it
+     * published, drawn `authRequired` with reason `expired` until a token
+     * arrives. Only a server of that resource that a token signed in, or one
+     * already waiting for it again, takes the expiry.
      */
     expired: async (resource, server) => {
       const named = serverNamed(server);
-      const published = named === undefined ? undefined : signedIn.get(named) ?? wanted.get(named);
       const to = ctx.query;
-      if (named === undefined || published?.resource !== resource || to === undefined) return false;
-      const config = ctx.mcpServers[named];
-      if (config === undefined) return false;
-      const { Authorization: _gone, ...headers } = (typeof config.headers === 'object' && config.headers !== null
-        ? config.headers
-        : {}) as Record<string, string>;
-      ctx.mcpServers[named] = Object.keys(headers).length > 0 ? { ...config, headers } : (({ headers: _none, ...rest }) => rest)(config);
+      const published = named === undefined ? undefined : signedIn.get(named) ?? wanted.get(named);
+      const config = named === undefined ? undefined : ctx.mcpServers[named];
+      if (named === undefined || published?.resource !== resource || config === undefined || to === undefined) return false;
+      const headers = typeof config.headers === 'object' && config.headers !== null
+        ? { ...config.headers as Record<string, string> }
+        : {};
+      delete headers.Authorization;
+      const { headers: _held, ...rest } = config;
+      ctx.mcpServers[named] = Object.keys(headers).length > 0 ? { ...rest, headers } : rest;
       signedIn.delete(named);
       wanted.set(named, published);
       lapsed.add(named);
-      try { await to.setMcpServers(ctx.mcpServers as never); }
+      try {
+        await to.setMcpServers(ctx.mcpServers as never);
+      }
       catch (error) {
-        ctx.options.log?.(`the expired token for ${named} was not taken out: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+        ctx.options.log?.(`@ahpd/agent-claude: the MCP server ${named} kept its expired token: ${error instanceof Error ? error.message : String(error)}`, 'warn');
       }
       await refreshMcp();
       return true;
     },
 
     awaiting: () => [...wanted.values()].map((published) => published.resource),
+
     /**
      * Stop one, by the CLI's disabled flag.
      *

@@ -1,7 +1,7 @@
 import { createPeer, receive } from './rpc.js';
 import { watchClient } from './liveness.js';
 import type {
-  Admission, Bounds, Connected, Door, DoorOptions, Listener, ListenOptions, NodeRequestListener, OnConnect, Opened, Raw, RequestHandler, RequestsListener, RequestsOptions, Runtime, StdioOptions, Tap,
+  Admission, Bounds, Connected, Door, DoorOptions, Listener, ListenOptions, NodeRequestListener, OnConnect, Opened, Raw, RequestHandler, RequestsListener, RequestsOptions, Runtime, Silent, StdioOptions, Tap,
 } from './types/listen.js';
 import type { Principal } from './types/users.js';
 import type { Bounding, Peer } from './types/rpc.js';
@@ -38,6 +38,8 @@ interface Bound {
   peer: ReturnType<typeof createPeer>;
   connected: Connected | Raw;
   seen: ReturnType<typeof tapping>;
+  /** The check that the client is still there. */
+  alive: ReturnType<typeof watchClient>;
 }
 
 /**
@@ -50,6 +52,9 @@ const take = (held: Connected | Raw, peer: Peer, text: string): void => {
   if ('raw' in held) held.raw(text);
   else receive(text, peer, (request) => held.handle(request));
 };
+
+/** What the host said becomes of a silent client: a raw connection says nothing, and is closed. */
+const silentOf = (held: Connected | Raw): Silent | undefined => ('raw' in held ? undefined : held.silent);
 
 /** Where a connection came in, what it is and which node it is, as the connection handler is told it. */
 const openedOf = (seen: {
@@ -282,7 +287,7 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
     } }).Bun;
     // Per socket, because Bun's handler table is one set of callbacks for
     // every connection - `ws` is the only thing distinguishing them.
-    const bound = new Map<BunSocket, Bound & { alive: ReturnType<typeof watchClient> }>();
+    const bound = new Map<object, Bound>();
     const server = Bun.serve({
       port: options.port,
       hostname: host,
@@ -331,23 +336,20 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
             principal?: Principal; root?: boolean; node?: string; url?: string; address?: string; forwardedFor?: string;
             userAgent?: string; origin?: string;
           } | undefined;
+          const connected = onConnect(peer, arrival?.principal, arrival?.root, openedOf({
+            url: arrival?.url,
+            node: arrival?.node,
+            socket: number,
+            address: arrival?.address,
+            forwardedFor: arrival?.forwardedFor,
+            userAgent: arrival?.userAgent,
+            origin: arrival?.origin,
+          }));
           bound.set(ws, {
             peer,
-            connected: onConnect(peer, arrival?.principal, arrival?.root, openedOf({
-              url: arrival?.url,
-              node: arrival?.node,
-              socket: number,
-              address: arrival?.address,
-              forwardedFor: arrival?.forwardedFor,
-              userAgent: arrival?.userAgent,
-              origin: arrival?.origin,
-            })),
+            connected,
             seen,
-            alive: watchClient({
-              ping: () => { ws.ping(); },
-              close: () => ws.close(GOING_AWAY, HEARTBEAT_TIMEOUT),
-              isOpen: () => ws.readyState === 1,
-            }),
+            alive: watchClient(peer, { close: () => ws.close(), isOpen: () => ws.readyState === 1 }, {}, silentOf(connected)),
           });
         },
         message(ws: BunSocket, raw: string | Uint8Array) {
@@ -357,9 +359,6 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
           held.seen.in(text);
           held.alive.heard(text);
           take(held.connected, held.peer, text);
-        },
-        pong(ws: BunSocket) {
-          bound.get(ws)?.alive.heard();
         },
         close(ws: BunSocket) {
           const held = bound.get(ws);
@@ -379,7 +378,7 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       guarded: token !== undefined,
       // The sockets first, since a stop waits on an open one as on a request.
       close: () => {
-        for (const ws of bound.keys()) ws.close(GOING_AWAY, STOPPING);
+        for (const ws of bound.keys()) (ws as BunSocket).close(GOING_AWAY, STOPPING);
         return stopBun(server);
       },
     };
@@ -413,7 +412,6 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       const forwardedFor = request.headers.get('x-forwarded-for') ?? undefined;
       const userAgent = request.headers.get('user-agent') ?? undefined;
       const origin = request.headers.get('origin') ?? undefined;
-      // Deno sends control pings and checks pongs with its default idle timeout.
       const { socket, response } = Deno.upgradeWebSocket(request);
       sockets.add(socket);
       let held: Bound | undefined;
@@ -428,12 +426,14 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
         }, bounding);
         // Closed over rather than carried on the socket: this handler already
         // has the answer the upgrade was decided on.
+        const connected = onConnect(peer, identity.principal, identity.root, openedOf({
+          url: request.url, node: identity.node, socket: number, address, forwardedFor, userAgent, origin,
+        }));
         held = {
           peer,
-          connected: onConnect(peer, identity.principal, identity.root, openedOf({
-            url: request.url, node: identity.node, socket: number, address, forwardedFor, userAgent, origin,
-          })),
+          connected,
           seen,
+          alive: watchClient(peer, { close: () => socket.close(), isOpen: () => socket.readyState === 1 }, {}, silentOf(connected)),
         };
       };
       socket.onmessage = (event) => {
@@ -441,9 +441,10 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
         if (!open) return;
         const text = String(event.data);
         open.seen.in(text);
+        open.alive.heard(text);
         take(open.connected, open.peer, text);
       };
-      socket.onclose = () => { sockets.delete(socket); held?.peer.close(); held?.connected.close(); held = undefined; };
+      socket.onclose = () => { sockets.delete(socket); held?.alive.stop(); held?.peer.close(); held?.connected.close(); held = undefined; };
       return response;
     });
     return {
@@ -540,18 +541,13 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       origin: request.headers.origin,
     }));
     decided.delete(request);
-    const alive = watchClient({
-      ping: () => socket.ping(),
-      close: () => socket.close(GOING_AWAY, HEARTBEAT_TIMEOUT),
-      isOpen: () => socket.readyState === 1,
-    });
+    const alive = watchClient(peer, { close: () => socket.close(), isOpen: () => socket.readyState === 1 }, {}, silentOf(connected));
     socket.on('message', (raw) => {
       const text = typeof raw === 'string' ? raw : raw.toString('utf8');
       seen.in(text);
       alive.heard(text);
       take(connected, peer, text);
     });
-    socket.on('pong', () => { alive.heard(); });
     socket.on('close', () => { alive.stop(); peer.close(); connected.close(); });
   });
 
@@ -637,11 +633,11 @@ export async function serveRequests(options: RequestsOptions, handler: RequestHa
  */
 const CLOSE_GRACE_MS = 2_000;
 
-/** The close code for an endpoint going away, as defined by RFC 6455. */
+/** The close code each WebSocket client gets when its listener closes: 1001, going away. */
 const GOING_AWAY = 1001;
 
+/** The reason sent with `GOING_AWAY`. */
 const STOPPING = 'the host is stopping';
-const HEARTBEAT_TIMEOUT = 'WebSocket heartbeat timed out';
 
 /**
  * Close a `node:http` server: the port at once, idle connections at once and
@@ -797,7 +793,7 @@ export async function overStdio(options: StdioOptions, onConnect: OnConnect): Pr
 /** A server `Bun.serve` answered: `stop(true)` drops the connections still open, `stop(false)` waits for them. */
 interface BunServer { stop(closeActive?: boolean): void | Promise<void>; port: number }
 
-interface BunSocket { send(text: string): unknown; ping(): unknown; close(code?: number, reason?: string): void; readyState: number; getBufferedAmount(): number; data?: unknown }
+interface BunSocket { send(text: string): unknown; close(code?: number, reason?: string): void; readyState: number; getBufferedAmount(): number; data?: unknown }
 
 interface DenoSocket {
   send(text: string): void;
@@ -841,11 +837,10 @@ interface NodeServer {
 
 interface NodeSocket {
   send(text: string): void;
-  ping(): void;
-  close(code?: number, reason?: string): void;
+  close(): void;
   readyState: number;
   /** What `ws` has taken and the client has not read, as `@types/ws` declares it. */
   bufferedAmount: number;
   on(event: 'message', handler: (raw: string | Buffer) => void): void;
-  on(event: 'close' | 'pong', handler: () => void): void;
+  on(event: 'close', handler: () => void): void;
 }

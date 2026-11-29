@@ -1,8 +1,31 @@
+import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gitSync } from './git.ts';
+import { armReap, TEST_RUN } from './test-reap.ts';
+
+/** The variable `test-run.mjs` names the run's folder in, for the setup to take. */
+export const TEST_RUN_DIR = 'AHPD_TEST_RUN_DIR';
+
+/**
+ * Remove a run's folder, and say a folder Windows will not let go of, not
+ * throw it. Every test has passed or failed by now, and a file a process still
+ * holds open fails the removal with `EBUSY` or `EPERM`; a throw here failed a
+ * job whose tests had all passed. The line names the folder, so a process a
+ * test left running is still seen.
+ */
+export const removeRun = (run: string): void => {
+  try {
+    rmSync(run, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw error;
+    console.warn(`test-tmpdir: ${run} was left behind: ${code ?? 'unknown'}, a file in it is still open`);
+  }
+};
 
 /*
  * One temporary folder per test run, removed when the run ends.
@@ -12,33 +35,50 @@ import { gitSync } from './git.ts';
  * any worker starts, puts every one of them under it, so one removal clears the
  * run whatever a test forgot. Windows reads `TEMP` or `TMP` rather than
  * `TMPDIR`, so all three name the run's folder.
+ *
+ * A run `tools/test-run.mjs` started has its folder and its name already, and
+ * the launcher removes the folder after vitest exits. The folder's variable is
+ * taken out here, before any worker starts, so a vitest a test starts makes a
+ * run of its own.
  */
-export default function setup(project: { config: { root: string } }): () => void {
-  const checkout = project.config.root;
+export default function setup(project?: { config?: { root?: string } }): () => void {
+  const checkout = project?.config?.root;
   // An archive has no checkout metadata. A worktree's .git can be a file.
-  const gitFile = (name: string): string => gitSync([
-    '-C', checkout, 'rev-parse', '--path-format=absolute', '--git-path', name,
+  // Answered here rather than through tools/git.ts: this file is loaded by the
+  // launcher, as well as by vitest under it, and the launcher runs on node's
+  // own type stripping, which does not turn hardened.js into hardened.ts.
+  const checkoutGit = (argv: string[]): string => execFileSync('git', argv, { encoding: 'utf8' });
+  const gitFile = (name: string): string => checkoutGit([
+    '-C', checkout as string, 'rev-parse', '--path-format=absolute', '--git-path', name,
   ]).trim();
-  const head = existsSync(join(checkout, '.git')) ? gitFile('HEAD') : undefined;
+  const head = checkout !== undefined && existsSync(join(checkout, '.git')) ? gitFile('HEAD') : undefined;
   const index = head === undefined ? undefined : gitFile('index');
   const snapshot = () => ({
-    refs: gitSync(['-C', checkout, 'for-each-ref', '--format=%(refname) %(objectname)']),
+    refs: checkoutGit(['-C', checkout as string, 'for-each-ref', '--format=%(refname) %(objectname)']),
     HEAD: readFileSync(head as string, 'utf8'),
     index: index !== undefined && existsSync(index) ? readFileSync(index).toString('hex') : null,
   });
   const before = head === undefined ? undefined : snapshot();
+  const given = process.env[TEST_RUN_DIR] ?? '';
+  delete process.env[TEST_RUN_DIR];
+  const launched = given !== '' && (process.env[TEST_RUN] ?? '') !== '';
   /*
    * By its long name. A Windows runner's temp folder is an 8.3 short one
    * (`C:\Users\RUNNER~1\...`), and git answers every path by its long name, so
    * a test comparing a folder it made with one git named would be comparing
    * two spellings of the same place.
    */
-  const run = realpathSync.native(mkdtempSync(join(tmpdir(), 'ahpd-test-run-')));
+  const run = launched ? given : realpathSync.native(mkdtempSync(join(tmpdir(), 'ahpd-test-run-')));
   process.env.TMPDIR = run;
   process.env.TEMP = run;
   process.env.TMP = run;
-  // A plain temporary folder must not discover a repository above the run,
-  // including when the machine's temporary directory is inside a checkout.
+  /*
+   * And a plain temporary folder must not discover a repository above the run,
+   * including when the machine's temporary directory is inside a checkout: this
+   * project's own build hosts keep `TMPDIR` under `/hh/var`, which is inside the
+   * `/hh` checkout, where every folder a suite makes would otherwise be part of
+   * that work tree and no case about a plain folder could be honest.
+   */
   process.env.GIT_CEILING_DIRECTORIES = [run, process.env.GIT_CEILING_DIRECTORIES]
     .filter((path) => path !== undefined && path !== '').join(delimiter);
   /*
@@ -53,30 +93,18 @@ export default function setup(project: { config: { root: string } }): () => void
    * repository after the command and the case have ended. No holder check can
    * find it, and on Windows it was still writing in `.git` when a teardown
    * removed the folder, which failed with ENOTEMPTY.
+   *
+   * And paths longer than Windows allows. A run's home is a folder of its own,
+   * so the global config where a machine sets `core.longpaths` is not read,
+   * and a test's git would fail on a long path with "Filename too long".
    */
-  const pairs = [['core.autocrlf', 'false'], ['maintenance.auto', 'false'], ['gc.auto', '0']] as const;
+  const pairs = [['core.autocrlf', 'false'], ['core.longpaths', 'true'], ['maintenance.auto', 'false'], ['gc.auto', '0']] as const;
   const count = Number(process.env.GIT_CONFIG_COUNT ?? '0');
   pairs.forEach(([key, value], at) => {
     process.env[`GIT_CONFIG_KEY_${String(count + at)}`] = key;
     process.env[`GIT_CONFIG_VALUE_${String(count + at)}`] = value;
   });
   process.env.GIT_CONFIG_COUNT = String(count + pairs.length);
-  /*
-   * Real files for the filesystem suites, in a repository of the run's own.
-   * Only these suites' read fixtures are copied: child processes still load
-   * their code and plugins from the source checkout, while serving this one.
-   */
-  const source = fileURLToPath(new URL('..', import.meta.url));
-  const repository = join(run, 'repository');
-  for (const relative of ['LICENSE', 'README.md', 'packages/sdk/src', 'packages/server/package.json']) {
-    const target = join(repository, relative);
-    mkdirSync(dirname(target), { recursive: true });
-    cpSync(join(source, relative), target, { recursive: true });
-  }
-  gitSync(['init', '-q', '-b', 'main', repository]);
-  gitSync(['-C', repository, 'add', '-A']);
-  gitSync(['-C', repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'fixture']);
-  process.env.AHPD_TEST_REPOSITORY = repository;
   /*
    * And a Claude config folder of the run's own, empty. A Claude session reads
    * and watches its config folder, and the person's own `~/.claude` is not a
@@ -102,24 +130,43 @@ export default function setup(project: { config: { root: string } }): () => void
    * reads it.
    */
   process.env.AHPD_TEST_WORK = join(run, 'work');
+  /*
+   * Real files for the filesystem suites, in a repository of the run's own.
+   *
+   * `test/support/work.ts` reads this name. Only these read fixtures are
+   * copied, so a child process still loads its code and plugins from the source
+   * checkout while serving this one.
+   */
+  const source = fileURLToPath(new URL('..', import.meta.url));
+  const repository = join(run, 'repository');
+  for (const relative of ['LICENSE', 'README.md', 'packages/sdk/src', 'packages/server/package.json']) {
+    const target = join(repository, relative);
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(source, relative), target, { recursive: true });
+  }
+  const fixtureGit = (argv: string[]): void => {
+    execFileSync('git', argv, { stdio: 'ignore' });
+  };
+  fixtureGit(['init', '-q', '-b', 'main', repository]);
+  fixtureGit(['-C', repository, 'add', '-A']);
+  fixtureGit(['-C', repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'fixture']);
+  process.env.AHPD_TEST_REPOSITORY = repository;
+  /*
+   * And a name of the run's own, which every process it starts inherits and
+   * every container and volume ahpd makes under it is labelled with, so the
+   * run stops and removes what it started and nothing else - `test-reap.ts`.
+   * Armed now, so a run stopped by a signal, which calls no teardown, is
+   * cleaned up on its way out too.
+   */
+  const name = launched ? process.env[TEST_RUN] as string : randomUUID();
+  process.env[TEST_RUN] = name;
+  const reap = armReap(name);
   return () => {
+    // The run's processes first, so none of them still holds a file in the folder.
+    reap();
     // Observe before cleanup, so cleanup cannot hide a checkout mutation.
     const after = before === undefined ? undefined : snapshot();
-    /*
-     * The run's folder goes, and a folder Windows will not let go of is said,
-     * not thrown. Every test has passed or failed by now, and a file a process
-     * still holds open fails the removal with `EBUSY` or `EPERM`; a throw here
-     * failed a job whose tests had all passed. The line names the folder, so a
-     * process a test left running is still seen.
-     */
-    try {
-      rmSync(run, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'EBUSY' && code !== 'EPERM' && code !== 'ENOTEMPTY') throw error;
-      console.warn(`test-tmpdir: ${run} was left behind: ${code ?? 'unknown'}, a file in it is still open`);
-    }
+    if (!launched) removeRun(run);
     /*
      * And the checkout is not a place a run writes in.
      *

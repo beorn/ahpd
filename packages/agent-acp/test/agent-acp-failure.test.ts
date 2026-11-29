@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Bag, Session, Start } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { posix } from '../../../tools/posix.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 import { acpAgent, connectAcp, watchSession } from '../src/index.js';
 import * as connectionPort from '../src/connection.js';
 import { createOpening } from '../src/session/opening.js';
@@ -198,7 +199,7 @@ it.skipIf(process.platform !== 'linux')('catalog connections never publish custo
     expect(existsSync(`${prefix}.pid`)).toBe(false);
     expect(existsSync(`${prefix}.stat`)).toBe(false);
   }
-  finally { rmSync(folder, { recursive: true, force: true }); }
+  finally { clearFolder(folder); }
 });
 
 it.skipIf(process.platform !== 'linux').each([
@@ -241,7 +242,7 @@ it.skipIf(process.platform !== 'linux').each([
     expect(existsSync(`${prefix}.pid`)).toBe(false);
     expect(existsSync(`${prefix}.stat`)).toBe(false);
   }
-  finally { await session?.close(); rmSync(folder, { recursive: true, force: true }); }
+  finally { await session?.close(); clearFolder(folder); }
 });
 
 it.skipIf(process.platform !== 'linux').each([
@@ -273,7 +274,7 @@ it.skipIf(process.platform !== 'linux').each([
     expect(existsSync(`${prefix}.stat`)).toBe(false);
     expect(actions.some((action) => action.type === 'chat/turnStarted')).toBe(false);
   }
-  finally { await session?.close(); rmSync(folder, { recursive: true, force: true }); }
+  finally { await session?.close(); clearFolder(folder); }
 });
 
 it.skipIf(process.platform !== 'linux')('a second opening of the same seat refuses while the first child lives, and the record still names it', async () => {
@@ -312,7 +313,7 @@ it.skipIf(process.platform !== 'linux')('a second opening of the same seat refus
     await until(() => custodyAt(prefix)?.state === 'ended');
     expect(childOf(custodyAt(prefix))).toBe(pid);
   }
-  finally { for (const session of sessions) await session.close(); rmSync(folder, { recursive: true, force: true }); }
+  finally { for (const session of sessions) await session.close(); clearFolder(folder); }
 }, 20_000);
 
 it.skipIf(process.platform !== 'linux').each(['initialize', 'session/new', 'session/load', 'bookkeeping', 'load-bookkeeping'] as const)(
@@ -360,7 +361,7 @@ it.skipIf(process.platform !== 'linux').each(['initialize', 'session/new', 'sess
         expect(requests.find((request) => request.method === 'session/load')?.params).toMatchObject({ sessionId: 'recorded-backend-id' });
       }
     }
-    finally { await session?.close(); rmSync(folder, { recursive: true, force: true }); }
+    finally { await session?.close(); clearFolder(folder); }
   },
 );
 
@@ -390,7 +391,7 @@ it.skipIf(process.platform !== 'linux')('an unreadable custody record refuses th
     expect(existsSync(log)).toBe(false);
     expect(readFileSync(`${prefix}.custody`, 'utf8')).toBe('{"v":1,"state":"running"');
   }
-  finally { await session?.close(); rmSync(folder, { recursive: true, force: true }); }
+  finally { await session?.close(); clearFolder(folder); }
 });
 
 /** A session of `command`, with every action it emits kept, and every line the agent logs. */
@@ -641,7 +642,7 @@ it('spawns a died-before-handshake host server again only after a doubling wait,
   }
   finally {
     vi.restoreAllMocks();
-    rmSync(dir, { recursive: true, force: true });
+    clearFolder(dir);
   }
 });
 

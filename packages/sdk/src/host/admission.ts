@@ -362,20 +362,14 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
    * returns, so a caller that awaits a `void` has still had its answer.
    */
   const admit = (method: string, params: Record<string, unknown>): void | Promise<void> => {
-    if (connection.root === true) return;
-    /*
-     * A host with no user directory trusts whoever reaches it, as documented -
-     * except a plugin's own connection, which is held to the grants its entry
-     * names whether or not there is a directory (#38446, @cto 89be3ef1). A
-     * Hightea-joined host has no directory, and its Hightea pipe is a plugin.
-     */
     if (!heldToGrants(connection, ctx.options.users !== undefined)) return;
-    // Where to sign in; a plugin peer on a host with no directory always has a principal, so never asks.
-    const signIn = (): Record<string, unknown> => (ctx.options.users === undefined ? {} : { resources: [ctx.options.users.resource] });
     spelled(params, 'channel');
     const needed = capabilityFor(method, params);
     if (needed === undefined || needed.length === 0) return;
     const who = connection.principal;
+    // Where to sign in. A host with no users directory has nowhere, and only a
+    // plugin's own connection, which always has a principal, is checked there.
+    const signIn = (): Record<string, unknown> => (ctx.options.users === undefined ? {} : { resources: [ctx.options.users.resource] });
     if (who === undefined) {
       throw new RpcError(-32007, `Sign in to use this host`, signIn());
     }

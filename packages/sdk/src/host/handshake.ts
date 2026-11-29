@@ -9,6 +9,7 @@ import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
 import { BANG } from './common.js';
 import type { Bag } from '../types/common.js';
 import type { ConnectionContext, HostContext } from './context.js';
+import type { Held } from './state.js';
 
 /**
  * The ways in, and the credential a resource is lent under.
@@ -74,6 +75,12 @@ const mcpServerIn = (customizations: unknown[], id: string): Bag | undefined => 
   }
   return undefined;
 };
+
+/**
+ * The sessions whose chats took no expired MCP token, each logged once
+ * whichever connection's token ran out on it.
+ */
+const expiryUntaken = new WeakSet<Held>();
 
 /**
  * How long a client with no connection open keeps its record: ten of the
@@ -204,53 +211,47 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
     log(`${connection.clientId || 'a client'}'s sign-in expired`);
     connection.peer.notify('auth/required', { channel: ROOT, resource: metadataFor(resource), reason: 'expired' });
   };
-  /** The sessions already said to fall back to `auth/required` for an expired server token, so it is said once each. */
-  const expiryFallbackSaid = new Set<string>();
-  const expireToken = async (key: string): Promise<void> => {
+  const expireToken = (key: string): void => {
     const held = connection.tokens.get(key);
     if (held?.expiresAt === undefined) return;
     const left = held.expiresAt - Date.now();
     if (left > 0) {
-      expiring.set(key, setTimeout(() => { void expireToken(key); }, Math.min(left, LONGEST)));
+      expiring.set(key, setTimeout(() => expireToken(key), Math.min(left, LONGEST)));
       expiring.get(key)?.unref?.();
       return;
     }
     expiring.delete(key);
     connection.tokens.delete(key);
     log(`${connection.clientId || 'a client'}'s token for ${held.resource}${held.target === undefined ? '' : ` at ${held.target.customizationId}`} expired`);
-    /*
-     * A token aimed at one MCP server ends as that server's state: the spec
-     * has no `auth/required` notification for an MCP server, so the backend is
-     * told and says `authRequired` with reason `expired` on the customization.
-     * A backend that cannot is said once per session, and keeps the old notify.
-     */
-    const target = held.target;
-    if (target !== undefined) {
-      const chats = [...(sessions.get(target.session)?.chats.values() ?? [])];
-      const telling = chats.filter((chat) => chat.expired !== undefined);
-      /*
-       * Asked, not announced: a backend that has the method can still answer
-       * false for this token — its CLI is not running, or the server is not one
-       * it holds — and it has then said nothing at all. Only a chat that took
-       * the expiry means the client already has it as the server's state.
-       */
-      const said = await Promise.all(telling.map((chat) => chat.expired!(held.resource, target.customizationId).catch((error: unknown) => {
-        log(`${target.session}'s backend failed to say an MCP server's token expired: ${error instanceof Error ? error.message : String(error)}`);
-        return false;
-      })));
-      if (said.some(Boolean)) return;
-      if (!expiryFallbackSaid.has(target.session)) {
-        expiryFallbackSaid.add(target.session);
-        log(`${target.session}'s backend did not say an MCP server's token expired as its state, so auth/required is sent on the session instead`);
-      }
-    }
-    connection.peer.notify('auth/required', {
-      // An MCP server's requirement is drawn on its session, and a token
-      // aimed at one names that session itself.
-      channel: held.target === undefined ? authRequiredChannel(held.resource, connection) : held.target.session,
-      resource: metadataFor(held.resource),
-      reason: 'expired',
+    void expiredOnServer(held.resource, held.target).then((taken) => {
+      if (taken) return;
+      connection.peer.notify('auth/required', {
+        // An MCP server's requirement is drawn on its session, and a token
+        // aimed at one names that session itself.
+        channel: held.target === undefined ? authRequiredChannel(held.resource, connection) : held.target.session,
+        resource: metadataFor(held.resource),
+        reason: 'expired',
+      });
     });
+  };
+  /**
+   * Whether a chat of a targeted token's session took its expiry: a backend
+   * that answers true draws its server `authRequired` with reason `expired`
+   * itself. A token with no target, a session gone and a chat that throws
+   * take nothing, and a session whose chats take nothing is logged once.
+   */
+  const expiredOnServer = async (resource: string, target: Target | undefined): Promise<boolean> => {
+    if (target === undefined) return false;
+    const held = sessions.get(target.session);
+    if (held === undefined) return false;
+    const answers = await Promise.all([...held.chats.values()]
+      .map((chat) => chat.expired?.(resource, target.customizationId).catch(() => false) ?? Promise.resolve(false)));
+    if (answers.includes(true)) return true;
+    if (!expiryUntaken.has(held)) {
+      expiryUntaken.add(held);
+      log(`${target.session} takes no expired MCP token, so its client is told with auth/required`);
+    }
+    return false;
   };
   /**
    * Stop watching a token's clock: it was replaced, revoked, or the client left.
@@ -664,7 +665,11 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           ...(advertisedSchemes() === undefined ? {} : { 'ahpd.resourceProviders': advertisedSchemes() }),
           // The channels plugins serve, so a client can offer one before it
           // has a URI to subscribe to.
-          ...(advertisedChannels() === undefined ? {} : { 'ahpd.channels': advertisedChannels() }),
+          ...(advertisedChannels(connection.locale) === undefined ? {} : { 'ahpd.channels': advertisedChannels(connection.locale) }),
+          // That this host has tags on agents, connectors and usage records,
+          // so a client offers tags only where the key is. An object, so it
+          // can carry the tags channel's template later.
+          'ahpd.tags': {},
           // The `x-` commands the daemon and plugins serve, so a client
           // can offer one before it sends it.
           ...(advertisedMethods() === undefined ? {} : { 'ahpd.methods': advertisedMethods() }),
@@ -929,17 +934,15 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        * rather than on the agent, and is just as much a resource this host
        * named - the protocol's rule is that a client's `resource` matches
        * one the server advertised, and both of these are. A target has
-       * already named its server, and its session's chats are the ones told.
+       * already named its server, and every chat of its session is told,
+       * whether or not the server waits: a token for a server already signed
+       * in is its renewal, and the backend decides whether the server is one
+       * of its own.
        *
-       * Only the sessions this connection watches: a token is spent on the
+       * With no target, only the sessions this connection watches, and only
+       * their chats that wait for the resource: a token is spent on the
        * sessions its client asks for and nowhere else, and these are the
        * ones whose servers' `authRequired` state it reads.
-       */
-      /*
-       * A target was checked above to be an MCP server of that session, so its
-       * chats are told whether or not the server waits now: a renewal arrives
-       * while the server still holds the token it renews, and the backend is
-       * what knows whether that server takes the resource.
        */
       const waiting = target === undefined
         ? [...sessions].filter(([uri]) => subscribedAs(connection, uri) !== undefined).flatMap(([, held]) => [...held.chats.values()])
@@ -1087,7 +1090,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        * that were waiting for it, and a targeted one names its server to
        * each chat so no server beside it takes the token.
        */
-      for (const chat of waiting) void chat.authenticated?.(resource, token, target?.customizationId);
+      for (const chat of waiting) void chat.authenticated?.(resource, token, target?.customizationId, expiresIn as number | undefined);
       forgetExpiry(key);
       connection.tokens.set(key, {
         token,
@@ -1098,7 +1101,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1000 } : {}),
       });
       void fire({ type: 'authenticated', client: connection.clientId || 'anonymous', resource });
-      if (expiresIn !== undefined) void expireToken(key);
+      if (expiresIn !== undefined) expireToken(key);
       const at = target === undefined ? '' : ` at ${target.customizationId} in ${target.session}`;
       log(`${connection.clientId || 'a client'} authenticated for ${resource}${at}${expiresIn !== undefined ? `, for ${expiresIn}s` : ''}`);
       // A GitHub token is a reason to ask GitHub again: a lookup that
