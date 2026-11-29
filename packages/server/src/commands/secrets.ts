@@ -27,7 +27,7 @@
  */
 
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { constants, hostname } from 'node:os';
 import { scopeOf } from '@ahpd/sdk';
@@ -80,6 +80,8 @@ export const EXIT_NO_IDENTITY = 69;
 export const EXIT_NO_VALUE = 78;
 /** The shell could not be started at all, as a shell answers a command it cannot find. */
 export const EXIT_NO_SHELL = 127;
+/** Nothing was started because this wrapper leads no process group, so a restart could not stop what it starts. */
+export const EXIT_NO_PROGRAM_GROUP = 70;
 
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const CHILD_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/u;
@@ -169,9 +171,147 @@ export interface ExecOptions {
   readonly forward?: readonly NodeJS.Signals[];
   /** The child-identity mint; hab's signer by default. A test names its own. */
   readonly mintChild?: MintChild;
+  /** How long the program's group gets between the stop signal and SIGKILL; {@link PROGRAM_STOP_GRACE_MS}. */
+  readonly stopGraceMs?: number;
+  /**
+   * The group this start owns, read when a stop needs it. Production calls {@link ownProgramGroup}; a test names one,
+   * because an in-process test leads no group and must never stop the runner's.
+   */
+  readonly ownGroup?: () => { readonly pgid: number; readonly leads: boolean } | undefined;
 }
 
 const FORWARDED: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGUSR1', 'SIGUSR2'];
+
+/** The signals that MEAN stop, so a program's group is SIGKILLed once it outlives the grace. */
+const STOP_SIGNALS: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT'];
+
+/**
+ * How long a program's group gets between the stop signal and SIGKILL (#39355).
+ *
+ * A restart is process-compose stopping this wrapper and starting another one, and the new start mints a child
+ * identity of its own. If the old group is still running when this wrapper exits, the new start happens beside live
+ * processes presenting the dead token: measured on ahpd-codex-trial-services, where a `yrd-hightea` tree outlived many
+ * restarts of its own program. So this wrapper stops the group it leads, escalates after this grace, and says what it
+ * could not retire before it exits — the order a restart needs.
+ */
+export const PROGRAM_STOP_GRACE_MS = 5_000;
+/** After SIGKILL, how long a member is given to leave before the stop reports it as a survivor. */
+const PROGRAM_STOP_SETTLE_MS = 1_000;
+const PROGRAM_STOP_POLL_MS = 25;
+
+/** What one group stop did: whether the group was proven gone, and whether SIGKILL was needed. */
+export interface ProgramStopReceipt {
+  /** No RUNNING member of the group remains. A zombie is not a running member. */
+  readonly stopped: boolean;
+  readonly escalated: boolean;
+}
+
+/**
+ * This process's own group, and whether it leads that group, read from `/proc`. process-compose starts each program
+ * with its own group, so the wrapper IS the leader and `-pid` is the program's group — the same group
+ * process-compose escalates to. `undefined` when `/proc` cannot answer, which is a refusal and not a guess.
+ */
+export function ownProgramGroup(): { readonly pgid: number; readonly leads: boolean } | undefined {
+  try {
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const pgid = Number(fields[2]);
+    return Number.isInteger(pgid) ? { pgid, leads: pgid === process.pid } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The pids in `pgid` that are still RUNNING: a zombie holds an entry but does no work, so a stop that leaves only
+ * zombies has ended the program. Linux reads `/proc`; elsewhere the group probe answers, and a zombie it cannot see
+ * through is reported as running (a louder answer, never a quieter one).
+ */
+function runningGroupMembers(pgid: number, excludePid?: number): readonly number[] {
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    try { process.kill(-pgid, 0); return pgid === excludePid ? [] : [pgid]; } catch { return []; }
+  }
+  const running: number[] = [];
+  for (const entry of entries) {
+    if (!/^\d+$/u.test(entry)) continue;
+    const pid = Number(entry);
+    if (pid === excludePid) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    } catch {
+      continue;
+    }
+    // The command name is parenthesised and may hold spaces or parens, so the fields after it are read from the LAST
+    // ')': state, ppid, pgrp, ...
+    const close = stat.lastIndexOf(')');
+    if (close === -1) continue;
+    const fields = stat.slice(close + 2).split(' ');
+    if (fields[0] === 'Z' || fields[0] === undefined) continue;
+    if (Number(fields[2]) !== pgid) continue;
+    running.push(pid);
+  }
+  return running;
+}
+
+/** Deliver one signal to a program's whole group; `false` when the group is already gone. */
+export function signalProgramGroup(pgid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-pgid, signal);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw error;
+  }
+}
+
+/** {@link stopProgramGroup}'s seams, so its ladder is testable without waiting on a real grace. */
+export interface ProgramStopOptions {
+  /** The first signal, `SIGTERM` unless a caller relays one it received. */
+  readonly first?: NodeJS.Signals;
+  /** A pid the stop never signals: the wrapper itself, whose own exit follows the stop. */
+  readonly excludePid?: number;
+  readonly graceMs?: number;
+  readonly settleMs?: number;
+  readonly pollMs?: number;
+  readonly readMembers?: (pgid: number, excludePid?: number) => readonly number[];
+  readonly sleep?: (ms: number) => Promise<void>;
+}
+
+const sleepFor = (ms: number): Promise<void> => new Promise((done) => { setTimeout(done, ms); });
+
+/**
+ * Stop one program's process group: the first signal to the GROUP, then after the grace a SIGKILL to every member
+ * still running, then one settle window. The group signal reaches a member that forked between passes; the final wave
+ * is per pid so it never takes the wrapper with it while the wrapper still owes process-compose an answer.
+ */
+export async function stopProgramGroup(pgid: number, options: ProgramStopOptions = {}): Promise<ProgramStopReceipt> {
+  const first = options.first ?? 'SIGTERM';
+  const graceMs = options.graceMs ?? PROGRAM_STOP_GRACE_MS;
+  const settleMs = options.settleMs ?? PROGRAM_STOP_SETTLE_MS;
+  const pollMs = options.pollMs ?? PROGRAM_STOP_POLL_MS;
+  const members = options.readMembers ?? runningGroupMembers;
+  const sleep = options.sleep ?? sleepFor;
+  const alive = (): readonly number[] => members(pgid, options.excludePid);
+  const waitGone = async (budgetMs: number): Promise<boolean> => {
+    const deadline = Date.now() + budgetMs;
+    for (;;) {
+      if (alive().length === 0) return true;
+      if (Date.now() >= deadline) return false;
+      await sleep(pollMs);
+    }
+  };
+  if (alive().length === 0) return { stopped: true, escalated: false };
+  signalProgramGroup(pgid, first);
+  if (await waitGone(graceMs)) return { stopped: true, escalated: false };
+  for (const pid of alive()) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* gone between the read and the signal */ }
+  }
+  return { stopped: await waitGone(settleMs), escalated: true };
+}
 
 /** What the hab signer is reached through (#39156 B); a test names its own. */
 export interface HabMintOptions {
@@ -356,6 +496,20 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
   }
   const spawn = options.spawn ?? nodeSpawn;
   const assigned = Object.fromEntries(line.set ?? []);
+  const stopGraceMs = options.stopGraceMs ?? PROGRAM_STOP_GRACE_MS;
+  // The group this start owns: the wrapper's own, which is the group process-compose assigned it and the one it
+  // escalates to. The child stays IN it, so a final SIGKILL from process-compose reaches the program's whole tree.
+  const readOwnGroup = options.ownGroup ?? ownProgramGroup;
+  const own = readOwnGroup();
+  if (own === undefined || !own.leads) {
+    // A start that mints a child is always process-compose's, which makes this wrapper the leader. Anything else would
+    // leave a restart unable to reach what the program starts, so it refuses by name instead of guessing (#39355).
+    if (line.child !== undefined) {
+      say(`ahpd secrets exec ${line.service}: child ${line.child} cannot be started: this wrapper leads no process group (${own === undefined ? 'its group could not be read from /proc' : `its group ${String(own.pgid)} is not its own pid ${String(process.pid)}`}), so a restart could not stop the program it starts; nothing was started\n`);
+      return { code: EXIT_NO_PROGRAM_GROUP };
+    }
+  }
+  const group = own?.pgid;
   return await new Promise<ExecEnd>((resolve) => {
     const child = spawn('/bin/sh', ['-c', line.command], {
       stdio: 'inherit',
@@ -367,20 +521,46 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
       if (minted === undefined) return;
       try { unlinkSync(minted.tokenFile); } catch { /* already gone, or the child removed it */ }
     };
-    const pass = (signal: NodeJS.Signals): void => { child.kill(signal); };
+    // ONE stop per start, shared by a relayed signal and the child's own end. The wrapper is never signalled: it owes
+    // process-compose this run's answer, and its own exit follows the stop.
+    let stopping: Promise<ProgramStopReceipt> | undefined;
+    const stopGroup = (first?: NodeJS.Signals): Promise<ProgramStopReceipt> => {
+      const target = readOwnGroup()?.pgid ?? own?.pgid;
+      if (target === undefined) return Promise.resolve({ stopped: true, escalated: false });
+      stopping ??= stopProgramGroup(target, {
+        graceMs: stopGraceMs,
+        excludePid: process.pid,
+        ...(first === undefined ? {} : { first }),
+      });
+      return stopping;
+    };
+    const pass = (signal: NodeJS.Signals): void => {
+      // The GROUP, never the shell alone: a stop that reaches only /bin/sh leaves the work it started running, and the
+      // group is where process-compose's own signal lands. Our copy of a forwarded signal meets our handler, not the
+      // default action.
+      if (group === undefined) { child.kill(signal); return; }
+      if (STOP_SIGNALS.includes(signal)) void stopGroup(signal);
+      else signalProgramGroup(group, signal);
+    };
     const signals = options.forward ?? FORWARDED;
     for (const signal of signals) process.on(signal, pass);
-    const done = (end: ExecEnd): void => {
+    // Ending a run STOPS what it started before this wrapper exits, so process-compose's next start can never be
+    // born beside a live tree from the previous one (#39355). A survivor is said out loud, never left as a silence.
+    const done = async (end: ExecEnd): Promise<void> => {
       for (const signal of signals) process.off(signal, pass);
+      const receipt = await stopGroup();
+      if (!receipt.stopped) {
+        say(`ahpd secrets exec ${line.service}: the program's process group ${String(group)} still has running members after SIGKILL; the next start will mint a child beside them\n`);
+      }
       discard();
       resolve(end);
     };
     child.on('error', (error) => {
       say(`ahpd secrets exec ${line.service}: /bin/sh could not be started: ${error.message}\n`);
-      done({ code: EXIT_NO_SHELL });
+      void done({ code: EXIT_NO_SHELL });
     });
     child.on('exit', (code, signal) => {
-      done(signal !== null ? { signal } : { code: code ?? 1 });
+      void done(signal !== null ? { signal } : { code: code ?? 1 });
     });
   });
 }
