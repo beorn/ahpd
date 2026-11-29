@@ -673,8 +673,20 @@ it('answers the permission a cancel withdrew with `cancelled`, and takes the ent
  * was never let answer, and the host takes the session's entry down from that.
  * Left drawn, a person could still answer a question the server gave up on.
  */
-it('takes a permission off the chat when its tool-request bound expires', async () => {
-  const { client, peer: p, uri, chatUri } = await talking({ toolRequestBoundMs: 300 });
+const permissionMethod = 'session/request_permission';
+const permissionBoundMs = 300;
+const longerGlobalBoundMs = 10_000;
+it.each([
+  {
+    source: 'global',
+    bounds: { toolRequestBoundMs: permissionBoundMs },
+  },
+  {
+    source: 'per-method',
+    bounds: { toolRequestBoundMs: longerGlobalBoundMs, toolRequestBounds: { [permissionMethod]: permissionBoundMs } },
+  },
+])('takes a permission off the chat at the $source tool-request bound', async ({ bounds }) => {
+  const { client, peer: p, uri, chatUri, log } = await talking(bounds);
   begin(client, chatUri, 't1', 'ask me first');
   await until(() => types(p, uri).includes('session/inputNeededSet'));
   const entry = actions(p, uri).find((e) => e.action.type === 'session/inputNeededSet')?.action.request as
@@ -690,17 +702,24 @@ it('takes a permission off the chat when its tool-request bound expires', async 
   const state = await client.handle({ method: 'subscribe', params: { channel: uri } }) as
     { snapshot?: { state?: { inputNeeded?: unknown[] } } } | undefined;
   expect(state?.snapshot?.state?.inputNeeded ?? []).toEqual([]);
-});
 
-// The record's per-method bound reaches a session's own connection too: the
-// default bound stays at its 15 minutes, and only the permission's own expires.
-it('takes a permission off the chat at the per-method bound the record names for it', async () => {
-  const { client, peer: p, uri, chatUri } = await talking({ toolRequestBounds: { 'session/request_permission': 300 } });
-  begin(client, chatUri, 't1', 'ask me first');
-  await until(() => types(p, uri).includes('session/inputNeededSet'));
-  await until(() => types(p, uri).includes('session/inputNeededRemoved'));
-  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/toolCallConfirmed').map((e) => e.action.reason))
-    .toEqual(['skipped']);
+  // The fixture finishes its turn after receiving the answer on the ACP wire.
+  await endedTurn(p, chatUri, 1);
+  const replies = readFileSync(log, 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line) as { id?: number; result?: unknown; error?: { code: number; message: string; data: { method: string; waitedMs: number } } })
+    .filter((frame) => frame.id !== undefined);
+  expect(replies).toHaveLength(1);
+  const reply = replies[0]!;
+  const waitedMs = reply.error?.data?.waitedMs;
+  expect(typeof waitedMs).toBe('number');
+  expect(waitedMs).toBeGreaterThan(0);
+  expect(waitedMs).toBeLessThan(longerGlobalBoundMs);
+  expect(reply.result).toBeUndefined();
+  expect(reply.error).toEqual({
+    code: -32603,
+    message: `tool request ${permissionMethod} got no reply in ${waitedMs} ms`,
+    data: { method: permissionMethod, waitedMs },
+  });
 });
 
 it('takes a form question off the chat when its tool-request bound expires', async () => {
