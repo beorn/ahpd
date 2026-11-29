@@ -91,10 +91,10 @@ export interface Sleep {
  * Why a sleep is asked: a session quiet past its time or over the residency, an
  * archive, or the session's agent turned off.
  */
-export type SleepReason = 'idle' | 'archive' | 'agentOff';
+export type SleepReason = 'idle' | 'archive' | 'stop' | 'agentOff';
 
 /** What a refusal names as the sleep it refused. */
-const ASKED: Record<SleepReason, string> = { idle: 'its quiet', archive: 'its archive', agentOff: 'its agent turned off' };
+const ASKED: Record<SleepReason, string> = { idle: 'its quiet', archive: 'its archive', stop: 'its stop', agentOff: 'its agent turned off' };
 
 /** Minutes of quiet before a session sleeps, when `sleepAfterMinutes` is unset. */
 const SLEEP_AFTER_MINUTES = 30;
@@ -199,14 +199,20 @@ export function createSleep(ctx: HostContext): Sleep {
     return state?.steeringMessage !== undefined || (Array.isArray(state?.queuedMessages) && state.queuedMessages.length > 0);
   };
 
-  /** Whether any connection is subscribed to the session or to a channel that keeps it resident. */
-  const watched = (uri: string): boolean => {
+  /**
+   * The connection subscribed to the session, or to a channel that keeps it
+   * resident, or nothing where none is. Named rather than answered yes/no, so
+   * a refusal says WHICH client kept the sleep off (#39561).
+   */
+  const watching = (uri: string): string | undefined => {
     for (const connection of connections) {
       for (const channel of connection.activeSubscriptions) {
-        if (channel === uri || residentOf(channel) === uri) return true;
+        if (channel === uri || residentOf(channel) === uri) {
+          return `${channel} watched by client ${connection.clientId}${connection.socket === undefined ? '' : ` on socket ${String(connection.socket)}`}`;
+        }
       }
     }
-    return false;
+    return undefined;
   };
 
   /**
@@ -215,6 +221,10 @@ export function createSleep(ctx: HostContext): Sleep {
    * A session that is not live, one being started again, closed or woken, and
    * a chat that could not be resumed refuse every sleep. An `agentOff` sleep
    * takes everything else down with it.
+   *
+   * A `stop` is a seat's own stop asking (#37426): a chat that never spoke has
+   * nothing to resume by, and a non-resumable one still ends with the seat, so
+   * for that one it counts as quiet. No flag is written by it.
    */
   const awake = (uri: string, reason: SleepReason): string | undefined => {
     const held = sessions.get(uri);
@@ -224,19 +234,22 @@ export function createSleep(ctx: HostContext): Sleep {
     if (closing.has(id)) return 'its agent is still closing';
     if (waking.has(id)) return 'it is being woken';
     const off = reason === 'agentOff';
+    const stop = reason === 'stop';
     if (!off && holds.has(id)) return 'a waker holds it';
     for (const [chatUri, chat] of held.chats) {
-      if (chat.resumable?.() === false) return `${chatUri} cannot be resumed`;
+      const unheard = chat.allTurns().length === 0;
+      if (chat.resumable?.() === false && !(stop && unheard)) return `${chatUri} cannot be resumed`;
       if (off) continue;
       if (hasActiveTurn(chatUri)) return `${chatUri} is running a turn`;
       if (pending(chatUri)) return `${chatUri} holds a pending message`;
       if (waitingOnPerson(chat)) return `${chatUri} waits on a person`;
       if (chat.busy?.() === true) return `${chatUri} has work in hand`;
       // A chat with no conversation yet has nothing to resume by, which keeps
-      // it awake for the sweep; an archive stops it all the same.
-      if (reason === 'idle' && (chat.agentId() === undefined || chat.allTurns().length === 0)) return `${chatUri} has no conversation yet`;
+      // it awake for the sweep; an archive and a stop end it all the same.
+      if (reason === 'idle' && (chat.agentId() === undefined || unheard)) return `${chatUri} has no conversation yet`;
     }
-    if (!off && watched(uri)) return 'a client watches it';
+    const watcher = off ? undefined : watching(uri);
+    if (watcher !== undefined) return `a client watches it: ${watcher}`;
     return undefined;
   };
 
@@ -388,7 +401,7 @@ export function createSleep(ctx: HostContext): Sleep {
       if (awake(uri, reason) !== undefined) return false;
       void sleep(uri, reason);
     } else {
-      if (watched(uri) || waking.has(id) || holds.has(id)) return false;
+      if (watching(uri) !== undefined || waking.has(id) || holds.has(id)) return false;
       for (const [channel, open] of heldStates) {
         const turn = open.state.activeTurn;
         if (open.kind === 'chat' && sessionFor(channel) === uri && typeof turn === 'object' && turn !== null) return false;

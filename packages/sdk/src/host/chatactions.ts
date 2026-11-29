@@ -54,13 +54,17 @@ export function sessionFlag(
 ): boolean {
   const before = ctx.kept.flags(idOf(uri));
   const after = on ? before | bit : before & ~bit;
+  // A stop says so on its own archive offer (#37426): the session is archived
+  // because the seat is being stopped, and a chat that never spoke has nothing
+  // to resume by, so that stop alone sleeps it.
+  const stopping = action.stopping === true;
   /*
    * An archive offered again asks for the sleep again, as a sleep refused the
    * first time, while a client watched, may be granted now. Nothing moved, so
    * nobody is told.
    */
   if (after === before) {
-    if (bit === Status.IsArchived && on) archivedSleep(ctx, uri);
+    if (bit === Status.IsArchived && on) archivedSleep(ctx, uri, stopping);
     return false;
   }
   ctx.kept.setFlags(idOf(uri), after);
@@ -75,7 +79,7 @@ export function sessionFlag(
   // Archived: asleep, or its tree given back where it is asleep already, and
   // let go by the residency where nothing holds it.
   // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L1457-L1464
-  if (bit === Status.IsArchived && on) archivedSleep(ctx, uri);
+  if (bit === Status.IsArchived && on) archivedSleep(ctx, uri, stopping);
   // Unarchived: the tree back before anything wakes the session into it, and
   // the session is no longer one the host archived.
   if (bit === Status.IsArchived && !on) {
@@ -90,10 +94,10 @@ export function sessionFlag(
  * out, and the residency reconciled. A sleep refused is said by `sleep`, and
  * one that fails is said here.
  */
-function archivedSleep(ctx: HostContext, uri: string): void {
+function archivedSleep(ctx: HostContext, uri: string, stopping: boolean): void {
   queueMicrotask(() => {
-    void ctx.sleep(uri, 'archive').catch((error: unknown) => {
-      ctx.log.warn(`${uri} did not sleep for its archive: ${error instanceof Error ? error.message : String(error)}`);
+    void ctx.sleep(uri, stopping ? 'stop' : 'archive').catch((error: unknown) => {
+      ctx.log.warn(`${uri} did not sleep for its ${stopping ? 'stop' : 'archive'}: ${error instanceof Error ? error.message : String(error)}`);
     });
     ctx.reconcile();
   });
