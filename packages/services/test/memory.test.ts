@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkMemory, type ComposeMachine } from '../src/compose.js';
+import { memoryKillAlertText } from '../src/plugin.js';
 
 /*
  * #39156 acceptance C, the memory half: a per-run cap with an alarm value and a kill value (host-backup: 3G/4G).
@@ -23,6 +24,7 @@ let seen: string[];
 let mem: Map<string, number>;
 let pid: Map<string, number>;
 let restartStatus: number;
+let restartKeepsPid: boolean;
 
 const LOCAL_ONLY = { principal: 'local:bjorn', remote: false };
 const changeLog = (): Array<Record<string, unknown>> =>
@@ -48,6 +50,7 @@ beforeEach(async () => {
   mem = new Map([['backup', 1024 * 1024], ['api', 16 * 1024 * 1024 * 1024]]);
   pid = new Map([['backup', 100], ['api', 200]]);
   restartStatus = 200;
+  restartKeepsPid = false;
   server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
     if (req.method === 'GET' && req.url === '/processes') {
@@ -59,7 +62,7 @@ beforeEach(async () => {
     if (restart !== null && restartStatus === 200) {
       // process-compose answers once the new process runs: a fresh pid, and memory back to its start.
       const name = decodeURIComponent(restart[1]!);
-      pid.set(name, (pid.get(name) ?? 0) + 1);
+      if (!restartKeepsPid) pid.set(name, (pid.get(name) ?? 0) + 1);
       mem.set(name, 1024 * 1024);
     }
     if (restart !== null && restartStatus !== 200) {
@@ -134,12 +137,35 @@ describe('a per-run memory cap (#39156 C)', () => {
     mem.set('backup', 4.5 * 1024 ** 3);
     const answer = await checkMemory(machine, LOCAL_ONLY);
     if (!answer.ok) throw new Error(answer.message);
-    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100 }]);
+    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100, refused: 'process-compose answered 400: process is not running' }]);
     const line = changeLog().find((one) => one.op === 'memory-kill');
     expect(line).toMatchObject({ name: 'backup', refused: { code: 'PC_REFUSED' } });
     const again = await checkMemory(machine, LOCAL_ONLY);
     if (!again.ok) throw new Error(again.message);
     expect(again.killed).toHaveLength(0);
     expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(1);
+    const text = memoryKillAlertText(answer.killed[0]!);
+    expect(text).toContain('restart REFUSED by process-compose');
+    expect(text).toContain('the service may still be running over its cap');
+    expect(text).not.toContain('was restarted');
+  });
+
+  it('calls a restart unconfirmed when process-compose still reports the old pid', async () => {
+    restartKeepsPid = true;
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100 }]);
+    const text = memoryKillAlertText(answer.killed[0]!);
+    expect(text).toContain('not confirmed');
+    expect(text).not.toContain('100 -> 100');
+    expect(text).not.toContain('was restarted');
+  });
+
+  it('names both pids in the alert of a confirmed restart', async () => {
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(memoryKillAlertText(answer.killed[0]!)).toBe('backup passed its 4.00 GiB kill value at 4.50 GiB and was restarted (pid 100 -> 101)');
   });
 });

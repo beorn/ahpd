@@ -34,7 +34,7 @@ import {
   rpcError, servicesChannel, serviceProvider, servicesProvider, servicesState,
   type Driver, type ServicesChannel, type ServicesProvider, type ServicesState,
 } from './channel.js';
-import { checkLandings, checkMemory, checkSchedules, isUnreadableLine, type ComposeMachine } from './compose.js';
+import { RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, type ComposeMachine, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
 import { GAVE_UP_REF, readOutcomes, watchAlerts, writeOutcomes } from './watch.js';
@@ -60,6 +60,20 @@ const STREAM_RETRY_MS = 15_000;
 export const LANDINGS_EVERY_MS = 5 * 1000;
 /** How often a per-run memory cap is read: an alarm wants a minute's notice, not a slot's. */
 export const MEMORY_EVERY_MS = 15 * 1000;
+
+/**
+ * The alert a memory kill raises (#39511, @cto ca318dc0): it says what is true. A refused restart never reads as a
+ * restart, and a restart whose new pid was not seen says so instead of printing the old pid twice.
+ */
+export function memoryKillAlertText(one: MemoryKill): string {
+  const gib = (bytes: number): string => (bytes / 1024 ** 3).toFixed(2);
+  const passed = `${one.name} passed its ${gib(one.killBytes)} GiB kill value at ${gib(one.bytes)} GiB`;
+  if (one.refused !== undefined) {
+    return `${passed}; restart REFUSED by process-compose (${one.refused}): the service may still be running over its cap`;
+  }
+  if (one.pidAfter === undefined) return `${passed}; restart asked, not confirmed: no new pid within ${RESTART_CONFIRM_MS} ms (see the change log)`;
+  return `${passed} and was restarted (pid ${one.pidBefore ?? '?'} -> ${one.pidAfter})`;
+}
 /** How often missed cron slots are caught up: a slot is a minute, and the answer only changes at one. */
 export const SCHEDULES_EVERY_MS = 60 * 1000;
 
@@ -460,7 +474,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
         host.alert({ level: 'warning', text: `${one.name} is at ${(one.bytes / 1024 ** 3).toFixed(2)} GiB, over its ${(one.alarmBytes / 1024 ** 3).toFixed(2)} GiB alarm`, ref: `${DRIFT_REF}memory:${one.name}` });
       }
       for (const one of answer.killed) {
-        host.alert({ level: 'error', text: `${one.name} passed its ${(one.killBytes / 1024 ** 3).toFixed(2)} GiB kill value at ${(one.bytes / 1024 ** 3).toFixed(2)} GiB and was restarted${one.pidAfter === undefined ? ' (restart not confirmed: see the change log)' : ` (pid ${one.pidBefore ?? '?'} -> ${one.pidAfter})`}`, ref: `${DRIFT_REF}memory:${one.name}` });
+        host.alert({ level: 'error', text: memoryKillAlertText(one), ref: `${DRIFT_REF}memory:${one.name}` });
       }
       if (answer.alarmed.length > 0 || answer.killed.length > 0) publish();
     }

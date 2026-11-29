@@ -692,9 +692,18 @@ export interface MemoryKill {
   readonly killBytes: number;
   /** The process the kill restarted, as process-compose last reported it (#39511). */
   readonly pidBefore?: number;
-  /** The process process-compose runs after the restart; absent when the restart was refused or no new pid was read. */
+  /**
+   * The process process-compose runs after the restart: present only when a positive pid different from `pidBefore` was
+   * read within {@link RESTART_CONFIRM_MS}, so a pid read before process-compose swapped it never passes as a restart.
+   */
   readonly pidAfter?: number;
+  /** process-compose refused the restart: its answer, as the change log records it. The service may still be over its cap. */
+  readonly refused?: string;
 }
+
+/** How long a kill waits for process-compose to report a new pid before it calls the restart unconfirmed (#39511, @cto ca318dc0). */
+export const RESTART_CONFIRM_MS = 2000;
+const RESTART_CONFIRM_STEP_MS = 200;
 
 /** What one memory check found. */
 export interface MemoryReport {
@@ -771,18 +780,20 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
         const restartRoute = ROUTES.restart(name);
         const restarted = await pcRequest(machine.backend.pc, restartRoute[0], restartRoute[1]);
         const pidBefore = pids.get(name);
-        const pidAfter = restarted.status === 200 ? await pidOf(machine, name) : undefined;
+        const refusal = restarted.status === 200 ? undefined : pcFailure(restarted);
+        const pidAfter = refusal === undefined ? await newPidOf(machine, name, pidBefore) : undefined;
         const report: MemoryKill = {
           name, bytes: mem, killBytes: cap.killBytes,
           ...(pidBefore === undefined ? {} : { pidBefore }),
           ...(pidAfter === undefined ? {} : { pidAfter }),
+          ...(refusal === undefined ? {} : { refused: refusal }),
         };
         state[name] = 'kill';
         killed.push(report);
         writeLog(machine.changeLog, {
           principal: caller.principal, op: 'memory-kill', name, before: null, after: null,
           fileHashBefore: null, fileHashAfter: null, memory: report,
-          ...(restarted.status === 200 ? {} : { refused: { code: 'PC_REFUSED' as const, message: `restart ${name}: ${pcFailure(restarted)}` } }),
+          ...(refusal === undefined ? {} : { refused: { code: 'PC_REFUSED' as const, message: `restart ${name}: ${refusal}` } }),
         });
         continue;
       }
@@ -804,6 +815,20 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
   }
   catch (error) {
     return failed(error);
+  }
+}
+
+/**
+ * The pid process-compose reports for a restarted process, once it is a positive number different from the one before;
+ * re-read every {@link RESTART_CONFIRM_STEP_MS} up to {@link RESTART_CONFIRM_MS}, then undefined: not confirmed (#39511).
+ */
+async function newPidOf(machine: ComposeMachine, name: string, before: number | undefined): Promise<number | undefined> {
+  const deadline = Date.now() + RESTART_CONFIRM_MS;
+  for (;;) {
+    const now = await pidOf(machine, name);
+    if (now !== undefined && now > 0 && now !== before) return now;
+    if (Date.now() >= deadline) return undefined;
+    await new Promise((done) => setTimeout(done, RESTART_CONFIRM_STEP_MS));
   }
 }
 
