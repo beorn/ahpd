@@ -360,9 +360,16 @@ export function createTurn(ctx: SessionContext): Turn {
     ctx.promptBegun = false;
     if (ctx.mapping?.cost !== undefined) ctx.cumulative = ctx.mapping.cost.amount;
     ctx.mapping = undefined;
+    // #39357: a cancel a person asked for and a cancel another turn or the
+    // backend caused both end as `chat/turnCancelled`; the chat's queue drain
+    // must start the head after the second and nothing after the first, so the
+    // action carries which it was.
+    const stopped = ctx.cancelRequested;
     ctx.cancelRequested = false;
     if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration });
-    else if (ending === 'cancelled') emit('chat', { type: 'chat/turnCancelled', turnId, duration });
+    else if (ending === 'cancelled') {
+      emit('chat', { type: 'chat/turnCancelled', turnId, duration, reason: stopped ? 'interrupted' : 'cancelled' });
+    }
     else {
       const message = failure.message === '' ? 'The ACP server did not answer' : failure.message;
       if (!gone) ctx.error = message;
