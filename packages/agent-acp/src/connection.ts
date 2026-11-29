@@ -694,8 +694,11 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    *
    * `step` is the protocol method that is owed, so a turn ended by the last-resort clock (#38919) says which answer it
    * was waiting on rather than only that it was waiting.
+   *
+   * `answer` is handed a signal that aborts when the bound below gives up on the request (#39441): from then on the server
+   * holds the bound's error and nothing waits on the person, so a handler that put a question on the chat takes it off.
    */
-  const waitingOnUs = <T>(step: string, answer: () => T | Promise<T>): Promise<T> => {
+  const waitingOnUs = <T>(step: string, answer: (gaveUp: AbortSignal) => T | Promise<T>): Promise<T> => {
     ours += 1;
     oursSteps.set(step, (oursSteps.get(step) ?? 0) + 1);
     /*
@@ -710,6 +713,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     // Read only through the race below; caught here so a handler that answers after the bound is not an unhandled
     // rejection on a daemon nobody is watching.
     const expired = new Promise<never>((_settle, no) => { expire = no; });
+    const givingUp = new AbortController();
     expired.catch(() => {});
     const timers: NodeJS.Timeout[] = [];
     if (bound > 0) {
@@ -719,6 +723,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
         // A plain Error would reach the server as -32603 "Internal error" and lose the method with it, so this is typed
         // by the SDK's own error: the server is told which request it was and how long it waited.
         expire(new RequestError(-32603, `tool request ${step} got no reply in ${waited} ms`, { method: step, waitedMs: waited }));
+        // After the error, so the server is answered by it rather than by whatever the handler settles on its way out.
+        givingUp.abort();
       }, bound));
     }
     // Said once, when the request outlives the normal idle bound, naming the bound it waits for - never per chunk.
@@ -747,7 +753,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     // Called at once, as the handler was before: the order it says things in
     // against the server's own updates is part of what a client reads.
     let result: T | Promise<T>;
-    try { result = answer(); }
+    try { result = answer(givingUp.signal); }
     catch (why: unknown) {
       done();
       return Promise.reject(why);
@@ -755,7 +761,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     return Promise.race([Promise.resolve(result), expired]).finally(done);
   };
   app.onRequest(methods.client.session.requestPermission, async (context): Promise<RequestPermissionResponse> => {
-    const answer = await waitingOnUs(methods.client.session.requestPermission, () => handlers.permission?.(context.params));
+    const answer = await waitingOnUs(methods.client.session.requestPermission, (gaveUp) => handlers.permission?.(context.params, gaveUp));
     if (answer === undefined || answer === 'cancelled') return REFUSED;
     return { outcome: { outcome: 'selected', optionId: answer.optionId } };
   });
@@ -773,7 +779,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    */
   if (elicitation !== undefined) {
     app.onRequest(methods.client.elicitation.create, (context): Promise<CreateElicitationResponse> =>
-      waitingOnUs(methods.client.elicitation.create, () => elicitation(context.params, context.signal)));
+      waitingOnUs(methods.client.elicitation.create, (gaveUp) => elicitation(context.params, AbortSignal.any([context.signal, gaveUp]))));
   }
   if (elicitationComplete !== undefined) {
     app.onNotification(methods.client.elicitation.complete, (context) => elicitationComplete(context.params));
