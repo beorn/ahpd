@@ -356,6 +356,7 @@ export function createTurn(ctx: SessionContext): Turn {
     turn.responseParts = endedParts(Array.isArray(turn.responseParts) ? turn.responseParts as Bag[] : []);
     // Before the ending action, not after: the host reads `status()` as it
     // passes that action on, and a turn still active there reads as running.
+    for (const tokens of ctx.managedServerTokens.values()) tokens.delete(turnId);
     ctx.active = undefined;
     ctx.promptBegun = false;
     if (ctx.mapping?.cost !== undefined) ctx.cumulative = ctx.mapping.cost.amount;

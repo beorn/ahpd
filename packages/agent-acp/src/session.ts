@@ -34,7 +34,7 @@ import { createConfig } from './session/config.js';
 import type { Choice } from './session/config.js';
 import type { SessionContext } from './session/context.js';
 import { createHandlers } from './session/handlers.js';
-import { createOpening, publishServers, serverNames, signInNeeded } from './session/opening.js';
+import { createOpening, highteaTools, managedTurnOf, publishServers, serverNames, signInNeeded } from './session/opening.js';
 import { createTurn } from './session/turn.js';
 import type { AcpOptions, AcpTurn, ConfirmationOption, PermissionAnswer, WatchedSession, WatchedTurn } from './types.js';
 
@@ -200,6 +200,7 @@ export function acpSession(
     published: (): Bag[] => [...ctx.seeds, ...ctx.servers, ...ctx.commands],
     proxies: new Map(),
     serverTokens: new Map(),
+    managedServerTokens: new Map(),
     resources: new Map(),
     modes: undefined,
     active: undefined,
@@ -521,7 +522,7 @@ export function acpSession(
      * session reaches through one can take it: a token handed to a server
      * that was given its headers at open would never reach it.
      */
-    authenticated: async (_resource, token, server) => {
+    authenticated: async (resource, token, server) => {
       const named = ctx.servers.find((one) => one.id === server)?.name;
       /*
        * A false here is the client's answer, and a client that is told nothing about why learns nothing it can
@@ -536,6 +537,26 @@ export function acpSession(
         ctx.options.log?.(`authenticate for ${named}: this session reaches it without a pass-through, so a token handed over would never be sent`, 'warn');
         return false;
       }
+      const configured = start.mcpServers?.[named];
+      if (highteaTools(configured)) {
+        const managed = managedTurnOf(token, start.chatUri);
+        if (resource !== configured.url || managed === undefined || ctx.turns.some((turn) => turn.id === managed.turnId)) {
+          ctx.options.log?.(`authenticate for ${named}: no credential for a current or upcoming delivery in this chat`, 'warn');
+          return false;
+        }
+        const pending = ctx.managedServerTokens.get(named) ?? new Map();
+        const held = pending.get(managed.turnId);
+        if (held !== undefined && held.deliveryId !== managed.deliveryId) {
+          ctx.options.log?.(`authenticate for ${named}: the turn already has a different delivery`, 'warn');
+          return false;
+        }
+        for (const [id, previous] of pending) if (previous.expiresAt <= Date.now()) pending.delete(id);
+        pending.set(managed.turnId, { token, deliveryId: managed.deliveryId, expiresAt: managed.expiresAt });
+        ctx.managedServerTokens.set(named, pending);
+        // Keep the declared address in the customization across turns. The
+        // gateway uses it to find this same target for the next delivery.
+        return true;
+      }
       ctx.serverTokens.set(named, token);
       publishServers(ctx, serverNames(ctx), (one, was) => one === named && was.kind === 'authRequired' ? { kind: 'ready' } : was);
       return true;
@@ -547,7 +568,17 @@ export function acpSession(
     expired: async (_resource, server) => {
       const named = ctx.servers.find((one) => one.id === server)?.name;
       const configured = typeof named === 'string' ? start.mcpServers?.[named] : undefined;
-      if (typeof named !== 'string' || configured?.type !== 'http' || !ctx.serverTokens.delete(named)) return false;
+      if (typeof named !== 'string' || configured?.type !== 'http') return false;
+      if (highteaTools(configured)) {
+        // The turn clears its own bearer. A revoke for a previous turn can
+        // arrive after the next bearer was staged on the same MCP target.
+        const id = ctx.active?.id;
+        const pending = ctx.managedServerTokens.get(named);
+        const held = typeof id === 'string' ? pending?.get(id) : undefined;
+        if (held === undefined || held.expiresAt > Date.now()) return true;
+        pending?.delete(String(id));
+      }
+      else if (!ctx.serverTokens.delete(named)) return false;
       await signInNeeded(ctx, named, configured.url, 'expired');
       return true;
     },
@@ -561,6 +592,7 @@ export function acpSession(
       if (ctx.agentTurnId !== undefined) ctx.agentTurn({ turnId: ctx.agentTurnId, phase: 'end', reason: 'abandoned' });
       // A turn still held never opens now: what it said is counted with the rest.
       for (const held of ctx.heldAgentTurns.splice(0)) ctx.outsideTurn += held.updates.length;
+      ctx.managedServerTokens.clear();
       // What was not shown, said once for the whole session.
       if (ctx.outsideTurn > 0) {
         ctx.options.log?.(`${ctx.provider}: ${String(ctx.outsideTurn)} updates outside every turn were not shown in this session`, 'warn');

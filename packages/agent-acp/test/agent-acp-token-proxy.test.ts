@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
@@ -126,10 +127,14 @@ async function talking(
   const session = await agent.create(start);
   started.push(session);
   if (before !== undefined) await before(session);
-  const turn = async (turnId: string, text: string): Promise<void> => {
+  const turn = async (turnId: string, text: string, whileRunning?: () => Promise<void>): Promise<void> => {
     const ended = () => actions.filter((one) => one.type === 'chat/turnComplete' || one.type === 'chat/turnCancelled' || one.type === 'chat/error').length;
     const before = ended();
     session.sendMessage(turnId, text);
+    if (whileRunning !== undefined) {
+      await until(() => requests(log).some((one) => one.method === 'session/prompt' && JSON.stringify(one.params).includes(text)));
+      await whileRunning();
+    }
     await until(() => ended() > before);
   };
   await turn('t1', 'hi');
@@ -187,6 +192,57 @@ it('sends a targeted token from the next request on, and a renewal from the one 
   expect(seen).toEqual([{ authorization: 'Bearer tok-1', tenant: 'acme' }, { authorization: 'Bearer tok-2', tenant: 'acme' }]);
   // The session was opened once: the renewal reached the server without one.
   expect(requests(log).filter((one) => one.method === 'session/new' || one.method === 'session/load' || one.method === 'session/resume')).toHaveLength(1);
+});
+
+it('sends a managed Hightea bearer only for its own live turn', async () => {
+  const { session, answered, desk, turn } = await talking('managed', undefined, undefined, {
+    type: 'http', url: at, requiresClientToken: true, headers: { 'Hightea-Host': 'host_fixture' },
+  });
+  const tokenFor = (turnId: string, deliveryId: string): string => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const claims = Buffer.from(JSON.stringify({ turnId, deliveryId, exp: Date.now() / 1000 + 60 })).toString('base64url');
+    const signed = `${header}.${claims}`;
+    return `${signed}.${createHmac('sha256', 'fixture-only').update(signed).digest('base64url')}`;
+  };
+  const first = tokenFor('t2', 'delivery-first');
+  const second = tokenFor('t3', 'delivery-second');
+  answer = (request, response) => {
+    if (request.headers.authorization !== undefined) return ok(request, response);
+    response.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': `Bearer resource_metadata="${new URL('/meta', at).href}"` });
+    response.end('{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Hightea token required"}}');
+  };
+  const pageList = () => answered('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"hightea_page_list"}}');
+  const noToken = { error: { code: -32001, message: 'Hightea token required' } };
+
+  expect(await session.authenticated?.(at, first, DESK)).toBe(true);
+  expect((await pageList()).said).toMatchObject(noToken);
+  await turn('t2', 'wait for the first managed turn', async () => {
+    expect((await pageList()).said).toMatchObject({ result: {} });
+    expect(seen.at(-1)?.authorization).toBe(`Bearer ${first}`);
+    expect(desk()?.state).toMatchObject({ resource: { resource: at } });
+    expect(await session.authenticated?.(at, second, DESK)).toBe(true);
+    expect(session.chatState().activeTurn).toMatchObject({ id: 't2' });
+    expect((await pageList()).said).toMatchObject({ result: {} });
+    expect(seen.at(-1)?.authorization).toBe(`Bearer ${first}`);
+    session.abort();
+  });
+  expect((await pageList()).said).toMatchObject(noToken);
+  expect(await session.expired?.(at, DESK)).toBe(true);
+  await turn('t3', 'wait for the second managed turn', async () => {
+    expect((await pageList()).said).toMatchObject({ result: {} });
+    expect(seen.at(-1)?.authorization).toBe(`Bearer ${second}`);
+    session.abort();
+  });
+  expect((await pageList()).said).toMatchObject(noToken);
+});
+
+it('drops a configured host authorization fallback for the managed Hightea endpoint', async () => {
+  const { call } = await talking('managed-no-fallback', undefined, undefined, {
+    type: 'http', url: at, requiresClientToken: true,
+    headers: { 'Hightea-Host': 'host_fixture', authorization: { $secret: 'host:hightea' } },
+  });
+  await call();
+  expect(seen.at(-1)?.authorization).toBeUndefined();
 });
 
 it('takes a token before the session opens, and the pass-through sends it from the first request', async () => {

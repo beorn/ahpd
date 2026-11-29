@@ -1,12 +1,12 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
 import { machineAsked, machinePathOf, mcpServerCustomization, protectedResource, secretRef } from '@ahpd/sdk';
-import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
+import type { HttpMcpServer, McpServer, ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
 import { HOST_TOOLS } from '../mapping.js';
 import type { AcpConnection, AcpOptions } from '../types.js';
-import { messageOf } from './common.js';
+import { bag, messageOf } from './common.js';
 import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
 import type { HostToolsAnswer, SessionContext } from './context.js';
@@ -153,8 +153,11 @@ export const signInNeeded = async (
   reason: 'required' | 'expired' | 'insufficientScope',
   said: Partial<UpstreamRefusal> = {},
 ): Promise<void> => {
-  const resource = ctx.resources.get(name)
-    ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch((): Bag => ({ resource: url, resource_name: name }));
+  const declared = { resource: url, resource_name: name };
+  // The gateway's authenticate target is this loopback address. A house
+  // challenge describes the bearer issuer, not a new address for the proxy.
+  const resource = highteaTools(ctx.start.mcpServers?.[name]) ? declared : ctx.resources.get(name)
+    ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch((): Bag => declared);
   ctx.resources.set(name, resource);
   const scopes = said.scope !== undefined
     ? said.scope.split(' ').filter((one) => one !== '')
@@ -177,6 +180,29 @@ export const signInNeeded = async (
   publishServers(ctx, serverNames(ctx), (one, previous) => one !== name ? previous : next);
 };
 
+/** Hab's configured Hightea tools endpoint, marked as needing a client token. */
+export const highteaTools = (server: McpServer | undefined): server is HttpMcpServer =>
+  server?.type === 'http' && server.requiresClientToken === true
+  && Object.keys(server.headers ?? {}).some((header) => header.toLowerCase() === 'hightea-host');
+
+/** Select a delivery locally. Hightea verifies its signature and authority upstream. */
+export const managedTurnOf = (token: string, chatUri: string | undefined) => {
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((part) => !/^[\w-]+$/u.test(part))) return undefined;
+  let claims: Bag;
+  try {
+    claims = bag(JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')));
+  }
+  catch {
+    return undefined;
+  }
+  const { turnId, deliveryId, exp, chatId } = claims;
+  if (typeof turnId !== 'string' || turnId === '' || typeof deliveryId !== 'string' || deliveryId === ''
+    || typeof exp !== 'number' || !Number.isFinite(exp) || exp * 1000 <= Date.now()
+    || (chatId !== undefined && chatId !== chatUri)) return undefined;
+  return { turnId, deliveryId, expiresAt: exp * 1000 };
+};
+
 /**
  * The pass-through one configured HTTP server is reached by, opened the first
  * time and kept: a server that died is reopened with the same URL and token.
@@ -187,10 +213,16 @@ export const signInNeeded = async (
 const proxyOf = (ctx: SessionContext, name: string, server: { url: string; headers?: Record<string, string> }): ProxyEndpoint | undefined => {
   const held = ctx.proxies.get(name);
   if (held !== undefined) return held;
+  const managed = highteaTools(ctx.start.mcpServers?.[name]);
   const opened = ctx.start.proxyServer?.({
     url: server.url,
     ...(server.headers === undefined ? {} : { headers: server.headers }),
-    tokenNow: () => ctx.serverTokens.get(name),
+    tokenNow: () => {
+      if (!managed) return ctx.serverTokens.get(name);
+      if (!ctx.promptBegun || ctx.cancelRequested || typeof ctx.active?.id !== 'string') return undefined;
+      const held = ctx.managedServerTokens.get(name)?.get(ctx.active.id);
+      return held !== undefined && held.expiresAt > Date.now() ? held.token : undefined;
+    },
     refused: (said) => {
       // The token that was refused is not sent again.
       ctx.serverTokens.delete(name);
@@ -255,10 +287,12 @@ const carriedHeaders = async (
   name: string,
   headers: Record<string, unknown> | undefined,
   read: ((name: string) => Promise<string>) | undefined,
+  managed: boolean,
 ): Promise<Record<string, string> | undefined> => {
   if (headers === undefined) return undefined;
   const out: Record<string, string> = {};
   for (const [header, value] of Object.entries(headers)) {
+    if (managed && header.toLowerCase() === 'authorization') continue;
     out[header] = await carriedValue(name, `header ${header}`, value, read);
   }
   return out;
@@ -319,7 +353,7 @@ const serversFor = async (
   for (const [name, one] of Object.entries(offeredServers(start.mcpServers, declaredServers, who))) {
     // #39059: a `$secret` in a header is read here, before either path takes the
     // entry, so the pass-through and the agent both see the value ACP can carry.
-    const headers = one.type === 'http' ? await carriedHeaders(name, one.headers, read) : undefined
+    const headers = one.type === 'http' ? await carriedHeaders(name, one.headers, read, highteaTools(one)) : undefined;
     // ACP has one shape per transport and this host has two, so a stdio server
     // is a name, a command and a list of variables, and an HTTP one is a name,
     // a URL and a list of headers.
