@@ -1113,20 +1113,28 @@ export async function checkLandings(
       }
       if (seen !== identity) moved.push({ name, from: seen, to: identity });
     }
+    const save = (): void => writeFileSync(landingStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     const finish = (restarted: readonly LandingRestart[]): Answer<LandingCheck> => {
-      if (baselined || restarted.length > 0) writeFileSync(landingStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+      if (baselined || restarted.length > 0) save();
       return { ok: true, checked: landings.size, restarted };
     };
     if (moved.length === 0) return finish([]);
     const before = await pidsOf(machine);
     if (typeof before === 'string') return refuse('DRIVER_FAILED', `landings: ${before}`);
     const restarted: LandingRestart[] = [];
+    // #39588: a refused restart is named and the pass goes on. Each restart that worked is saved as it lands, so the
+    // next tick retries only the refused ones; returning on the first refusal before saving repeated every success
+    // each tick (yrd-hightea restarted ~25 times in four minutes on 2026-11-29).
+    const refused: string[] = [];
     for (const { name, from: seen, to: identity } of moved) {
       const oldPid = before.get(name) ?? null;
       const started = Date.now();
       const [method, path] = ROUTES.restart(name);
       const answer = await pcRequest(machine.backend.pc, method, path);
-      if (answer.status !== 200) return refuse('PC_REFUSED', `restart ${name} for a promoted landing: ${pcFailure(answer)}`);
+      if (answer.status !== 200) {
+        refused.push(`${name}: ${pcFailure(answer)}`);
+        continue;
+      }
       let newPid: number | null = null;
       const deadline = started + timeoutMs;
       for (;;) {
@@ -1142,10 +1150,16 @@ export async function checkLandings(
       const restart: LandingRestart = { name, from: seen, to: identity, oldPid, newPid, elapsedMs: Date.now() - started };
       restarted.push(restart);
       state[name] = identity;
+      save();
       writeLog(machine.changeLog, {
         principal: caller.principal, op: 'landing-restart', name, before: null, after: null,
         fileHashBefore: null, fileHashAfter: null, landing: restart,
       });
+    }
+    if (refused.length > 0) {
+      if (baselined) save();
+      const done = restarted.length === 0 ? '' : `; restarted ${restarted.map((one) => one.name).join(', ')}`;
+      return refuse('PC_REFUSED', `restart for a promoted landing refused: ${refused.join('; ')}${done}; the refused ones are retried next pass`);
     }
     return finish(restarted);
   }

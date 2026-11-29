@@ -443,7 +443,12 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   // #39156 acceptance A: a promotion is a file change, so it is watched on a short cadence rather than the drift's
   // five minutes. The check reads a symlink and only asks process-compose to restart when an identity actually moved,
   // so the cost of the short cadence is one readlink per service.
+  // #39588: one pass at a time. A restart waits up to 5 s for its new pid, so a slow pass outlived the 5 s tick and two
+  // passes restarted the same service (two log rows for one pid change at 2026-11-29T22:32:58Z).
+  let landingInFlight = false;
   const checkLanding = async (): Promise<void> => {
+    if (landingInFlight) return;
+    landingInFlight = true;
     try {
       const answer = await checkLandings(machine, { principal: 'services-plugin', remote: false });
       if (!answer.ok) {
@@ -455,6 +460,9 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
     }
     catch (error) {
       host.alert({ level: 'error', text: `the landing check failed: ${(error as Error).message}`, ref: `${DRIFT_REF}landing` });
+    }
+    finally {
+      landingInFlight = false;
     }
   };
   void checkLanding();

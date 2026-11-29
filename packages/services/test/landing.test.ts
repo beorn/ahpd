@@ -21,6 +21,8 @@ let seen: string[];
 /** pids by name, and what they become once /process/restart/<name> is hit. */
 let pids: Map<string, number>;
 let next: Map<string, number>;
+/** names whose restart route answers 500 (#39588). */
+let refuse: Set<string>;
 
 const LOCAL_ONLY = { principal: 'local:bjorn', remote: false };
 const changeLog = (): Array<Record<string, unknown>> =>
@@ -46,6 +48,7 @@ beforeEach(async () => {
     '',
   ].join('\n'));
   seen = [];
+  refuse = new Set();
   pids = new Map([['web', 111], ['api', 222]]);
   next = new Map([['web', 333], ['api', 444]]);
   server = createServer((req, res) => {
@@ -53,6 +56,10 @@ beforeEach(async () => {
     const restart = /^\/process\/restart\/(.+)$/u.exec(req.url ?? '');
     if (req.method === 'POST' && restart !== null) {
       const name = decodeURIComponent(restart[1]!);
+      if (refuse.has(name)) {
+        res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: `refused ${name}` }));
+        return;
+      }
       const after = next.get(name);
       if (after !== undefined) pids.set(name, after);
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ name: 'ok' }));
@@ -102,5 +109,37 @@ describe('a promoted landing (#39156 A)', () => {
     expect(seen.filter((one) => one === 'POST /process/restart/api')).toHaveLength(0);
     const line = changeLog().find((one) => one.op === 'landing-restart');
     expect(line).toMatchObject({ name: 'web', landing: { oldPid: 111, newPid: 333 } });
+  });
+});
+
+/*
+ * #39588: one refused restart in a pass must not undo the others. Before the fix the check returned on the refusal
+ * before saving landings.json, so every restart that worked was repeated on the next 5 s tick: on 2026-11-29 the
+ * trial host restarted yrd-hightea about 25 times in four minutes, telegram five times and Wire once.
+ */
+describe('a refused landing restart (#39588)', () => {
+  it('keeps the restarts that worked, names the refused one, and retries only it on the next pass', async () => {
+    symlinkSync(join(dir, 'releases', 'a'), join(dir, 'landing-api'));
+    writeFileSync(local, readFileSync(local, 'utf8').replace('    command: "node api.js"', `    command: "node api.js"\n    x-hh-landing: ${join(dir, 'landing-api')}`));
+    const first = await checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 200 });
+    if (!first.ok) throw new Error(first.message);
+    for (const name of ['web', 'api']) {
+      rmSync(join(dir, `landing-${name}`));
+      symlinkSync(join(dir, 'releases', 'b'), join(dir, `landing-${name}`));
+    }
+    refuse.add('web');
+    const failed = await checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 200 });
+    expect(failed.ok).toBe(false);
+    if (failed.ok) throw new Error('expected a refusal');
+    expect(failed.message).toContain('web');
+    expect(seen.filter((one) => one === 'POST /process/restart/api')).toHaveLength(1);
+
+    refuse.clear();
+    const retried = await checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 200 });
+    if (!retried.ok) throw new Error(retried.message);
+    expect(retried.restarted.map((one) => one.name)).toEqual(['web']);
+    // api restarted once, in the pass that refused web; the retry never touches it again.
+    expect(seen.filter((one) => one === 'POST /process/restart/api')).toHaveLength(1);
+    expect(seen.filter((one) => one === 'POST /process/restart/web')).toHaveLength(2);
   });
 });
