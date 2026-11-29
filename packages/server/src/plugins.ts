@@ -1120,6 +1120,12 @@ export interface LoadOneOptions {
    * is the daemon's own runner.
    */
   run?: Runner;
+  /**
+   * Native startup's private service FILE pointer, exposed only through an
+   * exact binding grant (`HAB_ID_TOKEN_FILE`). Absent on a host whose plugins
+   * run with no service identity.
+   */
+  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
 }
 
 /** What one `loadOne` managed: a plugin, or the reasons it is not one. */
@@ -1694,6 +1700,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     ...(options.showView === undefined ? {} : { showView: options.showView }),
     ...(options.clearView === undefined ? {} : { clearView: options.clearView }),
     ...(options.setViewData === undefined ? {} : { setViewData: options.setViewData }),
+    ...(options.serviceIdentityEnvironment === undefined ? {} : { serviceIdentityEnvironment: options.serviceIdentityEnvironment }),
     ...(grants.length === 0 ? {} : { grants }),
     ...(declared?.contracts === undefined ? {} : { contracts: declared.contracts }),
     ...(manifest?.callerGrants === undefined ? {} : { callerGrants: manifest.callerGrants }),
@@ -1928,6 +1935,12 @@ export interface LoadOptions {
    * its own.
    */
   set?: PluginSet;
+  /**
+   * Native startup's private service FILE pointer, exposed only through an
+   * exact binding grant (`HAB_ID_TOKEN_FILE`). Absent on a host whose plugins
+   * run with no service identity.
+   */
+  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
   /**
    * One or more alerts changed after a load answered.
    *

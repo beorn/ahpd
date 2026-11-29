@@ -25,15 +25,6 @@
  * - text containing `term` opens a terminal, waits for it, reads it, releases it;
  * - text containing `ask` asks for permission on a destructive call and reports
  *   which option came back, the call failing where the answer allowed nothing;
- * - text containing `owed` asks for permission on a call and waits for the
- *   answer for as long as the client takes, then reports the call failed or
- *   completed and says `owed=<option|cancelled|error message>`, so a request
- *   the client answered with an error is read back as the server got it;
- *   `owedwithdraw` takes the request back with `$/cancel_request` once the
- *   test writes `<ACP_LOG>.go`, and waits for its answer the same way;
- * - text containing `scriptgate` asks for permission on a command titled with
- *   the whole shell script, as codex-acp titles `exec_command`, after
- *   announcing the call; `bare` asks without announcing it first;
  * - text containing `elicitform` asks the client for a form on a call it is
  *   making, with one field of each shape the protocol names, and says what the
  *   answer carried back as `elicit=<action>|branch=…|force=…|retries=…|mode=…|tags=…`;
@@ -102,6 +93,9 @@
  * - text containing `wait` emits one chunk and then holds the prompt open
  *   until `session/cancel` arrives, answering `cancelled` only then; with
  *   `plan`, it sends the two plans first;
+ * - text containing `deafen` says one chunk and then holds the prompt open
+ *   past the `session/cancel`, never answering it: a server that stopped
+ *   working without going away, so only the bridge can end the turn;
  * - text containing `fail` streams the plain answer and then answers the
  *   prompt with a JSON-RPC error;
  * - text containing `die` streams the plain answer and then exits with code 3,
@@ -180,9 +174,7 @@
  * advertises neither, which is what a prompt and a session have to survive.
  *
  * `session/list` answers the sessions of the folder it is asked about, as ACP's
- * `cwd` filter does, and every session it holds when asked about none. When
- * `ACP_LISTED` holds a JSON list of sessions, those are the sessions it holds,
- * so a case can put them in folders of its own.
+ * `cwd` filter does, and every session it holds when asked about none.
  * `--pages` makes it answer in two pages, the first with a `nextCursor`, which
  * is what a server whose catalogue does not fit in one answer looks like.
  * `--cursors=cycle` hands back two cursors in turn for ever and
@@ -222,12 +214,6 @@
  * writes its pid into that file, which is how a test reads what a close left
  * running.
  *
- * `--own-after=<ms>` makes it an agent that starts work of its own, as one
- * whose schedule fired does: that long after `session/new` has answered, and
- * with no prompt, it says a message and runs a tool call to its end. It is the
- * one case this server waits on a timer for, because nothing a client sends is
- * what starts it.
- *
  * `--replay` makes `session/load` replay two earlier turns before it answers,
  * the way a server reads a conversation back: each turn's `user_message_chunk`
  * and then what the agent said for it.
@@ -244,11 +230,25 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, fstatSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 /** The file every request is recorded in, when a test named one. */
 const LOG = process.env.ACP_LOG;
+
+// This qualified fixture holds the inherited occurrence descriptor from
+// process birth until OS exit; it never releases it or replaces itself.
+let inheritedGuard;
+let adoptedGuard;
+if (process.argv.includes('--adopt-spawn-guard')) {
+  if (process.env.HAB_ACP_SPAWN_GUARD === undefined) throw new Error('Qualified fixture requires its inherited spawn guard');
+  inheritedGuard = JSON.parse(process.env.HAB_ACP_SPAWN_GUARD);
+  const { adoptInheritedFlock } = await import('@bearly/flock');
+  const stat = fstatSync(inheritedGuard.fd, { bigint: true });
+  if (String(stat.dev) !== inheritedGuard.device || String(stat.ino) !== inheritedGuard.inode) throw new Error('Inherited guard inode differs');
+  adoptedGuard = adoptInheritedFlock(inheritedGuard.path, inheritedGuard.fd);
+  if (adoptedGuard === null) throw new Error('Fixture could not adopt its inherited spawn guard');
+}
 
 /**
  * What this server reports its sign-in as, by the kind it was started with.
@@ -277,6 +277,8 @@ const authStatus = process.argv.find((one) => one.startsWith('--auth-status='));
  * one that reports a sign-in it never said it would.
  */
 const announcesAuth = authStatus !== undefined && !process.argv.includes('--auth-silent');
+// 34599: a child that ignores TERM and outlives its stdin, so only the host's configured kill grace ends it.
+if (process.argv.includes('--ignore-term')) { process.on('SIGTERM', () => {}); setInterval(() => {}, 1 << 30); }
 
 /** The session id this server names; one process serves one conversation. */
 let session = 'acp-session-1';
@@ -298,6 +300,12 @@ const nextSession = () => {
 };
 
 /** What a `--described` server says of a mode or a value, and a server without it says nothing. */
+/**
+ * `--says-meta`: the server answers opening a conversation with a `_meta` of
+ * its own, naming the method it answered, as a server that resumed a kept
+ * transcript on `session/new` says so there.
+ */
+const said = (method) => (process.argv.includes('--says-meta') ? { _meta: { fixture: { answered: method } } } : {});
 const about = (description) => (process.argv.includes('--described') ? { description } : {});
 
 /** The modes this server offers, with the one currently in force. */
@@ -381,7 +389,12 @@ const listed = () => ({
   ],
 });
 
-/** The sessions `session/list` reports, one titled and one not, or the ones `ACP_LISTED` names. */
+/**
+ * The sessions `session/list` reports, one titled and one not. `ACP_LISTED`
+ * replaces them with a JSON array, which is one account's store that every
+ * record spawning this server with the same value reads, as Codex records on
+ * one CODEX_HOME do.
+ */
 const LISTED = process.env.ACP_LISTED !== undefined ? JSON.parse(process.env.ACP_LISTED) : [
   { sessionId: 'listed-1', cwd: '/tmp/one', title: 'One', updatedAt: '2026-01-01T00:00:00.000Z' },
   { sessionId: 'listed-2', cwd: '/tmp/two', additionalDirectories: ['/tmp/two-b'] },
@@ -397,6 +410,9 @@ if (LOG !== undefined && existsSync(LOG) && !process.argv.includes('--delete-fai
   for (const line of readFileSync(LOG, 'utf8').split('\n')) {
     if (line === '') continue;
     const logged = JSON.parse(line);
+    if (process.argv.includes('--remember-sessions') && logged.method === 'fixture/created-session') {
+      LISTED.push(logged.params);
+    }
     if (logged.method !== 'session/delete') continue;
     const at = LISTED.findIndex((one) => one.sessionId === logged.params?.sessionId);
     if (at >= 0) LISTED.splice(at, 1);
@@ -496,8 +512,12 @@ const fields = (token, n) => {
   return [...out, rest];
 };
 
+/** Lines held to go out in one write, while a burst is being said; null otherwise. */
+let burst = null;
+
 const write = (message) => {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  if (burst !== null) burst.push(`${JSON.stringify(message)}\n`);
+  else process.stdout.write(`${JSON.stringify(message)}\n`);
 };
 
 const respond = (id, result) => {
@@ -818,6 +838,17 @@ let commandsSent = false;
  */
 const promptScript = async (id, params) => {
   const text = textOf(params);
+  // #38786: a live server that takes a prompt and never says another word on it,
+  // neither an update nor an answer - the turn in front the trial host's wakes
+  // queued behind.
+  if (text.includes('mute')) return;
+  // #38889: a server that takes the prompt, says one word, and then ignores the
+  // cancel - so the turn it stopped is never answered and never ends unless the
+  // bridge ends it.
+  if (text.includes('deafen')) {
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'deaf' } });
+    return;
+  }
   if (!commandsSent) {
     commandsSent = true;
     notify({
@@ -827,7 +858,7 @@ const promptScript = async (id, params) => {
   }
   const reaches = [
     'read', 'write', 'term', 'ask', 'hold', 'jump', 'paint', 'away', 'plan', 'name', 'shift', 'reauth', 'mrep=', 'mreq=',
-    'execrun', 'elicitform', 'elicitother', 'eliciturl', 'elicitcancel', 'elicitunknown', 'owed',
+    'execrun', 'elicitform', 'elicitother', 'eliciturl', 'elicitcancel', 'elicitunknown',
   ].some((one) => text.includes(one));
   if (!reaches) for (const update of scriptFor(text)) notify(update);
   if (text.includes('chatter')) {
@@ -855,6 +886,62 @@ const promptScript = async (id, params) => {
     pending = id;
     return;
   }
+  if (text.includes('quietcall')) {
+    /*
+     * #38695: a call the server opens and does not finish.
+     *
+     * The live stall was a turn held open by a tool call nobody ever
+     * completed; the client used to disarm every bound while a call was open,
+     * so nothing could end such a turn. `quietcall` opens the call and then
+     * works in silence, which is the shape a server building its own thing
+     * takes for a legitimate pause - and what the per-call bound exists to
+     * distinguish from a call it will never finish.
+     *
+     * `quietcallbeat` sends progress every 100 ms, so the call is visibly
+     * working and must survive. `quietcallfinish` completes the call and ends
+     * the turn of its own accord, inside any bound a test sets. The title is
+     * `ctitle=<title>`, the same spelling the client-tool script uses.
+     */
+    const toolCallId = 'call-quiet';
+    const title = /ctitle=(\S+)/.exec(text)?.[1] ?? 'Build the thing';
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title,
+      name: 'shell',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'make test' },
+    });
+    if (text.includes('quietcallbeat')) {
+      // Never cleared: a call that keeps saying it is working is the case that
+      // must NOT be ended, and a test's teardown ends this process.
+      setInterval(() => notify({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'still building' } }],
+      }), 100);
+    }
+    pending = id;
+    if (text.includes('quietcallfinish')) {
+      setTimeout(() => {
+        notify({
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'built it' } }],
+        });
+        notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'built it' } });
+        if (pending === id) {
+          pending = undefined;
+          respond(id, { stopReason: 'end_turn' });
+        }
+      }, 200);
+    }
+    return;
+  }
+
 
   if (text.includes('blocks')) {
     const blocks = Array.isArray(params?.prompt) ? params.prompt : [];
@@ -1060,66 +1147,6 @@ const promptScript = async (id, params) => {
       content: [{ type: 'content', content: { type: 'text', text: `answer=${chosen}` } }],
     });
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `perm=${chosen}` } });
-  }
-
-  if (text.includes('owed')) {
-    /*
-     * A permission this server waits on, and what came back for it.
-     *
-     * An error is an answer here, not a failed prompt: the agent goes on from
-     * it, which is what a request the client gave up on is for.
-     */
-    const toolCall = {
-      toolCallId: 'call-owed',
-      title: 'Remove a file',
-      name: 'remove_file',
-      kind: 'delete',
-      status: 'in_progress',
-      rawInput: { path: `${cwd}/gone.txt` },
-    };
-    notify({ sessionUpdate: 'tool_call', ...toolCall });
-    const question = askNamed('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
-    if (text.includes('withdraw')) {
-      const drawn = setInterval(() => {
-        if (LOG === undefined || !existsSync(`${LOG}.go`)) return;
-        clearInterval(drawn);
-        withdraw(question.id);
-      }, 5);
-    }
-    let chosen;
-    try {
-      const answer = await question.answered;
-      chosen = answer?.outcome?.outcome === 'selected' ? String(answer.outcome.optionId) : 'cancelled';
-    }
-    catch (why) {
-      chosen = why instanceof Error ? why.message : String(why);
-    }
-    notify({
-      sessionUpdate: 'tool_call_update',
-      toolCallId: 'call-owed',
-      status: chosen.startsWith('yes-') ? 'completed' : 'failed',
-    });
-    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `owed=${chosen}` } });
-  }
-
-  if (text.includes('scriptgate')) {
-    /*
-     * A command titled with its whole script, the way codex-acp titles an
-     * `exec_command`, and the script again in its raw input.
-     */
-    const script = 'cd packages/agent-acp\npnpm -s typecheck\nnode --test';
-    const toolCall = {
-      toolCallId: 'call-script',
-      title: script,
-      kind: 'execute',
-      status: 'in_progress',
-      rawInput: { command: script, cwd },
-    };
-    if (!text.includes('bare')) notify({ sessionUpdate: 'tool_call', ...toolCall });
-    const answer = await ask('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
-    const chosen = answer?.outcome?.outcome === 'selected' ? String(answer.outcome.optionId) : 'cancelled';
-    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-script', status: 'completed' });
-    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `script=${chosen}` } });
   }
 
   if (text.includes('execrun')) {
@@ -1801,7 +1828,84 @@ const promptScript = async (id, params) => {
     write({ jsonrpc: '2.0', id, error: { code: -32603, message: 'the model gave up at the end' } });
     return;
   }
+  // A turn of this server's own, once the prompted one has been answered.
+  // `burst` says its own turn in one write with this answer, ahead of it, so
+  // the bridge reads it while the prompted turn still runs there, as it does
+  // when the answer and the start race.
+  const together = text.includes('selfturn') && text.includes('burst');
+  if (together) {
+    burst = [];
+    ownTurn(text);
+  }
   respond(id, { stopReason: stopReasonOf(text), ...countedFor(text) });
+  if (text === 'selfturn stray three') {
+    // The client releases these updates once its prompt has ended.
+    const release = setInterval(() => {
+      if (!existsSync(`${cwd}/send-stray-updates`)) return;
+      clearInterval(release);
+      ownTurn(text);
+    }, 5);
+    release.unref();
+  } else if (text.includes('selfturn') && !together) {
+    setTimeout(() => { ownTurn(text); }, 5);
+  }
+  if (together) {
+    const lines = burst;
+    burst = null;
+    process.stdout.write(lines.join(''));
+  }
+};
+
+/**
+ * A turn this server starts itself, as an agent woken by its own schedule
+ * does, with no prompt asking for it (#38159): its updates carry the
+ * `ahpd/agentTurn` mark, a start and an end on a `session_info_update`.
+ * `stray` says one update with no mark instead (`stray three`, three);
+ * `ghost` ends a turn that never started; `unended` stops after the turn's
+ * first words, and `quit` exits there, as a server killed mid-turn; `burst`
+ * says it in the same write burst as the prompt's answer; `interrupt` ends
+ * it as the person stopping it; `two` says two back to back.
+ */
+const ownTurn = (text) => {
+  const markOf = (turnId) => (phase, reason) => ({
+    _meta: { 'ahpd/agentTurn': { turnId, phase, ...(reason === undefined ? {} : { reason }) } },
+  });
+  const mark = markOf('own-1');
+  // `three`: three turns of its own back to back, each a start, its words and its end.
+  if (text.includes('three turns')) {
+    for (const turnId of ['own-1', 'own-2', 'own-3']) {
+      const each = markOf(turnId);
+      notify({ sessionUpdate: 'session_info_update', ...each('start') });
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `words of ${turnId}` }, ...each('update') });
+      notify({ sessionUpdate: 'session_info_update', ...each('end', 'complete') });
+    }
+    return;
+  }
+  // `two`: two turns of its own back to back, the first ending unless `first unended`.
+  if (text.includes('two')) {
+    const second = markOf('own-2');
+    notify({ sessionUpdate: 'session_info_update', ...mark('start') });
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first of mine' }, ...mark('update') });
+    if (!text.includes('first unended')) notify({ sessionUpdate: 'session_info_update', ...mark('end', 'complete') });
+    notify({ sessionUpdate: 'session_info_update', ...second('start') });
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'second of mine' }, ...second('update') });
+    notify({ sessionUpdate: 'session_info_update', ...second('end', 'complete') });
+    return;
+  }
+  if (text.includes('stray')) {
+    const times = text.includes('three') ? 3 : 1;
+    for (let i = 0; i < times; i += 1) notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'said to nobody' } });
+    return;
+  }
+  if (text.includes('ghost')) {
+    notify({ sessionUpdate: 'session_info_update', _meta: { 'ahpd/agentTurn': { turnId: 'nobody', phase: 'end', reason: 'complete' } } });
+    return;
+  }
+  notify({ sessionUpdate: 'session_info_update', ...mark('start') });
+  notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'working on my own' }, ...mark('update') });
+  if (text.includes('quit')) setTimeout(() => { process.exit(0); }, 5);
+  if (text.includes('unended') || text.includes('quit')) return;
+  notify({ sessionUpdate: 'session_info_update', ...mark('end', text.includes('interrupt') ? 'interrupted' : 'complete') });
 };
 
 /**
@@ -1883,21 +1987,47 @@ const onLine = (line) => {
     return;
   }
 
-  /*
-   * `--silent=<method>`: the method is taken and never answered, and nothing
-   * else is said for it, as a server that hangs on it does. `--silent-after=<n>`
-   * with `session/prompt` first says one chunk, then hangs.
-   */
-  const silent = process.argv.find((one) => one.startsWith('--silent='))?.slice('--silent='.length);
-  if (silent !== undefined && message.method === silent) {
-    if (silent === 'session/prompt' && process.argv.includes('--silent-after-chunk')) {
-      notify({ sessionId: message.params?.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'thinking' } } });
-    }
+  if (process.argv.includes(`--fail-method=${message.method}`)) {
+    const prefix = process.env.HAB_ACP_PID_PREFIX;
+    if (prefix === undefined || LOG === undefined) throw new Error('custody failure fixture needs its prefix and log');
+    appendFileSync(LOG, `${JSON.stringify({
+      method: 'fixture/pid-at-failure', pid: process.pid,
+      pidRecord: existsSync(`${prefix}.pid`) ? readFileSync(`${prefix}.pid`, 'utf8') : null,
+      statRecord: existsSync(`${prefix}.stat`) ? readFileSync(`${prefix}.stat`, 'utf8') : null,
+      custodyRecord: existsSync(`${prefix}.custody`) ? readFileSync(`${prefix}.custody`, 'utf8') : null,
+    })}\n`);
+    write({ jsonrpc: '2.0', id: message.id, error: { code: -32001, message: `fixture refused ${message.method}` } });
     return;
   }
 
+  // #35117: the native id can exist while its never-materialized rollout cannot be loaded or resumed.
+  if ((message.method === 'session/load' || message.method === 'session/resume') && process.argv.includes('--no-rollout')) {
+    write({ jsonrpc: '2.0', id: message.id, error: {
+      code: -32603, message: `no rollout found for thread id ${message.params?.sessionId}`,
+    } });
+    return;
+  }
   switch (message.method) {
     case 'initialize':
+      if (process.argv.includes('--observe-pid-custody')) {
+        const prefix = process.env.HAB_ACP_PID_PREFIX;
+        if (prefix === undefined || LOG === undefined) throw new Error('pid custody fixture needs its prefix and log');
+        appendFileSync(LOG, `${JSON.stringify({
+          pid: process.pid, method: 'fixture/pid-at-initialize', at: Date.now(),
+          forcedSessionId: process.env.HAB_ACP_SESSION_ID ?? null,
+          custodyPrefix: prefix,
+          inheritedGuard: adoptedGuard === undefined ? null : inheritedGuard,
+          hostSessionUri: process.env.HAB_ACP_SESSION_URI ?? null,
+          hostLaunchId: process.env.HAB_SESSION_LAUNCH_ID ?? null,
+          hostIdentityTokenFile: process.env.HAB_ID_TOKEN_FILE ?? null,
+          tribeName: process.env.TRIBE_NAME ?? null,
+          hostChatUri: process.env.HAB_ACP_CHAT_URI ?? null,
+          pidRecord: existsSync(`${prefix}.pid`) ? readFileSync(`${prefix}.pid`, 'utf8') : null,
+          statRecord: existsSync(`${prefix}.stat`) ? readFileSync(`${prefix}.stat`, 'utf8') : null,
+          // 34599: the host's retained custody record, as the child sees it at initialize.
+          custodyRecord: existsSync(`${prefix}.custody`) ? readFileSync(`${prefix}.custody`, 'utf8') : null,
+        })}\n`);
+      }
       respond(message.id, {
         protocolVersion: 1,
         agentCapabilities: {
@@ -1910,7 +2040,7 @@ const onLine = (line) => {
             ? { promptCapabilities: { image: true, embeddedContext: true } }
             : {}),
           sessionCapabilities: {
-            list: {},
+            ...(process.argv.includes('--no-list') ? {} : { list: {} }),
             ...(process.argv.includes('--no-resume') ? {} : { resume: {} }),
             ...(process.argv.includes('--fork') ? { fork: {} } : {}),
             ...(process.argv.includes('--no-close') ? {} : { close: {} }),
@@ -1966,22 +2096,22 @@ const onLine = (line) => {
       }
       const id = nextSession();
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
+      // Restart journeys need a provider catalogue that remembers the IDs it actually minted.
+      if (process.argv.includes('--remember-sessions')) {
+        if (LOG === undefined) throw new Error('remembered sessions need ACP_LOG');
+        appendFileSync(LOG, `${JSON.stringify({ method: 'fixture/created-session', params: { sessionId: id, cwd } })}\n`);
+      }
       hostTools = named(message.params?.mcpServers);
       // Started with `--books`, the server says what the session had already
       // cost before any turn, before it answers, the way `session/load`
       // replays a resumed conversation before its response.
       if (process.argv.includes('--books')) notify(charge(0));
-      respond(message.id, process.argv.includes('--legacy')
-        ? { sessionId: id, modes: modes(), models: listed() }
-        : { sessionId: id, modes: modes(), configOptions: configOptions() });
-      const own = process.argv.find((one) => one.startsWith('--own-after='));
-      if (own !== undefined) {
-        setTimeout(() => {
-          notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'on my own' } });
-          notify({ sessionUpdate: 'tool_call', toolCallId: 'own-1', title: 'Check the schedule', kind: 'read', status: 'in_progress' });
-          notify({ sessionUpdate: 'tool_call_update', toolCallId: 'own-1', status: 'completed' });
-        }, Number(own.slice('--own-after='.length)));
-      }
+      respond(message.id, {
+        ...(process.argv.includes('--legacy')
+          ? { sessionId: id, modes: modes(), models: listed() }
+          : { sessionId: id, modes: modes(), configOptions: configOptions() }),
+        ...said('session/new'),
+      });
       return;
     }
 
@@ -1998,9 +2128,12 @@ const onLine = (line) => {
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
       hostTools = named(message.params?.mcpServers);
       if (process.argv.includes('--replay')) replayed();
-      respond(message.id, process.argv.includes('--legacy')
-        ? { modes: modes(), models: listed() }
-        : { modes: modes(), configOptions: configOptions() });
+      respond(message.id, {
+        ...(process.argv.includes('--legacy')
+          ? { modes: modes(), models: listed() }
+          : { modes: modes(), configOptions: configOptions() }),
+        ...said('session/load'),
+      });
       return;
     }
 
@@ -2017,9 +2150,12 @@ const onLine = (line) => {
       session = String(message.params?.sessionId ?? nextSession());
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
       hostTools = named(message.params?.mcpServers);
-      respond(message.id, process.argv.includes('--legacy')
-        ? { modes: modes(), models: listed() }
-        : { modes: modes(), configOptions: configOptions() });
+      respond(message.id, {
+        ...(process.argv.includes('--legacy')
+          ? { modes: modes(), models: listed() }
+          : { modes: modes(), configOptions: configOptions() }),
+        ...said('session/resume'),
+      });
       return;
     }
 

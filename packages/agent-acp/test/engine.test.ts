@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,7 +8,6 @@ import { echo } from '../../../examples/echo/agent.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import type { Engine, AgentView, Bag, Session, Start } from '@ahpd/sdk';
-import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * The `acp` engine: one record per ACP server.
@@ -40,7 +39,7 @@ afterEach(async () => {
   // The close awaited, and the removal too: on Windows a folder stays held
   // until the server in it is gone, and the release happens on the event loop.
   for (const session of started.splice(0)) await session.close();
-  for (const path of made.splice(0)) clearFolder(path);
+  for (const path of made.splice(0)) rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 /** A folder of its own for one case, removed after it. */
@@ -134,7 +133,7 @@ it('registers the acp engine, its templates, host-only fields and key variables'
   expect(engine).toMatchObject({
     name: 'acp',
     title: 'Agent Client Protocol',
-    hostOnly: ['base', 'command', 'args', 'cwd', 'machine', 'install'],
+    hostOnly: ['base', 'command', 'args', 'cwd', 'machine', 'install', 'sessionIdEnv', 'spawnGuard'],
   });
   // Each row's vendor key variables: the ones `knownAgents` marks secret and
   // the ones a row signs in with, which is what any owner may set.
@@ -161,7 +160,7 @@ it('registers the acp engine, its templates, host-only fields and key variables'
   // spells.
   const fields = Object.keys((engine?.schema.properties ?? {}) as Bag).sort();
   expect(fields).toEqual([
-    'args', 'authenticate', 'base', 'closeGraceMs', 'command', 'cutTurns', 'cwd', 'env', 'exitGraceMs', 'findFreshMs', 'honoursTrust', 'hostTools', 'install', 'killGraceMs', 'listingIdleMs', 'machine', 'modes', 'openingQuietMs', 'ownTurnQuietMs', 'page', 'portFailures', 'promptQuietMs', 'sessionListMaxPages', 'stderrBytes', 'stderrTail', 'stopGraceMs', 'toolQuietMs', 'toolRequestBoundMs', 'toolRequestBounds', 'toolsChanged', 'unreportedClientCalls',
+    'args', 'authenticate', 'base', 'closeGraceMs', 'command', 'cutTurns', 'cwd', 'env', 'exitGraceMs', 'findFreshMs', 'honoursTrust', 'hostTools', 'install', 'killGraceMs', 'listingIdleMs', 'machine', 'mcpServers', 'modes', 'page', 'portFailures', 'sessionIdEnv', 'sessionListMaxPages', 'spawnGuard', 'stderrBytes', 'stderrTail', 'toolsChanged', 'unreportedClientCalls',
   ]);
   for (const owned of ['name', 'description', 'icon', 'model', 'provider']) expect(fields).not.toContain(owned);
 

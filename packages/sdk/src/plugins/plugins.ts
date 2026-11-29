@@ -32,7 +32,7 @@ import type { Vault } from '../types/vault.js';
 import type { Catalogs } from '../i18n.js';
 import { idOf, schemeOf } from '../sessions/catalog.js';
 import { frozenCopy } from '../utils/frozen.js';
-import { holds, OPERATIONS } from '../access/users.js';
+import { grantProblem, holds, OPERATIONS } from '../access/users.js';
 import { SESSION_TOOL_NAMES } from '../tools/session.js';
 import { grantEntries, schemeOperations } from '../host/root.js';
 import { createPair } from '../utils/pair.js';
@@ -581,16 +581,37 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
      * What the manifest declared its callers are asked for, advertised the way
      * a `registerGrants` call is.
      *
-     * Only what this plugin's own registrations ask a caller for is drawn, and
-     * only on a subject the declaration names: a plugin with no field keeps the
-     * catalogue it had, and the check after this loop names the subject nothing
-     * lists. A manifest can write any grant, and one nothing here requires would
-     * put an operation into the catalogue that no gate ever asks for: on another
+     * A declaration names the operations the plugin introduces, so the
+     * catalogue a role editor draws has the subject before a caller is refused:
+     * the check after this loop is about the list, and a plugin whose manifest
+     * declared a grant says the list carries it. A word the table refuses on a
+     * subject it decides is left out, and that check names the requirement
+     * nothing lists.
+     *
+     * Only what this plugin's own registrations ask a caller for is drawn. A
+     * manifest can write any grant, and one nothing here requires would put an
+     * operation into the catalogue that no gate ever asks for: on another
      * plugin's subject it widens that plugin's entry, and on its own it is a
-     * word a role could be given and never use. A subject the built-in table
-     * decides is drawn from the table.
+     * word a role could be given and never use. Required grants are drawn, and
+     * a subject this plugin serves through a provider or a `registerGrants`
+     * entry is already drawn from that; anything else is reported, one line
+     * per subject, and left out.
+     *
+     * A subject the built-in table decides is drawn from the table, and a word
+     * the table does not have on it is reported here rather than silently
+     * dropped.
      */
     const required = [...new Set(grantsRequiredBy(contribution).map((one) => one.grant))];
+    /*
+     * Drawn from the registrations, not from the declaration: what a caller is
+     * asked for is what the plugin actually registers, and a manifest cannot
+     * add a word to that. Only a subject the declaration named is drawn this
+     * way - a plugin with no field keeps the catalogue it had, and the line
+     * below names the subject nothing lists, which is what tells its author to
+     * declare it. A returned operation is joined to whatever the provider or
+     * `registerGrants` path already drew for the subject, which `grantEntries`
+     * unions, and the table's subjects are the table's.
+     */
     const declaredSubjects = new Set<string>((contribution.callerGrants ?? []).map((grant) => grant.slice(0, Math.max(0, grant.indexOf(':')))));
     for (const grant of required) {
       const at = grant.indexOf(':');
@@ -607,7 +628,8 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
     /*
      * What the declaration says that nothing here asks a caller for. It is
      * reported, one line per subject, because install prints the list as what
-     * roles must hold and the catalogue draws only what a gate asks for.
+     * roles must hold and the catalogue draws only what a gate asks for - on
+     * another plugin's subject a word would widen its entry.
      *
      * A subject this plugin serves through a provider or a `registerGrants`
      * entry is its own to draw, so a declaration naming an operation there is
@@ -629,7 +651,7 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
       if (served && (group || registered.includes(one) || (provider !== undefined && schemeOperations(provider).includes(one)))) continue;
       // A group covers the operations it groups, which is how the gate reads
       // it: `probe:read` is what a role holds for `probe:list`.
-      if (required.some((asked) => holds(new Set([grant]), asked as Grant))) continue;
+      if (required.some((one) => holds(new Set([grant as Grant]), one as Grant))) continue;
       extra.set(subject, [...(extra.get(subject) ?? []), grant]);
     }
     for (const [subject, list] of extra) {
@@ -834,7 +856,6 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
    */
   for (const contribution of contributions) {
     for (const added of Object.values(contribution.listOperations ?? {})) {
-      if (contribution.i18n !== undefined) added.catalogs = contribution.i18n;
       const list = listOn.get(added.channel);
       if (list === undefined) {
         problems.push(`plugin ${added.by} adds operation ${added.operation.id} to ${added.channel}, which no plugin declared as a list; it is left out`);
@@ -1302,6 +1323,8 @@ const noYaml = (): never => {
 
 /** What a plugin host is given besides its context. */
 export interface HostRecordingOptions {
+  /** Native startup's private service FILE pointer, exposed only through an exact binding grant. */
+  serviceIdentityEnvironment?: () => Readonly<{ HAB_ID_TOKEN_FILE: string }>;
   /**
    * What configuration named this plugin by, a package or a path, kept on the
    * contribution so the host can record it against each agent it registers.
@@ -1446,7 +1469,9 @@ export interface HostRecordingOptions {
    * The grants the plugin's manifest declares its surface asks of a caller.
    *
    * Read from the manifest by the loader and advertised in `ahpd.grants` by the
-   * fold. Absent for a plugin whose manifest declares none.
+   * fold: a declaration names the operations the plugin introduces, so the
+   * catalogue lists them before any caller is refused. Absent for a plugin
+   * whose manifest declares none.
    */
   callerGrants?: readonly Grant[];
   /**
@@ -1659,7 +1684,7 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
       get: async (id) => (await opened()).get(id),
       list: async () => (await opened()).list(),
       find: async (match) => (await opened()).find(match),
-      put: async (record) => (await opened()).put(record),
+      put: async (record, options) => (await opened()).put(record, options),
       remove: async (id) => (await opened()).remove(id),
       /*
        * Answers its stop at once, and starts the store's own watch when the
@@ -1805,6 +1830,17 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
      * it cannot do without, so a host nobody gave one to is a host that cannot
      * run it.
      */
+    serviceIdentityEnvironment: (binding) => {
+      const grant = `service-env:${binding}` as const;
+      if (grantProblem(grant) !== undefined || principal.grants?.includes(grant) !== true) {
+        throw new Error(`SERVICE_IDENTITY_NOT_GRANTED: plugin ${by} needs literal ${grant}`);
+      }
+      const environment = options.serviceIdentityEnvironment?.();
+      if (!environment?.HAB_ID_TOKEN_FILE) {
+        throw new Error('SERVICE_IDENTITY_UNAVAILABLE: this host has no service identity FILE pointer');
+      }
+      return Object.freeze({ HAB_ID_TOKEN_FILE: environment.HAB_ID_TOKEN_FILE });
+    },
     secret: async (name, work) => {
       const vault = options.vault?.();
       if (vault === undefined) throw new Error(`${name} cannot be read: this host has no vault`);
@@ -1832,13 +1868,17 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
      * and nothing where it has never opened this one, which are the two
      * answers a plugin linking somebody else's session has to tell apart.
      *
-     * A row is not a session, though, and the store keeps one for longer than
-     * the session lasts: a process that ran no turn leaves nothing on a
+     * A legacy row without creation intent is not a session. The store keeps
+     * one for longer than the session lasts: a process that ran no turn leaves nothing on a
      * backend's disk, so after a restart the row is all there is and the host
      * answers `No agent for session` to a subscribe. The owner is therefore
      * answered only where the host can still open the session, which is the
      * question `opens` asks of the live catalogue - so a plugin reusing a
      * session starts a new one instead of sending to the one that is gone.
+     *
+     * A durable creation reservation is different: its canonical URI and
+     * owner are metadata even if its callback rejected or creation has not
+     * completed. Reading that owner must not restore or admit the session.
      *
      * With no host built over this plugin there is no catalogue to ask, and
      * the store's answer is the whole of what is known: a host handed to a
@@ -1846,7 +1886,13 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
      */
     sessionOwner: async (uri) => {
       const sessions = await options.sessions?.();
-      const owner = sessions?.owner(idOf(uri));
+      const id = idOf(uri);
+      const owner = sessions?.owner(id);
+      if (sessions?.creation(id) !== undefined) {
+        const canonical = sessions.uri?.(id);
+        if (canonical === undefined) throw new Error(`Session creation ${id} has no canonical URI; repair its stored metadata before reuse`);
+        return canonical === uri ? owner : undefined;
+      }
       if (owner === undefined || starts.opens === undefined) return owner;
       return await starts.opens(uri) ? owner : undefined;
     },
@@ -1904,6 +1950,9 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
       }
       if (named !== undefined && typeof named !== 'function') {
         throw new Error(miss(by, 'startSession', 'the door', 'a function to call with the session\'s URI, or nothing'));
+      }
+      if (asked.resume !== undefined && named !== undefined) {
+        throw new Error(miss(by, 'startSession', 'resume', 'no naming callback for an existing session'));
       }
       return start(asked, named);
     },

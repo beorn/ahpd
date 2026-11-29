@@ -144,6 +144,7 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
 
   return {
     provider,
+    promptStart: 'reported',
     displayName,
     transcriptTurnIds: 'recorded',
     ...(options.variant === true ? { variant: true } : {}),
@@ -197,8 +198,9 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
     /*
      * One session's row, by id: this process's own record for a session it
      * watched, and otherwise one listing of this server, which is the only call
-     * ACP has that describes a session at all. The folder the host recorded is
-     * listed too when the record's own listing does not hold the session.
+     * ACP has that describes a session at all. A session the host recorded in a
+     * folder the record does not run in is asked about in that folder, because
+     * the listing asks about the record's own.
      *
      * A plain property rather than a getter, unlike `delete`: it does not depend
      * on the handshake, because a server that cannot list still has the watched
@@ -215,7 +217,7 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
      * saying the host has no such session rather than an empty one.
      */
     transcript: async (id, at) => {
-      const found = await loadedSession(options, provider, id, at?.workingDirectory, machineFor(provider, id));
+      const found = await loadedSession(options, provider, id, at?.workingDirectory, machineFor(provider, id), at?.neverSpoken);
       return found === undefined ? undefined : turnsOf(found);
     },
 

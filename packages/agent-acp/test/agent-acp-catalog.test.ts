@@ -4,10 +4,10 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
 import { uriOf } from '@ahpd/sdk';
-import type { Agent, Bag, ComputerPort, Emit, McpServer, MessageAttachment, Session, Start } from '@ahpd/sdk';
+import type { Agent, Bag, BoundTool, Emit, McpServer, MessageAttachment, Session, Start } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { echo } from '../../../examples/echo/agent.js';
@@ -241,6 +241,39 @@ it('answers the session with the server\'s models, modes and options in its stat
   expect(configOf(session).values).toMatchObject({ permissionMode: 'ask', model: 'fast', 'acp.thinking': 'off', 'acp.telemetry': false });
 });
 
+// #37272: a backend that says on opening that it resumed a kept transcript is
+// the only proof a moved conversation carried, so its `_meta` reaches clients
+// untouched on the session's state, whichever of new, load or resume opened it.
+it('passes the _meta the server answered opening the conversation through on the session state', async () => {
+  const { agent } = backend(['--says-meta']);
+  const opened = await start(agent, 'meta-new');
+  expect(opened.session.sessionState()._meta).toEqual({
+    fixture: { answered: 'session/new' },
+    'ahpd/unshownUpdateCount': 0,
+  });
+
+  const loaded = await start(agent, 'meta-load', { resume: 'kept-conversation' });
+  expect(loaded.session.sessionState()._meta).toEqual({
+    fixture: { answered: 'session/load' },
+    'ahpd/unshownUpdateCount': 0,
+  });
+
+  const { agent: silent } = backend();
+  expect((await start(silent, 'meta-none')).session.sessionState()._meta).toEqual({ 'ahpd/unshownUpdateCount': 0 });
+});
+
+// #38499: whether the session was offered the host's tools sits beside the server's own word, which stays untouched.
+it('puts the host-tools answer beside the server\'s own opening _meta, never into it', async () => {
+  const { agent } = backend(['--says-meta']);
+  const tools = { url: 'http://127.0.0.1:4242/ahp-mcp/one', token: 't-kn', setTools: () => {}, close: () => {} };
+  const opened = await start(agent, 'meta-tools', { toolsServer: () => tools });
+  expect(opened.session.sessionState()._meta).toEqual({
+    fixture: { answered: 'session/new' },
+    'ahpd/hostTools': { available: true },
+    'ahpd/unshownUpdateCount': 0,
+  });
+});
+
 it('tells the host once the server has named its models', async () => {
   const { agent } = backend();
   let told = 0;
@@ -315,6 +348,10 @@ describe('the MCP servers a session is opened with', () => {
   /** The host's own tools server, as `Start.toolsServer` opens one. */
   const hostTools = { url: 'http://127.0.0.1:4242/ahp-mcp/one', token: 't-kn', setTools: () => {}, close: () => {} };
 
+  /** What a client declared for the session, as `Start.tools` carries it. */
+  const declaredTools = (names: string[]): BoundTool[] =>
+    names.map((name) => ({ definition: { name, description: `${name}, declared by the client` } }));
+
   const servers: Record<string, McpServer> = {
     files: { type: 'stdio', command: 'mcp-files', args: ['--root', '/tmp'], env: { KEY: 'k-1' } },
     api: { type: 'http', url: 'https://example.test/mcp', headers: { authorization: 'Bearer k-2' } },
@@ -364,6 +401,81 @@ describe('the MCP servers a session is opened with', () => {
     ]);
   });
 
+  /*
+   * #39059 (@cto 90847897): a record's `mcpServers` entry may name its
+   * credential as `{ "$secret": "host:x" }`, the way its `env` may, and nothing
+   * resolved one there — so the reference reached the agent as an object, which
+   * an http server testing its authorization header for a bearer refuses and
+   * codex-acp cannot type. Read at the session's open, through the reader `env`
+   * uses, and never said in a line.
+   */
+  it('reads a $secret in a server\'s header out of the vault at the open, and never says its value', async () => {
+    const asked: string[] = [];
+    const { agent, log, said } = withLog({
+      secret: async (name) => {
+        asked.push(name);
+        return 'Bearer t-held';
+      },
+    });
+    const { session, watch } = await start(agent, 'stdio', {
+      mcpServers: {
+        api: {
+          type: 'http',
+          url: 'https://example.test/mcp',
+          headers: { authorization: { $secret: 'host:hightea' }, 'X-Row': 'row-1' },
+        },
+      },
+    });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+
+    expect(asked).toEqual(['host:hightea']);
+    expect(opened(log)).toEqual([{
+      type: 'http',
+      name: 'api',
+      url: 'https://example.test/mcp',
+      headers: [{ name: 'authorization', value: 'Bearer t-held' }, { name: 'X-Row', value: 'row-1' }],
+    }]);
+    // The host's own lines carry the name and never the value.
+    expect(said.join('\n')).not.toContain('t-held');
+  });
+
+  it('refuses the session by name when the secret cannot be read, and never sends the reference', async () => {
+    const { agent, log } = withLog({
+      secret: async (name) => {
+        throw new Error(`the vault holds no ${name}`);
+      },
+    });
+    await expect(start(agent, 'stdio', {
+      mcpServers: { api: { type: 'http', url: 'https://example.test/mcp', headers: { authorization: { $secret: 'host:missing' } } } },
+    })).rejects.toThrow('MCP_SERVER_SECRET_UNREADABLE: api header authorization names host:missing');
+    // Nothing was opened with the reference still in it.
+    expect(opened(log)).toBeUndefined();
+  });
+
+  it('carries a literal header unchanged beside a reference', async () => {
+    const { agent, log } = withLog({ secret: async () => 'Bearer t-two' });
+    const { session, watch } = await start(agent, 'stdio', {
+      mcpServers: {
+        api: {
+          type: 'http',
+          url: 'https://example.test/mcp',
+          headers: { authorization: 'Bearer literal', 'X-Row': { $secret: 'host:row' } },
+        },
+      },
+    });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+    expect(opened(log)).toEqual([{
+      type: 'http',
+      name: 'api',
+      url: 'https://example.test/mcp',
+      headers: [{ name: 'authorization', value: 'Bearer literal' }, { name: 'X-Row', value: 'Bearer t-two' }],
+    }]);
+  });
+
   it('leaves an http server out of a server that takes none, and says which', async () => {
     const { agent, log, said } = withLog({}, ['--no-http-mcp']);
     const { session, watch } = await start(agent, 'nohttp', { mcpServers: servers });
@@ -391,16 +503,51 @@ describe('the MCP servers a session is opened with', () => {
       url: 'http://127.0.0.1:4242/ahp-mcp/one',
       headers: [{ name: 'authorization', value: 'Bearer t-kn' }],
     }]);
+    // The session says so itself, for a client deciding whether to count on them (#38499).
+    expect((session.sessionState()._meta as Bag | undefined)?.['ahpd/hostTools']).toEqual({ available: true });
   });
 
-  it('leaves the host\'s tools out where the deployment said hostTools: false', async () => {
-    const { agent, log } = withLog({ hostTools: false });
-    const { session, watch } = await start(agent, 'notools', { toolsServer: () => hostTools });
+  it('leaves the host\'s tools out where the deployment said hostTools: false, and names what that cost', async () => {
+    const { agent, log, said } = withLog({ hostTools: false });
+    const { session, watch } = await start(agent, 'notools', {
+      toolsServer: () => hostTools,
+      tools: declaredTools(['hightea_thread_read', 'hightea_thread_post']),
+    });
     const before = watch.endings().length;
     session.sendMessage('t1', 'hi');
     await until(() => watch.endings().length > before);
 
     expect(opened(log)).toEqual([]);
+    expect((session.sessionState()._meta as Bag | undefined)?.['ahpd/hostTools'])
+      .toEqual({ available: false, reason: 'Host tools are turned off for this agent.' });
+    // The client is answered either way. The host log is what an operator reads
+    // when a turn runs with no tools, so the reason is named there too.
+    expect(said).toEqual(['host: this agent runs with hostTools off, so this session\'s 2 declared tools were left out']);
+  });
+
+  it('says nothing about host tools where the session declared none to lose', async () => {
+    const { agent, log, said } = withLog({ hostTools: false });
+    const { session, watch } = await start(agent, 'notoolsnone', { toolsServer: () => hostTools });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+
+    expect(opened(log)).toEqual([]);
+    expect(said).toEqual([]);
+  });
+
+  it('names the declared tools a host with no tools endpoint could not serve', async () => {
+    const { agent, log, said } = withLog();
+    // No toolsServer at all: a host with nothing to serve on, as a stdio daemon is.
+    const { session, watch } = await start(agent, 'noendpoint', {
+      tools: declaredTools(['hightea_thread_read']),
+    });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+
+    expect(opened(log)).toEqual([]);
+    expect(said).toEqual(['host: this host serves no tools endpoint, so this session\'s 1 declared tool was left out']);
   });
 
   it('leaves the host\'s own tools out of a server that takes none over HTTP, and says which', async () => {
@@ -414,6 +561,8 @@ describe('the MCP servers a session is opened with', () => {
     // refuses the others refuses this one, and says so the same way.
     expect(opened(log)).toEqual([]);
     expect(said).toEqual(['host: this ACP server takes no MCP server over HTTP, so it was left out']);
+    expect((session.sessionState()._meta as Bag | undefined)?.['ahpd/hostTools'])
+      .toEqual({ available: false, reason: 'This ACP server takes no MCP server over HTTP.' });
   });
 
   it('keeps one endpoint of the host\'s own across a server that died', async () => {
@@ -449,6 +598,102 @@ describe('the MCP servers a session is opened with', () => {
       { name: 'files', command: 'mcp-files', args: ['--root', '/tmp'], env: [{ name: 'KEY', value: 'k-1' }] },
       { type: 'http', name: 'api', url: 'https://example.test/mcp', headers: [{ name: 'authorization', value: 'Bearer k-2' }] },
     ]);
+  });
+
+  /** The MCP servers a session publishes, by name, with their state. */
+  it('opens a session with only the servers its record declares (#39079)', async () => {
+    const { agent, log } = withLog({ mcpServers: ['files'] });
+    const { session, watch } = await start(agent, 'stdio', { mcpServers: servers });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+
+    expect(opened(log)).toEqual([
+      { name: 'files', command: 'mcp-files', args: ['--root', '/tmp'], env: [{ name: 'KEY', value: 'k-1' }] },
+    ]);
+  });
+
+  it('opens a session with none when its record declares an empty list (#39079)', async () => {
+    // The Claude board record's case: a bridge that accepts one authenticated host HTTP server is handed none of the
+    // host's, so the handshake it refuses on never happens.
+    const { agent, log } = withLog({ mcpServers: [] });
+    const { session, watch } = await start(agent, 'stdio', { mcpServers: servers });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+
+    expect(opened(log)).toEqual([]);
+  });
+
+  it('carries the record\'s list on a load too, not the host\'s whole map (#39079)', async () => {
+    const { agent, log } = withLog({ mcpServers: ['files'] });
+    const { session, watch } = await start(agent, 'loaded', { mcpServers: servers, resume: 'old-one' });
+    const before = watch.endings().length;
+    session.sendMessage('t1', 'hi');
+    await until(() => watch.endings().length > before);
+
+    expect(requests(log).find((one) => one.method === 'session/load')?.params?.['mcpServers']).toEqual([
+      { name: 'files', command: 'mcp-files', args: ['--root', '/tmp'], env: [{ name: 'KEY', value: 'k-1' }] },
+    ]);
+  });
+
+  it('fails a record that names a server the host does not offer, and says both (#39079)', async () => {
+    const { agent } = withLog({ mcpServers: ['files', 'not-configured'] });
+    await expect(start(agent, 'stdio', { mcpServers: servers })).rejects.toThrow(/MCP_SERVER_UNKNOWN: acp names not-configured/u);
+  });
+
+  const published = (session: Session): Record<string, Bag> => Object.fromEntries(session.customizations()
+    .filter((one) => one.type === 'mcpServer')
+    .map((one) => [String(one.name), one]));
+
+  /** The states each `customizationsChanged` said a server was in, in order. */
+  const statesSaid = (watch: Watcher, name: string): string[] => watch.actions
+    .filter((one) => one.action.type === 'session/customizationsChanged')
+    .map((one) => (one.action.customizations as Bag[]).find((c) => c.type === 'mcpServer' && c.name === name))
+    .filter((one): one is Bag => one !== undefined)
+    .map((one) => String((one.state as Bag).kind));
+
+  it('publishes each configured server as a customization, starting until the open answers and ready after', async () => {
+    const { agent } = withLog();
+    const { session, watch } = await start(agent, 'published', { mcpServers: servers, toolsServer: () => hostTools });
+    await runTurn(session, watch, 't1', 'hi');
+
+    // What a targeted token names: the id the host looks a target up by.
+    expect(published(session)).toEqual({
+      files: { type: 'mcpServer', id: 'acp-internal:/mcp/files#mcp=files', name: 'files', uri: 'acp-internal:/mcp/files', state: { kind: 'ready' } },
+      api: { type: 'mcpServer', id: 'acp-internal:/mcp/api#mcp=api', name: 'api', uri: 'acp-internal:/mcp/api', state: { kind: 'ready' } },
+    });
+    // The host's own tools are not a server a client signs in to.
+    expect(Object.keys(published(session))).not.toContain('host');
+    // Collapsed, because a commands update says the whole list again unchanged.
+    expect(statesSaid(watch, 'api').filter((kind, at, all) => all[at - 1] !== kind)).toEqual(['starting', 'ready']);
+  });
+
+  it('publishes a server this ACP server could not take as an error that says why', async () => {
+    const { agent } = withLog({}, ['--no-http-mcp']);
+    const { session, watch } = await start(agent, 'published-nohttp', { mcpServers: servers });
+    await runTurn(session, watch, 't1', 'hi');
+
+    expect(published(session)['api']?.state).toEqual({
+      kind: 'error',
+      error: { errorType: 'mcpServerFailed', message: 'This ACP server takes no MCP server over HTTP.' },
+    });
+    expect(published(session)['files']?.state).toEqual({ kind: 'ready' });
+  });
+
+  it('keeps each server\'s id across a server that died and a load, so a targeted token stays aimed', async () => {
+    const { agent } = withLog();
+    const first = await start(agent, 'stable', { mcpServers: servers });
+    await runTurn(first.session, first.watch, 't1', 'hi');
+    const ids = Object.values(published(first.session)).map((one) => one.id);
+    await runTurn(first.session, first.watch, 't2', 'die now');
+    await runTurn(first.session, first.watch, 't3', 'hi again');
+    expect(Object.values(published(first.session)).map((one) => one.id)).toEqual(ids);
+    expect(Object.values(published(first.session)).map((one) => (one.state as Bag).kind)).toEqual(['ready', 'ready']);
+
+    const loaded = await start(agent, 'stable-loaded', { mcpServers: servers, resume: 'old-one' });
+    await runTurn(loaded.session, loaded.watch, 't1', 'hi');
+    expect(Object.values(published(loaded.session)).map((one) => one.id)).toEqual(ids);
   });
 
   /*
@@ -950,102 +1195,25 @@ it('lists every page of a catalogue the server did not fit into one answer', asy
   expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(2);
 });
 
-describe('the folder a record lists', () => {
-  /**
-   * One store shared by every record of a case: three sessions, one in each of
-   * two records' folders and one in a worktree neither record names.
-   */
-  const store = (): { a: string; b: string; tree: string; listed: string } => {
-    const root = scratch();
-    const [a, b, tree] = ['a', 'b', 'tree'].map((name) => {
-      const path = join(root, name);
-      mkdirSync(path);
-      return path;
-    }) as [string, string, string];
-    const listed = JSON.stringify([
-      { sessionId: 'in-a', cwd: a, title: 'A' },
-      { sessionId: 'in-b', cwd: b, title: 'B' },
-      { sessionId: 'in-tree', cwd: tree, title: 'Tree' },
-    ]);
-    return { a, b, tree, listed };
-  };
+/*
+ * A record that names an absolute folder asks its server about that folder,
+ * which is ACP's `cwd` filter: records on one account read one store, and the
+ * host gives a session it has no record of to the first agent that listed it
+ * (agent-acp-listing-cwd.test.ts). A record with no folder, or a relative one
+ * ACP does not take, asks about none and lists every session the server holds,
+ * as VS Code's Codex agent lists every thread.
+ * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexThreadList.ts#L34-L40
+ */
+it('lists the sessions of the folder the record runs in, and every session for a record with no absolute folder', async () => {
+  const log = join(scratch(), 'requests.jsonl');
+  const inOne = acpAgent({ command: process.execPath, args: [FIXTURE], cwd: '/tmp', env: { ACP_LOG: log }, provider: 'acp-folder' });
+  expect((await inOne.list?.())?.map((one) => one.id)).toEqual([]);
+  expect(requests(log).filter((one) => one.method === 'session/list').map((one) => one.params?.cwd)).toEqual(['/tmp']);
 
-  /** One record on the shared store, with its own folder and request log. */
-  const record = (listed: string, provider: string, cwd?: string): { agent: Agent; log: string } => {
-    const log = join(scratch(), 'requests.jsonl');
-    return {
-      agent: acpAgent({
-        command: process.execPath,
-        args: [FIXTURE],
-        env: { ACP_LOG: log, ACP_LISTED: listed },
-        provider,
-        ...(cwd === undefined ? {} : { cwd }),
-      }),
-      log,
-    };
-  };
-
-  /** The folder each `session/list` asked for, absent where it named none. */
-  const askedFolders = (log: string): unknown[] => requests(log)
-    .filter((one) => one.method === 'session/list')
-    .map((one) => one.params?.cwd);
-
-  /*
-   * Two records on one account, two Codex records on one Codex home, each
-   * list their own folder's threads, so a thread goes to the record it ran
-   * under rather than to whichever listed it first.
-   */
-  it('lists each record\'s own folder on a store two records share', async () => {
-    const { a, b, listed } = store();
-    const first = record(listed, 'acp-folder-a', a);
-    const second = record(listed, 'acp-folder-b', b);
-
-    expect((await first.agent.list?.())?.map((one) => one.id)).toEqual(['in-a']);
-    expect((await second.agent.list?.())?.map((one) => one.id)).toEqual(['in-b']);
-    expect(askedFolders(first.log)).toEqual([a]);
-    expect(askedFolders(second.log)).toEqual([b]);
-  });
-
-  /*
-   * A session the host recorded in a worktree is in neither record's listing,
-   * and is found by listing the folder it was recorded in, on the same server.
-   */
-  it('finds a session recorded in another folder by listing that folder', async () => {
-    const { a, tree, listed } = store();
-    const { agent, log } = record(listed, 'acp-folder-tree', a);
-
-    expect(await agent.find?.('in-tree')).toBeUndefined();
-    const found = await agent.find?.('in-tree', { workingDirectory: tree });
-    expect(found).toMatchObject({ id: 'in-tree', title: 'Tree', workingDirectories: [uriOf(tree)] });
-    expect(askedFolders(log)).toEqual([a, tree]);
-    // A session the record's own listing holds lists no other folder.
-    expect((await agent.find?.('in-a', { workingDirectory: tree }))?.id).toBe('in-a');
-    expect(askedFolders(log)).toEqual([a, tree]);
-  });
-
-  it('lists every session for a record with no folder or a relative one, and lists no recorded folder', async () => {
-    const { tree, listed } = store();
-    const none = record(listed, 'acp-folder-none');
-    const relative = record(listed, 'acp-folder-relative', '.');
-
-    for (const one of [none, relative]) {
-      expect((await one.agent.list?.())?.map((row) => row.id)).toEqual(['in-a', 'in-b', 'in-tree']);
-      expect(await one.agent.find?.('nobody', { workingDirectory: tree })).toBeUndefined();
-      expect(askedFolders(one.log)).toEqual([undefined, undefined]);
-    }
-  });
-
-  it('lists a server in a machine with no folder, whatever folder the record names', async () => {
-    const { a, listed } = store();
-    const { agent } = record(listed, 'acp-folder-machine', a);
-    const machineLog = join(scratch(), 'machine.jsonl');
-    const computers: ComputerPort = {
-      how: async () => ({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: machineLog, ACP_LISTED: listed } }),
-    };
-
-    expect((await agent.list?.([{ id: 'box', computers }], false))?.map((one) => one.id)).toEqual(['in-a', 'in-b', 'in-tree']);
-    expect(askedFolders(machineLog)).toEqual([undefined]);
-  });
+  const none = acpAgent({ command: process.execPath, args: [FIXTURE], provider: 'acp-every' });
+  expect((await none.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
+  const relative = acpAgent({ command: process.execPath, args: [FIXTURE], cwd: '.', provider: 'acp-relative' });
+  expect((await relative.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
 });
 
 /*
@@ -1601,6 +1769,61 @@ const HELD: Bag[] = [{
   state: 'complete',
 }];
 
+// #35117 AC1: an empty local seed is unknown history, not permission to replace a conversation.
+// The old --load-missing fixture uses -32002 and cannot pin preservation of the Codex -32603 error.
+it.each([
+  ['unknown', undefined],
+  ['spoken', HELD],
+] as const)('preserves no-rollout failures for %s history without positive provenance', async (name, seed) => {
+  const { agent, log } = backend(['--no-rollout']);
+  const native = `unmaterialized-${name}`;
+  await expect(agent.transcript?.(native)).rejects.toMatchObject({ code: -32603 });
+  await expect(start(agent, `no-rollout-${name}`, { resume: native, ...(seed === undefined ? {} : { seed }) })).rejects.toMatchObject({ code: -32603 });
+  expect(requests(log).some((one) => one.method === 'session/new')).toBe(false);
+  expect(requests(log).some((one) => one.method === 'session/prompt')).toBe(false);
+});
+
+it('uses positive no-rollout provenance for an ephemeral read and only the first provider prompt', async () => {
+  const { agent, log } = backend(['--no-rollout']);
+  const native = 'unmaterialized-positive';
+  expect(await agent.transcript?.(native, { neverSpoken: true })).toEqual([]);
+  // An exception-produced empty read must not cache permission over a later changed/unknown observation.
+  await expect(agent.transcript?.(native, { neverSpoken: false })).rejects.toMatchObject({ code: -32603 });
+  await expect(agent.transcript?.(native)).rejects.toMatchObject({ code: -32603 });
+  const before: string[] = [];
+  const { session, watch } = await start(agent, 'positive-no-rollout', {
+    resume: native, neverSpoken: true, beforePrompt: (id) => { before.push(id); },
+  });
+  expect(before).toEqual([]);
+  await runTurn(session, watch, 'first', 'hi');
+  expect(watch.endings()).toEqual(['chat/turnComplete']);
+  expect(session.agentId()).not.toBe(native);
+  expect(before).toEqual([session.agentId()]);
+  expect(requests(log).filter((one) => one.method === 'session/new')).toHaveLength(1);
+  expect(requests(log).find((one) => one.method === 'session/prompt')?.params?.['sessionId']).toBe(session.agentId());
+  await runTurn(session, watch, 'death', 'die now');
+  await runTurn(session, watch, 'after-death', 'hi again');
+  expect(watch.endings().at(-1)).toBe('chat/error');
+  expect(requests(log).filter((one) => one.method === 'session/new')).toHaveLength(1);
+});
+
+// AC1: persistence failure must prevent an actual ACP prompt, even after opening minted a native id.
+it('dispatches no provider prompt before a failed durable barrier can be retried', async () => {
+  const { agent, log } = backend(['--no-rollout']);
+  const before = vi.fn().mockImplementationOnce(() => { throw new Error('durable write refused'); });
+  const { session, watch } = await start(agent, 'barrier-refusal', {
+    resume: 'unmaterialized-barrier', neverSpoken: true, beforePrompt: before,
+  });
+  await runTurn(session, watch, 'refused', 'hi');
+  expect(watch.endings()).toEqual(['chat/error']);
+  expect(requests(log).filter((one) => one.method === 'session/new')).toHaveLength(1);
+  expect(requests(log).filter((one) => one.method === 'session/prompt')).toHaveLength(0);
+  await runTurn(session, watch, 'retry', 'hi again');
+  expect(watch.endings().at(-1)).toBe('chat/turnComplete');
+  expect(before.mock.calls.map(([id]) => id)).toEqual([session.agentId(), session.agentId()]);
+  expect(requests(log).filter((one) => one.method === 'session/prompt')).toHaveLength(1);
+});
+
 it('loads a resumed session when the host holds none of its turns', async () => {
   const { agent, log } = backend();
   const { session, watch } = await start(agent, 'resume', { resume: 'acp-session-resumed' });
@@ -2041,16 +2264,11 @@ it('refuses a fork at a turn the server was never offered one for', async () => 
   // `t1` is not where the conversation ends, so no control was offered for it
   // and this is a caller out of step - served rather than refused, it would be
   // a copy of a conversation that still holds `t2`.
-  const { session: forked, watch: forkedWatch } = await start(agent, 'forked-earlier', {
+  await expect(start(agent, 'forked-earlier', {
     resume: String(session.agentId()),
     forkAt: 't1',
     seed: session.allTurns(),
-  });
-  await runTurn(forked, forkedWatch, 't3', 'third');
-
-  expect(forkedWatch.types().at(-1)).toBe('chat/error');
-  expect(String((forkedWatch.actions.at(-1)?.action as { part?: { error?: { message?: string } } })
-    .part?.error?.message)).toContain('is not the last turn');
+  })).rejects.toThrow('is not the last turn');
   expect(requests(log).some((one) => one.method === 'session/fork')).toBe(false);
 });
 
@@ -2117,10 +2335,7 @@ const running = (pid: number): boolean => {
  */
 it('lets go of every server an open that failed had spawned', async () => {
   const { agent, log } = backend(['--signin']);
-  const { session, watch } = await start(agent, 'refused');
-  await runTurn(session, watch, 't1', 'hi');
-
-  expect(watch.endings()).toEqual(['chat/error']);
+  await expect(start(agent, 'refused')).rejects.toThrow('wants to be signed in');
   const spawned = [...new Set(requests(log).flatMap((one) => (one.pid === undefined ? [] : [one.pid])))];
   expect(spawned.length).toBeGreaterThan(0);
   await until(() => spawned.every((pid) => !running(pid)));
@@ -2231,6 +2446,51 @@ it('says a call\'s kind from the kind ACP reports for it, for a client to draw i
   expect(metaOf(done.find((one) => one.type === 'chat/toolCallComplete'))).toEqual({ toolKind: 'terminal', 'vscode.toolCallDurationMs': 1_000 });
 });
 
+it('draws a long tool title as one short line, and keeps the whole of it in the arguments', () => {
+  /*
+   * ACP's title is the agent's own sentence for a call, but some agents put
+   * the whole command or script there - codex's exec_command does - and the
+   * same string would ride in the start, the ready and the result, three
+   * times over, in every snapshot that holds the call. The labels are capped
+   * to one line of what a row can draw, and the arguments keep every byte,
+   * which is where a client reads them.
+   */
+  const command = `bun run fix:all ${'p'.repeat(200)}`
+  const turn: AcpTurn = { turnId: 't1', parts: [], calls: new Map() }
+  const sent = mapUpdate(turn, {
+    sessionUpdate: 'tool_call', toolCallId: 'c1', title: command, name: 'exec_command', kind: 'execute', status: 'in_progress',
+    rawInput: { command },
+  } as unknown as SessionUpdate, 1_000);
+  const gloss = `${command.slice(0, 80)}…`;
+  const start = sent.find((one) => one.type === 'chat/toolCallStart') as Bag;
+  const ready = sent.find((one) => one.type === 'chat/toolCallReady') as Bag;
+  expect(start.displayName).toBe(gloss);
+  expect(ready.invocationMessage).toBe(`Running ${gloss}`);
+  // The whole of it is in the input the call carries, so nothing is lost.
+  expect(String((turn.parts[0]?.toolCall as Bag).toolInput)).toContain(command);
+  const done = mapUpdate(turn, toolCallUpdate('c1', 'completed'), 2_000);
+  const complete = done.find((one) => one.type === 'chat/toolCallComplete') as Bag;
+  expect((complete.result as Bag).pastTenseMessage).toBe(`Ran ${gloss}`);
+  // A title that already is one short line is drawn as it stands.
+  const plain: AcpTurn = { turnId: 't2', parts: [], calls: new Map() }
+  const short = mapUpdate(plain, { sessionUpdate: 'tool_call', toolCallId: 'c2', title: 'Ran the tests', status: 'pending' } as unknown as SessionUpdate, 1_000);
+  expect((short.find((one) => one.type === 'chat/toolCallStart') as Bag).displayName).toBe('Ran the tests');
+  // And a multi-line title shows its first line, since a row draws one.
+  const script = `cd /hh && cat > /tmp/x.ts <<'EOF'\n${'const x = 1\n'.repeat(40)}EOF`;
+  const multi: AcpTurn = { turnId: 't3', parts: [], calls: new Map() }
+  const many = mapUpdate(multi, { sessionUpdate: 'tool_call', toolCallId: 'c3', title: script, status: 'pending' } as unknown as SessionUpdate, 1_000);
+  expect((many.find((one) => one.type === 'chat/toolCallStart') as Bag).displayName).toBe("cd /hh && cat > /tmp/x.ts <<'EOF'");
+  // A cut at the cap never splits a character in half: an emoji is two UTF-16
+  // units, so a plain slice can leave half of one before the ellipsis.
+  const wide = `bun runni${' 😀'.repeat(50)}`;
+  const cut: AcpTurn = { turnId: 't4', parts: [], calls: new Map() }
+  const cutSent = mapUpdate(cut, { sessionUpdate: 'tool_call', toolCallId: 'c4', title: wide, status: 'pending' } as unknown as SessionUpdate, 1_000);
+  const shown = String((cutSent.find((one) => one.type === 'chat/toolCallStart') as Bag).displayName);
+  expect(Array.from(shown).length).toBe(81);
+  expect(shown).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+
+});
+
 it('stamps nothing for an update a session load replayed', () => {
   const turn: AcpTurn = { turnId: 't1', parts: [], calls: new Map() };
   // No `at`: the update carries no receive time of its own, and the replay's
@@ -2255,7 +2515,7 @@ it('says a failed call failed in its past tense, and a success by its name', () 
   const done = mapUpdate(turn, toolCallUpdate('c2', 'completed')).find((one) => one.type === 'chat/toolCallComplete');
 
   expect(failed?.result).toEqual({ success: false, pastTenseMessage: '"Fetch" failed', error: { message: 'The tool failed' } });
-  expect(done?.result).toEqual({ success: true, pastTenseMessage: 'Fetch' });
+  expect(done?.result).toEqual({ success: true, pastTenseMessage: 'Ran Fetch' });
 });
 
 /*

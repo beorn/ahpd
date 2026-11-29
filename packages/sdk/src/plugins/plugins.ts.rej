@@ -1,0 +1,11 @@
+--- packages/sdk/src/plugins/plugins.ts
++++ packages/sdk/src/plugins/plugins.ts
+@@ -781,7 +783,7 @@ export function foldHostOptions(base: HostOptions, contributions: Contribution[]
+       for (const name of added.kinds) {
+         const kind = list.kinds[name];
+         if (kind === undefined) continue;
+-        if (['create', 'update', 'remove'].includes(added.operation.id) || (kind.operations ?? []).some((one) => one.id === added.operation.id)) {
++        if (['create', 'update', 'remove', 'start', 'stop'].includes(added.operation.id) || (kind.operations ?? []).some((one) => one.id === added.operation.id)) {
+           problems.push(`plugin ${added.by} adds operation ${name}/${added.operation.id}, which kind ${name} of plugin ${kind.by} already has; the kind's own stays`);
+           continue;
+         }

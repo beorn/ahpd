@@ -104,6 +104,8 @@ export interface SessionRequest {
    * the session is started under.
    */
   owner: Owner;
+  /** Explicitly use this exact existing owned URI; exclusive with creation fields and named. */
+  resume?: string;
   /** The backend it runs on, or the host's own default. */
   provider?: string;
   /** Where it works, or wherever a session with nothing said usually works. */
@@ -256,7 +258,7 @@ export interface PluginStarts {
    * plugin that answers for that URI - a bot's connector reader - names it at
    * the first tool list the backend is spawned with.
    */
-  start?: (wanted: StartSession, named?: (uri: string) => void) => Promise<string>;
+  start?: (wanted: StartSession, named?: (uri: string) => void | Promise<void>) => Promise<string>;
   /**
    * Where a chat inside a running session is asked for, set by the host once
    * it exists.
@@ -361,8 +363,7 @@ export interface PluginChannel {
   /** What a client shows for the channel, read when the host advertises it. */
   describe?(): { title: string; description?: string };
   /**
-   * The kinds the channel holds, by name, read when the host advertises it,
-   * in the reader's `locale`:
+   * The kinds the channel holds, by name, read when the host advertises it:
    * each kind's title, description, schema and every operation in full. A
    * channel that holds no kinds leaves it out.
    */
@@ -1015,6 +1016,13 @@ export interface GrantEntry {
  */
 export interface PluginHost extends PluginContext {
   /**
+   * The service identity FILE pointer for one source binding. Requires the
+   * literal owner-written `service-env:<binding>` grant; wildcards never grant
+   * it. Pass only to that source's write child, never agent/connector options.
+   * Throws SERVICE_IDENTITY_NOT_GRANTED or SERVICE_IDENTITY_UNAVAILABLE.
+   */
+  serviceIdentityEnvironment(binding: string): Readonly<{ HAB_ID_TOKEN_FILE: string }>;
+  /**
    * The catalogs this plugin ships in `ahpd.i18n`, by locale, as the loader
    * read them; absent for a plugin that ships none.
    *
@@ -1239,13 +1247,18 @@ export interface PluginHost extends PluginContext {
    * host has never opened answers nothing, which is a different answer from a
    * session of the host's own that nobody owns.
    *
-   * A row is not a session. What the store keeps about one outlives the
-   * process that ran it, and a session that ran no turn leaves nothing on a
+   * A legacy row without creation intent is not a session. Its metadata
+   * outlives the process that ran it, and a session that ran no turn leaves nothing on a
    * backend's disk for a restart to read back - so its owner is answered only
    * where this host can still open it, running now or in its catalogue. A
    * plugin that reuses a session is told nothing for the one that is gone and
    * starts a new one, rather than sending to a session `No agent for session`
    * answers.
+   *
+   * A durable creation reservation answers its saved owner at its exact
+   * canonical URI even before creation completes or after its naming callback
+   * rejects. This is a metadata read: it does not restore, admit or start the
+   * reserved session. Missing required creation metadata rejects the read.
    *
    * Read the way `sessionKept` is, and for the same reason: the store is named
    * by the fold that runs after every plugin has applied, so a plugin asking
@@ -1300,10 +1313,11 @@ export interface PluginHost extends PluginContext {
    * `named` is called once, with the URI the session will have, before the tree
    * is isolated or the backend spawns. A plugin that answers for that URI can
    * therefore answer from the start - a bot's connectors are in the first tool
-   * list rather than only the one built after the start answers. A `named`
-   * that throws is logged against the host and the start goes on.
+   * list rather than only the one built after the start answers. Its returned
+   * promise is awaited; a throw or rejection refuses creation before a backend
+   * is started.
    */
-  startSession(wanted: SessionRequest, named?: (uri: string) => void): Promise<string>;
+  startSession(wanted: SessionRequest, named?: (uri: string) => void | Promise<void>): Promise<string>;
   /**
    * Start a chat inside a running session, on the backend it names.
    *
@@ -1851,6 +1865,40 @@ export interface PluginManifest {
    *
    * Not the manifest's `grants`, which is what the plugin's own connection
    * needs, and not the root's `ahpd.grants`, which is the catalogue itself.
+   */
+  /**
+   * What the plugin's own connection needs, as `<subject>:<operation>`.
+   *
+   * Its entry in `plugins` carries the same list (`plugins.<name>.grants`), and
+   * this field says it before anything runs, so `ahpd plugin install` can show
+   * it to a person and write it into the entry only when they consent
+   * (`--grant`, or a yes at a terminal): a manifest never grants itself.
+   * Written in `ahpd.grants` of a package.json or as `grants` in a standalone
+   * manifest. Names one subject and one operation each; a wildcard is refused.
+   *
+   * Not what callers are asked for - that is `callerGrants`, and the two are
+   * different lists: this is what the plugin may do when it acts on the host,
+   * and the other is what a role must hold to use what the plugin serves.
+   */
+  grants?: string[];
+  /**
+   * The grants the plugin's channels, methods and tunnel kinds require of a
+   * caller, as `<subject>:<operation>`.
+   *
+   * The set its surface introduces, said up front so a host lists it for the
+   * role editor before a caller is refused, and so a person reads what a plugin
+   * asks of roles before it is installed. The loader advertises each one in
+   * `ahpd.grants`, the catalogue a role editor draws.
+   *
+   * A manifest that carries the field is held to it: a registration asking for
+   * a grant the list does not name is refused at load
+   * (`PLUGIN_GRANTS_UNDECLARED`), so the list cannot under-declare the surface.
+   * A manifest with no field at all still loads - every plugin written before
+   * this field did - and one line names every grant its registrations need, so
+   * its author can add the list. Names one subject and one operation each; a
+   * wildcard is refused. A grant no registration here asks a caller for is
+   * reported and not advertised: the catalogue is drawn from what the plugin
+   * registers, so the list is not a way to widen another plugin's entry.
    */
   callerGrants?: string[];
   /**

@@ -934,6 +934,13 @@ export interface UpdateOptions {
   say(line: string): void;
   /** The plugin lists a listed package takes its versions from, in order; absent reads none, and npm decides. */
   marketplaces?: readonly string[] | undefined;
+  /**
+   * The configuration file the `plugins` entries are read from.
+   *
+   * Absent means the daemon's own, `config.json` beside the configuration
+   * directory; a caller that keeps its entries in another file names it.
+   */
+  configFile?: string | undefined;
 }
 
 /** A package `plugin update` moved, with its version on disk before and after npm; absent is not installed. */

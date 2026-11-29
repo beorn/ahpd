@@ -98,6 +98,45 @@ export interface ToolsEndpoint {
   close(): void;
 }
 
+/**
+ * A pass-through to one upstream MCP server, for a backend that can only be
+ * handed a URL and headers when its session opens.
+ *
+ * The agent is given this URL and this endpoint's own token. The upstream's
+ * token stays here and is read on every request, so a renewed one applies on
+ * the next request with no reconnect.
+ */
+export interface ProxyEndpoint {
+  /** Where the agent reaches the upstream, on the host's own listener. */
+  readonly url: string;
+  /** The bearer token the agent presents here; never the upstream's. */
+  readonly token: string;
+  /** Take it back: in-flight requests end, and the path answers 404. */
+  close(): void;
+}
+
+/**
+ * An upstream refusing the token it was sent, with what its `WWW-Authenticate`
+ * challenge named: the scope it wants, and where its RFC 9728 metadata is.
+ */
+export interface UpstreamRefusal {
+  status: 401 | 403;
+  scope?: string;
+  metadataUrl?: string;
+}
+
+/** What one proxy endpoint is opened with. Fixed at open: a request can change none of it. */
+export interface ProxyUpstream {
+  /** The upstream server's URL, from the session's own configuration. */
+  url: string;
+  /** Headers its configuration names, sent on every request. */
+  headers?: Record<string, string>;
+  /** The token to send now, in place of a configured Authorization while it answers one. */
+  tokenNow?: () => string | undefined;
+  /** Told when the upstream refuses the token it was sent. */
+  refused?: (refusal: UpstreamRefusal) => void;
+}
+
 /** What a `ToolsServers` was built from. */
 export interface ToolsServerOptions {
   /**
@@ -148,9 +187,159 @@ export interface ToolsServers {
     toolsChanged?: ToolsChanged,
     mayRun?: MayRunTool,
   ): ToolsEndpoint | undefined;
+  /**
+   * Open a pass-through to one upstream MCP server, under a path and a token
+   * of its own. Undefined where nothing can be served, as for `open`.
+   */
+  openProxy(upstream: ProxyUpstream): ProxyEndpoint | undefined;
   /** Answer a request for one of the endpoints open here, or nothing for a path that is not one. */
   request(request: Request): Promise<Response | undefined>;
 }
+
+/*
+ * The headers a request carries upstream, and the ones an answer carries back.
+ *
+ * Allow-lists, so the endpoint's own bearer, the daemon's cookies and host, and
+ * hop-by-hop headers never cross. `WWW-Authenticate` does not come back: the
+ * host's client signs in to the upstream, never the agent.
+ */
+const FORWARDED = ['accept', 'content-type', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id'];
+const RETURNED = ['content-type', 'mcp-session-id', 'mcp-protocol-version', 'cache-control'];
+
+const DECODER = new TextDecoder();
+
+/** One open proxy endpoint. */
+interface Proxied extends ProxyUpstream {
+  token: string;
+  inflight: Set<AbortController>;
+}
+
+/** One parameter of a `WWW-Authenticate` challenge: `scope` (RFC 6750 §3) or `resource_metadata` (RFC 9728 §5.1). */
+const paramIn = (challenge: string | null, name: 'scope' | 'resource_metadata'): string | undefined =>
+  new RegExp(`\\b${name}="([^"]*)"`, 'u').exec(challenge ?? '')?.[1];
+
+/**
+ * The sentence an upstream refusal said, when it said a JSON-RPC error.
+ *
+ * A server that refuses a bearer often answers with its own message, and that
+ * message is the one a model can act on; a server that said nothing gets ours.
+ *
+ * It is another server's text, though, and it lands in an agent's context, so
+ * it is bounded and stripped of control characters before it goes on
+ * (#38864, @cto 2026-11-28).
+ */
+const SAID_MAX = 500;
+
+const saidBy = (text: string): string | undefined => {
+  try {
+    const said = JSON.parse(text) as unknown;
+    const one = (Array.isArray(said) ? said[0] : said) as { error?: { message?: unknown } } | null;
+    const message = one?.error?.message;
+    if (typeof message !== 'string') return undefined;
+    const clean = message.replace(/[\u0000-\u001f\u007f-\u009f]/gu, ' ').replace(/\s+/gu, ' ').trim();
+    if (clean === '') return undefined;
+    return clean.length > SAID_MAX ? `${clean.slice(0, SAID_MAX - 1)}…` : clean;
+  }
+  catch {
+    return undefined;
+  }
+};
+
+/**
+ * A refusal said as the JSON-RPC answer to every request in the frame.
+ *
+ * Nothing in a refused frame ran, so each request that carried an id gets the
+ * same error, and a frame of notifications - which carry none - gets nothing
+ * (`undefined`): there is nobody to tell.
+ */
+const refusedFrame = (sent: ArrayBuffer | undefined, message: string): unknown => {
+  let said: unknown;
+  try {
+    said = sent === undefined ? undefined : JSON.parse(DECODER.decode(sent)) as unknown;
+  }
+  catch {
+    return failure(null, -32001, message);
+  }
+  const one = (message_: unknown): Record<string, unknown> | undefined => {
+    if (typeof message_ !== 'object' || message_ === null) return failure(null, -32001, message);
+    const id = (message_ as { id?: unknown }).id;
+    return id === undefined ? undefined : failure(id, -32001, message);
+  };
+  if (!Array.isArray(said)) return one(said);
+  const answers = said.map(one).filter((answer): answer is Record<string, unknown> => answer !== undefined);
+  return answers.length === 0 ? undefined : answers;
+};
+
+/**
+ * Forward one request to the endpoint's upstream and stream its answer back.
+ *
+ * The upstream is the one the endpoint opened with, never one the request
+ * names, and a redirect is refused rather than followed.
+ */
+const forward = async (request: Request, proxied: Proxied): Promise<Response> => {
+  const headers = new Headers(proxied.headers);
+  headers.delete('authorization');
+  const configured = Object.entries(proxied.headers ?? {}).find(([name]) => name.toLowerCase() === 'authorization')?.[1];
+  const token = proxied.tokenNow?.();
+  if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
+  else if (configured !== undefined) headers.set('authorization', configured);
+  for (const name of FORWARDED) {
+    const value = request.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  const abort = new AbortController();
+  proxied.inflight.add(abort);
+  const sent = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
+  let answer: Response;
+  try {
+    answer = await fetch(proxied.url, {
+      method: request.method,
+      headers,
+      ...(sent === undefined ? {} : { body: sent }),
+      redirect: 'manual',
+      signal: abort.signal,
+    });
+  }
+  catch {
+    proxied.inflight.delete(abort);
+    return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
+  }
+  if (answer.status >= 300 && answer.status < 400) {
+    proxied.inflight.delete(abort);
+    await answer.body?.cancel();
+    return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
+  }
+  if (answer.status === 401 || answer.status === 403) {
+    const challenge = answer.headers.get('www-authenticate');
+    const scope = paramIn(challenge, 'scope');
+    const metadataUrl = paramIn(challenge, 'resource_metadata');
+    proxied.refused?.({
+      status: answer.status,
+      ...(scope === undefined ? {} : { scope }),
+      ...(metadataUrl === undefined ? {} : { metadataUrl }),
+    });
+    /*
+     * A refusal is not an answer to a call (#38864, @cto 2026-11-28): the agent is told, in the tool's own
+     * result, that the server needs a sign-in, and the person is the one offered it - through the ACP
+     * `authRequired` the refusal above raises. Handed the bare status, an agent's MCP client has neither a
+     * result nor a challenge to act on and holds the call open until its own timeout, which is the silence
+     * this pass-through exists to avoid. So the status stops here and only the sentence goes on.
+     */
+    const said = await answer.text().catch(() => '');
+    proxied.inflight.delete(abort);
+    const refusal = refusedFrame(sent, saidBy(said) ?? `This server needs a sign-in: the request was refused with ${String(answer.status)} before it ran`);
+    return refusal === undefined ? new Response(null, { status: 202 }) : json(200, refusal);
+  }
+  const back = new Headers();
+  for (const name of RETURNED) {
+    const value = answer.headers.get(name);
+    if (value !== null) back.set(name, value);
+  }
+  const done = (): void => { proxied.inflight.delete(abort); };
+  const body = answer.body === null ? null : answer.body.pipeThrough(new TransformStream({ flush: done }));
+  if (body === null) done();
+  return new Response(body, { status: answer.status, headers: back });
+};
 
 /** A JSON-RPC message as it arrives, which is checked before it is read. */
 interface Message {
@@ -250,6 +439,40 @@ const listChanged = (serving: Serving): void => {
   for (const stream of serving.streams) stream.enqueue(said);
 };
 
+/*
+ * How long a call may stand unanswered before the agent is told that it did.
+ *
+ * Long enough for a slow round trip to an upstream, short enough that a turn is
+ * not spent waiting out a call that has wedged. Silence is the one failure a
+ * model cannot read: it sees neither an answer nor a reason, so it retries, and
+ * a retry behind a call that never settles buys a second turn of the same. The
+ * sentence goes in the content beside an `isError`, where a throw's does, since
+ * the model made the call (#39059).
+ */
+const ANSWER_BUDGET_MS = 60_000;
+
+/**
+ * One tool's work, refused to this server's clock rather than to the work's own.
+ *
+ * A tool that never answers keeps whatever holds it wedged - that is the tool's
+ * bug and not this server's to cure - but the caller is told, by name and to the
+ * millisecond, which tool left it waiting.
+ */
+const withinBudget = async <T>(name: string, work: T | Promise<T>): Promise<T> => {
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const silent = new Promise<never>((_, refuse) => {
+    expiry = setTimeout(
+      () => refuse(new Error(`${name} did not answer within ${ANSWER_BUDGET_MS / 1000} s`)),
+      ANSWER_BUDGET_MS,
+    );
+  });
+  try {
+    return await Promise.race([Promise.resolve(work), silent]);
+  } finally {
+    if (expiry !== undefined) clearTimeout(expiry);
+  }
+};
+
 /** What a host tool's run is when the bound came first. */
 const RAN_OUT = Symbol('ran out');
 
@@ -310,7 +533,10 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
       if (serving.runClient === undefined) {
         return failure(said.id, INVALID_PARAMS, `${String(params.name)} is a client's tool, which this server cannot run`);
       }
-      const answer = await serving.runClient(found, input, params._meta as Record<string, unknown> | undefined);
+      const answer = await withinBudget(
+        String(params.name),
+        serving.runClient(found, input, params._meta as Record<string, unknown> | undefined),
+      );
       const content = toMcpContent(answer, String(said.id ?? ''));
       return result(said.id, answer.ok ? { content } : { content, isError: true });
     }
@@ -394,6 +620,8 @@ const bearer = (header: string | null, token: string): boolean => {
 export const toolServers = (options: ToolsServerOptions): ToolsServers => {
   /** What each path serves, by path. An entry is one live session's tools. */
   const serving = new Map<string, Serving>();
+  /** Each open proxy endpoint, by path. */
+  const proxies = new Map<string, Proxied>();
   const info = { name: options.name ?? 'ahpd', version: options.version ?? '0' };
 
   return {
@@ -433,8 +661,32 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         },
       };
     },
+    openProxy: (upstream) => {
+      const origin = options.origin();
+      if (origin === undefined) return undefined;
+      const path = `${TOOLS_PREFIX}/${crypto.randomUUID()}`;
+      const token = crypto.randomUUID();
+      proxies.set(path, { ...upstream, token, inflight: new Set() });
+      return {
+        url: `${origin.replace(/\/$/, '')}${path}`,
+        token,
+        close: () => {
+          const live = proxies.get(path);
+          if (live !== undefined) for (const one of live.inflight) one.abort();
+          proxies.delete(path);
+        },
+      };
+    },
     request: async (request) => {
       const path = new URL(request.url).pathname;
+      const proxied = proxies.get(path);
+      if (proxied !== undefined) {
+        // The endpoint's own token, before anything goes upstream.
+        if (!bearer(request.headers.get('authorization'), proxied.token)) {
+          return json(401, failure(null, -32001, 'This MCP endpoint answers only its own session\'s token'));
+        }
+        return forward(request, proxied);
+      }
       const found = serving.get(path);
       if (found === undefined) {
         // A path of ours nobody is serving: a session that has ended, or one

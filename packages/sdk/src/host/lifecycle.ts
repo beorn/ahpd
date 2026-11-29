@@ -1,4 +1,5 @@
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createWorktreeRemovalQueue, memoryWorktreeRemovals } from './worktreeremovals.js';
 import type { RemovalOutcome, WorktreeRemoval, WorktreeRemovalQueue } from './worktreeremovals.js';
 import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
@@ -6,6 +7,7 @@ import { computerId, computersFor } from '../machines/computers.js';
 import { deleteNested } from '../sessions/nested.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
+import { joinedSessionId } from '../sessions/sessions.js';
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
@@ -31,9 +33,10 @@ import type { Connection } from '../types/host.js';
 import type { Agent, SessionMachine } from '../types/agent.js';
 import type { StoredWorktree } from '../types/sessions.js';
 import type { Worktrees } from '../types/worktrees.js';
+import { heldToGrants } from './gate.js';
 import type { Held } from './state.js';
 import type { HostContext } from './context.js';
-import { heldToGrants } from './gate.js';
+import { refusalsOf } from './refusals.js';
 
 /** A move a session's agent asked for, waiting for its turn to end. */
 export interface Move {
@@ -115,9 +118,72 @@ export interface RanIn {
  * ends one, and the turn a message becomes - the checks it answers to, the
  * `!` command it may turn out to be, and the model and origin it carries.
  */
+/**
+ * What an unlist answers: a row gone while the provider's conversation stays.
+ *
+ * Kept so the caller can record the id it resumes by, which is the only handle
+ * left once the row is gone (`SessionStore.unlisted`).
+ */
+export interface Unlisted {
+  /** The harness the conversation belongs to. */
+  provider: string;
+  /** The backend's own name for the conversation, which a resume is made with. */
+  providerSessionId: string;
+  /** Where it ran, when this host knew, so the resume starts where the work is. */
+  directory?: string;
+  /** How many chat records went with the row. */
+  chatsRemoved: number;
+}
+
+/**
+ * What a disposal answers for a row whose recorded agent is not loaded (#39031).
+ *
+ * Its own answer, for a delete and an unlist alike, because it is neither:
+ * the row and its chats go and the unlisted mark is written, but no backend
+ * delete runs, since no loaded agent owns the conversation and handing it to
+ * whichever one read the file is a delete by the wrong owner (#38259). A
+ * caller that proves a retirement reads `kind` to know which happened.
+ */
+export interface DisposedOrphan {
+  kind: 'disposed-orphan';
+  /** The agent the row was recorded for, which this host is not serving. */
+  provider: string;
+  /** The backend's own name for the conversation, which is left where it is. */
+  providerSessionId: string;
+  /** Where it ran, when this host recorded it. */
+  directory?: string;
+  /** How many chat records went with the row. */
+  chatsRemoved: number;
+}
+
+/** How far a removal goes: all of it, or the row alone (`preserveProviderSession`). */
+export interface Removal {
+  /**
+   * Drop the row and keep the provider's own copy of the conversation.
+   *
+   * The disposal's every step runs as it does today except the two that ask a
+   * backend to delete: the session's (`deleted`) and each chat's
+   * (`disposeProviderChat`). What is left is the conversation, the folder and
+   * the checkpoint refs, and the id this answers with.
+   *
+   * Only a session that has stopped may be unlisted: a live one is
+   * `session-live` where a turn runs, and `stop-unproven` otherwise, because
+   * this call does not stop anything and cannot prove a stop it did not ask
+   * for. Stopping is the sleep path's, which a stop and an archive already
+   * take.
+   */
+  preserveProviderSession?: boolean;
+  /**
+   * The provider session id the caller believes this row is, refused by name
+   * before anything is dropped. A row made again under the same host URI would
+   * otherwise be unlisted in place of the one the caller meant.
+   */
+  expectProviderSessionId?: string;
+}
+
 export interface Lifecycle {
   /** A session gone, with everything it held, and the backend's own copy of it. */
-  removeSession(uri: string, acting?: Principal | Owner): Promise<void>;
+  removeSession(uri: string, acting?: Principal | Owner, removal?: Removal): Promise<Unlisted | DisposedOrphan | undefined>;
   /**
    * Refuse the deletion of a session the acting person may not delete.
    *
@@ -203,6 +269,10 @@ export interface Lifecycle {
   worktreeRecorded(path: string): boolean;
   /** A session's tree put back at its path on its branch, where `requestSessionWorktreeRemoval` took it, as VS Code restores a session's worktree. */
   restoreSessionWorktree(uri: string): Promise<void>;
+  /** The existing session chain, shared by creation, explicit use and worktree lifecycle. */
+  runSessionExclusive<T>(uri: string, step: () => Promise<T>): Promise<T>;
+  inSessionExclusive(uri: string): boolean;
+  checkSessionProvider(provider: string, config: Record<string, unknown>, by?: { owner?: Owner; principal?: Principal; sender?: Connection }): Agent;
   /**
    * A tree of the window's own, cut for a creating session whose tree is
    * pending and named after the handle the window holds it by.
@@ -273,7 +343,7 @@ export interface Lifecycle {
     additional?: string[],
     title?: string,
     by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean },
-    asked?: { instructions?: string[]; tools?: string[]; userSettings?: boolean },
+    asked?: { instructions?: string[]; tools?: string[]; userSettings?: boolean; beforeCreate?: () => Promise<void> },
     progress?: (message: string) => void,
   ): Promise<void>;
 }
@@ -806,22 +876,99 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * A name in neither map is not a session this host has ever heard of, and
    * says so rather than deleting nothing successfully.
    */
-  const removeSession = async (uri: string, acting?: Principal | Owner): Promise<void> => {
+  const removeSession = async (uri: string, acting?: Principal | Owner, removal?: Removal): Promise<Unlisted | DisposedOrphan | undefined> => {
     mayDispose(acting, uri);
     const held = sessions.get(uri);
-    const owner = owners.get(uri);
+    const id = idOf(uri);
+    // The joined store can identify its one recorded session even when its backend does not list it.
+    const recorded = joinedSessionId(kept) === id && kept.uri?.(id) === uri ? kept.provider(id) : undefined;
+    const owner = owners.get(uri) ?? (recorded === undefined ? undefined : ctx.agents.get(recorded));
     // A session whose file cannot be read has no owner and no agent to ask.
     // Its file is the whole of it, and removing the file is the delete.
-    if (!held && !owner && kept.damaged?.().has(idOf(uri))) {
-      kept.forget(idOf(uri));
+    if (!held && !owner && kept.damaged?.().has(id)) {
+      kept.forget(id);
       removeNotifiedSummary(uri);
       broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
       log(`deleted the damaged session ${uri}`);
       return;
     }
+    /*
+     * A row recorded for an agent this host is not serving, which the
+     * catalogue lists as waiting for it (`listSessions`): another harness
+     * still reads its transcript. Nothing runs it, so there is nothing to tear
+     * down, and only the agent it was recorded for may delete its
+     * conversation (#38259). So the row goes and the conversation stays, under
+     * the mark that keeps the reader's listing from bringing it back - for a
+     * delete as for an unlist, since without it the next listing is the same
+     * row again and nothing could ever retire it (#39031).
+     */
+    const waitingFor = !held && !owner ? kept.provider(id) : undefined;
+    if (waitingFor !== undefined && !ctx.agents.has(waitingFor)) {
+      const providerSessionId = ctx.sessionBackendId(id);
+      const expected = removal?.expectProviderSessionId;
+      if (expected !== undefined && expected !== providerSessionId)
+        throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${providerSessionId}, not ${expected}`);
+      flushDeltas();
+      const directory = kept.workingDirectory?.(id) ?? kept.workingDirectory?.(providerSessionId);
+      const chats = ctx.heldChats(id);
+      const config = kept.config(id);
+      forgetChats(id);
+      kept.forget(id);
+      ctx.leaveForgotten(uri, config);
+      /*
+       * Both names. The reader lists the conversation under the backend's own
+       * id, and with the row's chats forgotten nothing claims that id any
+       * more: marked under the host's id alone, it comes back as a fresh row
+       * on the next listing. The answer's `providerSessionId` is that id.
+       */
+      kept.setUnlisted?.(id, true);
+      if (providerSessionId !== id) kept.setUnlisted?.(providerSessionId, true);
+      ctx.removeListedSession(uri);
+      removeNotifiedSummary(uri);
+      for (const [channel, open] of ctx.heldStates) {
+        if (channel === uri || (open.kind === 'chat' && ctx.sessionFor(channel) === uri)) ctx.closeState(channel);
+      }
+      activeSessionsChanged();
+      if (!provisional(uri)) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
+      log(`disposed ${uri}, whose agent ${waitingFor} is not loaded here; its conversation ${providerSessionId} is left where it is`);
+      return {
+        kind: 'disposed-orphan',
+        provider: waitingFor,
+        providerSessionId,
+        ...(directory === undefined ? {} : { directory }),
+        chatsRemoved: chats.length,
+      };
+    }
     if (!held && !owner)
       throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${uri}`);
     const agent = held?.agent ?? (owner as Agent);
+    /*
+     * An unlist keeps the conversation, so it is not a disposal that cleans up
+     * after itself: what the backend holds is the thing the caller wants back.
+     * Nothing may be dropped before both checks below have answered, which is
+     * the same reason `mayDispose` is first.
+     *
+     * A live session is not unlistable for the same reason a disposal is not a
+     * stop it can prove: this path does not stop anything. A turn that is
+     * running names itself; a session merely held here - a child still alive,
+     * a restart under way - is a stop this host was told nothing about.
+     */
+    const preserving = removal?.preserveProviderSession === true;
+    if (preserving) {
+      if (held !== undefined || ctx.restarting.has(uri)) {
+        const running = held === undefined
+          ? undefined
+          : [...held.chats].find(([chatUri]) => ctx.hasActiveTurn(chatUri));
+        if (running !== undefined) {
+          const turn = ctx.stateOf(running[0])?.activeTurn as { id?: unknown } | undefined;
+          throw new RpcError(AhpErrorCodes.TurnInProgress, `session-live: ${running[0]} is running turn ${String(turn?.id ?? 'a turn')} in ${uri}`);
+        }
+        throw new RpcError(AhpErrorCodes.Conflict, `stop-unproven: ${uri} is still running on this host, and this call does not stop it; stop it first`);
+      }
+      const expected = removal.expectProviderSessionId;
+      if (expected !== undefined && expected !== ctx.sessionBackendId(id))
+        throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${ctx.sessionBackendId(id)}, not ${expected}`);
+    }
     /*
      * The turn's last words before the session that said them goes.
      *
@@ -852,8 +999,15 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * below drops the record they are read from. So does the machine, which is
      * read off the config the teardown forgets.
      */
-    const directory = dirOf(uri);
-    const chats = ctx.heldChats(idOf(uri));
+    const directory = dirOf(uri) ?? (recorded === undefined ? undefined : kept.workingDirectory?.(id));
+    /*
+     * Where an unlist says the conversation ran, read here rather than at the
+     * answer: the row that holds it is forgotten below, and a caller that only
+     * kept a record of the session never had it live here for `dirOf` to
+     * answer from.
+     */
+    const resumeAt = directory ?? kept.workingDirectory?.(ctx.sessionBackendId(id)) ?? kept.workingDirectory?.(id);
+    const chats = ctx.heldChats(id);
     const ran = ranIn(uri);
     /*
      * And the checkpoints its turns left in that folder, which are commits
@@ -868,8 +1022,10 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       catch { /* the session goes either way */ }
     }
     if (held !== undefined) await teardown(held, uri);
-    else await deletedInside(uri);
-    let failure = await deleted(uri, agent, directory, ran);
+    else if (!preserving) await deletedInside(uri);
+    // The two backend deletes, and the only steps an unlist leaves out: what
+    // they remove is the conversation the caller is keeping.
+    let failure = preserving ? undefined : await deleted(uri, agent, directory, ran);
     /*
      * And every chat of it, each a conversation of its own that the backend
      * keeps under an id of its own. Closed ones included: their conversation
@@ -879,6 +1035,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      */
     for (const chat of chats) {
       if (chat.backendId === '' || chat.backendId === idOf(uri)) continue;
+      if (preserving) continue;
       /*
        * The backend that holds this chat's conversation, which is the chat's
        * own where it ran on one - a transcript belongs to the harness that
@@ -941,9 +1098,24 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       if (channel === uri || (open.kind === 'chat' && ctx.sessionFor(channel) === uri)) ctx.closeState(channel);
     }
     activeSessionsChanged();
+    /*
+     * The mark that keeps the row from coming back, written before the
+     * broadcast so a listing a client starts on being told the session is gone
+     * already knows it. It outlives the row: the backend still lists the
+     * conversation, and merging that row back in is the resurrection this
+     * exists to prevent.
+     */
+    if (preserving) kept.setUnlisted?.(id, true);
     if (announced) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
-    log(`disposed ${uri}`);
+    log(preserving ? `unlisted ${uri}, keeping the ${agent.provider} conversation ${ctx.sessionBackendId(id)}` : `disposed ${uri}`);
     if (failure !== undefined) throw failure;
+    if (!preserving) return undefined;
+    return {
+      provider: agent.provider,
+      providerSessionId: ctx.sessionBackendId(id),
+      ...(resumeAt === undefined ? {} : { directory: resumeAt }),
+      chatsRemoved: chats.length,
+    };
   };
 
   /*
@@ -1778,20 +1950,32 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/AGENTS.md#L352
    */
   const worktreeLocks = new Map<string, Promise<void>>();
+  const sessionStep = new AsyncLocalStorage<{ id: string; active: boolean }>();
+  const inSessionExclusive = (uri: string): boolean => {
+    const current = sessionStep.getStore();
+    return current?.active === true && current.id === idOf(uri);
+  };
 
   // What archive does with a dirty tree, from the host's own option: set here
   // because `requestSessionWorktreeRemoval` is where it is read.
   ctx.archiveDirtyWorktree = options.archiveDirtyWorktree ?? 'keep';
 
   /** One step on a session's chain, run once the step before it has settled. */
-  const runExclusive = (uri: string, step: () => Promise<void>): Promise<void> => {
+  const runExclusive = <T,>(uri: string, step: () => Promise<T>): Promise<T> => {
+    // Internal restore steps reuse their current owner instead of waiting on themselves.
+    if (inSessionExclusive(uri)) return step();
     const id = idOf(uri);
-    const next = (worktreeLocks.get(id) ?? Promise.resolve()).then(step).catch((error: unknown) => {
-      log.error(`worktree of ${uri}: ${error instanceof Error ? error.message : String(error)}`);
+    const result = (worktreeLocks.get(id) ?? Promise.resolve()).then(() => {
+      const current = { id, active: true };
+      return sessionStep.run(current, async () => {
+        try { return await step(); }
+        finally { current.active = false; }
+      });
     });
+    const next = result.then(() => undefined, () => undefined);
     worktreeLocks.set(id, next);
     void next.then(() => { if (worktreeLocks.get(id) === next) worktreeLocks.delete(id); });
-    return next;
+    return result;
   };
 
   /** Whether something is at a path. */
@@ -2048,7 +2232,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
           log.error(`could not put ${tree.path} back: ${error instanceof Error ? error.message : String(error)}`);
         });
     }
-  });
+  }).catch((error: unknown) => { log.error(`worktree of ${uri}: ${error instanceof Error ? error.message : String(error)}`); });
 
   /**
    * A message in the protocol's spelling, from what this host was handed: its
@@ -2732,7 +2916,10 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         ? undefined
         : openLink(live.uri, owning.agent.provider, ctx.ownChat(live.uri, named) ? undefined : chatIdFor(live.uri, named));
 
-      if (live === undefined || owning === undefined || !mayRead(sender)) {
+      const refused = live !== undefined && owning !== undefined && !mayRead(sender);
+      // Left off for a grant is a refusal, said in the host's log as a command's is (@cto fbdf4e14).
+      if (refused) refusalsOf(ctx.log).refused({ principal: sender?.principal?.id ?? '-', method: 'chat-attachment', needs: 'session:read', conn: sender?.clientId || '-' });
+      if (live === undefined || owning === undefined || refused) {
         /*
          * Nothing to hand over, and the turn still runs.
          *
@@ -2795,23 +2982,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * was made for an older VS Code window that addresses no opaque chat, read
    * from `sender` where it is left out.
    */
-  const createProviderSession = async (
-    uri: string,
+  const checkSessionProvider = (
     provider: string,
     config: Record<string, unknown>,
-    where: string | undefined,
-    origin?: { kind: 'automation'; automation: string; run: string },
-    credentials?: Record<string, string>,
-    additional?: string[],
-    title?: string,
-    by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean },
-    asked?: { instructions?: string[]; tools?: string[]; userSettings?: boolean },
-    progress?: (message: string) => void,
-  ): Promise<void> => {
-    named(uri, 'session');
-    if (sessions.has(uri))
-      throw new RpcError(-32003, `${uri} already exists`);
-    ctx.unheld(uri);
+    by?: { owner?: Owner; principal?: Principal; sender?: Connection },
+  ): Agent => {
     // An agent whose record is off or paused starts nothing: the sentence
     // names the state rather than answering as a provider this host has never
     // heard of.
@@ -2844,6 +3019,26 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * somebody else's account.
      */
     checkBindings(config[BINDINGS_KEY], by?.owner, options.connectors?.refs());
+    return agent;
+  };
+
+  const createProviderSession = async (
+    uri: string,
+    provider: string,
+    config: Record<string, unknown>,
+    where: string | undefined,
+    origin?: { kind: 'automation'; automation: string; run: string },
+    credentials?: Record<string, string>,
+    additional?: string[],
+    title?: string,
+    by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean },
+    asked?: { instructions?: string[]; tools?: string[]; userSettings?: boolean; beforeCreate?: () => Promise<void> },
+    progress?: (message: string) => void,
+  ): Promise<void> => {
+    named(uri, 'session');
+    if (sessions.has(uri)) throw new RpcError(-32003, `${uri} already exists`);
+    if (asked?.beforeCreate === undefined || kept.creation(idOf(uri)) === undefined) ctx.unheld(uri);
+    const agent = checkSessionProvider(provider, config, by);
     // Whose this is, written down beside the session rather than in its config:
     // a backend is handed `config` when it resumes and has no idea what an
     // owner is, and this outlives the process that decided it.
@@ -2914,6 +3109,20 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // default chat inherit its title.
     // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostStateManager.ts#L1668-L1675
     if (title !== undefined) kept.setCustomTitle?.(idOf(uri), title);
+    const existing = kept.creation(idOf(uri)) === undefined ? undefined : kept.chats(idOf(uri)).find((one) => one.default === true);
+    const legacy = by?.legacyChatUris ?? by?.sender?.legacyChatUris === true;
+    const defaultChat = existing?.uri ?? mintDefaultChatUri(legacy ? "shaped" : "opaque", uri, undefined);
+    if (asked?.beforeCreate !== undefined && (kept.setUri === undefined || (where !== undefined && kept.setWorkingDirectory === undefined))) {
+      throw new Error("Session store cannot preserve creation identity and folder");
+    }
+    if (asked?.beforeCreate !== undefined) {
+      kept.setUri?.(idOf(uri), uri);
+      kept.setProvider(idOf(uri), provider);
+      kept.setConfig(idOf(uri), { ...config });
+      if (where !== undefined) kept.setWorkingDirectory?.(idOf(uri), localPath(where));
+      ctx.keepChat(uri, defaultChat, existing?.backendId ?? idOf(uri), true, undefined, undefined, true);
+      await asked.beforeCreate();
+    }
     // Its row goes out whole once it is added, and moves from then on.
     markSessionProvisional(uri);
     try {
@@ -2935,12 +3144,10 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L10109-L10116
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L10149-L10150
        */
-      const legacy = by?.legacyChatUris ?? by?.sender?.legacyChatUris === true;
-      const defaultChat = mintDefaultChatUri(legacy ? 'shaped' : 'opaque', uri, undefined);
       // The last wait of a create, in the client's words for it, said before
       // the backend is asked to start.
       progress?.('Starting the agent');
-      const lead = await spawn(agent, uri, defaultChat, undefined, backendsOwn(config), undefined, where, credentials, additional, by?.sender, asked?.instructions);
+      const lead = await spawn(agent, uri, defaultChat, existing?.backendId, backendsOwn(config), undefined, where, credentials, additional, by?.sender, asked?.instructions, undefined, true);
       // Written down for the same reason a rename is: a first name outlives a
       // restart too.
       if (title !== undefined) ctx.persistSessionTitle(uri, title);
@@ -2955,7 +3162,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       // The session never existed, so what was written for it before its
       // backend started goes whole: its origin, and the flags and title kept.
       origins.delete(uri);
-      kept.forget(idOf(uri));
+      if (kept.creation(idOf(uri)) === undefined) kept.forget(idOf(uri));
       removeNotifiedSummary(uri);
       // The backend's own words. It is the thing that knows which
       // directories it serves, and a refusal a client can read beats an
@@ -2993,7 +3200,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
   return {
     removeSession, mayDispose, endMovedSession, respawning, restart, moveSession, moveChatWorkspace, relaunchChat, chatIdOf, disposeProviderChat, ranIn, backendsOwn,
     getProviderForChat, chatConfig, effectiveChatConfigValues, initialChatConfig, keepChatOwnConfigValues, isolated, oweTree,
-    requestSessionWorktreeRemoval, worktreeRemovals, worktreeRecorded: recordedTree, restoreSessionWorktree, canAutomaticallyDeleteArchivedSession, createDetachedWorktree,
+    requestSessionWorktreeRemoval, worktreeRemovals, worktreeRecorded: recordedTree, restoreSessionWorktree, runSessionExclusive: runExclusive, inSessionExclusive, checkSessionProvider, canAutomaticallyDeleteArchivedSession, createDetachedWorktree,
     beginOrRun, startTurn, commandIn, beginTurn, modelIn, messageFrom, messageOf, messageAttachments, scratchFolder, createProviderSession,
   };
 }
