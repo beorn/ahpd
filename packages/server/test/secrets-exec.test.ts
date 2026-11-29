@@ -178,7 +178,7 @@ it('mints the child\'s identity, gives it only its own token file, and removes t
   writeFileSync(tokenFile, 'child-token-bytes', { mode: 0o600 });
   const asked: Array<{ service: string; child: string }> = [];
   const end = await secretsExec(['web', '--child', 'worker', '--', command()], options({
-    mintChild: async (request) => { asked.push({ ...request }); return { actor: 'worker', kind: 'service', tokenFile }; },
+    mintChild: async (request: { service: string; child: string }) => { asked.push({ ...request }); return { actor: 'worker', kind: 'service', tokenFile }; },
   }));
 
   expect(end).toEqual({ code: 0 });
@@ -271,8 +271,8 @@ const answering = (answer: { code?: number | null; stdout?: string; stderr?: str
     seen.push([file, ...args]);
     environments?.push({ ...(options?.env ?? {}) });
     const child = new EventEmitter() as unknown as ReturnType<typeof spawn> & { stdout: EventEmitter; stderr: EventEmitter; kill: (signal?: string) => boolean };
-    child.stdout = new EventEmitter();
-    child.stderr = new EventEmitter();
+    child.stdout = new EventEmitter() as unknown as typeof child.stdout;
+    child.stderr = new EventEmitter() as unknown as typeof child.stderr;
     child.kill = () => true;
     setTimeout(() => {
       child.stdout.emit('data', answer.stdout ?? '');
@@ -307,8 +307,8 @@ it('hands hab the wrapper\'s own resident identity, so the signer can prove the 
 
   expect(await mint({ service: 'web', child: 'worker' })).toEqual({ actor: 'worker', kind: 'service', tokenFile: TOKEN });
   expect(environments).toHaveLength(1);
-  expect(environments[0]['HAB_ID_TOKEN']).toBe('resident-bearer');
-  expect(environments[0]['HAB_ID_TOKEN_FILE']).toBe('/hh/main.hab/run/parent/token');
+  expect(environments[0]?.['HAB_ID_TOKEN']).toBe('resident-bearer');
+  expect(environments[0]?.['HAB_ID_TOKEN_FILE']).toBe('/hh/main.hab/run/parent/token');
 });
 
 it('refuses by name when the environment cannot name the signer, and never falls back to the parent', async () => {
