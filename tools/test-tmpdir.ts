@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { armReap, TEST_RUN } from './test-reap.ts';
 
@@ -103,6 +104,27 @@ export default function setup(): () => void {
    * reads it.
    */
   process.env.AHPD_TEST_WORK = join(run, 'work');
+  /*
+   * Real files for the filesystem suites, in a repository of the run's own.
+   *
+   * `test/support/work.ts` reads this name. Only these read fixtures are
+   * copied, so a child process still loads its code and plugins from the source
+   * checkout while serving this one.
+   */
+  const source = fileURLToPath(new URL('..', import.meta.url));
+  const repository = join(run, 'repository');
+  for (const relative of ['LICENSE', 'README.md', 'packages/sdk/src', 'packages/server/package.json']) {
+    const target = join(repository, relative);
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(join(source, relative), target, { recursive: true });
+  }
+  const fixtureGit = (argv: string[]): void => {
+    execFileSync('git', argv, { stdio: 'ignore' });
+  };
+  fixtureGit(['init', '-q', '-b', 'main', repository]);
+  fixtureGit(['-C', repository, 'add', '-A']);
+  fixtureGit(['-C', repository, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'fixture']);
+  process.env.AHPD_TEST_REPOSITORY = repository;
   /*
    * And a name of the run's own, which every process it starts inherits and
    * every container and volume ahpd makes under it is labelled with, so the

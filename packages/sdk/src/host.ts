@@ -118,6 +118,7 @@ import { gitSettled, onSlowGit } from './repo/hardened.js';
 import type { ConnectionContext, DetachedWorktree, HostContext } from './host/context.js';
 import { HOST_CATALOGS } from './i18n.js';
 import type { Catalogs } from './i18n.js';
+import { refusalsOf, refusedGrant } from './host/refusals.js';
 export { GATE, refusalReason } from './host/gate.js';
 
 /**
@@ -398,7 +399,7 @@ export function createHost(options: HostOptions): Host {
   const terminals = new Claiming<Terminal>(claims, 'terminal');
   /** The one close, shared by every caller of `close`. */
   let closing: Promise<void> | undefined;
-  /** The automation runs starting a session now, which a close waits for. */
+  /** Accepted session starts and creation writes that a close must join. */
   const starting = new Set<Promise<string>>();
   /**
    * What started a session, for the ones nothing did.
@@ -1071,6 +1072,9 @@ export function createHost(options: HostOptions): Host {
       // And a resumed turn is over, its time with it.
       ctx.resumedTurns.delete(`${channel}\n${String(action.turnId ?? '')}`);
       if (ctx.ownTurns.get(channel) === action.turnId) ctx.ownTurns.delete(channel);
+      for (const key of ctx.inputTurns.keys()) {
+        if (key.startsWith(`${channel}\n`)) ctx.inputTurns.delete(key);
+      }
     }
     /*
      * A backend's removal of an entry the session no longer holds is not said
@@ -1096,8 +1100,14 @@ export function createHost(options: HostOptions): Host {
     if (origin === undefined && held?.kind === 'chat' && typeof action.turnId === 'string' && action.type !== 'chat/truncated') {
       const stale = active !== undefined
         ? action.turnId !== active
-        : action.type === 'chat/turnComplete' && ctx.cancelledTurns.get(channel)?.has(action.turnId) === true;
+        : action.type === 'chat/inputRequested'
+          || (action.type === 'chat/turnComplete' && ctx.cancelledTurns.get(channel)?.has(action.turnId) === true);
       if (stale) return;
+    }
+    if (action.type === 'chat/inputRequested' && held?.kind === 'chat') {
+      const key = `${channel}\n${String((action.request as Record<string, unknown> | undefined)?.id ?? '')}`;
+      if (typeof action.turnId === 'string' && action.turnId !== '') ctx.inputTurns.set(key, action.turnId);
+      else ctx.inputTurns.delete(key);
     }
     // Whether this action ends the chat's active turn, which the reducer ends only when the ids match.
     const ending = ends && held?.kind === 'chat' && active === action.turnId;
@@ -1476,6 +1486,9 @@ export function createHost(options: HostOptions): Host {
       if (one !== session && (open.kind !== 'chat' || sessionFor(one) !== session)) continue;
       states.delete(one);
       ctx.cancelledTurns.delete(one);
+      for (const key of ctx.inputTurns.keys()) {
+        if (key.startsWith(`${one}\n`)) ctx.inputTurns.delete(key);
+      }
       ctx.forgetChatQueue(one);
     }
   };
@@ -1721,7 +1734,7 @@ export function createHost(options: HostOptions): Host {
     ],
     replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
     leadOf, wheres, worktrees, worktreeOf, githubFacts, kept, offered, decided, about, terminals,
-    madeFrom, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
+    madeFrom, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), inputTurns: new Map(), learned, starting,
     logs, detached, refuse,
     serverSeq: 0,
     closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
@@ -1743,10 +1756,15 @@ export function createHost(options: HostOptions): Host {
       const state = options.opening?.(channel, kind) ?? seed;
       states.set(channel, { kind, state });
       return state;
+  // And what an agent turned off does to its sessions, read at each one.
+  ctx.agentOffSessions = options.agentOffSessions ?? 'sleep';
     },
     closeState: (channel: string) => {
       states.delete(channel);
       ctx.cancelledTurns.delete(channel);
+      for (const key of ctx.inputTurns.keys()) {
+        if (key.startsWith(`${channel}\n`)) ctx.inputTurns.delete(key);
+      }
       ctx.forgetChatQueue(channel);
     },
     heldStates: states as ReadonlyMap<string, HeldState>,
@@ -1756,8 +1774,6 @@ export function createHost(options: HostOptions): Host {
   // What becomes of a client silent after a ping, from the host's own option:
   // set here because `accept` is where it is read.
   ctx.silentClients = options.silentClients ?? 'close';
-  // And what an agent turned off does to its sessions, read at each one.
-  ctx.agentOffSessions = options.agentOffSessions ?? 'sleep';
   // Before any area is built, because everything a person or a backend does
   // goes out through `emit`, which folds into this stream on the way.
   ctx.sessionEvents = createSessionEvents(ctx);
@@ -2332,6 +2348,8 @@ export function createHost(options: HostOptions): Host {
         ctx.worktreeRemovals.stop();
         ctx.closed = true;
         ctx.stopLapses();
+        // Refusals still being counted are written now, and their minute ends with the host.
+        refusalsOf(ctx.log).close();
         unwatchProbes(true);
         /*
          * And no wait outlives the host it was begun in. What a client that
@@ -2375,6 +2393,9 @@ export function createHost(options: HostOptions): Host {
           new Promise((done) => { timer = setTimeout(done, HOST_CLOSE_WAIT_MS); }),
         ]);
         clearTimeout(timer);
+        // The UI grace cannot hand the store to a successor while an accepted
+        // start can still finish a callback or launch a provider.
+        await Promise.all([...starting].map((run) => run.then(() => undefined, () => undefined)));
         /*
          * Every machine enter and leave this host started, finished.
          *
@@ -2739,6 +2760,20 @@ export function createHost(options: HostOptions): Host {
             return await handler(request.params);
           } catch (error) {
             connection.refused = (connection.refused ?? 0) + 1;
+            /*
+             * Every refusal a command answers is said in the host's log too, once,
+             * here: a refusal only the caller could see was a silent error on the
+             * host (@cto ab54193c, fbdf4e14). Actions are refused on their own
+             * path and say their own line.
+             */
+            if (error instanceof RpcError && error.code === -32009) {
+              refusalsOf(ctx.log).refused({
+                principal: connection.principal?.id ?? (connection.root === true ? 'root' : '-'),
+                method: request.method,
+                needs: refusedGrant(error.message),
+                conn: connection.clientId || '-',
+              });
+            }
             throw error;
           }
         },
