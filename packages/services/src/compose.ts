@@ -857,6 +857,7 @@ export async function checkSchedules(machine: Machine, caller: Caller, now: Date
     const runs: Record<string, string> = {};
     const caughtUp: MissedRun[] = [];
     let running: Set<string> | undefined;
+    let lastStarts: Map<string, string> | undefined;
     for (const [name, { cron, timezone }] of scheduled) {
       const slot = previousSlot(cron, now, timezone);
       const seen = stored.runs[name];
@@ -871,6 +872,23 @@ export async function checkSchedules(machine: Machine, caller: Caller, now: Date
         running = held;
       }
       if (running.has(name)) { runs[name] = at; continue; }
+      // A slot after the last pass does not mean nobody watched it: process-compose runs the cron itself, and its row
+      // says when the job last started. A run that STARTED at or after the slot is that slot answered — record it and
+      // do not restart it, or every slot of a minute-or-two cron runs twice (measured live 2026-11-29, #39156 C).
+      // The end is deliberately not consulted: a job that started before the slot and ended after it is still the
+      // previous slot's run, and this slot's own run never began, so that slot must catch up. A row that never ran
+      // carries no start, or process-compose's zero time (0001-01-01T00:00:00Z, which parses negative), and reads as
+      // not answered.
+      if (lastStarts === undefined) {
+        const read = await lastStartsOf(machine);
+        if (typeof read === 'string') return refuse('PC_REFUSED', `schedules: ${read}`);
+        lastStarts = read;
+      }
+      const startedAt = lastStarts.get(name);
+      if (startedAt !== undefined) {
+        const started = Date.parse(startedAt);
+        if (Number.isFinite(started) && started >= slot.getTime()) { runs[name] = at; continue; }
+      }
       const [method, path] = ROUTES.restart(name);
       const answer = await pcRequest(machine.backend.pc, method, path);
       const ran = answer.status === 200;
@@ -902,6 +920,26 @@ async function runningNames(machine: ComposeMachine): Promise<Set<string> | stri
     return new Set((data as Array<{ name?: unknown; status?: unknown }>)
       .filter((one) => typeof one?.name === 'string' && String(one.status) === 'Running')
       .map((one) => one.name as string));
+  }
+  catch (error) {
+    return (error as Error).message;
+  }
+}
+
+/** When each process last started, as process-compose reports it, or the reason it could not be read. */
+async function lastStartsOf(machine: ComposeMachine): Promise<Map<string, string> | string> {
+  const [method, path] = ROUTES.processes();
+  try {
+    const answer = await pcRequest(machine.backend.pc, method, path);
+    if (answer.status !== 200) return pcFailure(answer);
+    const data = (answer.body as { data?: unknown } | undefined)?.data;
+    if (!Array.isArray(data)) return `GET /processes answered without a list of named processes: ${JSON.stringify(answer.body)}`;
+    const starts = new Map<string, string>();
+    for (const one of data as Array<{ name?: unknown; process_start_time?: unknown }>) {
+      if (typeof one?.name !== 'string' || typeof one.process_start_time !== 'string') continue;
+      starts.set(one.name, one.process_start_time);
+    }
+    return starts;
   }
   catch (error) {
     return (error as Error).message;
