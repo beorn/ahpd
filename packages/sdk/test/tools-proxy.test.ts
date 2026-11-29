@@ -80,7 +80,7 @@ it('does not forward a token revoked while the request body was arriving', async
   if (endpoint === undefined) throw new Error('no endpoint');
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const body = new ReadableStream<Uint8Array>({ start: (held) => { controller = held; } });
-  const init = { body, duplex: 'half' };
+  const init: RequestInit = { body, duplex: 'half' };
 
   const response = asked(endpoint.url, endpoint.token, init);
   token = undefined;
