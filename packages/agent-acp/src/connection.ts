@@ -696,8 +696,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * was waiting on rather than only that it was waiting.
    *
    * `answer` is handed a signal that aborts when the bound below gives up on the request (#39441): from then on the server
-   * holds the bound's error and nothing waits on the person, so the permission handler takes its question off the chat. A
-   * form question keeps only the server's own withdrawal signal here, which on this line tells the chat nothing.
+   * holds the bound's error and nothing waits on the person, so a handler that put a question on the chat takes it off.
    */
   const waitingOnUs = <T>(step: string, answer: (gaveUp: AbortSignal) => T | Promise<T>): Promise<T> => {
     ours += 1;
@@ -780,7 +779,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    */
   if (elicitation !== undefined) {
     app.onRequest(methods.client.elicitation.create, (context): Promise<CreateElicitationResponse> =>
-      waitingOnUs(methods.client.elicitation.create, () => elicitation(context.params, context.signal)));
+      waitingOnUs(methods.client.elicitation.create, (gaveUp) => elicitation(context.params, AbortSignal.any([context.signal, gaveUp]))));
   }
   if (elicitationComplete !== undefined) {
     app.onNotification(methods.client.elicitation.complete, (context) => elicitationComplete(context.params));

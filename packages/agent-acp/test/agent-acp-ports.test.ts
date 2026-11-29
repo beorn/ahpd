@@ -703,6 +703,17 @@ it('takes a permission off the chat at the per-method bound the record names for
     .toEqual(['skipped']);
 });
 
+it('takes a form question off the chat when its tool-request bound expires', async () => {
+  const { client, peer: p, uri, chatUri } = await talking({ toolRequestBoundMs: 300 });
+  begin(client, chatUri, 't1', 'elicitform please');
+  await until(() => types(p, chatUri).includes('chat/inputRequested'));
+
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/inputCompleted'));
+  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/inputCompleted').map((e) => e.action))
+    .toEqual([{ type: 'chat/inputCompleted', requestId: 'call-elicit:elicitation', response: 'cancel' }]);
+  await until(() => types(p, uri).includes('session/inputNeededRemoved'));
+});
+
 /*
  * A shell command the server asks about, in the shape codex-acp 1.13.1 sends:
  * an `execute` call whose raw input carries the command beside its folder.
