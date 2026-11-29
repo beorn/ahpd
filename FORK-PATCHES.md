@@ -262,10 +262,9 @@ script, and ours is the fork's own scripted server, which took the merge as it w
 | `agent-acp-own-turn.test.ts` | drives `ownTurnQuietMs`, a quiet clock on unmarked updates. The fork's own turns are mark-driven (`_meta['ahpd/agentTurn']`), covered by `agent-acp-agent-turn.test.ts`. |
 | `agent-acp-owed.test.ts` | drives the `owed` permission script. Connection-level tool-request bounds are covered by `agent-acp-failure.test.ts` (`toolRequestBoundMs`, `toolRequestBounds`, and an answer inside the bound). |
 
-Two behaviours it asserts are not carried yet, and this note is where that debt is written down: a question put
-to a person is not taken off the chat when its `toolRequestBoundMs` expires (the server is answered with the
-typed error, and the client keeps a question nothing waits on), and the per-method `toolRequestBounds` has no
-host-level test. Both are follow-up work on #38500.
+`agent-acp-ports.test.ts` covers both follow-ups from #38500. The global and per-method permission-bound cases
+check the same typed error on the ACP wire, the `skipped` confirmation, and the removal of the pending question
+(#39441, #39442). The per-method case sets a longer global bound to prove the override reaches the host session.
 
 Two upstream behaviours were adopted rather than kept as fork patches:
 
