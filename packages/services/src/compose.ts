@@ -1007,6 +1007,8 @@ export interface LandingRestart {
   readonly oldPid: number | null;
   readonly newPid: number | null;
   readonly elapsedMs: number;
+  /** #39588: the restart call failed (often a timeout while the old process stopped) but a new pid appeared. */
+  readonly callFailed?: string;
 }
 
 /** What one check found: how many entries name a landing, and the residents it restarted. */
@@ -1130,10 +1132,17 @@ export async function checkLandings(
       const oldPid = before.get(name) ?? null;
       const started = Date.now();
       const [method, path] = ROUTES.restart(name);
-      const answer = await pcRequest(machine.backend.pc, method, path);
-      if (answer.status !== 200) {
-        refused.push(`${name}: ${pcFailure(answer)}`);
-        continue;
+      // #39588 (second half): process-compose answers a restart only once the old process has stopped, so a slow stop
+      // outlasts the socket timeout (the call throws) though the restart goes ahead. A failed call is a refusal only
+      // when no new pid appears; otherwise the restart happened, and repeating it each tick was the loop that kept
+      // SIGTERMing yrd-hightea and telegram on 2026-11-29 15:33-15:39 with no change-log row.
+      let callFailure: string | undefined;
+      try {
+        const answer = await pcRequest(machine.backend.pc, method, path);
+        if (answer.status !== 200) callFailure = pcFailure(answer);
+      }
+      catch (error) {
+        callFailure = (error as Error).message;
       }
       let newPid: number | null = null;
       const deadline = started + timeoutMs;
@@ -1147,7 +1156,14 @@ export async function checkLandings(
         if (Date.now() >= deadline) break;
         await sleep(pollMs);
       }
-      const restart: LandingRestart = { name, from: seen, to: identity, oldPid, newPid, elapsedMs: Date.now() - started };
+      if (callFailure !== undefined && newPid === null) {
+        refused.push(`${name}: ${callFailure}`);
+        continue;
+      }
+      const restart: LandingRestart = {
+        name, from: seen, to: identity, oldPid, newPid, elapsedMs: Date.now() - started,
+        ...(callFailure === undefined ? {} : { callFailed: callFailure }),
+      };
       restarted.push(restart);
       state[name] = identity;
       save();
