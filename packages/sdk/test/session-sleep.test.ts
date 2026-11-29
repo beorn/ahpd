@@ -777,6 +777,38 @@ it('#37426: a stop sleeps a never-spoken session whose chat is not resumable', a
   expect(knobs.closes).toEqual(['stopping']);
 });
 
+/*
+ * #37426: the stop does not just archive. It first cancels the seat's turn on
+ * one connection, drops that connection, and offers the archive on another,
+ * while it watches the child go. A never-spoken seat must sleep under that
+ * ordering too, or the window expires and the child is reaped with SIGTERM.
+ */
+it('#37426: a stop that cancels a turn and then archives still sleeps a never-spoken session', async () => {
+  const knobs: Knobs = { closes: [] };
+  const { client, draft, awake } = await serving(knobs);
+  const channel = await draft('quiet');
+  const opened = (await client.handle({ method: 'subscribe', params: { channel } })) as {
+    snapshot: { state: { defaultChat: string } };
+  };
+  const chatUri = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+  // The stop's first act: cancel the seat's turn on a chat it watches.
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 1, action: { type: 'chat/turnCancelled' } },
+  });
+  await settle();
+  // Then it drops the watch, and offers the archive it sleeps the seat with.
+  await client.handle({ method: 'unsubscribe', params: { channel: chatUri } });
+  await client.handle({ method: 'unsubscribe', params: { channel } });
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel, clientSeq: 2, action: { type: 'session/isArchivedChanged', isArchived: true } },
+  });
+  await until(() => knobs.closes.length > 0);
+  expect(awake()).toBe(0);
+});
+
 it('#37426: an archive that is not a stop keeps a never-spoken session awake, and says it cannot be resumed', async () => {
   const knobs: Knobs = { closes: [], resumable: false };
   const said: string[] = [];
