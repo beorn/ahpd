@@ -153,11 +153,11 @@ export const signInNeeded = async (
   reason: 'required' | 'expired' | 'insufficientScope',
   said: Partial<UpstreamRefusal> = {},
 ): Promise<void> => {
-  const declared = { resource: url, resource_name: name };
+  const declared: Bag = { resource: url, resource_name: name };
   // The gateway's authenticate target is this loopback address. A house
   // challenge describes the bearer issuer, not a new address for the proxy.
   const resource = highteaTools(ctx.start.mcpServers?.[name]) ? declared : ctx.resources.get(name)
-    ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch((): Bag => declared);
+    ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch(() => declared);
   ctx.resources.set(name, resource);
   const scopes = said.scope !== undefined
     ? said.scope.split(' ').filter((one) => one !== '')
