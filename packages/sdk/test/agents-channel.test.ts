@@ -297,10 +297,10 @@ async function served(options: { register?: boolean; fold?: (agents: Agent[]) =>
       ended.push(id);
       await host?.endSessionsOf(id);
     },
-    stopSessionsOf: async (id) => {
+    turnedOff: async (id) => {
       stopped.push(id);
       if (options.stop !== undefined) { await options.stop(id); return; }
-      await host?.stopSessionsOf(id);
+      await host?.turnedOff(id);
     },
     holderOf: (id) => holders.get(id),
     ...(options.connectors === undefined ? {} : { connectors: () => options.connectors as readonly ConnectorRef[] }),
@@ -1017,7 +1017,7 @@ it('says a disabled agent\'s sessions could not be stopped, and still answers it
   // The record is off whether or not the stop landed, so the turn answers its
   // row and the failure is said beside it rather than swallowed or thrown.
   expect(await cy.call('x-ahpd/agents/disable', { id: 'mine' })).toMatchObject({ result: { state: 'disabled' } });
-  expect(problems).toContainEqual(expect.stringContaining('mine is disabled, but its sessions could not be stopped: mine said no'));
+  expect(problems).toContainEqual(expect.stringContaining("mine's sessions could not be put to sleep: mine said no"));
   await close();
 });
 
