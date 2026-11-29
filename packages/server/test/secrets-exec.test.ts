@@ -3,8 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_USAGE, readExecLine, secretsExec, withResidentIdentity } from '../src/commands/secrets.js';
-import { stopProgramGroup } from '../src/commands/secrets.js';
+import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_USAGE, readExecLine, secretsExec, signalProgramMembers, stopProgramGroup, withResidentIdentity } from '../src/commands/secrets.js';
 
 /*
  * #38277 slice 2: the secrets wrapper process-compose starts a program
@@ -549,5 +548,59 @@ it('stops a group that outlives the grace by SIGKILL, and a group process-compos
     expect(groupRunning(compose.pid!)).toEqual([]);
   } finally {
     try { process.kill(-compose.pid!, 'SIGKILL'); } catch { /* already gone */ }
+  }
+});
+
+it('relays a non-stop signal to the program once, and never back into the wrapper\'s own relay', async () => {
+  // The relay IS the wrapper's handler for each forwarded signal, so a group send of SIGUSR1 would re-enter it forever.
+  // This fixture counts what it receives: exactly one, and still one after the relay has had time to loop.
+  const counting = `
+const fs = require('node:fs');
+let seen = 0;
+process.on('SIGUSR1', () => { fs.writeFileSync(process.argv[2], String(++seen)); });
+fs.writeFileSync(process.argv[3], 'ready');
+setInterval(() => {}, 1000);
+`;
+  writeFileSync(join(dir, 'usr.cjs'), counting);
+  const start = treeStart({ forward: ['SIGUSR1'] });
+  const before = new Set(process.listeners('SIGUSR1'));
+  // The shell that starts the program stays up: it is a member of the group too, and a USR1 default action would end it.
+  const running = secretsExec(['tree', '--', `trap '' USR1; node ${join(dir, 'usr.cjs')} ${join(dir, 'count')} ${join(dir, 'ready')}`], start.options);
+  await waitFor(() => existsSync(join(dir, 'ready')));
+  const added = process.listeners('SIGUSR1').filter((one) => !before.has(one));
+  expect(added).toHaveLength(1);
+  (added[0] as (signal: NodeJS.Signals) => void)('SIGUSR1');
+  await waitFor(() => existsSync(join(dir, 'count')));
+  // A loop through the group would keep incrementing (or wedge); a per-member relay delivers once.
+  await new Promise((done) => { setTimeout(done, 200); });
+  expect(readFileSync(join(dir, 'count'), 'utf8')).toBe('1');
+  expect(process.listeners('SIGUSR1')).toContain(added[0]);
+  process.removeListener('SIGUSR1', added[0]!);
+  process.kill(-start.seen.group!, 'SIGKILL');
+  expect(await running).toEqual({ signal: 'SIGKILL' });
+});
+
+it('signals every running member of a group and skips the pid it is told to leave alone', async () => {
+  const ready = join(dir, 'group-ready');
+  const marks = join(dir, 'group-marks');
+  // The leader stays alive; two children stay alive. Each member writes a byte on SIGUSR1, so the file is the census.
+  const leader = spawn('/bin/sh', ['-c', `
+trap 'echo leader >> ${marks}' USR1
+sh -c "trap 'echo a >> ${marks}' USR1; while :; do sleep 0.05; done" &
+sh -c "trap 'echo b >> ${marks}' USR1; while :; do sleep 0.05; done" &
+echo ok > ${ready}
+wait
+`], { detached: true, stdio: 'ignore' });
+  try {
+    await waitFor(() => existsSync(ready));
+    const signalled = signalProgramMembers(leader.pid!, 'SIGUSR1', leader.pid);
+    expect(signalled.length).toBeGreaterThanOrEqual(2);
+    expect(signalled).not.toContain(leader.pid);
+    await waitFor(() => existsSync(marks) && readFileSync(marks, 'utf8').trim().split('\n').length >= 2);
+    const lines = readFileSync(marks, 'utf8').trim().split('\n');
+    expect(lines).not.toContain('leader');
+    expect(lines.sort()).toEqual(['a', 'b']);
+  } finally {
+    try { process.kill(-leader.pid!, 'SIGKILL'); } catch { /* already gone */ }
   }
 });
