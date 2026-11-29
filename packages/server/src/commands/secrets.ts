@@ -267,6 +267,26 @@ export function signalProgramGroup(pgid: number, signal: NodeJS.Signals): boolea
     throw error;
   }
 }
+/**
+ * Deliver one signal to each RUNNING member of a program's group, never to `excludePid` (#39355, @cto).
+ *
+ * `process.kill(-pgid, signal)` reaches the wrapper too, and the wrapper's handlers for the forwarded signals ARE this
+ * relay: a group send of SIGUSR1 would re-enter `pass` on every pass and never stop. So a relayed signal is delivered
+ * per member, the same wave the SIGKILL escalation uses, and the wrapper is never in it.
+ */
+export function signalProgramMembers(pgid: number, signal: NodeJS.Signals, excludePid?: number): readonly number[] {
+  const signalled: number[] = [];
+  for (const pid of runningGroupMembers(pgid, excludePid)) {
+    try {
+      process.kill(pid, signal);
+      signalled.push(pid);
+    } catch {
+      // Gone between the read and the signal: the next read is the truth, not this one.
+    }
+  }
+  return signalled;
+}
+
 
 /** {@link stopProgramGroup}'s seams, so its ladder is testable without waiting on a real grace. */
 export interface ProgramStopOptions {
@@ -538,9 +558,11 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
       // The GROUP, never the shell alone: a stop that reaches only /bin/sh leaves the work it started running, and the
       // group is where process-compose's own signal lands. Our copy of a forwarded signal meets our handler, not the
       // default action.
-      if (group === undefined) { child.kill(signal); return; }
-      if (STOP_SIGNALS.includes(signal)) void stopGroup(signal);
-      else signalProgramGroup(group, signal);
+      if (STOP_SIGNALS.includes(signal)) { void stopGroup(signal); return; }
+      // Never `-pgid` for a relayed signal: that reaches this wrapper, whose handler is this relay.
+      const target = readOwnGroup()?.pgid ?? group;
+      if (target === undefined) child.kill(signal);
+      else signalProgramMembers(target, signal, process.pid);
     };
     const signals = options.forward ?? FORWARDED;
     for (const signal of signals) process.on(signal, pass);
