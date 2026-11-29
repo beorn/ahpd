@@ -401,8 +401,11 @@ export interface AcpHandlers {
    *
    * Absent means nobody is asked and every request is cancelled, which is the
    * honest answer rather than one that allows silently.
+   *
+   * `signal` aborts when this client stops waiting for the answer, at the request's `toolRequestBoundMs` (#39441): the
+   * server already holds that bound's error, so the question is over and whatever this settles is not sent.
    */
-  permission?(request: RequestPermissionRequest): Promise<PermissionAnswer>;
+  permission?(request: RequestPermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer>;
   /**
    * A question the server is waiting on a person for.
    *

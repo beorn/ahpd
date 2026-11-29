@@ -783,6 +783,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
         ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
         ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
+        // A session's own connection keeps the record's bounds too (#39441): left out, every session ran on the default.
+        ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
+        ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
         ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
         ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
         });

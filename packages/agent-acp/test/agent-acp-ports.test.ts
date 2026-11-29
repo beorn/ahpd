@@ -149,6 +149,8 @@ async function talking(options: {
   pty?: SpawnPty;
   changes?: ChangesetSource;
   rules?: Record<string, boolean>;
+  toolRequestBoundMs?: number;
+  toolRequestBounds?: Record<string, number>;
 } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-ports-'));
   made.push(path);
@@ -156,7 +158,11 @@ async function talking(options: {
   const log = join(path, 'requests.jsonl');
   const host = createHost({
     path,
-    agents: [acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, provider: 'acp' })],
+    agents: [acpAgent({
+      command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, provider: 'acp',
+      ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
+      ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
+    })],
     // Somebody for this window to be, without whom its session has no owner and
     // so no folder it can be told is trusted.
     users: anyone(),
@@ -657,6 +663,44 @@ it('answers the permission a cancel withdrew with `cancelled`, and takes the ent
   expect(types(p, uri).at(-1)).not.toBe('session/inputNeededSet');
   // And the cancel itself reached the server, after the permission was settled.
   expect(readFileSync(log, 'utf8')).toContain('"method":"session/cancel"');
+});
+
+/*
+ * #39441: a question nobody answers inside `toolRequestBoundMs` is answered on
+ * the wire with the bound's typed error (#39045), and from then on nothing
+ * waits on the person. So the question leaves the chat with it: the call is
+ * said confirmed as `skipped`, the protocol's reason for a question the person
+ * was never let answer, and the host takes the session's entry down from that.
+ * Left drawn, a person could still answer a question the server gave up on.
+ */
+it('takes a permission off the chat when its tool-request bound expires', async () => {
+  const { client, peer: p, uri, chatUri } = await talking({ toolRequestBoundMs: 300 });
+  begin(client, chatUri, 't1', 'ask me first');
+  await until(() => types(p, uri).includes('session/inputNeededSet'));
+  const entry = actions(p, uri).find((e) => e.action.type === 'session/inputNeededSet')?.action.request as
+    { id?: string };
+
+  await until(() => types(p, uri).includes('session/inputNeededRemoved'));
+  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/toolCallConfirmed').map((e) => e.action))
+    .toEqual([{ type: 'chat/toolCallConfirmed', turnId: 't1', toolCallId: 'call-perm', approved: false, reason: 'skipped' }]);
+  const withdrawn = actions(p, uri).find((e) => e.action.type === 'session/inputNeededRemoved')?.action as
+    { id?: string } | undefined;
+  expect(withdrawn?.id).toBe(entry?.id);
+  // A late client reads no entry either: the session's own snapshot dropped it.
+  const state = await client.handle({ method: 'subscribe', params: { channel: uri } }) as
+    { snapshot?: { state?: { inputNeeded?: unknown[] } } } | undefined;
+  expect(state?.snapshot?.state?.inputNeeded ?? []).toEqual([]);
+});
+
+// The record's per-method bound reaches a session's own connection too: the
+// default bound stays at its 15 minutes, and only the permission's own expires.
+it('takes a permission off the chat at the per-method bound the record names for it', async () => {
+  const { client, peer: p, uri, chatUri } = await talking({ toolRequestBounds: { 'session/request_permission': 300 } });
+  begin(client, chatUri, 't1', 'ask me first');
+  await until(() => types(p, uri).includes('session/inputNeededSet'));
+  await until(() => types(p, uri).includes('session/inputNeededRemoved'));
+  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/toolCallConfirmed').map((e) => e.action.reason))
+    .toEqual(['skipped']);
 });
 
 /*
