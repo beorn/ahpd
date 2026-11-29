@@ -763,6 +763,37 @@ it('keeps a session whose chat never spoke awake past the timeout', async () => 
   expect(knobs.closes).toEqual([]);
 });
 
+it('#37426: a stop sleeps a never-spoken session whose chat is not resumable', async () => {
+  const knobs: Knobs = { closes: [], resumable: false };
+  const { client, draft, awake } = await serving(knobs);
+  const channel = await draft('quiet');
+  expect(awake()).toBe(1);
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel, clientSeq: 1, action: { type: 'session/isArchivedChanged', isArchived: true, stopping: true } },
+  });
+  await until(() => knobs.closes.length > 0);
+  expect(awake()).toBe(0);
+  expect(knobs.closes).toEqual(['stopping']);
+});
+
+it('#37426: an archive that is not a stop keeps a never-spoken session awake, and says it cannot be resumed', async () => {
+  const knobs: Knobs = { closes: [], resumable: false };
+  const said: string[] = [];
+  const { client, draft, awake } = await serving(knobs, { onEvent: (line) => { said.push(line); } });
+  const channel = await draft('quiet');
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel, clientSeq: 1, action: { type: 'session/isArchivedChanged', isArchived: true } },
+  });
+  await settle();
+  expect(knobs.closes).toEqual([]);
+  expect(awake()).toBe(1);
+  const refused = said.join('\n');
+  expect(refused).toContain(`${channel} did not sleep for its archive: `);
+  expect(refused).toContain('cannot be resumed');
+});
+
 it('asks for the sleep again when an archive is offered again, and says why the first was refused', async () => {
   const knobs: Knobs = { closes: [] };
   const said: string[] = [];
@@ -772,7 +803,8 @@ it('asks for the sleep again when an archive is offered again, and says why the 
   await archive(channel, 1);
   await settle();
   expect(knobs.closes).toEqual([]);
-  expect(said).toContain(`${channel} did not sleep for its archive: a client watches it`);
+  // #39561: the refusal names the connection that kept the sleep off, not just that one did.
+  expect(said).toContain(`${channel} did not sleep for its archive: a client watches it: ${channel} watched by client window`);
 
   // Nothing said in it, so the residency does not count it and lets nothing go.
   await client.handle({ method: 'unsubscribe', params: { channel } });
