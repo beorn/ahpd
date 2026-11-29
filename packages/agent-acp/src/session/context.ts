@@ -141,6 +141,8 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
   proxies: Map<string, ProxyEndpoint>;
   /** The token a client aimed at each server, by name, which its proxy sends upstream. */
   serverTokens: Map<string, string>;
+  /** Managed Hightea credentials by server and turn, private to this session's proxy. */
+  managedServerTokens: Map<string, Map<string, { token: string; deliveryId: string; expiresAt: number }>>;
   /** Each server's RFC 9728 metadata, found once on its first refusal, by name. */
   resources: Map<string, Bag>;
   /**

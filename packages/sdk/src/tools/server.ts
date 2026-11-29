@@ -279,10 +279,6 @@ const refusedFrame = (sent: ArrayBuffer | undefined, message: string): unknown =
 const forward = async (request: Request, proxied: Proxied): Promise<Response> => {
   const headers = new Headers(proxied.headers);
   headers.delete('authorization');
-  const configured = Object.entries(proxied.headers ?? {}).find(([name]) => name.toLowerCase() === 'authorization')?.[1];
-  const token = proxied.tokenNow?.();
-  if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
-  else if (configured !== undefined) headers.set('authorization', configured);
   for (const name of FORWARDED) {
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
@@ -290,6 +286,11 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   const abort = new AbortController();
   proxied.inflight.add(abort);
   const sent = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
+  // The turn can end while the sender is still writing the body.
+  const token = proxied.tokenNow?.();
+  const configured = Object.entries(proxied.headers ?? {}).find(([name]) => name.toLowerCase() === 'authorization')?.[1];
+  if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
+  else if (configured !== undefined) headers.set('authorization', configured);
   let answer: Response;
   try {
     answer = await fetch(proxied.url, {

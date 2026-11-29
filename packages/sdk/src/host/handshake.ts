@@ -964,15 +964,17 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        * it held on one. This answered `-32602`, which left a client that
        * had signed out with no way to say so: its next session here would
        * have started on a credential it no longer meant to lend. Nothing
-       * running is told; a token is spent at start, and what is already
-       * running has it in its environment and no way to give it back.
+       * running on a backend credential can give it back: it was spent at
+       * start and is already in that backend's environment.
        *
-       * With a target, the token kept for that server is the one that goes:
-       * the protocol limits a revocation to its target.
+       * A targeted MCP server sends its credential on each request. It drops
+       * its copy as well, so a turn's credential stops reaching the server
+       * when the client revokes it.
        */
       if (token === '') {
         const had = connection.tokens.delete(key);
         forgetExpiry(key);
+        if (had && target !== undefined) await expiredOnServer(resource, target);
         const signedOut = target === undefined && options.users !== undefined && resource === authenticationResource()
           && connection.principal !== undefined && connection.root !== true;
         if (signedOut) {

@@ -74,6 +74,23 @@ it('sends the token the host holds now, so a renewal applies on the next request
   expect(JSON.stringify(seen)).not.toContain(endpoint.token);
 });
 
+it('does not forward a token revoked while the request body was arriving', async () => {
+  let token: string | undefined = 'live-turn';
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => token });
+  if (endpoint === undefined) throw new Error('no endpoint');
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (held) => { controller = held; } });
+  const init: RequestInit = { body, duplex: 'half' };
+
+  const response = asked(endpoint.url, endpoint.token, init);
+  token = undefined;
+  controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0","id":1,"method":"tools/list"}'));
+  controller.close();
+
+  expect((await response)?.status).toBe(200);
+  expect(seen[0]?.headers.authorization).toBeUndefined();
+});
+
 it('passes an SSE stream through as it arrives', async () => {
   let more: (() => void) | undefined;
   answer = (_request, response) => {
