@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_USAGE, readExecLine, secretsExec, signalProgramMembers, stopProgramGroup, withResidentIdentity } from '../src/commands/secrets.js';
 
 /*
@@ -266,7 +266,7 @@ import { habMintChild } from '../src/commands/secrets.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /** A spawn that answers as hab would, and records the argv (and environment) it was asked with. */
-const answering = (answer: { code?: number | null; stdout?: string; stderr?: string }, seen: string[][], environments?: NodeJS.ProcessEnv[]): typeof spawn =>
+const answering = (answer: { code?: number | null; signal?: NodeJS.Signals; stdout?: string; stderr?: string }, seen: string[][], environments?: NodeJS.ProcessEnv[]): typeof spawn =>
   ((file: string, args: readonly string[], options?: { env?: NodeJS.ProcessEnv }) => {
     seen.push([file, ...args]);
     environments?.push({ ...(options?.env ?? {}) });
@@ -277,7 +277,7 @@ const answering = (answer: { code?: number | null; stdout?: string; stderr?: str
     setTimeout(() => {
       child.stdout.emit('data', answer.stdout ?? '');
       child.stderr.emit('data', answer.stderr ?? '');
-      child.emit('close', answer.code === undefined ? 0 : answer.code);
+      child.emit('close', answer.code === undefined ? 0 : answer.code, answer.signal ?? null);
     }, 0);
     return child;
   }) as unknown as typeof spawn;
@@ -320,6 +320,41 @@ it('refuses by name when the environment cannot name the signer, and never falls
   expect(seen).toEqual([]);
 });
 
+it('names the default mint timeout and starts nothing', async () => {
+  vi.useFakeTimers();
+  try {
+    const signer = new EventEmitter();
+    const kill = vi.fn((signal: NodeJS.Signals) => {
+      queueMicrotask(() => { signer.emit('close', null, signal); });
+      return true;
+    });
+    const spawnSigner = (() => Object.assign(signer, { kill })) as unknown as typeof spawn;
+    const mint = habMintChild({ environment: HAB, spawn: spawnSigner });
+    const result = secretsExec(['web', '--child', 'worker', '--', command()], options({ mintChild: mint }));
+
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(kill).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kill).toHaveBeenCalledOnce();
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(await result).toEqual({ code: EXIT_NO_IDENTITY });
+    expect(said).toEqual(['ahpd secrets exec: web: child worker was not given an identity: hab timed out after 5000 ms; nothing was started\n']);
+    expect(spawned).toEqual([]);
+  }
+  finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each(['SIGTERM', 'SIGKILL'] as const)('names an external %s during minting and starts nothing', async (signal) => {
+  const mint = habMintChild({ environment: HAB, spawn: answering({ code: null, signal }, []) });
+  const result = await secretsExec(['web', '--child', 'worker', '--', command()], options({ mintChild: mint }));
+
+  expect(result).toEqual({ code: EXIT_NO_IDENTITY });
+  expect(said).toEqual([`ahpd secrets exec: web: child worker was not given an identity: hab was terminated by ${signal}; nothing was started\n`]);
+  expect(spawned).toEqual([]);
+});
+
 it('refuses a signer that could not be run, a nonzero answer, and an answer that is not one JSON line', async () => {
   const failed = habMintChild({ environment: { ...HAB }, spawn: answering({ code: 3, stderr: 'refused: worker is not declared\n' }, []) });
   expect(await failed({ service: 'web', child: 'worker' })).toEqual({ refused: expect.stringContaining('hab answered 3: refused: worker is not declared') });
@@ -327,9 +362,9 @@ it('refuses a signer that could not be run, a nonzero answer, and an answer that
   // hab logs a structured recovery line after its reason; the refusal must carry the reason, not the log line.
   const logged = habMintChild({
     environment: { ...HAB },
-    spawn: answering({ code: 1, stderr: 'hab mint-child-token: no verified parent for this caller\n{"verb":"hab mint-child-token","outcome":"unknown"}\n' }, []),
+    spawn: answering({ code: 1, stderr: 'hab mint-child-token: HOST_IDENTITY_STALE: the parent generation changed\n{"verb":"hab mint-child-token","outcome":"unknown"}\n' }, []),
   });
-  expect(await logged({ service: 'web', child: 'worker' })).toEqual({ refused: expect.stringContaining('hab answered 1: hab mint-child-token: no verified parent for this caller') });
+  expect(await logged({ service: 'web', child: 'worker' })).toEqual({ refused: expect.stringContaining('hab answered 1: hab mint-child-token: HOST_IDENTITY_STALE: the parent generation changed') });
 
   const two = habMintChild({ environment: { ...HAB }, spawn: answering({ stdout: 'one\ntwo\n' }, []) });
   expect(await two({ service: 'web', child: 'worker' })).toEqual({ refused: expect.stringContaining('expected one JSON line') });

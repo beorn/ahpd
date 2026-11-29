@@ -399,7 +399,13 @@ export function habMintChild(options: HabMintOptions = {}): MintChild {
     if (!isAbsolute(habitat!)) return { refused: `${service}: child ${child} cannot be given an identity: HAB_SESSION_HABITAT_ROOT is not an absolute path` };
     if (child.startsWith('-')) return { refused: `${service}: child ${child} cannot be given an identity: that is not a child name` };
 
-    const answer = await new Promise<{ code: number | null; stdout: string; stderr: string } | { failed: string }>((done) => {
+    const answer = await new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      deadlineKillSent: boolean;
+      stdout: string;
+      stderr: string;
+    } | { failed: string }>((done) => {
       let child_: ReturnType<typeof nodeSpawn>;
       try {
         child_ = spawn(hab!, ['--hab-dir', habitat!, 'mint-child-token', child], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...environment } });
@@ -410,11 +416,12 @@ export function habMintChild(options: HabMintOptions = {}): MintChild {
       }
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => { child_.kill('SIGKILL'); }, timeoutMs);
+      let deadlineKillSent = false;
+      const timer = setTimeout(() => { deadlineKillSent = child_.kill('SIGKILL'); }, timeoutMs);
       child_.stdout?.on('data', (chunk: Buffer | string) => { stdout += String(chunk); });
       child_.stderr?.on('data', (chunk: Buffer | string) => { stderr += String(chunk); });
       child_.on('error', (error) => { clearTimeout(timer); done({ failed: error.message }); });
-      child_.on('close', (code) => { clearTimeout(timer); done({ code, stdout, stderr }); });
+      child_.on('close', (code, signal) => { clearTimeout(timer); done({ code, signal, deadlineKillSent, stdout, stderr }); });
     });
     const where = `${service}: child ${child} was not given an identity`;
     if ('failed' in answer) return { refused: `${where}: hab could not be run: ${answer.failed}` };
@@ -423,7 +430,13 @@ export function habMintChild(options: HabMintOptions = {}): MintChild {
       // Take the last line that is prose; fall back to the last line when every line is structured.
       const lines = answer.stderr.trim().split('\n').filter((line) => line !== '');
       const said = [...lines].reverse().find((line) => !line.trimStart().startsWith('{')) ?? lines[lines.length - 1];
-      return { refused: `${where}: hab answered ${answer.code}${said === undefined ? '' : `: ${said}`}` };
+      let ending = `hab answered ${answer.code}`;
+      if (answer.code === null) {
+        if (answer.deadlineKillSent && answer.signal === 'SIGKILL') ending = `hab timed out after ${timeoutMs} ms`;
+        else if (answer.signal) ending = `hab was terminated by ${answer.signal}`;
+        else ending = 'hab ended without an exit code or signal';
+      }
+      return { refused: `${where}: ${ending}${said === undefined ? '' : `: ${said}`}` };
     }
     const identity = readHabAnswer(answer.stdout, where);
     if ('refused' in identity) return identity;
