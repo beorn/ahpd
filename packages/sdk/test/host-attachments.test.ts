@@ -41,7 +41,19 @@ const TAG = 'vscode.agentHost.snapshotAttachment';
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
 
 let made: string[] = [];
-afterEach(() => {
+/*
+ * The hosts these cases opened, closed before their stores.
+ *
+ * A case ends when its last question is answered, and an echo turn runs on
+ * past that: a fold's turn still emits its end a few milliseconds later, and a
+ * write after the store let go is a store that throws (#37472). So the host
+ * goes first - which stops its backends - and only then the folder and the
+ * store the support file closes.
+ */
+const hosts: { close: () => Promise<void> }[] = [];
+
+afterEach(async () => {
+  for (const host of hosts.splice(0)) await host.close();
   for (const dir of made) clearFolder(dir);
   made = [];
 });
@@ -177,6 +189,7 @@ const scripted = (dir: string, said: Said, pace = 0, held = false): Agent => {
 async function serving(said: Said, dir = temp(), store = true, pace = 0, held = false, over: Partial<HostOptions> = {}) {
   const sessions = store ? fileSessions({ dir }) : memorySessions();
   const host = createHost({ path: dir, agents: [scripted(dir, said, pace, held)], sessions, ...over });
+  hosts.push(host);
   const p = peer();
   const client = host.accept(p);
   await client.handle({

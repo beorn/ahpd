@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -21,6 +21,7 @@ import type { RecordCollection } from '../src/types/records.js';
 import type { Vault } from '../src/types/vault.js';
 import type { Icon } from '@microsoft/agent-host-protocol';
 import { WAIT_MS } from '../../../tools/wait.ts';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * The agents channel over a store in memory and a vault that is a map.
@@ -146,7 +147,7 @@ beforeEach(() => {
   }));
 });
 afterEach(() => {
-  rmSync(home, { recursive: true, force: true });
+  clearFolder(home);
 });
 
 type Host = ReturnType<typeof createHost>;
@@ -300,7 +301,7 @@ async function served(options: { register?: boolean; fold?: (agents: Agent[]) =>
     turnedOff: async (id) => {
       stopped.push(id);
       if (options.stop !== undefined) { await options.stop(id); return; }
-      await host?.turnedOff(id);
+      await host?.agentTurnedOff(id);
     },
     holderOf: (id) => holders.get(id),
     ...(options.connectors === undefined ? {} : { connectors: () => options.connectors as readonly ConnectorRef[] }),

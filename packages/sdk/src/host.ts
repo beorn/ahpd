@@ -1740,6 +1740,8 @@ export function createHost(options: HostOptions): Host {
     closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
     watches, marksOf, placesOf, restoredSessions, activeClientsOf, markAnnotation, shared, resourceAnnotations,
     restartNeeded: false,
+    // What an agent turned off does to its sessions, read at each one.
+    agentOffSessions: options.agentOffSessions ?? 'sleep',
     markRestart: () => {
       if (ctx.restartNeeded) return;
       ctx.restartNeeded = true;
@@ -1756,8 +1758,6 @@ export function createHost(options: HostOptions): Host {
       const state = options.opening?.(channel, kind) ?? seed;
       states.set(channel, { kind, state });
       return state;
-  // And what an agent turned off does to its sessions, read at each one.
-  ctx.agentOffSessions = options.agentOffSessions ?? 'sleep';
     },
     closeState: (channel: string) => {
       states.delete(channel);

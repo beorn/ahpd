@@ -86,7 +86,7 @@ describe('loadPlugins', () => {
       expect(recorded).toContain('in eu');
     }
     finally {
-      rmSync(dir, { recursive: true, force: true });
+      clearFolder(dir);
     }
   });
 

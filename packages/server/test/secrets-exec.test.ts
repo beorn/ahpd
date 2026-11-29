@@ -37,7 +37,7 @@ beforeEach(() => {
   said = [];
   spawned = [];
 });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { clearFolder(dir); });
 
 /** A group id no process is in, so a test that does not care about groups cannot stop the runner's. */
 const EMPTY_GROUP = 1_000_000_000;
@@ -263,6 +263,7 @@ it('starts nothing when hab\'s signer cannot be reached, rather than running as 
  */
 import { EventEmitter } from 'node:events';
 import { habMintChild } from '../src/commands/secrets.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /** A spawn that answers as hab would, and records the argv (and environment) it was asked with. */
 const answering = (answer: { code?: number | null; stdout?: string; stderr?: string }, seen: string[][], environments?: NodeJS.ProcessEnv[]): typeof spawn =>

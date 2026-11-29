@@ -10,6 +10,7 @@ import {
   type ComposeMachine,
 } from '../src/compose.js';
 import { REMOTE_COMMANDS_OFF } from '../src/switches.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #38277 slice 1: the process-compose driver. Each block proves one of @cto's
@@ -63,7 +64,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await new Promise<void>((done) => server.close(() => done()));
-  rmSync(dir, { recursive: true, force: true });
+  clearFolder(dir);
 });
 
 /** The changed region between two texts: what the old one had there and what the new one has. */

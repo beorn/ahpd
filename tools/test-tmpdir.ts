@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { armReap, TEST_RUN } from './test-reap.ts';
 
@@ -41,7 +41,24 @@ export const removeRun = (run: string): void => {
  * taken out here, before any worker starts, so a vitest a test starts makes a
  * run of its own.
  */
-export default function setup(): () => void {
+export default function setup(project?: { config?: { root?: string } }): () => void {
+  const checkout = project?.config?.root;
+  // An archive has no checkout metadata. A worktree's .git can be a file.
+  // Answered here rather than through tools/git.ts: this file is loaded by the
+  // launcher, as well as by vitest under it, and the launcher runs on node's
+  // own type stripping, which does not turn hardened.js into hardened.ts.
+  const checkoutGit = (argv: string[]): string => execFileSync('git', argv, { encoding: 'utf8' });
+  const gitFile = (name: string): string => checkoutGit([
+    '-C', checkout as string, 'rev-parse', '--path-format=absolute', '--git-path', name,
+  ]).trim();
+  const head = checkout !== undefined && existsSync(join(checkout, '.git')) ? gitFile('HEAD') : undefined;
+  const index = head === undefined ? undefined : gitFile('index');
+  const snapshot = () => ({
+    refs: checkoutGit(['-C', checkout as string, 'for-each-ref', '--format=%(refname) %(objectname)']),
+    HEAD: readFileSync(head as string, 'utf8'),
+    index: index !== undefined && existsSync(index) ? readFileSync(index).toString('hex') : null,
+  });
+  const before = head === undefined ? undefined : snapshot();
   const given = process.env[TEST_RUN_DIR] ?? '';
   delete process.env[TEST_RUN_DIR];
   const launched = given !== '' && (process.env[TEST_RUN] ?? '') !== '';
@@ -55,6 +72,15 @@ export default function setup(): () => void {
   process.env.TMPDIR = run;
   process.env.TEMP = run;
   process.env.TMP = run;
+  /*
+   * And a plain temporary folder must not discover a repository above the run,
+   * including when the machine's temporary directory is inside a checkout: this
+   * project's own build hosts keep `TMPDIR` under `/hh/var`, which is inside the
+   * `/hh` checkout, where every folder a suite makes would otherwise be part of
+   * that work tree and no case about a plain folder could be honest.
+   */
+  process.env.GIT_CEILING_DIRECTORIES = [run, process.env.GIT_CEILING_DIRECTORIES]
+    .filter((path) => path !== undefined && path !== '').join(delimiter);
   /*
    * And no line-ending conversion in any repository a test makes. Git for
    * Windows ships `core.autocrlf=true` in its system config, so a file a test
@@ -138,6 +164,8 @@ export default function setup(): () => void {
   return () => {
     // The run's processes first, so none of them still holds a file in the folder.
     reap();
+    // Observe before cleanup, so cleanup cannot hide a checkout mutation.
+    const after = before === undefined ? undefined : snapshot();
     if (!launched) removeRun(run);
     /*
      * And the checkout is not a place a run writes in.
@@ -154,6 +182,13 @@ export default function setup(): () => void {
       rmSync(stray, { force: true });
       throw new Error(
         `a test wrote ${stray}: a state directory must be a temporary one, not this repository`,
+      );
+    }
+    if (before !== undefined && after !== undefined) {
+      const changed = (Object.keys(before) as (keyof typeof before)[])
+        .filter((key) => before[key] !== after[key]);
+      if (changed.length !== 0) throw new Error(
+        `a test changed checkout Git ${changed.join(', ')} in ${checkout}: use a temporary repository`,
       );
     }
   };

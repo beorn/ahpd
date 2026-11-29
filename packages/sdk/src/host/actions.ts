@@ -24,6 +24,7 @@ import type { Bag } from '../types/common.js';
 import type { Grant } from '../types/users.js';
 import type { Origin } from './state.js';
 import type { ConnectionContext, HostContext } from './context.js';
+import { refusalsOf } from './refusals.js';
 import type { Owner } from '../types/usage.js';
 
 /**
@@ -75,8 +76,14 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
    * Whether this host knows a session: running, listed in the catalogue, or
    * recorded in the store as one it started. A session the catalogue finds
    * when it is read is listed by that read.
+   *
+   * A row listed by name is known even where no record and no owner names its
+   * agent (#38259): an action on it is answered - refused by name with no
+   * agent to run it, or adopted by the agent its opening caller names - rather
+   * than dropped as an action on a chat this host cannot place.
    */
-  const knownSession = (uri: string): boolean => sessions.has(uri) || owners.has(uri) || kept.provider(idOf(uri)) !== undefined;
+  const knownSession = (uri: string): boolean => sessions.has(uri) || owners.has(uri)
+    || names.has(idOf(uri)) || kept.provider(idOf(uri)) !== undefined;
 
   /**
    * One client action, applied.
@@ -160,6 +167,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
       no(`${type} is a chat's action, and ${asked} is not a chat`);
       return;
     }
+    // A plugin's own connection is gated with or without a user directory (#38446, @cto 89be3ef1).
     if (heldToGrants(connection, options.users !== undefined)) {
       /*
        * What the action is, what the channel is spelt as and what it
@@ -196,6 +204,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         return;
       }
       if (needed !== undefined && !who.can(needed)) {
+        refusalsOf(ctx.log).refused({ principal: who.id, method: type, needs: needed, conn: connection.clientId || '-' });
         no(`${who.id} may not ${needed} here`);
         return;
       }
@@ -288,6 +297,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         }
         const grant = ctx.resourceAnnotations.commentGrant(ctx.resourceAnnotations.channelOf(holder));
         if (connection.principal !== undefined && !connection.principal.can(grant)) {
+          refusalsOf(ctx.log).refused({ principal: connection.principal.id, method: type, needs: grant, conn: connection.clientId || '-' });
           no(`${connection.principal.id} may not ${grant} here`);
           return;
         }

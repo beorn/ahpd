@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -6,6 +6,7 @@ import { machineSwitches } from '../src/switches.js';
 import { daemonRootConfig } from '../../server/src/rootconfig.js';
 import { optionsFrom } from '../../server/src/commands/options.js';
 import { loadConfig } from '../../server/src/config.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #38277 / #38271 (@cto 8033ccb4): allowRemoteCommands and allowRoomAsks are
@@ -21,7 +22,7 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'ahpd-machine-switches-'));
   file = join(dir, 'config.json');
 });
-afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { clearFolder(dir); });
 const put = (value: unknown): void => { writeFileSync(file, typeof value === 'string' ? value : JSON.stringify(value)); };
 
 describe('machineSwitches', () => {

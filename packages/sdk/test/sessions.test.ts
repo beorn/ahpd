@@ -27,6 +27,7 @@ import type { Principal, Users } from '../src/types/users.js';
 import type { Agent, Listed } from '../src/types/agent.js';
 import type { MessageAttachment, MessageFrom } from '../src/types/session.js';
 import { startedNow } from './support/started.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 const ROOT = 'ahp-root://';
 const SESSION = 'ahp-session:/one';
@@ -55,7 +56,7 @@ afterEach(async () => {
   hosts.clear();
   for (const store of stores) store.close?.();
   stores.clear();
-  rmSync(root, { recursive: true, force: true });
+  clearFolder(root);
 });
 
 it('holds the file-store writer across OS processes until close', async () => {

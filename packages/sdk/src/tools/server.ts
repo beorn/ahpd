@@ -545,10 +545,10 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
      * settles fails the call the same way one a client runs does, rather than
      * holding the turn that made it.
      */
-    const timeoutMs = serving.timeoutMs ?? DEFAULT_CLIENT_TOOL_TIMEOUT_MS;
+    const timeoutMs = serving.timeoutMs ?? ANSWER_BUDGET_MS;
     const text = await within(run(input), timeoutMs);
     if (text === RAN_OUT) {
-      const why = `${String(params.name)} did not answer in ${Math.round(timeoutMs / 1000)} s`;
+      const why = `${String(params.name)} did not answer within ${Math.round(timeoutMs / 1000)} s`;
       serving.onProblem?.(`${why}, so its call was failed`);
       return result(said.id, { content: [{ type: 'text', text: why }], isError: true });
     }

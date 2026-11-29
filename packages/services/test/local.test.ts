@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import { localServices } from '../src/local.js';
 import { servicesChannel, servicesState } from '../src/channel.js';
 import { machineOf } from '../src/plugin.js';
 import { REMOTE_COMMANDS_OFF } from '../src/switches.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * @cto 876bcedd (a): a person at the machine may add a raw command whatever
@@ -38,7 +39,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await new Promise<void>((done) => server.close(() => done()));
-  rmSync(dir, { recursive: true, force: true });
+  clearFolder(dir);
 });
 
 const version = (): string => {

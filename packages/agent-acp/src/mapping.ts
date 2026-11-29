@@ -62,12 +62,12 @@ const written = (value: unknown): string | undefined =>
  */
 export const ROW_GLOSS_MAX = 80;
 
-/** The one line a call's label shows, as `ROW_GLOSS_MAX` allows. */
+/** The one line a call's label shows: the first that says anything, cut to
+ * `ROW_GLOSS_MAX` with the ellipsis counted, as a client's row needs. */
 export const glossOf = (title: string): string => {
-  const [first = ''] = title.split('\n', 1);
-  const line = first.trim();
+  const line = title.split(/\r?\n/).map((one) => one.trim()).find((one) => one !== '') ?? '';
   const characters = Array.from(line);
-  return characters.length <= ROW_GLOSS_MAX ? line : `${characters.slice(0, ROW_GLOSS_MAX).join('')}…`;
+  return characters.length <= ROW_GLOSS_MAX ? line : `${characters.slice(0, ROW_GLOSS_MAX - 1).join('')}…`;
 };
 
 /**

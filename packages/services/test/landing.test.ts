@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkLandings, type ComposeMachine } from '../src/compose.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * #39156 acceptance A: a promoted landing restarts the resident, and the old and new pids are recorded.
@@ -75,7 +76,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await new Promise<void>((done) => server.close(() => done()));
-  rmSync(dir, { recursive: true, force: true });
+  clearFolder(dir);
 });
 
 describe('a promoted landing (#39156 A)', () => {
