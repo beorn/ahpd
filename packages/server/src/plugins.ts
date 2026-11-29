@@ -2477,10 +2477,10 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       // this call, so a plugin that kept its host still reaches its own row.
       alert: (alert) => {
         if (current.get(id) !== self) return;
-        // An error is what the start's record keeps, so it is the line that
-        // must not quote the configuration. Every other level stays as the
-        // plugin said it: a served row clears it already.
-        const said = alert.level === 'error' ? withoutMarkedSecrets(alert.text, spec, schema) : alert.text;
+        // Every level is cleared, not only the error the start's record keeps:
+        // a warning lands in the log and on `ahpd doctor`'s screen, and the
+        // cost of clearing it is the same.
+        const said = withoutMarkedSecrets(alert.text, spec, schema);
         if (!answered.has(id)) raised.push(alert.text);
         addAlert(id, said === alert.text ? alert : { ...alert, text: said });
       },

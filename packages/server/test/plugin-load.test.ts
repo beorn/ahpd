@@ -90,6 +90,23 @@ describe('loadPlugins', () => {
     }
   });
 
+  it('keeps a credential out of a warning too, which a log and doctor still show', async () => {
+    // A warning is not what the start's record keeps, but it is what the log
+    // and `ahpd doctor`'s screen carry, so a marked value is taken out of it
+    // exactly as it is out of an error.
+    const { loaded, alerts } = await load([{
+      source: './fixtures/plugin-warns-secret',
+      options: { apiKey: 'sk-live-3', token: 'tk-live-4', region: 'eu' },
+    }]);
+
+    expect(loaded.map((one) => one.name)).toEqual(['warns-secret']);
+    const said = JSON.stringify(alerts);
+    expect(said).not.toContain('sk-live-3');
+    expect(said).not.toContain('tk-live-4');
+    expect(said).toContain('in eu');
+    expect(alerts['warns-secret']?.map((one) => one.level)).toEqual(['warning']);
+  });
+
   it('carries what a plugin said it skipped, beside the ones it found', async () => {
     const { loaded, problems } = await load(['./fixtures/plugin-skips/index.ts', './fixtures/plugin-throws/index.ts']);
 
