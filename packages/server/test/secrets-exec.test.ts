@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { EXIT_NO_IDENTITY, EXIT_NO_VALUE, EXIT_USAGE, readExecLine, secretsExec, withResidentIdentity } from '../src/commands/secrets.js';
+import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_USAGE, readExecLine, secretsExec, withResidentIdentity } from '../src/commands/secrets.js';
+import { stopProgramGroup } from '../src/commands/secrets.js';
 
 /*
  * #38277 slice 2: the secrets wrapper process-compose starts a program
@@ -39,6 +40,9 @@ beforeEach(() => {
 });
 afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
+/** A group id no process is in, so a test that does not care about groups cannot stop the runner's. */
+const EMPTY_GROUP = 1_000_000_000;
+
 const options = (extra: Record<string, unknown> = {}) => ({
   vaultFile: vault,
   machine: 'test-machine',
@@ -49,6 +53,9 @@ const options = (extra: Record<string, unknown> = {}) => ({
     return spawn(file, args, opts);
   }) as typeof spawn,
   forward: [],
+  // An in-process test leads no process group, and must never stop the runner's. The production default reads the
+  // wrapper's own group; here it names a group no process belongs to.
+  ownGroup: () => ({ pgid: EMPTY_GROUP, leads: true }),
   ...extra,
 });
 
@@ -369,4 +376,178 @@ it('refuses --set on an identity name, a duplicate, and a value with a space', (
     .toBe('web: --env names TRIBE_SOCKET twice');
   expect(readExecLine(['web', '--set', 'TRIBE_SOCKET=/a b', '--', 'run']))
     .toBe('web: --set TRIBE_SOCKET holds a space or a quote, which this line cannot carry');
+});
+
+/*
+ * #39355: a restart is this wrapper ending and another one starting, and the new start mints a child identity of its
+ * own. Measured on ahpd-codex-trial-services, a `yrd-hightea` tree outlived many restarts of its program: the wrapper
+ * signalled the shell it started and nothing under it, so the survivors kept presenting a dead sid@gen. The wrapper is
+ * the group process-compose assigned, so its group is the program's group: a stop reaches the WHOLE group, and nothing
+ * this start began is still running when the wrapper exits.
+ */
+
+/** A program that starts work of its own and stays up, like the real yrd runner. */
+const TREE = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+fs.writeFileSync(process.argv[2], JSON.stringify({ self: process.pid, grand: grand.pid, pgrp }));
+setInterval(() => {}, 1000);
+`;
+/** A program whose own command dies at once, leaving the work it started behind (the on_failure respawn shape). */
+const CRASHING_TREE = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const grand = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+grand.unref();
+const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+fs.writeFileSync(process.argv[2], JSON.stringify({ self: process.pid, grand: grand.pid, pgrp }));
+process.exit(7);
+`;
+
+interface TreePids { readonly self: number; readonly grand: number; readonly pgrp: number }
+
+/** The pids of a process group that are still running, read straight from /proc: an independent witness. */
+const groupRunning = (pgrp: number): number[] => {
+  const running: number[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/u.test(entry)) continue;
+    let stat: string;
+    try { stat = readFileSync(`/proc/${entry}/stat`, 'utf8'); } catch { continue; }
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (Number(fields[2]) !== pgrp || fields[0] === 'Z') continue;
+    running.push(Number(entry));
+  }
+  return running;
+};
+
+/** Every RUNNING process whose environment carries `needle`: the pid-tree walk, by identity rather than by guess. */
+const holdersOf = (needle: string): number[] => {
+  const holders: number[] = [];
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/u.test(entry)) continue;
+    let environ: string;
+    try { environ = readFileSync(`/proc/${entry}/environ`, 'utf8'); } catch { continue; }
+    if (!environ.includes(needle)) continue;
+    let stat: string;
+    try { stat = readFileSync(`/proc/${entry}/stat`, 'utf8'); } catch { continue; }
+    if (stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0] === 'Z') continue;
+    holders.push(Number(entry));
+  }
+  return holders;
+};
+
+const waitFor = async (what: () => boolean, budgetMs = 5_000): Promise<void> => {
+  const deadline = Date.now() + budgetMs;
+  while (!what()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for the program');
+    await new Promise((done) => { setTimeout(done, 25); });
+  }
+};
+
+/**
+ * A start whose program tree leads a group of its own. Production's wrapper IS the group leader, so the stop and the
+ * spawn naming the same pid is the same shape; an in-process test cannot join a group, so its spawn makes the tree the
+ * leader and `ownGroup` names it.
+ */
+const treeStart = (extra: Record<string, unknown> = {}) => {
+  const seen: { group?: number } = {};
+  return {
+    seen,
+    options: options({
+      spawn: ((file: string, args: readonly string[], opts: object) => {
+        const child = spawn(file, args, { ...(opts as Record<string, unknown>), detached: true });
+        if (child.pid !== undefined) seen.group = child.pid;
+        return child;
+      }) as typeof spawn,
+      // Before the spawn there is no group yet; the check only needs to know this start leads one.
+      ownGroup: () => ({ pgid: seen.group ?? EMPTY_GROUP, leads: true }),
+      ...extra,
+    }),
+  };
+};
+
+it('stops the program\'s whole group when a restart signals the wrapper, not just the shell', async () => {
+  writeFileSync(join(dir, 'tree.cjs'), TREE);
+  const start = treeStart({ forward: ['SIGTERM'], stopGraceMs: 500 });
+  const before = new Set(process.listeners('SIGTERM'));
+  const running = secretsExec(['tree', '--', `node ${join(dir, 'tree.cjs')} ${join(dir, 'tree.json')}`], start.options);
+  await waitFor(() => existsSync(join(dir, 'tree.json')));
+  const tree = JSON.parse(readFileSync(join(dir, 'tree.json'), 'utf8')) as TreePids;
+  expect(tree.pgrp).toBe(start.seen.group);
+  expect(groupRunning(tree.pgrp)).toContain(tree.grand);
+  // The kernel is what delivers this in a restart; the handler invoked here is the one it would run.
+  const added = process.listeners('SIGTERM').filter((one) => !before.has(one));
+  expect(added).toHaveLength(1);
+  (added[0] as (signal: NodeJS.Signals) => void)('SIGTERM');
+  expect(await running).toEqual({ signal: 'SIGTERM' });
+  // Not just the shell: the work the program started is gone with it.
+  await waitFor(() => groupRunning(tree.pgrp).length === 0);
+  expect(groupRunning(tree.pgrp)).toEqual([]);
+});
+
+it('stops the work a crashed program left behind before it answers, so no orphan runs under a dead child token', async () => {
+  writeFileSync(join(dir, 'crash.cjs'), CRASHING_TREE);
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  const start = treeStart({
+    stopGraceMs: 500,
+    mintChild: async () => ({ actor: 'yrd', kind: 'service' as const, tokenFile }),
+  });
+  const end = await secretsExec(['yrd', '--child', 'yrd', '--', `node ${join(dir, 'crash.cjs')} ${join(dir, 'crash.json')}`], start.options);
+  expect(end).toEqual({ code: 7 });
+  const tree = JSON.parse(readFileSync(join(dir, 'crash.json'), 'utf8')) as TreePids;
+  expect(tree.self).not.toBe(tree.grand);
+  await waitFor(() => groupRunning(tree.pgrp).length === 0);
+  expect(groupRunning(tree.pgrp)).toEqual([]);
+  // The token this start minted was inherited by that tree; nothing live may still carry it.
+  expect(holdersOf(tokenFile)).toEqual([]);
+});
+
+it('refuses a --child start from a wrapper that leads no process group, rather than leave a restart unable to stop it', async () => {
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  const end = await secretsExec(['yrd', '--child', 'yrd', '--', `node -e 0`], options({
+    ownGroup: () => ({ pgid: process.pid + 1, leads: false }),
+    mintChild: async () => ({ actor: 'yrd', kind: 'service' as const, tokenFile }),
+  }));
+  expect(end).toEqual({ code: EXIT_NO_PROGRAM_GROUP });
+  expect(said).toEqual([expect.stringContaining('leads no process group')]);
+  expect(said[0]).toEqual(expect.stringContaining('nothing was started'));
+  expect(spawned).toEqual([]);
+});
+
+it('stops a group that outlives the grace by SIGKILL, and a group process-compose kills outright loses nothing', async () => {
+  // A group that ignores SIGTERM: the only honest answer is the escalation, and it must reach the whole group.
+  const ready = join(dir, 'ready');
+  const stubborn = spawn('/bin/sh', ['-c', `trap '' TERM; sleep 300 & echo ok > ${ready}; wait`], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  expect(stubborn.pid).toBeDefined();
+  try {
+    await waitFor(() => existsSync(ready));
+    const receipt = await stopProgramGroup(stubborn.pid!, { graceMs: 150, settleMs: 2_000, pollMs: 25 });
+    expect(receipt).toEqual({ stopped: true, escalated: true });
+    await waitFor(() => groupRunning(stubborn.pid!).length === 0);
+    expect(groupRunning(stubborn.pid!)).toEqual([]);
+  } finally {
+    try { process.kill(-stubborn.pid!, 'SIGKILL'); } catch { /* already gone */ }
+  }
+
+  // process-compose's own escalation: SIGKILL to the wrapper's group reaches the program, because the program is in it.
+  const ready2 = join(dir, 'ready2');
+  const compose = spawn('/bin/sh', ['-c', `sleep 300 & echo ok > ${ready2}; wait`], { detached: true, stdio: 'ignore' });
+  try {
+    await waitFor(() => existsSync(ready2));
+    expect(groupRunning(compose.pid!).length).toBeGreaterThan(1);
+    process.kill(-compose.pid!, 'SIGKILL');
+    await waitFor(() => groupRunning(compose.pid!).length === 0);
+    expect(groupRunning(compose.pid!)).toEqual([]);
+  } finally {
+    try { process.kill(-compose.pid!, 'SIGKILL'); } catch { /* already gone */ }
+  }
 });
