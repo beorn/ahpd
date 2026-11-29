@@ -23,6 +23,9 @@ let pids: Map<string, number>;
 let next: Map<string, number>;
 /** names whose restart route answers 500 (#39588). */
 let refuse: Set<string>;
+/** names whose restart route never answers; the restart still happens unless also in hangNoSwap (#39588). */
+let hang: Set<string>;
+let hangNoSwap: Set<string>;
 
 const LOCAL_ONLY = { principal: 'local:bjorn', remote: false };
 const changeLog = (): Array<Record<string, unknown>> =>
@@ -49,6 +52,8 @@ beforeEach(async () => {
   ].join('\n'));
   seen = [];
   refuse = new Set();
+  hang = new Set();
+  hangNoSwap = new Set();
   pids = new Map([['web', 111], ['api', 222]]);
   next = new Map([['web', 333], ['api', 444]]);
   server = createServer((req, res) => {
@@ -56,6 +61,14 @@ beforeEach(async () => {
     const restart = /^\/process\/restart\/(.+)$/u.exec(req.url ?? '');
     if (req.method === 'POST' && restart !== null) {
       const name = decodeURIComponent(restart[1]!);
+      if (hang.has(name)) {
+        // process-compose answers only after the old process stops; a slow stop outlasts the socket timeout.
+        if (!hangNoSwap.has(name)) {
+          const after = next.get(name);
+          if (after !== undefined) pids.set(name, after);
+        }
+        return;
+      }
       if (refuse.has(name)) {
         res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: `refused ${name}` }));
         return;
@@ -82,6 +95,7 @@ beforeEach(async () => {
   };
 });
 afterEach(async () => {
+  server.closeAllConnections();
   await new Promise<void>((done) => server.close(() => done()));
   clearFolder(dir);
 });
@@ -141,5 +155,48 @@ describe('a refused landing restart (#39588)', () => {
     // api restarted once, in the pass that refused web; the retry never touches it again.
     expect(seen.filter((one) => one === 'POST /process/restart/api')).toHaveLength(1);
     expect(seen.filter((one) => one === 'POST /process/restart/web')).toHaveLength(2);
+  });
+});
+
+/*
+ * #39588, second half: on 2026-11-29 15:33-15:39 the fixed check still restarted yrd-hightea and telegram every tick
+ * with no change-log row. process-compose answers a restart only after the old process stops, so the call timed out,
+ * threw out of the pass, and nothing was saved, though the restart had happened.
+ */
+describe('a restart call that times out (#39588)', () => {
+  const promote = (): void => {
+    rmSync(join(dir, 'landing-web'));
+    symlinkSync(join(dir, 'releases', 'b'), join(dir, 'landing-web'));
+  };
+
+  it('counts the restart as done when the new pid appears, and does not repeat it', async () => {
+    const slow: ComposeMachine = { ...machine, backend: { ...machine.backend, pc: { ...machine.backend.pc, timeoutMs: 200 } } } as ComposeMachine;
+    const first = await checkLandings(slow, LOCAL_ONLY, { pidTimeoutMs: 300 });
+    if (!first.ok) throw new Error(first.message);
+    promote();
+    hang.add('web');
+    const answer = await checkLandings(slow, LOCAL_ONLY, { pidTimeoutMs: 300 });
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.restarted).toHaveLength(1);
+    expect(answer.restarted[0]).toMatchObject({ name: 'web', oldPid: 111, newPid: 333 });
+    expect(answer.restarted[0]!.callFailed).toContain('no answer within 200 ms');
+    const again = await checkLandings(slow, LOCAL_ONLY, { pidTimeoutMs: 300 });
+    if (!again.ok) throw new Error(again.message);
+    expect(again.restarted).toHaveLength(0);
+    expect(seen.filter((one) => one === 'POST /process/restart/web')).toHaveLength(1);
+  });
+
+  it('is a named refusal when the call times out and no new pid appears', async () => {
+    const slow: ComposeMachine = { ...machine, backend: { ...machine.backend, pc: { ...machine.backend.pc, timeoutMs: 200 } } } as ComposeMachine;
+    const first = await checkLandings(slow, LOCAL_ONLY, { pidTimeoutMs: 300 });
+    if (!first.ok) throw new Error(first.message);
+    promote();
+    hang.add('web');
+    hangNoSwap.add('web');
+    const answer = await checkLandings(slow, LOCAL_ONLY, { pidTimeoutMs: 300 });
+    expect(answer.ok).toBe(false);
+    if (answer.ok) throw new Error('expected a refusal');
+    expect(answer.message).toContain('web: ');
+    expect(answer.message).toContain('no answer within 200 ms');
   });
 });
