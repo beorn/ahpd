@@ -11,7 +11,9 @@ import type { Bag } from '../src/types/common.js';
  * called it an hour later. The drain now runs after a cancel the person did
  * not ask for, and still starts nothing after one they did: agent-acp stamps
  * `reason: 'interrupted'` for a stop and `reason: 'cancelled'` for every other
- * cancel.
+ * cancel. Only a named `cancelled` drains; a cancel that carries no reason is
+ * treated as a stop, since starting a turn the person stopped is the worse
+ * failure (@cto's review of PR #140).
  */
 function fixture() {
   const state: Bag = {
@@ -57,12 +59,12 @@ it('a cancelled turn that was not a stop starts the queued head', async () => {
   expect(start?.queuedMessageId).toBe('q1');
 });
 
-it('a cancelled turn with no reason said starts the queued head too', async () => {
+it('a cancelled turn with no reason starts nothing, because unknown is a stop', async () => {
   const { state, drain, started } = fixture();
   state.activeTurn = undefined;
   drain.turnEnded('chat-1', { type: 'chat/turnCancelled', turnId: 't1', duration: 5 });
   await settle();
-  expect(started).toHaveLength(1);
+  expect(started).toHaveLength(0);
 });
 
 it("a person's stop still starts nothing", async () => {
