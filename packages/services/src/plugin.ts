@@ -460,7 +460,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
         host.alert({ level: 'warning', text: `${one.name} is at ${(one.bytes / 1024 ** 3).toFixed(2)} GiB, over its ${(one.alarmBytes / 1024 ** 3).toFixed(2)} GiB alarm`, ref: `${DRIFT_REF}memory:${one.name}` });
       }
       for (const one of answer.killed) {
-        host.alert({ level: 'error', text: `${one.name} passed its ${(one.killBytes / 1024 ** 3).toFixed(2)} GiB kill value at ${(one.bytes / 1024 ** 3).toFixed(2)} GiB and was stopped`, ref: `${DRIFT_REF}memory:${one.name}` });
+        host.alert({ level: 'error', text: `${one.name} passed its ${(one.killBytes / 1024 ** 3).toFixed(2)} GiB kill value at ${(one.bytes / 1024 ** 3).toFixed(2)} GiB and was restarted${one.pidAfter === undefined ? ' (restart not confirmed: see the change log)' : ` (pid ${one.pidBefore ?? '?'} -> ${one.pidAfter})`}`, ref: `${DRIFT_REF}memory:${one.name}` });
       }
       if (answer.alarmed.length > 0 || answer.killed.length > 0) publish();
     }

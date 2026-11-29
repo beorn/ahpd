@@ -7,8 +7,11 @@ import { checkMemory, type ComposeMachine } from '../src/compose.js';
 
 /*
  * #39156 acceptance C, the memory half: a per-run cap with an alarm value and a kill value (host-backup: 3G/4G).
- * The fake process-compose answers a `mem` per process, so the test moves a service over the alarm, then over the
- * kill, and reads what the driver did — an alert is not enough, the kill must stop the process once.
+ * The fake process-compose answers a `mem` and a `pid` per process, so the test moves a service over the alarm, then
+ * over the kill, and reads what the driver did — an alert is not enough, the kill must restart the process once.
+ * #39511: the kill is a restart, never a stop. process-compose 1.124.0 does not restart a process stopped through its
+ * API, even under `restart: always` (measured: PATCH /process/stop left it Completed with 0 restarts), so a stop turned a
+ * runaway into a silent outage after one alert.
  */
 
 let dir: string;
@@ -18,6 +21,8 @@ let server: Server;
 let machine: ComposeMachine;
 let seen: string[];
 let mem: Map<string, number>;
+let pid: Map<string, number>;
+let restartStatus: number;
 
 const LOCAL_ONLY = { principal: 'local:bjorn', remote: false };
 const changeLog = (): Array<Record<string, unknown>> =>
@@ -41,11 +46,24 @@ beforeEach(async () => {
   ].join('\n'));
   seen = [];
   mem = new Map([['backup', 1024 * 1024], ['api', 16 * 1024 * 1024 * 1024]]);
+  pid = new Map([['backup', 100], ['api', 200]]);
+  restartStatus = 200;
   server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
     if (req.method === 'GET' && req.url === '/processes') {
-      const data = [...mem].map(([name, m]) => ({ name, pid: 100, mem: m, status: 'Running' }));
+      const data = [...mem].map(([name, m]) => ({ name, pid: pid.get(name), mem: m, status: 'Running' }));
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data }));
+      return;
+    }
+    const restart = /^\/process\/restart\/(.+)$/.exec(req.method === 'POST' ? req.url ?? '' : '');
+    if (restart !== null && restartStatus === 200) {
+      // process-compose answers once the new process runs: a fresh pid, and memory back to its start.
+      const name = decodeURIComponent(restart[1]!);
+      pid.set(name, (pid.get(name) ?? 0) + 1);
+      mem.set(name, 1024 * 1024);
+    }
+    if (restart !== null && restartStatus !== 200) {
+      res.writeHead(restartStatus, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'process is not running' }));
       return;
     }
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ name: 'ok' }));
@@ -84,17 +102,44 @@ describe('a per-run memory cap (#39156 C)', () => {
     expect(seen.filter((one) => one.startsWith('PATCH /process/stop/'))).toHaveLength(0);
   });
 
-  it('stops the process once above the kill value and records it', async () => {
+  it('restarts the process once above the kill value, never stops it, and records both pids', async () => {
     mem.set('backup', 4.5 * 1024 ** 3);
     const answer = await checkMemory(machine, LOCAL_ONLY);
     if (!answer.ok) throw new Error(answer.message);
-    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3 }]);
-    expect(seen.filter((one) => one === 'PATCH /process/stop/backup')).toHaveLength(1);
+    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100, pidAfter: 101 }]);
+    expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(1);
+    expect(seen.filter((one) => one.startsWith('PATCH /process/stop/'))).toHaveLength(0);
     const line = changeLog().find((one) => one.op === 'memory-kill');
-    expect(line).toMatchObject({ name: 'backup', memory: { killBytes: 4 * 1024 ** 3 } });
+    expect(line).toMatchObject({ name: 'backup', memory: { killBytes: 4 * 1024 ** 3, pidBefore: 100, pidAfter: 101 } });
+    expect(line).not.toHaveProperty('refused');
+  });
+
+  it('kills again in a new episode after the restarted process came back under its alarm', async () => {
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const first = await checkMemory(machine, LOCAL_ONLY);
+    if (!first.ok) throw new Error(first.message);
+    expect(first.killed).toHaveLength(1);
+    const calm = await checkMemory(machine, LOCAL_ONLY);
+    if (!calm.ok) throw new Error(calm.message);
+    expect(calm.killed).toHaveLength(0);
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const second = await checkMemory(machine, LOCAL_ONLY);
+    if (!second.ok) throw new Error(second.message);
+    expect(second.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 101, pidAfter: 102 }]);
+    expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(2);
+  });
+
+  it('records a refused restart loudly and does not repeat it while the process stays over its kill value', async () => {
+    restartStatus = 400;
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100 }]);
+    const line = changeLog().find((one) => one.op === 'memory-kill');
+    expect(line).toMatchObject({ name: 'backup', refused: { code: 'PC_REFUSED' } });
     const again = await checkMemory(machine, LOCAL_ONLY);
     if (!again.ok) throw new Error(again.message);
     expect(again.killed).toHaveLength(0);
-    expect(seen.filter((one) => one === 'PATCH /process/stop/backup')).toHaveLength(1);
+    expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(1);
   });
 });

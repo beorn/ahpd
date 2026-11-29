@@ -690,6 +690,10 @@ export interface MemoryKill {
   readonly name: string;
   readonly bytes: number;
   readonly killBytes: number;
+  /** The process the kill restarted, as process-compose last reported it (#39511). */
+  readonly pidBefore?: number;
+  /** The process process-compose runs after the restart; absent when the restart was refused or no new pid was read. */
+  readonly pidAfter?: number;
 }
 
 /** What one memory check found. */
@@ -726,7 +730,12 @@ const memoryStateFile = (machine: Machine): string => join(machine.configDir, 'm
  * #39156 acceptance C, the memory half: a per-run cap with an alarm value and a kill value, as host-backup needs
  * (alarm 3G, kill 4G). process-compose reports each process's `mem` and enforces nothing, so the driver reads it:
  * at or above the alarm it records one alert until the process drops back under it, and at or above the kill it
- * stops the process once and records the kill. A service with no `x-hh-memory` is never looked at.
+ * restarts the process once and records the kill with the pid before and after. A service with no `x-hh-memory` is
+ * never looked at.
+ *
+ * #39511: the kill is a restart (POST /process/restart), never a stop. process-compose does not restart a process
+ * stopped through its API, even under `restart: always`, so a stop left the service down for good after one alert.
+ * A refused restart is recorded with the refusal and not retried in the same episode: the alert is the loud half.
  */
 export async function checkMemory(machine: Machine, caller: Caller): Promise<Answer<MemoryReport>> {
   if (!isCompose(machine)) return unsupported('memory', machine);
@@ -739,8 +748,10 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
     const data = (answer.body as { data?: unknown } | undefined)?.data;
     if (!Array.isArray(data)) return refuse('DRIVER_FAILED', `memory: GET /processes answered without a list of named processes: ${JSON.stringify(answer.body)}`);
     const bytes = new Map<string, number>();
-    for (const one of data as Array<{ name?: unknown; mem?: unknown }>) {
+    const pids = new Map<string, number>();
+    for (const one of data as Array<{ name?: unknown; mem?: unknown; pid?: unknown }>) {
       if (typeof one?.name === 'string' && typeof one.mem === 'number') bytes.set(one.name, one.mem);
+      if (typeof one?.name === 'string' && typeof one.pid === 'number') pids.set(one.name, one.pid);
     }
     let state: Record<string, string>;
     try {
@@ -757,15 +768,21 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
       if (mem === undefined) continue;
       if (mem >= cap.killBytes) {
         if (state[name] === 'kill') continue;
-        const stopRoute = ROUTES.stop(name);
-        const stopped = await pcRequest(machine.backend.pc, stopRoute[0], stopRoute[1]);
-        const report: MemoryKill = { name, bytes: mem, killBytes: cap.killBytes };
+        const restartRoute = ROUTES.restart(name);
+        const restarted = await pcRequest(machine.backend.pc, restartRoute[0], restartRoute[1]);
+        const pidBefore = pids.get(name);
+        const pidAfter = restarted.status === 200 ? await pidOf(machine, name) : undefined;
+        const report: MemoryKill = {
+          name, bytes: mem, killBytes: cap.killBytes,
+          ...(pidBefore === undefined ? {} : { pidBefore }),
+          ...(pidAfter === undefined ? {} : { pidAfter }),
+        };
         state[name] = 'kill';
         killed.push(report);
         writeLog(machine.changeLog, {
           principal: caller.principal, op: 'memory-kill', name, before: null, after: null,
           fileHashBefore: null, fileHashAfter: null, memory: report,
-          ...(stopped.status === 200 ? {} : { refused: { code: 'PC_REFUSED' as const, message: `stop ${name}: ${pcFailure(stopped)}` } }),
+          ...(restarted.status === 200 ? {} : { refused: { code: 'PC_REFUSED' as const, message: `restart ${name}: ${pcFailure(restarted)}` } }),
         });
         continue;
       }
@@ -788,6 +805,17 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
   catch (error) {
     return failed(error);
   }
+}
+
+/** The pid process-compose reports for one process now, or undefined when it cannot be read (#39511). */
+async function pidOf(machine: ComposeMachine, name: string): Promise<number | undefined> {
+  const [method, path] = ROUTES.processes();
+  const answer = await pcRequest(machine.backend.pc, method, path);
+  if (answer.status !== 200) return undefined;
+  const data = (answer.body as { data?: unknown } | undefined)?.data;
+  if (!Array.isArray(data)) return undefined;
+  const found = (data as Array<{ name?: unknown; pid?: unknown }>).find((one) => one?.name === name);
+  return typeof found?.pid === 'number' ? found.pid : undefined;
 }
 
 /** A slot a scheduled service missed while the driver was not watching, and the run that answered it. */
