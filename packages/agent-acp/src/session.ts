@@ -575,7 +575,11 @@ export function acpSession(
         const id = ctx.active?.id;
         const pending = ctx.managedServerTokens.get(named);
         const held = typeof id === 'string' ? pending?.get(id) : undefined;
-        if (held === undefined || held.expiresAt > Date.now()) return true;
+        if (held === undefined) return true;
+        if (held.expiresAt > Date.now()) {
+          ctx.options.log?.(`The running turn's bearer for ${named} stays until the turn ends or the bearer expires`, 'warn');
+          return true;
+        }
         pending?.delete(String(id));
       }
       else if (!ctx.serverTokens.delete(named)) return false;
