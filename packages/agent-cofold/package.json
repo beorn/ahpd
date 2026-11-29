@@ -2,6 +2,7 @@
   "name": "@ahpd/agent-cofold",
   "version": "0.16.0-rc.2",
   "type": "module",
+  "os": ["linux", "darwin"],
   "description": "Cofold agent runtime integration. A generic agent for OpenAI-compatible models, as an ahpd plugin or directly with @ahpd/sdk.",
   "keywords": [
     "ahp",
@@ -53,7 +54,8 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22"
+    "bun": ">=1.3.13",
+    "node": ">=24"
   },
   "scripts": {
     "prepack": "tsc -p .",

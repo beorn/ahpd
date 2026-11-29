@@ -67,8 +67,12 @@ it('lists its options and a record\'s fields by purpose', async () => {
     'page',
     'env',
     'cwd',
+    // This fork's ACP custody fields, beside the process they configure.
+    'sessionIdEnv',
+    'spawnGuard',
     'authenticate',
     'honoursTrust',
+    'mcpServers',
     'machine',
     'portFailures',
     'cutTurns',

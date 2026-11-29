@@ -4,8 +4,6 @@ import { endedParts, partsOf, titleFrom } from '@ahpd/sdk';
 import type { AcpConnection, AcpTurn } from '../types.js';
 import { bag, messageOf, UNTITLED } from './common.js';
 import type { SessionContext } from './context.js';
-import { OPENING_QUIET_MS, OWN_TURN_QUIET_MS, PROMPT_QUIET_MS, STOP_GRACE_MS, StopGraceEnded, TOOL_QUIET_MS, silence, watched } from './quiet.js';
-import type { Look } from './quiet.js';
 
 /**
  * What each stop reason that is not an answer says, by name: the model ran out
@@ -39,54 +37,62 @@ export interface Turn {
     ending: 'complete' | 'cancelled' | 'error',
     failure?: { errorType: string; message: string },
   ): void;
+  /** A turn the server started itself, as its mark says: opened, or ended. */
   /**
-   * Open a turn of the agent's own, for an update that arrived while no turn
-   * runs, and answer its mapping.
+   * Said for each update a turn the server started itself marks; `replay`
+   * says that update again. True when the update is held, to be said once the
+   * turn running here ends, and so must not be mapped now.
    */
-  openOwnTurn(): AcpTurn;
-  /** End the turn of the agent's own that runs, if one does, and say whether one did. */
-  endOwnTurn(ending: 'complete' | 'cancelled'): boolean;
+  agentTurn(mark: AgentTurnMark, replay?: () => void): boolean;
 }
+
+/**
+ * The `_meta` key a server marks the updates of a turn it started itself with,
+ * a turn no prompt asked for: a scheduled wakeup, a notification, words typed
+ * into the agent's own terminal. ACP has no message for such a turn, so
+ * without the mark its updates arrive outside every turn and are not shown.
+ */
+export const AGENT_TURN_META = 'ahpd/agentTurn';
+
+/** What the mark says: which turn, and whether it starts, goes on or ends, with how it ended. */
+export interface AgentTurnMark {
+  turnId: string;
+  phase: 'start' | 'update' | 'end';
+  /** How it ended: `complete`, or a reason it did not, such as `abandoned`. */
+  reason?: string;
+}
+
+/** The mark an update carries, or nothing when it carries none or one this bridge cannot read. */
+/** At most one log line a minute for updates no client can be shown: the first, then the running count. */
+export const NOT_SHOWN_LOG_MS = 60_000;
+
+/**
+ * Something the server said that no client can be shown, counted and logged
+ * rather than lost without a word: the first one at once, then at most once
+ * a minute with the running count, and the session's tally at its close.
+ */
+export const notShown = (ctx: SessionContext, what: string): void => {
+  ctx.outsideTurn += 1;
+  const now = Date.now();
+  if (ctx.outsideTurnWarnedAt !== undefined && now - ctx.outsideTurnWarnedAt < NOT_SHOWN_LOG_MS) return;
+  ctx.outsideTurnWarnedAt = now;
+  ctx.options.log?.(
+    `${ctx.provider}: ${what} was not shown (${String(ctx.outsideTurn)} so far outside every turn; more are counted and logged at most once a minute)`,
+    'warn',
+  );
+};
+
+export const agentTurnOf = (update: { _meta?: { [key: string]: unknown } | null }): AgentTurnMark | undefined => {
+  const mark = update._meta?.[AGENT_TURN_META];
+  if (typeof mark !== 'object' || mark === null) return undefined;
+  const { turnId, phase, reason } = mark as Record<string, unknown>;
+  if (typeof turnId !== 'string' || turnId === '') return undefined;
+  if (phase !== 'start' && phase !== 'update' && phase !== 'end') return undefined;
+  return { turnId, phase, ...(typeof reason === 'string' && reason !== '' ? { reason } : {}) };
+};
 
 export function createTurn(ctx: SessionContext): Turn {
   const { emit, start, inside, turns } = ctx;
-
-  /**
-   * The silence bound on a prompt sent at `sentAt`.
-   *
-   * Until the server says anything, a prompt has the opening's bound: no
-   * output by then is a turn that never started. After it, the prompt's
-   * longer bound. While one of its tool calls is open, the tool's bound, and
-   * the call is what the reason names. A person the server waits on holds it.
-   */
-  const promptLook = (connection: AcpConnection, sentAt: number) => silence(connection, sentAt, () => {
-    const open = [...(ctx.mapping?.calls.values() ?? [])].find((call) => call.status !== 'completed' && call.status !== 'failed');
-    if (open !== undefined) return { ms: ctx.options.toolQuietMs ?? TOOL_QUIET_MS, what: `${ctx.provider}: the tool call "${open.displayName}"` };
-    return connection.heardAt() > sentAt
-      ? { ms: ctx.options.promptQuietMs ?? PROMPT_QUIET_MS, what: `${ctx.provider}: the prompt` }
-      : { ms: ctx.options.openingQuietMs ?? OPENING_QUIET_MS, what: `${ctx.provider}: the prompt` };
-  }, () => ctx.permissions.size > 0 || ctx.elicitations.size > 0);
-
-  /**
-   * A prompt's look, with the stop's grace on top.
-   *
-   * ACP ends a stopped turn with the server's answer to the prompt, and a
-   * server that never answers leaves it open. Once a person stops the turn,
-   * the server has `stopGraceMs` to answer, and the turn then ends here as
-   * cancelled. Looked at at least every second, so a stop is seen soon.
-   */
-  const stoppable = (inner: () => Look): (() => Look) => {
-    let stoppedAt: number | undefined;
-    return () => {
-      if (ctx.cancelRequested) {
-        stoppedAt ??= Date.now();
-        const left = stoppedAt + (ctx.options.stopGraceMs ?? STOP_GRACE_MS) - Date.now();
-        return left <= 0 ? { fail: new StopGraceEnded(`${ctx.provider}: the server did not answer the stop`) } : { again: Math.min(left, 1_000) };
-      }
-      const said = inner();
-      return 'fail' in said ? said : { again: Math.min(said.again, 1_000) };
-    };
-  };
 
   /**
    * The first message titles a session nobody has named, and replaces a title
@@ -118,6 +124,8 @@ export function createTurn(ctx: SessionContext): Turn {
    */
   const startTurn = (turnId: string, text: string, from: MessageFrom | undefined, attachments: MessageAttachment[] | undefined): void => {
     const attached = attachments !== undefined && attachments.length > 0 ? { attachments } : {};
+    // #38705: taken, not begun. The server can still fail, or never come up at all.
+    ctx.promptBegun = false;
     ctx.active = {
       id: turnId,
       startedAt: new Date().toISOString(),
@@ -143,16 +151,100 @@ export function createTurn(ctx: SessionContext): Turn {
     };
   };
 
+  /** Remember a turn of the server's own this bridge ended, the latest 64, so what comes late for it is expected. */
+  const endedHere = (turnId: string): void => {
+    ctx.endedAgentTurns.delete(turnId);
+    ctx.endedAgentTurns.add(turnId);
+    if (ctx.endedAgentTurns.size > 64) ctx.endedAgentTurns.delete(ctx.endedAgentTurns.values().next().value as string);
+  };
+
   /**
-   * The mapping of one turn, which an update reads what it belongs to from.
-   *
-   * The turn's parts are its own, shared with the session's snapshot. The cost
-   * baseline is the session's as of now, so a turn counts from what the
-   * session had spent before it and not from zero.
+   * Open the first turn held while a turn the host sent was ending, with what
+   * it said; true when one opened and is still running, whose end opens the
+   * next. A held turn the server started another after, without its own end,
+   * was taken over by it and ends so. None opens behind a prompt a client has
+   * already handed, which every client now shows as the running turn, nor
+   * once the server has gone: what those said is counted, never lost without
+   * a word.
    */
-  const mappingFor = (turnId: string, parts: Bag[]): AcpTurn => ({
+  let replaying = false;
+  const openHeld = (): boolean => {
+    if (ctx.heldAgentTurns.length === 0) return false;
+    if (ctx.pendingTurns.length > 0 || ctx.live === undefined) {
+      // Said in one line, whatever the once-a-minute limit, and counted by
+      // every update dropped, as the session's tally counts them.
+      const dropped = ctx.heldAgentTurns.splice(0);
+      for (const held of dropped) {
+        endedHere(held.turnId);
+        ctx.outsideTurn += held.updates.length;
+      }
+      const why = ctx.live === undefined ? 'the server went away before' : 'a prompt took the place of before';
+      const named = dropped.map((held) => `${held.turnId} (${String(held.updates.length)} updates)`).join(', ');
+      ctx.options.log?.(
+        `${ctx.provider}: turns the server started itself that ${why} they opened were not shown: ${named} ` +
+          `(${String(ctx.outsideTurn)} so far outside every turn)`,
+        'warn',
+      );
+      return false;
+    }
+    const held = ctx.heldAgentTurns.shift() as { turnId: string; updates: (() => void)[]; ended: boolean };
+    replaying = true;
+    try { for (const said of held.updates) said(); }
+    finally { replaying = false; }
+    if (ctx.agentTurnId !== held.turnId) return ctx.active !== undefined;
+    if (!held.ended && ctx.heldAgentTurns.length > 0) {
+      endAgentTurn(held.turnId, 'superseded');
+      return true;
+    }
+    return true;
+  };
+
+  /**
+   * End a turn the server started itself the way its reason says: complete;
+   * superseded (a turn that took its place) and interrupted (the person stopped
+   * it) as cancelled; any other reason as
+   * an error of that type, abandoned among them.
+   */
+  const endAgentTurn = (turnId: string, reason: string): void => {
+    if (reason === 'complete') endTurn(turnId, 'complete');
+    else if (reason === 'superseded' || reason === 'interrupted') endTurn(turnId, 'cancelled');
+    else endTurn(turnId, 'error', { errorType: reason, message: `The agent's own turn ended without finishing: ${reason}` });
+  };
+
+  /**
+   * The first turn handed while another ran, once nothing runs: a session runs
+   * one prompt at a time, as the reference agent runs each send after the one
+   * before it.
+   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L1810-L1814
+   */
+  const sendNext = (): void => {
+    if (ctx.disposed) return;
+    // A prompt the host sent takes the place of a turn the server started
+    // itself, as the server says of its own turn when a prompt arrives; its
+    // ending runs this again.
+    if (ctx.agentTurnId !== undefined && ctx.pendingTurns.length > 0) {
+      endAgentTurn(ctx.agentTurnId, 'superseded');
+      return;
+    }
+    if (ctx.active !== undefined) return;
+    const next = ctx.pendingTurns.shift();
+    if (next === undefined) return;
+    ctx.cancelRequested = false;
+    ctx.error = undefined;
+    titled(next.text);
+    startTurn(next.turnId, next.text, next.from, next.attachments);
+    // What the host has to say on this turn, asked now that the turn exists.
+    const instructions = (next.options?.instructions?.() ?? []).filter((one) => one.trim() !== '');
+    void send(next.turnId, next.text, next.model, next.attachments, instructions, next.handed);
+  };
+
+  /**
+   * A turn's mapping: what its updates are mapped into and with, the same for
+   * a turn the host sent and one the server started itself.
+   */
+  const mappingFor = (turnId: string, turn: Bag): AcpTurn => ({
     turnId,
-    parts,
+    parts: turn.responseParts as Bag[],
     calls: new Map(),
     reach: {
       within: inside,
@@ -179,78 +271,6 @@ export function createTurn(ctx: SessionContext): Turn {
     ...(ctx.cumulative !== undefined ? { costAtStart: ctx.cumulative } : {}),
   });
 
-  /**
-   * The turn of the agent's own that runs, and the timer that ends it once
-   * the server has been quiet for `ownTurnQuietMs`.
-   */
-  let own: { turnId: string; timer?: ReturnType<typeof setTimeout> } | undefined;
-
-  /**
-   * Open a turn nobody opened, for work the agent started on its own: a run
-   * its schedule started, a notification it answers.
-   *
-   * The turn is the agent's, as agent-claude opens one a worker's chat ran
-   * with no prompt, and it is said started here because no client said it. It
-   * is held and recorded as a client's turn is. No prompt ends it, so it ends
-   * once the server has said nothing for `ownTurnQuietMs`, when a person
-   * stops it, or when a prompt starts. A person the server waits on holds it.
-   */
-  const openOwnTurn: Turn['openOwnTurn'] = () => {
-    const turnId = `turn-${Date.now()}`;
-    const from: MessageFrom = { origin: { kind: 'agent' } };
-    ctx.cancelRequested = false;
-    ctx.error = undefined;
-    startTurn(turnId, '', from, undefined);
-    const turn = ctx.active as Bag;
-    emit('chat', { type: 'chat/turnStarted', turnId, startedAt: turn.startedAt, message: turn.message });
-    const mapping = mappingFor(turnId, turn.responseParts as Bag[]);
-    ctx.mapping = mapping;
-    own = { turnId };
-    const held = own;
-    const connection = ctx.live;
-    if (connection !== undefined) {
-      const look = silence(connection, performance.now(), () => ({ ms: ctx.options.ownTurnQuietMs ?? OWN_TURN_QUIET_MS, what: `${ctx.provider}: the agent's own turn` }), () => ctx.permissions.size > 0 || ctx.elicitations.size > 0);
-      const check = (): void => {
-        if (own !== held) return;
-        const said = look();
-        if ('fail' in said) {
-          // The parts the host was still keeping are the turn's, said before it ends.
-          void ctx.keeping.then(() => { if (own === held) endTurn(turnId, 'complete'); });
-          return;
-        }
-        held.timer = setTimeout(check, Math.max(said.again, 25));
-        held.timer.unref?.();
-      };
-      check();
-    }
-    return mapping;
-  };
-
-  const endOwnTurn: Turn['endOwnTurn'] = (ending) => {
-    if (own === undefined) return false;
-    endTurn(own.turnId, ending);
-    return true;
-  };
-
-  /**
-   * The first turn handed while another ran, once nothing runs: a session runs
-   * one prompt at a time, as the reference agent runs each send after the one
-   * before it.
-   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L1810-L1814
-   */
-  const sendNext = (): void => {
-    if (ctx.disposed || ctx.active !== undefined) return;
-    const next = ctx.pendingTurns.shift();
-    if (next === undefined) return;
-    ctx.cancelRequested = false;
-    ctx.error = undefined;
-    titled(next.text);
-    startTurn(next.turnId, next.text, next.from, next.attachments);
-    // What the host has to say on this turn, asked now that the turn exists.
-    const instructions = (next.options?.instructions?.() ?? []).filter((one) => one.trim() !== '');
-    void send(next.turnId, next.text, next.model, next.attachments, instructions, next.handed);
-  };
-
   /*
    * A turn handed while the server runs another takes its place in every
    * client's state, so the one it replaced runs on and ends in no history; a
@@ -258,13 +278,6 @@ export function createTurn(ctx: SessionContext): Turn {
    */
   const sendMessage: Turn['sendMessage'] = (turnId, text, model, from, attachments, options) => {
     if (ctx.disposed) return Promise.resolve();
-    /*
-     * A turn of the agent's own ends before the prompt goes, rather than
-     * holding it until the server goes quiet. It goes into the history above
-     * the prompt's turn, as the host ended it in every client's state before
-     * it said the client's start.
-     */
-    if (own !== undefined) endTurn(own.turnId, 'complete');
     const shown = ctx.pendingTurns.at(-1)?.turnId ?? (ctx.cancelRequested || ctx.active === undefined ? undefined : String(ctx.active.id));
     if (shown !== undefined) ctx.replaced.add(shown);
     /*
@@ -301,9 +314,15 @@ export function createTurn(ctx: SessionContext): Turn {
   ): void => {
     const turn = ctx.active;
     if (turn === undefined || String(turn.id) !== turnId) return;
-    if (own?.turnId === turnId) {
-      clearTimeout(own.timer);
-      own = undefined;
+    // A turn that ended here, however it ended, has no stop left to bound
+    // (#38889).
+    if (ctx.stopBound?.turnId === turnId) {
+      clearTimeout(ctx.stopBound.timer);
+      ctx.stopBound = undefined;
+    }
+    if (ctx.agentTurnId === turnId) {
+      ctx.agentTurnId = undefined;
+      endedHere(turnId);
     }
     const duration = Date.now() - Date.parse(String(turn.startedAt));
     turn.state = ending;
@@ -338,11 +357,19 @@ export function createTurn(ctx: SessionContext): Turn {
     // Before the ending action, not after: the host reads `status()` as it
     // passes that action on, and a turn still active there reads as running.
     ctx.active = undefined;
+    ctx.promptBegun = false;
     if (ctx.mapping?.cost !== undefined) ctx.cumulative = ctx.mapping.cost.amount;
     ctx.mapping = undefined;
+    // #39357: a cancel a person asked for and a cancel another turn or the
+    // backend caused both end as `chat/turnCancelled`; the chat's queue drain
+    // must start the head after the second and nothing after the first, so the
+    // action carries which it was.
+    const stopped = ctx.cancelRequested;
     ctx.cancelRequested = false;
     if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration });
-    else if (ending === 'cancelled') emit('chat', { type: 'chat/turnCancelled', turnId, duration });
+    else if (ending === 'cancelled') {
+      emit('chat', { type: 'chat/turnCancelled', turnId, duration, reason: stopped ? 'interrupted' : 'cancelled' });
+    }
     else {
       const message = failure.message === '' ? 'The ACP server did not answer' : failure.message;
       if (!gone) ctx.error = message;
@@ -356,6 +383,10 @@ export function createTurn(ctx: SessionContext): Turn {
     // A turn's end moves the stamp to its start plus its duration, as the
     // reducer's does; a turn a later one took the place of ends in no state.
     if (!gone) ctx.setModifiedAt(new Date(Date.parse(String(turn.startedAt)) + duration).toISOString());
+    // A turn the server started while this one was ending opens now, with
+    // the updates held for it, in the order they came; the next one held
+    // opens when it ends in its turn.
+    if (openHeld()) return;
     // The turn handed behind this one runs whatever the ending: each send is its own.
     sendNext();
   };
@@ -569,6 +600,8 @@ export function createTurn(ctx: SessionContext): Turn {
         endTurn(turnId, 'cancelled');
         return;
       }
+      // #38705: the server took the turn and the prompt is going out: it is the chat's running turn from here.
+      ctx.promptBegun = true;
       /*
        * The turn's mapping, opened only now that the server has answered.
        *
@@ -578,7 +611,7 @@ export function createTurn(ctx: SessionContext): Turn {
        * counts from what the session had spent once the replay was counted in
        * and not from what it had spent before.
        */
-      ctx.mapping = mappingFor(turnId, turn.responseParts as Bag[]);
+      ctx.mapping = mappingFor(turnId, turn);
       /*
        * A model the server would not take ends the turn as a failed model
        * selection, the stage VS Code's host names for it, and leaves the
@@ -596,11 +629,25 @@ export function createTurn(ctx: SessionContext): Turn {
         endTurn(turnId, 'cancelled');
         return;
       }
+      try { ctx.start.beforePrompt?.(held.sessionId); }
+      catch (why: unknown) {
+        // The native session is open but has received no prompt. Keep it for a retry of the durable barrier.
+        endTurn(turnId, 'error', { errorType: 'sendFailed', message: messageOf(why) });
+        return;
+      }
+      ctx.neverSpoken = false;
       ctx.mapping.prompted = true;
-      const response = await watched(held.connection.prompt(held.sessionId, blocks), stoppable(promptLook(held.connection, performance.now())));
+      const response = await held.connection.prompt(held.sessionId, blocks);
       // The parts the host was still keeping are the turn's, said before it ends.
       await ctx.keeping;
       told = true;
+      /*
+       * A stop that ended this turn here while the server still held it
+       * (#38889): the answer arrives after the turn is over, and its usage and
+       * its ending belong to no turn - certainly not to one that took this
+       * one's place.
+       */
+      if (ctx.active !== turn) return;
       saidUsage(response.usage);
       stopReasonFor(turnId, response.stopReason);
     }
@@ -611,11 +658,6 @@ export function createTurn(ctx: SessionContext): Turn {
       ctx.opening = undefined;
       ctx.live = undefined;
       connection?.close();
-      // A stop the server never answered ends the turn as the stop asked.
-      if (why instanceof StopGraceEnded) {
-        endTurn(turnId, 'cancelled');
-        return;
-      }
       /*
        * A server that wants to be signed in says so with its own error, and
        * the turn ends as that rather than as a failure nobody can act on: the
@@ -659,5 +701,70 @@ export function createTurn(ctx: SessionContext): Turn {
     }
   };
 
-  return { sendMessage, endTurn, openOwnTurn, endOwnTurn };
+  /**
+   * A turn the server started itself, said by the mark on its updates.
+   *
+   * It opens as a turn whose message is the agent's own, when nothing runs:
+   * a mark on an update opens it too, for a bridge that came up after its
+   * start. It ends the way its mark says, after the updates already kept for
+   * it, and as abandoned when the server goes away first, so no client holds
+   * a turn open that nothing will end.
+   */
+  const agentTurn: Turn['agentTurn'] = (mark, replay) => {
+    if (ctx.disposed) return false;
+    // A turn this bridge already ended stays ended: what the server still
+    // says for it is not shown in the turn now running, nor opens it again.
+    if (ctx.endedAgentTurns.has(mark.turnId) && ctx.agentTurnId !== mark.turnId) {
+      if (mark.phase === 'end' || replay === undefined) return false;
+      notShown(ctx, `an update for a turn the server started itself that already ended here (${mark.turnId})`);
+      return true;
+    }
+    const held = ctx.heldAgentTurns.find((one) => one.turnId === mark.turnId);
+    if (held !== undefined && replay !== undefined) {
+      held.updates.push(replay);
+      if (mark.phase === 'end') held.ended = true;
+      return true;
+    }
+    if (mark.phase === 'end') {
+      if (ctx.agentTurnId !== mark.turnId) {
+        // The late end of one this bridge already ended is expected; any other is not.
+        if (!ctx.endedAgentTurns.has(mark.turnId)) notShown(ctx, `the end of a turn the server started itself that never opened here (${mark.turnId})`);
+        return false;
+      }
+      void ctx.keeping.then(() => {
+        if (ctx.agentTurnId === mark.turnId) endAgentTurn(mark.turnId, mark.reason ?? 'complete');
+      });
+      return false;
+    }
+    if (ctx.agentTurnId === mark.turnId) return false;
+    // Another of the server's own turns took the place of the one running.
+    if (ctx.agentTurnId !== undefined) endAgentTurn(ctx.agentTurnId, 'superseded');
+    if (ctx.active !== undefined || (!replaying && ctx.heldAgentTurns.length > 0)) {
+      // A turn the host sent is still ending here, which the server has
+      // already answered: this one waits for it, with its updates, behind
+      // any held before it.
+      if (replay === undefined) return false;
+      ctx.heldAgentTurns.push({ turnId: mark.turnId, updates: [replay], ended: false });
+      return true;
+    }
+    ctx.cancelRequested = false;
+    ctx.error = undefined;
+    const from: MessageFrom = { origin: { kind: 'agent' } };
+    startTurn(mark.turnId, '', from, undefined);
+    // Read again: `startTurn` set it, which the check above cannot know.
+    const turn = ctx.active as Bag | undefined;
+    if (turn === undefined) return false;
+    ctx.agentTurnId = mark.turnId;
+    ctx.mapping = mappingFor(mark.turnId, turn);
+    ctx.mapping.prompted = true;
+    emit('chat', {
+      type: 'chat/turnStarted',
+      turnId: mark.turnId,
+      startedAt: turn.startedAt,
+      message: { text: '', origin: { kind: 'agent' } },
+    });
+    return false;
+  };
+
+  return { sendMessage, endTurn, agentTurn };
 }

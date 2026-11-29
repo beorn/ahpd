@@ -23,16 +23,18 @@
  * have yet.
  */
 
-import { resolve, sep } from 'node:path';
-import { ensureWorkspacelessScratchDir, statusOf, uriOf } from '@ahpd/sdk';
+import { isAbsolute, join, resolve, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { ensureWorkspacelessScratchDir, idOf, isUUID, machineAsked, statusOf, uriOf } from '@ahpd/sdk';
 import type { Bag, Chosen, Session, Start } from '@ahpd/sdk';
+import { childProcessOf } from './connection.js';
 import { bag, UNTITLED } from './session/common.js';
 import { createClientCalls } from './session/clientcalls.js';
 import { createConfig } from './session/config.js';
 import type { Choice } from './session/config.js';
 import type { SessionContext } from './session/context.js';
 import { createHandlers } from './session/handlers.js';
-import { createOpening } from './session/opening.js';
+import { createOpening, publishServers, serverNames, signInNeeded } from './session/opening.js';
 import { createTurn } from './session/turn.js';
 import type { AcpOptions, AcpTurn, ConfirmationOption, PermissionAnswer, WatchedSession, WatchedTurn } from './types.js';
 
@@ -44,6 +46,19 @@ import type { AcpOptions, AcpTurn, ConfirmationOption, PermissionAnswer, Watched
  * not wait would kill a process half way through releasing it.
  */
 const CLOSE_GRACE_MS = 1000;
+
+/**
+ * How long a stopped turn is given to be ended by the server's own answer
+ * before this bridge ends it here (#38889).
+ *
+ * A stop reaches an ACP server as a notification and the server's answer to the
+ * prompt is what ends the turn. One that goes on holding the prompt - alive,
+ * never answering - would otherwise leave the turn open for ever, with the next
+ * send queued behind it. There is no setting for this: the value at which a
+ * stop stops being a stop is not a record's business, and an off switch would
+ * be the bug itself.
+ */
+export const STOP_END_BOUND_MS = 30_000;
 
 /**
  * One conversation over one ACP server.
@@ -63,6 +78,50 @@ export function acpSession(
   heardModes?: (modes: { id: string; name: string }[]) => void,
   levels: Map<string, Choice[]> = new Map(),
 ): Promise<Session> {
+  const shared = options;
+  const live = shared.presetOf;
+  const identityEnv = shared.sessionIdEnv;
+  const spawnGuard = shared.spawnGuard;
+  const scope = shared.hostScope === undefined ? undefined : { ...shared.hostScope };
+  const project = (current: AcpOptions): AcpOptions => {
+    if (current.sessionIdEnv !== identityEnv || current.spawnGuard !== spawnGuard) {
+      throw new Error('ACP identity capabilities changed during this Start; retain its identity and create a new configured Start');
+    }
+    const env = { ...current.env };
+    if (identityEnv === undefined) return { ...current, env };
+    if (['HAB_ACP_PID_PREFIX', 'HAB_ACP_SESSION_URI', 'HAB_ACP_CHAT_URI', 'HAB_ACP_SPAWN_GUARD'].includes(identityEnv)) {
+      throw new Error('ACP sessionIdEnv names a reserved custody environment variable');
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(identityEnv) || scope === undefined || !isAbsolute(scope.configDir) || scope.hostId.trim() === '') {
+      throw new Error('ACP forced identity requires an environment name and the absolute configDir/persistent hostId scope');
+    }
+    if (process.platform !== 'linux' || machineAsked(start) !== undefined) {
+      throw new Error('ACP conversation custody is qualified only for a local Linux process; no server was opened');
+    }
+    if (start.sessionConversation === undefined) throw new Error('ACP retained identity needs positive original/peer provenance; legacy identity is unknown');
+    const original = idOf(start.uri);
+    const native = start.sessionConversation ? original : start.chatId;
+    if (native === undefined || !isUUID(native) || (!start.sessionConversation && native === original)) {
+      throw new Error('ACP retained identity requires the original UUID or a distinct peer UUID; no replacement was invented');
+    }
+    if (start.resume !== undefined && start.resume !== native) {
+      throw new Error('ACP saved backend identity conflicts with the requested conversation; retained identity was not replaced');
+    }
+    const key = createHash('sha256').update(JSON.stringify([scope.hostId, start.uri, start.chatUri])).digest('hex');
+    const protectedEnv: Record<string, string> = {
+      [identityEnv]: native,
+      HAB_ACP_PID_PREFIX: join(scope.configDir, 'acp-custody', key),
+      HAB_ACP_SESSION_URI: start.uri,
+      HAB_ACP_CHAT_URI: start.chatUri,
+    };
+    for (const [name, value] of Object.entries(protectedEnv)) {
+      if (env[name] !== undefined && env[name] !== value) throw new Error(`ACP identity environment ${name} conflicts with this conversation`);
+      env[name] = value;
+    }
+    return { ...current, env, hostScope: scope };
+  };
+  options = project(shared);
+  if (live !== undefined) options.presetOf = () => project(live());
   const provider = options.provider ?? 'acp';
   const emit = start.emit;
   /*
@@ -114,6 +173,7 @@ export function acpSession(
   const ctx = {
     options,
     start,
+    neverSpoken: start.neverSpoken === true && start.beforePrompt !== undefined,
     heardModes,
     levels,
     provider,
@@ -136,17 +196,31 @@ export function acpSession(
     turns: [...(start.seed ?? [])],
     seeds: [...(start.seedCustomizations ?? [])],
     commands: [],
+    servers: [],
+    published: (): Bag[] => [...ctx.seeds, ...ctx.servers, ...ctx.commands],
+    proxies: new Map(),
+    serverTokens: new Map(),
+    resources: new Map(),
     modes: undefined,
     active: undefined,
+    promptBegun: false,
     pendingTurns: [],
     replaced: new Set<string>(),
     mapping: undefined,
+    agentTurnId: undefined,
+    outsideTurn: 0,
+    outsideTurnWarnedAt: undefined,
+    heldAgentTurns: [],
+    endedAgentTurns: new Set(),
     keeping: Promise.resolve(),
     waiting: 0,
     keptCount: 0,
     cumulative: undefined,
     live: undefined,
+    successfulOpening: undefined,
     acpSessionId: undefined,
+    openedMeta: undefined,
+    hostTools: undefined,
     closes: false,
     loads: false,
     resumes: false,
@@ -158,6 +232,7 @@ export function acpSession(
     failedOpen: undefined,
     startedWith: '',
     cancelRequested: false,
+    stopBound: undefined,
     disposed: false,
     error: undefined,
     title: UNTITLED,
@@ -174,7 +249,7 @@ export function acpSession(
 
   Object.assign(ctx, createConfig(ctx));
   Object.assign(ctx, createHandlers(ctx));
-  Object.assign(ctx, createOpening(ctx));
+  Object.assign(ctx, createOpening(ctx, shared));
   Object.assign(ctx, createTurn(ctx));
   Object.assign(ctx, createClientCalls(ctx));
 
@@ -200,7 +275,7 @@ export function acpSession(
     resumable: () => ctx.loads || ctx.resumes,
     // A terminal the server opened whose process still runs is work the host cannot see.
     busy: () => [...terminals.values()].some((one) => one.exited !== true),
-    customizations: () => [...seeds, ...ctx.commands],
+    customizations: () => ctx.published(),
     allTurns: () => turns,
     /*
      * What a fork copies through, which is the turn's own end.
@@ -281,13 +356,21 @@ export function acpSession(
         defaultChat: start.chatUri,
         chats: [{ resource: start.chatUri, title: ctx.title }],
         workingDirectories: [uriOf(cwd)],
-        customizations: [...seeds, ...ctx.commands],
+        customizations: ctx.published(),
         ...(needed.length > 0 ? { inputNeeded: needed } : {}),
         // The schema *and* what is in force: a client reads
         // `config.schema.properties` for the controls and `config.values` for
         // where each one sits. The schema carries the server's modes once they
         // are known, so `permissionMode` has an enum exactly when it can have one.
         config: { schema: ctx.schemaOf(), values: { ...values } },
+        // The server's own word on opening the conversation, untouched (#37272),
+        // beside the host's own answer on whether the session was offered its tools.
+        _meta: {
+          ...(ctx.openedMeta === undefined ? {} : structuredClone(ctx.openedMeta)),
+          ...(ctx.hostTools === undefined ? {} : { 'ahpd/hostTools': { ...ctx.hostTools } }),
+          /** Updates this bridge could not show. Resets when the bridge process restarts. */
+          'ahpd/unshownUpdateCount': ctx.outsideTurn,
+        },
       };
     },
 
@@ -297,7 +380,12 @@ export function acpSession(
       status: ctx.status(),
       modifiedAt: modified,
       turns,
-      ...(ctx.active !== undefined ? { activeTurn: ctx.active } : {}),
+      ...(ctx.successfulOpening !== undefined && !ctx.disposed
+        && ctx.successfulOpening.connection === ctx.live && ctx.successfulOpening.opening === ctx.opening
+        && ctx.acpSessionId !== undefined && ctx.acpSessionId.trim() !== ''
+        ? { _meta: { 'ahpd/backendSessionId': ctx.acpSessionId } } : {}),
+      // #38705: a turn is the chat's running one once its prompt began, not when the host said it.
+      ...(ctx.active !== undefined && ctx.promptBegun ? { activeTurn: ctx.active } : {}),
       ...(draft !== undefined ? { draft } : {}),
     }),
 
@@ -326,6 +414,12 @@ export function acpSession(
      * stop reason it answers the prompt with is what reports the turn's end,
      * once. A turn still preparing ends before its prompt is sent.
      *
+     * A server that never answers the prompt it stopped ends nothing, so the
+     * stop arms a bound of its own: past it the turn is ended here `cancelled`,
+     * with a line saying the server never answered, and the server is let go
+     * (#38889): one that ignored the stop still runs the prompt, and what it
+     * says next would be read as the next turn's.
+     *
      * The permissions and the questions are answered before it goes, because a
      * server told to stop while it is blocked on one of this client's is a
      * server that never gets past it. A question is answered `cancel` rather
@@ -338,17 +432,43 @@ export function acpSession(
     abort: () => {
       ctx.pendingTurns.length = 0;
       if (ctx.active === undefined || ctx.cancelRequested) return;
+      const turnId = String(ctx.active.id);
       ctx.cancelRequested = true;
       ctx.settlePermissions();
       ctx.settleElicitations();
       ctx.calls.release('The turn was stopped');
       const connection = ctx.live;
       if (connection !== undefined && ctx.acpSessionId !== undefined) {
-        // Fire and forget: the prompt's own resolution is what ends the turn.
+        // Fire and forget: the prompt's own resolution is what ends the turn,
+        // and the bound below is what ends it when that resolution never comes.
         void connection.cancel(ctx.acpSessionId).catch(() => {});
       }
-      // A turn of the agent's own has no prompt to answer the stop, so it ends here.
-      ctx.endOwnTurn('cancelled');
+      const timer = setTimeout(() => {
+        // A later stop, or a turn that ended and a new one that stopped, keeps
+        // its own clock: only the record this timer was armed under is cleared.
+        if (ctx.stopBound?.timer !== timer) return;
+        ctx.stopBound = undefined;
+        if (!ctx.cancelRequested || ctx.active === undefined || String(ctx.active.id) !== turnId) return;
+        const held = ctx.live;
+        const pid = held === undefined ? undefined : childProcessOf(held)?.pid;
+        ctx.options.log?.(
+          `${ctx.provider}: session ${String(ctx.acpSessionId)} turn ${turnId} was still open ${STOP_END_BOUND_MS} ms after the ` +
+            `stop - server pid ${String(pid)} never answered its prompt; the turn is ended here and that server is ended`,
+          'warn',
+        );
+        ctx.endTurn(turnId, 'cancelled');
+        /*
+         * A server that ignored the stop this long is not one the next turn
+         * may share the session with: its prompt still runs, and everything it
+         * says from here would be read as the next turn's. It is let go as a
+         * send that failed lets it go, and the next turn opens its own.
+         */
+        ctx.opening = undefined;
+        ctx.live = undefined;
+        if (held !== undefined) void held.close();
+      }, STOP_END_BOUND_MS);
+      timer.unref();
+      ctx.stopBound = { turnId, timer };
     },
 
     /*
@@ -395,12 +515,56 @@ export function acpSession(
     // three refuse. False is a real answer: a control that reported success
     // and changed nothing would be worse than one that says no.
     setCustomizationEnabled: async () => false,
+    /*
+     * A client's token for one configured server, which that server's
+     * pass-through sends upstream from its next request on. Only a server this
+     * session reaches through one can take it: a token handed to a server
+     * that was given its headers at open would never reach it.
+     */
+    authenticated: async (_resource, token, server) => {
+      const named = ctx.servers.find((one) => one.id === server)?.name;
+      /*
+       * A false here is the client's answer, and a client that is told nothing about why learns nothing it can
+       * fix (#38864, @cto 2026-11-28): the two reasons a token cannot be taken are different faults, and each
+       * names the server it was aimed at.
+       */
+      if (typeof named !== 'string') {
+        ctx.options.log?.(`authenticate for MCP server ${server}: this session holds no server of that id, so no pass-through can take a token for it`, 'warn');
+        return false;
+      }
+      if (!ctx.proxies.has(named)) {
+        ctx.options.log?.(`authenticate for ${named}: this session reaches it without a pass-through, so a token handed over would never be sent`, 'warn');
+        return false;
+      }
+      ctx.serverTokens.set(named, token);
+      publishServers(ctx, serverNames(ctx), (one, was) => one === named && was.kind === 'authRequired' ? { kind: 'ready' } : was);
+      return true;
+    },
+    /*
+     * A client's token for one server ran out: it is not sent again, and the
+     * server says it needs signing in, reason `expired`.
+     */
+    expired: async (_resource, server) => {
+      const named = ctx.servers.find((one) => one.id === server)?.name;
+      const configured = typeof named === 'string' ? start.mcpServers?.[named] : undefined;
+      if (typeof named !== 'string' || configured?.type !== 'http' || !ctx.serverTokens.delete(named)) return false;
+      await signInNeeded(ctx, named, configured.url, 'expired');
+      return true;
+    },
     startMcpServer: async () => false,
     stopMcpServer: async () => false,
 
     settings: () => ({ ...values }),
 
     close: async (): Promise<void> => {
+      // The server's own turn ends with the session, said while it still can be.
+      if (ctx.agentTurnId !== undefined) ctx.agentTurn({ turnId: ctx.agentTurnId, phase: 'end', reason: 'abandoned' });
+      // A turn still held never opens now: what it said is counted with the rest.
+      for (const held of ctx.heldAgentTurns.splice(0)) ctx.outsideTurn += held.updates.length;
+      // What was not shown, said once for the whole session.
+      if (ctx.outsideTurn > 0) {
+        ctx.options.log?.(`${ctx.provider}: ${String(ctx.outsideTurn)} updates outside every turn were not shown in this session`, 'warn');
+      }
       ctx.disposed = true;
       /*
        * Everything anybody is still waiting on is let go first.
@@ -460,6 +624,26 @@ export function acpSession(
    * failure it meets.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostStateManager.ts#L2476-L2493
    */
-  if (ctx.refreshOptions() !== undefined) return Promise.resolve(session);
-  return ctx.open().then(() => session, () => session);
+  const refusal = ctx.refreshOptions();
+  if (refusal !== undefined) return Promise.reject(new Error(refusal));
+  return ctx.open().then(() => session).catch(async (error: unknown) => {
+    const authentication = ctx.authenticationFailure(error);
+    // Keep the protocol error's identity, code and data while using the same
+    // corrective method names that a later prompt failure already reports.
+    if (authentication !== undefined && error instanceof Error) error.message = authentication.message;
+    /*
+     * Upstream says what a server that never opened ran, and what it wrote on
+     * stderr, on the first turn's error (turn.ts). Here the open is the
+     * creation's, so the creation's refusal carries it instead (#463 sync),
+     * and a record whose `stderrTail` is `log` still leaves it to the log.
+     */
+    const opened = ctx.failedOpen;
+    ctx.failedOpen = undefined;
+    if (opened !== undefined && error instanceof Error && ctx.options.stderrTail !== 'log') {
+      const tail = await opened.connection.stderrTail();
+      const ran = opened.path === undefined ? '' : `\n${opened.command} was started with PATH ${opened.path}`;
+      error.message = `${error.message}${ran}${tail === '' ? '' : `\n${tail}`}`;
+    }
+    throw error;
+  });
 }

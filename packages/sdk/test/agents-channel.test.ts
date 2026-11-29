@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { agentsChannel } from '../src/agents/channel.js';
 import { invokeOperation } from '../src/kinds/operations.js';
 import { createHost } from '../src/host.js';
-import { fileUsers } from '../src/access/users.js';
+import { fileUsers, holds } from '../src/access/users.js';
 import { fileResources } from '../src/resources/resources.js';
 import { memoryRecords } from '../src/resources/records.js';
 import { servedRecords } from '../src/resources/recordschannel.js';
@@ -16,12 +16,11 @@ import type { Engine, AgentView, AgentTemplate, ServedEngine } from '../src/type
 import type { ConnectorRef } from '../src/types/connectors.js';
 import type { HostOptions, Users } from '../src/types/index.js';
 import type { PluginView, ViewHandle } from '../src/types/plugin.js';
+import type { Principal } from '../src/types/users.js';
 import type { RecordCollection } from '../src/types/records.js';
-import type { Session } from '../src/types/session.js';
 import type { Vault } from '../src/types/vault.js';
 import type { Icon } from '@microsoft/agent-host-protocol';
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * The agents channel over a store in memory and a vault that is a map.
@@ -147,7 +146,7 @@ beforeEach(() => {
   }));
 });
 afterEach(() => {
-  clearFolder(home);
+  rmSync(home, { recursive: true, force: true });
 });
 
 type Host = ReturnType<typeof createHost>;
@@ -183,19 +182,8 @@ const probed: string[] = [];
  * `probe` is built only for the `prober` engine: the host asks a fresh agent what
  * it offers, and an answer moves the root list a second time, so a case about
  * one `root/agentsChanged` is served an engine that answers nothing.
- *
- * `slow` is the `slow` engine's: one echo for every record it opens, which
- * keeps each conversation across a record turned off and on as a backend's own
- * transcripts are kept, and paced so that a turn is still running when a case
- * acts on it. Each `close` of a session is kept in `closes`, with its reason.
  */
-const engineOf = (
-  name: string,
-  opened: Opened[],
-  probing: boolean,
-  handles: Map<string, ViewHandle>,
-  slow?: { echo: Agent; closes: string[] },
-): Engine => ({
+const engineOf = (name: string, opened: Opened[], probing: boolean, handles: Map<string, ViewHandle>): Engine => ({
   name,
   title: 'Checker',
   description: 'Answers what it is told.',
@@ -206,17 +194,12 @@ const engineOf = (
   open: (record: AgentView, view?: ViewHandle): Agent => {
     opened.push(record);
     if (view !== undefined) handles.set(record.id, view);
-    const base = { ...(slow?.echo ?? echo({ path: home, pace: 0 })) };
+    const base = echo({ path: home, pace: 0 });
     // The echo backend has a probe of its own, and a probe that answers moves
     // the root list again: an engine that says nothing offers none.
     delete base.probe;
     return {
       ...base,
-      create: (start) => {
-        const kept = (session: Session): Session => ({ ...session, close: (why) => { slow?.closes.push(String(why)); return session.close(why); } });
-        const made = base.create(start);
-        return made instanceof Promise ? made.then(kept) : kept(made);
-      },
       provider: record.id,
       displayName: record.name,
       schema: () => SCHEMA,
@@ -253,19 +236,13 @@ const misnamed = (opened: Opened[], handles: Map<string, ViewHandle>): ServedEng
  * `fold` is called with each agent list before the host takes it, so a case
  * can ask something of the host while a fold is in flight.
  */
-async function served(options: {
-  register?: boolean;
-  fold?: (agents: Agent[]) => Promise<void>;
-  connectors?: readonly ConnectorRef[];
-  agentOffSessions?: HostOptions['agentOffSessions'];
-} = {}) {
+async function served(options: { register?: boolean; fold?: (agents: Agent[]) => Promise<void>; connectors?: readonly ConnectorRef[]; stop?: (id: string) => Promise<void> } = {}) {
   const register = options.register ?? true;
   const collection: RecordCollection = await memoryRecords().collection('agents', { format: 'json' });
   const opened: Opened[] = [];
   const problems: string[] = [];
   const ended: string[] = [];
-  /** Each close of a session of the `slow` engine, by its reason. */
-  const closes: string[] = [];
+  const stopped: string[] = [];
   const vault = made();
   /** The view handle each opening was handed, by agent id. */
   const handles = new Map<string, ViewHandle>();
@@ -281,7 +258,6 @@ async function served(options: {
         },
         misnamed: misnamed(opened, handles),
         linked: { ...engineOf('linked', opened, false, handles), schema: LINKED, by: 'test' },
-        slow: { ...engineOf('slow', opened, false, handles, { echo: echo({ path: home, pace: 200 }), closes }), by: 'test' },
       }
     : {};
   // What serves an id the records do not hold: the daemon's own backend, and
@@ -304,7 +280,6 @@ async function served(options: {
     // Whose each record is, as the daemon hands it over: the list a caller is
     // sent holds the agents it may use, so `cy` reads the one it owns.
     agentOwners: () => lists.owners(),
-    ...(options.agentOffSessions === undefined ? {} : { agentOffSessions: options.agentOffSessions }),
   });
   const lists = agentsChannel({
     collection,
@@ -322,8 +297,11 @@ async function served(options: {
       ended.push(id);
       await host?.endSessionsOf(id);
     },
-    turnedOff: async (id) => { await host?.agentTurnedOff(id); },
-    turnedOn: async (id) => { await host?.agentTurnedOn(id); },
+    stopSessionsOf: async (id) => {
+      stopped.push(id);
+      if (options.stop !== undefined) { await options.stop(id); return; }
+      await host?.stopSessionsOf(id);
+    },
     holderOf: (id) => holders.get(id),
     ...(options.connectors === undefined ? {} : { connectors: () => options.connectors as readonly ConnectorRef[] }),
     onProblem: (line) => { problems.push(line); },
@@ -340,8 +318,14 @@ async function served(options: {
   });
   host = createHost(hostOptions([]));
   await lists.openAll();
-  return { host, users, collection, lists, engines, opened, ended, closes, problems, handles, vault, close: async () => { await host?.close(); } };
+  return { host, users, collection, lists, engines, opened, ended, stopped, problems, handles, vault, close: async () => { await host?.close(); } };
 }
+
+/**
+ * What the host answered: the result, or the refusal it named. Both keys are
+ * optional so a case reads whichever it asked for without narrowing first.
+ */
+type Answer = { result?: Bag; code?: number; message?: string; data?: Bag };
 
 /** A client signed in as `id`, whose channel actions are kept. */
 const as = async (host: Host, users: Users, id: string, locale?: string) => {
@@ -355,9 +339,13 @@ const as = async (host: Host, users: Users, id: string, locale?: string) => {
     method: 'initialize', params: { clientId: id, protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT], ...(locale === undefined ? {} : { locale }) },
   }) as Bag;
   await client.handle({ method: 'authenticate', params: { channel: ROOT, resource: users.resource.resource, token } });
-  const call = async (method: string, params: Bag) => client.handle({ method, params }).then(
+  const call = async (method: string, params: Bag): Promise<Answer> => client.handle({ method, params }).then(
     (result) => ({ result: result as Bag }),
-    (error: { code: number; message: string }) => ({ code: error.code, message: error.message }),
+    (error: { code: number; message: string; data?: Bag }): Answer => ({
+      code: error.code,
+      message: error.message,
+      ...(error.data === undefined ? {} : { data: error.data }),
+    }),
   );
   /** Every row a subscribe to `channel` answered, by id. */
   const rows = async (channel = URI): Promise<Record<string, Bag>> => {
@@ -618,6 +606,59 @@ it('keeps a secret a client sent empty, and never asks it to send one back', asy
     id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { target: 'c' },
   });
   expect(vault.held.has('user:cy/agent/mine/secret')).toBe(false);
+  await close();
+});
+
+it('keeps every secret a row sends back untouched, and refuses one it does not hold', async () => {
+  const { host, users, collection, vault, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', {
+    id: 'mine',
+    engine: 'checker',
+    owner: 'user:cy',
+    name: 'Mine',
+    config: { target: 'a', secret: 'sk-agent-1', env: { API_KEY: 'sk-env-2' } },
+  });
+  // A form that draws the row holds the references, and saving it untouched
+  // sends them back: that is the record, so nothing moved.
+  const row = (await cy.rows())['mine'] as Bag;
+  await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { ...row['config'], target: 'b' },
+  });
+  expect(vault.held.get('user:cy/agent/mine/secret')).toBe('sk-agent-1');
+  expect(vault.held.get('user:cy/agent/mine/env.API_KEY')).toBe('sk-env-2');
+  expect((await collection.get('mine'))?.config).toMatchObject({
+    target: 'b',
+    secret: { $secret: 'user:cy/agent/mine/secret' },
+    env: { API_KEY: { $secret: 'user:cy/agent/mine/env.API_KEY' } },
+  });
+  // A reference to a secret this record does not hold at that path is refused
+  // by name: a client is never given another secret's name.
+  expect(await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine',
+    config: { target: 'b', secret: { $secret: 'user:cy/agent/mine/env.API_KEY' } },
+  })).toMatchObject({ code: -32602, message: "An agent's secret is a secret: send its value, not a reference to it" });
+  expect(vault.held.get('user:cy/agent/mine/secret')).toBe('sk-agent-1');
+  await close();
+});
+
+it('keeps a host agent\'s own secret when the row is saved back', async () => {
+  const { host, users, collection, vault, close } = await served();
+  const root = await as(host, users, 'fa');
+  await root.call('x-ahpd/agents/put', {
+    id: 'ours', engine: 'checker', owner: 'host', name: 'Ours', config: { target: 'a', secret: 'sk-host-1' },
+  });
+  expect(vault.held.get('host:agent/ours/secret')).toBe('sk-host-1');
+  const row = (await root.rows())['ours'] as Bag;
+  await root.call('x-ahpd/agents/put', {
+    id: 'ours', engine: 'checker', owner: 'host', name: 'Ours', config: { ...row['config'], target: 'b' },
+  });
+  // The reference it named is the one it already held, so the vault keeps it.
+  expect(vault.held.get('host:agent/ours/secret')).toBe('sk-host-1');
+  expect((await collection.get('ours'))?.config).toMatchObject({
+    target: 'b',
+    secret: { $secret: 'host:agent/ours/secret' },
+  });
   await close();
 });
 
@@ -943,95 +984,40 @@ it('turns an agent off: the row is disabled and the fold no longer gets it', asy
   await close();
 });
 
-/**
- * A session on `mine`, a record of the `slow` engine that `cy` puts, started,
- * read and written through the host's own root connection, which its work is
- * charged to, with one turn running in its chat.
- */
-const running = async (host: Host, cy: Awaited<ReturnType<typeof as>>) => {
+it('stops an agent\'s sessions when it is turned off, and removes none of them', async () => {
+  const { host, users, stopped, ended, close } = await served();
+  const cy = await as(host, users, 'cy');
   await cy.call('x-ahpd/agents/put', {
-    id: 'mine', engine: 'slow', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
   });
-  const uri = 'ahp-session:/on-mine';
-  const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
-  await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
-  await root.handle({ method: 'createSession', params: { channel: uri, provider: 'mine' } });
-  const opened = await root.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { defaultChat: string } } };
-  const chat = opened.snapshot.state.defaultChat;
-  /** The chat's state as the host holds it now. */
-  const state = async (): Promise<Bag> =>
-    ((await root.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
-  /** A turn started in the chat, as a client starts one. */
-  const say = async (turnId: string, text: string, clientSeq: number): Promise<void> => {
-    await root.handle({
-      method: 'dispatchAction',
-      params: { channel: chat, clientSeq, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text, origin: { kind: 'user' } } } },
-    });
-  };
-  /** Wait until the chat's state holds `check`. */
-  const reads = async (check: (held: Bag) => boolean): Promise<Bag> => {
-    const end = Date.now() + WAIT_MS;
-    while (Date.now() < end) {
-      const held = await state();
-      if (check(held)) return held;
-      await new Promise((done) => { setTimeout(done, 5); });
-    }
-    throw new Error(`still waiting after ${WAIT_MS} ms: ${JSON.stringify(await state())}`);
-  };
-  await say('first', 'one two three four five six seven eight', 1);
-  await reads((held) => held['activeTurn'] !== undefined && held['activeTurn'] !== null);
-  expect((await state())['activeTurn']).toMatchObject({ id: 'first' });
-  return { say, reads };
-};
-
-it('puts the sessions of an agent turned off to sleep, its running turn stopped, and resumes them once it is on', async () => {
-  const { host, users, closes, close } = await served();
-  const cy = await as(host, users, 'cy');
-  const { say, reads } = await running(host, cy);
 
   expect(await cy.call('x-ahpd/agents/disable', { id: 'mine' })).toMatchObject({ result: { state: 'disabled' } });
-  // Asleep at once, though a client watches it: its agent stopped, not disposed,
-  // and the turn ended in the state every client holds.
-  expect(closes).toEqual(['stopping']);
-  const stopped = await reads((held) => held['activeTurn'] === undefined || held['activeTurn'] === null);
-  expect((stopped['turns'] as Bag[]).map((one) => [one['id'], one['state']])).toEqual([['first', 'cancelled']]);
+  // Slept, not removed: the record going out is what ends its sessions, and
+  // turning it off is not that, so its chat is there for the next turn.
+  expect(stopped).toEqual(['mine']);
+  expect(ended).toEqual([]);
 
-  // On again, a message wakes it into the same conversation.
+  // A record that is kept open owes its sessions their work: neither pausing
+  // it nor turning it back on stops anything.
   await cy.call('x-ahpd/agents/enable', { id: 'mine' });
-  await say('second', 'hi', 2);
-  const back = await reads((held) => (held['turns'] as Bag[]).length === 2);
-  expect((back['turns'] as Bag[]).map((one) => [one['id'], one['state']])).toEqual([['first', 'cancelled'], ['second', 'complete']]);
+  await cy.call('x-ahpd/agents/pause', { id: 'mine' });
+  expect(stopped).toEqual(['mine']);
   await close();
 });
 
-it('lets a running turn of an agent turned off finish, and then puts its session to sleep, under agentOffSessions finish', async () => {
-  const { host, users, closes, close } = await served({ agentOffSessions: 'finish' });
+it('says a disabled agent\'s sessions could not be stopped, and still answers its row', async () => {
+  const { host, users, problems, close } = await served({
+    stop: async (id) => { throw new Error(`${id} said no`); },
+  });
   const cy = await as(host, users, 'cy');
-  const { reads } = await running(host, cy);
+  await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
+  });
 
+  // The record is off whether or not the stop landed, so the turn answers its
+  // row and the failure is said beside it rather than swallowed or thrown.
   expect(await cy.call('x-ahpd/agents/disable', { id: 'mine' })).toMatchObject({ result: { state: 'disabled' } });
-  // Awake while its turn runs, though its agent is off.
-  expect(closes).toEqual([]);
-  const done = await reads((held) => (held['turns'] as Bag[]).length === 1);
-  expect((done['turns'] as Bag[]).map((one) => [one['id'], one['state']])).toEqual([['first', 'complete']]);
-  // And asleep once the turn is done, its agent stopped and not disposed.
-  await until(() => closes.length > 0);
-  expect(closes).toEqual(['stopping']);
-  await close();
-});
-
-it('keeps a session awake after its turn when its agent is turned on again before the turn ends, under agentOffSessions finish', async () => {
-  const { host, users, closes, close } = await served({ agentOffSessions: 'finish' });
-  const cy = await as(host, users, 'cy');
-  const { reads } = await running(host, cy);
-
-  expect(await cy.call('x-ahpd/agents/disable', { id: 'mine' })).toMatchObject({ result: { state: 'disabled' } });
-  expect(await cy.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
-  const done = await reads((held) => (held['turns'] as Bag[]).length === 1);
-  expect((done['turns'] as Bag[]).map((one) => [one['id'], one['state']])).toEqual([['first', 'complete']]);
-  // The sleep the disable asked for is dropped, so the turn's end sleeps nothing.
-  await new Promise((done) => { setTimeout(done, 100); });
-  expect(closes).toEqual([]);
+  expect(problems).toContainEqual(expect.stringContaining('mine is disabled, but its sessions could not be stopped: mine said no'));
   await close();
 });
 
@@ -1633,3 +1619,242 @@ it('lists its operations in the locale the client sent, and in English for one t
   await close();
 });
 
+
+/*
+ * One record, one revision.
+ *
+ * The host's own record is the version authority - Hightea never is - so a
+ * form that edits an agent says which write it read and is refused by name when
+ * somebody else got there first. The refusal carries the current row, because
+ * redrawing from it is the whole point: a form with the new row does not need a
+ * second read to show what changed.
+ */
+
+/** A record that is a plain put, so a case can say what only it cares about. */
+const PUT_ONE = (id: string, over: Bag = {}): Bag => ({
+  id, engine: 'checker', owner: 'user:cy', name: id, config: { target: 'a' }, ...over,
+});
+
+it('counts every write on the record and says the count on every row', async () => {
+  const { host, users, collection, close } = await served();
+  const cy = await as(host, users, 'cy');
+
+  const made = await cy.call('x-ahpd/agents/put', PUT_ONE('mine'));
+  expect((made['result'] as Bag)['revision']).toBe(1);
+  expect((await collection.get('mine'))?.['revision']).toBe(1);
+
+  const edited = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Mine, renamed' }));
+  expect((edited['result'] as Bag)['revision']).toBe(2);
+
+  // The list says it too, which is what a form reads before it edits.
+  expect((await cy.rows())['mine']?.['revision']).toBe(2);
+
+  // A toggle is a write as well: it changes what a form was reading.
+  const paused = await cy.call('x-ahpd/agents/pause', { id: 'mine' });
+  expect((paused['result'] as Bag)['revision']).toBe(3);
+  await close();
+});
+
+it('refuses a put that read a revision somebody else has moved past, and hands back the row', async () => {
+  const { host, users, collection, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine'));
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Somebody else got here first' }));
+
+  const stale = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Mine, from the old row', ifRevision: 1 }));
+
+  expect(stale['code']).toBe(-32602);
+  expect(stale['message']).toContain('at revision 2, not 1');
+  expect((stale['data'] as Bag)['staleRevision']).toBe(2);
+  // The row the refusal carries is the current one, so a form redraws from it.
+  expect((stale['data'] as Bag)['row']).toMatchObject({ id: 'mine', name: 'Somebody else got here first', revision: 2 });
+  // And nothing of the refused write landed: not the name, not a revision.
+  expect((await collection.get('mine'))?.['name']).toBe('Somebody else got here first');
+  expect((await collection.get('mine'))?.['revision']).toBe(2);
+
+  // The same write with the number it actually read goes through.
+  const fresh = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Mine now', ifRevision: 2 }));
+  expect((fresh['result'] as Bag)['revision']).toBe(3);
+  await close();
+});
+
+it('takes ifRevision: 0 as create-or-fail, and says so when the id is taken', async () => {
+  const { host, users, close } = await served();
+  const cy = await as(host, users, 'cy');
+
+  const made = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { ifRevision: 0 }));
+  expect((made['result'] as Bag)['revision']).toBe(1);
+
+  const taken = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Second', ifRevision: 0 }));
+  expect(taken['code']).toBe(-32602);
+  expect((taken['data'] as Bag)['staleRevision']).toBe(1);
+  expect((taken['data'] as Bag)['row']).toMatchObject({ id: 'mine', name: 'mine' });
+
+  // And a version about a record that is not there refuses as not there, with
+  // the same field a client already branches on.
+  const gone = await cy.call('x-ahpd/agents/put', PUT_ONE('other', { ifRevision: 3 }));
+  expect(gone['code']).toBe(-32602);
+  expect(gone['message']).toContain('holds no other');
+  expect((gone['data'] as Bag)['staleRevision']).toBe(0);
+  expect((gone['data'] as Bag)['row']).toBeUndefined();
+  await close();
+});
+
+it('refuses a remove that read a revision somebody else has moved past, and keeps the record', async () => {
+  const { host, users, collection, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine'));
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Still here' }));
+
+  const stale = await cy.call('x-ahpd/agents/remove', { id: 'mine', ifRevision: 1 });
+  expect(stale['code']).toBe(-32602);
+  expect((stale['data'] as Bag)['staleRevision']).toBe(2);
+  expect(await collection.get('mine')).toBeDefined();
+
+  const gone = await cy.call('x-ahpd/agents/remove', { id: 'mine', ifRevision: 2 });
+  expect(gone['result']).toEqual({});
+  expect(await collection.get('mine')).toBeUndefined();
+  await close();
+});
+
+it('refuses an ifRevision that is not a whole number of writes, in words naming the command', async () => {
+  const { host, users, close } = await served();
+  const cy = await as(host, users, 'cy');
+
+  const bad = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { ifRevision: 1.5 }));
+  expect(bad['code']).toBe(-32602);
+  expect(bad['message']).toContain('takes ifRevision as a whole number of writes');
+  await close();
+});
+
+/*
+ * #38271 / @cto dea0a98b — a plugin may write a person's record only while that
+ * person listed it, and the list is the owner's to write, locally.
+ *
+ * Nothing here goes through the host's gate: a plugin's connection is its own
+ * principal, and the rule being tested is the record's owner rule beside it.
+ */
+const pluginOf = (name: string, grants: Principal['grants'] = ['agent:list', 'agent:put', 'agent:remove']): Principal => ({
+  id: `plugin:${name}`,
+  plugin: name,
+  roles: [],
+  grants,
+  can: (grant) => holds(new Set(grants), grant),
+});
+
+/** One command on a plugin's own connection, answered or refused. */
+const asking = async (lists: Awaited<ReturnType<typeof served>>['lists'], reader: Principal, command: string, params: Bag): Promise<Bag> => {
+  try {
+    return { result: await lists.methods[command]?.handle(params, reader, 'plugin-client') };
+  } catch (error) {
+    const refused = error as { code?: number; message?: string };
+    return { code: refused.code, message: refused.message };
+  }
+};
+
+it("a plugin writes a person's record while its owner lists it, keeping the owner, and says so", async () => {
+  const { host, users, lists, problems, close } = await served();
+  const cy = await as(host, users, 'cy');
+  const listed = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { delegates: ['hightea-pipe'] }));
+  expect(listed['result']).toMatchObject({ owner: 'user:cy', delegates: ['hightea-pipe'] });
+
+  const answer = await asking(lists, pluginOf('hightea-pipe'), 'x-ahpd/agents/put', PUT_ONE('mine', { name: 'Theirs now' }));
+  expect(answer['result']).toMatchObject({ id: 'mine', owner: 'user:cy', name: 'Theirs now', state: 'ready' });
+  expect(problems).toContain('x-ahpd-agents: delegated write: plugin:hightea-pipe make mine, owned by user:cy');
+  await close();
+});
+
+it('refuses a plugin the owner never listed, and writes nothing', async () => {
+  const { host, users, collection, lists, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { delegates: ['hightea-pipe'] }));
+
+  const answer = await asking(lists, pluginOf('other-plugin'), 'x-ahpd/agents/put', PUT_ONE('mine', { name: 'Not theirs' }));
+  expect(answer['code']).toBe(-32009);
+  expect(answer['message']).toContain('its owner has not delegated mine to plugin:other-plugin');
+  expect((await collection.get('mine'))?.['name']).toBe('mine');
+  await close();
+});
+
+it("revoking the delegation refuses the very next request", async () => {
+  const { host, users, lists, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { delegates: ['hightea-pipe'] }));
+  expect((await asking(lists, pluginOf('hightea-pipe'), 'x-ahpd/agents/put', PUT_ONE('mine'))).code).toBeUndefined();
+
+  // A put that says nothing about the list keeps it, as an omitted secret does;
+  // the owner empties it as themselves, and that is the whole of revoking.
+  const kept = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Still listed' }));
+  expect(kept['result']).toMatchObject({ delegates: ['hightea-pipe'] });
+  const revoked = await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Back to me', delegates: [] }));
+  expect(revoked['result']).not.toHaveProperty('delegates');
+
+  const after = await asking(lists, pluginOf('hightea-pipe'), 'x-ahpd/agents/put', PUT_ONE('mine', { name: 'Too late' }));
+  expect(after['code']).toBe(-32009);
+  await close();
+});
+
+it('refuses a plugin that names the delegates itself, so it cannot add itself', async () => {
+  const { host, users, lists, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { delegates: ['hightea-pipe'] }));
+
+  const answer = await asking(
+    lists,
+    pluginOf('hightea-pipe'),
+    'x-ahpd/agents/put',
+    PUT_ONE('mine', { delegates: ['hightea-pipe', 'other-plugin'] }),
+  );
+  expect(answer['code']).toBe(-32602);
+  expect(answer['message']).toContain('only user:cy\'s owner lists the plugins that may write it');
+  await close();
+});
+
+it('lets a listed plugin pause, disable and remove the record, and refuses it after the list is gone', async () => {
+  const { host, users, lists, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { delegates: ['hightea-pipe'] }));
+  const plugin = pluginOf('hightea-pipe');
+
+  expect((await asking(lists, plugin, 'x-ahpd/agents/pause', { id: 'mine' }))['result']).toMatchObject({ state: 'paused' });
+  expect((await asking(lists, plugin, 'x-ahpd/agents/disable', { id: 'mine' }))['result']).toMatchObject({ state: 'disabled' });
+  expect((await asking(lists, plugin, 'x-ahpd/agents/enable', { id: 'mine' }))['result']).toMatchObject({ state: 'ready' });
+
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { name: 'Mine again', delegates: [] }));
+  expect((await asking(lists, plugin, 'x-ahpd/agents/disable', { id: 'mine' }))['code']).toBe(-32009);
+  expect((await asking(lists, plugin, 'x-ahpd/agents/remove', { id: 'mine' }))['code']).toBe(-32009);
+  await close();
+});
+
+it('takes no delegates on a host record: only a person delegates', async () => {
+  const { host, users, close } = await served();
+  const gi = await as(host, users, 'gi');
+
+  const answer = await gi.call('x-ahpd/agents/put', {
+    id: 'ours', engine: 'checker', owner: 'host', name: 'Ours', delegates: ['hightea-pipe'], config: { target: 'a' },
+  });
+  expect(answer['code']).toBe(-32602);
+  expect(answer['message']).toContain("takes delegates only for a person's record");
+  await close();
+});
+
+it('a delegated put that is refused for being stale leaves no delegated write line', async () => {
+  const { host, users, lists, problems, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', PUT_ONE('mine', { delegates: ['hightea-pipe'] }));
+
+  // The plugin is listed, so the delegation carries it: what refuses this put is
+  // the revision it read, and the log must say nothing about a write that did
+  // not land.
+  const stale = await asking(lists, pluginOf('hightea-pipe'), 'x-ahpd/agents/put', PUT_ONE('mine', { name: 'Too late', ifRevision: 9 }));
+  expect(stale['code']).toBeDefined();
+  expect(problems.filter((line) => line.includes('delegated write'))).toEqual([]);
+
+  // The same plugin writing what it read commits, and that one is logged.
+  const fresh = await asking(lists, pluginOf('hightea-pipe'), 'x-ahpd/agents/put', PUT_ONE('mine', { name: 'On time', ifRevision: 1 }));
+  expect(fresh['result']).toMatchObject({ name: 'On time', revision: 2 });
+  expect(problems.filter((line) => line.includes('delegated write'))).toEqual([
+    'x-ahpd-agents: delegated write: plugin:hightea-pipe make mine, owned by user:cy',
+  ]);
+  await close();
+});

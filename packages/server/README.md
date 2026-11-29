@@ -3,7 +3,7 @@
 [![npm](https://img.shields.io/npm/v/%40ahpd%2Fserver)](https://www.npmjs.com/package/@ahpd/server)
 [![CI](https://github.com/ahpio/ahpd/actions/workflows/ci.yml/badge.svg)](https://github.com/ahpio/ahpd/actions/workflows/ci.yml)
 ![license MIT](https://img.shields.io/badge/license-MIT-blue)
-![node >=22.18](https://img.shields.io/badge/node-%3E%3D22.18-5fa04e)
+![node >=24](https://img.shields.io/badge/node-%3E%3D24-5fa04e)
 ![Agent Host Protocol 1.1.0](https://img.shields.io/badge/AHP-1.1.0-0b7285)
 
 [ahpio.com](https://ahpio.com) · [Docs](https://ahpio.github.io/ahpd/)
@@ -46,7 +46,7 @@ To upgrade, run `npm i -g @ahpd/server`, then `ahpd plugin update all` to move e
 
 npm 12 blocks install scripts unless told otherwise, and `node-pty` needs its script on Linux to build the terminal binding. Without it the daemon still runs, but terminals fall back to pipes (`isPty: false`). Add `--allow-scripts=node-pty` to the daemon's global install, or run `npm config set allow-scripts=node-pty --location=user` once.
 
-Needs Node 22.18 or later. Also runs on Bun and Deno.
+This owned fork requires Node 24 or later on Linux/macOS, or Bun 1.3.13 or later on those platforms. It does not claim Windows, Node 22 or Deno support. Native recovery is qualified only where actually tested.
 
 ## Commands
 

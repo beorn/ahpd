@@ -490,6 +490,12 @@ What these things are, rather than how they behave on the wire: a session is [SE
 | so do the settings chosen for a session | the configuration values in force are kept the same way, in the same store, and come back with it |
 | the sessions themselves come back either way | they are read from the backend's own transcripts, so what a store decides is only whether what this host added on top of them comes back too |
 
+Await `SessionStore.commit(id)` before an external effect to acknowledge that row's pending changes. A persistent adapter rejects on failure and retains unwritten changes for an explicit retry; logging or scheduling a write is insufficient. The memory adapter resolves immediately. `fileSessions()` preserves atomic whole-file publication, but this contract alone does not promise survival of a power loss or machine failure.
+
+The required `creation(id)` and `setCreation(id, value)` methods keep `SessionCreation` in that same row. It contains `phase` (reserved, admitted or complete), initial-prompt admission, and otherwise missing instructions, protocol model selection, prompt and captured customizations. Owner, provider, config, title, folder and chat remain in their ordinary fields. The store takes a detached snapshot of creation values; a later template change cannot change the saved request. Custom store adapters must implement these methods and acknowledged row commits together.
+
+An unreadable, malformed, unsupported-version or filename-mismatched session row remains listed by its filename identity. Reads and writes for that identity throw a named error and preserve its bytes; valid sibling rows remain readable. The store does not rename bad rows away. Repair the file explicitly and reopen the store to read it again. An unreadable store directory is an error; only an absent directory opens empty.
+
 ### A client that stops reading
 
 A client that reads slower than the host writes leaves every frame it has not
@@ -499,9 +505,14 @@ the socket's own business. `clientQueueBytes` bounds it, 16 MiB by default;
 `0` sets no limit, as VS Code's host writes to an open socket whatever it holds.
 Before each send the peer reads what its wire still holds - `bufferedAmount` on
 Node's `ws` and on Deno's `WebSocket`, `getBufferedAmount` on Bun, the write
-buffer's length on stdio - and a client past the limit is named in the log and
-closed rather than written to. The frame that would have crossed the limit is
-dropped with the close, and so is every answer still in flight to it.
+buffer's length on stdio - less the part of the frame the socket has still to
+write, and a client whose queue is past the limit behind that frame is named in the log
+and closed rather than written to. The frame that would have crossed the limit
+is dropped with the close, and so is every answer still in flight to it. The
+frame in flight is set aside because one frame is not a queue: a session
+snapshot that weighs more than the limit still reaches a client that is reading
+it, and the client this bound closes is one whose frames are piling up behind
+that frame.
 
 A client closed this way is not a client lost: it reconnects with its
 `lastSeenServerSeq` as any client does, and is answered from the replay buffer

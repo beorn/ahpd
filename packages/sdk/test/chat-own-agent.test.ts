@@ -7,6 +7,7 @@ import { directory, hello, peer, signIn } from './users-gate-helpers.js';
 import { WORK } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
 import type { Agent, Start } from '../src/types/agent.js';
+import type { Session } from '../src/types/session.js';
 import type { HostOptions } from '../src/types/host.js';
 
 /*
@@ -35,7 +36,19 @@ const other = (starts: Start[]): Agent => {
         room: { type: 'string', title: 'Room' },
       } };
     },
-    create: (start: Start) => { starts.push(start); return base.create(start); },
+    /*
+     * A chat of its own is a conversation of its own, under the id it was
+     * started with, as a real backend's is. The echo example answers its
+     * session's id for every chat, and this fork records the id a backend
+     * answers as soon as it has one (spawn.ts `keepBackendId`), so without
+     * this the chat would be recorded as the session's own conversation
+     * (#463 sync).
+     */
+    create: (start: Start) => {
+      starts.push(start);
+      const made = base.create(start) as Session;
+      return start.chatId === undefined ? made : { ...made, agentId: () => start.chatId! };
+    },
   };
 };
 

@@ -1,0 +1,96 @@
+{
+  "name": "@ahpd/deploy",
+  "version": "0.15.0-rc.4",
+  "type": "module",
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "description": "Git deploy driver for ahpd: one call places service S on machine M at version X in a release folder and switches a current symlink, or says loudly why it did not. Served as the x-hh-deploys:// channel (operation deploy) with each run's journal at hh-deploys://<deployId>/log.",
+  "keywords": [
+    "ahp",
+    "ahpd",
+    "deploy",
+    "release",
+    "git"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build:bin": "bun build src/bin.ts --target=node --outfile dist/bin.js",
+    "prepack": "tsc -p . && bun run build:bin",
+    "test": "cd ../.. && node tools/test-run.mjs packages/deploy/test"
+  },
+  "files": [
+    "dist",
+    "src",
+    "LICENSE"
+  ],
+  "ahpd": {
+    "entry": "./dist/index.js",
+    "title": "Deploy",
+    "description": "This machine's deploys as the x-hh-deploys:// channel: run one deploy of a service at a version, and read what each run did from its journal.",
+    "categories": [],
+    "contracts": {
+      "methods": [
+        "x-ahpd/deploy/run",
+        "x-ahpd/deploy/report"
+      ],
+      "channels": [
+        "x-hh-deploys"
+      ],
+      "resourceProviders": [
+        "hh-deploys"
+      ],
+      "grants": [
+        "deploy"
+      ]
+    },
+    "optionsSchema": {
+      "type": "object",
+      "required": [
+        "files",
+        "socket"
+      ],
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "process-compose's -f files as absolute paths, in the order it is given them: this machine's services are read from the same files the services plugin watches."
+        },
+        "socket": {
+          "type": "string",
+          "description": "Absolute path of process-compose's Unix socket (its -u). Never TCP."
+        },
+        "machine": {
+          "type": "string",
+          "description": "The machine's name as messages say it. Default: the host name."
+        },
+        "stateDir": {
+          "type": "string",
+          "description": "Where this machine's deploy state sits (one folder per service). Default: the configuration directory."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "@hallohuman/hightea-services": "workspace:*",
+    "tar": "^7.5.23"
+  },
+  "bin": {
+    "ahpd-host-install": "./dist/bin.js"
+  }
+}

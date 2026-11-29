@@ -27,8 +27,9 @@ import {
   alwaysAsks, asksForTool, confirmationOptions, getAutoApproval as autoApprovalOf, isDeniedByPermissions, isForbiddenSnapshotWrite, managedDecision,
   permissionRulesOf,
 } from './permissions.js';
+import { permissionRuleProblem } from '../access/permissionrules.js';
 import { mcpServerOf } from './permissions.js';
-import type { ToolApproval } from './permissions.js';
+import type { PermissionRules, ToolApproval } from './permissions.js';
 import { vscodeRootProperties } from '../vscoderootconfig.js';
 import { PENDING_CONFIRMATION_FIELDS } from '../types/agent.js';
 import type { PendingConfirmation } from '../types/agent.js';
@@ -45,7 +46,7 @@ import type { Connection } from '../types/host.js';
 import type { Session, SubagentChat, SubagentRequest } from '../types/session.js';
 import type { MessageAttachment } from '@microsoft/agent-host-protocol';
 import type { ResourceStore } from '../types/resources.js';
-import type { MayRunTool, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
+import type { MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
 import { isWorkspaceless } from './lifecycle.js';
 import { AGENT_HOST_WORKSPACELESS_INSTRUCTIONS } from '../vscode/workspacelessinstructions.js';
 import type { Move } from './lifecycle.js';
@@ -147,6 +148,7 @@ export interface Spawn {
     sender?: Connection,
     askedInstructions?: string[],
     own?: { agent: Agent; config: Record<string, unknown> },
+    freshConversation?: boolean,
   ): Promise<Session>;
   /**
    * Set every plugin plan's `changed` on the entry it closes over.
@@ -234,6 +236,7 @@ export function createSpawn(ctx: HostContext): Spawn {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L1127-L1152
    */
   const raiseTurnEnd = (end: Omit<TurnEndEvent, 'type'>): void => {
+    ctx.settleInitialPrompt(end);
     const sender = end.sender ?? senderOf(end.turnId) ?? kept.sender(idOf(end.session), end.turnId);
     void fire({ ...end, type: 'turn_end', ...(sender === undefined ? {} : { sender }) });
     if (end.channel === sessions.get(end.session)?.defaultChat) ctx.settleRun(end.session, runEndingOf(end.reason));
@@ -558,6 +561,24 @@ export function createSpawn(ctx: HostContext): Spawn {
     return ctx.principalFor(owner)?.can('config:permissions') === true;
   };
 
+  /**
+   * The rules a question is judged by, each one that can match nothing said
+   * once by name: a rule that does not parse, or a bare name with a wildcard,
+   * would otherwise answer every question with a plain no and leave its
+   * writer to find out why nothing was allowed.
+   */
+  const saidRules = new Set<string>();
+  const rulesSaid = (rules: PermissionRules): PermissionRules => {
+    for (const rule of [...rules.allow, ...rules.deny, ...rules.ask]) {
+      if (saidRules.has(rule)) continue;
+      const problem = permissionRuleProblem(rule);
+      if (problem === undefined) continue;
+      saidRules.add(rule);
+      ctx.log.warn(problem);
+    }
+    return rules;
+  };
+
   /** The rules the owner of a session keeps for their own sessions, or nothing. */
   const personRulesOf = (session: string): Bag | undefined => {
     const person = personOf(kept.owner(idOf(session)));
@@ -647,7 +668,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       ...(commandLine === undefined ? {} : { commandLine }),
       ...(signal.requestSandboxBypass === true ? { requestSandboxBypass: true } : {}),
       // The session's rules, then its owner's own, then the host's.
-      rules: permissionRulesOf(owning?.config.permissions, personRulesOf(session), ctx.rootConfig.permissions),
+      rules: rulesSaid(permissionRulesOf(owning?.config.permissions, personRulesOf(session), ctx.rootConfig.permissions)),
       context: { ...(folders[0] === undefined ? {} : { workingDirectory: folders[0] }), homeDirectory: homedir(), ignorePathCase: process.platform === 'win32' || process.platform === 'darwin' },
       workingDirectories: folders,
       ...(attachments === undefined ? {} : { attachmentsDirectory: attachments }),
@@ -964,17 +985,30 @@ export function createSpawn(ctx: HostContext): Spawn {
    * keyed by and what a listed session is found again by.
    */
   const recordSessionProvider = (uri: string, agent: Agent, session: Session): void => {
-    kept.setProvider(idOf(uri), agent.provider);
+    if (kept.provider(idOf(uri)) !== agent.provider) kept.setProvider(idOf(uri), agent.provider);
     if (kept.uri?.(idOf(uri)) === undefined) kept.setUri?.(idOf(uri), uri);
     const own = session.agentId();
     if (own !== undefined && own !== '') {
-      kept.setProvider(own, agent.provider);
+      if (kept.provider(own) !== agent.provider) kept.setProvider(own, agent.provider);
       keepFolder(own, sessions.get(uri)?.workingDirectory);
+      /*
+       * A conversation that was unlisted has come back on purpose: this is a
+       * session made again on the id the unlist answered with, and the mark
+       * that kept its row off every listing goes with it (`SessionStore.unlisted`).
+       */
+      if (kept.unlisted?.(own) === true) kept.setUnlisted?.(own, false);
     }
+    /*
+     * And the host's own id for it, which a backend that names its conversation
+     * only after the first prompt leaves as the row's: a session made on the id
+     * an unlist answered with is that conversation back on purpose, whichever
+     * of the two the mark was written under.
+     */
+    if (kept.unlisted?.(idOf(uri)) === true) kept.setUnlisted?.(idOf(uri), false);
   };
 
   /**
-   * The session's tree, written down as a commit of its own.
+   * The session's tree, written down as a checkpoint of its own.
    *
    * A source with no checkpoints is a source that answers the session's
    * changes from what it saw the tools write, which is what every host did
@@ -1140,6 +1174,7 @@ export function createSpawn(ctx: HostContext): Spawn {
     sender?: Connection,
     askedInstructions?: string[],
     own?: { agent: Agent; config: Record<string, unknown> },
+    freshConversation?: boolean,
   ): Promise<Session> => {
     /*
      * The backend that actually runs this session.
@@ -1191,6 +1226,7 @@ export function createSpawn(ctx: HostContext): Spawn {
           restart: options.nodeRestart ?? 'end',
           start: (asked: NestedAsked) => connect(asked.id, {
             plugins: asked.plugins,
+            innerId: asked.innerId,
             ...(asked.cwd === undefined ? {} : { cwd: asked.cwd }),
             ...(asked.record === undefined ? {} : { record: asked.record }),
           }),
@@ -1343,6 +1379,16 @@ export function createSpawn(ctx: HostContext): Spawn {
       ctx.served.set(uri, open);
       return { ...opened, setTools: (now) => opened.setTools(held(now)) };
     };
+    /** A pass-through to one upstream MCP server, closed with the session as a tools endpoint is. */
+    const proxyServer = (upstream: ProxyUpstream): ProxyEndpoint | undefined => {
+      if (bare) return undefined;
+      const opened = options.toolsServers?.openProxy(upstream);
+      if (opened === undefined) return undefined;
+      const open = ctx.served.get(uri) ?? [];
+      open.push(opened);
+      ctx.served.set(uri, open);
+      return opened;
+    };
     /*
      * What this backend is told about the folders it is handed.
      *
@@ -1429,9 +1475,12 @@ export function createSpawn(ctx: HostContext): Spawn {
     let reported = false;
     // Whose work the session is, as the store keeps it.
     const ownerOfSession = kept.owner(idOf(uri));
-    const wired: Start = {
+    const conversation = freshConversation ?? ctx.heldChats(idOf(uri)).find((one) => one.uri === chatUri)?.sessionConversation;
+    // Only this unpublished builder may fill the read-only observation after its birth barrier.
+    const wired: Omit<Start, 'neverSpoken'> & { neverSpoken?: boolean } = {
       uri,
       chatUri,
+      ...(conversation === undefined ? {} : { sessionConversation: conversation }),
       trusted: trustedBy,
       // The operator's `eligibleForAutoApproval`, read for the backend at each call by the same reading as a question's.
       ...(options.managedRules === 'handed' ? {} : {
@@ -1493,7 +1542,7 @@ export function createSpawn(ctx: HostContext): Spawn {
        */
       ...(plugins.length === 0 ? {} : { plugins }),
       ...(denied.length === 0 ? {} : { deniedMcpServers: denied }),
-      ...(options.toolsServers === undefined ? {} : { toolsServer }),
+      ...(options.toolsServers === undefined ? {} : { toolsServer, proxyServer }),
       // Resolved here rather than left for the backend to default, so what a
       // call waits is one number the host decided and a deployment set once.
       clientToolTimeoutMs: options.clientToolTimeoutMs ?? DEFAULT_CLIENT_TOOL_TIMEOUT_MS,
@@ -1838,20 +1887,7 @@ export function createSpawn(ctx: HostContext): Spawn {
          * does not exist.
          */
         if (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled') {
-          const own = byChat.get(chatUri)?.chat.agentId();
-          /*
-           * A chat of another backend's transcript is that backend's: the
-           * session's provider is not what a resume of that id reads, and the
-           * folder under it is the session's. The chat's own backend is on
-           * `Held.backends` and its row, which is where a start reads it.
-           */
-          if (!foreign && own !== undefined && own !== '') {
-            if (kept.provider(own) !== agent.provider) kept.setProvider(own, agent.provider);
-            keepFolder(own, sessions.get(uri)?.workingDirectory);
-          }
-          if (own !== undefined && own !== '' && ctx.recordedChat(idOf(uri), chatUri)?.backendId !== own) {
-            ctx.keepChat(uri, chatUri, own, false);
-          }
+          keepBackendId();
         }
         /*
          * The title the backend derived, when it moved on the session's default
@@ -2071,6 +2107,7 @@ export function createSpawn(ctx: HostContext): Spawn {
         if (sender !== undefined) kept.setSender(idOf(uri), transcriptId, sender);
       },
       onHandshake: () => {
+        keepBackendId();
         reported = true;
         setAgentModels(uri);
       },
@@ -2097,14 +2134,69 @@ export function createSpawn(ctx: HostContext): Spawn {
      */
     const existing = sessions.get(uri);
     const foreign = existing !== undefined ? agent !== existing.agent : own !== undefined && agent !== own.agent;
+    /** Keep the backend's id when first known, before a lazy backend sends its first prompt. */
+    const keepBackendId = (): void => {
+      const named = byChat.get(chatUri)?.chat.agentId();
+      // A foreign chat keeps its backend on its own row, not the session's provider/folder.
+      if (!foreign && named !== undefined && named !== '') {
+        if (kept.provider(named) !== agent.provider) kept.setProvider(named, agent.provider);
+        keepFolder(named, sessions.get(uri)?.workingDirectory);
+      }
+      if (named !== undefined && named !== '' && ctx.recordedChat(idOf(uri), chatUri)?.backendId !== named) {
+        ctx.keepChat(uri, chatUri, named, false);
+      }
+    };
     /*
      * A backend answers its session at once, and the rest of this start runs in
      * the same tick it was asked in; or it answers a promise, for a step to
      * make first, and the session is held once that step is made, the start's
      * failure being the failure of whatever asked for it.
      */
+    const flush = kept.flush?.bind(kept);
+    const reportsPrompt = used === agent && used.promptStart === 'reported' && flush !== undefined
+      && kept.nested?.(idOf(uri)) === undefined && kept.external?.(idOf(uri)) !== true
+      && resuming?.forkAt === undefined;
+    // Only initial host creation establishes original ownership, before any backend handshake can run.
+    if (freshConversation === true) {
+      /*
+       * Its harness and folder first. A changed chat binding is saved before
+       * its setter returns, and that save writes the whole record, so a folder
+       * kept after it would be missing from the record a host killed in this
+       * tick leaves behind, which a restore-on-open then reopens with no
+       * folder. The harness goes with it because a row that holds only a
+       * folder is an empty row, and an empty row is not kept. A start that
+       * fails forgets the whole row, as it does the title kept before it.
+       */
+      kept.setProvider(idOf(uri), agent.provider);
+      keepFolder(idOf(uri), workingDirectory);
+      ctx.keepChat(uri, chatUri, chatId ?? idOf(uri), true, undefined, undefined, true, reportsPrompt ? true : undefined);
+    }
+    if (reportsPrompt && flush !== undefined) {
+      flush();
+      wired.beforePrompt = (backendId) => {
+        if (backendId === '') throw new Error('A provider prompt needs its actual native conversation id');
+        // Retry both the mutation and the barrier even when a failed prior flush changed memory.
+        ctx.keepChat(uri, chatUri, backendId, false, undefined, undefined, undefined, false);
+        flush();
+      };
+      const recorded = ctx.recordedChat(idOf(uri), chatUri);
+      if (recorded?.sessionConversation === true && recorded.neverSpoken === true
+        && recorded.backendId === (resuming?.resume ?? chatId ?? idOf(uri))) wired.neverSpoken = true;
+    }
     const made = used.create(wired);
     const session = made instanceof Promise ? await made : made;
+    /*
+     * #38506: `close` is required of a Session, and every close of a chat
+     * calls it, but a plugin's agent is plain JavaScript and only the agent is
+     * checked at `registerAgent`, never what its `create` answers. A session
+     * without it holds nothing it can be asked to end, so it is let go of as
+     * closed, and said here once by chat and provider, rather than throwing
+     * half way through a removal and in every host stop.
+     */
+    if (typeof (session as Partial<Session>).close !== 'function') {
+      log.error(`${chatUri}: agent ${used.provider} made a session without close(); every Session needs one, so it is let go of as already closed`);
+      (session as { close: Session['close'] }).close = () => {};
+    }
     titled = session;
     const now = new Date().toISOString();
     const held = existing ?? {
@@ -2182,6 +2274,7 @@ export function createSpawn(ctx: HostContext): Spawn {
     ctx.keepChat(
       uri, chatUri, chatId ?? idOf(uri), held.defaultChat === chatUri,
       foreign ? agent.provider : undefined, foreign ? config : undefined,
+      conversation,
     );
     // And the folder it works in, which is where a backend is told to look for
     // it after a restart. Only on a change, so a chat started again in the
@@ -2192,8 +2285,15 @@ export function createSpawn(ctx: HostContext): Spawn {
      *
      * The baseline is what a session's own changes are measured from, so it is
      * written as the session starts and left alone from then on - a session
-     * started again finds the ref already there. This is the one road to a
-     * running backend, so it is the one place every session is given one.
+     * started again in this host keeps the tree it was given. This is the one
+     * road to a running backend, so it is the one place every session is given
+     * one.
+     *
+     * Only a session that starts here: one brought back from its backend's
+     * record began on a tree this host never saw, and the tree there now is
+     * not it, so a baseline written now would count its earlier work as none.
+     * It keeps the one this host holds, or has none, and its counts are then
+     * unknown. A fork is a new session, and starts from the tree it finds.
      *
      * The session's counts are read behind it, so that a row says what this
      * session did rather than what its folder holds: until a turn has ended
@@ -2201,8 +2301,9 @@ export function createSpawn(ctx: HostContext): Spawn {
      * of nothing and the right answer for a session that has done nothing yet.
      */
     if (held.workingDirectory !== undefined) {
+      const broughtBack = resuming?.resume !== undefined && resuming.forkAt === undefined;
       // Held until written, which a turn waits on before its backend is handed it.
-      const written = checkpointOf(held.workingDirectory, uri, BASELINE_TURN)
+      const written = (broughtBack ? Promise.resolve() : checkpointOf(held.workingDirectory, uri, BASELINE_TURN))
         .finally(() => { if (ctx.baselineCheckpoints.get(uri) === written) ctx.baselineCheckpoints.delete(uri); });
       ctx.baselineCheckpoints.set(uri, written);
       void written.then(() => refreshSessionChangesSummary(uri));
@@ -2243,6 +2344,8 @@ export function createSpawn(ctx: HostContext): Spawn {
         finally { booking = false; }
       },
     });
+    // An eager backend can finish its handshake before create returns its Session.
+    keepBackendId();
     /*
      * Whether this chat may move, said where what its state or its session's
      * row holds differs. Both are built from `movable` as they are read, so a

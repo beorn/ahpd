@@ -116,6 +116,8 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
   page: { type: 'string', description: "The vendor's install page, for a system the install lines do not cover." },
   env: { type: 'object', additionalProperties: envValue, description: "Environment variables merged over the daemon's own for the child, by variable name. A variable is a credential wherever the server keeps one, so each answers <set>; a value written { \"$secret\": \"host:<name>\" } is read from the vault for this agent's owner." },
   cwd: { type: 'string', description: "The directory the server runs in; the session's working directory when absent." },
+  sessionIdEnv: { type: 'string', description: 'Host-only environment variable supported by this server for its forced conversation UUID.' },
+  spawnGuard: { type: 'string', enum: ['inherited-fd-v1'], description: 'Qualified bridge capability: retain the inherited child guard until OS exit.' },
   authenticate: {
     type: 'object',
     properties: { methodId: { type: 'string' } },
@@ -123,6 +125,11 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
     description: 'The sign-in to send after the handshake, as the methodId of a method the server lists in authMethods. A value naming one it does not offer fails the turn that opened.',
   },
   honoursTrust: { type: 'boolean', description: "Whether this agent asks before it loads a project's own settings and hooks. Absent, a session of it in a folder the host did not vouch for is refused rather than started, because ACP carries no trust field." },
+  mcpServers: {
+    type: 'array',
+    items: { type: 'string' },
+    description: "The MCP servers this record is offered, by their names in the host's mcpServers. Absent, it inherits them all; present, it is handed exactly these, and a name the host does not have fails the session rather than leaving it short a server.",
+  },
   // Read by `machineOf` as well as described here, so a wrongly written block
   // is refused with a line naming the field and never a value. A variable's
   // value is read where the machine is made, so a `$secret` reaches this
@@ -261,6 +268,25 @@ const kindSchema = (): Record<string, unknown> => ({
 /** One of the two ways an agent hears its list moved, for a value that says one. */
 const changedOf = (value: unknown): ToolsChanged | undefined =>
   value === 'notify' || value === 'list' ? value : undefined;
+
+/**
+ * A record's own list of MCP server names, read as written (#39079).
+ *
+ * A list that is not a list of names refuses the record, naming the field and
+ * the position of the entry that is not one: dropping the entry instead would
+ * open a session with a narrower list than the record wrote, which is the
+ * failure this field exists to prevent.
+ */
+const serverNamesOf = (record: string, declared: unknown): string[] => {
+  if (!Array.isArray(declared)) {
+    throw new Error(`${record}.mcpServers is not a list of names; a record's field is read as written`);
+  }
+  const bad = declared.findIndex((one) => typeof one !== 'string');
+  if (bad !== -1) {
+    throw new Error(`${record}.mcpServers[${bad}] is not a name; a record's list is read as written rather than shrunk`);
+  }
+  return declared as string[];
+};
 
 /**
  * What the plugin's own options are for every agent of one load.
@@ -449,6 +475,11 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
   const hostTools = typeof config['hostTools'] === 'boolean' ? config['hostTools'] : shared.hostTools;
   const toolsChanged = changedOf(config['toolsChanged']) ?? shared.toolsChanged;
   const honoursTrust = typeof config['honoursTrust'] === 'boolean' ? config['honoursTrust'] : row?.honoursTrust;
+  // #39079: the servers this record is offered by name. Absent inherits the host's whole map, so a record written
+  // before this field keeps the sessions it had; a written list is taken as written, empty included, and an entry
+  // that is not a name refuses the record rather than leaving the list shorter than the one it wrote.
+  const declaredServers = config['mcpServers'];
+  const mcpServers = declaredServers === undefined ? row?.mcpServers : serverNamesOf(record.id, declaredServers);
   const cutTurns = config['cutTurns'] === 'error' || config['cutTurns'] === 'complete' ? config['cutTurns'] : undefined;
   const stderrTail = config['stderrTail'] === 'sentence' || config['stderrTail'] === 'log' ? config['stderrTail'] : undefined;
   const portFailures = config['portFailures'] === 'spawn' || config['portFailures'] === 'message' ? config['portFailures'] : undefined;
@@ -476,6 +507,8 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     : undefined;
   return {
     command,
+    ...(config['sessionIdEnv'] === undefined ? {} : { sessionIdEnv: String(config['sessionIdEnv']) }),
+    ...(config['spawnGuard'] === 'inherited-fd-v1' ? { spawnGuard: 'inherited-fd-v1' as const } : {}),
     provider: record.id,
     displayName: record.name,
     log: shared.log,
@@ -487,6 +520,7 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     ...(signedIn === undefined ? {} : { authenticate: signedIn }),
     ...(hostTools === undefined ? {} : { hostTools }),
     ...(honoursTrust === undefined ? {} : { honoursTrust }),
+    ...(mcpServers === undefined ? {} : { mcpServers }),
     ...(toolsChanged === undefined ? {} : { toolsChanged }),
     ...(cutTurns === undefined ? {} : { cutTurns }),
     ...(stderrTail === undefined ? {} : { stderrTail }),
@@ -531,11 +565,15 @@ const engineOf = (host: PluginHost, values: Record<string, unknown>): Engine => 
       const row = shipped[record.id] ?? (base === undefined ? undefined : shipped[base]);
       return row === undefined ? undefined : made.find((one) => one.name === row.name);
     },
-    hostOnly: ['base', 'command', 'args', 'cwd', 'machine', 'install'],
+    hostOnly: ['base', 'command', 'args', 'cwd', 'machine', 'install', 'sessionIdEnv', 'spawnGuard'],
     keyVariables: KEY_VARIABLES,
     open: (record) => acpAgent({
       ...optionsOfRecord(shared, record),
-      presetOf: () => optionsOfRecord(shared, record),
+      // #39059: the same reader a record's `env` is read through, so a `$secret` in a record's `mcpServers` entry
+      // resolves at the session's open instead of reaching the agent as an object ACP cannot carry.
+      secret: (name) => host.secret(name),
+      ...(host.hostId === undefined ? {} : { hostScope: { configDir: host.configDir, hostId: host.hostId } }),
+      presetOf: () => ({ ...optionsOfRecord(shared, record), ...(host.hostId === undefined ? {} : { hostScope: { configDir: host.configDir, hostId: host.hostId } }) }),
     }),
   };
 };

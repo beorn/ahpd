@@ -288,9 +288,25 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       if (action.type === 'chat/turnCancelled') {
         kept?.submitted.clear();
         const steering = (ctx.stateOf(chat)?.steeringMessage as Bag | undefined)?.id;
-        if (typeof steering !== 'string') return;
-        kept?.senders.delete(steering);
-        dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'steering', id: steering });
+        if (typeof steering === 'string') {
+          kept?.senders.delete(steering);
+          dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'steering', id: steering });
+        }
+        /*
+         * #39357: a cancelled turn that was not the person's stop leaves the
+         * queue stranded — the head someone queued waits for a turn nothing
+         * starts. Drain it as a completion does. A stop still starts nothing:
+         * the fork's agent-acp stamps a cancel it did not stop with
+         * `reason: 'cancelled'` and one the person stopped with
+         * `reason: 'interrupted'`.
+         *
+         * Only a named `cancelled` drains. An absent reason is a stop too: an
+         * older agent-acp, or any emitter that does not stamp one, must not be
+         * able to start the next turn after a person stopped this one — and
+         * starting a turn the person stopped is the worse failure, so the
+         * unknown case drains nothing (@cto, #39380 review of PR #140).
+         */
+        if (String(action.reason ?? '') === 'cancelled') queueMicrotask(() => { tryConsume(chat); });
         return;
       }
       if (action.type === 'chat/turnComplete') queueMicrotask(() => { tryConsume(chat); });

@@ -1,4 +1,4 @@
-import { expect, describe, it } from 'vitest';
+import { expect, describe, it, vi } from 'vitest';
 import { createHost } from '../src/host.js';
 import { answerTools, toolServers } from '../src/tools/server.js';
 import { toMcpContent } from '../src/tools/mcpcontent.js';
@@ -112,37 +112,29 @@ describe('a session\'s tools server', () => {
     });
   });
 
-  it('fails a tool that never settles once the bound runs out, and says so once', async () => {
-    const said: string[] = [];
-    const servers = toolServers({ origin: () => ORIGIN, timeoutMs: 20, onProblem: (line) => { said.push(line); } });
-    const opened = servers.open([{
-      definition: { name: 'hang' },
-      run: () => new Promise<string>(() => {}),
-    }]) as ToolsEndpoint;
-    const { said: answer } = await call(servers, opened, 'tools/call', { name: 'hang' });
-    expect(answer.result).toEqual({
-      content: [{ type: 'text', text: 'hang did not answer in 0 s' }],
-      isError: true,
-    });
-    expect(said).toEqual(['hang did not answer in 0 s, so its call was failed']);
-  });
-
-  it('drops the answer of a tool that settles after the bound', async () => {
-    const said: string[] = [];
-    const servers = toolServers({ origin: () => ORIGIN, timeoutMs: 10, onProblem: (line) => { said.push(line); } });
-    let late: (text: string) => void = () => {};
-    const opened = servers.open([{
-      definition: { name: 'slow' },
-      run: () => new Promise<string>((resolve) => { late = resolve; }),
-    }]) as ToolsEndpoint;
-    const { said: answer } = await call(servers, opened, 'tools/call', { name: 'slow' });
-    late('too late');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(answer.result).toEqual({
-      content: [{ type: 'text', text: 'slow did not answer in 0 s' }],
-      isError: true,
-    });
-    expect(said).toHaveLength(1);
+  /*
+   * A call that never settles is the failure that used to be silent: no answer,
+   * no throw, nothing for the model to read, so its turn stood until the harness
+   * gave up on it (#39059).
+   */
+  it('tells the agent a tool that never answered, naming the tool and the budget', async () => {
+    vi.useFakeTimers();
+    try {
+      const { servers, endpoint } = serving();
+      const opened = servers.open([{
+        definition: { name: 'silent' },
+        run: () => new Promise<string>(() => {}),
+      }]) as ToolsEndpoint;
+      const pending = call(servers, opened, 'tools/call', { name: 'silent' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const { said } = await pending;
+      expect(said.result).toEqual({
+        content: [{ type: 'text', text: 'silent did not answer within 60 s' }],
+        isError: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('refuses a token that is not this session\'s, before reading the call', async () => {
@@ -415,6 +407,22 @@ describe('a client\'s tool, run through the server', () => {
     expect(said.result).toEqual({ content: [{ type: 'text', text: 'the client went away' }], isError: true });
   });
 
+  it('tells the agent a client\'s tool that never answered, the same way', async () => {
+    vi.useFakeTimers();
+    try {
+      const { servers, endpoint } = serving(() => new Promise<ClientCallAnswer>(() => {}));
+      const pending = call(servers, endpoint, 'tools/call', { name: 'vscode__openFile', arguments: {} });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const { said } = await pending;
+      expect(said.result).toEqual({
+        content: [{ type: 'text', text: 'vscode__openFile did not answer within 60 s' }],
+        isError: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('still refuses a client\'s tool when it was handed no runner', async () => {
     const { servers, endpoint } = serving();
     const { said } = await call(servers, endpoint, 'tools/call', { name: 'vscode__openFile', arguments: {} });
@@ -523,36 +531,6 @@ describe('one answer, for any list of tools', () => {
       id: 7,
       result: { content: [{ type: 'text', text: 'peeked here' }] },
     });
-  });
-
-  it('fails a tool that never settles after the bound it was handed', async () => {
-    const said: string[] = [];
-    const held = serving({
-      tools: [{ definition: { name: 'hang' }, run: () => new Promise<string>(() => {}) }],
-      timeoutMs: 20,
-      onProblem: (line) => { said.push(line); },
-    });
-    expect((await ask(held, 'tools/call', { name: 'hang' })).said).toEqual({
-      jsonrpc: '2.0',
-      id: 7,
-      result: { content: [{ type: 'text', text: 'hang did not answer in 0 s' }], isError: true },
-    });
-    expect(said).toEqual(['hang did not answer in 0 s, so its call was failed']);
-  });
-
-  it('waits for a tool as long as it takes when the bound is zero', async () => {
-    const said: string[] = [];
-    const held = serving({
-      tools: [{ definition: { name: 'slow' }, run: () => new Promise<string>((resolve) => { setTimeout(() => { resolve('done at last'); }, 40); }) }],
-      timeoutMs: 0,
-      onProblem: (line) => { said.push(line); },
-    });
-    expect((await ask(held, 'tools/call', { name: 'slow' })).said).toEqual({
-      jsonrpc: '2.0',
-      id: 7,
-      result: { content: [{ type: 'text', text: 'done at last' }] },
-    });
-    expect(said).toEqual([]);
   });
 
   it('refuses a GET, a batch and a method it does not answer, with no token in the way', async () => {

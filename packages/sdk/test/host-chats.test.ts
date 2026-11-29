@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,7 +9,9 @@ import {
   resetSdk, actions, claude, createHost, defaultChatOf, echo, emit, flushed, hello, machine, open, peer, sdk, sendAnswered, serving, startedBySend,
   sessionQueries, settle, running, wrote,
 } from './support/host.js';
-import { fileSessions, memorySessions } from '../src/sessions/sessions.js';
+import { memorySessions } from '../src/sessions/sessions.js';
+import { fileSessions } from './support/restart-stores.js';
+import type { StoredChat } from '../src/types/sessions.js';
 import { idOf, Status } from '../src/sessions/catalog.js';
 import { chatUriFor } from '../src/host/channels.js';
 import { undeclaredIn } from './support/wire.js';
@@ -17,11 +19,84 @@ import { startedNow } from './support/started.js';
 import type { Agent, Bag, HostOptions, Session, Start } from '@ahpd/sdk';
 import { WORK } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
-import { clearFolder } from '../../../tools/holders.ts';
+
+/*
+ * #37472: reads of what the folder says take no writer, so they never end a
+ * live host's store; restarts go through the shared fileSessions.
+ */
+const savedChats = (dir: string, id: string): StoredChat[] => {
+  const file = join(dir, `${encodeURIComponent(id)}.json`);
+  if (!existsSync(file)) return [];
+  return (JSON.parse(readFileSync(file, 'utf8')) as { chats?: StoredChat[] }).chats ?? [];
+};
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
 
 beforeEach(resetSdk);
+
+describe('35117 durable first-prompt provenance', () => {
+  // AC1: provider-level fallback tests cannot prove the host persisted permission before creating the backend.
+  const opening = async (sessions: ReturnType<typeof memorySessions>, starts: Start[], reported = true) => {
+    const base = echo({ path: WORK, pace: 0 });
+    const agent: Agent = {
+      ...base,
+      ...(reported ? { promptStart: 'reported' as const } : {}),
+      create: (start) => { starts.push(start); return base.create(start); },
+    };
+    const host = createHost({ path: WORK, agents: [agent], sessions });
+    const client = host.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    return { host, create: () => client.handle({
+      method: 'createSession', params: { channel: 'ahp-session:/unspoken', provider: 'echo' },
+    }) };
+  };
+
+  it('does not create a backend when the initial provenance barrier fails', async () => {
+    const starts: Start[] = [];
+    const store = memorySessions();
+    store.flush = () => { throw new Error('birth write refused'); };
+    const { host, create } = await opening(store, starts);
+    try {
+      await expect(create()).rejects.toThrow('birth write refused');
+      expect(starts).toHaveLength(0);
+    } finally { await host.close(); }
+  });
+
+  it('retries the native-id and false-marker barrier after a failed first attempt', async () => {
+    const starts: Start[] = [];
+    const store = memorySessions();
+    const flush = vi.fn();
+    store.flush = flush;
+    const { host, create } = await opening(store, starts);
+    try {
+      await create();
+      expect(starts).toHaveLength(1);
+      const start = starts[0]!;
+      expect(start.neverSpoken).toBe(true);
+      expect(store.chats('unspoken')).toMatchObject([{ sessionConversation: true, neverSpoken: true }]);
+      expect(flush).toHaveBeenCalled();
+      flush.mockImplementationOnce(() => { throw new Error('first prompt write refused'); });
+      expect(() => start.beforePrompt?.('rebound-native')).toThrow('first prompt write refused');
+      start.beforePrompt?.('rebound-native');
+      expect(store.chats('unspoken')).toMatchObject([{ backendId: 'rebound-native', neverSpoken: false }]);
+      expect(flush).toHaveBeenCalledTimes(3);
+    } finally { await host.close(); }
+  });
+
+  it.each(['no durable flush', 'no prompt reporting'])('keeps unknown provenance with %s', async (missing) => {
+    const starts: Start[] = [];
+    const store = memorySessions();
+    if (missing === 'no durable flush') delete store.flush;
+    const { host, create } = await opening(store, starts, missing !== 'no prompt reporting');
+    try {
+      await create();
+      expect(starts).toHaveLength(1);
+      expect(starts[0]).not.toHaveProperty('neverSpoken');
+      expect(starts[0]).not.toHaveProperty('beforePrompt');
+      expect(store.chats('unspoken')[0]).not.toHaveProperty('neverSpoken');
+    } finally { await host.close(); }
+  });
+});
 
 describe('two people on one chat', () => {
   it('shows each other what is being typed', async () => {
@@ -1203,11 +1278,11 @@ describe('more than one chat in a session', () => {
       expect(session.state.chats?.map((one) => one.resource)).toEqual([session.state.defaultChat, PEER]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('serves each chat of a session from its own conversation after a restart', async () => {
+  it.each([false, true])('serves each chat of a session from its own conversation after a restart (legacy: %s)', async (legacy) => {
     const root = mkdtempSync(join(tmpdir(), 'ahpd-chats-'));
     try {
       const dir = join(root, 'sessions');
@@ -1218,6 +1293,9 @@ describe('more than one chat in a session', () => {
       const first = await hostAt(dir, agent);
       await first.client.handle({ method: 'createSession', params: { channel: LIVE, provider: 'echo' } });
       await first.client.handle({ method: 'createChat', params: { channel: LIVE, chat: PEER } });
+      // 32996: backend/default aliases cannot identify original ownership on a restart.
+      // This existing real-host journey owns the content boundary; keep provenance beside it.
+      expect(starts.map((start) => start.sessionConversation)).toEqual([true, false]);
       await settle();
       await send(first.client, LIVE, 't1', 'first');
       await send(first.client, PEER, 't2', 'second');
@@ -1225,6 +1303,11 @@ describe('more than one chat in a session', () => {
       // starts on a folder that has all of it rather than on a race.
       await new Promise((tick) => { setTimeout(tick, 5); });
 
+      if (legacy) {
+        const old = fileSessions({ dir });
+        old.setChats('live', old.chats('live').map(({ sessionConversation: _unknown, ...chat }) => chat));
+        old.close?.();
+      }
       const second = await hostAt(dir, agent);
       const listed = await second.client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } }) as {
         items: { resource: string }[];
@@ -1257,10 +1340,49 @@ describe('more than one chat in a session', () => {
       ]);
       expect(said(await opened(second.client, PEER))).toEqual(['second', 'third']);
       expect(said(await opened(second.client, session.state.defaultChat as string))).toEqual(['first']);
+      expect(starts.slice(before).map((start) => start.sessionConversation)).toEqual(legacy ? [undefined, undefined] : [true, false]);
+      expect(savedChats(dir, 'live').map((chat) => chat.sessionConversation)).toEqual(legacy ? [undefined, undefined] : [true, false]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it.each([false, true])('records the original before backend create and keeps session-id and legacy aliases as peers (reused URI: %s)', async (reused) => {
+    // 32996: the old chatId/default inference accepts both aliases; only host creation owns this fact.
+    const root = mkdtempSync(join(tmpdir(), 'ahpd-chats-'));
+    try {
+      const dir = join(root, 'sessions');
+      if (reused) {
+        const retired = fileSessions({ dir });
+        retired.setChats(UUID, [{ uri: PEER, backendId: 'retired', sessionConversation: true, closed: true }]);
+        retired.close?.();
+      }
+      const starts: Start[] = [];
+      const base = backend(starts);
+      const agent: Agent = { ...base, create: (start) => {
+        if (starts.length === 0) {
+          expect(savedChats(dir, idOf(start.uri)).find((chat) => chat.uri === start.chatUri)?.sessionConversation).toBe(true);
+        }
+        return base.create(start);
+      } };
+      const { client } = await hostAt(dir, agent);
+      const uri = `ahp-session:/${UUID}`;
+      await client.handle({ method: 'createSession', params: { channel: uri, provider: 'echo' } });
+      const original = String((await opened(client, uri)).state.defaultChat);
+      for (const chat of [PEER, chatUriFor(uri)]) {
+        await client.handle({ method: 'createChat', params: { channel: uri, chat } });
+      }
+      await client.handle({ method: 'createSession', params: { channel: TWO, provider: 'echo' } });
+      expect(starts.map((start) => [start.uri, start.chatUri, start.sessionConversation])).toEqual([
+        [uri, original, true], [uri, PEER, false], [uri, chatUriFor(uri), false],
+        [TWO, String((await opened(client, TWO)).state.defaultChat), true],
+      ]);
+      expect(new Map(savedChats(dir, UUID).map((chat) => [chat.uri, chat.sessionConversation]))).toEqual(new Map([
+        [original, true], [PEER, false], [chatUriFor(uri), false],
+      ]));
+    }
+    finally { rmSync(root, { recursive: true, force: true }); }
   });
 
   it('finds a chat of a session it has never listed', async () => {
@@ -1301,7 +1423,7 @@ describe('more than one chat in a session', () => {
       expect(said(await opened(second.client, PEER))).toEqual(['second', 'third']);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1321,6 +1443,8 @@ describe('more than one chat in a session', () => {
       await first.client.handle({ method: 'disposeChat', params: { channel: PEER } });
       await settle();
       await new Promise((tick) => { setTimeout(tick, 5); });
+      // A hidden close retains provenance on the retained occurrence.
+      expect(savedChats(dir, 'live').find((chat) => chat.uri === PEER)).toMatchObject({ closed: true, sessionConversation: false });
       const before = starts.length;
 
       const second = await hostAt(dir, agent);
@@ -1330,7 +1454,7 @@ describe('more than one chat in a session', () => {
       expect(resuming(starts.slice(before))).toEqual([{ chatId: undefined, resume: 'live', first: 'first' }]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1347,6 +1471,7 @@ describe('more than one chat in a session', () => {
       await send(first.client, LIVE, 't0', 'first');
       await send(first.client, PEER, 't1', 'made here');
       await new Promise((tick) => { setTimeout(tick, 5); });
+      expect(savedChats(dir, 'live').map((chat) => chat.sessionConversation)).toEqual([true, false]);
 
       const second = await hostAt(dir, agent);
       /*
@@ -1365,7 +1490,77 @@ describe('more than one chat in a session', () => {
       expect(said(await opened(second.client, PEER))).toEqual(['made here', 'said again']);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // ACP opens before returning its Session; lazy backends open at the first
+  // prompt. Neither may rely on a turn-end event to survive a killed host.
+  it.each(['create', 'first-prompt'] as const)('persists a backend-minted chat id before its first prompt, without a turn-end event (%s)', async (handshake) => {
+    const root = mkdtempSync(join(tmpdir(), 'ahpd-chats-'));
+    try {
+      const dir = join(root, 'sessions');
+      const starts: Start[] = [];
+      const bindingsAtPrompt: (string | undefined)[] = [];
+      let holdTurnEnd = true;
+      const base = renaming(starts, true);
+      const agent: Agent = {
+        ...base,
+        create: (start: Start): Session | Promise<Session> => {
+          let known = handshake === 'create';
+          const session = startedNow(base.create({
+            ...start,
+            emit: (channel, action) => {
+              if (holdTurnEnd && (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled')) return;
+              start.emit(channel, action);
+            },
+          }));
+          const wrapped: Session = {
+            ...session,
+            agentId: () => known ? session.agentId() : undefined,
+            sendMessage: (turnId, text, from, attachments, options) => {
+              if (handshake === 'first-prompt') {
+                known = true;
+                start.onHandshake?.();
+              }
+              bindingsAtPrompt.push(savedChats(dir, idOf(start.uri))
+                .find((chat) => chat.uri === start.chatUri)?.backendId);
+              return session.sendMessage(turnId, text, from, attachments, options);
+            },
+          };
+          if (handshake === 'create') {
+            return Promise.resolve().then(() => {
+              start.onHandshake?.();
+              return wrapped;
+            });
+          }
+          return wrapped;
+        },
+      };
+      const first = await hostAt(dir, agent);
+      await first.client.handle({ method: 'createSession', params: { channel: LIVE, provider: 'echo' } });
+      await first.client.handle({ method: 'createChat', params: { channel: LIVE, chat: PEER } });
+      await send(first.client, LIVE, 't0', 'made in the default chat');
+      await opened(first.client, PEER);
+      await send(first.client, PEER, 't1', 'made before the host stopped');
+      expect(actions(first.p, PEER).filter((event) => event.action.type === 'chat/turnComplete'
+        || event.action.type === 'chat/turnCancelled' || event.action.type === 'chat/error')).toEqual([]);
+      expect(bindingsAtPrompt).toEqual(['live-minted', `${UUID}-minted`]);
+
+      // Read only the durable store, without stopping the first host: graceful
+      // cancellation would emit a turn end and hide the crash window.
+      holdTurnEnd = false;
+      const second = await hostAt(dir, agent);
+      const defaultChat = String((await opened(second.client, LIVE)).state.defaultChat);
+      expect(said(await opened(second.client, defaultChat))).toEqual(['made in the default chat']);
+      expect(said(await opened(second.client, PEER))).toEqual(['made before the host stopped']);
+      const before = starts.length;
+      await send(second.client, PEER, 't2', 'continued after restart');
+      expect(resuming(starts.slice(before)).at(-1)?.resume).toBe(`${UUID}-minted`);
+      expect(said(await opened(second.client, PEER))).toEqual(['made before the host stopped', 'continued after restart']);
+    }
+    finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1397,7 +1592,7 @@ describe('more than one chat in a session', () => {
       expect(starts).toHaveLength(2);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1425,7 +1620,7 @@ describe('more than one chat in a session', () => {
       await expect(opened(second.client, LIVE)).rejects.toMatchObject({ message: `No agent for session: ${LIVE}` });
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1459,7 +1654,7 @@ describe('more than one chat in a session', () => {
       expect(said(await opened(second.client, PEER))).toEqual(['second', 'also again']);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1491,7 +1686,7 @@ describe('more than one chat in a session', () => {
       expect(await close(join(root, 'deleting'), { closedChats: 'delete' })).toEqual([UUID]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1527,7 +1722,7 @@ describe('more than one chat in a session', () => {
         .filter((one) => one !== undefined)).toEqual([]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1578,7 +1773,7 @@ describe('more than one chat in a session', () => {
         .rejects.toMatchObject({ code: -32001 });
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1614,7 +1809,7 @@ describe('more than one chat in a session', () => {
       expect((await opened(client, PEER)).state.movable).toBe(true);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1647,7 +1842,7 @@ describe('more than one chat in a session', () => {
       expect((await opened(client, session.state.defaultChat as string)).state.movable).toBeUndefined();
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1670,7 +1865,7 @@ describe('more than one chat in a session', () => {
         .map((e) => (e.action.changes as { movable?: boolean }).movable).filter((one) => one !== undefined)).toEqual([true]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1697,7 +1892,7 @@ describe('more than one chat in a session', () => {
       expect(moves(p, PEER)).toEqual([false, true]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1724,7 +1919,7 @@ describe('more than one chat in a session', () => {
       expect(told.at(-1)).toBe(true);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1761,7 +1956,7 @@ describe('more than one chat in a session', () => {
       expect(moves(p, PEER)).toEqual([false, true]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1780,7 +1975,7 @@ describe('more than one chat in a session', () => {
       expect(moves(p, PEER)).toEqual([]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1852,7 +2047,7 @@ describe('more than one chat in a session', () => {
       worker?.end('complete');
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1875,7 +2070,7 @@ describe('more than one chat in a session', () => {
       expect(listed(await opened(client, LIVE))).toEqual([PEER, first, THIRD]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1933,7 +2128,7 @@ describe('more than one chat in a session', () => {
       expect(listed(await opened(client, LIVE))).toEqual(before);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -1968,7 +2163,7 @@ describe('more than one chat in a session', () => {
       // The host holds the scratch folder open, which Windows will not remove while it does.
       await close();
       vi.unstubAllEnvs();
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2005,7 +2200,7 @@ describe('more than one chat in a session', () => {
       expect(reorders(p, LIVE)).toHaveLength(1);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2041,7 +2236,7 @@ describe('more than one chat in a session', () => {
       expect(listed(session)).toEqual([session.state.defaultChat, THIRD, PEER]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2087,7 +2282,7 @@ describe('more than one chat in a session', () => {
       expect(await read(LIVE)).toBe(true);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2111,7 +2306,7 @@ describe('more than one chat in a session', () => {
       expect(starts.slice(before).map((one) => one.additional)).toEqual([[EXTRA, MORE]]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2215,7 +2410,7 @@ describe('more than one chat in a session', () => {
       expect(mine.additional).toEqual([EXTRA, MORE]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2265,7 +2460,7 @@ describe('more than one chat in a session', () => {
       expect(openedWorker.state.turns.length).toBeGreaterThan(0);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2334,7 +2529,7 @@ describe('more than one chat in a session', () => {
       expect(reorders(p, LIVE)).toEqual([]);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2379,7 +2574,7 @@ describe('more than one chat in a session', () => {
       expect(JSON.stringify(ended.map((e) => e.action.part))).toContain('will not work there');
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2409,9 +2604,11 @@ describe('more than one chat in a session', () => {
       const there = await opened(first.client, answer.session);
       expect((there.state as { lifecycle?: string }).lifecycle ?? 'ready').toBe('ready');
       expect(listed(there)).toEqual([PEER]);
+      expect(there.state.defaultChat).toBe(PEER);
+      expect(savedChats(join(root, 'sessions'), idOf(answer.session)).find((chat) => chat.uri === PEER)?.sessionConversation).toBe(false);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -2497,7 +2694,7 @@ describe('more than one chat in a session', () => {
       expect(said(await opened(second.client, PEER))).toEqual(['over here', 'and again']);
     }
     finally {
-      clearFolder(root);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
@@ -2858,6 +3055,8 @@ describe('a chat of another backend', () => {
     // The chat that took the default is the one a client gets by naming none.
     const state = await opened(second.client, SESSION);
     expect(state.state.defaultChat).toBe(PEER);
+    expect(startsTwo.slice(beganTwo).map((start) => start.sessionConversation)).toEqual([false]);
+    expect(store.chats(id).find((chat) => chat.uri === PEER)?.sessionConversation).toBe(false);
     // And no chat of `one` was started to hold the session: the default chat is
     // the chat of `two`, and it is a chat of the session, not the session.
     expect(startsOne.slice(beganOne)).toEqual([]);

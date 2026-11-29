@@ -14,9 +14,9 @@
  * catalogue row still needs its transcript, so only the live connection goes.
  */
 
+import { isAbsolute } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, SessionInfo, SessionUpdate } from '@agentclientprotocol/sdk';
-import { isAbsolute } from 'node:path';
 import { bag, uriOf } from '@ahpd/sdk';
 import type { Bag, Listed, SessionMachine } from '@ahpd/sdk';
 import { connectAcp } from './connection.js';
@@ -67,15 +67,40 @@ const machineOf = new Map<string, SessionMachine>();
 const locations = new WeakMap<AcpOptions, { machines?: SessionMachine[]; host?: boolean }>();
 
 /**
- * The records whose host listing failed while they kept no session.
+ * The records whose host listing failed, with what the server was spawned
+ * from and when to spawn it again: one retry policy with two triggers.
  *
- * The command may exist only in a machine, so a host listing of one is a
- * failure that says nothing about the server. Asked again at every read it
- * would spawn and fail a subprocess each time, with a line each: kept here
- * instead, so the record answers from the watched rows until it changes,
- * which a new record changes by being a new object.
+ * A record that keeps no session has its listing fail for any reason here: its
+ * command may exist only in a machine, so a host listing of one is a failure
+ * that says nothing about the server, and while it waits it answers from the
+ * watched rows. A record that keeps sessions is the host's to list at every
+ * pass, so only a server that died before it answered the handshake waits -
+ * its env file gone, its command exiting at once (#37753) - and a read while
+ * it waits is answered with the same failure. A server that answered the
+ * handshake and then failed its listing is asked again at the next read.
+ *
+ * Asked again at every read, either would spawn and fail a subprocess each
+ * time, with a line each. A read before `retryAt` spawns nothing; the wait
+ * doubles from a minute up to fifteen with each failure, one line per spawn,
+ * so a failure that heals - a command back after a switch, a token file
+ * minted again at the same path - heals by itself rather than leaving the
+ * record on stale rows. A changed input or a listing that answers clears it.
+ * The inputs are compared rather than the record itself, because an edit
+ * updates the record `open` was handed in place (`sdk/src/agents/channel.ts`).
  */
-const failedOnHost = new WeakSet<AcpOptions>();
+const hostRetry = new WeakMap<AcpOptions, { inputs: string; error: unknown; failures: number; retryAt: number }>();
+
+/** The first wait after a host listing failed, doubled at each failure after it. */
+const HOST_RETRY_FIRST_MS = 60_000;
+/** The longest wait between spawns of a host listing that keeps failing. */
+const HOST_RETRY_MOST_MS = 15 * 60_000;
+
+/** The listing connections whose server answered the handshake, so a later failure is not taken for a death before it. */
+const handshaken = new WeakSet<AcpConnection>();
+
+/** What a listing's server is spawned from, as one string to compare; never logged, since `env` may hold a secret. */
+const spawnInputsOf = (options: AcpOptions): string =>
+  JSON.stringify([options.command, options.args ?? [], options.cwd ?? null, Object.entries(options.env ?? {}).sort()]);
 
 /**
  * The machine lines one record has already said.
@@ -105,17 +130,6 @@ const firstWordOn = (said: WeakMap<AcpOptions, Set<string>>, options: AcpOptions
 const keyOf = (provider: string, id: string): string => `${provider}\n${id}`;
 
 /**
- * The folder a record's listing on this host asks for, or nothing for every
- * session the server holds.
- *
- * The record's own folder where it is an absolute path, because ACP's `cwd`
- * filter takes nothing else, and a record with no folder or a relative one
- * lists everything as it always did.
- */
-const ownFolder = (options: AcpOptions): string | undefined =>
-  options.cwd !== undefined && isAbsolute(options.cwd) ? options.cwd : undefined;
-
-/**
  * The JSON-RPC code the protocol's own `RequestError.resourceNotFound` carries.
  *
  * Which is how a server says a session is not there. Spelled here rather than
@@ -123,6 +137,13 @@ const ownFolder = (options: AcpOptions): string | undefined =>
  * only ever sees a code, and this one is the protocol's to mean that by.
  */
 const NOT_FOUND = -32002;
+
+/** Only the requested native thread's unmaterialized rollout, never a generic internal error. */
+export function isNoRollout(error: unknown, id: string): boolean {
+  const value = bag(error);
+  return value.code === -32603 && typeof value.message === 'string'
+    && value.message.endsWith(`no rollout found for thread id ${id}`);
+}
 
 /** The listing connection a provider holds, by the options that opened it. */
 const listings = new WeakMap<AcpOptions, Listing>();
@@ -176,40 +197,6 @@ interface Finds {
 
 /** The rows the last find of a provider read, by the options that read them. */
 const finds = new WeakMap<AcpOptions, Finds>();
-
-/** The rows the last find of a recorded folder read, by the options and the folder. */
-const foundIn = new WeakMap<AcpOptions, Map<string, Finds>>();
-
-/**
- * The rows `known` holds, or the ones `read` reads, shared with the finds
- * asking at the same time.
- *
- * A find asking while a read is out joins it, and one asking inside
- * `FIND_FRESH` of the last answer is answered from it. `keep` is told the new
- * record before the read settles, so a find asking meanwhile joins it.
- */
-const sharedRead = (
-  options: AcpOptions,
-  known: Finds | undefined,
-  keep: (held: Finds) => void,
-  read: () => Promise<Listed[]>,
-): Promise<Listed[]> => {
-  if (known !== undefined) {
-    if (known.running !== undefined) return known.running;
-    if (Date.now() - known.at < (options.findFreshMs ?? FIND_FRESH)) return Promise.resolve(known.rows);
-  }
-  const held: Finds = { running: undefined, at: 0, rows: [] };
-  const running = read().then((rows) => {
-    held.rows = rows;
-    held.at = Date.now();
-    return rows;
-  });
-  held.running = running;
-  keep(held);
-  const settle = (): void => { if (held.running === running) held.running = undefined; };
-  void running.then(settle, settle);
-  return running;
-};
 
 /** One row for a session this process watched, in the contract's spelling. */
 const listedOf = (session: WatchedSession): Listed => ({
@@ -475,6 +462,11 @@ async function serverIn(options: AcpOptions, machine: SessionMachine, handlers: 
     handlers,
     ...(options.log === undefined ? {} : { log: options.log }),
     ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
+    ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
+    ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
+    ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
+    ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
+    ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
     ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
     ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
   });
@@ -509,7 +501,6 @@ async function deleteThrough(connection: AcpConnection, options: AcpOptions, pro
  */
 const forgotten = (options: AcpOptions, provider: string, id: string): void => {
   finds.delete(options);
-  foundIn.delete(options);
   watched.delete(keyOf(provider, id));
   placeOf.delete(keyOf(provider, id));
   machineOf.delete(keyOf(provider, id));
@@ -531,6 +522,11 @@ const server = (options: AcpOptions, handlers: AcpHandlers): AcpConnection => co
   ...(options.log === undefined ? {} : { log: options.log }),
   ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
   ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
+  ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
+  ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
+  ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
+  ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
+  ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
   ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
 });
 
@@ -570,6 +566,7 @@ export async function loadedSession(
   id: string,
   recorded?: string,
   machine?: SessionMachine,
+  neverSpoken?: boolean,
 ): Promise<WatchedSession | undefined> {
   const held = watchedSession(provider, id);
   if (held !== undefined) return held;
@@ -587,10 +584,16 @@ export async function loadedSession(
       () => true,
       (why: unknown) => {
         if (bag(why).code === RequestError.resourceNotFound().code) return false;
+        if (neverSpoken === true && replay.length === 0 && isNoRollout(why, id)) return 'unspoken' as const;
         throw why;
       },
     );
     if (!loaded) return undefined;
+    if (loaded === 'unspoken') {
+      // Do not register this exception in watched: a later read needs its own checked observation.
+      const at = new Date().toISOString();
+      return { provider, id, cwd, additional: [], title: '', createdAt: at, modifiedAt: at, turns: [], held: [] };
+    }
     // A load names no title, so the record holds none, as an untitled row is listed.
     return watchSession({ provider, id, cwd, additional: [], title: '', replay });
   }
@@ -664,16 +667,9 @@ const idleClose = (options: AcpOptions, held: Listing): void => {
  * once when the server behind it dies.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexAgent.ts#L2521-L2550
  *
- * A record whose folder is an absolute path asks this host's server for that
- * folder's sessions alone, through ACP's `cwd` filter: two records that share
- * one account, two Codex records on one Codex home, each list the threads of
- * their own folder rather than every thread of the account, and a thread goes
- * to the record it ran under. A record with no folder, or a relative one,
- * which ACP's filter does not take, asks for every session the server holds,
- * as VS Code's Codex agent lists every thread it holds, and so does a server
- * in a machine, whose folders are not this host's. A session the host
- * recorded in another folder, a worktree, is found by `findListed`, which
- * lists that folder.
+ * Every session the server holds is asked for, with no folder named, as VS
+ * Code's Codex agent lists every thread it holds: a conversation this host ran
+ * in another folder is one of this agent's sessions all the same.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexThreadList.ts#L34-L40
  *
  * The pages are followed to the end, because `session/list` is paged and a
@@ -768,20 +764,43 @@ export async function catalogueOf(
     }
   }
   const onHost = host ?? true;
-  if (onHost && !failedOnHost.has(options)) {
+  const inputs = spawnInputsOf(options);
+  const waiting = hostRetry.get(options);
+  if (waiting !== undefined && waiting.inputs !== inputs) hostRetry.delete(options);
+  const due = hostRetry.get(options);
+  if (onHost && due !== undefined && Date.now() < due.retryAt) {
+    // Waiting: a record that keeps sessions is answered with the failure, one that keeps none from the watched rows.
+    if (machines !== undefined) throw due.error;
+  }
+  else if (onHost) {
     const held = listingFor(options);
     try {
-      const read = await listedBy(options, provider, held.connection, undefined, ownFolder(options));
+      const read = await listedBy(options, provider, held.connection);
+      hostRetry.delete(options);
       if (read !== undefined) {
         listed = true;
         for (const row of read) if (!rows.has(row.id)) rows.set(row.id, row);
       }
     }
     catch (error) {
+      // The server's own death before it answered the handshake, not a timeout or a refusal (#37753).
+      const death = handshaken.has(held.connection)
+        ? undefined
+        : await Promise.race([held.connection.ended, Promise.resolve(undefined)]);
       dropListing(options, held);
-      options.log?.(`${provider}: session/list failed: ${error instanceof Error ? error.message : String(error)}`, 'error');
+      const message = error instanceof Error ? error.message : String(error);
+      const diedEarly = death !== undefined && death === error;
+      if (machines === undefined || diedEarly) {
+        const failures = due !== undefined ? due.failures + 1 : 1;
+        const waitMs = Math.min(HOST_RETRY_FIRST_MS * 2 ** (failures - 1), HOST_RETRY_MOST_MS);
+        hostRetry.set(options, { inputs, error, failures, retryAt: Date.now() + waitMs });
+        const what = diedEarly ? `server ended before initialize (${message})` : `session/list failed: ${message}`;
+        options.log?.(`${provider}: ${what}; next spawn attempt in ${waitMs / 60_000} min`, 'error');
+      }
+      else {
+        options.log?.(`${provider}: session/list failed: ${message}`, 'error');
+      }
       if (machines !== undefined) throw error;
-      failedOnHost.add(options);
     }
     finally {
       idleClose(options, held);
@@ -789,6 +808,10 @@ export async function catalogueOf(
   }
   return listed ? [...rows.values()] : watchedRows(provider);
 }
+
+/** The folder a listing on this host asks its server about: the record's own, where it names an absolute one. */
+const listedFolder = (options: AcpOptions): string | undefined =>
+  options.cwd !== undefined && isAbsolute(options.cwd) ? options.cwd : undefined;
 
 /**
  * The rows one server lists, or nothing when its handshake advertises no
@@ -806,17 +829,27 @@ export async function catalogueOf(
  * lists is remembered as that machine's, so a replay reaches the store that
  * holds the conversation rather than this host's store, which never did.
  *
- * `cwd` is the folder whose sessions are asked for, on every page, and absent
- * asks for every session the server holds.
+ * A server on this host is asked about the record's own folder when the
+ * record names an absolute one, which is the `cwd` filter ACP gives
+ * `session/list`. Records on one account share the server's store (Codex keeps
+ * every thread of an account in one CODEX_HOME), and the host gives a session
+ * it has no record of to the first agent that listed it: asked about no folder,
+ * every record lists every thread, and a thread made in one record's folder is
+ * credited to whichever record loaded first. A record with no folder, or a
+ * relative one ACP does not take, still asks about none, and a server in a
+ * machine is asked about none, because the record's folder is this host's and
+ * the machine runs it in its own. `at` asks about another folder instead, which
+ * is how `findListed` reaches a session recorded outside the record's folder.
  */
 const listedBy = async (
   options: AcpOptions,
   provider: string,
   connection: AcpConnection,
   machine?: SessionMachine,
-  cwd?: string,
+  at?: string,
 ): Promise<Listed[] | undefined> => {
   const handshake = await connection.initialize();
+  handshaken.add(connection);
   /*
    * What the server said it can do, kept for the agent's `delete` and
    * `chats.fork` rather than for this read: the handshake is the only place
@@ -827,12 +860,11 @@ const listedBy = async (
   const sessions: SessionInfo[] = [];
   const seenCursors = new Set<string>();
   const pagesMost = options.sessionListMaxPages ?? SESSION_LIST_MAX_PAGES;
+  const asked = at ?? (machine === undefined ? listedFolder(options) : undefined);
+  const folder = asked === undefined ? {} : { cwd: asked };
   let cursor: string | undefined;
   for (let pages = 1; ; pages += 1) {
-    const page = await connection.listSessions({
-      ...(cwd === undefined ? {} : { cwd }),
-      ...(cursor === undefined ? {} : { cursor }),
-    });
+    const page = await connection.listSessions(cursor === undefined ? folder : { ...folder, cursor });
     sessions.push(...page.sessions);
     const nextCursor = page.nextCursor ?? undefined;
     if (nextCursor === undefined) break;
@@ -870,40 +902,24 @@ export const machineFor = (provider: string, id: string): SessionMachine | undef
  * answer is kept the same way a listing's rows are: the command behind it is
  * not spawned again for that window.
  */
-const rowsForFind = (options: AcpOptions, provider: string): Promise<Listed[]> => sharedRead(
-  options,
-  finds.get(options),
-  (held) => { finds.set(options, held); },
-  () => {
-    const where = locations.get(options);
-    return catalogueOf(options, provider, where?.machines, where?.host).catch(() => watchedRows(provider));
-  },
-);
-
-/**
- * The rows this host's server lists for one recorded folder, shared with the
- * finds asking about the same folder as `rowsForFind` shares its own.
- *
- * A listing that fails is logged and answers nothing: the record's own listing
- * already answered the watched rows, so there is nothing else to offer.
- */
-const rowsInFolder = (options: AcpOptions, provider: string, folder: string): Promise<Listed[]> => {
-  const held = foundIn.get(options) ?? new Map<string, Finds>();
-  foundIn.set(options, held);
-  return sharedRead(options, held.get(folder), (one) => { held.set(folder, one); }, async () => {
-    const listing = listingFor(options);
-    try {
-      return (await listedBy(options, provider, listing.connection, undefined, folder)) ?? [];
-    }
-    catch (error) {
-      dropListing(options, listing);
-      options.log?.(`${provider}: session/list of ${folder} failed: ${error instanceof Error ? error.message : String(error)}`, 'error');
-      return [];
-    }
-    finally {
-      idleClose(options, listing);
-    }
+const rowsForFind = (options: AcpOptions, provider: string): Promise<Listed[]> => {
+  const known = finds.get(options);
+  if (known !== undefined) {
+    if (known.running !== undefined) return known.running;
+    if (Date.now() - known.at < (options.findFreshMs ?? FIND_FRESH)) return Promise.resolve(known.rows);
+  }
+  const held: Finds = { running: undefined, at: 0, rows: [] };
+  const where = locations.get(options);
+  const running = catalogueOf(options, provider, where?.machines, where?.host).catch(() => watchedRows(provider)).then((rows) => {
+    held.rows = rows;
+    held.at = Date.now();
+    return rows;
   });
+  held.running = running;
+  finds.set(options, held);
+  const settle = (): void => { if (held.running === running) held.running = undefined; };
+  void running.then(settle, settle);
+  return running;
 };
 
 /**
@@ -916,13 +932,6 @@ const rowsInFolder = (options: AcpOptions, provider: string, folder: string): Pr
  * listing rather than every agent the host has, which is what a missing id
  * costs here.
  *
- * `recorded` is the folder the host recorded the session in. A record whose
- * listing asks for its own folder does not list a session that ran in another
- * one, a worktree, so a row its listing lacks is looked for in the recorded
- * folder, on the same server on this host. A recorded folder that is the
- * record's own, or not an absolute path, is not listed again, and nor is one
- * where the record lists every session or does not list this host at all.
- *
  * The row is the row `catalogueOf` answers, and nothing else, because that is
  * the row `list` answers: a find that preferred the record of a session this
  * process is watching would answer a title or a time the listing does not have,
@@ -930,14 +939,39 @@ const rowsInFolder = (options: AcpOptions, provider: string, folder: string): Pr
  * not. A server that does not list at all is answered from the watched records
  * by `catalogueOf` itself, and a listing that failed by `rowsForFind`.
  */
-export async function findListed(options: AcpOptions, provider: string, id: string, recorded?: string): Promise<Listed | undefined> {
-  const listed = (await rowsForFind(options, provider)).find((row) => row.id === id);
-  if (listed !== undefined) return listed;
-  const own = ownFolder(options);
-  if (own === undefined || recorded === undefined || !isAbsolute(recorded) || recorded === own) return undefined;
-  if (!(locations.get(options)?.host ?? true) || failedOnHost.has(options)) return undefined;
-  return (await rowsInFolder(options, provider, recorded)).find((row) => row.id === id);
+export async function findListed(options: AcpOptions, provider: string, id: string, folder?: string): Promise<Listed | undefined> {
+  const row = (await rowsForFind(options, provider)).find((one) => one.id === id);
+  const own = listedFolder(options);
+  if (row !== undefined || own === undefined || folder === undefined || !isAbsolute(folder) || folder === own) return row;
+  return (await listedIn(options, provider, folder))?.find((one) => one.id === id);
 }
+
+/**
+ * The rows this host's server lists for one folder other than the record's.
+ *
+ * A listing asks about the record's own folder (`listedBy`), so a session the
+ * host recorded in another one - a worktree, a subfolder - is in no listing,
+ * and the host asks `find` about it with the folder it recorded. This is that
+ * folder's listing, on the record's listing server. Nothing is asked while the
+ * record's host spawn is backing off or its kept sessions all ran in machines;
+ * a listing that fails throws, and the host keeps the record without a row.
+ */
+const listedIn = async (options: AcpOptions, provider: string, folder: string): Promise<Listed[] | undefined> => {
+  const due = hostRetry.get(options);
+  if (due !== undefined && Date.now() < due.retryAt) return undefined;
+  if (locations.get(options)?.host === false) return undefined;
+  const held = listingFor(options);
+  try {
+    return await listedBy(options, provider, held.connection, undefined, folder);
+  }
+  catch (error) {
+    dropListing(options, held);
+    throw error;
+  }
+  finally {
+    idleClose(options, held);
+  }
+};
 
 /**
  * Where this backend keeps a session's own state file.

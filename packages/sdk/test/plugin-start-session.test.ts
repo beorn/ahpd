@@ -1,9 +1,11 @@
 import { loggerOf } from '../src/log.js';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { idOf } from '../src/sessions/catalog.js';
 import { ROOT } from '../src/host.js';
 import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
-import { memorySessions } from '../src/sessions/sessions.js';
+import { fileSessions, memorySessions } from '../src/sessions/sessions.js';
 import { sdkVersion } from '../src/version.js';
 import {
   claude, createHost, echo, machine, resetSdk, sdk,
@@ -68,7 +70,7 @@ async function open(host: ReturnType<typeof createHost>, who: string) {
  * something no daemon does.
  */
 function starting(tokens: Record<string, Grant[]>, over: Partial<HostOptions> = {}) {
-  const sessions = memorySessions();
+  const sessions = over.sessions ?? memorySessions();
   const { host: plugin, contribution } = pluginHost('bots', context());
   const base: HostOptions = {
     path: DIR,
@@ -153,12 +155,27 @@ const watched = (order: string[]): Agent => {
 
 it('names the session once, with the URI it answers, before the backend spawns', async () => {
   const order: string[] = [];
-  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  const dir = join(DIR, `creation-${crypto.randomUUID()}`);
+  const store = fileSessions({ dir });
+  const base = watched(order);
+  let reservedChat: string | undefined;
+  const agent: Agent = { ...base, create: (start) => {
+    const saved = JSON.parse(readFileSync(join(dir, `${encodeURIComponent(idOf(start.uri))}.json`), 'utf8'));
+    expect(saved.creation.phase).toBe('admitted');
+    expect(start.chatUri).toBe(reservedChat);
+    return base.create(start);
+  } };
+  const { plugin, host } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [agent], sessions: store });
   const seen: string[] = [];
 
   const uri = await plugin.startSession({ owner: 'user:soft', provider: 'watched', prompt: 'Say hello' }, (one) => {
     order.push('named');
     seen.push(one);
+    const saved = JSON.parse(readFileSync(join(dir, `${encodeURIComponent(idOf(one))}.json`), 'utf8'));
+    expect(saved.owner).toBe('user:soft');
+    expect(saved.provider).toBe('watched');
+    expect(saved.creation).toEqual({ phase: 'reserved', initialPrompt: 'pending', prompt: 'Say hello' });
+    reservedChat = saved.chats.find((chat: { default?: boolean }) => chat.default === true).uri;
   });
 
   // The URI the start answers is the one the plugin was told, and it was told
@@ -166,22 +183,178 @@ it('names the session once, with the URI it answers, before the backend spawns',
   // one built during `isolated`, which is after this.
   expect(seen).toEqual([uri]);
   expect(order).toEqual(['named', 'spawn']);
+  expect(JSON.parse(readFileSync(join(dir, `${encodeURIComponent(idOf(uri))}.json`), 'utf8')).creation.phase).toBe('complete');
+  await host.close();
 });
 
-it('starts the session when the plugin\'s door throws, and says so in the log', async () => {
-  const lines: string[] = [];
-  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', {
-    onEvent: (line) => { lines.push(line); },
-  });
+it.each(['reserved', 'admitted'] as const)('starts no backend when the %s row commit fails', async (phase) => {
+  const order: string[] = [];
+  const store = memorySessions();
+  const failure = new Error(`cannot commit ${phase}`);
+  const failing = { ...store, commit: async (id: string) => {
+    if (store.creation(id)?.phase === phase) throw failure;
+    await store.commit(id);
+  } };
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)], sessions: failing });
+  await expect(plugin.startSession({ owner: 'user:soft', provider: 'watched' }, () => { order.push('named'); })).rejects.toBe(failure);
+  expect(order).toEqual(phase === 'reserved' ? [] : ['named']);
+});
 
-  const uri = await plugin.startSession({ owner: 'user:soft', prompt: 'Say hello' }, () => {
-    throw new Error('nobody is listening');
-  });
+it.each(['sync', 'async'] as const)('refuses creation before backend spawn when the %s mapping callback fails', async (mode) => {
+  const order: string[] = [];
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  const failure = new Error('mapping was not committed');
+  // The rejected promise is observed here as well so the old implementation's
+  // ignored callback is a failed assertion, not an unrelated unhandled rejection.
+  const rejected = Promise.reject(failure);
+  void rejected.catch(() => {});
+  await expect(plugin.startSession({ owner: 'user:soft', provider: 'watched' }, () => {
+    order.push('named');
+    if (mode === 'sync') throw failure;
+    return rejected;
+  })).rejects.toBe(failure);
+  expect(order).toEqual(['named']);
+});
 
-  // The plugin heard as much as it could, and what it does with that is not a
-  // reason to refuse the work the person asked for.
+it('awaits the mapping callback before the backend spawns', async () => {
+  const order: string[] = [];
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  const uri = await plugin.startSession({ owner: 'user:soft', provider: 'watched' }, async () => {
+    order.push('named');
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    order.push('mapped');
+  });
   expect(uri).toMatch(/^ahp-session:\//);
-  expect(lines.some((line) => line.includes(uri) && line.includes('nobody is listening'))).toBe(true);
+  expect(order).toEqual(['named', 'mapped', 'spawn']);
+});
+
+it('resumes the same reservation after a lost mapping acknowledgment', async () => {
+  const order: string[] = [];
+  const { plugin, sessions } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  let mapped = '';
+  const failure = new Error('mapping acknowledgment lost');
+  await expect(plugin.startSession({ owner: 'user:soft', provider: 'watched', title: 'Original request' }, (uri) => {
+    mapped = uri;
+    throw failure;
+  })).rejects.toBe(failure);
+  const chat = sessions.chats(idOf(mapped))[0]?.uri;
+  expect(chat).toBeTypeOf('string');
+  expect(await plugin.startSession({ owner: 'user:soft', resume: mapped })).toBe(mapped);
+  expect(sessions.chats(idOf(mapped))[0]?.uri).toBe(chat);
+  expect(sessions.customTitle?.(idOf(mapped))).toBe('Original request');
+  expect(order).toEqual(['spawn']);
+});
+
+it('serializes two recoverers behind the original naming callback', async () => {
+  const order: string[] = [];
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  const gate = Promise.withResolvers<void>();
+  let mapped = '';
+  const original = plugin.startSession({ owner: 'user:soft', provider: 'watched' }, async (uri) => {
+    mapped = uri;
+    await gate.promise;
+  });
+  await until(() => mapped !== '', 'reservation naming');
+  const recovering = [plugin.startSession({ owner: 'user:soft', resume: mapped }), plugin.startSession({ owner: 'user:soft', resume: mapped })];
+  expect(order).toEqual([]);
+  gate.resolve();
+  expect(await Promise.all([original, ...recovering])).toEqual([mapped, mapped, mapped]);
+  expect(order).toEqual(['spawn']);
+});
+
+it('keeps the authoritative backend binding before a recovered provider opens', async () => {
+  const store = memorySessions();
+  const base = watched([]);
+  const agent: Agent = { ...base, create: (start) => {
+    expect(store.chats(idOf(start.uri))[0]?.backendId).toBe('authoritative-native');
+    return base.create(start);
+  } };
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [agent], sessions: store });
+  let uri = '';
+  await expect(plugin.startSession({ owner: 'user:soft', provider: 'watched' }, (named) => {
+    uri = named;
+    throw new Error('lost acknowledgment');
+  })).rejects.toThrow('lost acknowledgment');
+  const id = idOf(uri);
+  store.setCreation(id, { ...store.creation(id)!, phase: 'admitted' });
+  store.setChats(id, store.chats(id).map((chat) => ({ ...chat, backendId: 'authoritative-native' })));
+  expect(await plugin.startSession({ owner: 'user:soft', resume: uri })).toBe(uri);
+});
+
+it('rejects a naming callback awaiting its own reservation resume', async () => {
+  const order: string[] = [];
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  await expect(plugin.startSession({ owner: 'user:soft', provider: 'watched' }, async (uri) => {
+    await plugin.startSession({ owner: 'user:soft', resume: uri });
+  })).rejects.toThrow(/own.*lifecycle/);
+  expect(order).toEqual([]);
+});
+
+it('keeps its store open beyond close grace until an accepted callback settles', async () => {
+  const store = memorySessions();
+  const closed = vi.fn();
+  store.close = closed;
+  const { plugin, host } = await startingWith({ soft: ['session:create'] }, 'soft', { sessions: store });
+  const gate = Promise.withResolvers<void>();
+  let named = false;
+  const starting = plugin.startSession({ owner: 'user:soft' }, async () => { named = true; await gate.promise; });
+  const ending = starting.catch(() => undefined);
+  await until(() => named, 'pending naming callback');
+  vi.useFakeTimers();
+  try {
+    const closing = host.close();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(closed).not.toHaveBeenCalled();
+    gate.resolve();
+    await ending;
+    await closing;
+    expect(closed).toHaveBeenCalledOnce();
+  } finally { gate.resolve(); vi.useRealTimers(); }
+});
+
+// @failure A completed initial prompt remains an uncertain admission on disk; @level l2; @consumer SessionCreation.initialPrompt.
+it('durably settles the initial prompt after its actual terminal event', async () => {
+  const dir = join(DIR, `prompt-settled-${crypto.randomUUID()}`);
+  const store = fileSessions({ dir });
+  const acknowledgment = Promise.withResolvers<void>();
+  const commit = store.commit.bind(store);
+  let settling = false;
+  store.commit = async (id) => {
+    if (store.creation(id)?.initialPrompt === 'settled') {
+      settling = true;
+      await acknowledgment.promise;
+    }
+    await commit(id);
+  };
+  const base = echo({ path: DIR, pace: 0 });
+  let completed = false;
+  const agent: Agent = { ...base, create: (start) => base.create({
+    ...start,
+    emit: (channel, action) => {
+      start.emit(channel, action);
+      if (channel === 'chat' && action.type === 'chat/turnComplete') completed = true;
+    },
+  }) };
+  const { plugin, host } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [agent], sessions: store });
+  let closing: Promise<void> | undefined;
+  try {
+    const uri = await plugin.startSession({ owner: 'user:soft', provider: 'echo', prompt: 'Finish this turn' });
+    await until(() => completed && settling, 'initial prompt terminal event and durable acknowledgment');
+    vi.useFakeTimers();
+    closing = host.close();
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(() => fileSessions({ dir })).toThrow(/already has a writer/);
+    acknowledgment.resolve();
+    await closing;
+    vi.useRealTimers();
+    const successor = fileSessions({ dir });
+    try { expect(successor.creation(idOf(uri))?.initialPrompt).toBe('settled'); }
+    finally { successor.close?.(); }
+  } finally {
+    acknowledgment.resolve();
+    vi.useRealTimers();
+    await (closing ?? host.close());
+  }
 });
 
 it('refuses a door that is not a function, at the boundary', () => {

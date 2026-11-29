@@ -303,7 +303,7 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   chatWorkspaceMoves: Set<string>;
   /** What started each session, for the ones nothing did. */
   origins: Map<string, { kind: 'automation'; automation: string; run: string }>;
-  /** The automation runs starting a session now, which a close waits for. */
+  /** Accepted session starts and creation writes that a close must join. */
   starting: Set<Promise<string>>;
   /** When each session was created, by its own uri. */
   births: Map<string, string>;
@@ -530,6 +530,8 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L472-L486
    */
   cancelledTurns: Map<string, Set<string>>;
+  /** The originating turn each chat's input request named, by `<chat>\n<requestId>`. */
+  inputTurns: Map<string, string>;
   /** What this host has learned about each backend, by the id clients name it by. */
   learned: Map<string, Learned>;
   /** The lead chat of a held session, when it has one. */

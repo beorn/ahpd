@@ -12,7 +12,7 @@ import type { Principal } from './users.js';
 import type { Owner } from './usage.js';
 import type { CommandTerminal, StartTerminals, OutputTerminals, TerminalOutputs } from './terminals.js';
 import type { BackgroundTasks, MovableCalls } from './background.js';
-import type { MayRunTool, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
+import type { MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
 import type { ComputerPort } from './computers.js';
 import type { MachineNeed } from './machine.js';
 import type { ShellEnv } from '../machines/shellenv.js';
@@ -30,20 +30,43 @@ export interface StdioMcpServer {
   type: 'stdio';
   command: string;
   args?: string[];
-  env?: Record<string, string>;
+  /**
+   * Its own environment, a variable at a time.
+   *
+   * A value may be a name the host's vault holds, `{ "$secret": "host:x" }`
+   * (#39059): a configured file keeps the reference and the backend reads the
+   * value at the session's open, because ACP can carry only a string.
+   */
+  env?: Record<string, string | SecretRef>;
   cwd?: string;
 }
 
 /**
  * An MCP server the host offers its agents, reached over HTTP.
  *
- * `url` is where it answers and `headers` go with every call, which is how an
- * endpoint that wants a bearer token is reached.
+ * `url` is where it answers.
+ *
+ * `requiresClientToken` is a record saying the server needs a person's token,
+ * which the host cannot hold: the session starts waiting for one, publishes its
+ * customization `authRequired` with the server's own URL as the resource, and a
+ * client's authenticate becomes the header the next call carries (#39198). It
+ * is a fact of the declaration rather than something to discover, because a
+ * server that answers `initialize` without a token is one no probe can tell
+ * apart from a server that needs none.
  */
 export interface HttpMcpServer {
   type: 'http';
   url: string;
-  headers?: Record<string, string>;
+  /**
+   * What goes with every call, which is how an endpoint that wants a bearer is
+   * reached.
+   *
+   * A value may be a name the host's vault holds, `{ "$secret": "host:x" }`
+   * (#39059), for the same reason a stdio server's `env` may: the file keeps
+   * the reference, and the backend reads the value when the session opens.
+   */
+  headers?: Record<string, string | SecretRef>;
+  requiresClientToken?: boolean;
 }
 
 /**
@@ -201,6 +224,8 @@ export interface Listed {
 export interface SessionAt {
   /** The session's working folder, as a path. Absent where none was recorded. */
   workingDirectory?: string;
+  /** Checked positive original-chat provenance after the host store's write barrier; absent means unknown. */
+  readonly neverSpoken?: boolean;
 }
 
 /** Where an agent's `placeSession` puts a session a client creates on it. Each field left out is the client's. */
@@ -289,6 +314,12 @@ export interface Start {
   uri: string;
   /** The chat channel URI beneath it. */
   chatUri: string;
+  /** Checked positive first-prompt provenance; never inferred from an empty seed. */
+  readonly neverSpoken?: boolean;
+  /** Commit the actual native binding and consume first-prompt provenance before dispatch. A throw prevents send. */
+  beforePrompt?(backendId: string): void;
+  /** Host-recorded original conversation: true original, false peer, absent legacy unknown. Independent of aliases and current default. */
+  sessionConversation?: boolean;
   /**
    * The name this chat's own conversation is kept under, where it has one.
    *
@@ -541,6 +572,14 @@ export interface Start {
     toolsChanged?: ToolsChanged;
     mayRun?: MayRunTool;
   }): ToolsEndpoint | undefined;
+  /**
+   * Open a pass-through on the host's listener to one upstream MCP server,
+   * for a backend that is handed a server's URL and headers only once, when
+   * its session opens. The agent gets the endpoint's URL and token; the
+   * upstream's token stays with the host and is read per request. Closed with
+   * the session. Undefined where the host serves nothing, as `toolsServer`.
+   */
+  proxyServer?(upstream: ProxyUpstream): ProxyEndpoint | undefined;
   /**
    * How long this host lets one of a session's client calls wait.
    *
@@ -868,6 +907,8 @@ export interface RestoredSubagent {
 export interface Agent<Started extends Session | Promise<Session> = Session | Promise<Session>> {
   /** The id clients name. Unique among a host's agents. */
   provider: string;
+  /** Every actual provider prompt calls Start.beforePrompt before sending; other backends promise nothing. */
+  promptStart?: 'reported';
   /** What a person reads instead of the id. */
   displayName: string;
   /** One line about what this backend is. */

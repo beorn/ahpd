@@ -51,6 +51,7 @@ export { ripgrepFiles } from './resources/workspacefiles.js';
 export { localPath, uriOf } from './resources/fileuri.js';
 export { clientPluginsIn } from './plugins/clientplugins.js';
 export { partsOf as pluginPartsOf } from './plugins/pluginparts.js';
+export { mcpServerCustomization, mcpServerIdOf, protectedResource } from './plugins/mcpserver.js';
 export { shellTerminals } from './machines/terminals.js';
 export { isShellName, shellEnvOf } from './machines/shellenv.js';
 export type { ShellEnv } from './machines/shellenv.js';
@@ -67,12 +68,13 @@ export { managedRuleOf } from './host/permissions.js';
 export { hostTools } from './tools/index.js';
 export { answerTools, toolServers, TOOLS_PREFIX } from './tools/server.js';
 export type {
-  MayRunTool, RunClientTool, ToolsChanged, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServerOptions, ToolsServers,
+  MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServerOptions, ToolsServers, UpstreamRefusal,
 } from './tools/server.js';
 export { createClientCalls, DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from './tools/clientcalls.js';
 export type { ClientCall, ClientCallAnswer, ClientCalls, ClientCallsOptions } from './tools/clientcalls.js';
 export { toMcpContent } from './tools/mcpcontent.js';
 export { machineAsked, refuseComputer, computersFor, computerId, computerSource, machineRefusal, openComputer } from './machines/computers.js';
+export { isUUID } from './vscode/chatid.js';
 export {
   normalizeSandboxFileSystemPath, readChatSandboxState, readSessionSandboxPolicy, readSessionSandboxState, resolveSandboxEnabled,
   sandboxResolution, sessionSandboxConfig, sessionSandboxOverrides, withChatSandboxState, withSessionSandboxPolicy, withSessionSandboxState,
@@ -153,7 +155,7 @@ export type { TunnelsChannel, TunnelsChannelOptions } from './tunnels/channel.js
 export { clientsChannel, countFrame } from './clients/channel.js';
 export type { ClientCounts, ClientsChannel, ClientsChannelOptions } from './clients/channel.js';
 export { invokeOperation, kindOffers, kindOperations, OPERATION_COMMAND, OPERATION_GRANT, pluginOperationChannels } from './kinds/operations.js';
-export type { InvokeOperationOptions, KindOperationsOptions, KindShape, OperationChannel } from './kinds/operations.js';
+export type { InvokeOperationOptions, KindOperationsOptions, KindShape, OperationCaller, OperationChannel } from './kinds/operations.js';
 export { listChannel, servedList } from './lists/channel.js';
 export { PROCESS_STOP, PROCESSES, PROCESSES_SCHEME, processesChannel, processUri, servedProcesses } from './lists/processes.js';
 export type { ProcessesServing, ServedProcess } from './lists/processes.js';
@@ -182,7 +184,7 @@ export type { Membership, Scope, ScopeAnswer } from './usage/scopes.js';
 export { githubIssuer, isIssuerUrl, issuerFrom, issuerKind, oidcIssuer } from './access/issuers.js';
 export type { Fetcher, GitHubIssuerOptions, IssuerKind, OidcIssuerOptions } from './access/issuers.js';
 export type { Issuer, IssuerAnswer } from './types/users.js';
-export type { AutomationOrigin, CreatedBy, NestedRecord, RemoteOrigin, SessionStore, StoredChat, StoredWorktree } from './types/sessions.js';
+export type { AutomationOrigin, CreatedBy, NestedRecord, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from './types/sessions.js';
 export { uriFor, idFor, idOf, Status, statusOf, activityOf, titleFrom, holdsTheQueue, endedParts, mergeLogicalTurnUsage } from './sessions/catalog.js';
 export { ensureWorkspacelessScratchDir } from './sessions/scratch.js';
 export type { Activity, StatusBits } from './sessions/catalog.js';

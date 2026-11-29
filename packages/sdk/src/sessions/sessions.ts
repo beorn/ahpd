@@ -1,14 +1,19 @@
 /** The two `SessionStore` implementations: one that forgets, one that does not. */
 
-import { existsSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { join, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { existsSync, fstatSync, lstatSync, mkdirSync, realpathSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { tryAcquireFlock } from '@bearly/flock';
+import { basename, dirname, join, sep } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { asCreatedBy, asMultiRoot, asOrigin } from './remotesession.js';
 import type { Scope } from '../usage/scopes.js';
 import type { ChangesSummary } from '../types/changes.js';
-import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, PullRequestBaseline, RemoteOrigin, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
+import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, PullRequestBaseline, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
 import type { Owner } from '../types/usage.js';
 import { ownerOf } from '../utils/values.js';
+
+const joinedSessionIds = new WeakMap<SessionStore, string>();
+export const joinedSessionId = (store: SessionStore): string | undefined => joinedSessionIds.get(store);
 
 /**
  * What the file store needs beyond the port.
@@ -57,6 +62,11 @@ interface Held {
  */
 export function memorySessions(): SessionStore & Held {
   const rows = new Map<string, Row>();
+  /*
+   * The ids somebody unlisted, which no row holds: unlisting is what drops the
+   * row, so the mark has to outlive it. See `SessionStore.unlisted`.
+   */
+  const unlistedIds = new Set<string>();
 
   /**
    * Apply one change to a session's row, keeping it only while it still says
@@ -99,6 +109,13 @@ export function memorySessions(): SessionStore & Held {
   };
 
   return {
+    commit: async () => {},
+    creation: (id) => rows.get(id)?.creation,
+    setCreation: (id, value) => {
+      const creation = creationOf(value);
+      if (creation === undefined) throw new Error(`Invalid creation intent for session ${id}`);
+      patch(id, { creation: structuredClone(creation) });
+    },
     flags: (id) => rows.get(id)?.flags ?? 0,
     setFlags: (id, value) => { patch(id, { flags: value === 0 ? undefined : value }); },
     config: (id) => rows.get(id)?.config,
@@ -204,6 +221,7 @@ export function memorySessions(): SessionStore & Held {
     },
     annotations: (id) => rows.get(id)?.annotations,
     setAnnotations: (id, value) => { patch(id, { annotations: value }); },
+    flush: () => {},
     chats: (id) => rows.get(id)?.chats ?? [],
     // An empty list is held as that absence, the way an empty artifact list is:
     // a session with no chat left is a session nothing was recorded for.
@@ -253,7 +271,7 @@ export function memorySessions(): SessionStore & Held {
        */
       const target = rows.get(to);
       const list = [...(target?.chats ?? [])];
-      if (chat !== undefined) list.push({ ...chat });
+      if (chat !== undefined) list.push({ ...chat, ...(from === to ? {} : { sessionConversation: false }) });
       const theirs = new Map(target?.senders);
       for (const [turn, who] of ours) theirs.set(turn, who);
       const named = new Map(target?.chatTitles);
@@ -287,6 +305,7 @@ export function memorySessions(): SessionStore & Held {
       // Written in the field order the file has always used, so a row read back
       // and written again is the same bytes.
       return {
+        ...(held.creation === undefined ? {} : { creation: held.creation }),
         ...(held.flags === undefined ? {} : { flags: held.flags }),
         ...(held.config === undefined ? {} : { config: held.config }),
         ...(held.scope === undefined ? {} : { scope: held.scope }),
@@ -320,6 +339,8 @@ export function memorySessions(): SessionStore & Held {
         ...(held.changes === undefined ? {} : { changes: held.changes }),
       };
     },
+    unlisted: (id) => unlistedIds.has(id),
+    setUnlisted: (id, value) => { if (value) unlistedIds.add(id); else unlistedIds.delete(id); },
     forget: (id) => { rows.delete(id); },
     prune: (gone) => {
       // One id per row, since a session is remembered under whichever of the
@@ -341,6 +362,10 @@ export interface FileSessionOptions {
    * answering it for a host embedded in an editor too.
    */
   dir: string;
+  /** A joined child keeps its session beneath this store, scoped by hub and inner session. */
+  joined?: { hostId: string; innerId: string };
+  /** The pre-directory store to check for an unmigrated joined session. */
+  legacyFile?: string;
   /** Somewhere to say that it could not be read or written. */
   onProblem?(message: string): void;
 }
@@ -463,6 +488,8 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
     return [{
       uri: held.uri,
       backendId: held.backendId,
+      ...(typeof held.sessionConversation === 'boolean' ? { sessionConversation: held.sessionConversation } : {}),
+      ...(typeof held.neverSpoken === 'boolean' ? { neverSpoken: held.neverSpoken } : {}),
       ...(text(held.provider) ? { provider: held.provider } : {}),
       ...(typeof config === 'object' && config !== null && !Array.isArray(config)
         ? { config: config as Record<string, unknown> }
@@ -499,6 +526,7 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
  * hands over to clear it, and nothing else in the store ever writes a row.
  */
 interface Row {
+  creation?: SessionCreation | undefined;
   flags?: number | undefined;
   config?: Record<string, unknown> | undefined;
   /** `null` is charged to nothing on purpose, which is not the same as never decided. */
@@ -548,7 +576,7 @@ interface Row {
  * nothing this host ran, and a row with one writes no file.
  */
 const empty = (row: Row): boolean =>
-  row.flags === undefined && row.config === undefined && row.scope === undefined
+  row.creation === undefined && row.flags === undefined && row.config === undefined && row.scope === undefined
   && row.owner === undefined && row.senders === undefined && row.provider === undefined
   && row.tools === undefined && row.trustedFolder === undefined && row.userSettings === undefined && row.external === undefined
   && row.artifacts === undefined && row.pullRequests === undefined && row.customTitle === undefined && row.chatTitles === undefined
@@ -568,6 +596,7 @@ const empty = (row: Row): boolean =>
 interface Saved {
   version: 1;
   id: string;
+  creation?: SessionCreation;
   flags?: number;
   config?: Record<string, unknown>;
   scope?: Scope | null;
@@ -621,6 +650,31 @@ interface Saved {
   /** What this session's own work added and removed, as it was last read. */
   changes?: ChangesSummary;
 }
+
+/** The creation facts must survive a write without dropping a request field. */
+const creationOf = (value: unknown): SessionCreation | undefined => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const held = value as Partial<SessionCreation>;
+  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
+  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
+    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
+    || (held.prompt !== undefined && typeof held.prompt !== 'string')
+    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
+  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
+    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
+    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
+    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
+    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
+  if (held.model !== undefined) {
+    const model = held.model;
+    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
+      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
+    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
+      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
+        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
+  }
+  return value as SessionCreation;
+};
 
 /**
  * An id as the name of the file that holds it, and the name back as an id.
@@ -679,15 +733,55 @@ const idIn = (name: string): string | undefined => {
  * old file, and doing that inside every `setFlags` would put a `fsync` in the
  * path of somebody moving the highlight down a list. Coalesced onto the next
  * tick instead: many changes in one turn become one pass over what moved.
+ * A changed backend chat id is written before its setter returns: a handshake
+ * may be the last host callback before the backend starts its first prompt.
  *
- * A file that cannot be read is a warning and an empty row, never a refusal.
- * Losing which sessions were archived is worth saying out loud; refusing to
- * start a daemon over it is not.
+ * An unreadable row remains addressable as an error. Other rows still load,
+ * and neither a read nor a write may mistake those retained bytes for absence.
  */
 export function fileSessions(options: FileSessionOptions): SessionStore {
+  const joined = options.joined;
+  const scope = joined === undefined ? undefined
+    : createHash('sha256').update(JSON.stringify([joined.hostId, joined.innerId])).digest('hex');
+  const requestedDir = scope === undefined ? options.dir : join(options.dir, 'nested', scope);
+  // The writer lock lives beside the directory, so it covers both creating and retiring it. Only the folder
+  // that holds the lock is created here: the store's own directory still appears on its first write, so a
+  // daemon that refused a legacy file and opened over nothing leaves no folder behind (#38634).
+  const container = dirname(requestedDir);
+  mkdirSync(container, { recursive: true, mode: 0o700 });
+  // Where the directory resolves to, whether or not it exists yet: the identity every write re-proves.
+  const resolvedDir = (): string => existsSync(requestedDir)
+    ? realpathSync(requestedDir)
+    : join(realpathSync(container), basename(requestedDir));
+  const dir = resolvedDir();
+  const writer = tryAcquireFlock(`${dir}.lock`, { noFollow: true });
+  if (writer === null) throw new Error(`Session store ${dir} already has a writer; close or stop that host before opening another`);
   const inner = memorySessions();
-  const dir = options.dir;
   const told = (message: string): void => { options.onProblem?.(message); };
+  /**
+   * The ids whose file is there and cannot be read, with the reason.
+   *
+   * Kept apart from the rows: such an id is not a session this store holds,
+   * and is not one that is missing either. Its file stays where it is and no
+   * write replaces it, so a person can see it and delete it.
+   */
+  const damaged = new Map<string, string>();
+  /*
+   * The ids somebody unlisted, in a file of their own.
+   *
+   * Not a row and not a field of one: unlisting is what drops the row, so a
+   * mark kept in it would go with the row it is meant to outlive. The name is
+   * reserved - `load` skips it - because a session id is opaque and one could
+   * spell it.
+   */
+  const unlistedFile = 'unlisted.json';
+  const unlistedIds = new Set<string>();
+  const saveUnlisted = (): void => {
+    try { writeJsonAtomic(join(dir, unlistedFile), { version: 1, ids: [...unlistedIds] }, { dirMode: 0o700 }); }
+    catch (error) {
+      told(`Could not write ${join(dir, unlistedFile)}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
   /**
    * One session's attachments: a folder of its own, named beside its file.
    *
@@ -725,6 +819,15 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
   let writing: ReturnType<typeof setTimeout> | undefined;
   /** Closed: what was waiting has been written, and nothing is written again. */
   let closed = false;
+  let removeOnClose = false;
+  const owned = (): void => {
+    if (closed || !writer.held) throw new Error(`Cannot mutate closed session store ${dir}`);
+    const held = fstatSync(writer.fd, { bigint: true });
+    const path = lstatSync(writer.path, { bigint: true });
+    if (path.isSymbolicLink() || held.dev !== path.dev || held.ino !== path.ino || resolvedDir() !== dir) {
+      throw new Error(`Session store ${dir} writer identity changed; refusing a write outside its ownership`);
+    }
+  };
 
   /**
    * What one session is written down as, or nothing where there is nothing to
@@ -739,6 +842,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     return {
       version: 1,
       id,
+      ...(held.creation === undefined ? {} : { creation: held.creation }),
       ...(held.flags === undefined ? {} : { flags: held.flags }),
       ...(held.config === undefined ? {} : { config: held.config }),
       ...(held.scope === undefined ? {} : { scope: held.scope }),
@@ -773,10 +877,19 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     };
   };
 
-  const save = (): void => {
-    if (closed) return;
-    const waiting = [...dirty];
-    dirty.clear();
+  const save = (strict = false, ids?: readonly string[]): void => {
+    if (closed) {
+      if (strict) throw new Error(`Cannot commit closed session store ${dir}`);
+      return;
+    }
+    try { owned(); }
+    catch (error) {
+      if (strict) throw error;
+      const message = `Could not write session store ${dir}: ${error instanceof Error ? error.message : String(error)}`;
+      told(message);
+      return;
+    }
+    const waiting = ids === undefined ? [...dirty] : ids.filter((id) => dirty.has(id));
     for (const id of waiting) {
       const file = join(dir, fileNameOf(id));
       if (damaged.has(id)) {
@@ -789,15 +902,19 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         // flag read and cleared: its file goes with it.
         if (row === undefined) {
           rmSync(file, { force: true });
+          dirty.delete(id);
           continue;
         }
         // The folder is made at 0700: every file under it holds a person's
         // session, which is nobody else's business on a host with more than one
         // person on it.
         writeJsonAtomic(file, row, { dirMode: 0o700 });
+        dirty.delete(id);
       }
       catch (error) {
-        told(`Could not write ${file}: ${error instanceof Error ? error.message : String(error)}`);
+        const message = `Could not write ${file}: ${error instanceof Error ? error.message : String(error)}`;
+        told(message);
+        if (strict) throw new Error(message, { cause: error });
       }
     }
   };
@@ -818,33 +935,25 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
    * none of them can forget to mark what it moved.
    */
   const touched = (id: string, run: () => void): void => {
+    owned();
     heard.add(id);
     run();
     dirty.add(id);
     later();
   };
 
-  /**
-   * The ids whose file is there and cannot be read, with the reason.
-   *
-   * Kept apart from the rows: such an id is not a session this store holds,
-   * and is not one that is missing either. Its file stays where it is and no
-   * write replaces it, so a person can see it and delete it.
-   */
-  const damaged = new Map<string, string>();
-
   const load = (): void => {
     let names: string[];
     try { names = readdirSync(dir); }
     // Not there yet, which is what a first run looks like.
     catch (error) {
-      // Not there yet is what a first run looks like. A folder that is there
-      // and cannot be read starts an empty store, and says so.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') told(`Could not read ${dir}: ${(error as NodeJS.ErrnoException).code ?? 'failed'}`);
-      return;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw new Error(`Could not read session store ${dir}: ${(error as NodeJS.ErrnoException).code ?? 'unreadable'}`);
     }
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
+      // The unlisted ids' own file, which `loadUnlisted` reads.
+      if (name === unlistedFile) continue;
       // A name that is not an id this version could have written is not one of
       // its files.
       const nameId = idIn(name.slice(0, -'.json'.length));
@@ -863,6 +972,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         const value = read.value as Partial<Saved> | null;
         if (typeof value !== 'object' || value === null || Array.isArray(value) || value.version !== 1) reason = 'it is not a session store this version can read';
         else if (value.id !== nameId) reason = 'the id in it is not the one in its name';
+        else if (value.creation !== undefined && creationOf(value.creation) === undefined) reason = 'its creation record is not one this version can read';
         else row = value as Saved;
       }
       // One file this version cannot read is one session it cannot describe,
@@ -874,6 +984,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         continue;
       }
       heard.add(row.id);
+      if (row.creation !== undefined) inner.setCreation(row.id, row.creation);
       if (typeof row.flags === 'number') inner.setFlags(row.id, row.flags);
       if (typeof row.config === 'object' && row.config !== null && !Array.isArray(row.config)) inner.setConfig(row.id, row.config);
       // A scope is a team and optionally a project. A row written by a version
@@ -1014,9 +1125,69 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     }
   };
 
-  load();
+  try {
+    if (joined !== undefined) {
+      const status = lstatSync(dir, { throwIfNoEntry: false });
+      if (status !== undefined && !status.isDirectory()) throw new Error(`Joined session store ${dir} is not a directory`);
+      const identityPath = join(dir, 'identity');
+      const identity = readJson(identityPath);
+      if (!identity.ok && identity.kind === 'missing') {
+        const legacy = lstatSync(join(options.dir, fileNameOf(joined.innerId)), { throwIfNoEntry: false });
+        const unmigrated = (path: string): Error =>
+          new Error(`session ${joined.innerId} is in the legacy shared store ${path}; not migrated`);
+        if (legacy !== undefined) throw unmigrated(options.dir);
+        if (options.legacyFile !== undefined) {
+          const previous = readJson(options.legacyFile);
+          if (previous.ok) {
+            const whole = previous.value as Partial<Whole> | null;
+            if (whole?.version !== 1 || !Array.isArray(whole.sessions)) {
+              throw new Error(`Could not read legacy session store ${options.legacyFile}`);
+            }
+            if (whole.sessions.some((row) => row?.id === joined.innerId)) throw unmigrated(options.legacyFile);
+          } else if (previous.kind !== 'missing') {
+            throw new Error(`Could not read legacy session store ${options.legacyFile}`);
+          }
+        }
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        owned();
+        writeJsonAtomic(identityPath, { hostId: joined.hostId, innerId: joined.innerId });
+      } else {
+        const value = identity.ok ? identity.value as Partial<typeof joined> | null : null;
+        if (value?.hostId !== joined.hostId || value.innerId !== joined.innerId) {
+          throw new Error(`Could not verify joined session identity at ${identityPath}`);
+        }
+      }
+    }
+    owned();
+    load();
+    /*
+     * Read once, with the rows. A file that cannot be read is a line and no
+     * marks: a store that forgot its unlists lists the sessions again, which
+     * is the answer a host that never unlisted anything gives, and the caller
+     * that asked for the unlist is still the one holding the resume id.
+     */
+    const marked = readJson(join(dir, unlistedFile));
+    if (marked.ok) {
+      const ids = (marked.value as { ids?: unknown } | null)?.ids;
+      if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string' && id !== '') unlistedIds.add(id);
+    }
+    else if (marked.kind !== 'missing') {
+      told(`Could not read ${join(dir, unlistedFile)}: ${marked.kind === 'unreadable' ? marked.code ?? 'unreadable' : 'it is not JSON'}`);
+    }
+  }
+  catch (error) { writer.release(); throw error; }
 
-  return {
+  const store: SessionStore = {
+    creation: (id) => inner.creation(id),
+    setCreation: (id, value) => { touched(id, () => { inner.setCreation(id, value); }); },
+    commit: async (id) => {
+      if (writing !== undefined) {
+        clearTimeout(writing);
+        writing = undefined;
+      }
+      save(true, [id]);
+      if (dirty.size > 0) later();
+    },
     flags: (id) => inner.flags(id),
     config: (id) => inner.config(id),
     setFlags: (id, value) => { touched(id, () => { inner.setFlags(id, value); }); },
@@ -1082,10 +1253,18 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     annotations: (id) => inner.annotations?.(id),
     setAnnotations: (id, value) => { touched(id, () => { inner.setAnnotations?.(id, value); }); },
     chats: (id) => inner.chats(id),
-    setChats: (id, list) => { touched(id, () => { inner.setChats(id, list); }); },
+    setChats: (id, list) => {
+      const before = new Map(inner.chats(id).map((chat) => [chat.uri, chat.backendId]));
+      const bindingChanged = list.some((chat) => before.get(chat.uri) !== chat.backendId);
+      touched(id, () => { inner.setChats(id, list); });
+      // A lazy backend hands its first prompt out after its handshake. Its
+      // real chat id must survive a killed host before the next timer tick.
+      if (bindingChanged) save();
+    },
     // Two rows move, so two files have to be written - which is why this is
     // written out rather than handed to `touched`, which names one.
     moveChat: (from, to, uri, turns) => {
+      owned();
       heard.add(from);
       heard.add(to);
       inner.moveChat(from, to, uri, turns);
@@ -1098,7 +1277,15 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     sessions: () => inner.sessions().filter((id) => !damaged.has(id)),
     damaged: () => damaged,
     attachmentsDir: attachmentsOf,
+    unlisted: (id) => unlistedIds.has(id),
+    setUnlisted: (id, value) => {
+      owned();
+      if (value) unlistedIds.add(id);
+      else unlistedIds.delete(id);
+      saveUnlisted();
+    },
     forget: (id) => {
+      owned();
       // A person deleted the session, which is the one thing that removes a
       // damaged file.
       if (damaged.delete(id)) {
@@ -1108,10 +1295,12 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       heard.delete(id);
       inner.forget(id);
       attachmentsGone(id);
+      if (id === joined?.innerId) removeOnClose = true;
       dirty.add(id);
       later();
     },
     prune: (gone) => {
+      owned();
       for (const id of [...heard]) {
         if (!gone(id)) continue;
         heard.delete(id);
@@ -1122,16 +1311,38 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       }
       later();
     },
+    flush: () => {
+      if (writing !== undefined) {
+        clearTimeout(writing);
+        writing = undefined;
+      }
+      save(true);
+    },
     close: () => {
       if (closed) return;
       if (writing !== undefined) {
         clearTimeout(writing);
         writing = undefined;
-        save();
       }
-      closed = true;
+      // A close that throws still ends this store and lets go of its folder
+      // (#37472): otherwise the lock outlives the store, and the next open in
+      // this process is refused as a second writer. The error still reaches
+      // the caller.
+      try {
+        save(true);
+        // The exact scope includes the session's backend and chat records.
+        if (removeOnClose && joined !== undefined && inner.rowOf(joined.innerId) === undefined && damaged.size === 0) {
+          rmSync(dir, { recursive: true });
+        }
+      }
+      finally {
+        closed = true;
+        writer.release();
+      }
     },
   };
+  if (joined !== undefined) joinedSessionIds.set(store, joined.innerId);
+  return store;
 }
 
 export interface SessionMigrationOptions {

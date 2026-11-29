@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { continues, retargeted, targetOf } from '../automations/targets.js';
 import { computerSource } from '../machines/computers.js';
 import { Status, idOf, uriFor } from '../sessions/catalog.js';
-import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
+import { INTERNAL_ERROR, INVALID_PARAMS, OWNED_CREATION_NOT_FOUND, RESUME_METADATA_MISSING, RpcError } from '../rpc.js';
 import { EVENT_TRIGGERS, pluginTriggerTypes, wrongIn } from '../automations/automations.js';
 import { sameOwnerOrHost, withConnectorChoices } from '../connectors/fields.js';
 import { presetById } from '../automations/triggerpresets.js';
@@ -11,7 +11,7 @@ import { createRuleEngine } from '../automations/triggers.js';
 import { wakeMessage } from '../automations/wakemessage.js';
 import { bag, ownerOfPrincipal, str, strings } from '../utils/values.js';
 import { AUTOMATIONS, isAutomationResource } from './channels.js';
-import { CLOSING, need, noProvider } from './common.js';
+import { CLOSING, need, noProvider, reason } from './common.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { refusalReason } from './gate.js';
 import type { Bag } from '../types/common.js';
@@ -22,6 +22,8 @@ import type { RuleMatch } from '../automations/triggers.js';
 import type { WakeFacts } from '../automations/wakemessage.js';
 import type { AutomationWake, SessionEventKind, SessionRule } from '../types/triggers.js';
 import type { Owner } from '../types/usage.js';
+import type { SessionCreation } from '../types/sessions.js';
+import type { TurnEndEvent } from '../types/events.js';
 import type { Principal } from '../types/users.js';
 import type { HostContext } from './context.js';
 import type { Connection } from '../types/host.js';
@@ -228,6 +230,8 @@ export interface Automations {
   manualRunRequests: Map<string, { automation: string; run: string }>;
   /** Move the run a session belongs to, when that session stops working. */
   settleRun(uri: string, ending: RunEnding): void;
+  /** Durably settle only the initial prompt whose exact turn this host admitted. */
+  settleInitialPrompt(end: Pick<TurnEndEvent, 'session' | 'channel' | 'turnId'>): void;
   /** Stop the run a client named: nothing where it stopped, or why it did not. */
   cancelRun(run: string): string | undefined;
   /** A session this host was running is gone: nothing about it is measured any more. */
@@ -251,7 +255,7 @@ export interface Automations {
    * `named` is the plugin's own door, called with the URI once the host has
    * named it - before the tree is made and before the backend spawns.
    */
-  startForPlugin(wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void): Promise<string>;
+  startForPlugin(wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void | Promise<void>): Promise<string>;
   /**
    * A chat a plugin asked for, in a session this host is running.
    *
@@ -794,12 +798,43 @@ export function createAutomations(ctx: HostContext): Automations {
    * session that opens silent, which is what a bot with no instructions gets,
    * and a turn with no text in it is an empty bubble rather than no turn.
    */
-  const beginIn = (session: string, wanted: StartSession, chatUri = ctx.defaultChatFor(session)): void => {
+  // A successor cannot infer the outcome of an unobserved admission. Only
+  // the exact initial turn admitted by this host can settle its saved marker.
+  const initialPromptTurns = new Map<string, { channel: string; turnId: string }>();
+  const settleInitialPrompt = (end: Pick<TurnEndEvent, 'session' | 'channel' | 'turnId'>): void => {
+    const initial = initialPromptTurns.get(end.session);
+    if (initial?.channel !== end.channel || initial.turnId !== end.turnId) return;
+    initialPromptTurns.delete(end.session);
+    const writing = (async () => {
+      const id = idOf(end.session);
+      const creation = kept.creation(id);
+      if (creation === undefined) throw new Error(`Cannot settle initial prompt for ${end.session}: creation reservation is missing`);
+      if (creation.initialPrompt !== 'admitted' && creation.initialPrompt !== 'settled') {
+        throw new Error(`Cannot settle initial prompt for ${end.session}: its saved admission is ${creation.initialPrompt}`);
+      }
+      if (creation?.initialPrompt === 'admitted') {
+        kept.setCreation(id, { ...creation, initialPrompt: 'settled' });
+        await kept.commit(id);
+      }
+      return end.session;
+    })();
+    // A terminal event may arrive during close. Its already-accepted write
+    // joins the same tracker as creation, without admitting another start.
+    ctx.starting.add(writing);
+    const done = (): void => { ctx.starting.delete(writing); };
+    writing.then(done, (error) => {
+      done();
+      ctx.log(`Cannot durably settle initial prompt for ${end.session}: ${reason(error)}`, 'error');
+    });
+  };
+
+  const beginIn = (session: string, wanted: StartSession, chatUri = ctx.defaultChatFor(session), initialPrompt = false): void => {
     if (wanted.text.trim() === '') return;
     const turnId = crypto.randomUUID();
     if (wanted.owner !== undefined) senders.set(turnId, wanted.owner);
     const chat = byChat.get(chatUri)?.chat;
     if (chat === undefined) return;
+    if (initialPrompt) initialPromptTurns.set(session, { channel: chat.chatUri, turnId });
     // Running from here, before a backend can end the turn it is handed.
     wanted.running?.();
     void ctx.startTurn(chat, turnId, wanted.text, modelIn(wanted.model), { origin: { kind: 'automation' } });
@@ -836,7 +871,56 @@ export function createAutomations(ctx: HostContext): Automations {
    * of a worktree session - and what each road adds is the question that is
    * its own.
    */
-  const beginSession = async (wanted: StartSession, named?: (uri: string) => void): Promise<string> => {
+  const beginSession = (given: StartSession, named?: (uri: string) => void | Promise<void>, requester?: PluginStarts): Promise<string> => {
+    const uri = given.resume ?? uriFor(crypto.randomUUID());
+    if (given.resume !== undefined && ctx.inSessionExclusive(uri)) {
+      return Promise.reject(new Error(`Cannot resume ${uri} from its own session lifecycle`));
+    }
+    return ctx.runSessionExclusive(uri, async () => {
+    let wanted = given;
+    const recovering = given.resume !== undefined;
+    if (recovering) {
+      const id = idOf(uri);
+      const creation = kept.creation(id);
+      if (given.owner === undefined || kept.uri?.(id) !== uri || creation === undefined || kept.owner(id) !== given.owner) {
+        // #39008: a code, not just prose. A client restarting with a mapping saved before its owned creation was
+        // recorded cannot resume it, and that is ONE session's problem: the code is what a host parks it on instead
+        // of failing every other session it was asked to bring back. `reason` is the name a client reads when it has
+        // never heard of the number, in the shape -32602's `reason: dirtyWorkingTree` already uses.
+        throw new RpcError(OWNED_CREATION_NOT_FOUND, `Cannot resume ${uri}: exact owned creation reservation not found`, { reason: 'OWNED_CREATION_NOT_FOUND' });
+      }
+      const provider = kept.provider(id);
+      const chat = kept.chats(id).find((one) => one.default === true);
+      const config = kept.config(id);
+      if (provider === undefined || chat === undefined || config === undefined) {
+        throw new RpcError(RESUME_METADATA_MISSING, `Cannot resume ${uri}: required provider, config or default chat metadata is missing`, { reason: 'RESUME_METADATA_MISSING' });
+      }
+      const trusted = kept.trustedFolder?.(id);
+      const directory = kept.workingDirectory?.(id);
+      const title = kept.customTitle?.(id);
+      const userSettings = kept.userSettings?.(id);
+      const tools = kept.tools?.(id);
+      const origin = kept.automationOrigin?.(id);
+      wanted = {
+        owner: given.owner, provider, config, text: creation.initialPrompt === 'pending' ? creation.prompt ?? '' : '',
+        trusted: trusted !== undefined,
+        ...(directory === undefined ? {} : { workingDirectory: directory }),
+        ...(title === undefined ? {} : { title }),
+        ...(userSettings === undefined ? {} : { userSettings }),
+        ...(tools === undefined ? {} : { tools }),
+        ...(creation.instructions === undefined ? {} : { instructions: [...creation.instructions] }),
+        ...(creation.customizations === undefined ? {} : { customizations: structuredClone([...creation.customizations]) }),
+        ...(creation.model === undefined ? {} : { model: creation.model }),
+        ...(origin === undefined ? {} : { origin }),
+      };
+    }
+    /*
+     * A copy of the data, so nothing the caller still holds changes the start.
+     * `running` is the store's callback, not data: structuredClone refuses a
+     * function, so it is carried over by reference (#463 sync).
+     */
+    const { running, ...data } = wanted;
+    wanted = { ...structuredClone(data), ...(running === undefined ? {} : { running }) };
     const defaultPerson = principalFor(wanted.owner);
     const provider = wanted.provider ?? defaultAgentFor(ctx, {
       may: ownerMay(ctx, {
@@ -847,25 +931,9 @@ export function createAutomations(ctx: HostContext): Automations {
     });
     if (provider === undefined) throw new Error(noProvider(provider));
     // Named the way a client's `createSession` names a session.
-    const uri = uriFor(crypto.randomUUID());
-    unheld(uri);
-    /*
-     * Told before anything is made, which is what puts a plugin's own answer
-     * in the first tool list: the backend is spawned with the list built
-     * while the session is being set up, so a reader that learns the URI after
-     * the start answers has already missed it.
-     *
-     * A door that throws has heard as much as it could and is not this
-     * session's failure: it is logged against the host and the start goes on,
-     * which is the same answer a plugin that asks too early gets.
-     */
-    if (named !== undefined) {
-      try { named(uri); }
-      catch (error) {
-        log.warn(`${uri} is being started, but the plugin that asked was not told: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    }
+    if (!recovering) unheld(uri);
     const config = wanted.config ?? {};
+    if (!isDeepStrictEqual(config, JSON.parse(JSON.stringify(config)))) throw new RpcError(INVALID_PARAMS, "Session config cannot be recovered without losing values");
     // The same steps a client's `createSession` takes: the folder the daemon's
     // `workspacelessFolder` says where none is named, the host's own keys are
     // not the backend's to read, and a worktree is made at the first send,
@@ -883,6 +951,12 @@ export function createAutomations(ctx: HostContext): Automations {
      */
     const owner = wanted.owner;
     const person = principalFor(owner);
+    if (requester !== undefined && options.users !== undefined && owner?.startsWith('user:') === true && person !== undefined && !person.can('session:create')) {
+      throw new RpcError(-32009, refusalReason(person.id, 'session:create'), {});
+    }
+    if (recovering && wanted.trusted === true && (wanted.workingDirectory === undefined || !mayTrust(requester, wanted.workingDirectory))) {
+      throw new RpcError(-32009, refusalReason(`plugin:${requester?.by ?? 'unknown'}`, 'session:trust'), {});
+    }
     /*
      * `computer:write`, which only a source asks for: naming one is a machine
      * made for this run, held to the same grant a client's `createSession` is.
@@ -910,51 +984,60 @@ export function createAutomations(ctx: HostContext): Automations {
     }
     const wrong = await admitted(person, charged.get(uri)?.scope, config, provider, uri, owner);
     if (wrong !== undefined) throw new RpcError(-32009, wrong);
-    // A source in the config is made into a machine before anything runs, the
-    // same step a client's `createSession` takes.
-    await placedIn(uri, provider, config, where, wanted.owner);
-    /*
-     * The plugins this automation captured, put on the session before it is.
-     *
-     * The same path a client announcing itself takes - the active client goes
-     * into the presence a session's state is built from, and the chats are
-     * retooled - because what loads a client plugin is one route and a run may
-     * not take a shorter one. It is the host that is the client here, which is
-     * the whole point: nobody is at the keyboard when nine o'clock comes.
-     *
-     * Awaited, which a client's own announcement never is. A backend takes its
-     * plugins when it starts and offers no way to add one after, so a session
-     * opened while the copy was still being made would run with none of them.
-     *
-     * The copies' URIs are this host's own paths, under the directory they were
-     * copied into, so the copy a session makes of them is the directory it is
-     * already in and no client is asked for a byte.
-     *
-     * And they are this run's for as long as it lasts, which is said here for
-     * the same reason: an automation removed while this turn is still working
-     * would otherwise take the directory out from under it.
-     */
-    if (wanted.customizations !== undefined && wanted.customizations.length > 0) {
-      options.clientPlugins?.spare(wanted.customizations.map((one) => localPath(one.uri)));
-      ctx.presence.set(idOf(uri), new Map([[AUTOMATION_CLIENT, {
-        clientId: AUTOMATION_CLIENT,
-        displayName: 'Automation',
-        tools: [],
-        customizations: wanted.customizations.map((one) => ({ ...one, clientId: AUTOMATION_CLIENT })),
-      }]]));
-      ctx.retool(uri);
-      await ctx.pluginsSettled(uri);
+    if (recovering) {
+      ctx.checkSessionProvider(provider, config, forWhom(owner));
+      if (sessions.has(uri)) return uri;
     }
-    /*
-     * The folder a trusted request asked for, kept with the session before it
-     * is opened: the backend is told what is trusted when it starts, and the
-     * row is what a restart reads. So the folder is trusted again after a
-     * restart without anybody repeating the request, and it is the one folder
-     * named rather than everything under it.
-     */
-    if (wanted.trusted === true && wanted.workingDirectory !== undefined) {
-      kept.setTrustedFolder?.(idOf(uri), localPath(wanted.workingDirectory));
-    }
+    const prepare = async (): Promise<void> => {
+      if (wanted.trusted === true && wanted.workingDirectory !== undefined) kept.setTrustedFolder?.(idOf(uri), localPath(wanted.workingDirectory));
+      if (!recovering) kept.setCreation(idOf(uri), {
+        phase: "reserved", initialPrompt: wanted.text.trim() === "" ? "none" : "pending",
+        ...(wanted.text.trim() === "" ? {} : { prompt: wanted.text }),
+        ...(wanted.instructions === undefined ? {} : { instructions: wanted.instructions }),
+        ...(wanted.customizations === undefined ? {} : { customizations: wanted.customizations }),
+        ...(wanted.model === undefined ? {} : { model: wanted.model as NonNullable<SessionCreation["model"]> }),
+      });
+      if (wanted.customizations !== undefined) options.clientPlugins?.spare(wanted.customizations.map((one) => localPath(one.uri)));
+      await kept.commit(idOf(uri));
+      if (named !== undefined) await named(uri);
+      if (ctx.closed) throw new Error(CLOSING);
+      kept.setCreation(idOf(uri), { ...kept.creation(idOf(uri))!, phase: "admitted" });
+      await kept.commit(idOf(uri));
+      // A source in the config is made into a machine before anything runs, the
+      // same step a client's `createSession` takes.
+      await placedIn(uri, provider, config, where, wanted.owner);
+      /*
+       * The plugins this automation captured, put on the session before it is.
+       *
+       * The same path a client announcing itself takes - the active client goes
+       * into the presence a session's state is built from, and the chats are
+       * retooled - because what loads a client plugin is one route and a run may
+       * not take a shorter one. It is the host that is the client here, which is
+       * the whole point: nobody is at the keyboard when nine o'clock comes.
+       *
+       * Awaited, which a client's own announcement never is. A backend takes its
+       * plugins when it starts and offers no way to add one after, so a session
+       * opened while the copy was still being made would run with none of them.
+       *
+       * The copies' URIs are this host's own paths, under the directory they were
+       * copied into, so the copy a session makes of them is the directory it is
+       * already in and no client is asked for a byte.
+       *
+       * And they are this run's for as long as it lasts, which is said here for
+       * the same reason: an automation removed while this turn is still working
+       * would otherwise take the directory out from under it.
+       */
+      if (wanted.customizations !== undefined && wanted.customizations.length > 0) {
+        ctx.presence.set(idOf(uri), new Map([[AUTOMATION_CLIENT, {
+          clientId: AUTOMATION_CLIENT,
+          displayName: 'Automation',
+          tools: [],
+          customizations: wanted.customizations.map((one) => ({ ...one, clientId: AUTOMATION_CLIENT })),
+        }]]));
+        ctx.retool(uri);
+        await ctx.pluginsSettled(uri);
+      }
+    };
     await createProviderSession(
       uri,
       provider,
@@ -969,15 +1052,23 @@ export function createAutomations(ctx: HostContext): Automations {
       wanted.title,
       forWhom(wanted.owner),
       {
+        beforeCreate: prepare,
         ...(wanted.instructions === undefined ? {} : { instructions: wanted.instructions }),
         ...(wanted.tools === undefined ? {} : { tools: wanted.tools }),
         ...(wanted.userSettings === undefined ? {} : { userSettings: wanted.userSettings }),
       },
     );
+    kept.setCreation(idOf(uri), { ...kept.creation(idOf(uri))!, phase: "complete" });
+    await kept.commit(idOf(uri));
+    if (wanted.text.trim() !== "") {
+      kept.setCreation(idOf(uri), { ...kept.creation(idOf(uri))!, initialPrompt: "admitted" });
+      await kept.commit(idOf(uri));
+    }
     ctx.oweTree(uri, {}, () => ({}));
     fireRun(wanted);
-    beginIn(uri, wanted);
+    beginIn(uri, wanted, undefined, true);
     return uri;
+    });
   };
 
   /**
@@ -1206,7 +1297,7 @@ export function createAutomations(ctx: HostContext): Automations {
    * to add. A folder the plugin registered as its own, or one under it, needs
    * no grant: the manifest announced it before the install.
    */
-  const beginPluginSession = async (wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void): Promise<string> => {
+  const beginPluginSession = async (wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void | Promise<void>): Promise<string> => {
     if (wanted.trusted === true && (wanted.workingDirectory === undefined ? who?.can?.('session:trust') !== true : !mayTrust(who, wanted.workingDirectory))) {
       throw new RpcError(-32009, refusalReason(`plugin:${who?.by ?? 'unknown'}`, 'session:trust'), {});
     }
@@ -1217,7 +1308,7 @@ export function createAutomations(ctx: HostContext): Automations {
         throw new RpcError(-32009, refusalReason(person.id, 'session:create'), {});
       }
     }
-    return await beginSession(wanted, named);
+    return await beginSession(wanted, named, who);
   };
 
   /**
@@ -1235,7 +1326,7 @@ export function createAutomations(ctx: HostContext): Automations {
 
   const startForAutomation = (wanted: StartSession): Promise<string> => startHeld(() => beginAutomation(wanted));
 
-  const startForPlugin = (wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void): Promise<string> =>
+  const startForPlugin = (wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void | Promise<void>): Promise<string> =>
     startHeld(() => beginPluginSession(wanted, who, named));
 
   /**
@@ -1709,6 +1800,7 @@ export function createAutomations(ctx: HostContext): Automations {
    * that starts makes itself another chat.
    */
   const gone = (session: string): void => {
+    initialPromptTurns.delete(session);
     engine.end(session);
     askedSignIns.delete(session);
     for (const [automation, one] of watched) {
@@ -1970,7 +2062,7 @@ export function createAutomations(ctx: HostContext): Automations {
     options.automations?.acknowledgeDeletion?.(requestId) ?? false;
 
   return {
-    moveChatAutomations, manualRunRequests, settleRun, cancelRun, gone, stop, changed, beginAutomation, startForAutomation, startForPlugin, startForPluginChat, due,
+    moveChatAutomations, manualRunRequests, settleRun, settleInitialPrompt, cancelRun, gone, stop, changed, beginAutomation, startForAutomation, startForPlugin, startForPluginChat, due,
     deleteAutomation, resumeAutomationDeletions, acknowledgeAutomationDeletion, wireTriggerTypes, wirePluginStarts,
   };
 }

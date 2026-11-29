@@ -1,6 +1,18 @@
 import type { Scope } from '../usage/scopes.js';
 import type { ChangesSummary } from './changes.js';
 import type { Owner } from './usage.js';
+import type { ModelSelection } from '@microsoft/agent-host-protocol';
+import type { CapturedPlugin } from './clientplugins.js';
+
+/** Facts needed to finish owned creation that have no ordinary session field. */
+export interface SessionCreation {
+  readonly phase: 'reserved' | 'admitted' | 'complete';
+  readonly instructions?: readonly string[];
+  readonly customizations?: readonly CapturedPlugin[];
+  readonly model?: ModelSelection;
+  readonly prompt?: string;
+  readonly initialPrompt: 'none' | 'pending' | 'admitted' | 'settled';
+}
 
 /**
  * The pull requests a session's branch had when it started, and the ones it
@@ -131,6 +143,10 @@ export interface StoredChat {
    * has not said one, which is a chat nothing can be resumed from.
    */
   backendId: string;
+  /** Host-recorded original conversation: true for the original, false for a peer, absent for legacy unknown. */
+  sessionConversation?: boolean;
+  /** Positive first-prompt provenance. True is unconsumed, false consumed; absent is unknown history. */
+  neverSpoken?: boolean;
   /**
    * The backend that serves this chat, where it is not the session's own.
    *
@@ -231,6 +247,17 @@ export interface StoredChat {
  * scheme is only whose it is.
  */
 export interface SessionStore {
+  /** Creation admission and request facts, in this session's existing row. */
+  creation(id: string): SessionCreation | undefined;
+  /** Replace those facts before acknowledging the row with commit(id). */
+  setCreation(id: string, value: SessionCreation): void;
+  /**
+   * Commit this row's pending changes before an external effect. A failed commit
+   * rejects and retains uncommitted changes for an explicit retry. An in-memory
+   * store completes immediately; a persistent store must not merely schedule
+   * its write or report failure only through a diagnostic callback.
+   */
+  commit(id: string): Promise<void>;
   /** The client flags in force, or `0` where none were ever set. */
   flags(id: string): number;
   /** Replace them. The whole bitset, because that is what the protocol sends. */
@@ -454,6 +481,27 @@ export interface SessionStore {
   additionalWorktrees?(id: string): StoredWorktree[];
   /** Record them, or forget them with an empty list. */
   setAdditionalWorktrees?(id: string, value: StoredWorktree[]): void;
+  /**
+   * Whether this session's row was deliberately unlisted.
+   *
+   * An unlist is a session this host stops offering while the provider keeps
+   * its conversation: the row, the chats and the folder record go exactly as
+   * a disposal's do, and the backend is never asked to delete its own copy.
+   * What is left is this mark, which is what keeps the row from coming back:
+   * the backend still lists the conversation, so a listing that merged it in
+   * again would resurrect the session a caller asked to be rid of, with a
+   * fresh row and no owner.
+   *
+   * It is not a flag on the row, because the row is what unlisting drops. A
+   * session comes back only deliberately, by being made again on the id the
+   * unlist answered with; that clears the mark.
+   *
+   * Optional: a store without it lists every row its backends offer, which is
+   * what a host that was never told to unlist has always done.
+   */
+  unlisted?(id: string): boolean;
+  /** Record it, or clear it for a session made again on this id. */
+  setUnlisted?(id: string, value: boolean): void;
   /**
    * When the host archived this session itself, because its pull requests
    * were merged, as an ISO time. Nothing for a session a person archived, and
@@ -715,4 +763,10 @@ export interface SessionStore {
    * only writer. Optional: a store that keeps nothing has nothing to finish.
    */
   close?(): void;
+  /**
+   * Acknowledge pending writes synchronously, or throw and retain failed work for retry.
+   * File stores commit atomic replacements against process interruption, not a power-loss fsync guarantee.
+   * Memory stores acknowledge only this process's lifetime; absence supplies no persisted provenance.
+   */
+  flush?(): void;
 }

@@ -2,6 +2,7 @@
   "name": "@ahpd/agent-pi",
   "version": "0.16.0-rc.2",
   "type": "module",
+  "os": ["linux", "darwin"],
   "description": "Pi coding agent integration. Run pi inside the ahpd daemon as a plugin, or use it directly with @ahpd/sdk.",
   "keywords": [
     "ahp",
@@ -49,7 +50,8 @@
     "README.md"
   ],
   "engines": {
-    "node": ">=22.19.0"
+    "bun": ">=1.3.13",
+    "node": ">=24"
   },
   "scripts": {
     "prepack": "tsc -p .",

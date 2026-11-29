@@ -75,6 +75,24 @@ export interface AcpMachine {
 
 /** What an embedder, or a plugin's options, may set. */
 export interface AcpOptions {
+  /** Host-only forced native identity capability, not an ACP wire field. */
+  sessionIdEnv?: string;
+  /** Qualified bridge retains an inherited guard descriptor until OS exit. */
+  spawnGuard?: 'inherited-fd-v1';
+  /** Existing daemon identity/configuration authority, supplied at construction. */
+  hostScope?: { configDir: string; hostId: string };
+  /**
+   * The host's vault, read once for each `{ "$secret": "<name>" }` a record's
+   * `mcpServers` entry carries (#39059).
+   *
+   * ACP carries a server's headers and variables as strings, so a reference
+   * that reached one would arrive at the agent as an object — refused outright
+   * by an http server that tests for a bearer, and unusable by any server at
+   * all. The value is read here, at the moment the session opens, through the
+   * same reader a record's `env` uses; it is never logged and never written
+   * back to disk.
+   */
+  secret?: (name: string) => Promise<string>;
   /** The program to spawn as the ACP server. */
   command: string;
   /** The arguments to give it. */
@@ -128,6 +146,17 @@ export interface AcpOptions {
    * deployment whose ACP servers would rather not have them says `false`.
    */
   hostTools?: boolean;
+  /**
+   * The MCP servers this record is offered, by the name the host's `mcpServers` gives them.
+   *
+   * Absent, the record inherits every server the host offers, which is what
+   * every record written before this field did. Present, it is handed exactly
+   * these and no others: a name the host does not have fails the session that
+   * asked for it, rather than a session that quietly runs short a server. This
+   * is what keeps one deployment's server out of an agent that cannot take it
+   * (a Claude bridge accepts one authenticated host HTTP server and no more).
+   */
+  mcpServers?: readonly string[];
   /**
    * Whether this agent asks before it loads a project's own configuration.
    *
@@ -246,6 +275,45 @@ export interface AcpOptions {
    */
   stderrBytes?: number;
   /**
+   * How long a spawned server may say nothing while the handshake, or a
+   * `session/new`, `session/load` or `session/resume`, is owed an answer, in
+   * milliseconds; 60000 by default.
+   *
+   * A server that greets and then goes quiet is not a slow one: the turn
+   * waiting on it has been taken and can never begin, so nothing ends it and
+   * every reader is told a turn runs that no process will finish (#38705).
+   * The bound is on silence rather than on time - every message the server
+   * sends restarts the clock - because a session read back from a long
+   * conversation streams `session/update` for as long as the replay takes and
+   * must not be cut short. 0 turns the bound off.
+   */
+  startAnswerMs?: number;
+  /**
+   * How long one open tool call may stay quiet before its turn is ended by name, in milliseconds; 900 s by default
+   * (#38695). A test seam only: the behaviour under test is which call ends the turn and what the reason says, and no
+   * suite can spend fifteen minutes watching a real one. 0 turns it off with the turn bounds it rides on.
+   */
+  toolCallSilenceMs?: number;
+  /**
+   * How long a call that owes an answer may make no progress at all before its turn is ended by name, in milliseconds;
+   * 60 min by default (#38919). This is the one clock that is always armed: the opening bound, the turn bound and a
+   * tool call's own bound are each conditional, and their conditions can all hold at once, which leaves a turn open with
+   * no clock running at all. Progress is a chunk the server writes, an update it sends or a request this client owes
+   * settling. 0 turns it off with the bounds it backs up.
+   */
+  lastResortMs?: number;
+  /**
+   * How long a request this client owes the server may stay unanswered before that request is answered with an error of
+   * its own, in milliseconds; 15 min by default (#39045, @cto 2026-11-27). A wedged request is one tool's failure and the
+   * agent continues from the error; ending the turn would throw its work away. 0 turns the bound off.
+   */
+  toolRequestBoundMs?: number;
+  /**
+   * Per-method bounds for the requests this client owes, keyed by protocol method (`session/request_permission`,
+   * `terminal/wait_for_exit`, ...), each overriding `toolRequestBoundMs` for that method alone.
+   */
+  toolRequestBounds?: Record<string, number>;
+  /**
    * How long the server's process group has between SIGTERM and SIGKILL, in
    * milliseconds; 5000 by default, VS Code's grace for ending a process tree.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/localModelBridge/shim/processRunner.ts#L344-L352
@@ -256,49 +324,6 @@ export interface AcpOptions {
    * by default, as upstream planned it.
    */
   closeGraceMs?: number;
-  /**
-   * How long, in milliseconds, the server may say nothing while it opens a
-   * session (`initialize`, `session/new`, `session/load`, `session/resume`,
-   * `session/fork`) and before a prompt's first output; 60000 by default.
-   * Every message from the server starts the wait again. Zero is no limit.
-   */
-  openingQuietMs?: number;
-  /**
-   * How long, in milliseconds, a prompt that has answered may then say
-   * nothing; 600000 by default, because a model that reasons is quiet for
-   * minutes. Zero is no limit.
-   */
-  promptQuietMs?: number;
-  /**
-   * How long, in milliseconds, the server may say nothing while one of its
-   * tool calls is open; 900000 by default, because a build it runs is quiet
-   * too. Zero is no limit.
-   */
-  toolQuietMs?: number;
-  /**
-   * How long, in milliseconds, a stopped prompt waits for the server's answer
-   * before the turn ends as cancelled here; 10000 by default.
-   */
-  stopGraceMs?: number;
-  /**
-   * How long, in milliseconds, a turn the agent opened of its own, with an
-   * update no prompt asked for, runs on with no word from the server before it
-   * ends as complete; 30000 by default. Zero is no limit.
-   */
-  ownTurnQuietMs?: number;
-  /**
-   * How long, in milliseconds, a request the server sends this client may stay
-   * unanswered before that request is answered with an error of its own, and
-   * the agent goes on from it; 0 by default, which is no bound. A permission
-   * or a question shown to a person is taken off the chat when it expires.
-   */
-  toolRequestBoundMs?: number;
-  /**
-   * Per-method bounds for the requests the server sends this client, keyed by
-   * protocol method (`session/request_permission`, `terminal/wait_for_exit`,
-   * ...), each overriding `toolRequestBoundMs` for that method alone.
-   */
-  toolRequestBounds?: Record<string, number>;
   /**
    * Where a session says what it left out or had to invent.
    *
@@ -376,12 +401,8 @@ export interface AcpHandlers {
    *
    * Absent means nobody is asked and every request is cancelled, which is the
    * honest answer rather than one that allows silently.
-   *
-   * `signal` is aborted when the server withdraws the request with
-   * `$/cancel_request` or when the request reaches its bound: the question is
-   * taken off the chat as refused by the host, and answered `cancelled`.
    */
-  permission?(request: RequestPermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer>;
+  permission?(request: RequestPermissionRequest): Promise<PermissionAnswer>;
   /**
    * A question the server is waiting on a person for.
    *
@@ -391,9 +412,7 @@ export interface AcpHandlers {
    *
    * `signal` is the request's own, which the protocol aborts on a
    * `$/cancel_request` naming it: the server has withdrawn the question, and
-   * what it is answered is the cancel the protocol asks for. It is aborted as
-   * well when the request reaches its bound. Either way the question is taken
-   * off the chat.
+   * what it is answered is the cancel the protocol asks for.
    */
   elicitation?(request: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse>;
   /**
@@ -418,20 +437,30 @@ export interface AcpHandlers {
 /** How a connection spawns a server and where its updates go. */
 export interface AcpConnectionOptions {
   command: string;
+  /** Explicit descriptors inherited by this child after stdin/stdout/stderr. */
+  extraStdio?: readonly number[];
+  /** Internal opening owner learns the real child before transport setup can throw. */
+  spawned?(child: import('node:child_process').ChildProcess): void;
   args?: string[];
   env?: Record<string, string>;
   cwd?: string;
   handlers: AcpHandlers;
   /** Where each line the server writes on stderr goes. */
   log?: (line: string, level?: LogLevel) => void;
-  /** The record's `exitGraceMs`, `stderrBytes`, `killGraceMs`, `toolRequestBoundMs` and `toolRequestBounds`. */
+  /** The record's `exitGraceMs`, `stderrBytes`, `startAnswerMs`, `toolRequestBoundMs`, `toolRequestBounds`, `lastResortMs`
+   * and `killGraceMs`. */
   exitGraceMs?: number;
   stderrBytes?: number;
-  killGraceMs?: number;
-  /** How long a request the server sends this client may stay unanswered before it is answered with an error; 0, no bound, by default. */
+  startAnswerMs?: number;
+  /** How long one open tool call may stay quiet before its turn is ended by name (#38695, 900 s by default). */
+  toolCallSilenceMs?: number;
+  /** How long a call may make no progress before its turn is ended by name (#38919, 60 min by default). */
+  lastResortMs?: number;
+  /** How long a request this client owes the server may stay unanswered before it is answered with an error (#39045, 15 min by default). */
   toolRequestBoundMs?: number;
-  /** Per-method bounds for the requests the server sends this client, each overriding `toolRequestBoundMs` for that method alone. */
+  /** Per-method bounds for the requests this client owes, each overriding `toolRequestBoundMs` for that method alone. */
   toolRequestBounds?: Record<string, number>;
+  killGraceMs?: number;
 }
 
 /** One open ACP connection over a server's stdio. */
@@ -445,13 +474,6 @@ export interface AcpConnection {
    * the pipe.
    */
   stderrTail(): Promise<string>;
-  /**
-   * When the server last wrote anything on stdout, on the `performance.now()`
-   * clock: an answer, an update or a request of its own. What a wait on a
-   * silent server is measured from, finer than a millisecond, so an answer in
-   * the same millisecond as the prompt still comes after it.
-   */
-  heardAt(): number;
   /**
    * The handshake, which is where the server says what it can do.
    *

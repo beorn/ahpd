@@ -8,12 +8,15 @@
  * itself, and the shutdown both signals reach.
  */
 
+import { serviceIdentityEnvironment } from '../service-identity.js';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-session.js';
 import { canonicalFromCli, check, createRegistry, optionTable, optionsOf, tokenize } from '@cofold/commands';
 import type { Command, JsonSchema, Registry } from '@cofold/commands';
 import type { Agent, Alert, LogLevel, AutomationStore, AutomationsOptions, ClientCounts, ClientRegistry, CommandSplitter, Connected, Contribution, DoorOptions, HostEventOf, HostHandlers, HostOptions, Loaded, Opened, Peer, PluginContext, Principal, Raw, RequestHandler, Route, ServedAdapter, ServedEngine, ServedTunnelKind, OperationChannel, SessionStore, Tap, TunnelsChannel, Usage, Users, Vault } from '@ahpd/sdk';
+import { sweep } from '@ahpd/deploy';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
 import {
   adaptersChannel,
@@ -27,6 +30,7 @@ import {
   COMPLETIONS_COMMAND,
   invokeOperation,
   OPERATION_COMMAND,
+  pluginOperationChannels,
   tunnelsChannel,
   createHost,
   createMinuteMeter,
@@ -89,6 +93,7 @@ import { modelCatalog } from '../proxy/catalog.js';
 import { hostAdapters } from '../proxy/adapters.js';
 import { loadPlugins, pluginSet, type LoadOptions, type PluginSet } from '../plugins.js';
 import { applyPlugins, eventFailed, type Applied } from '../applyplugins.js';
+import { pluginFailuresOf, writePluginFailures } from '../pluginfailures.js';
 import { channelOperations } from '../channeloperations.js';
 import { pluginsChannel } from '../pluginschannel.js';
 import { fileRecords } from '../records.js';
@@ -327,6 +332,12 @@ export const identifyWith = (
  */
 export async function runForeground(options: Options, typed: Readonly<Record<string, unknown>> = {}): Promise<void> {
   const { token, from } = secret(options);
+  const joined = process.env[JOINED_SESSION_ENV];
+  delete process.env[JOINED_SESSION_ENV];
+  if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
+    stop('A joined session needs a persistent stdio host');
+  }
+  const scope = joined === undefined ? undefined : joinedSession(JSON.parse(joined) as unknown);
   /*
    * Whether `ahpd start` spawned this process, and so will record it. Taken out
    * of the environment at once, so a shell a session runs does not inherit it.
@@ -415,7 +426,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * One port answers two doors: `createHost` asks whether a command may proceed,
    * and `listen` asks whose a connection token is. One instance, so a token is
    * asked one question and there is no second opinion about who somebody is.
-   * Absent, the host advertises no sign-in resource and every gate is inert.
+   * Absent, the host advertises no sign-in resource and every gate is inert,
+   * except that a plugin's own connection is still held to its entry's grants.
    *
    * The path is read once here: the directory itself re-reads the file on every
    * question, so the directory stays current even though the record is built
@@ -453,7 +465,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   const nodes = options.users === undefined
     ? undefined
-    : liveNodes({ file: fileNodes({ path: nodesFileOf(options.users), onProblem: stamp }), log: stamp });
+    : liveNodes({ file: fileNodes({ path: nodesFileOf(options.users), onProblem: stamp }), hostId: hostId(), log: stamp });
 
   /*
    * The scratch of writers that are gone, cleared once at the start.
@@ -465,6 +477,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * daemon's own record is swept where it is written, in `claim`.
    */
   sweepTemps(wholeFiles(options.users));
+
+  /*
+   * Deploys an earlier process left unfinished, said once at the start.
+   *
+   * The lock is what a second deploy of a service is refused by, so a lock
+   * whose process is gone is dropped here - and the step it died in is said out
+   * loud, because the one thing this must never do is quietly resume a deploy
+   * whose result nobody knows.
+   */
+  for (const left of sweep(configDir())) {
+    stamp(`deploy ${left.service}: outcome unknown: ${left.step} (deploy ${left.deployId})`, 'warn');
+  }
 
   /*
    * The HTTP API, when the configuration asked for one.
@@ -629,19 +653,26 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     configFile: options.configFile ?? configPath(),
     ...(users === undefined ? {} : { users }),
     ...(nodes === undefined ? {} : { nodes }),
-    running: () => ({
-      pid: process.pid,
-      url: `ws://${urlHost(boundHost)}:${boundPort}`,
-      host: boundHost,
-      port: boundPort,
-      paths: options.paths,
-      ...(options.startFolder === undefined ? {} : { startFolder: options.startFolder }),
-      startedAt,
-      automations: automationMode,
-      // The manager that started this process, so a served `ahpd status` says
-      // what a local one says about the same daemon.
-      ...(service === undefined ? {} : { service }),
-    }),
+    running: () => {
+      // What the running fold could not load, as a local record's `skipped`
+      // holds it: a served status that omitted it would say a host is whole
+      // when one of its plugins is not.
+      const skipped = pluginFailuresOf(alerts).map((failure) => failure.line);
+      return {
+        pid: process.pid,
+        url: `ws://${urlHost(boundHost)}:${boundPort}`,
+        host: boundHost,
+        port: boundPort,
+        paths: options.paths,
+        ...(options.startFolder === undefined ? {} : { startFolder: options.startFolder }),
+        startedAt,
+        ...(skipped.length === 0 ? {} : { skipped }),
+        automations: automationMode,
+        // The manager that started this process, so a served `ahpd status` says
+        // what a local one says about the same daemon.
+        ...(service === undefined ? {} : { service }),
+      };
+    },
     turning: () => turning(),
     usage: () => metered,
     vault: () => held,
@@ -1656,9 +1687,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * an upgrade, and without this every archived session comes back into the
      * catalogue and every read one is unread, for everybody, with nothing said.
      */
-    sessions: options.sessions === 'memory'
-      ? memorySessions()
-      : daemonSessions((message) => { stamp(message, 'warn'); }),
+    sessions: scope !== undefined
+      ? joinedSessions(scope, (message) => { stamp(message, 'warn'); })
+      : options.sessions === 'memory'
+        ? memorySessions()
+        : daemonSessions((message) => { stamp(message, 'warn'); }),
     /*
      * Automations, with a clock unless asked otherwise.
      *
@@ -1874,6 +1907,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   });
   const holding: LoadOptions = {
     base,
+    serviceIdentityEnvironment,
     acceptsToken: tokenAcceptedBy(door),
     paths: options.paths,
     configDir: configDir(),
@@ -1965,6 +1999,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // listing, the adapters and the routes without anything being rebuilt.
     loaded = answer.loaded;
     alerts = answer.alerts;
+    // What this fold could not load, beside the configuration: a reload that
+    // fixes a plugin removes the record, and one that breaks one writes it.
+    const unfixable = writePluginFailures(configDir(), answer.alerts);
+    if (unfixable !== undefined) stamp(unfixable);
     adapters = withHostAdapters(now.adapters);
     tunnelKinds = now.tunnelKinds ?? {};
     pluginTypes = pluginTriggerTypes(now.pluginTriggers);
@@ -1996,6 +2034,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // The channel built above starts answering manifests from here.
   loaded = didLoad;
   alerts = didAlert;
+  // The start's own record of what did not load, so a host run by a service
+  // manager - which has no announcement anybody reads - still says so to
+  // `ahpd doctor` and to a supervisor that pages on it.
+  const unwritten = writePluginFailures(configDir(), didAlert);
+  if (unwritten !== undefined) stamp(unwritten);
   liveRoutes = registered;
   liveEvents = folded.events;
   // And the two channels start answering adapters, which is what a stored
@@ -2226,6 +2269,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     tunnelKinds = now.tunnelKinds ?? {};
     pluginTypes = pluginTriggerTypes(now.pluginTriggers);
     engines = now.engines ?? {};
+    pluginOperations.serve(now.channels);
     const refused = host.replace({ ...now, connectors: { refs: () => connectorLists.refs(), run: connectorLists.run } });
     if (refused !== undefined) throw new Error(refused);
     // After the host took the fold, so a refused one offers nothing it does not serve.

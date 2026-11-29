@@ -1,15 +1,16 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
-import { machineAsked, machinePathOf } from '@ahpd/sdk';
-import type { Spawn, Start, ToolsEndpoint } from '@ahpd/sdk';
-import { heardCapabilities, watchSession } from '../catalog.js';
-import { connectAcp } from '../connection.js';
+import { machineAsked, machinePathOf, mcpServerCustomization, protectedResource, secretRef } from '@ahpd/sdk';
+import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
+import { heardCapabilities, isNoRollout, watchSession } from '../catalog.js';
+import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
 import { HOST_TOOLS } from '../mapping.js';
 import type { AcpConnection, AcpOptions } from '../types.js';
 import { messageOf } from './common.js';
-import { OPENING_QUIET_MS, silence, watched } from './quiet.js';
-import type { SessionContext } from './context.js';
-import type { LogLevel } from '@ahpd/sdk';
+import { admitCustody } from './custody.js';
+import type { Custody, CustodyIdentity } from './custody.js';
+import type { HostToolsAnswer, SessionContext } from './context.js';
+import type { Bag, LogLevel } from '@ahpd/sdk';
 
 /** Spawning the server, signing in and opening the one session on it. */
 export interface Opening {
@@ -53,14 +54,19 @@ const LIVE_KEYS = [
   'command', 'args', 'env', 'cwd', 'provider', 'displayName', 'description', 'model',
   'authenticate', 'authenticateInMachine', 'hostTools', 'honoursTrust', 'toolsChanged', 'machine', 'variant',
   'cutTurns', 'stderrTail', 'portFailures', 'modesFrom', 'unreportedClientCalls', 'findFreshMs',
-  'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'killGraceMs', 'closeGraceMs',
-  'openingQuietMs', 'promptQuietMs', 'toolQuietMs', 'stopGraceMs', 'ownTurnQuietMs',
-  'toolRequestBoundMs', 'toolRequestBounds',
+  'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'startAnswerMs', 'toolCallSilenceMs',
+  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs',
 ] as const;
 
 /** What a spawned server is built from, as one string to compare an edit by. */
 const spawnOf = (one: AcpOptions): string =>
   JSON.stringify(SPAWN_KEYS.map((key) => [key, (one as unknown as Record<string, unknown>)[key]]));
+
+/** The `_meta` a server answered opening a conversation with, when it gave one as an object (#37272). */
+const openedMetaOf = (answer: { _meta?: unknown } | null | undefined): Record<string, unknown> | undefined => {
+  const meta = answer?._meta;
+  return typeof meta === 'object' && meta !== null && !Array.isArray(meta) ? (meta as Record<string, unknown>) : undefined;
+};
 
 /**
  * Whether the handshake advertised something ACP writes as an empty object.
@@ -115,6 +121,166 @@ const addressOf = (url: string): string => {
 };
 
 /**
+ * Publish the configured MCP servers as this session's customizations and say
+ * so to every client watching. A server's id comes from its name alone, so it
+ * stays the same across reloads and a targeted token stays aimed. `stateOf`
+ * is handed the server's state as it stood, `starting` for one not yet said.
+ */
+export const publishServers = (ctx: SessionContext, names: readonly string[], stateOf: (name: string, was: Bag) => Bag): void => {
+  const before = new Map(ctx.servers.map((one) => [String(one.name), (one.state ?? { kind: 'starting' }) as Bag]));
+  ctx.servers = names.map((name) => mcpServerCustomization(
+    `acp-internal:/mcp/${encodeURIComponent(name)}`,
+    name,
+    stateOf(name, before.get(name) ?? { kind: 'starting' }),
+  ));
+  ctx.emit('session', { type: 'session/customizationsChanged', customizations: ctx.published() });
+};
+
+/** Every configured server this session publishes, by name, in order. */
+export const serverNames = (ctx: SessionContext): string[] => ctx.servers.map((one) => String(one.name));
+
+/**
+ * Say one server needs signing in to, as the spec's `authRequired` state.
+ *
+ * The resource is the server's RFC 9728 metadata, found once, from the URL
+ * its own challenge named when it named one. The scopes are the ones the
+ * challenge asked for, else the ones the metadata says it supports.
+ */
+export const signInNeeded = async (
+  ctx: SessionContext,
+  name: string,
+  url: string,
+  reason: 'required' | 'expired' | 'insufficientScope',
+  said: Partial<UpstreamRefusal> = {},
+): Promise<void> => {
+  const resource = ctx.resources.get(name)
+    ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch((): Bag => ({ resource: url, resource_name: name }));
+  ctx.resources.set(name, resource);
+  const scopes = said.scope !== undefined
+    ? said.scope.split(' ').filter((one) => one !== '')
+    : Array.isArray(resource.scopes_supported) ? resource.scopes_supported.filter((one: unknown): one is string => typeof one === 'string') : [];
+  const next = {
+    kind: 'authRequired',
+    reason,
+    resource,
+    ...(scopes.length > 0 ? { requiredScopes: scopes } : {}),
+  };
+  /*
+   * Said once per requirement, not once per request (#38864, @cto 2026-11-28): a server that keeps refusing the
+   * same token says the same thing, and a client told it again has nothing new to act on. A changed requirement -
+   * another reason, another resource, other scopes - is published, and so is one coming back after `ready`.
+   */
+  const was = ctx.servers.find((one) => String(one.name) === name)?.state as Bag | undefined;
+  if (was !== undefined && was.kind === next.kind && was.reason === next.reason
+    && JSON.stringify(was.resource) === JSON.stringify(next.resource)
+    && JSON.stringify(was.requiredScopes ?? []) === JSON.stringify(next.requiredScopes ?? [])) return;
+  publishServers(ctx, serverNames(ctx), (one, previous) => one !== name ? previous : next);
+};
+
+/**
+ * The pass-through one configured HTTP server is reached by, opened the first
+ * time and kept: a server that died is reopened with the same URL and token.
+ * A 401 or 403 the upstream answers is the one signal ACP will ever give about
+ * a server, so it is said as `authRequired`: `insufficientScope` for a 403
+ * that named a scope, `required` otherwise.
+ */
+const proxyOf = (ctx: SessionContext, name: string, server: { url: string; headers?: Record<string, string> }): ProxyEndpoint | undefined => {
+  const held = ctx.proxies.get(name);
+  if (held !== undefined) return held;
+  const opened = ctx.start.proxyServer?.({
+    url: server.url,
+    ...(server.headers === undefined ? {} : { headers: server.headers }),
+    tokenNow: () => ctx.serverTokens.get(name),
+    refused: (said) => {
+      // The token that was refused is not sent again.
+      ctx.serverTokens.delete(name);
+      void signInNeeded(ctx, name, server.url, said.status === 403 && said.scope !== undefined ? 'insufficientScope' : 'required', said);
+    },
+  });
+  if (opened !== undefined) ctx.proxies.set(name, opened);
+  return opened;
+};
+
+/**
+ * One value ACP must carry as a string, with a `$secret` reference read out of
+ * the host's vault first (#39059).
+ *
+ * A record's `mcpServers` entry may name its credential as `{ "$secret": "host:x" }`,
+ * the way its `env` may, and the host is the only thing that can read it. ACP
+ * has no shape for a reference: a server's headers and variables are strings,
+ * so one passed through would reach the agent as an object - refused by an http
+ * server that tests its authorization header for a bearer, and a type error
+ * everywhere else. So it is read here, at the moment the session opens, through
+ * the same reader `env` uses.
+ *
+ * A reference nothing can read fails the session loudly and by name: an agent
+ * started with a server it was denied, or with an empty credential, is worse
+ * than one that was not started. The refusals name the server and the secret,
+ * never the value, because a refusal is printed on a terminal and written to a
+ * log.
+ */
+const carriedValue = async (
+  server: string,
+  field: string,
+  value: unknown,
+  read: ((name: string) => Promise<string>) | undefined,
+): Promise<string> => {
+  const referenced = secretRef(value);
+  if (referenced === undefined) {
+    if (typeof value !== 'string') {
+      throw new Error(`MCP_SERVER_VALUE_NOT_A_STRING: ${server} ${field} is not a string, so this agent cannot be given it`);
+    }
+    return value;
+  }
+  if (read === undefined) {
+    throw new Error(`MCP_SERVER_SECRET_UNREADABLE: ${server} ${field} names ${referenced}, and this agent has no vault to read it from`);
+  }
+  let held: string;
+  try {
+    held = await read(referenced);
+  }
+  catch (error) {
+    throw new Error(`MCP_SERVER_SECRET_UNREADABLE: ${server} ${field} names ${referenced}: ${messageOf(error)}`);
+  }
+  if (typeof held !== 'string' || held === '') {
+    throw new Error(`MCP_SERVER_SECRET_UNREADABLE: ${server} ${field} names ${referenced}, which the vault does not hold as a value`);
+  }
+  return held;
+};
+
+/**
+ * One server's headers, each reference read, in the order the entry wrote them.
+ */
+const carriedHeaders = async (
+  name: string,
+  headers: Record<string, unknown> | undefined,
+  read: ((name: string) => Promise<string>) | undefined,
+): Promise<Record<string, string> | undefined> => {
+  if (headers === undefined) return undefined;
+  const out: Record<string, string> = {};
+  for (const [header, value] of Object.entries(headers)) {
+    out[header] = await carriedValue(name, `header ${header}`, value, read);
+  }
+  return out;
+};
+
+/**
+ * The host's servers this record is offered, by the names it declares (#39079).
+ *
+ * A record that declares nothing is handed the whole map, which is what every
+ * record written before the field did. A record that declares names is handed
+ * exactly those; a name the host does not offer fails here, loudly and by name,
+ * rather than opening a session short a server its record said it had.
+ */
+export const offeredServers = <T>(all: Record<string, T> | undefined, declared: readonly string[] | undefined, who: string): Record<string, T> => {
+  const offered = all ?? {};
+  if (declared === undefined) return offered;
+  const missing = declared.filter((name) => !(name in offered));
+  if (missing.length > 0) throw new Error(`MCP_SERVER_UNKNOWN: ${who} names ${missing.join(', ')}, which the host does not offer`);
+  return Object.fromEntries(Object.entries(offered).filter(([name]) => declared.includes(name)));
+};
+
+/**
  * The MCP servers a session is opened with, in ACP's shape.
  *
  * The host's own map, less whatever the handshake says this server cannot take,
@@ -125,29 +291,64 @@ const addressOf = (url: string): string => {
  */
 const serversFor = async (
   start: Start,
+  declaredServers: readonly string[] | undefined,
+  who: string,
   own: () => ToolsEndpoint | undefined,
   capabilities: AgentCapabilities | undefined,
   hostTools: boolean,
   machine: string | undefined,
   say: (line: string) => void,
+  leftOut: (name: string, why: string) => void = () => {},
+  proxied: (name: string, server: { url: string; headers?: Record<string, string> }) => ProxyEndpoint | undefined = () => undefined,
+  toolsAnswer: (answer: HostToolsAnswer) => void = () => {},
+  unreached: (name: string) => void = () => {},
+  read: ((name: string) => Promise<string>) | undefined = undefined,
 ): Promise<AcpMcpServer[]> => {
   const taken: AcpMcpServer[] = [];
   const mcp = capabilities?.mcpCapabilities;
-  for (const [name, one] of Object.entries(start.mcpServers ?? {})) {
+  /**
+   * The URL a session's machine reaches a daemon endpoint at, or nothing where
+   * it cannot: a machine's runtime names the host its own way, and a loopback
+   * address is out of reach from a container.
+   */
+  const reachedFrom = async (url: string): Promise<string | undefined> => {
+    const reached = machine === undefined ? undefined : await start.computers?.reach?.(machine, url);
+    const at = reached ?? url;
+    return reached === undefined && !toolsReachable(at, machine === undefined ? undefined : `computer://${machine}`) ? undefined : at;
+  };
+  for (const [name, one] of Object.entries(offeredServers(start.mcpServers, declaredServers, who))) {
+    // #39059: a `$secret` in a header is read here, before either path takes the
+    // entry, so the pass-through and the agent both see the value ACP can carry.
+    const headers = one.type === 'http' ? await carriedHeaders(name, one.headers, read) : undefined
     // ACP has one shape per transport and this host has two, so a stdio server
     // is a name, a command and a list of variables, and an HTTP one is a name,
     // a URL and a list of headers.
     if (one.type === 'http') {
       if (mcp?.http !== true) {
         say(`${name}: this ACP server takes no MCP server over HTTP, so it was left out`);
+        leftOut(name, 'This ACP server takes no MCP server over HTTP.');
         continue;
       }
-      taken.push({
-        type: 'http',
-        name,
-        url: one.url,
-        headers: Object.entries(one.headers ?? {}).map(([header, value]) => ({ name: header, value })),
-      });
+      /*
+       * Through the host's pass-through where there is one: ACP hands a server
+       * its headers once, when the session opens, so a token a client renews
+       * would never reach it. The agent gets the endpoint's URL and its own
+       * token; the upstream's token, and the configured headers, stay with the
+       * host. A machine that cannot reach the daemon gets the server direct,
+       * and is told a renewal will not reach it.
+       */
+      const through = proxied(name, headers === undefined ? { url: one.url } : { url: one.url, headers });
+      const at = through === undefined ? undefined : await reachedFrom(through.url);
+      if (through !== undefined && at === undefined) {
+        say(`${name}: computer://${String(machine)} cannot reach the daemon at ${addressOf(through.url)}, so it gets this server direct and a renewed token will not reach it`);
+        // The pass-through is taken back: a token handed to a server that got
+        // the upstream's own URL would go to a path nothing is sent to, and the
+        // server would be said ready on a credential it never received.
+        unreached(name);
+      }
+      taken.push(at === undefined || through === undefined
+        ? { type: 'http', name, url: one.url, headers: Object.entries(headers ?? {}).map(([header, value]) => ({ name: header, value })) }
+        : { type: 'http', name, url: at, headers: [{ name: 'authorization', value: `Bearer ${through.token}` }] });
       continue;
     }
     // ACP cannot say where a stdio server starts, so a directory goes with it
@@ -159,18 +360,46 @@ const serversFor = async (
       name,
       command: one.command,
       args: one.args ?? [],
-      env: Object.entries(one.env ?? {}).map(([variable, value]) => ({ name: variable, value })),
+      env: await Promise.all(Object.entries(one.env ?? {}).map(async ([variable, value]) => ({
+        name: variable,
+        value: await carriedValue(name, `env.${variable}`, value, read),
+      }))),
     });
   }
-  if (!hostTools || start.toolsServer === undefined) return taken;
+  /*
+   * A session that declared tools and is handed none of them is said as well
+   * as answered. The answer reaches the client that opened the session, and
+   * nobody reading this host's log: a turn that ran with no tools then looks
+   * like an agent that thought better of it. So the host log names the reason,
+   * once per session that actually lost something - a session that declared
+   * nothing has lost nothing.
+   */
+  const declared = start.tools?.length ?? 0;
+  const sayLeftOut = (why: string): void => {
+    say(`${HOST_TOOLS}: ${why}, so this session's ${String(declared)} declared tool${declared === 1 ? ' was' : 's were'} left out`);
+  };
+  // A host that offers its sessions no tools has nothing to answer about them.
+  if (start.toolsServer === undefined) {
+    if (declared > 0) sayLeftOut('this host serves no tools endpoint');
+    return taken;
+  }
+  if (!hostTools) {
+    if (declared > 0) sayLeftOut('this agent runs with hostTools off');
+    toolsAnswer({ available: false, reason: 'Host tools are turned off for this agent.' });
+    return taken;
+  }
   // The host's own tools are one HTTP server among the rest, so a server that
   // takes none over HTTP is not told about this one either.
   if (mcp?.http !== true) {
     say(`${HOST_TOOLS}: this ACP server takes no MCP server over HTTP, so it was left out`);
+    toolsAnswer({ available: false, reason: 'This ACP server takes no MCP server over HTTP.' });
     return taken;
   }
   const endpoint = own();
-  if (endpoint === undefined) return taken;
+  if (endpoint === undefined) {
+    toolsAnswer({ available: false, reason: 'The host opened no tools endpoint for this session.' });
+    return taken;
+  }
   /*
    * The URL the machine uses for the daemon, where its port answers one.
    *
@@ -179,10 +408,10 @@ const serversFor = async (
    * under. An answer replaces the endpoint's own address; no answer keeps the
    * reading below.
    */
-  const reached = machine === undefined ? undefined : await start.computers?.reach?.(machine, endpoint.url);
-  const url = reached ?? endpoint.url;
-  if (reached === undefined && !toolsReachable(url, machine === undefined ? undefined : `computer://${machine}`)) {
+  const url = await reachedFrom(endpoint.url);
+  if (url === undefined) {
     say(`host tools: computer://${String(machine)} cannot reach the daemon at ${addressOf(endpoint.url)}, so they were left out`);
+    toolsAnswer({ available: false, reason: `computer://${String(machine)} cannot reach the host's tools.` });
     return taken;
   }
   // ACP spells an HTTP server as a URL and a list of headers, so the token goes
@@ -193,6 +422,7 @@ const serversFor = async (
     url,
     headers: [{ name: 'authorization', value: `Bearer ${endpoint.token}` }],
   });
+  toolsAnswer({ available: true });
   return taken;
 };
 
@@ -250,22 +480,11 @@ export const machineIdOf = (start: Start): string | undefined => {
  */
 const AUTH_REQUIRED = RequestError.authRequired().code;
 
-export function createOpening(ctx: SessionContext): Opening {
-  const { options, provider, start, cwd, replay } = ctx;
+/** How long past the kill grace an opening waits for a predecessor's custody before refusing (#34599). */
+const ADMIT_MARGIN_MS = 2000;
 
-  /**
-   * One opening call, failed by name when the server says nothing for longer
-   * than `openingQuietMs`.
-   *
-   * A person the server waits on, a permission or a question, holds the wait:
-   * nobody but that person can end it.
-   */
-  const quietly = <T>(what: string, call: Promise<T>, connection: AcpConnection): Promise<T> => watched(call, silence(
-    connection,
-    performance.now(),
-    () => ({ ms: options.openingQuietMs ?? OPENING_QUIET_MS, what: `${provider}: ${what}` }),
-    () => ctx.permissions.size > 0 || ctx.elicitations.size > 0,
-  ));
+export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions): Opening {
+  const { options, provider, start, cwd, replay } = ctx;
 
   /**
    * The host's own tools, as the one HTTP server this session hands its agent.
@@ -426,10 +645,14 @@ export function createOpening(ctx: SessionContext): Opening {
      * session's own are what the open sends.
      */
     const values = { ...ctx.values };
+    const startingWith = spawnOf(options);
     /** The server this open spawned, once it has, with what it ran. */
     let made: AcpConnection | undefined;
     let ran: { command: string; path: string | undefined } | undefined;
-    const pending = (async () => {
+    /** This opening's custody of the seat's ACP child (#34599), held from admission until its child's end is recorded. */
+    let custody: Custody | undefined;
+    // Install the pending identity before the opening body can reach placement.
+    const pending: Promise<{ connection: AcpConnection; sessionId: string }> = Promise.resolve().then(async () => {
       /*
        * A folder the host did not vouch for, and an agent that loads the
        * folder's own hooks and settings unchecked.
@@ -445,6 +668,9 @@ export function createOpening(ctx: SessionContext): Opening {
         throw new Error(`${provider}: ${cwd} is not a folder this host trusts, and an ACP agent loads a project's own settings and hooks from the folder it runs in; trust the folder, or set honoursTrust on this preset if its agent asks before it loads them`);
       }
       const moved = await placed();
+      if (ctx.disposed || ctx.opening !== pending || spawnOf(options) !== startingWith) {
+        throw new Error(`${provider}: this opening was superseded before the ACP server could start`);
+      }
       /*
        * The folder as the agent reaches it: the host's own for an agent on this
        * host, and its machine path for one in a machine - the same text on
@@ -452,12 +678,54 @@ export function createOpening(ctx: SessionContext): Opening {
        * keeps the host's, since that is the folder a client named.
        */
       const told = moved === undefined ? cwd : machinePathOf(cwd);
+      const prefix = options.env?.HAB_ACP_PID_PREFIX;
+      if (options.spawnGuard !== undefined && options.env?.HAB_ACP_SPAWN_GUARD !== undefined) {
+        throw new Error(`${provider}: a record cannot configure HAB_ACP_SPAWN_GUARD; the host projects each occurrence before spawn`);
+      }
+      if (options.spawnGuard !== undefined && (prefix === undefined || moved !== undefined || process.platform !== 'linux')) {
+        throw new Error(`${provider}: inherited spawn custody requires a scoped local Linux opening; nothing was spawned`);
+      }
+      if (prefix !== undefined && (prefix === '' || options.env?.HAB_ACP_SESSION_URI !== start.uri
+        || (options.env?.HAB_ACP_CHAT_URI !== undefined
+          ? options.env.HAB_ACP_CHAT_URI !== start.chatUri : start.sessionConversation !== true))) {
+        throw new Error(`${provider}: this conversation has no matching configured ACP process authority`);
+      }
+      if (prefix !== undefined) {
+        // Admission waits, on a timer, for a predecessor still inside its kill grace to record its end (#34599).
+        const held = await admitCustody(prefix, (options.killGraceMs ?? KILL_GRACE_MS) + ADMIT_MARGIN_MS, provider, options.spawnGuard === 'inherited-fd-v1', options.log);
+        if (ctx.disposed || ctx.opening !== pending || spawnOf(options) !== startingWith) {
+          held.release();
+          throw new Error(`${provider}: this opening was superseded before the ACP server could start`);
+        }
+        // The turn open now is the one this child is spawned to serve: its start was logged before this write (#38456).
+        const spawningTurn = ctx.active === undefined ? undefined : String(ctx.active.id);
+        if (!held.write('spawning', null, spawningTurn)) {
+          held.release();
+          throw new Error(`${provider}: could not record ACP custody at ${prefix}.custody; nothing was spawned`);
+        }
+        custody = held;
+      }
       // A machine's PATH is the machine's, which this host does not know.
       ran = {
         command: moved?.command ?? options.command,
         path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
       };
-      const connection = connectAcp({
+      let connection: AcpConnection;
+      let escaped: import('node:child_process').ChildProcess | undefined;
+      let setupFailed = false;
+      let escapedIdentity: CustodyIdentity | null = null;
+      try {
+        connection = connectAcp({
+        spawned: (child) => {
+          escaped = child;
+          child.on('error', (error) => {
+            if (!setupFailed) return; // The ordinary transport owns errors after setup succeeds.
+            const line = `${provider}: retained transport child reported ${messageOf(error)}`;
+            options.log?.(line, 'error');
+          });
+          child.once('close', () => { if (setupFailed) custody?.end(escapedIdentity); });
+        },
+        ...(custody?.inheritedFd === undefined ? {} : { extraStdio: [custody.inheritedFd] }),
         command: moved?.command ?? options.command,
         ...(moved !== undefined
           ? { args: moved.args }
@@ -466,12 +734,20 @@ export function createOpening(ctx: SessionContext): Opening {
          * On this host the agent's own variables go over the preset's, so the
          * commands it runs reach the shell authentication helper. In a machine
          * only the machine's are used: the helper's socket is this host's.
+         * The spawn guard the host projects goes last, so nothing a record or
+         * the helper names can stand in for it (#34599).
          */
         ...(moved !== undefined
           ? (moved.env === undefined ? {} : { env: moved.env })
           : (options.env === undefined && start.env === undefined
             ? {}
-            : { env: { ...(options.env ?? {}), ...(start.env ?? {}) } })),
+            : { env: {
+              ...(options.env ?? {}),
+              ...(start.env ?? {}),
+              ...(custody?.spawnGuard === undefined ? {} : { HAB_ACP_SPAWN_GUARD: JSON.stringify({
+                ...custody.spawnGuard, fd: 3, opening: custody.opening,
+              }) }),
+            } })),
         ...(moved?.cwd !== undefined ? { cwd: moved.cwd } : moved === undefined ? { cwd } : {}),
         handlers: {
           update: ctx.sessionUpdate,
@@ -504,28 +780,68 @@ export function createOpening(ctx: SessionContext): Opening {
         },
         ...(options.log === undefined ? {} : { log: options.log }),
         ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
+        ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
+        ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
+        ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
         ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
         ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
-        ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
-        ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
-      });
+        });
+        custody?.releaseInherited();
+      }
+      catch (error) {
+        setupFailed = true;
+        if (escaped === undefined) custody?.end(null);
+        else if (custody !== undefined && escaped.pid !== undefined) {
+          // A setup exception is not a no-child receipt. Retain this actual
+          // process and its inherited guard until its OS close is observed.
+          try {
+            escapedIdentity = custody.identify(escaped.pid);
+            custody.write('running', escapedIdentity);
+          } catch (identityError) {
+            const line = `${provider}: failed transport child remains unstamped: ${messageOf(identityError)}`;
+            options.log?.(line, 'error');
+          }
+          custody.releaseInherited();
+        }
+        throw error;
+      }
       ctx.live = connection;
       made = connection;
+      const assertCurrent = (): void => {
+        if (ctx.opening !== pending || ctx.live !== connection || ctx.disposed) throw new Error(`${provider}: opening was superseded`);
+      };
       // A server that dies between turns is let go, so the next turn spawns
       // another rather than prompting a process that is no longer there.
+      // The child as stamped once it has a live identity; until then, an end records no child.
+      let child: CustodyIdentity | null = null;
       void connection.ended.then(() => {
+        custody?.end(child);
+        if (ctx.successfulOpening?.connection === connection) ctx.successfulOpening = undefined;
         if (ctx.live !== connection) return;
         ctx.live = undefined;
         ctx.opening = undefined;
+        // A turn the server started itself has no prompt to fail with it, so
+        // it ends here, or no client would ever see it end.
+        if (ctx.agentTurnId !== undefined) ctx.agentTurn({ turnId: ctx.agentTurnId, phase: 'end', reason: 'abandoned' });
       });
-      const initializeResponse = await quietly('initialize', connection.initialize(), connection);
+      if (custody !== undefined) {
+        // A failed stamp keeps `spawning` and the lock until the child's end is recorded: nothing manufactures `ended`.
+        const pid = childProcessOf(connection)?.pid;
+        if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) throw new Error(`${provider}: the ACP child has no live process identity`);
+        child = custody.identify(pid);
+        if (!custody.write('running', child)) throw new Error(`${provider}: could not record the running ACP child in its custody record`);
+      }
+      const initializeResponse = await connection.initialize();
+      assertCurrent();
       const { agentCapabilities } = initializeResponse;
       ctx.closes = advertised(agentCapabilities?.sessionCapabilities?.close);
       ctx.loads = agentCapabilities?.loadSession === true;
       ctx.resumes = advertised(agentCapabilities?.sessionCapabilities?.resume);
       ctx.forks = advertised(agentCapabilities?.sessionCapabilities?.fork);
       // And for the agent, which offers a fork only where its server can make one.
-      heardCapabilities(options, agentCapabilities);
+      // Launch options belong to this Start; advertised agent capabilities
+      // remain in the catalog's one existing owner shared by its sessions.
+      heardCapabilities(capabilityOwner, agentCapabilities);
       ctx.promptCapabilities = agentCapabilities?.promptCapabilities ?? undefined;
       extras = advertised(agentCapabilities?.sessionCapabilities?.additionalDirectories);
       authMethods = (initializeResponse.authMethods ?? []).map((one) => one.id);
@@ -548,14 +864,51 @@ export function createOpening(ctx: SessionContext): Opening {
        * HTTP server unless the deployment turned that off or the machine the
        * session runs in cannot reach them.
        */
+      const left = new Map<string, string>();
+      /** The record, as an operator knows it, for a server it named and the host does not have. */
+      const who = options.displayName ?? options.provider ?? 'this record';
       const servers = await serversFor(
         start,
+        options.mcpServers,
+        who,
         toolsServer,
         agentCapabilities,
         options.hostTools !== false,
         moved === undefined ? undefined : machineIdOf(start),
         (line: string, level?: LogLevel) => options.log?.(line, level),
+        (name, why) => left.set(name, why),
+        (name, server) => proxyOf(ctx, name, server),
+        (answer) => { ctx.hostTools = answer; },
+        (name) => {
+          const held = ctx.proxies.get(name);
+          if (held === undefined) return;
+          ctx.proxies.delete(name);
+          held.close();
+        },
+        options.secret,
       );
+      /*
+       * The configured servers as customizations, so a targeted token can name
+       * one (the host looks a target up among them). `starting` until the
+       * server answers the open, `error` for one this server could not take.
+       * The host's own tools are not among them: their token is the host's.
+       *
+       * An entry a record marks `requiresClientToken` starts `authRequired`
+       * instead (#39198, option A of @cto b8fa5918): the pipe's tools server
+       * answers `initialize` 200 with no token, so the child reports it
+       * connected and nothing would ever ask the person to sign in. The
+       * resource is the entry's own URL, the identifier the MCP authorization
+       * spec names; a challenge that names RFC 9728 metadata replaces it when
+       * the server refuses a call. A token handed before the open clears it.
+       */
+      publishServers(ctx, Object.keys(offeredServers(start.mcpServers, options.mcpServers, who)), (name) => {
+        if (left.has(name)) return { kind: 'error', error: { errorType: 'mcpServerFailed', message: left.get(name) } };
+        const declared = start.mcpServers?.[name];
+        if (declared?.type === 'http' && declared.requiresClientToken === true && !ctx.serverTokens.has(name)) {
+          return { kind: 'authRequired', reason: 'required', resource: { resource: declared.url, resource_name: name } };
+        }
+        return { kind: 'starting' };
+      });
       /*
        * The conversation to continue: the one this session already had when
        * its server died, or else the one a resume named. Both go through the
@@ -593,13 +946,15 @@ export function createOpening(ctx: SessionContext): Opening {
         if (String(last?.id ?? '') !== start.forkAt) {
           throw new Error(`${provider}: "${start.forkAt}" is not the last turn of "${start.resume}", and a fork copies the whole conversation rather than part of it`);
         }
-        const copied = await quietly('session/fork', connection.forkSession({
+        const copied = await connection.forkSession({
           sessionId: start.resume,
           cwd: told,
           mcpServers: servers,
           ...extra,
-        }), connection);
+        });
+        assertCurrent();
         ctx.acpSessionId = copied.sessionId;
+        ctx.openedMeta = openedMetaOf(copied);
         ctx.learnModes(copied.modes);
         ctx.learnConfigOptions(copied.configOptions);
         ctx.learnModels(copied);
@@ -632,22 +987,30 @@ export function createOpening(ctx: SessionContext): Opening {
           mcpServers: servers,
           ...extra,
         };
-        const taken = taking
-          ? await quietly('session/resume', connection.resumeSession(request), connection)
-          : await quietly('session/load', connection.loadSession(request), connection);
-        ctx.acpSessionId = reopen;
+        let sessionId = reopen;
+        const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch(async (why: unknown) => {
+          if (!ctx.neverSpoken || held.length > 0 || ctx.turns.length > 0 || replay.length > 0 || !isNoRollout(why, reopen)) throw why;
+          const created = await connection.newSession({ cwd: told, mcpServers: servers, ...extra });
+          sessionId = created.sessionId;
+          return created;
+        });
+        assertCurrent();
+        ctx.acpSessionId = sessionId;
+        ctx.openedMeta = openedMetaOf(taken);
         ctx.learnModes(taken.modes);
         ctx.learnConfigOptions(taken.configOptions);
         ctx.learnModels(taken);
-        await ctx.sendAsked({ connection, sessionId: reopen }, values);
+        await ctx.sendAsked({ connection, sessionId }, values);
       }
       else {
-        const created = await quietly('session/new', connection.newSession({
+        const created = await connection.newSession({
           cwd: told,
           mcpServers: servers,
           ...extra,
-        }), connection);
+        });
+        assertCurrent();
         ctx.acpSessionId = created.sessionId;
+        ctx.openedMeta = openedMetaOf(created);
         ctx.learnModes(created.modes);
         ctx.learnConfigOptions(created.configOptions);
         ctx.learnModels(created);
@@ -658,6 +1021,13 @@ export function createOpening(ctx: SessionContext): Opening {
        * `Session.models` and put the list on the agent, as agent-claude and
        * agent-pi do. Without this a client is never offered a model.
        */
+      assertCurrent();
+      /*
+       * Opened with every server it was handed, which is the last thing ACP
+       * says about them: `ready` now is the truthful moment, and nothing
+       * later moves it.
+       */
+      publishServers(ctx, ctx.servers.map((one) => String(one.name)), (name, was) => was.kind === 'starting' ? { kind: 'ready' } : was);
       ctx.start.onHandshake?.();
       /*
        * The catalogue's record starts here, where the server has named the
@@ -672,6 +1042,7 @@ export function createOpening(ctx: SessionContext): Opening {
        * the host was still keeping content of goes in once it is kept.
        */
       await ctx.keeping;
+      assertCurrent();
       ctx.record = watchSession({
         provider,
         id: ctx.acpSessionId,
@@ -689,7 +1060,7 @@ export function createOpening(ctx: SessionContext): Opening {
       replay.length = 0;
       if (ctx.watchedTurn !== undefined && !ctx.record.turns.includes(ctx.watchedTurn)) ctx.record.turns.push(ctx.watchedTurn);
       return { connection, sessionId: ctx.acpSessionId };
-    })();
+    });
     ctx.opening = pending;
     /*
      * The replay ends where the open does, whether it worked or not: what the
@@ -698,11 +1069,15 @@ export function createOpening(ctx: SessionContext): Opening {
      * held as it began: the mode, the options and the model the server runs
      * with, once the values the session holds have been sent.
      */
-    const opened = (): void => {
+    const opened = (succeeded: boolean): void => {
+      if (ctx.opening !== pending) return;
       ctx.loading = false;
       ctx.syncConfig(values);
+      if (succeeded && made !== undefined && ctx.live === made && ctx.opening === pending && !ctx.disposed) {
+        ctx.successfulOpening = { connection: made, opening: pending };
+      }
     };
-    void pending.then(opened, opened);
+    void pending.then(() => opened(true), () => opened(false));
     /*
      * An open that fails lets go of itself and of the server it spawned, so a
      * server that refused the session or its sign-in leaves no process behind
@@ -711,6 +1086,7 @@ export function createOpening(ctx: SessionContext): Opening {
     void pending.catch(() => {
       if (ctx.opening === pending) ctx.opening = undefined;
       if (made === undefined) return;
+      if (ctx.successfulOpening?.connection === made) ctx.successfulOpening = undefined;
       ctx.failedOpen = { connection: made, command: ran?.command ?? options.command, path: ran?.path };
       if (ctx.live === made) ctx.live = undefined;
       void made.close();
@@ -761,8 +1137,10 @@ export function createOpening(ctx: SessionContext): Opening {
     }
     ctx.startedWith = said;
     const was = ctx.live;
+    ctx.successfulOpening = undefined;
     ctx.live = undefined;
     ctx.opening = undefined;
+    ctx.loading = false;
     // The conversation is kept by `acpSessionId`, so the old server is only
     // stopped: awaiting that close here would hold the turn on a process that
     // is no longer answering for it.

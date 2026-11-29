@@ -4,6 +4,7 @@ import { windowOf } from '../sessions/paging.js';
 import { RpcError } from '../rpc.js';
 import { runState } from './automations.js';
 import { ROOT, isRootChannel, isAutomations, automationOwner, queryOf, sessionOfAnnotations, chatUriFor, servedIn, schemeOf, spaceOf, toolCallOfSubagentChat } from './channels.js';
+import { NO_PROVIDER } from './catalogue.js';
 import { ownerFilter } from '../utils/values.js';
 import { filterChatConfigValues } from './chatconfig.js';
 import { annotationsSummaryOf } from './annotationssummary.js';
@@ -99,8 +100,23 @@ export function createSnapshots(ctx: HostContext): Snapshots {
     return ctx.stateOf(channel) ?? ctx.openState(channel, kind, seed());
   };
   /** A held state, as one subscribe is answered with it. */
-  const served = (channel: string, state: Bag): Record<string, unknown> =>
-    structuredClone({ resource: channel, state, fromSeq: ctx.serverSeq });
+  const served = (channel: string, state: Bag): Record<string, unknown> => {
+    if (spaceOf(channel) === 'chat') {
+      // This ahpd extension is current-on-subscribe, never a cached seed or offline transcript claim.
+      const talking = byChat.get(channel);
+      const current = talking?.chat.chatState()._meta as Bag | undefined;
+      const native = current?.['ahpd/backendSessionId'];
+      const meta = { ...((state._meta ?? {}) as Bag) };
+      delete meta['ahpd/backendSessionId'];
+      if (talking !== undefined && typeof native === 'string' && native.trim() !== ''
+        && native === talking.chat.agentId()
+        && recordedChat(idOf(talking.uri), channel)?.backendId === native) meta['ahpd/backendSessionId'] = native;
+      state = { ...state };
+      delete state._meta;
+      if (Object.keys(meta).length > 0) state._meta = meta;
+    }
+    return structuredClone({ resource: channel, state, fromSeq: ctx.serverSeq });
+  };
   /**
    * A chat's state with its turns cut to the window a subscribe asked for.
    *
@@ -671,7 +687,15 @@ export function createSnapshots(ctx: HostContext): Snapshots {
     const turns = await restoreSession(id);
     // The chat's session read again, once `restoreSession` has named the row.
     const owning = chat ? sessionFor(channel) : channel;
-    const owner = owners.get(nameOf(id)) ?? ctx.first;
+    /*
+     * Whose the row is, and which agent reads it to draw it. They are one
+     * agent for a row this host ran, and differ for a row nobody's (#38259):
+     * no record and no single harness names its agent, so the state says the
+     * empty provider rather than naming whichever agent could read the
+     * transcript, while that agent is still the one that reads it.
+     */
+    const holder = owners.get(nameOf(id));
+    const owner = holder ?? ctx.first;
     if (owner === undefined || !turns || nameOf(id) !== owning) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${owning}`);
     const title = titles.get(id) ?? 'Session';
     /*
@@ -805,7 +829,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
     return {
       kind: 'session',
       state: {
-        provider: owner.provider,
+        provider: holder?.provider ?? kept.provider(id) ?? NO_PROVIDER,
         title,
         status: Status.Idle | kept.flags(id),
         lifecycle: 'ready',

@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ROOT } from '../src/host.js';
-import { actions, claude, createHost, hello, machine, peer, resetSdk, sdk, sendAnswered, sessionQueries, settle } from './support/host.js';
+import { claude, createHost, hello, machine, peer, resetSdk, sdk, sendAnswered, sessionQueries, settle } from './support/host.js';
 import type { Fake } from './support/claude-sdk.js';
 import { WORK } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
@@ -38,7 +38,30 @@ vi.mock('../../agent-claude/src/mcp.js', () => ({
   }),
 }));
 
-beforeEach(resetSdk);
+/*
+ * A backend that cannot say an expiry as its server's state: the real Claude
+ * servers with `expired` taken off, switched on per test.
+ */
+const backend = vi.hoisted(() => ({ withoutExpiry: false, expirySaysFalse: false }));
+vi.mock('../../agent-claude/src/session/servers.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../agent-claude/src/session/servers.js')>();
+  return {
+    ...real,
+    createServers: (...given: Parameters<typeof real.createServers>) => {
+      const made = real.createServers(...given);
+      if (backend.expirySaysFalse) return { ...made, methods: { ...made.methods, expired: async () => false } };
+      if (!backend.withoutExpiry) return made;
+      const { expired: _off, ...methods } = made.methods;
+      return { ...made, methods: methods as typeof made.methods };
+    },
+  };
+});
+
+beforeEach(() => {
+  resetSdk();
+  backend.withoutExpiry = false;
+  backend.expirySaysFalse = false;
+});
 
 const DIR = WORK;
 const DESK = 'https://desk.example/';
@@ -59,7 +82,7 @@ const serverId = (name: string): string => `claude-internal:/mcp/${name}#mcp=${n
  *
  * A skill too, so each session publishes a customization that is not a server.
  */
-const twoSessions = async (agent = claude({ paths: [DIR] })) => {
+const twoSessions = async () => {
   sdk.init = { commands: [{ name: 'review', description: 'A review pass' }] };
   sdk.skills.push({ name: 'review', description: 'A review pass' });
   sdk.mcp = [
@@ -67,7 +90,7 @@ const twoSessions = async (agent = claude({ paths: [DIR] })) => {
     { name: 'tickets', status: 'needs-auth' },
     { name: 'keys', status: 'needs-auth' },
   ];
-  const host = createHost({ path: DIR, agents: [agent], ...machine() });
+  const host = createHost({ path: DIR, agents: [claude({ paths: [DIR] })], ...machine() });
   const wire = peer();
   const client = host.accept(wire);
   await client.handle(hello(['0.9.0']));
@@ -118,28 +141,6 @@ it('gives a targeted token to that server in that session alone', async () => {
   expect(header(one, 'desk')).toBeUndefined();
   expect(header(one, 'tickets')).toBeUndefined();
   expect(sdk.mcpReconnected).toEqual(['tickets']);
-});
-
-it('gives a renewal to a server that has already signed in', async () => {
-  const { client, two } = await twoSessions();
-  await client.handle({
-    method: 'authenticate',
-    params: { channel: ROOT, resource: DESK, token: 'tickets-first', target: at(TWO, serverId('tickets')) },
-  });
-  await settle(8);
-  // Connected on the first token, so the server waits for nothing.
-  sdk.mcp = [
-    { name: 'desk', status: 'needs-auth' },
-    { name: 'tickets', status: 'connected' },
-    { name: 'keys', status: 'needs-auth' },
-  ];
-  await client.handle({
-    method: 'authenticate',
-    params: { channel: ROOT, resource: DESK, token: 'tickets-renewed', target: at(TWO, serverId('tickets')) },
-  });
-  await settle(8);
-  expect(header(two, 'tickets')).toBe('Bearer tickets-renewed');
-  expect(header(two, 'desk')).toBeUndefined();
 });
 
 /*
@@ -227,72 +228,66 @@ it('withdraws a targeted token and keeps the one pushed for the resource', async
   expect(spent()).toBe('sk-agent');
 });
 
-it('hands a targeted token\'s expiresIn to its session, which a nested session hands on', async () => {
-  const heard: unknown[][] = [];
-  const inner = claude({ paths: [DIR] });
-  const recording = {
-    ...inner,
-    create: (start: Parameters<typeof inner.create>[0]) => {
-      const made = inner.create(start);
-      const own = made.authenticated?.bind(made);
-      return Object.assign(made, {
-        authenticated: async (...args: [string, string, string?, number?]) => { heard.push(args); return await own?.(...args) ?? false; },
-      });
-    },
-  };
-  const { client } = await twoSessions(recording);
-  await client.handle({
-    method: 'authenticate',
-    params: { channel: ROOT, resource: DESK, token: 'tickets-short', expiresIn: 60, target: at(TWO, serverId('tickets')) },
-  });
-  await client.handle({
-    method: 'authenticate',
-    params: { channel: ROOT, resource: DESK, token: 'tickets-long', target: at(TWO, serverId('tickets')) },
-  });
-  await settle(8);
-  expect(heard).toEqual([
-    [DESK, 'tickets-short', serverId('tickets'), 60],
-    [DESK, 'tickets-long', serverId('tickets'), undefined],
-  ]);
-});
-
-/** The Claude agent with its sessions' `expired` taken away, as a backend that has none. */
-const withoutExpiry = () => {
-  const inner = claude({ paths: [DIR] });
-  return {
-    ...inner,
-    create: (start: Parameters<typeof inner.create>[0]) => Object.assign(inner.create(start), { expired: undefined }),
-  };
+/** One server's customization state in a session, as a client subscribed to it reads it. */
+const stateOf = async (client: Awaited<ReturnType<typeof twoSessions>>['client'], session: string, name: string): Promise<Record<string, unknown> | undefined> => {
+  const snapshot = (await client.handle({ method: 'subscribe', params: { channel: session } }) as {
+    snapshot: { state: { customizations: { id: string; state?: Record<string, unknown> }[] } };
+  }).snapshot.state;
+  return snapshot.customizations.find((one) => one.id === serverId(name))?.state;
 };
 
-/** The `auth/required` notifications with reason `expired` a client was sent. */
-const expiredNotes = (wire: ReturnType<typeof peer>) => wire.notes.filter((one) => one.method === 'auth/required'
-  && (one.params as { reason?: unknown }).reason === 'expired');
-
-it('draws an expired targeted token on its server, and sends the client no auth/required', async () => {
+/*
+ * A targeted token running out is the server's own state, as the spec has it:
+ * no `auth/required` notification for an MCP server, and the header that no
+ * longer works is taken out of the CLI's set.
+ * AHP 1.1.0 types/channels-session/state.ts, McpServerAuthRequiredState and McpAuthRequiredReason.Expired.
+ */
+it('says a targeted token ran out as its server\'s state, drops the header, and takes a new token after', async () => {
   const { client, wire, two } = await twoSessions();
+  // The server the token reaches connects with it.
+  sdk.mcp = [
+    { name: 'desk', status: 'needs-auth' },
+    { name: 'tickets', status: 'connected' },
+    { name: 'keys', status: 'needs-auth' },
+  ];
   vi.useFakeTimers();
   try {
     await client.handle({
       method: 'authenticate',
       params: { channel: ROOT, resource: DESK, token: 'tickets-short', expiresIn: 60, target: at(TWO, serverId('tickets')) },
     });
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(100);
     expect(header(two, 'tickets')).toBe('Bearer tickets-short');
+    expect(await stateOf(client, TWO, 'tickets')).toEqual({ kind: 'ready' });
+
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(expiredNotes(wire)).toEqual([]);
+    expect(wire.notes.filter((one) => one.method === 'auth/required')).toEqual([]);
     expect(header(two, 'tickets')).toBeUndefined();
-    const states = actions(wire, TWO).map((one) => one.action)
-      .filter((action) => action.type === 'session/mcpServerStateChanged' && action.id === serverId('tickets'));
-    expect(states.at(-1)?.state).toMatchObject({ kind: 'authRequired', reason: 'expired', resource: { resource: DESK } });
+    expect(await stateOf(client, TWO, 'tickets')).toMatchObject({ kind: 'authRequired', reason: 'expired', resource: { resource: DESK } });
+
+    await client.handle({
+      method: 'authenticate',
+      params: { channel: ROOT, resource: DESK, token: 'tickets-again', target: at(TWO, serverId('tickets')) },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(header(two, 'tickets')).toBe('Bearer tickets-again');
+    expect(await stateOf(client, TWO, 'tickets')).toEqual({ kind: 'ready' });
   }
   finally {
     vi.useRealTimers();
   }
 });
 
-it('says a targeted token ran out on the session of its server where the backend takes no expiry', async () => {
-  const { client, wire } = await twoSessions(withoutExpiry());
+/*
+ * A backend that has the method and cannot answer for this token: a CLI that
+ * is not running, or a server this session no longer holds. A client whose
+ * token ran out must still be told, exactly as it is told for a backend with
+ * no method at all — an expiry nothing is said about is a session that keeps
+ * failing calls with no way to find out why.
+ */
+it('keeps auth/required when the backend answers false for an expiry it was told about', async () => {
+  backend.expirySaysFalse = true;
+  const { client, wire } = await twoSessions();
   vi.useFakeTimers();
   try {
     await client.handle({
@@ -300,8 +295,9 @@ it('says a targeted token ran out on the session of its server where the backend
       params: { channel: ROOT, resource: DESK, token: 'tickets-short', expiresIn: 60, target: at(TWO, serverId('tickets')) },
     });
     await vi.advanceTimersByTimeAsync(60_000);
-    // On the session that server belongs to, which is where its requirement is drawn.
-    expect(expiredNotes(wire)).toEqual([{
+    const expired = wire.notes.filter((one) => one.method === 'auth/required'
+      && (one.params as { reason?: unknown }).reason === 'expired');
+    expect(expired).toEqual([{
       method: 'auth/required',
       params: { channel: TWO, resource: { resource: DESK }, reason: 'expired' },
     }]);
@@ -311,21 +307,55 @@ it('says a targeted token ran out on the session of its server where the backend
   }
 });
 
-it('says a targeted token ran out where the backend answers that the server is not its own', async () => {
+it('keeps auth/required on the session for a backend that cannot say an expiry as state', async () => {
+  backend.withoutExpiry = true;
   const { client, wire } = await twoSessions();
   vi.useFakeTimers();
   try {
-    // A resource the server does not publish, so its backend takes no expiry for it.
     await client.handle({
       method: 'authenticate',
-      params: { channel: ROOT, resource: ANTHROPIC, token: 'sk-short', expiresIn: 60, target: at(TWO, serverId('tickets')) },
+      params: { channel: ROOT, resource: DESK, token: 'tickets-short', expiresIn: 60, target: at(TWO, serverId('tickets')) },
     });
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(expiredNotes(wire).map((one) => one.params)).toEqual([
-      expect.objectContaining({ channel: TWO, resource: expect.objectContaining({ resource: ANTHROPIC }), reason: 'expired' }),
-    ]);
+    const expired = wire.notes.filter((one) => one.method === 'auth/required'
+      && (one.params as { reason?: unknown }).reason === 'expired');
+    // On the session that server belongs to, which is where its requirement is drawn.
+    expect(expired).toEqual([{
+      method: 'auth/required',
+      params: { channel: TWO, resource: { resource: DESK }, reason: 'expired' },
+    }]);
   }
   finally {
     vi.useRealTimers();
   }
+});
+
+
+/*
+ * A targeted renewal reaches its server while that server runs on the token it
+ * renews: nothing in the session waits for the resource then, and the target
+ * alone says where the token goes.
+ */
+it('applies a targeted renewal on arrival, to a server already signed in', async () => {
+  const { client, two } = await twoSessions();
+  // The server the first token reaches connects with it.
+  sdk.mcp = [
+    { name: 'desk', status: 'needs-auth' },
+    { name: 'tickets', status: 'needs-auth' },
+    { name: 'keys', status: 'connected' },
+  ];
+  await client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: ANTHROPIC, token: 'keys-first', target: at(TWO, serverId('keys')) },
+  });
+  await settle(8);
+  expect(header(two, 'keys')).toBe('Bearer keys-first');
+
+  await expect(client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: ANTHROPIC, token: 'keys-renewed', target: at(TWO, serverId('keys')) },
+  })).resolves.toEqual({});
+  await settle(8);
+  expect(header(two, 'keys')).toBe('Bearer keys-renewed');
+  expect(sdk.mcpReconnected).toEqual(['keys', 'keys']);
 });

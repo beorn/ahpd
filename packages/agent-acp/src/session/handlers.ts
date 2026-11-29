@@ -31,12 +31,13 @@ import type { AcpTurn, PermissionAnswer } from '../types.js';
 import { messageIdOf } from '../transcript.js';
 import { bag } from './common.js';
 import { askMachine, machineIdOf } from './opening.js';
+import { agentTurnOf, notShown } from './turn.js';
 import type { HeldTerminal, SessionContext } from './context.js';
 
 /** Everything the server sends this session: its updates, its requests and the answers to them. */
 export interface Handlers {
   sessionUpdate(sessionId: string, update: SessionUpdate): void;
-  requestPermission(request: RequestPermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer>;
+  requestPermission(request: RequestPermissionRequest): Promise<PermissionAnswer>;
   askElicitation(request: CreateElicitationRequest, signal?: AbortSignal): Promise<CreateElicitationResponse>;
   heardElicitationComplete(notification: CompleteElicitationNotification): void;
   answerElicitation(requestId: string, accepted: boolean, answers: Bag, response?: 'accept' | 'decline' | 'cancel'): boolean;
@@ -59,13 +60,6 @@ export interface Handlers {
   settlePermissions(): void;
   confirm: Session['confirm'];
 }
-
-/**
- * The `_meta` key a confirmation names who decided it under, as VS Code's
- * agent host reads it.
- * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/meta/vscode/agentPermissionResponseMeta.ts#L6-L29
- */
-const DECISION_SOURCE = 'agentHost.permissionDecisionSource';
 
 /**
  * What each kind of call an ACP server asks about does, in VS Code's
@@ -197,7 +191,11 @@ export function createHandlers(ctx: SessionContext): Handlers {
     if (action.type !== 'chat/toolCallComplete') return;
     const result = bag(action.result);
     if (!Array.isArray(result.content)) return;
-    const label = typeof result.pastTenseMessage === 'string' ? result.pastTenseMessage : '';
+    // The call's own name labels the row, not the sentence a finished row
+    // reads: a work list shows what the work is, not that it has run.
+    const call = ctx.mapping?.calls.get(String(action.toolCallId));
+    const said = typeof result.pastTenseMessage === 'string' ? result.pastTenseMessage : '';
+    const label = call?.displayName ?? said;
     for (const block of result.content as Bag[]) {
       if (block.type !== 'terminal') continue;
       const held = terminals.get(String(block.resource));
@@ -231,6 +229,14 @@ export function createHandlers(ctx: SessionContext): Handlers {
      */
     const at = Date.now();
 
+    /*
+     * A turn the server started itself opens before its first update is
+     * mapped, and ends after the ones already said for it: its mark says
+     * which, on the update it rides on.
+     */
+    const mark = agentTurnOf(update);
+    if (mark !== undefined && ctx.agentTurn(mark, () => { sessionUpdate(sessionId, update); })) return;
+
     if (update.sessionUpdate === 'session_info_update') {
       const said = update.title;
       /*
@@ -260,11 +266,11 @@ export function createHandlers(ctx: SessionContext): Handlers {
     }
     if (update.sessionUpdate === 'available_commands_update') {
       ctx.commands = commandsIn(update.availableCommands.map(commandLeaf));
-      emit('session', { type: 'session/customizationsChanged', customizations: [...seeds, ...ctx.commands] });
+      emit('session', { type: 'session/customizationsChanged', customizations: ctx.published() });
       return;
     }
 
-    let current = ctx.mapping;
+    const current = ctx.mapping;
     // A cost reported before the prompt went out - on `session/new` or a
     // `session/load` replay, or between turns - is what the turn counts from,
     // and charged to none.
@@ -275,12 +281,6 @@ export function createHandlers(ctx: SessionContext): Handlers {
       }
       return;
     }
-    /*
-     * An update while no turn runs and no load replays is work the agent
-     * started on its own, a run its schedule started or a notification it
-     * answers, and it opens a turn of the agent's own to be seen in.
-     */
-    if (current === undefined && ctx.active === undefined && !ctx.loading) current = ctx.openOwnTurn();
     /*
      * A chunk that carries bytes waits for the host to keep them, and every
      * update after it waits behind it, so the parts keep the order the server
@@ -366,8 +366,8 @@ export function createHandlers(ctx: SessionContext): Handlers {
   /**
    * One update that belongs to a turn or to a load's replay, as it came or as
    * the host's keeping rewrote it: into the replay while a load runs, else
-   * into the turn that was running when it arrived, a turn of the agent's own
-   * where none was, and nowhere once that turn has gone.
+   * into the turn that was running when it arrived, and nowhere once that
+   * turn has gone.
    */
   const heard = (update: SessionUpdate, at: number, current: AcpTurn | undefined): void => {
     /*
@@ -384,7 +384,16 @@ export function createHandlers(ctx: SessionContext): Handlers {
       replay.push(update);
       return;
     }
-    if (current === undefined || ctx.mapping !== current) return;
+    /*
+     * Outside every turn, and no load's: an update no client can be shown,
+     * because a turn is where a chat shows what the agent says. Counted and
+     * logged by its kind rather than lost without a word, since an agent
+     * working where nobody can see it is the case a person most needs told.
+     */
+    if (current === undefined || ctx.mapping !== current) {
+      notShown(ctx, `an update outside every turn, ${update.sessionUpdate},`);
+      return;
+    }
     const messageId = messageIdOf(update);
     if (current.prompted === true && current.recordedMessageId === undefined && messageId !== undefined) {
       current.recordedMessageId = messageId;
@@ -611,19 +620,11 @@ export function createHandlers(ctx: SessionContext): Handlers {
    * where it offered no once option of that kind, selecting an `always` being
    * a decision the person did not make; a mode switch's button the person
    * picked is sent as itself. ACP's `requestPermission`.
-   *
-   * `signal` is aborted when the server withdraws the request with
-   * `$/cancel_request` or when the request reaches the record's bound. The
-   * question is then taken off the chat as refused by the host: a
-   * `chat/toolCallConfirmed` that denies the call with `host_policy` as its
-   * decision source, and the server is answered `cancelled`. A signal that
-   * arrived already aborted is settled without drawing anything.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agent.ts#L1499-L1541
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeInteractiveTools.ts#L32-L47
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L8640
    */
-  const requestPermission = async (request: RequestPermissionRequest, signal?: AbortSignal): Promise<PermissionAnswer> => {
-    if (signal?.aborted === true) return 'cancelled';
+  const requestPermission = async (request: RequestPermissionRequest): Promise<PermissionAnswer> => {
     const option = (kind: PermissionOptionKind): string | undefined =>
       request.options.find((one) => one.kind === kind)?.optionId;
     const allow = option('allow_once');
@@ -693,11 +694,8 @@ export function createHandlers(ctx: SessionContext): Handlers {
       call.toolInput = JSON.stringify(request.toolCall.rawInput);
     }
     call.status = 'pending-confirmation';
-    // The running line is the call's short name, as the mapping draws it, and
-    // the question is the whole title, which is what the person allows.
-    const title = request.toolCall.title ?? undefined;
-    call.invocationMessage = title === undefined ? call.toolName : glossOf(title);
-    call.confirmationTitle = title ?? call.displayName;
+    call.invocationMessage = `Running ${glossOf(request.toolCall.title ?? String(call.toolName))}`;
+    call.confirmationTitle = request.toolCall.title ?? call.displayName;
     if (offered.length > 0) call.options = offered;
     delete call.confirmed;
     if (existing === undefined && ctx.mapping !== undefined) {
@@ -752,27 +750,6 @@ export function createHandlers(ctx: SessionContext): Handlers {
     const held = permissions.get(toolCallId);
     if (held !== undefined) held.entry = entry;
     emit('session', { type: 'session/inputNeededSet', request: entry });
-    /*
-     * The question the server takes back, or that reached its bound.
-     *
-     * Nothing happens if the question is no longer open: a person's answer or
-     * a stop has already ended it. Otherwise the chat is told the host refused
-     * the call, which takes the question and the session's entry down, and the
-     * call moves as a host refusal moves it. The server is answered
-     * `cancelled` rather than the reject option, because nobody said no: the
-     * request stopped being asked.
-     */
-    signal?.addEventListener('abort', () => {
-      if (held === undefined || permissions.get(toolCallId) !== held) return;
-      emit('chat', {
-        type: 'chat/toolCallConfirmed', turnId, toolCallId, approved: false, reason: 'denied',
-        _meta: { [DECISION_SOURCE]: 'host_policy' },
-      });
-      // Settled first, so the refusal below moves the call and its answer is
-      // the one already given.
-      held.settle('cancelled');
-      confirm(toolCallId, false, undefined, 'host_policy');
-    }, { once: true });
     return answered;
   };
 
@@ -843,6 +820,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
      */
     if (ctx.mapping === undefined || ctx.cancelRequested || ctx.replaced?.has(ctx.mapping.turnId) === true
       || (page === undefined && questions.length === 0)) return Promise.resolve({ action: 'cancel' });
+    const turnId = ctx.mapping.turnId;
     const id = nameOf(request, str(held.toolCallId));
     const message = str(held.message);
     const asking: Bag = {
@@ -851,10 +829,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
       ...(page === undefined ? {} : { url: page.url }),
       ...(questions.length === 0 ? {} : { questions }),
     };
-    // The chat input entry, which is the one kind of input request that names
-    // no turn: a question stands on the chat rather than in the turn that
-    // happened to be running when the server asked it.
-    const entry: Bag = { id, chat: start.chatUri, kind: 'chatInput', request: asking };
+    const entry: Bag = { id, chat: start.chatUri, kind: 'chatInput', turnId, request: asking };
     const answered = new Promise<CreateElicitationResponse>((resolve) => {
       elicitations.set(id, {
         fields: new Set(questions.map((one) => String(one.id))),
@@ -863,24 +838,23 @@ export function createHandlers(ctx: SessionContext): Handlers {
         settle: resolve,
       });
     });
-    emit('chat', { type: 'chat/inputRequested', request: asking });
+    emit('chat', { type: 'chat/inputRequested', turnId, request: asking });
     emit('session', { type: 'session/inputNeededSet', request: entry });
     /*
-     * The question the server takes back, or that reached its bound.
+     * The question the server takes back.
      *
      * Nothing happens if the question is no longer open: a person's answer, a
      * stop, or the server's own completion has already ended it, and a second
      * ending would be a second settle of a promise already settled. The chat
-     * is told the question is over with a `chat/inputCompleted` of `cancel`,
-     * as the host ends a prompt of its own nobody waits on, which takes the
-     * question and the session's entry down: a question with no request behind
-     * it cannot be answered.
+     * is told nothing: no client sent a completion, and the reference host says
+     * none in nobody's name, so the question stays in its turn until a client
+     * answers it or the turn ends.
+     * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/reducer.ts#L172-L239
      */
     signal?.addEventListener('abort', () => {
       const open = elicitations.get(id);
       if (open === undefined) return;
       elicitations.delete(id);
-      emit('chat', { type: 'chat/inputCompleted', requestId: id, response: 'cancel' });
       open.settle({ action: 'cancel' });
     }, { once: true });
     return answered;
