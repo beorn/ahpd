@@ -146,6 +146,10 @@ export const OPERATIONS: Record<string, SubjectOperations> = {
     operations: [
       'list', 'state',
       'create', 'dispose', 'rename', 'configure', 'folders', 'attach', 'mark', 'review', 'changes', 'worktree', 'artifacts', 'trust',
+      // Reading, stating or disposing a session somebody else owns (#39713
+      // row 4). In neither group on purpose: session:read and session:write
+      // are each held by every member, and neither may carry this.
+      'others',
     ],
     groups: {
       read: ['list', 'state'],

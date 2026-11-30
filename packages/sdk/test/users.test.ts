@@ -775,7 +775,9 @@ it('keeps every operation in one group or out of both, and no subject a read or 
     // The two groups between them hold every operation once - except one that
     // names itself out of both, which only a grant naming it holds. Nothing is
     // listed twice, and nothing is listed that is not an operation.
-    const loose = subject === 'plugin' ? ['install'] : [];
+    // A session's `others` is the second: neither read nor write may carry it,
+    // because every member holds both and it is what crosses a person's boundary.
+    const loose = subject === 'plugin' ? ['install'] : subject === 'session' ? ['others'] : [];
     expect([...every].sort()).toEqual(operations.filter((op) => !loose.includes(op)).sort());
     expect(operations.filter((op) => !every.includes(op))).toEqual(loose);
     expect(new Set(every).size).toBe(operations.length - loose.length);

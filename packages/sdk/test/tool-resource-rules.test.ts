@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -8,6 +8,7 @@ import { selectorText } from '../src/access/resourcerules.js';
 import { reachOfCaller } from '../src/access/users.js';
 import type { BoundTool } from '../src/types/agent.js';
 import type { ResourceRuleAnswer } from '../src/types/users.js';
+import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * A bounded caller's tool call, held to the same rules as its `file:*` requests
@@ -37,7 +38,7 @@ beforeEach(() => {
   RULES = selectorText({ kind: 'folder', realpath: open });
 });
 afterEach(() => {
-  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  clearFolder(base);
 });
 
 /** A tool that takes one optional `path`, declaring it when `declares` is true. */

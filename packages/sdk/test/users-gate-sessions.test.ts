@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ROOT } from '../src/host.js';
+import { sessionOwnerKind, sessionOwnership } from '../src/host/gate.js';
 import { uriOf } from '../src/resources/resources.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { memoryAutomations } from '../src/automations/automations.js';
@@ -16,7 +17,7 @@ import type { Owner } from '../src/types/usage.js';
 
 it('reads a session held under its provider\'s scheme as a session, and a file as a file', async () => {
   const made = host({
-    users: directory({ a: ['file:read', 'file:write', 'session:read', 'session:write'], m: ['session:read'], g: ['file:read'] }),
+    users: directory({ a: ['file:read', 'file:write', 'session:read', 'session:write'], m: ['session:read', 'session:others'], g: ['file:read'] }),
     agents: [{ ...echo({ path: root, pace: 0 }), provider: 'claude', displayName: 'Claude' }],
   });
   const admin = made.accept(peer());
@@ -118,7 +119,7 @@ it('needs a session\'s write group to drive one, and the act it is refused is th
 
 it('reads and drives a changeset of a session held under its provider\'s scheme as the session\'s', async () => {
   const made = host({
-    users: directory({ a: ['file:read', 'file:write', 'session:read', 'session:write'], r: ['session:read', 'session:write'], g: ['file:read'] }),
+    users: directory({ a: ['file:read', 'file:write', 'session:read', 'session:write'], r: ['session:read', 'session:write', 'session:others'], g: ['file:read'] }),
     agents: [{ ...echo({ path: root, pace: 0 }), provider: 'claude', displayName: 'Claude' }],
   });
   const admin = await withRole(made, 'a');
@@ -169,7 +170,7 @@ it('needs session:changes as well as file:write to run an operation on a session
 
 it('asks a session\'s grants for a row a backend keeps on disk, and for a name that is no session here', async () => {
   const { agent } = listingOne();
-  const made = host({ users: directory({ r: ['session:read', 'session:write'], g: ['file:read'] }), agents: [agent] });
+  const made = host({ users: directory({ r: ['session:read', 'session:write', 'session:others'], g: ['file:read'] }), agents: [agent] });
   const member = await withRole(made, 'r');
   expect(await call(member.client, 'subscribe', { channel: 'ahp-session:/disk' })).toMatchObject({ result: { snapshot: { resource: 'ahp-session:/disk' } } });
   // The row is listed as `ahp-session:/disk`, and the same id in a scheme this
@@ -197,7 +198,7 @@ const settle = async (times = 20): Promise<void> => {
 
 it('finds a session a backend wrote to disk after the last listing', async () => {
   const { agent, rows } = listingOne();
-  const made = host({ users: directory({ r: ['session:read'] }), agents: [agent] });
+  const made = host({ users: directory({ r: ['session:read', 'session:others'] }), agents: [agent] });
   const member = await withRole(made, 'r');
   await call(member.client, 'listSessions', { channel: ROOT });
   rows.push(onDisk('late'));
@@ -206,7 +207,7 @@ it('finds a session a backend wrote to disk after the last listing', async () =>
 
 it('finds a session written between two subscribes, however close together', async () => {
   const { agent, rows } = listingOne();
-  const made = host({ users: directory({ r: ['session:read'] }), agents: [agent] });
+  const made = host({ users: directory({ r: ['session:read', 'session:others'] }), agents: [agent] });
   const member = await withRole(made, 'r');
 
   // The first subscribe is for an id nobody has, and answering it is what
@@ -221,7 +222,7 @@ it('finds a session written between two subscribes, however close together', asy
 
 it('finds a session written while a listing was already out', async () => {
   const { agent, counted, rows, holdNextList } = listingOne();
-  const made = host({ users: directory({ r: ['session:read'] }), agents: [agent] });
+  const made = host({ users: directory({ r: ['session:read', 'session:others'] }), agents: [agent] });
   const member = await withRole(made, 'r');
   await call(member.client, 'listSessions', { channel: ROOT });
   await settle();
@@ -250,7 +251,7 @@ it('finds a session written while a listing was already out', async () => {
 });
 
 it('reads a channel it cannot place as a session\'s, and a file as a file', async () => {
-  const made = host({ users: directory({ r: ['session:read'], w: ['session:write'], g: ['file:read'] }) });
+  const made = host({ users: directory({ r: ['session:read', 'session:others'], w: ['session:write'], g: ['file:read'] }) });
   const reader = await withRole(made, 'r');
   const writer = await withRole(made, 'w');
   const guest = await withRole(made, 'g');
@@ -288,7 +289,7 @@ it('still asks a session\'s grants for a session that was disposed', async () =>
 
 it('shares one listing among subscribes to sessions nobody has, asked at once', async () => {
   const { agent, counted } = listingOne();
-  const made = host({ users: directory({ r: ['session:read'] }), agents: [agent] });
+  const made = host({ users: directory({ r: ['session:read', 'session:others'] }), agents: [agent] });
   const member = await withRole(made, 'r');
   await settle();
   const before = counted.lists;
@@ -474,4 +475,53 @@ it('asks an automation\'s owner for computer:write, and refuses a run it cannot 
   expect(roots.lifecycle.status).not.toBe('failed');
   const unowned = await runOf('ahp-automation:/unowned', undefined);
   expect(unowned.lifecycle.status).not.toBe('failed');
+});
+
+it('gives a session to the person who owns it, and to session:others', async () => {
+  const made = host({
+    users: directory({
+      ana: ['session:read', 'session:write', 'session:dispose'],
+      bo: ['session:read', 'session:write', 'session:dispose'],
+      co: ['session:read', 'session:others'],
+      ad: ['*:*'],
+    }),
+    agents: [{ ...echo({ path: root, pace: 0 }), provider: 'claude', displayName: 'Claude' }],
+  });
+  const ana = await withRole(made, 'ana');
+  expect(await call(ana.client, 'createSession', { channel: 'claude:/mine', provider: 'claude' })).toHaveProperty('result');
+  // The owner reads what they started, with no extra grant.
+  expect(await call(ana.client, 'subscribe', { channel: 'claude:/mine' })).toHaveProperty('result');
+
+  // Another person, holding every session grant a member has, is refused - and
+  // the refusal says what kind of owner it is and never who.
+  const bo = await withRole(made, 'bo');
+  const refused = await call(bo.client, 'subscribe', { channel: 'claude:/mine' }) as { code: number; message: string };
+  expect(refused).toMatchObject({ code: -32009, message: expect.stringContaining('@gate/session-others') });
+  expect(refused.message).toContain('another person');
+  expect(refused.message).not.toContain('ana');
+  // Ending somebody else's session is the same answer.
+  expect(await call(bo.client, 'disposeSession', { channel: 'claude:/mine' }))
+    .toMatchObject({ code: -32009, message: expect.stringContaining('@gate/session-others') });
+
+  // A coordinator role granted the action reads it, and so does admin.
+  for (const token of ['co', 'ad']) {
+    const one = await withRole(made, token);
+    expect(await call(one.client, 'subscribe', { channel: 'claude:/mine' })).toHaveProperty('result');
+  }
+});
+
+it('classifies an owner it cannot place as somebody else\'s, never nobody\'s', () => {
+  const mine = 'user:ana' as Owner;
+  expect(sessionOwnership('user:ana', mine)).toBe('mine');
+  // A record whose person has since left is still that person's.
+  expect(sessionOwnership('user:gone', mine)).toBe('someone else');
+  // The host's own work - an automation's - is nobody's privacy.
+  expect(sessionOwnership('root:host', mine)).toBe('host');
+  expect(sessionOwnership('plugin:bot', mine)).toBe('someone else');
+  // No owner record is not an open session.
+  expect(sessionOwnership(undefined, mine)).toBe('someone else');
+  expect(sessionOwnerKind('user:gone')).toBe('another person');
+  expect(sessionOwnerKind(undefined)).toBe('nobody this host records');
+  expect(sessionOwnerKind('plugin:bot')).toBe('a plugin');
+  expect(sessionOwnerKind('root:host')).toBe('another owner');
 });

@@ -1,11 +1,22 @@
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerSource } from '../machines/computers.js';
 import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '../access/resourcerules.js';
-import { isRootChannel, methodIn, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason } from './gate.js';
+import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
+import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason, sessionOwnerKind, sessionOwnership } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
+import { ownerOfPrincipal } from '../utils/values.js';
+import { idOf } from '../sessions/catalog.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
+
+/**
+ * The methods that act on one session by name, and so ask who owns it.
+ *
+ * Reading a session or one of its chats, stating it and ending it: the three
+ * acts #39713 row 4 gives the owner. Every other session method is about the
+ * session a command makes or the list of them, which names no one.
+ */
+const SESSION_SCOPED = new Set(['subscribe', 'fetchTurns', 'disposeSession']);
 
 /** What one connection's gate answers for a command. */
 export interface Admission {
@@ -434,6 +445,51 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     }
   };
 
+  /**
+   * Whether this command acts on a session somebody else owns (#39713 row 4).
+   *
+   * A session records its owner; reading, stating or ending one is that
+   * owner's, and anybody else's needs `session:others`, which no group grants
+   * - only the name itself or `session:*` does. A session owned by the host
+   * itself, an automation's, stays with `session:read` as it always did: it has
+   * no person whose privacy the read would cross.
+   *
+   * A session this host has no owner for is somebody else's, not nobody's: an
+   * unknown owner never becomes an open one, and a record whose person has
+   * since left is still that person's. The refusal says what kind of owner it
+   * is and never who.
+   */
+  const ownerOfSession = (method: string, params: Record<string, unknown>, who: Principal, needed: readonly Grant[]): void => {
+    if (!SESSION_SCOPED.has(method)) return;
+    // A host with no users directory has nobody to name: its sessions record no
+    // owner, and there is no second person whose privacy a read would cross.
+    // The owner rule is a directory rule, exactly like heldToGrants above.
+    if (ctx.options.users === undefined) return;
+    // Only a session's (or a chat's, which lives in one) read is the owner's:
+    // a subscribe to a terminal, a file or a plugin's channel asks about no
+    // session at all, and is gated by that scheme's own grant.
+    if (!needed.some((one) => one.startsWith('session:') || one.startsWith('chat:'))) return;
+    const channel = typeof params.channel === 'string' ? params.channel : '';
+    if (channel === '') return;
+    // A plugin reading a session of an agent it registered is excused its
+    // grants there, and the owner rule is the same question: its agent's work
+    // is its own (#39713 row 4 keeps that excuse).
+    if (ownAgentExcused(ctx, who, channel, 'session:read')) return;
+    // An annotations or changeset channel is a view of its session: who owns
+    // it is who owns that session, not whatever the sub-name resolves to on
+    // its own.
+    const session = ownerUriOf(ctx.sessionFor(channel));
+    const owner = ctx.kept.owner(idOf(session));
+    if (sessionOwnership(owner, ownerOfPrincipal(who)) !== 'someone else') return;
+    const kind = sessionOwnerKind(owner);
+    if (who.can('session:others')) {
+      ctx.log(`access allow actor=${who.id} action=session:others session=${session} owner-kind=${kind}`, 'info');
+      return;
+    }
+    ctx.log(`access deny actor=${who.id} action=session:others session=${session} owner-kind=${kind} reason=not-owner`, 'warn');
+    throw new RpcError(-32009, `@gate/session-others This session is owned by ${kind}; reading, stating or disposing it needs session:others`);
+  };
+
   const admit = (method: string, params: Record<string, unknown>): void | Promise<void> => {
     if (!heldToGrants(connection, ctx.options.users !== undefined)) return;
     spelled(params, 'channel');
@@ -468,10 +524,12 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
       return excused.then((held) => {
         denied(who, needed, new Set([...held, ...own]));
         ruleRefused(method, params, who, needed);
+        ownerOfSession(method, params, who, needed);
       });
     }
     denied(who, needed, new Set([...excused, ...own]));
     ruleRefused(method, params, who, needed);
+    ownerOfSession(method, params, who, needed);
   };
 
   return { admit };
