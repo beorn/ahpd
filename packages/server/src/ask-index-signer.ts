@@ -54,7 +54,8 @@ async function readPrivateFile(path: string, field: string): Promise<string> {
     }
   } catch (error) {
     if (error instanceof RpcError) throw error;
-    refuse(field, 'the local watcher file is unavailable');
+    const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
+    refuse(field, `the local watcher file is unavailable${code === undefined ? '' : ` (${code})`}`);
   }
 }
 

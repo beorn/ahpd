@@ -1,5 +1,5 @@
 import { createHash, generateKeyPairSync, verify } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHost, fileUsers, servedRecords, type Peer } from '@ahpd/sdk';
@@ -66,4 +66,6 @@ test('the owner-enrolled host signs only its configured Ask incident operation',
     Buffer.from(withdrew.operationSignature, 'base64url'))).toBe(true);
   await chmod(file, 0o644);
   await expect(call(payload)).rejects.toThrow('@gate/host-signer-scope watcher key:');
+  await unlink(file);
+  await expect(call(payload)).rejects.toThrow('@gate/host-signer-scope watcher key: the local watcher file is unavailable (ENOENT)');
 });
