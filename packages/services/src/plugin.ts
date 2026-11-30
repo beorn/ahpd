@@ -545,7 +545,8 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
         [...held].map(([heldName, one]) => `${heldName}:${one.condition}`).sort().join(' ');
       const was = shape(episodes);
       episodes = next;
-      if (shape(next) !== was) publish();
+      // A local hot-add can leave running status stale until the next drift check. Refresh it before publishing the edge.
+      if (shape(next) !== was) await changed();
     }
     catch (error) {
       host.alert({ level: 'error', text: `the memory check failed: ${(error as Error).message}`, ref: `${DRIFT_REF}memory` });
