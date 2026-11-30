@@ -58,7 +58,7 @@ it.skipIf(!linux)('refuses six retained plugin conversations when only the manag
       version: sdkVersion(), hostName: 'retained-host', log: loggerOf(() => {}), say: () => {},
     });
     const { options, problems } = foldHostOptions({ path: folder, sessions: store,
-      agents: [acpAgent({ ...base, args: [FIXTURE, ...(observe ? ['--observe-pid-custody'] : [])], env })] }, [contribution]);
+      agents: [acpAgent({ ...base, args: [FIXTURE, ...(observe ? ['--observe-pid-custody-if-configured'] : [])], env })] }, [contribution]);
     expect(problems).toEqual([]);
     const host = createHost(options);
     hosts.push(host);

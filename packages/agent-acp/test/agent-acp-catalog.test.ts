@@ -7,11 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
 import { uriOf } from '@ahpd/sdk';
-import type { Agent, Bag, BoundTool, Emit, McpServer, MessageAttachment, Session, Start } from '@ahpd/sdk';
+import type { Agent, Bag, BoundTool, Emit, McpServer, MessageAttachment, Session, SessionMachine, Start } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { acpAgent, watchedRows, watchSession } from '../src/index.js';
+import * as connectionPort from '../src/connection.js';
 import { mapUpdate } from '../src/mapping.js';
 import { MACHINE_KEYS } from '../src/plugin.js';
 import { toolsReachable } from '../src/session/opening.js';
@@ -1136,6 +1137,46 @@ it('keeps the name a person gave the session, whatever the agent calls it', asyn
   expect(session.title()).toBe('The name I want');
   // Said once and once only: the person renaming is the host's own action.
   expect(watch.actions.some((one) => one.action.type === 'session/titleChanged')).toBe(false);
+});
+
+it.each(['host', 'machine'])('lists sessions on the %s without forwarding managed session authority', async (where) => {
+  const log = join(scratch(), 'requests.jsonl');
+  const sessionAuthority = {
+    HAB_ACP_PID_PREFIX: join(scratch(), 'managed-session'),
+    HAB_ACP_SESSION_ID: 'managed-fixture',
+    HAB_ACP_SESSION_URI: 'ahp-session:/managed-fixture',
+    HAB_ACP_CHAT_URI: 'ahp-chat:/managed-fixture',
+    HAB_ACP_SPAWN_GUARD: 'fixture-process-guard',
+    HAB_SESSION_LAUNCH_ID: 'catalogue-test-launch',
+    HAB_ID_TOKEN: 'fixture-identity',
+    HAB_ID_TOKEN_FILE: join(scratch(), 'unused-fixture-identity'),
+    AHPD_SERVICE_TOKEN_FILE: join(scratch(), 'unused-fixture-service-identity'),
+    TRIBE_NAME: '@catalogue/fixture',
+    FIXTURE_NATIVE_SESSION_ID: 'fixture-conversation',
+  };
+  const agent = acpAgent({
+    command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log, ...sessionAuthority },
+    provider: 'catalogue-authority', sessionIdEnv: 'FIXTURE_NATIVE_SESSION_ID',
+  });
+  const how = vi.fn<SessionMachine['computers']['how']>(async (_id, spawn) => ({
+    command: spawn.command,
+    args: spawn.args ?? [],
+    env: { ...spawn.env, ...sessionAuthority },
+  }));
+  const connect = vi.spyOn(connectionPort, 'connectAcp');
+  try {
+    const rows = where === 'host'
+      ? await agent.list?.()
+      : await agent.list?.([{ id: 'box', computers: { how } }], false);
+    expect(rows?.map((row) => row.id)).toEqual(['listed-1', 'listed-2']);
+    if (where === 'machine') {
+      expect(how).toHaveBeenCalledExactlyOnceWith('box', { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log } });
+    }
+    expect(connect).toHaveBeenCalledOnce();
+    expect(connect.mock.calls[0]?.[0].env).toEqual({ ACP_LOG: log });
+  } finally {
+    connect.mockRestore();
+  }
 });
 
 it('lists the sessions the server lists, mapping the fields the contract wants', async () => {

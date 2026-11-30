@@ -437,12 +437,24 @@ async function forgetInMachine(options: AcpOptions, provider: string, id: string
   }
 }
 
+const SESSION_AUTHORITY_ENV = new Set([
+  'HAB_ACP_PID_PREFIX', 'HAB_ACP_SESSION_ID', 'HAB_ACP_SESSION_URI', 'HAB_ACP_CHAT_URI',
+  'HAB_ACP_SPAWN_GUARD', 'HAB_SESSION_LAUNCH_ID', 'HAB_ID_TOKEN', 'HAB_ID_TOKEN_FILE',
+  'AHPD_SERVICE_TOKEN_FILE', 'TRIBE_NAME',
+]);
+
+/** Catalogue processes read the provider's store without the session's custody or identity. */
+const catalogueEnvironment = (env: AcpOptions['env'], sessionIdEnv: AcpOptions['sessionIdEnv']): Pick<AcpOptions, 'env'> => {
+  if (env === undefined) return {};
+  return { env: Object.fromEntries(Object.entries(env).filter(([name]) => name !== sessionIdEnv && !SESSION_AUTHORITY_ENV.has(name))) };
+};
+
 /**
  * One server spawned inside a machine, or nothing when the port no longer has
  * that machine.
  *
  * The spawn is spelled as a session's own is, in `session/opening.ts`: the
- * record's command and its environment, and no `cwd`, because the session's
+ * record's command and provider environment, and no `cwd`, because the session's
  * folder is this host's and the port uses the machine's own when none is
  * named. Every read that reaches a machine goes through here, so a listing, a
  * replay and a delete reach the same program the same way.
@@ -451,13 +463,13 @@ async function serverIn(options: AcpOptions, machine: SessionMachine, handlers: 
   const spawn = await machine.computers.how(machine.id, {
     command: options.command,
     ...(options.args === undefined ? {} : { args: options.args }),
-    ...(options.env === undefined ? {} : { env: options.env }),
+    ...catalogueEnvironment(options.env, options.sessionIdEnv),
   });
   if (spawn === undefined) return undefined;
   return connectAcp({
     command: spawn.command,
     args: spawn.args,
-    ...(spawn.env === undefined ? {} : { env: spawn.env }),
+    ...catalogueEnvironment(spawn.env, options.sessionIdEnv),
     ...(spawn.cwd === undefined ? {} : { cwd: spawn.cwd }),
     handlers,
     ...(options.log === undefined ? {} : { log: options.log }),
@@ -516,7 +528,7 @@ const forgotten = (options: AcpOptions, provider: string, id: string): void => {
 const server = (options: AcpOptions, handlers: AcpHandlers): AcpConnection => connectAcp({
   command: options.command,
   ...(options.args === undefined ? {} : { args: options.args }),
-  ...(options.env === undefined ? {} : { env: options.env }),
+  ...catalogueEnvironment(options.env, options.sessionIdEnv),
   ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
   handlers,
   ...(options.log === undefined ? {} : { log: options.log }),
