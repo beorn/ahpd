@@ -53,6 +53,7 @@ Every option below is a key under `options` in the plugin's entry, and the daemo
 | `baseUrl` | pi's own providers | The OpenAI-compatible endpoint a record that names none runs on, such as `https://api.example.com/v1` |
 | `apiKey` | none | The key that endpoint's requests carry. A read answers `<set>`: the value stays in the configuration file |
 | `hostTools` | `true` | Whether the host's own tools reach each session. A record can turn them off for one agent |
+| `builtinTools` | `true` | Whether pi's own built-in tools (`read`, `bash`, `powershell`, `edit`, `write`, `grep`, `find`, `ls`) reach each session. Off leaves only custom (host/client/MCP) tools |
 | `projectTrust` | `trust` | Whether a record that names none loads a project's own pi extensions, skills and prompts |
 | `sessionDir` | pi's own | Where a record that names none keeps its pi sessions |
 
@@ -74,6 +75,7 @@ A record of the engine holds what one pi agent runs on, and the channel owns its
 | `baseUrl` | The OpenAI-compatible endpoint this agent runs on. Its models are listed as `<record id>/<model id>` |
 | `apiKey` | The key that endpoint's requests carry. Kept in the vault, as a `secret` field |
 | `hostTools` | Whether the host's own tools reach this agent's sessions. Off drops them and keeps each client's tools |
+| `builtinTools` | Whether pi's own built-in tools reach this agent's sessions. Off drops them so only custom tools remain |
 | `env` | Variables pi is given, by name |
 | `projectTrust` | `trust` or `deny`, as above |
 | `sessionDir` | Where this agent's pi sessions live. Host records only |

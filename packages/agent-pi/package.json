@@ -85,6 +85,7 @@
         "baseUrl": { "type": "string", "description": "Default OpenAI-compatible endpoint for agents that don't set one." },
         "apiKey": { "type": "string", "writeOnly": true, "description": "Default API key for agents that don't set one." },
         "hostTools": { "type": "boolean", "description": "Offer the host's tools to each session. On by default. Each agent can override it." },
+        "builtinTools": { "type": "boolean", "description": "Offer pi's own built-in tools (read, bash, powershell, edit, write, grep, find, ls) to each session. On by default. Each agent can override it." },
         "projectTrust": {
           "type": "string",
           "enum": ["trust", "deny"],

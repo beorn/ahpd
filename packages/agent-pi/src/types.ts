@@ -157,6 +157,13 @@ export interface PiOptions {
    */
   hostTools?: boolean;
   /**
+   * Whether a session is offered pi's own built-in tools (read, bash,
+   * powershell, edit, write, grep, find, ls). On by default. Off constructs pi
+   * with no built-in tools and suppresses the env-wrapped shell tool so only
+   * custom (host/client/MCP) tools reach the model.
+   */
+  builtinTools?: boolean;
+  /**
    * Variables the record names, by name, as pi's runtime takes them.
    *
    * A record's key is here, read back from the vault by the channel. The

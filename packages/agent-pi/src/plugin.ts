@@ -84,7 +84,7 @@ export const optionsOf = (values: Record<string, unknown>): PiOptions => values 
 const NOT_A_RECORD = new Set(['provider', 'displayName', 'description', 'model']);
 
 /** The fields of a record that become an option a turn runs on. */
-const RECORD_FIELDS = ['projectTrust', 'sessionDir', 'hostTools', 'baseUrl', 'apiKey'] as const;
+const RECORD_FIELDS = ['projectTrust', 'sessionDir', 'hostTools', 'builtinTools', 'baseUrl', 'apiKey'] as const;
 
 /** A value read from somewhere else: `{ "$secret": "<name>" }` or `{ "fromEnv": "<VAR>" }`, as a Claude record's `env` takes one. */
 const REFERENCE = (keyword: '$secret' | 'fromEnv'): Record<string, unknown> => ({
@@ -235,6 +235,9 @@ export function apply(host: PluginHost, values: Record<string, unknown>): void {
   for (const [key, where] of Object.entries(perRecord)) {
     if (values[key] !== undefined) throw new Error(`options.${key} is written per record now, as ${where}`);
   }
-  host.registerEngine(engineOf({ ...optionsOf(values), log: (line, level) => { host.log(line, level); } }, host.paths));
+  host.registerEngine(engineOf({
+    ...optionsOf(values),
+    ...(typeof host.log === 'function' ? { log: (line, level) => { host.log(line, level); } } : {}),
+  }, host.paths));
   loadPi().catch(() => {});
 }
