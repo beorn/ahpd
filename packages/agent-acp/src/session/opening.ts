@@ -10,6 +10,7 @@ import { bag, messageOf } from './common.js';
 import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
 import type { HostToolsAnswer, SessionContext } from './context.js';
+import { resolveManagedBundleSpawn } from './managed-bundle.js';
 import type { Bag, LogLevel } from '@ahpd/sdk';
 
 /** Spawning the server, signing in and opening the one session on it. */
@@ -702,16 +703,23 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         }
         custody = held;
       }
-      // A machine's PATH is the machine's, which this host does not know.
-      ran = {
-        command: moved?.command ?? options.command,
-        path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
-      };
       let connection: AcpConnection;
       let escaped: import('node:child_process').ChildProcess | undefined;
       let setupFailed = false;
       let escapedIdentity: CustodyIdentity | null = null;
       try {
+        const launch = moved === undefined && prefix !== undefined
+          ? resolveManagedBundleSpawn(options, process.env.AHPD_PLUGIN_ROOT, (before, after) => {
+              const line = `${start.uri}: using the current managed trial bundle, replacing ${before} with ${after}`;
+              if (options.log === undefined) process.stderr.write(`${line}\n`);
+              else options.log(line, 'info');
+            })
+          : moved ?? options;
+        // A machine's PATH is the machine's, which this host does not know.
+        ran = {
+          command: launch.command,
+          path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
+        };
         connection = connectAcp({
         spawned: (child) => {
           escaped = child;
@@ -723,10 +731,8 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           child.once('close', () => { if (setupFailed) custody?.end(escapedIdentity); });
         },
         ...(custody?.inheritedFd === undefined ? {} : { extraStdio: [custody.inheritedFd] }),
-        command: moved?.command ?? options.command,
-        ...(moved !== undefined
-          ? { args: moved.args }
-          : options.args === undefined ? {} : { args: options.args }),
+        command: launch.command,
+        ...(launch.args === undefined ? {} : { args: [...launch.args] }),
         /*
          * On this host the agent's own variables go over the preset's, so the
          * commands it runs reach the shell authentication helper. In a machine
