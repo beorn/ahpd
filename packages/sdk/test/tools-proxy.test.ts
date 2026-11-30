@@ -258,3 +258,97 @@ it('answers 404 once closed, and ends a stream that was open', async () => {
   await expect((async () => { for (let part = await reader.read(); !part.done; part = await reader.read()); })()).rejects.toBeDefined();
   expect((await asked(endpoint.url, endpoint.token))?.status).toBe(404);
 });
+
+/*
+ * #39585: an upstream that stops answering is bounded here, so the child is
+ * told by name inside the budget instead of waiting out its own 300 s client
+ * timeout with silence.
+ */
+it('fails a stalled upstream with a named error inside its answer budget', async () => {
+  answer = () => { /* hold the request open: no headers, no body. */ };
+  const endpoint = servers.openProxy({ url: at, name: 'hightea', tokenNow: () => 't', answerBudgetMs: 250 });
+  if (endpoint === undefined) throw new Error('no endpoint');
+  const started = Date.now();
+  const response = await asked(endpoint.url, endpoint.token, {
+    body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'hightea_thread_read', arguments: {} } }),
+  });
+  const elapsed = Date.now() - started;
+  expect(response?.status).toBe(200);
+  const said = await response!.json() as { id?: unknown; error?: { message?: unknown } };
+  expect(said.id).toBe(7);
+  expect(String(said.error?.message)).toContain('hightea tools upstream did not answer in 0.25 s');
+  expect(String(said.error?.message)).toContain('tools/call hightea_thread_read');
+  expect(elapsed).toBeLessThan(5_000);
+});
+
+it('lets a slow upstream that answers inside its budget through unchanged', async () => {
+  answer = (_request, response) => {
+    setTimeout(() => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ok: true } }));
+    }, 80);
+  };
+  const endpoint = servers.openProxy({ url: at, name: 'hightea', tokenNow: () => 't', answerBudgetMs: 5_000 });
+  if (endpoint === undefined) throw new Error('no endpoint');
+  const response = await asked(endpoint.url, endpoint.token);
+  expect(response?.status).toBe(200);
+  expect(await response!.json()).toEqual({ jsonrpc: '2.0', id: 1, result: { ok: true } });
+});
+
+/*
+ * Headers are not an answer: an upstream that sends them and then stalls the
+ * body leaves the caller exactly as silent as one that never answers at all
+ * (@cto 2026-11-30).
+ */
+it('fails an upstream that sends headers and then stalls the body', async () => {
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.write('{"jsonrpc":"2.0",');
+    // and nothing else: the body never finishes
+  };
+  const endpoint = servers.openProxy({ url: at, name: 'hightea', tokenNow: () => 't', answerBudgetMs: 250 });
+  if (endpoint === undefined) throw new Error('no endpoint');
+  const started = Date.now();
+  const response = await asked(endpoint.url, endpoint.token, {
+    body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'hightea_thread_read', arguments: {} } }),
+  });
+  const elapsed = Date.now() - started;
+  expect(response?.status).toBe(200);
+  const said = await response!.json() as { id?: unknown; error?: { message?: unknown } };
+  expect(said.id).toBe(8);
+  expect(String(said.error?.message)).toContain('hightea tools upstream did not answer in 0.25 s');
+  expect(String(said.error?.message)).toContain('tools/call hightea_thread_read');
+  expect(elapsed).toBeLessThan(5_000);
+});
+
+it('ends a stalled event stream with the named refusal written into it', async () => {
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.flushHeaders();
+    // headers, then silence
+  };
+  const endpoint = servers.openProxy({ url: at, name: 'hightea', tokenNow: () => 't', answerBudgetMs: 250 });
+  if (endpoint === undefined) throw new Error('no endpoint');
+  const response = await asked(endpoint.url, endpoint.token, {
+    body: JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'hightea_thread_read', arguments: {} } }),
+  });
+  expect(response?.headers.get('content-type')).toBe('text/event-stream');
+  const decoder = new TextDecoder();
+  const reader = response!.body!.getReader();
+  let written = '';
+  for (let part = await reader.read(); !part.done; part = await reader.read()) written += decoder.decode(part.value);
+  expect(written).toContain('"id":9');
+  expect(written).toContain('hightea tools upstream did not answer in 0.25 s');
+});
+
+it('names an upstream that has no name by its host, without repeating a sentence for one', async () => {
+  answer = () => { /* hold the request open: no headers, no body. */ };
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => 't', answerBudgetMs: 250 });
+  if (endpoint === undefined) throw new Error('no endpoint');
+  const response = await asked(endpoint.url, endpoint.token);
+  const said = await response!.json() as { error?: { message?: unknown } };
+  const message = String(said.error?.message);
+  expect(message).toContain(`${new URL(at).host} tools upstream did not answer in 0.25 s`);
+  expect(message).toContain(`(server ${new URL(at).host}, request`);
+  expect(message).not.toContain('upstream did not answer in 0.25 s (server The upstream');
+});
