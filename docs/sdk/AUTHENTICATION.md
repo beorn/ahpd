@@ -31,12 +31,12 @@ A team's key is not a door. It opens the model gateway alone, and the websocket,
 
 ## The door
 
-Loopback with no token needs no secret: anything reaching `127.0.0.1` is already on this machine. Binding anything else without one of the three token flags refuses to start, rather than putting a host on the network that anybody can drive.
+Network startup requires a connection token, a nonempty users directory, or the explicit development flag. This applies to loopback listeners too. Stdio uses the connection provided by its parent process.
 
 ```bash
 ahpd --host 0.0.0.0 --connection-token-file ~/.ahpd/token   # written if absent, owner-readable
 ahpd --host 0.0.0.0 --connection-token "$SECRET"
-ahpd --host 0.0.0.0 --without-connection-token              # deliberately open
+ahpd --host 127.0.0.1 --without-connection-token             # explicit local development
 ```
 
 `--connection-token-file` writes a fresh secret, mode 0600, when the file is not there. Clients present the token as `?tkn=<secret>` on the WebSocket URL or as an `Authorization: Bearer <secret>` header. The query string is the one that always works, because a browser cannot set headers on a WebSocket handshake. A wrong token is refused with **401 at the handshake**, so it never reaches the host. Every 401 the host answers carries a bearer challenge in `WWW-Authenticate`, as HTTP has a 401 carry one: `Bearer realm="ahpd"` when no token came, and `Bearer realm="ahpd", error="invalid_token"` when one came that the host does not take ([RFC 6750, section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3)).

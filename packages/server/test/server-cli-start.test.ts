@@ -47,7 +47,7 @@ describe('start, stop and status', () => {
 
   it('a global before start still starts the daemon the record names', async () => {
     const began = await cli([
-      '--no-color', 'start', '--port', '0', '--plugin', BACKEND,
+      '--no-color', 'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND,
       '--automations', 'memory', '--sessions', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
@@ -67,22 +67,21 @@ describe('start, stop and status', () => {
     const record = recordOf();
     spawned.push(record.pid);
 
-    expect(readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8')).not.toContain('no token: loopback only');
+    expect(readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8')).toContain('token: from --connection-token');
     expect(record.connectUrl).toContain('tkn=abc');
     expect(await knock(String(record.connectUrl))).toBe('open');
-    // A loopback daemon with no token opens to anyone, so only a refusal here
-    // shows the token reached the child.
+    // The child requires the token on the listener it opened.
     expect(await knock(record.url)).not.toBe('open');
   }, 40000);
 
   it('records the line the child was given, and not the parent\'s globals', async () => {
     const began = await cli([
-      '--no-color', 'start', '--port', '0', '--path', home, '--plugin', BACKEND, '--no-update-check',
+      '--no-color', 'start', '--port', '0', '--connection-token', 'fixture-token', '--path', home, '--plugin', BACKEND, '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const record = JSON.parse(readFileSync(join(home, 'ahpd', 'daemon.json'), 'utf8')) as { pid: number; argv?: string[] };
     spawned.push(record.pid);
-    expect(record.argv).toEqual(['--port', '0', '--path', home, '--plugin', BACKEND, '--no-update-check']);
+    expect(record.argv).toEqual(['--port', '0', '--connection-token', 'fixture-token', '--path', home, '--plugin', BACKEND, '--no-update-check']);
   }, 40000);
 
   it('serves a folder added with `paths add`, and the start line names it', async () => {
@@ -94,7 +93,7 @@ describe('start, stop and status', () => {
 
     // No `--path` anywhere: the folder is served because the file names it.
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     spawned.push(recordOf().pid);
@@ -103,7 +102,7 @@ describe('start, stop and status', () => {
 
   it('records the start folder of a daemon that names none, and the first `paths add` keeps it', async () => {
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const record = JSON.parse(readFileSync(join(home, 'ahpd', 'daemon.json'), 'utf8')) as { pid: number; paths: string[]; startFolder?: string };
@@ -126,7 +125,7 @@ describe('start, stop and status', () => {
     // The schema fixture requires `command`, so it loads only when the flag reached the child.
     const schema = join(import.meta.dirname, 'fixtures', 'plugin-schema', 'index.ts');
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--plugin', schema,
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--plugin', schema,
       '--plugin-option', `${schema}.command=run`, '--no-update-check',
     ]);
     expect(began.code).toBe(0);
@@ -140,7 +139,7 @@ describe('start, stop and status', () => {
 
   it('logs each stage of a start before it begins, and all of them before the announcement', async () => {
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     spawned.push(recordOf().pid);
@@ -164,7 +163,7 @@ describe('start, stop and status', () => {
     // that dropped a preset are both told about, and the echo backend is still
     // served, so the start exits 0 either way.
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--plugin', THROWS, '--plugin', SKIPS,
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--plugin', THROWS, '--plugin', SKIPS,
       '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
@@ -184,7 +183,7 @@ describe('start, stop and status', () => {
 
   it('prints a problem that is two lines as one line, and keeps the whole of it', async () => {
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--plugin', MULTILINE,
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--plugin', MULTILINE,
       '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
@@ -200,7 +199,7 @@ describe('start, stop and status', () => {
   }, 40000);
 
   it('takes AHPD_DETACHED out of a started daemon\'s environment, so a session\'s shell never has it', async () => {
-    const began = await cli(['start', '--port', '0', '--plugin', BACKEND, '--plugin', ENV, '--sessions', 'memory', '--automations', 'memory', '--no-update-check']);
+    const began = await cli(['start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--plugin', ENV, '--sessions', 'memory', '--automations', 'memory', '--no-update-check']);
     expect(began.code).toBe(0);
     spawned.push(recordOf().pid);
     const log = readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8');
@@ -208,7 +207,7 @@ describe('start, stop and status', () => {
   }, 40000);
 
   it('forwards a value typed before start, port and all', async () => {
-    const began = await cli(['--port', '0', 'start', '--plugin', BACKEND, '--no-update-check']);
+    const began = await cli(['--port', '0', 'start', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--no-update-check']);
     expect(began.code).toBe(0);
     const record = recordOf();
     spawned.push(record.pid);
@@ -219,7 +218,7 @@ describe('start, stop and status', () => {
 
   it('takes the start that is the word, not one that is a value', async () => {
     const began = await cli([
-      '--path', 'start', 'start', '--port', '0', '--plugin', BACKEND, '--no-update-check',
+      '--connection-token', 'start', 'start', '--port', '0', '--plugin', BACKEND, '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const record = recordOf();
@@ -277,7 +276,7 @@ describe('start, stop and status', () => {
     // environment whatever `start` passes on. This spawns the runner's shape.
     const child = spawn(
       process.execPath,
-      ['--conditions', 'development', '--import', './scripts/dev.mjs', MAIN, 'start', '--port', '0', '--plugin', BACKEND, '--no-update-check'],
+      ['--conditions', 'development', '--import', './scripts/dev.mjs', MAIN, 'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--no-update-check'],
       { cwd: REPO, env: daemonEnv({}, ['NODE_OPTIONS']), stdio: ['pipe', 'pipe', 'pipe'] },
     );
     let err = '';
@@ -298,7 +297,7 @@ describe('start, stop and status', () => {
     const starting = join(home, 'starting.pid');
     const child = spawn(
       process.execPath,
-      [MAIN, 'start', '--port', '0', '--plugin', BACKEND, '--plugin', SLOW_START, '--sessions', 'memory', '--automations', 'memory', '--no-update-check'],
+      [MAIN, 'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND, '--plugin', SLOW_START, '--sessions', 'memory', '--automations', 'memory', '--no-update-check'],
       { cwd: REPO, env: daemonEnv({ AHPD_STARTING: starting, AHPD_RELEASE: join(home, 'release') }), stdio: 'ignore' },
     );
     const ended = new Promise<NodeJS.Signals | null>((done) => { child.on('exit', (_code, signal) => done(signal)); });
