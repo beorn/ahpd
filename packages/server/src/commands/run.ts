@@ -82,7 +82,7 @@ import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { agentPluginsDir, automationsDir, automationsPath, automationStatePath, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, agentPluginsDir, automationsDir, automationsPath, automationStatePath, childEnvPassOf, childEnvPassProblems, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
@@ -333,6 +333,19 @@ export const identifyWith = (
 export async function runForeground(options: Options, typed: Readonly<Record<string, unknown>> = {}): Promise<void> {
   const { token, from } = secret(options);
   const joined = process.env[JOINED_SESSION_ENV];
+  /*
+   * The names this deployment hands down to every server it spawns (#39633).
+   *
+   * A spawn gets a portable set of names and whatever its record declares, not
+   * this daemon's whole environment. What a deployment needs past that boundary
+   * - where it keeps configuration, state, sockets and its toolchain - is named
+   * in this one list, so a missing one is read here rather than discovered as a
+   * program that will not start. A credential is refused by name: it belongs in
+   * a vault entry or a record's own reference, not in an inheritance list.
+   */
+  const childEnvPass = childEnvPassOf(process.env[CHILD_ENV_PASS_VARIABLE]);
+  const childEnvPassBad = childEnvPassProblems(childEnvPass);
+  if (childEnvPassBad.length > 0) stop(childEnvPassBad.join('\n'));
   delete process.env[JOINED_SESSION_ENV];
   if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
     stop('A joined session needs a persistent stdio host');
@@ -1359,6 +1372,12 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
 
   const base: HostOptions = {
     path: options.paths[0] as string,
+    /*
+     * The names this deployment passes down to a spawned server, read once at
+     * the start (#39633). Absent when the deployment names none, which is the
+     * portable set alone.
+     */
+    ...(childEnvPass.length === 0 ? {} : { childEnvPass }),
     /*
      * The machine's name, which is what a root connection's work is charged to.
      *

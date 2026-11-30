@@ -72,6 +72,23 @@ export const secretRef = (value: unknown): string | undefined => {
 /** The names a variable may be written as, and the shell's rule for one. */
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** A name whose last word is a credential's, whatever a deployment meant by it. */
+const CREDENTIAL_LAST_WORD = /(^|_)(API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS)$/i;
+
+/** A name in a provider's own namespace, where a key is what the name holds. */
+const PROVIDER_NAMESPACE = /^(ANTHROPIC|OPENAI|AZURE_OPENAI|GEMINI|GOOGLE_API|GCP|AWS_SECRET|AWS_SESSION|HUGGINGFACE|HF|GROQ|MISTRAL|COHERE|REPLICATE|TOGETHER|FIREWORKS|DEEPSEEK|XAI|OPENROUTER|PERPLEXITY|LUNAROUTE|LLM)_/i;
+
+/**
+ * Whether a variable's name says it holds a credential (#39633).
+ *
+ * One definition, because two would rot apart: the host refuses a pass list
+ * entry that names one, and the spawn skips one a prefix selected. A name this
+ * answers true for travels through a vault entry or a record's own reference,
+ * where the one program that needs it holds it, never by inheritance.
+ */
+export const looksLikeCredentialName = (name: string): boolean =>
+  CREDENTIAL_LAST_WORD.test(name) || PROVIDER_NAMESPACE.test(name);
+
 /**
  * The variable this value reads from the daemon's environment, or `undefined`
  * when it reads none.

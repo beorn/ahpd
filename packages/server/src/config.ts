@@ -6,7 +6,7 @@ import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolveConfig, type ResolvedConfig } from '@cofold/config';
-import { isManagedDomainBoundaryRule, isShellName, issuerKind, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv } from '@ahpd/sdk';
+import { isManagedDomainBoundaryRule, isShellName, issuerKind, looksLikeCredentialName, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv } from '@ahpd/sdk';
 import type { ProxySetting } from './proxy/providers.js';
 
 /**
@@ -710,6 +710,55 @@ export const shellEnvProblems = (held: unknown): string[] => {
     }
     if (value !== null && typeof value !== 'string') {
       problems.push(`shellEnv.${name} must be text or null`);
+    }
+  }
+  return problems;
+};
+
+/**
+ * The variable a deployment names its child-environment pass list in (#39633).
+ *
+ * It lives in the deployment's own unit configuration rather than in this
+ * project, because which names a host must keep is a fact about the
+ * deployment: `HAB_*` and `XDG_*` are ours, and another install's are its own.
+ * A server spawned by this daemon no longer inherits the whole environment, so
+ * a pointer a deployment needs past that boundary is declared here once.
+ */
+export const CHILD_ENV_PASS_VARIABLE = 'AHPD_CHILD_ENV_PASS';
+
+/** The pass list as the variable spells it: names separated by whitespace or commas, each kept once, in order. */
+export const childEnvPassOf = (text: string | undefined): string[] => {
+  if (text === undefined) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of text.split(/[\s,]+/)) {
+    if (entry === '' || seen.has(entry)) continue;
+    seen.add(entry);
+    out.push(entry);
+  }
+  return out;
+};
+
+/**
+ * What is wrong with a child-environment pass list, one line each, or nothing.
+ *
+ * A name that is not a shell variable name, or a prefix that is not one, is
+ * refused because nothing on the other side could read it. A name that looks
+ * like a credential is refused by name under `@gate/child-env-pass-credential`:
+ * a credential a server needs travels through a vault entry or the record's own
+ * reference, so that the one program that needs it holds it, and inheriting it
+ * is exactly what the allowlist exists to stop (#39633).
+ */
+export const childEnvPassProblems = (list: readonly string[]): string[] => {
+  const problems: string[] = [];
+  for (const entry of list) {
+    const name = entry.endsWith('*') ? entry.slice(0, -1) : entry;
+    if (name === '' || !isShellName(name)) {
+      problems.push(`${CHILD_ENV_PASS_VARIABLE}: ${entry} is not a variable name or a name prefix ending in *`);
+      continue;
+    }
+    if (looksLikeCredentialName(name)) {
+      problems.push(`@gate/child-env-pass-credential: ${CHILD_ENV_PASS_VARIABLE}: ${entry} looks like a credential, and a credential travels through a vault entry or a record's own reference, never by inheritance`);
     }
   }
   return problems;

@@ -1036,6 +1036,23 @@ export interface HostOptions {
    */
   shellEnv?: ShellEnv;
   /**
+   * The names of this host's own environment that every server it spawns is
+   * given, as exact names or a trailing-`*` prefix (#39633).
+   *
+   * A spawn no longer hands a server this host's whole environment: a program
+   * whose tool calls can print their environment must not be handed a
+   * credential this host holds. What a server still needs beyond the portable
+   * set - where a deployment keeps configuration, state, sockets and its own
+   * toolchain - is named here by the deployment, in one list, rather than
+   * discovered by a break.
+   *
+   * A credential never belongs on this list, and a deployment that puts one
+   * here is refused at the start (`childEnvPassProblems`): a credential travels
+   * through a vault entry or a record's own reference, so that the one program
+   * that needs it holds it and no other program does.
+   */
+  childEnvPass?: string[];
+  /**
    * The rules a session's shell commands are matched against when its owner's
    * window pushed none.
    *
