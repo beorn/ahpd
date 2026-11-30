@@ -23,11 +23,16 @@ describe('the pass list as a deployment spells it', () => {
 
 describe('what a pass list may not name', () => {
   it('accepts the list this deployment needs', () => {
-    // The census measured on ahpd-codex-trial at 19:22 PST: ahpd's own `env -i`
-    // pointers plus what a hosted seat's child holds.
+    // Measured on ahpd-codex-trial at 19:22 PST: the 66 names a hosted seat's
+    // child holds that the portable allowlist does not carry, grouped as the
+    // deployment declares them. `PWD`, `OLDPWD`, `SHLVL` and `_` are the
+    // shell's own and are not passed.
     expect(childEnvPassProblems([
-      'HAB_*', 'XDG_*', 'NIX_*', 'AHPD_*', 'TRIBE_*', 'KM_*', 'GITOMIC_*', 'CODEX_*',
-      'HERDR_SOCKET_PATH', 'GH_CONFIG_DIR', 'SILVERCODE_ROSTER_ENRICHMENT',
+      'HAB_*', 'XDG_*', 'NIX_*', 'AHPD_*', 'CODEX_*', 'TRIBE_*', 'KM_*', 'YRD_*', 'GITOMIC_*',
+      'GIT_AUTHOR_*', 'GIT_COMMITTER_*', 'RECALL_*',
+      'AG_HOST_LAUNCH_GENERATION', 'HERDR_SOCKET_PATH', 'GH_CONFIG_DIR', 'GH_PAGER', 'GIT_PAGER',
+      'PAGER', 'RUST_LOG', 'SILVERCODE_ROSTER_ENRICHMENT', 'INITIAL_AGENT_MODE',
+      'CLAUDE_CODE_AUTO_COMPACT_WINDOW', '__ETC_PROFILE_NIX_SOURCED',
     ])).toEqual([]);
   });
 

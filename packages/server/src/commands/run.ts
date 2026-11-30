@@ -2354,6 +2354,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
         host: options.host,
         ...door,
         tap,
+        // #39719: the pages this host answers are the ones the API mount answers: the loopback names at the bound
+        // port, the deployment's own name, and each `--origin`. Read per request, because the port is known only
+        // once the listener has bound.
+        origins: () => apiOrigins(options.host, options.resource, boundPort, options.origins).origins,
         // The plain requests beside the upgrade.
         ...plainRequests(daemonRequest),
       },

@@ -66,6 +66,9 @@ Upstream status is one of:
 
 ## Patches
 
+### Listener: a web page this host does not serve cannot open the socket
+- (this branch) · the WebSocket handshake now refuses an `Origin` this host does not answer to, before the token is looked at: 403 `@gate/ws-foreign-origin: this host does not answer a web page at <origin>`. The origins answered are the loopback names at the bound port, the deployment's own `resource` name, and each `--origin`, read per request from the same `apiOrigins` the HTTP API mount uses. A client that sends no `Origin` (every program) is unaffected. Measured before the change on a tokenless host: a page origin opened the socket and answered `resourceRead file:///etc/hostname` and `resourceWrite`; with a token the same page was 401, so the origin gate is the defence that holds when a token leaks · #39719 · upstream ask not written (upstream `main` captures `Origin` and never compares it, and its plain answers send `access-control-allow-origin: *`)
+
 ### SDK: revoked principals lose live access
 - (this branch) · close a removed principal’s WebSocket with `principal-removed`, release its subscriptions, and recheck the queued principal before dispatching a turn. Shared host turns already running continue. A removed principal’s client-owned relays end with its connection, as on disconnect. Upstream `people-roles-and-grants.md` keeps the socket open · #39634 · upstream ask not written
 - (this branch) · check standing at the hub before queued work or steering reaches its backend on a joined node. The reverse request carries only the nested session and queued item ID. Unconfirmed work stays pending with a visible waiting status and bounded retries. Revoked work is refused by name. · #39712 · upstream ask not written
