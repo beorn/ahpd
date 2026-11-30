@@ -208,3 +208,57 @@ describe('a per-run memory cap (#39156 C)', () => {
     expect(memoryKillAlertText(answer.killed[0]!)).toBe('backup passed its 4.00 GiB kill value at 4.50 GiB and was restarted (pid 100 -> 101)');
   });
 });
+
+/*
+ * #39617: the steward reads a service's memory condition from the snapshot, never from the alert's prose. So the check
+ * has to answer the LIVE episode on every pass — a repeated sample of one alarm must not read as a recovery — and the
+ * kill's action with the pids around it. `active` is that answer; the alert list stays the once-per-episode transition.
+ */
+describe('the live memory episode the snapshot carries (#39617)', () => {
+  const gib = 1024 ** 3;
+
+  it('keeps one alarm episode in `active` across repeated samples and drops it after the measured fall', async () => {
+    mem.set('backup', 3.5 * gib);
+    const first = await checkMemory(machine, LOCAL_ONLY);
+    if (!first.ok) throw new Error(first.message);
+    expect(first.active).toEqual([{
+      name: 'backup', condition: 'alarm', rssBytes: Math.round(3.5 * gib),
+      limitBytes: 3 * gib, alarmBytes: 3 * gib, killBytes: 4 * gib,
+    }]);
+    const repeated = await checkMemory(machine, LOCAL_ONLY);
+    if (!repeated.ok) throw new Error(repeated.message);
+    expect(repeated.alarmed).toHaveLength(0);
+    expect(repeated.active).toMatchObject([{ name: 'backup', condition: 'alarm' }]);
+    mem.set('backup', 1 * 1024 * 1024);
+    const calm = await checkMemory(machine, LOCAL_ONLY);
+    if (!calm.ok) throw new Error(calm.message);
+    expect(calm.active).toEqual([]);
+  });
+
+  it('carries the kill action and both pids while that episode is live', async () => {
+    mem.set('backup', 4.5 * gib);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.active).toEqual([{
+      name: 'backup', condition: 'kill', rssBytes: Math.round(4.5 * gib),
+      limitBytes: 4 * gib, alarmBytes: 3 * gib, killBytes: 4 * gib, pidBefore: 100, pidAfter: 101,
+    }]);
+    // The fake restarted process comes back under its alarm, so the next pass is the measured recovery.
+    const after = await checkMemory(machine, LOCAL_ONLY);
+    if (!after.ok) throw new Error(after.message);
+    expect(after.active).toEqual([]);
+  });
+
+  it('keeps a refused restart live, with the refusal beside it', async () => {
+    restartStatus = 400;
+    mem.set('backup', 4.5 * gib);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.active).toMatchObject([{ name: 'backup', condition: 'kill', pidBefore: 100, restartRefused: expect.stringContaining('400') }]);
+    expect(answer.active[0]).not.toHaveProperty('pidAfter');
+    const repeated = await checkMemory(machine, LOCAL_ONLY);
+    if (!repeated.ok) throw new Error(repeated.message);
+    expect(repeated.killed).toHaveLength(0);
+    expect(repeated.active).toMatchObject([{ name: 'backup', condition: 'kill' }]);
+  });
+});

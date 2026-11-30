@@ -707,10 +707,32 @@ export interface MemoryKill {
 export const RESTART_CONFIRM_MS = 2000;
 const RESTART_CONFIRM_STEP_MS = 200;
 
+/**
+ * One service's live memory condition, rebuilt at every check from the machine's own memory state (#39617). The
+ * steward reads this instead of the alert's prose, so the page carries the numbers the check measured.
+ */
+export interface MemoryEpisode {
+  readonly name: string;
+  readonly condition: 'alarm' | 'kill';
+  /** The demand the check measured for this service. */
+  readonly rssBytes: number;
+  /** The value the condition is measured against: the alarm for an alarm, the kill for a kill. */
+  readonly limitBytes: number;
+  readonly alarmBytes: number;
+  readonly killBytes: number;
+  /** A kill's restart: the pid before and after, when the check measured them. */
+  readonly pidBefore?: number;
+  readonly pidAfter?: number;
+  /** process-compose refused the restart, or reported no replacement pid. The episode is still live. */
+  readonly restartRefused?: string;
+}
+
 /** What one memory check found. */
 export interface MemoryReport {
   readonly alarmed: readonly MemoryAlarm[];
   readonly killed: readonly MemoryKill[];
+  /** Every service whose memory episode is live after this check, so a repeated sample cannot look like a recovery. */
+  readonly active: readonly MemoryEpisode[];
 }
 
 /** The memory caps this machine's file names, by service. */
@@ -752,7 +774,7 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
   if (!isCompose(machine)) return unsupported('memory', machine);
   try {
     const caps = memoryCapsOf(machine);
-    if (caps.size === 0) return { ok: true, alarmed: [], killed: [] };
+    if (caps.size === 0) return { ok: true, alarmed: [], killed: [], active: [] };
     const [method, path] = ROUTES.processes();
     const answer = await pcRequest(machine.backend.pc, method, path);
     if (answer.status !== 200) return refuse('PC_REFUSED', `memory: ${pcFailure(answer)}`);
@@ -774,6 +796,7 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
     }
     const alarmed: MemoryAlarm[] = [];
     const killed: MemoryKill[] = [];
+    const killedThisPass = new Map<string, MemoryKill>();
     for (const [name, cap] of caps) {
       const mem = bytes.get(name);
       if (mem === undefined) continue;
@@ -795,6 +818,7 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
         };
         state[name] = 'kill';
         killed.push(report);
+        killedThisPass.set(name, report);
         writeLog(machine.changeLog, {
           principal: caller.principal, op: 'memory-kill', name, before: null, after: null,
           fileHashBefore: null, fileHashAfter: null, memory: report,
@@ -816,7 +840,26 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
       delete state[name];
     }
     writeFileSync(memoryStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    return { ok: true, alarmed, killed };
+    const active: MemoryEpisode[] = [];
+    for (const [name, condition] of Object.entries(state)) {
+      const mem = bytes.get(name);
+      const cap = caps.get(name);
+      if (mem === undefined || cap === undefined) continue;
+      if (condition !== 'alarm' && condition !== 'kill') continue;
+      const kill = killedThisPass.get(name);
+      active.push({
+        name,
+        condition,
+        rssBytes: mem,
+        limitBytes: condition === 'kill' ? cap.killBytes : cap.alarmBytes,
+        alarmBytes: cap.alarmBytes,
+        killBytes: cap.killBytes,
+        ...(kill?.pidBefore === undefined ? {} : { pidBefore: kill.pidBefore }),
+        ...(kill?.pidAfter === undefined ? {} : { pidAfter: kill.pidAfter }),
+        ...(kill?.refused === undefined ? {} : { restartRefused: kill.refused }),
+      });
+    }
+    return { ok: true, alarmed, killed, active };
   }
   catch (error) {
     return failed(error);

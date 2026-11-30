@@ -34,7 +34,7 @@ import {
   rpcError, servicesChannel, serviceProvider, servicesProvider, servicesState,
   type Driver, type ServicesChannel, type ServicesProvider, type ServicesState,
 } from './channel.js';
-import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type MemoryKill } from './compose.js';
+import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type MemoryEpisode, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
 import { GAVE_UP_REF, readOutcomes, watchAlerts, writeOutcomes } from './watch.js';
@@ -200,8 +200,11 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   let landingAlerts: DriftAlert[] = [];
   let raisedLandingAlerts = new Map<string, string>();
   // The listing is read fresh each time (a file read), so a row a put just wrote is there before the next drift check.
+  // The memory episodes ride beside the drift alerts (#39617), so a subscriber reads a service's alarm or kill as its
+  // own measured observation, and its absence beside a running state is the measured recovery.
+  let episodes = new Map<string, MemoryEpisode>();
   const state = (): ServicesState => {
-    const snapshot = servicesState(machine.name, driver.list(machine), running, [...alerts, ...landingAlerts]);
+    const snapshot = servicesState(machine.name, driver.list(machine), running, [...alerts, ...landingAlerts], episodes);
     if (snapshot.error !== undefined) return snapshot;
     const measured = measureLandingRestarts(machine);
     return {
@@ -511,7 +514,14 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
       for (const one of answer.killed) {
         host.alert({ level: 'error', text: memoryKillAlertText(one), ref: `${DRIFT_REF}memory:${one.name}` });
       }
-      if (answer.alarmed.length > 0 || answer.killed.length > 0) publish();
+      // Publish when a service's condition appears or ends, not on every sample: the numbers travel with the
+      // snapshot, but a live episode is one condition until it is measured away.
+      const next = new Map(answer.active.map((one) => [one.name, one]));
+      const shape = (held: ReadonlyMap<string, MemoryEpisode>): string =>
+        [...held].map(([heldName, one]) => `${heldName}:${one.condition}`).sort().join(' ');
+      const was = shape(episodes);
+      episodes = next;
+      if (shape(next) !== was) publish();
     }
     catch (error) {
       host.alert({ level: 'error', text: `the memory check failed: ${(error as Error).message}`, ref: `${DRIFT_REF}memory` });
