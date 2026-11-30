@@ -243,6 +243,10 @@ describe('ifVersion (rule: a stale write is refused with the difference, never m
     });
     expect(restored).toMatchObject({ ok: true, changed: true, ifVersion: sha(before) });
     expect(read()).toBe(before);
+    expect(logLines().map(({ wrapper }) => wrapper)).toEqual([
+      { before: old, after: next },
+      { before: next, after: old },
+    ]);
   });
 
   it('refuses a put made against an older version, shows what changed, and leaves the file as it is', async () => {

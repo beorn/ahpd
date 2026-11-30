@@ -299,6 +299,8 @@ export interface LogLine {
   readonly after: ServiceRecord | null;
   readonly fileHashBefore: string | null;
   readonly fileHashAfter: string | null;
+  /** A put that selected a different native wrapper executable. */
+  readonly wrapper?: { readonly before: string; readonly after: string };
   /** An acknowledge's files and the hashes it named. */
   readonly files?: Readonly<Record<string, string>>;
   /** A landing restart's identities and pids: #39156 acceptance A records the old and the new pid. */
@@ -549,9 +551,11 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
   /** The record the put asked for, once it is known to be one; a refusal logs it too. */
   let intended: ServiceRecord | null = null;
   let hashBefore: string | null = null;
+  let writtenWrapper: LogLine['wrapper'];
   const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
     writeLog(machine.changeLog, {
       principal: caller.principal, op: 'put', name, before: before ?? null, after: intended, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
+      ...(writtenWrapper === undefined ? {} : { wrapper: writtenWrapper }),
       refused: { code: logged.code, message: logged.message },
     });
     return refusal;
@@ -585,6 +589,7 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
       intended = after;
       if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
       let wrapperCommand: string | undefined;
+      let wrapper: LogLine['wrapper'];
       if (params.wrapper !== undefined) {
         const installed = params.wrapper?.installed;
         if (typeof installed !== 'string' || !/^\/[\w./+@-]+\/bin\/ahpd$/u.test(installed) || !machine.installedWrappers?.includes(installed)) {
@@ -603,8 +608,12 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
           accessSync(installed, constants.X_OK);
         }
         catch { return done(refuse('INVALID', 'wrapper.installed is not executable')); }
-        const next = installed + command.slice(command.indexOf(' '));
-        if (next !== command) wrapperCommand = next;
+        const endOfExecutable = command.indexOf(' ');
+        const previous = command.slice(0, endOfExecutable);
+        if (previous !== installed) {
+          wrapperCommand = installed + command.slice(endOfExecutable);
+          wrapper = { before: previous, after: installed };
+        }
       }
       if (caller.remote && (newCommand(before, after) || wrapperCommand !== undefined)) {
         let allowed: boolean;
@@ -643,10 +652,14 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
         return done(refuse('STALE_VERSION', `${state.file} changed while this put ran; nothing was written; read it again`));
       }
       const hashAfter = sha256(text);
+      writtenWrapper = wrapper;
       remember(hashAfter, text);
       const reloadRefusal = await reload(machine, state.file, hashAfter);
       if (reloadRefusal) return done(reloadRefusal, hashAfter);
-      writeLog(machine.changeLog, { principal: caller.principal, op: 'put', name, before: before ?? null, after, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
+      writeLog(machine.changeLog, {
+        principal: caller.principal, op: 'put', name, before: before ?? null, after, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
+        ...(writtenWrapper === undefined ? {} : { wrapper: writtenWrapper }),
+      });
       return { ok: true, ifVersion: hashAfter, file: state.file, service: after, changed: true };
     });
   }
