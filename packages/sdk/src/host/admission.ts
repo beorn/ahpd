@@ -2,7 +2,7 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerSource } from '../machines/computers.js';
 import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '../access/resourcerules.js';
 import { isRootChannel, methodIn, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason } from './gate.js';
+import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
@@ -392,10 +392,27 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
       throw new RpcError(-32009, `${who.id} may not ${grant}: ${answer.problem}`);
     }
     const rules = answer.selectors.map(selectorText).join(' ');
-    const named = [params.uri, params.source, params.destination]
-      .filter((one): one is string => typeof one === 'string')
-      .filter((one) => schemeOf(one) === 'file' || schemeOf(one) === '');
+    /*
+     * A bounded role is refused when the method's target cannot be found.
+     *
+     * The keys are read from `TARGETS` and nowhere else, so a method whose
+     * target sits under a key the gate never learned is refused rather than
+     * admitted: a bounded role reaching nothing is the point, and a silent
+     * admission here would be the whole disk back.
+     */
+    const keys = ownIn(TARGETS, method);
+    const named = keys === undefined
+      ? []
+      : keys.map((key) => params[key]).filter((one): one is string => typeof one === 'string');
+    if (named.length === 0) {
+      ctx.log(`access deny actor=${who.id} action=${grant} resource=- rule=${rules} reason=no-declared-target`, 'warn');
+      throw new RpcError(-32009, `${who.id} may not ${grant}: cannot find the resource ${method} touches, so a bounded role is refused`);
+    }
     for (const uri of named) {
+      if (schemeOf(uri) !== 'file' && schemeOf(uri) !== '') {
+        ctx.log(`access deny actor=${who.id} action=${grant} resource=${JSON.stringify(uri)} rule=${rules} reason=not-a-file-resource`, 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${uri} is not a file resource a rule can bound`);
+      }
       const path = uri.startsWith('file:') ? pathOfFileUri(uri) : { ok: true as const, value: uri };
       if (!path.ok) {
         ctx.log(`access deny actor=${who.id} action=${grant} resource=${JSON.stringify(uri)} rule=${rules} reason=not-a-path`, 'warn');

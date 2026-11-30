@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { coveringSelector, resolveTarget, selectorText } from '../src/access/resourcerules.js';
 import { fileUsers, resourceReach } from '../src/access/users.js';
 import { createHost, ROOT } from '../src/host.js';
+import { NEEDS, TARGETS } from '../src/host/gate.js';
 import { fileResources } from '../src/resources/resources.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { RECORD, call, hello, signIn } from './users-gate-helpers.js';
@@ -135,4 +136,39 @@ it('leaves a role with no rule host-wide, and says so once', async () => {
   const { client } = await signedIn(undefined, (line) => { said.push(line); });
   expect(await call(client, 'resourceRead', { uri: `file://${join(base, 'secret.txt')}` })).toHaveProperty('result');
   expect(said.filter((one) => one.includes('no folder or file rule is declared')).length).toBe(1);
+});
+
+/*
+ * Every file action a bounded role can be sent, walked from `NEEDS` itself.
+ *
+ * The fail-open this closes: a method naming its target under a key the gate
+ * did not read was admitted, because no target was found and nothing was
+ * refused. So the sweep is the requirement - a new file method cannot land
+ * without either its keys in `TARGETS` or a refusal for every bounded role -
+ * and it is deliberately written over the table rather than over a list a
+ * person keeps in step.
+ */
+it('refuses every file method in NEEDS for a bounded role when the target is outside its rule', async () => {
+  const { client } = await signedIn();
+  const fileMethods = Object.entries(NEEDS)
+    .filter(([, grant]) => String(grant).startsWith('file:'))
+    .map(([method]) => method);
+  expect(fileMethods.length).toBeGreaterThan(5);
+
+  const outside = `file://${join(base, 'secret.txt')}`;
+  for (const method of fileMethods) {
+    // Every key any file method is known to read, all naming the same outside
+    // path: a method that reads none of them is refused for that reason
+    // instead, which is the same answer.
+    const answered = await call(client, method, { uri: outside, source: outside, destination: outside, path: outside });
+    expect({ method, code: (answered as { code?: number }).code }).toEqual({ method, code: -32009 });
+  }
+
+  // And the table is the whole of where a target is looked for: a file method
+  // with no entry reaches no bounded role at all.
+  for (const method of fileMethods) {
+    const answered = await call(client, method, { uri: outside });
+    expect((answered as { code?: number }).code).toBe(-32009);
+  }
+  expect(Object.keys(TARGETS).every((method) => method in NEEDS || method === 'measureWorktreeDiskUsage' || method === 'cancelWorktreeDiskUsage')).toBe(true);
 });
