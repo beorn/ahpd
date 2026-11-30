@@ -10,6 +10,7 @@
 
 import { serviceIdentityEnvironment } from '../service-identity.js';
 import { hostname } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-session.js';
@@ -253,6 +254,37 @@ export const wholeFiles = (users?: string): string[] => [
   vaultPath(),
 ];
 
+/*
+ * A declared users file that is not there, or is not one, stops the start.
+ *
+ * The directory answers a missing or unreadable file as "nobody is named" -
+ * the same answer it gives a directory holding no records - so a typo in the
+ * path leaves every reach to the root connection and says nothing about why
+ * nobody can sign in. That reading cannot be told from a host deliberately
+ * granting nobody, which is the silent state this refusal ends: the file is
+ * named, and so is the change that fixes it (@gate/host-users-missing).
+ */
+const requireUsersFile = (path: string): void => {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? 'unreadable';
+    stop(`@gate/host-users-missing: --users names ${path}, which this host cannot read (${code}). Create it - {"users": []} is a directory that names nobody - or point --users at the file that exists.`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  }
+  catch (error) {
+    stop(`@gate/host-users-missing: ${path} is not a users file (${error instanceof Error ? error.message : String(error)}). An empty or unparsable file names nobody while the host starts anyway; write {"users": []} for a directory that names nobody on purpose.`);
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    stop(`@gate/host-users-missing: ${path} holds ${Array.isArray(parsed) ? 'an array' : typeof parsed}, not an object with "roles" and "users"; the directory would read it as nobody.`);
+  }
+};
+
 /**
  * The reader a `commandParser` module exports, or the start stops.
  *
@@ -446,7 +478,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * question, so the directory stays current even though the record is built
    * once. The record is this host's own identifier, because RFC 9728 wants an
    * https URL and a client is told where the host actually answers.
+   *
+   * A path that is not a readable users file stops the start rather than
+   * leaving a host that names nobody and says nothing about it.
    */
+  if (options.users !== undefined) requireUsersFile(options.users);
   const users = options.users === undefined
     ? undefined
     : fileUsers({
