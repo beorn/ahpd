@@ -114,6 +114,8 @@ export function askIndexSigner(configDir: string, log: (message: string) => void
       if (operation === 'withdraw') return { keyId, operationSignature };
 
       // Same version-1 signed-post fields as a member-ask post. The daemon supplies the text and reply id.
+      // The signed text is part of hightea.ask-index-incident.v1 and matches Hightea's
+      // packages/ahp/src/ask-index-incident.ts byte for byte. Any wording change bumps the version in both repos together.
       const createdAt = new Date().toISOString();
       const post = Buffer.from(JSON.stringify({
         v: 1,
