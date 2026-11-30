@@ -203,8 +203,11 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   // The memory episodes ride beside the drift alerts (#39617), so a subscriber reads a service's alarm or kill as its
   // own measured observation, and its absence beside a running state is the measured recovery.
   let episodes = new Map<string, MemoryEpisode>();
+  // #39617: the memory alerts are the plugin's own, so they must ride the snapshot beside the drift alerts — the
+  // steward reconciles per row, and an alert only the host sees is one no reader can act on.
+  const memoryAlerts = new Map<string, DriftAlert>();
   const state = (): ServicesState => {
-    const snapshot = servicesState(machine.name, driver.list(machine), running, [...alerts, ...landingAlerts], episodes);
+    const snapshot = servicesState(machine.name, driver.list(machine), running, [...alerts, ...landingAlerts, ...memoryAlerts.values()], episodes);
     if (snapshot.error !== undefined) return snapshot;
     const measured = measureLandingRestarts(machine);
     return {
@@ -508,12 +511,24 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
         return;
       }
       host.clearAlert(`${DRIFT_REF}memory`);
-      for (const one of answer.alarmed) {
-        host.alert({ level: 'warning', text: `${one.name} is at ${(one.bytes / 1024 ** 3).toFixed(2)} GiB, over its ${(one.alarmBytes / 1024 ** 3).toFixed(2)} GiB alarm`, ref: `${DRIFT_REF}memory:${one.name}` });
+      // One alert per live condition, rebuilt from the measured episode each pass: raised once when it appears, cleared
+      // when it is measured away, and carried in the snapshot so a row reader sees it.
+      const nextAlerts = new Map<string, DriftAlert>();
+      for (const one of answer.active) {
+        const ref = `${DRIFT_REF}memory:${one.name}`;
+        nextAlerts.set(ref, {
+          ref,
+          level: one.condition === 'kill' ? 'error' : 'warning',
+          text:
+            one.condition === 'kill'
+              ? memoryKillAlertText({ name: one.name, bytes: one.rssBytes, killBytes: one.killBytes, ...(one.pidBefore === undefined ? {} : { pidBefore: one.pidBefore }), ...(one.pidAfter === undefined ? {} : { pidAfter: one.pidAfter }), ...(one.restartRefused === undefined ? {} : { refused: one.restartRefused }) })
+              : `${one.name} is at ${(one.rssBytes / 1024 ** 3).toFixed(2)} GiB, over its ${(one.alarmBytes / 1024 ** 3).toFixed(2)} GiB alarm`,
+        });
       }
-      for (const one of answer.killed) {
-        host.alert({ level: 'error', text: memoryKillAlertText(one), ref: `${DRIFT_REF}memory:${one.name}` });
-      }
+      for (const [ref, one] of nextAlerts) if (!memoryAlerts.has(ref)) host.alert(one);
+      for (const ref of memoryAlerts.keys()) if (!nextAlerts.has(ref)) host.clearAlert(ref);
+      memoryAlerts.clear();
+      for (const [ref, one] of nextAlerts) memoryAlerts.set(ref, one);
       // Publish when a service's condition appears or ends, not on every sample: the numbers travel with the
       // snapshot, but a live episode is one condition until it is measured away.
       const next = new Map(answer.active.map((one) => [one.name, one]));

@@ -436,3 +436,27 @@ describe('who and drift', () => {
     expect(OPERATIONS.map((one) => one.id)).toEqual(['put', 'remove', 'start', 'stop', 'restart', 'accept']);
   });
 });
+
+/*
+ * #39617: the memory alert has to reach the snapshot, not just the host's alert list — a per-row reader (the steward)
+ * never sees a machine-level alert. Caught by the live proof: the row carried its episode but `alerts: []`.
+ */
+describe('the memory episode at the snapshot (#39617)', () => {
+  it('puts the alarm alert on the service row, beside the measured episode, with the declared owner', async () => {
+    writeFileSync(join(dir, 'local.yaml'), 'processes:\n  backup:\n    command: sleep 60\n    x-hh-memory: {alarm: 64M, kill: 512M}\n    x-hh-owner: "@dev/10"\n');
+    pcProcesses = [{ name: 'backup', status: 'Running', mem: 300 * 1024 ** 2, pid: 41 }];
+    const made = host();
+    apply(made.served, options());
+    try {
+      const row = () => made.snapshot().rows.find((one) => one.name === 'backup');
+      await until(() => row()?.memory?.condition === 'alarm');
+      expect(row()).toMatchObject({ record: { owner: '@dev/10' }, memory: { condition: 'alarm', limitBytes: 64 * 1024 ** 2 } });
+      expect(row()!.alerts.map((one) => one.ref)).toContain('services-drift:memory:backup');
+      // The machine list carries no per-service alert.
+      expect(made.snapshot().alerts.map((one) => one.ref)).not.toContain('services-drift:memory:backup');
+      expect(made.alerts.map((one) => one.ref)).toContain('services-drift:memory:backup');
+    } finally {
+      await made.close();
+    }
+  });
+});
