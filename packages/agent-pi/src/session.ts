@@ -27,8 +27,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import {
   bag, createClientCalls, createMcpHttpClient, ensureWorkspacelessScratchDir, highteaTools, idFor,
-  managedTurnOf, mcpServerCustomization, mergeLogicalTurnUsage, offeredServers, partsOf, protectedResource,
-  reason, secretRef, statusOf, titleFrom, uriOf,
+  looksLikeCredentialHeader, managedTurnOf, mcpServerCustomization, mergeLogicalTurnUsage, offeredServers,
+  partsOf, protectedResource, reason, secretRef, statusOf, titleFrom, uriOf,
 } from '@ahpd/sdk';
 import type {
   Bag, BoundTool, Chosen, CommandTerminal, HttpMcpServer, McpHttpClient, MessageAttachment, MessageFrom,
@@ -296,7 +296,7 @@ export function piSession(
         }
         out[header] = value;
         // Also redact secret-bearing static headers already resolved upstream (e.g. rootServersFor).
-        if (/authorization|token|secret|key|cookie/iu.test(header) && value !== '') secrets.push(value);
+        if (looksLikeCredentialHeader(header) && value !== '') secrets.push(value);
       }
       else {
         if (options.secret === undefined) {

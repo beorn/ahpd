@@ -127,7 +127,7 @@ export type { FilePoliciesOptions } from './access/policies.js';
 export { checkMeta, META_LIMIT, parseMeta } from './access/meta.js';
 export { bag, currentOwner, isRecord, ownerFilter, ownerOf, ownerOfPrincipal, reason, str, strings } from './utils/values.js';
 export { absentResource, asFile, bodyText, isRecordPath, isRecordSlug, memoryRecords, putRecord, RECORD_PATH, RECORD_SLUG, removeRecord, splitResource } from './resources/records.js';
-export { secretRef, fromEnvRef, looksLikeCredentialName, scopeOf, readSecret, readSecrets } from './access/vault.js';
+export { secretRef, fromEnvRef, looksLikeCredentialHeader, looksLikeCredentialName, scopeOf, readSecret, readSecrets } from './access/vault.js';
 export type { SecretScope } from './access/vault.js';
 export { decide, keyRowOf } from './access/decide.js';
 export type { Asked, Decision } from './access/decide.js';

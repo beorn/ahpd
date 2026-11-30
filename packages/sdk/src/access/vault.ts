@@ -89,6 +89,19 @@ const PROVIDER_NAMESPACE = /^(ANTHROPIC|OPENAI|AZURE_OPENAI|GEMINI|GOOGLE_API|GC
 export const looksLikeCredentialName = (name: string): boolean =>
   CREDENTIAL_LAST_WORD.test(name) || PROVIDER_NAMESPACE.test(name);
 
+/** HTTP header names that carry credentials beyond env-var naming (`authorization`, `proxy-authorization`, `cookie`). */
+const CREDENTIAL_HEADER = /^(?:proxy-)?authorization$|^cookie$/i;
+
+/**
+ * Whether an HTTP header name says it carries a credential (#39634).
+ *
+ * Lives beside `looksLikeCredentialName` so there is one home for credential-name
+ * detection: HTTP headers use hyphens (`x-api-key`) and include `authorization` /
+ * `cookie` alongside the env-var patterns `looksLikeCredentialName` already owns.
+ */
+export const looksLikeCredentialHeader = (name: string): boolean =>
+  CREDENTIAL_HEADER.test(name) || looksLikeCredentialName(name.replaceAll('-', '_'));
+
 /**
  * The variable this value reads from the daemon's environment, or `undefined`
  * when it reads none.
