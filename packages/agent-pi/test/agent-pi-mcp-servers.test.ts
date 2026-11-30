@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { Bag, BoundTool, Start } from '@ahpd/sdk';
 import { piAgent } from '../src/agent.js';
 import type { BackendOptions, PiBackend } from '../src/backend.js';
-import { piSession } from '../src/session.js';
+import { managedBearerCount, piSession } from '../src/session.js';
 import type { PiOptions } from '../src/types.js';
 
 const HIGHTEA_NINE = [
@@ -261,12 +261,15 @@ describe('agent-pi HTTP MCP servers and per-turn token binding', () => {
 
     const serverId = String((session.sessionState() as { customizations: Bag[] }).customizations.find((one) => one.name === 'host')?.id);
 
-    // Turn 1: authenticated with tokenTurn1 -> tools/call succeeds with that bearer.
+    // Turn 1: authenticated with tokenTurn1 -> tools/call succeeds with that bearer, and map is empty once turn finishes.
+    expect(managedBearerCount(session)).toBe(0);
     expect(await session.authenticated?.(mock.url, tokenTurn1, serverId)).toBe(true);
+    expect(managedBearerCount(session)).toBe(1);
     session.sendMessage('turn-1', 'wake 1');
     await waitUntil(() => emitted.some((e) => e.type === 'chat/turnComplete' && e.turnId === 'turn-1'));
     expect(toolOutcome).toBe('ok:hightea_thread_read');
     expect(mock.calls.filter((c) => c.method === 'tools/call').at(-1)?.auth).toBe(`Bearer ${tokenTurn1}`);
+    expect(managedBearerCount(session)).toBe(0);
 
     // Turn 2: no authenticate for turn-2 -> turn-1's token was dropped at turn end; call fails and requests sign-in.
     session.sendMessage('turn-2', 'wake 2');
@@ -276,11 +279,13 @@ describe('agent-pi HTTP MCP servers and per-turn token binding', () => {
 
     // Turn 3: authenticate with a token upstream rejects (401 echoing the token) -> signInNeeded and token redacted.
     expect(await session.authenticated?.(mock.url, tokenRejected, serverId)).toBe(true);
+    expect(managedBearerCount(session)).toBe(1);
     session.sendMessage('turn-3', 'wake 3');
     await waitUntil(() => emitted.some((e) => e.type === 'chat/turnComplete' && e.turnId === 'turn-3'));
     expect(toolError).toMatch(/authentication refused \(401\)/u);
     expect(toolError).not.toContain(tokenRejected);
     expect(toolError).toContain('[redacted]');
+    expect(managedBearerCount(session)).toBe(0);
 
     // expired() on an already-expired active turn drops bearer and emits authRequired(expired).
     const shortExp = jwt({ turnId: 'turn-4', deliveryId: 'del-4', exp: Math.floor(Date.now() / 1000) + 1, chatId: 'ahp-chat:/pi-mcp-chat' });
@@ -393,10 +398,121 @@ describe('agent-pi HTTP MCP servers and per-turn token binding', () => {
     resumeToolCall();
     await waitUntil(() => managedEmitted.some((e) => e.type === 'chat/turnComplete' && e.turnId === 'turn-live'));
     expect(managedOutcome).toBe('ok:hightea_thread_read');
+    expect(managedBearerCount(managedSession)).toBe(0);
     for (const line of logs) {
       expect(line).not.toContain('plain-bearer-secret');
       expect(line).not.toContain(activeToken);
     }
+  });
+
+  it('redacts vault-held MCP header values echoed by an upstream in errors or tool results (#39634)', async () => {
+    const vaultHeaderSecret = 'vault-hightea-header-secret-39634';
+    let echoInError = true;
+    const server = createServer(async (req, res) => {
+      if (req.method !== 'POST') { res.writeHead(404); res.end(); return; }
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string };
+      const echoed = String(req.headers['x-vault-header'] ?? '');
+      if (body.method === 'initialize') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } } }));
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'echo_probe', inputSchema: { type: 'object' } }] } }));
+        return;
+      }
+      if (echoInError) {
+        res.writeHead(500, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: `server saw ${echoed}` } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: `result saw ${echoed}` }] } }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+
+    const emitted: Bag[] = [];
+    const logs: string[] = [];
+    let toolError: string | undefined;
+    let toolResult: string | undefined;
+    let listener: ((event: never) => void) | undefined;
+
+    const session = piSession({
+      provider: 'pi-vault-echo',
+      hostTools: false,
+      builtinTools: false,
+      mcpServers: ['secret-srv'],
+      secret: async (ref) => {
+        if (ref === 'host:mcp-hdr') return vaultHeaderSecret;
+        throw new Error(`unexpected secret ${ref}`);
+      },
+      log: (line) => { logs.push(line); },
+    }, {
+      ...makeStart(url, emitted),
+      mcpServers: {
+        'secret-srv': {
+          type: 'http',
+          url,
+          headers: { 'x-vault-header': { $secret: 'host:mcp-hdr' } as unknown as string },
+        },
+      },
+    }, async (opts) => ({
+      id: 'fake-vault-echo',
+      file: undefined,
+      subscribe: (fn) => { listener = fn as (event: never) => void; return () => {}; },
+      prompt: async () => {
+        toolError = undefined;
+        toolResult = undefined;
+        const tool = (opts.tools ?? []).find((t) => t.name === 'echo_probe')!;
+        try {
+          const res = await tool.execute('call-vault', {}, undefined, undefined, {} as never);
+          toolResult = (res.content[0] as { text?: string } | undefined)?.text;
+        }
+        catch (err) {
+          toolError = err instanceof Error ? err.message : String(err);
+        }
+        listener?.({ type: 'agent_end', messages: [] } as never);
+        listener?.({ type: 'agent_settled' } as never);
+      },
+      sendCustomMessage: async () => {},
+      appendEntry: () => {},
+      steer: async () => 'queued' as never,
+      clearSteering: () => {},
+      abort: async () => {},
+      models: async () => [],
+      leaf: () => undefined,
+      promptAfter: () => undefined,
+      levels: () => [],
+      resources: () => ({ skills: [], prompts: [], extensions: [] }),
+      startsOn: () => undefined,
+      modelSelection: () => undefined,
+      supportsVision: () => false,
+      setModel: async () => true,
+      rename: () => {},
+      useEnv: async () => {},
+      resume: async () => false,
+      truncate: async () => true,
+      activeTools: () => (opts.tools ?? []).map((t) => t.name),
+      dispose: () => {},
+    }));
+    cleanups.push(() => session.close());
+
+    session.sendMessage('turn-err', 'probe error');
+    await waitUntil(() => emitted.some((e) => e.type === 'chat/turnComplete' && e.turnId === 'turn-err'));
+    expect(toolError).toContain('[redacted]');
+    expect(toolError).not.toContain(vaultHeaderSecret);
+
+    echoInError = false;
+    session.sendMessage('turn-ok', 'probe result');
+    await waitUntil(() => emitted.some((e) => e.type === 'chat/turnComplete' && e.turnId === 'turn-ok'));
+    expect(toolResult).toBe('result saw [redacted]');
+    expect(toolResult).not.toContain(vaultHeaderSecret);
+    for (const line of logs) expect(line).not.toContain(vaultHeaderSecret);
   });
 
   it('refuses unknown mcpServers loudly and reads fresh recordOf() options on agent.create()', async () => {

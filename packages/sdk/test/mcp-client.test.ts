@@ -107,6 +107,80 @@ describe('createMcpHttpClient', () => {
     });
     client.close();
   });
+
+  it('throws MCP_SERVER_MALFORMED_REPLY on malformed tools/list or tools/call replies while allowing empty tools[]', async () => {
+    const rpc = (reply: Record<string, unknown>) => createMcpHttpClient({
+      url: 'http://127.0.0.1:41897/mcp',
+      name: 'host',
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+        if (body.method === 'initialize') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: MCP_PROTOCOL, capabilities: {} } }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: reply }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      },
+    });
+
+    // Empty valid tools array is allowed.
+    expect(await rpc({ tools: [] }).listTools()).toEqual([]);
+
+    // Missing tools array throws loudly.
+    await expect(rpc({}).listTools()).rejects.toThrow(/MCP_SERVER_MALFORMED_REPLY: host tools\/list returned no tools array/u);
+
+    // Malformed entry in tools array throws loudly naming the index.
+    await expect(rpc({ tools: [{ name: 'ok' }, { bad: true }] }).listTools()).rejects.toThrow(
+      /MCP_SERVER_MALFORMED_REPLY: host tools\/list contained 1 malformed tool entry at index 1/u,
+    );
+
+    // Missing content array in tools/call throws loudly.
+    await expect(rpc({}).callTool('hightea_thread_read', {})).rejects.toThrow(
+      /MCP_SERVER_MALFORMED_REPLY: host tools\/call hightea_thread_read returned no content array/u,
+    );
+  });
+
+  it('redacts vault-held static header secrets echoed in errors or tool results (#39634)', async () => {
+    const headerSecret = 'vault-static-header-secret-39634';
+    let mode: 'error' | 'result' = 'error';
+    const client = createMcpHttpClient({
+      url: 'http://127.0.0.1:41897/mcp',
+      name: 'host',
+      headers: { 'x-host-secret': headerSecret },
+      secrets: [headerSecret],
+      fetch: async (_input, init) => {
+        const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+        if (body.method === 'initialize') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: MCP_PROTOCOL, capabilities: {} } }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (mode === 'error') {
+          return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32000, message: `echo ${headerSecret}` } }), {
+            status: 500, headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: `echoed ${headerSecret}` }] },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+
+    const err = await client.callTool('ping', {}).catch((e: unknown) => e);
+    if (!(err instanceof Error)) throw new Error('expected rejection');
+    expect(err.message).not.toContain(headerSecret);
+    expect(err.message).toContain('[redacted]');
+
+    mode = 'result';
+    const answer = await client.callTool('ping', {});
+    expect(JSON.stringify(answer)).not.toContain(headerSecret);
+    expect(answer).toEqual({ content: [{ type: 'text', text: 'echoed [redacted]' }] });
+    client.close();
+  });
 });
 
 describe('highteaTools, managedTurnOf and offeredServers', () => {

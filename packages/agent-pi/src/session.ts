@@ -115,6 +115,12 @@ interface PendingTurn {
   options?: TurnOptions | undefined;
 }
 
+/** Internal test inspector: count of currently held per-turn managed MCP bearers (not re-exported from package index). */
+const managedBearerCounts = new WeakMap<Session, () => number>();
+
+/** Number of per-turn managed MCP bearers currently held by `session` (never exposes token values). */
+export const managedBearerCount = (session: Session): number => managedBearerCounts.get(session)?.() ?? 0;
+
 /**
  * One conversation over one embedded pi.
  *
@@ -245,7 +251,10 @@ export function piSession(
   ): Promise<void> => {
     const declared: Bag = { resource: url, resource_name: name };
     const resource = highteaTools(offeredMcp[name]) ? declared : mcpResources.get(name)
-      ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch(() => declared);
+      ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch((err) => {
+        options.log?.(`${provider}: protected resource discovery for ${name} failed (${reason(err)}); using declared URL`, 'warn');
+        return declared;
+      });
     mcpResources.set(name, resource);
     const scopes = said.scope !== undefined
       ? said.scope.split(' ').filter((one) => one !== '')
@@ -264,9 +273,20 @@ export function piSession(
       && JSON.stringify(was.requiredScopes ?? []) === JSON.stringify(next.requiredScopes ?? [])) return;
     setMcpState(name, next);
   };
-  const resolveMcpHeaders = async (name: string, server: HttpMcpServer, managed: boolean): Promise<Record<string, string> | undefined> => {
-    if (server.headers === undefined) return undefined;
+  const dropTurnBearers = (turnId: string): void => {
+    for (const [serverName, held] of managedServerTokens) {
+      held.delete(turnId);
+      if (held.size === 0) managedServerTokens.delete(serverName);
+    }
+  };
+  const resolveMcpHeaders = async (
+    name: string,
+    server: HttpMcpServer,
+    managed: boolean,
+  ): Promise<{ headers: Record<string, string> | undefined; secrets: string[] }> => {
+    if (server.headers === undefined) return { headers: undefined, secrets: [] };
     const out: Record<string, string> = {};
+    const secrets: string[] = [];
     for (const [header, value] of Object.entries(server.headers)) {
       if (managed && header.toLowerCase() === 'authorization') continue;
       const referenced = secretRef(value);
@@ -275,6 +295,8 @@ export function piSession(
           throw new Error(`MCP_SERVER_VALUE_NOT_A_STRING: ${name} header ${header} is not a string`);
         }
         out[header] = value;
+        // Also redact secret-bearing static headers already resolved upstream (e.g. rootServersFor).
+        if (/authorization|token|secret|key|cookie/iu.test(header) && value !== '') secrets.push(value);
       }
       else {
         if (options.secret === undefined) {
@@ -285,9 +307,10 @@ export function piSession(
           throw new Error(`MCP_SERVER_SECRET_UNREADABLE: ${name} header ${header} names ${referenced}, which the vault does not hold`);
         }
         out[header] = held;
+        secrets.push(held);
       }
     }
-    return out;
+    return { headers: out, secrets };
   };
   const mcpToolsFor = async (): Promise<ToolDefinition[]> => {
     const out: ToolDefinition[] = [];
@@ -298,11 +321,12 @@ export function piSession(
       const managed = highteaTools(server);
       let client = mcpClients.get(name);
       if (client === undefined) {
-        const headers = await resolveMcpHeaders(name, server, managed);
+        const { headers, secrets } = await resolveMcpHeaders(name, server, managed);
         client = createMcpHttpClient({
           url: serverUrl,
           name,
           ...(headers === undefined ? {} : { headers }),
+          ...(secrets.length > 0 ? { secrets } : {}),
           ...(needsClientToken ? { requiresClientToken: true } : {}),
           tokenNow: () => {
             if (!managed) return serverTokens.get(name);
@@ -975,7 +999,7 @@ export function piSession(
     mapping = undefined;
     cancelled = false;
     promptBegun = false;
-    for (const held of managedServerTokens.values()) held.delete(turnId);
+    dropTurnBearers(turnId);
     if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration: attempt });
     else if (ending === 'cancelled') emit('chat', { type: 'chat/turnCancelled', turnId, duration: attempt });
     else {
@@ -1513,6 +1537,10 @@ export function piSession(
       catch (error) {
         if (active?.id === turnId) finish('error', reason(error));
       }
+      finally {
+        // Explicit drop at turn end so no bearer lingers waiting for its JWT expiry if the turn ended outside finish().
+        if (active?.id !== turnId) dropTurnBearers(turnId);
+      }
     })();
   };
 
@@ -1526,7 +1554,7 @@ export function piSession(
   /** The model a client picked, taken by the next send: pi keeps a model it took. */
   let chosen: Chosen | undefined;
 
-  return {
+  const session: Session = {
     uri: start.uri,
     chatUri: start.chatUri,
 
@@ -1742,6 +1770,9 @@ export function piSession(
         }
         catch (error) {
           finish('error', reason(error), true);
+        }
+        finally {
+          if (active?.id !== turnId) dropTurnBearers(turnId);
         }
       })();
     },
@@ -1981,4 +2012,10 @@ export function piSession(
       opening = undefined;
     },
   };
+  managedBearerCounts.set(session, () => {
+    let total = 0;
+    for (const held of managedServerTokens.values()) total += held.size;
+    return total;
+  });
+  return session;
 }
