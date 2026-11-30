@@ -6,7 +6,7 @@ import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolveConfig, type ResolvedConfig } from '@cofold/config';
-import { isManagedDomainBoundaryRule, isShellName, issuerKind, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv } from '@ahpd/sdk';
+import { isManagedDomainBoundaryRule, isShellName, issuerKind, looksLikeCredentialName, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv } from '@ahpd/sdk';
 import type { ProxySetting } from './proxy/providers.js';
 
 /**
@@ -739,12 +739,6 @@ export const childEnvPassOf = (text: string | undefined): string[] => {
   return out;
 };
 
-/** A name whose last word is a credential's, whatever a deployment meant by it. */
-const CREDENTIAL_LAST_WORD = /(^|_)(API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS)$/i;
-
-/** A name in a provider's own namespace, where a key is what the name holds. */
-const PROVIDER_NAMESPACE = /^(ANTHROPIC|OPENAI|AZURE_OPENAI|GEMINI|GOOGLE_API|GCP|AWS_SECRET|AWS_SESSION|HUGGINGFACE|HF|GROQ|MISTRAL|COHERE|REPLICATE|TOGETHER|FIREWORKS|DEEPSEEK|XAI|OPENROUTER|PERPLEXITY|LUNAROUTE|LLM)_/i;
-
 /**
  * What is wrong with a child-environment pass list, one line each, or nothing.
  *
@@ -763,7 +757,7 @@ export const childEnvPassProblems = (list: readonly string[]): string[] => {
       problems.push(`${CHILD_ENV_PASS_VARIABLE}: ${entry} is not a variable name or a name prefix ending in *`);
       continue;
     }
-    if (CREDENTIAL_LAST_WORD.test(name) || PROVIDER_NAMESPACE.test(name)) {
+    if (looksLikeCredentialName(name)) {
       problems.push(`@gate/child-env-pass-credential: ${CHILD_ENV_PASS_VARIABLE}: ${entry} looks like a credential, and a credential travels through a vault entry or a record's own reference, never by inheritance`);
     }
   }

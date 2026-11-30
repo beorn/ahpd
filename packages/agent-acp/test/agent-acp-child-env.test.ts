@@ -50,6 +50,17 @@ it('names what it held back, and never prints the value it held back', () => {
   expect(withheld.join(' ')).not.toContain('sk-ant-test-provider-key');
 });
 
+it('names a credential a prefix selected but the spawn skipped, without its value', () => {
+  // What the host hands a spawn after a `HAB_*` entry skipped the token
+  // (#39633): the pointer is there, the credential is not, and the withheld
+  // line is what tells a person which name to look at.
+  const parent = { PATH: '/usr/bin', HAB_CLI_BIN: '/hh/dev/bin/hab', HAB_GH_TOKEN: 'ghp-secret-value' };
+  const env = childEnvironment(parent, { HAB_CLI_BIN: '/hh/dev/bin/hab' });
+  const withheld = withheldNames(parent, env);
+  expect(withheld).toEqual(['HAB_GH_TOKEN']);
+  expect(withheld.join(' ')).not.toContain('ghp-secret-value');
+});
+
 it('says the withheld names once for a server, so a program that stopped finding one is read, not guessed at', async () => {
   process.env.HH_39633_POINTER_DROPPED = 'withheld-secret-value';
   const lines: string[] = [];

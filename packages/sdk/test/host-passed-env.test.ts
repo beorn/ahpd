@@ -43,3 +43,21 @@ it('leaves a listed name absent where this host does not hold it', () => {
   const env = passedEnvironment(['NIX_PROFILES'], host);
   expect(env).toEqual({});
 });
+
+/*
+ * The check that matters is at the crossing, not at the entry: a prefix
+ * selects names a deployment never wrote down, and one of them can be a
+ * credential (#39633, @cto re-read of bcdbf7af3).
+ */
+
+it('skips a credential a prefix selected, and hands the rest of the family', () => {
+  const env = passedEnvironment(['HAB_*'], { HAB_CLI_BIN: '/hh/dev/bin/hab', HAB_X: '1', HAB_GH_TOKEN: 'ghp-secret-value' });
+  expect(env).toEqual({ HAB_CLI_BIN: '/hh/dev/bin/hab', HAB_X: '1' });
+  expect(Object.values(env)).not.toContain('ghp-secret-value');
+});
+
+it('skips a provider key a short prefix selected', () => {
+  const env = passedEnvironment(['A*'], { APPDATA: '/appdata', ANTHROPIC_API_KEY: 'sk-ant-secret-value' });
+  expect(env).toEqual({ APPDATA: '/appdata' });
+  expect(env).not.toHaveProperty('ANTHROPIC_API_KEY');
+});

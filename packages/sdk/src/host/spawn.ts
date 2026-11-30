@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import type { ChatAction, ChatState } from '@microsoft/agent-host-protocol';
 import { CommandAutoApprover, DEFAULT_TERMINAL_AUTO_APPROVE_RULES, splitCommand } from '../access/commandautoapprover.js';
+import { looksLikeCredentialName } from '../access/vault.js';
 import type { CommandSplit, CommandSplitter, SensitiveEditLocation, TerminalAutoApprovePatterns, TerminalAutoApproveRules } from '../access/commandautoapprover.js';
 import { RpcError, INTERNAL_ERROR } from '../rpc.js';
 import { bag, isRecord, reason } from '../utils/values.js';
@@ -180,7 +181,16 @@ export const passedEnvironment = (
   for (const [name, value] of Object.entries(parent)) {
     if (value === undefined) continue;
     const selected = list.some((entry) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry));
-    if (selected) env[name] = value;
+    if (!selected) continue;
+    /*
+     * A prefix selects the names it matches, and a name it matches can be a
+     * credential: `HAB_*` reaches `HAB_GH_TOKEN` and `A*` reaches
+     * `ANTHROPIC_API_KEY`. The check is here, where the value crosses, and not
+     * only on the entries, so a name a deployment never meant to hand over is
+     * skipped and then named by the withheld log (#39633).
+     */
+    if (looksLikeCredentialName(name)) continue;
+    env[name] = value;
   }
   return env;
 };
