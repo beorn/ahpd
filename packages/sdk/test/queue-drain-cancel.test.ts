@@ -101,13 +101,20 @@ it('refuses unclassified queued work on an older nested hub connection', async (
 
 it('reports an invalid standing reply by name and waits for a valid admission', async () => {
   let attempts = 0;
-  const hub = {
+  const hub: Connection = {
     root: true,
     clientId: 'ahpd-nested-fixture',
+    connectedAt: 0,
+    activeSubscriptions: new Set(),
+    tokens: new Map(),
     peer: {
       request: async () => ++attempts === 1 ? { admit: false, reason: 'unexpected' } : { admit: true },
+      send: () => {},
+      notify: () => {},
+      answered: () => {},
+      close: () => {},
     },
-  } as Connection;
+  };
   rememberStandingCapability(hub, { [STANDING_CHECK]: true });
   const reports: StandingFailure[] = [];
 
