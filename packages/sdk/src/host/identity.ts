@@ -13,7 +13,8 @@
  * is a fault said now, never a silent admit. A verdict that is not `verified` is a
  * named refusal at the call, with the reason kept for the host's log.
  */
-import { isAbsolute } from 'node:path';
+import { statSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** The one interface number a verifier module declares. */
@@ -54,7 +55,17 @@ export type IdentityRefusalCode =
   | 'IDENTITY_UNVERIFIED'
   | 'IDENTITY_UNREADABLE'
   | 'IDENTITY_CONTRADICTED'
-  | 'IDENTITY_UNDECIDED';
+  | 'IDENTITY_UNDECIDED'
+  | 'IDENTITY_VERIFIER_FAULT';
+
+/** The gate each refusal answers with, so a log line names the rule that refused it (@cto e0b56247 condition 4). */
+export const IDENTITY_GATES: Readonly<Record<IdentityRefusalCode, string>> = {
+  IDENTITY_UNVERIFIED: '@gate/identity-token-absent',
+  IDENTITY_UNREADABLE: '@gate/identity-token-unreadable',
+  IDENTITY_CONTRADICTED: '@gate/identity-token-contradicted',
+  IDENTITY_UNDECIDED: '@gate/identity-undecided',
+  IDENTITY_VERIFIER_FAULT: '@gate/identity-verifier-fault',
+};
 
 export function identityRefusal(verdict: IdentityVerdict): IdentityRefusalCode | undefined {
   switch (verdict.result) {
@@ -69,6 +80,30 @@ export function identityRefusal(verdict: IdentityVerdict): IdentityRefusalCode |
     case 'undecided':
       return 'IDENTITY_UNDECIDED';
   }
+}
+
+/** What one presented token is, or why it is refused: never an admit on anything but `verified`. */
+export type IdentityAnswer =
+  | { readonly ok: true; readonly verdict: Extract<IdentityVerdict, { result: 'verified' }> }
+  | { readonly ok: false; readonly code: IdentityRefusalCode; readonly gate: string; readonly reason: string };
+
+/**
+ * Ask the verifier about one token and answer with a verdict or a named refusal.
+ *
+ * A verifier that throws is a refusal, never an admit: the reason is kept for the host's log and the code is
+ * `IDENTITY_VERIFIER_FAULT` with its own gate, so a broken verifier is told apart from a token that failed a check.
+ */
+export async function identify(verifier: IdentityVerifier, token: string): Promise<IdentityAnswer> {
+  let verdict: IdentityVerdict;
+  try {
+    verdict = await verifier.verifyIdentity(token);
+  } catch (error) {
+    const code: IdentityRefusalCode = 'IDENTITY_VERIFIER_FAULT';
+    return { ok: false, code, gate: IDENTITY_GATES[code], reason: error instanceof Error ? error.message : String(error) };
+  }
+  if (verdict.result === 'verified') return { ok: true, verdict };
+  const code = identityRefusal(verdict) as IdentityRefusalCode;
+  return { ok: false, code, gate: IDENTITY_GATES[code], reason: 'reason' in verdict ? verdict.reason : verdict.result };
 }
 
 /** A verifier module this host cannot load: the path and the fault, in the host's own words. */
@@ -102,6 +137,7 @@ export async function loadIdentityVerifier(file: string): Promise<IdentityVerifi
   if (!isAbsolute(file)) {
     throw new IdentityVerifierFault(`identity verifier path ${file} is not absolute`);
   }
+  checkExecutableByHost(file);
   let loaded: unknown;
   try {
     loaded = await import(pathToFileURL(file).href);
@@ -111,4 +147,35 @@ export async function loadIdentityVerifier(file: string): Promise<IdentityVerifi
     );
   }
   return checkIdentityVerifier(loaded, file);
+}
+
+/**
+ * @cto e0b56247 condition 1: the module is code this host runs, so neither it nor its directory may be group- or
+ * world-writable, and both must belong to the user the host runs as. The refusal names the path and its mode.
+ */
+function checkExecutableByHost(file: string): void {
+  for (const path of [dirname(file), file]) {
+    let mode: number;
+    let uid: number;
+    try {
+      const stat = statSync(path);
+      mode = stat.mode;
+      uid = stat.uid;
+    } catch (error) {
+      throw new IdentityVerifierFault(
+        `identity verifier ${path} cannot be inspected: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const writable = mode & 0o022;
+    if (writable !== 0) {
+      throw new IdentityVerifierFault(
+        `identity verifier ${path} is writable by others (mode ${(mode & 0o7777).toString(8).padStart(4, '0')}); ` +
+          'this host runs it, so only its owner may write it',
+      );
+    }
+    const mine = typeof process.getuid === 'function' ? process.getuid() : undefined;
+    if (mine !== undefined && uid !== mine) {
+      throw new IdentityVerifierFault(`identity verifier ${path} is owned by uid ${String(uid)}, and this host runs as ${String(mine)}`);
+    }
+  }
 }
