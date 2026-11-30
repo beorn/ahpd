@@ -1,9 +1,9 @@
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createHost } from '../src/host.js';
-import { fileResources } from '../src/resources/resources.js';
+import { fileResources, uriOf } from '../src/resources/resources.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { ResourceProvider } from '../src/types/resources.js';
 import type { Peer } from '../src/types/rpc.js';
@@ -41,10 +41,10 @@ const computer = (): ResourceProvider => ({
   }),
 });
 
-const host = (providers: Record<string, ResourceProvider> = { computer: computer() }) => createHost({
+const host = (providers: Record<string, ResourceProvider> = { computer: computer() }, resources = fileResources()) => createHost({
   path: root,
   agents: [echo({ path: root, pace: 0 })],
-  resources: fileResources(),
+  resources,
   resourceProviders: providers,
 });
 
@@ -70,6 +70,56 @@ it('reads a file while a provider is registered, and reaches the provider by sch
   expect(await client.handle({
     method: 'resourceResolve', params: { channel: 'ahp-root://', uri: 'computer://local/status' },
   })).toMatchObject({ uri: 'computer://local/status', type: 'file' });
+});
+
+it('refuses to create a store with a missing declared root', () => {
+  expect(() => fileResources({ roots: [join(root, 'missing')] })).toThrow('@gate/ahpd-file-root');
+});
+
+it('keeps the unrestricted SDK default and denies the same file for an empty grant', async () => {
+  const path = join(root, 'fixture.txt');
+  writeFileSync(path, 'fixture');
+
+  await expect(fileResources({ roots: undefined }).read(uriOf(path))).resolves.toMatchObject({ data: 'fixture' });
+  await expect(fileResources({ roots: [] }).read(uriOf(path))).rejects.toThrow('@gate/ahpd-file-root: read');
+});
+
+it('checks canonical targets and both operands of file transfers against declared folders', async () => {
+  const granted = join(root, 'granted');
+  const other = join(root, 'granted-sibling');
+  mkdirSync(granted);
+  mkdirSync(other);
+  symlinkSync(other, join(granted, 'link'), 'junction');
+  const allowed = uriOf(join(granted, 'file.txt'));
+  const denied = uriOf(join(other, 'file.txt'));
+  writeFileSync(join(granted, 'file.txt'), 'allowed fixture');
+  writeFileSync(join(other, 'file.txt'), 'other fixture');
+  const store = fileResources({ roots: [granted] });
+
+  await expect(store.read(allowed)).resolves.toMatchObject({ data: 'allowed fixture' });
+  await expect(store.read(`${uriOf(granted)}/../granted-sibling/file.txt`)).rejects.toThrow('@gate/ahpd-file-root: read');
+  await expect(store.read(uriOf(join(granted, 'link', 'file.txt')))).rejects.toThrow('@gate/ahpd-file-root: read');
+  await expect(store.list(uriOf(other))).rejects.toThrow('@gate/ahpd-file-root: list');
+  await expect(store.resolve(uriOf(join(granted, 'link')), false)).rejects.toThrow('@gate/ahpd-file-root: resolve');
+  await expect(store.move!(denied, allowed)).rejects.toThrow('@gate/ahpd-file-root: move');
+  await expect(store.copy!(allowed, uriOf(join(granted, 'link', 'new.txt')))).rejects.toThrow('@gate/ahpd-file-root: copy');
+  expect(existsSync(join(other, 'new.txt'))).toBe(false);
+
+  const created = uriOf(join(granted, 'new', 'deeper'));
+  await store.mkdir!(created);
+  const destination = uriOf(join(granted, 'new', 'deeper', 'file.txt'));
+  await store.copy!(allowed, destination);
+  await expect(store.read(destination)).resolves.toMatchObject({ data: 'allowed fixture' });
+});
+
+it('reports a declared-root refusal when the host checks a file watch', async () => {
+  const granted = join(root, 'granted');
+  mkdirSync(granted);
+  const client = await open(host(undefined, fileResources({ roots: [granted] })));
+
+  await expect(client.handle({
+    method: 'createResourceWatch', params: { channel: 'ahp-root://', uri: uriOf(root) },
+  })).rejects.toMatchObject({ code: -32009, message: expect.stringContaining('@gate/ahpd-file-root: watch') });
 });
 
 /*

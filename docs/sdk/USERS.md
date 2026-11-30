@@ -16,16 +16,14 @@ What the connection token, a person's own token, `authenticate` and the deployme
    This is the default and it is unchanged. A plugin's own connection is still
    held to a list: the `grants` its entry names, or else the `needs` its
    manifest declares.
-2. **Several people.** A deployment token for the door, when the port is not
-   loopback, and a token per person. A person's own token names them at the
+2. **Several people.** A deployment token for the door and a token per
+   person. A person's own token names them at the
    door, and a person whose record requires the issuer signs in with
    `authenticate` against that issuer instead.
-3. **No deployment token at all.** `--without-connection-token`, so a person's
-   own token is the only secret and who may reach the port is the network's
-   business. A token nobody recognises is then simply a socket that is nobody:
-   it is admitted, it may read root state, and every command behind the gate
-   answers `-32007`. `--host 0.0.0.0` with no token is this shape whether you
-   meant it or not.
+3. **User authentication without a shared token.** Configure a nonempty
+   `users` directory. A person's own token can name them at the door, and an
+   issuer can require a separate sign-in. Commands behind the identity gate
+   answer `-32007` until the caller signs in.
 
 ## Turning it on
 

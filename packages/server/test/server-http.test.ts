@@ -226,7 +226,7 @@ const status = (text: string): number => Number(/^HTTP\/1\.1 (\d+)/u.exec(text)?
 
 describe('a malformed request', () => {
   it('answers 400 with the API off, and the daemon keeps answering', async () => {
-    const one = await daemon({ plugins: [BACKEND] });
+    const one = await daemon({ plugins: [BACKEND] }, ['--without-connection-token']);
     const said = await raw(one.port, 'GET /api/status HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n');
     expect(said.startsWith('HTTP/1.1 400')).toBe(true);
     const after = await get(`http://127.0.0.1:${String(one.port)}/api/status`);
@@ -314,7 +314,7 @@ const guarded = async (): Promise<{ one: Daemon; member: string; admin: string; 
 
 describe('httpApi in the configuration', () => {
   it('answers /api with 404 when it is off', async () => {
-    const one = await daemon({ plugins: [BACKEND] });
+    const one = await daemon({ plugins: [BACKEND] }, ['--without-connection-token']);
     expect(one.apiPort).toBe(-1);
     const response = await get(`http://127.0.0.1:${String(one.port)}/api/status`);
     expect(response.status).toBe(404);
@@ -356,8 +356,13 @@ describe('httpApi in the configuration', () => {
   }, 20000);
 
   it('starts with a users directory and no deployment token', async () => {
+    const directory = fileUsers({ path: usersFile });
+    await directory.add('fixture-admin', ['admin']);
+    const credential = await directory.mint('fixture-admin');
     const one = await daemon({ httpApi: true,users: usersFile, plugins: [BACKEND] });
     expect(one.apiPort).toBe(one.port);
+    const response = await get(`http://127.0.0.1:${String(one.apiPort)}/api/user/list`, credential);
+    expect(response.status).toBe(200);
   }, 30000);
 });
 

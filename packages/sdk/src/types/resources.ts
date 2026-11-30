@@ -127,9 +127,8 @@ export interface Watcher {
  *
  * A port, for the same reason `DirectoryFacts` is one: reading a directory is
  * `node:fs` on one runtime and something else on another, and a host embedded
- * in an editor may already have the file open. The whole filesystem, as the
- * reference host serves it: the connection token is what decides who may
- * read, and the served directories are where the catalogue looks.
+ * in an editor may already have the file open. The daemon scopes this port
+ * to the declared session directories. SDK hosts choose their own store.
  *
  * A host given none serves no `resource*` command at all - `-32601`, the same
  * answer it gives for anything else it does not have - and completes no `@`.
@@ -164,11 +163,8 @@ export interface ResourceStore {
    * a read-only mount, a fixture - simply leaves them out and says so by
    * omission rather than by throwing on every call.
    *
-   * Nothing above these is gated: the write half is served to any connection,
-   * so what a store leaves out is the whole of its answer about writing, and a
-   * client the host will not write for is one the connection token never let
-   * in. What is left to each method is what the path means, which is a store's
-   * own business: a symlink, a directory, a parent that is not there.
+   * The store decides what the path means and whether its file grant covers
+   * the requested target.
    */
 
   /**

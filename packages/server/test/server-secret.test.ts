@@ -13,9 +13,11 @@
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as sdk from '@ahpd/sdk';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { optionsFrom, secret } from '../src/commands/options.js';
 import type { Options } from '../src/commands/options.js';
+import { runForeground } from '../src/commands/run.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 let root: string;
@@ -72,5 +74,40 @@ describe('a token outside 0-9, a-z, A-Z, _ and -', () => {
     const tokenFile = join(root, 'token');
     writeFileSync(tokenFile, 'open sesame!\n');
     expect(() => secret(options(tokenFile))).toThrow(`The connection token in '${tokenFile}' does not adhere to the characters 0-9, a-z, A-Z, _, or -.`);
+  });
+});
+
+describe('network startup policy', () => {
+  it('requires an authentication policy even on loopback', () => {
+    expect(() => secret(optionsFrom({ configFile }))).toThrow('@gate/ahpd-network-auth');
+  });
+
+  it('recognizes a users directory as the policy for a network listener', () => {
+    const users = join(root, 'users.json');
+    writeFileSync(users, JSON.stringify({ users: [{ id: 'local-user', roles: ['admin'] }] }));
+
+    expect(secret(optionsFrom({ configFile, users, host: '192.0.2.1' })).from).toBe('users: from --users');
+  });
+
+  it.each([
+    { case: 'missing', contents: undefined },
+    { case: 'empty', contents: '{"users": []}' },
+  ])('refuses a $case users directory before opening the network listener', async ({ contents }) => {
+    const users = join(root, 'users.json');
+    if (contents !== undefined) writeFileSync(users, contents);
+    const listener = vi.spyOn(sdk, 'listen').mockRejectedValue(new Error('Test listeners must remain closed'));
+    try {
+      await expect(runForeground(optionsFrom({ configFile, users }))).rejects.toThrow('@gate/ahpd-network-auth');
+      expect(listener).not.toHaveBeenCalled();
+    }
+    finally { listener.mockRestore(); }
+  });
+
+  it('still allows the explicit development mode', () => {
+    expect(secret(optionsFrom({ configFile, withoutConnectionToken: true })).token).toBeUndefined();
+  });
+
+  it('does not require network authentication for stdio', () => {
+    expect(secret(optionsFrom({ configFile, stdio: true })).token).toBeUndefined();
   });
 });

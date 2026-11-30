@@ -237,6 +237,7 @@ Upstream status is one of:
 - `153edb33c` · `tsconfig.base.json` loads only Node's global types (`types: ["node"]`, plus `es2024.promise`), so the build no longer depends on the folder above the checkout · #38280 · upstream ask not written (neither setting is upstream)
 
 ### Host: plugin grants reach every path
+- `4b6e73552`, `bace757a9` · the daemon grants file access only under canonical declared session folders and requires an explicit network authentication policy or development mode · #39775 · exported API: SDK `fileResources({ roots })` supports canonical folder grants, an empty list denies file operations, and omitted roots preserve unrestricted SDK behavior · upstream ask not written
 - `bdfc82e75` (merge; hh/integration `33683afcd`) · a manifest declares caller grants and its own grants, in two lists · #38459 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
 - `bdfc82e75` (merge; hh/integration `c64e54bfb`) · a served install grants only what its caller holds · #38618 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
 - `bdfc82e75` (merge; hh/integration `86b6953a3`) · plugin update reads the manifest of the version it lands · #38600 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
