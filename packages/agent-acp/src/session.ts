@@ -25,7 +25,7 @@
 
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
-import { ensureWorkspacelessScratchDir, idOf, isUUID, machineAsked, statusOf, uriOf } from '@ahpd/sdk';
+import { ensureWorkspacelessScratchDir, highteaTools, idOf, isUUID, machineAsked, managedTurnOf, statusOf, uriOf } from '@ahpd/sdk';
 import type { Bag, Chosen, Session, Start } from '@ahpd/sdk';
 import { childProcessOf } from './connection.js';
 import { bag, UNTITLED } from './session/common.js';
@@ -34,7 +34,7 @@ import { createConfig } from './session/config.js';
 import type { Choice } from './session/config.js';
 import type { SessionContext } from './session/context.js';
 import { createHandlers } from './session/handlers.js';
-import { createOpening, highteaTools, managedTurnOf, publishServers, serverNames, signInNeeded } from './session/opening.js';
+import { createOpening, publishServers, serverNames, signInNeeded } from './session/opening.js';
 import { createTurn } from './session/turn.js';
 import type { AcpOptions, AcpTurn, ConfirmationOption, PermissionAnswer, WatchedSession, WatchedTurn } from './types.js';
 

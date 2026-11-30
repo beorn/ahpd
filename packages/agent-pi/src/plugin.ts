@@ -84,7 +84,19 @@ export const optionsOf = (values: Record<string, unknown>): PiOptions => values 
 const NOT_A_RECORD = new Set(['provider', 'displayName', 'description', 'model']);
 
 /** The fields of a record that become an option a turn runs on. */
-const RECORD_FIELDS = ['projectTrust', 'sessionDir', 'hostTools', 'builtinTools', 'baseUrl', 'apiKey'] as const;
+const RECORD_FIELDS = ['projectTrust', 'sessionDir', 'hostTools', 'builtinTools', 'mcpServers', 'baseUrl', 'apiKey'] as const;
+
+/** Validate a record's `mcpServers` field as a list of non-empty server names. */
+const serverNamesOf = (record: string, value: unknown): string[] => {
+  if (!Array.isArray(value)) {
+    throw new Error(`${record}.mcpServers is not a list of names; a record's field is read as written`);
+  }
+  const bad = value.findIndex((one) => typeof one !== 'string' || one === '');
+  if (bad >= 0) {
+    throw new Error(`${record}.mcpServers[${bad}] is not a name; a record's list is read as written rather than shrunk`);
+  }
+  return value as string[];
+};
 
 /** A value read from somewhere else: `{ "$secret": "<name>" }` or `{ "fromEnv": "<VAR>" }`, as a Claude record's `env` takes one. */
 const REFERENCE = (keyword: '$secret' | 'fromEnv'): Record<string, unknown> => ({
@@ -130,6 +142,11 @@ const kindSchema = (): Record<string, unknown> => ({
     // the value is kept there and a record holds the reference to it.
     apiKey: { ...optionsSchema.properties.apiKey, secret: true },
     hostTools: { type: 'boolean', description: "Whether this agent's sessions are offered the host's own tools, over the plugin-wide setting." },
+    mcpServers: {
+      type: 'array',
+      items: { type: 'string' },
+      description: "The MCP servers this record is offered, by their names in the host's mcpServers. Absent, it inherits them all; present, it is handed exactly these, and a name the host does not offer fails loudly.",
+    },
     env: {
       type: 'object',
       description: "Variables pi is given, over the daemon's own environment, such as OPENROUTER_API_KEY. { fromEnv: NAME } reads the daemon's NAME; { \"$secret\": \"host:NAME\" } reads the vault. A key pi reads is kept in the vault; only a host record may set any other variable.",
@@ -169,11 +186,18 @@ const envOf = (value: unknown): Record<string, string> => {
 const optionsOfRecord = (shared: PiOptions, record: AgentView): PiOptions => {
   const config = record.config;
   const named = Object.fromEntries(
-    RECORD_FIELDS.filter((field) => config[field] !== undefined).map((field) => [field, config[field]]),
+    RECORD_FIELDS
+      .filter((field) => field !== 'mcpServers' && config[field] !== undefined)
+      .map((field) => [field, config[field]]),
   );
+  const declaredServers = config['mcpServers'];
+  const mcpServers = declaredServers !== undefined
+    ? serverNamesOf(record.id, declaredServers)
+    : shared.mcpServers;
   return {
     ...shared,
     ...named,
+    ...(mcpServers === undefined ? {} : { mcpServers }),
     provider: record.id,
     displayName: record.name,
     ...(record.description === undefined ? {} : { description: record.description }),
@@ -238,6 +262,7 @@ export function apply(host: PluginHost, values: Record<string, unknown>): void {
   host.registerEngine(engineOf({
     ...optionsOf(values),
     ...(typeof host.log === 'function' ? { log: (line, level) => { host.log(line, level); } } : {}),
+    ...(typeof host.secret === 'function' ? { secret: (name) => host.secret(name) } : {}),
   }, host.paths));
   loadPi().catch(() => {});
 }

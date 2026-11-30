@@ -1,7 +1,7 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
-import { machineAsked, machinePathOf, mcpServerCustomization, protectedResource, secretRef } from '@ahpd/sdk';
-import type { HttpMcpServer, McpServer, ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
+import { highteaTools, machineAsked, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef } from '@ahpd/sdk';
+import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
 import { HOST_TOOLS } from '../mapping.js';
@@ -180,29 +180,6 @@ export const signInNeeded = async (
   publishServers(ctx, serverNames(ctx), (one, previous) => one !== name ? previous : next);
 };
 
-/** Hab's configured Hightea tools endpoint, marked as needing a client token. */
-export const highteaTools = (server: McpServer | undefined): server is HttpMcpServer =>
-  server?.type === 'http' && server.requiresClientToken === true
-  && Object.keys(server.headers ?? {}).some((header) => header.toLowerCase() === 'hightea-host');
-
-/** Select a delivery locally. Hightea verifies its signature and authority upstream. */
-export const managedTurnOf = (token: string, chatUri: string | undefined) => {
-  const parts = token.split('.');
-  if (parts.length !== 3 || parts.some((part) => !/^[\w-]+$/u.test(part))) return undefined;
-  let claims: Bag;
-  try {
-    claims = bag(JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')));
-  }
-  catch {
-    return undefined;
-  }
-  const { turnId, deliveryId, exp, chatId } = claims;
-  if (typeof turnId !== 'string' || turnId === '' || typeof deliveryId !== 'string' || deliveryId === ''
-    || typeof exp !== 'number' || !Number.isFinite(exp) || exp * 1000 <= Date.now()
-    || (chatId !== undefined && chatId !== chatUri)) return undefined;
-  return { turnId, deliveryId, expiresAt: exp * 1000 };
-};
-
 /**
  * The pass-through one configured HTTP server is reached by, opened the first
  * time and kept: a server that died is reopened with the same URL and token.
@@ -298,22 +275,6 @@ const carriedHeaders = async (
     out[header] = await carriedValue(name, `header ${header}`, value, read);
   }
   return out;
-};
-
-/**
- * The host's servers this record is offered, by the names it declares (#39079).
- *
- * A record that declares nothing is handed the whole map, which is what every
- * record written before the field did. A record that declares names is handed
- * exactly those; a name the host does not offer fails here, loudly and by name,
- * rather than opening a session short a server its record said it had.
- */
-export const offeredServers = <T>(all: Record<string, T> | undefined, declared: readonly string[] | undefined, who: string): Record<string, T> => {
-  const offered = all ?? {};
-  if (declared === undefined) return offered;
-  const missing = declared.filter((name) => !(name in offered));
-  if (missing.length > 0) throw new Error(`MCP_SERVER_UNKNOWN: ${who} names ${missing.join(', ')}, which the host does not offer`);
-  return Object.fromEntries(Object.entries(offered).filter(([name]) => declared.includes(name)));
 };
 
 /**

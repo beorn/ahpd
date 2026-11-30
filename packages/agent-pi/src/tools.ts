@@ -13,7 +13,7 @@
 
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
-import type { BoundTool, ClientCallAnswer, CommandTerminal, LogLevel } from '@ahpd/sdk';
+import type { BoundTool, ClientCallAnswer, CommandTerminal, LogLevel, McpCallResult, McpContentBlock, McpTool } from '@ahpd/sdk';
 import { loadPi } from './pi.js';
 
 /**
@@ -135,6 +135,60 @@ export async function toPiTool(
       catch (error: unknown) {
         throw error instanceof Error ? error : new Error(String(error));
       }
+    },
+  });
+}
+
+/** Convert an MCP `tools/call` content array into pi's content blocks. */
+const mcpContentToPi = (blocks: readonly McpContentBlock[]): (TextContent | ImageContent)[] => {
+  if (blocks.length === 0) return [{ type: 'text', text: '' }];
+  return blocks.map((block): TextContent | ImageContent => {
+    if (block.type === 'text' && typeof block.text === 'string') return { type: 'text', text: block.text };
+    if (block.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string') {
+      return { type: 'image', data: block.data, mimeType: block.mimeType };
+    }
+    if (block.type === 'resource' && typeof block.resource === 'object' && block.resource !== null) {
+      const resource = block.resource as { mimeType?: string; text?: string; blob?: string };
+      if (typeof resource.text === 'string') return { type: 'text', text: resource.text };
+      if (typeof resource.blob === 'string' && typeof resource.mimeType === 'string' && resource.mimeType.startsWith('image/')) {
+        return { type: 'image', data: resource.blob, mimeType: resource.mimeType };
+      }
+      if (typeof resource.blob === 'string') {
+        return {
+          type: 'text',
+          text: `[${resource.mimeType ?? 'application/octet-stream'}, ${Buffer.byteLength(resource.blob, 'base64')} bytes]`,
+        };
+      }
+    }
+    return { type: 'text', text: JSON.stringify(block) };
+  });
+};
+
+/** Wrap one MCP server tool as a pi custom `ToolDefinition`. */
+export async function mcpToolToPiTool(
+  tool: McpTool,
+  run: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<McpCallResult>,
+): Promise<ToolDefinition> {
+  const { defineTool } = await loadPi();
+  return defineTool({
+    name: tool.name,
+    label: tool.title ?? tool.name,
+    description: tool.description ?? tool.title ?? tool.name,
+    parameters: tool.inputSchema ?? { type: 'object', properties: {} },
+    execute: async (_toolCallId, params, signal) => {
+      const result = await Promise.race([
+        run((params ?? {}) as Record<string, unknown>, signal),
+        stopped(signal),
+      ]);
+      const content = mcpContentToPi(result.content);
+      if (result.isError === true) {
+        const text = content
+          .map((one) => (one.type === 'text' ? one.text : `[${one.mimeType}]`))
+          .join('\n')
+          .trim();
+        throw new Error(text !== '' ? text : `${tool.name} returned an error`);
+      }
+      return { content, details: undefined };
     },
   });
 }
