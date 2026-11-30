@@ -245,19 +245,13 @@ export function ownProgramGroup(): { readonly pgid: number; readonly leads: bool
 }
 
 /**
- * The supervisor that started this wrapper, read from `/proc`: the parent pid, which the kernel replaces the moment
- * that parent is gone (#39545). `undefined` when `/proc` cannot answer, which is "cannot watch" and not a guess.
+ * The supervisor that started this wrapper: `process.ppid` is `getppid()` on every platform (Linux, macOS and Windows
+ * alike), so a joined host on a Mac is watched exactly like the trial host (@cto, #39545). The kernel replaces it the
+ * moment the parent is gone. `undefined` when the runtime cannot answer, which is "cannot watch" and never "gone".
  */
 export function supervisorPid(): number | undefined {
-  try {
-    const stat = readFileSync('/proc/self/stat', 'utf8');
-    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
-    // Fields after the command name are state, ppid, pgrp, ... — the parent is the first one after the state.
-    const ppid = Number(fields[1]);
-    return Number.isInteger(ppid) && ppid > 0 ? ppid : undefined;
-  } catch {
-    return undefined;
-  }
+  const ppid = process.ppid;
+  return Number.isInteger(ppid) && ppid > 0 ? ppid : undefined;
 }
 
 /**
@@ -586,6 +580,11 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
   // longer the one that started this start, the program is stopped and the answer says so (#39545).
   const readSupervisor = options.supervisor ?? supervisorPid;
   const startedUnder = line.child === undefined ? undefined : readSupervisor();
+  if (line.child !== undefined && startedUnder === undefined) {
+    // A pc-managed start that cannot name its supervisor is not watched, and that is the orphan this guard exists to
+    // prevent: say it at the start rather than leave a silent gap (@cto, #39545).
+    say(`ahpd secrets exec ${line.service}: the supervisor cannot be read, so its exit is not watched and this program will outlive it if it is killed\n`);
+  }
   return await new Promise<ExecEnd>((resolve) => {
     const child = spawn('/bin/sh', ['-c', line.command], {
       stdio: 'inherit',
@@ -636,8 +635,18 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
       resolve(end);
     };
     if (startedUnder !== undefined) {
+      let saidUnreadable = false;
       watching = setInterval(() => {
-        if (readSupervisor() === startedUnder) return;
+        const now = readSupervisor();
+        if (now === undefined) {
+          // "Cannot read" is not "gone": a failed read must never stop a healthy program (@cto, #39545).
+          if (!saidUnreadable) {
+            say(`ahpd secrets exec ${line.service}: the supervisor cannot be read, so this start is watched no further until it can be\n`);
+            saidUnreadable = true;
+          }
+          return;
+        }
+        if (now === startedUnder) return;
         clearInterval(watching);
         watching = undefined;
         say(`ahpd secrets exec ${line.service}: supervisor ${String(startedUnder)} is gone, so the program it started is stopped; nothing it started is left running\n`);

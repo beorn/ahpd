@@ -558,6 +558,14 @@ it('stops the program when the supervisor that started it is gone, so nothing ru
   await waitFor(() => existsSync(join(dir, 'tree.json')));
   const tree = JSON.parse(readFileSync(join(dir, 'tree.json'), 'utf8')) as TreePids;
   expect(groupRunning(tree.pgrp)).toContain(tree.grand);
+  // A read that fails is never "gone": the program keeps running, the wrapper says it once, and it keeps watching.
+  let settled = false;
+  void running.then(() => { settled = true; });
+  supervisor = undefined as unknown as number;
+  await new Promise((done) => { setTimeout(done, 100); });
+  expect(settled).toBe(false);
+  expect(groupRunning(tree.pgrp)).toContain(tree.grand);
+  expect(said.join('')).toContain('cannot be read');
   supervisor = 777;
   expect(await running).toEqual({ code: EXIT_SUPERVISOR_GONE });
   // The whole tree, not just the shell, and the identity that start minted is gone with it.
@@ -565,6 +573,18 @@ it('stops the program when the supervisor that started it is gone, so nothing ru
   expect(groupRunning(tree.pgrp)).toEqual([]);
   expect(said.join('')).toContain('supervisor 4321 is gone');
   expect(existsSync(tokenFile)).toBe(false);
+});
+
+it('says at the start when a pc-managed program cannot be watched, and runs it anyway', async () => {
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  const end = await secretsExec(['hightea', '--child', 'hightea', '--', `node -e "require('node:fs').writeFileSync('${join(dir, 'unwatched')}', 'ran')"`], options({
+    supervisor: () => undefined,
+    mintChild: async () => ({ actor: 'hightea', kind: 'service' as const, tokenFile }),
+  }));
+  expect(end).toEqual({ code: 0 });
+  expect(existsSync(join(dir, 'unwatched'))).toBe(true);
+  expect(said.join('')).toContain('its exit is not watched');
 });
 
 it('refuses a --child start from a wrapper that leads no process group, rather than leave a restart unable to stop it', async () => {
