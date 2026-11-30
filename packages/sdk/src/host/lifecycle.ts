@@ -302,6 +302,7 @@ export interface Lifecycle {
     stopped?: () => boolean,
     relay?: (on: Session) => void,
     queuedPrincipal?: Principal,
+    queuedStanding?: { check(): Promise<string | undefined>; refuse(why: string): void },
   ): string | undefined | Promise<string | undefined>;
   /** A turn this host begins itself, with no client's start behind it: said, then sent. */
   startTurn(session: Session, turnId: string, text: string, model: Chosen | undefined, from?: MessageFrom, attachments?: MessageAttachment[]): Promise<void> | undefined;
@@ -2289,6 +2290,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     from?: MessageFrom,
     attachments?: MessageAttachment[],
     stopped?: () => boolean,
+    beforeSend?: () => Promise<boolean>,
   ): Promise<void> | undefined => {
     const since = Date.now();
     const ended = (errorType: string, error: unknown): void => {
@@ -2414,7 +2416,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     catch (error) { unchanged(error); }
     // After the tree the session found is written down, which the turn is measured from.
     const baseline = ctx.baselineCheckpoints.get(session.uri);
-    const handed = baseline === undefined ? send : (): Promise<void> | undefined => baseline.then(send);
+    const ready = beforeSend === undefined ? send : (): Promise<void> => beforeSend().then(
+      (admitted) => { if (admitted) return send(); },
+      (error: unknown) => { ended('sendFailed', error); },
+    );
+    const handed = baseline === undefined ? ready : (): Promise<void> | undefined => baseline.then(ready);
     if (!(modelChanged instanceof Promise) && !(agentChanged instanceof Promise)) return handed();
     return Promise.all([modelChanged, agentChanged instanceof Promise ? agentChanged.catch(unchanged) : undefined])
       .then(handed, (error: unknown) => { ended('modelSelectionFailed', error); });
@@ -2528,6 +2534,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     stopped?: () => boolean,
     relay?: (on: Session) => void,
     queuedPrincipal?: Principal,
+    queuedStanding?: { check(): Promise<string | undefined>; refuse(why: string): void },
   ): string | undefined | Promise<string | undefined> => {
     /*
      * No new turn while an embedder is on its way out, a command's as much as
@@ -2543,6 +2550,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const admittedAs = queuedPrincipal ?? (sender?.root === true ? undefined : sender?.principal);
     const removed = (): boolean => admittedAs?.standing?.() === false;
     if (removed()) return REMOVED_TURN;
+    const withStanding = (run: () => string | undefined): string | undefined | Promise<string | undefined> => {
+      if (queuedStanding === undefined) return run();
+      if (stopped?.() === true) return undefined;
+      return queuedStanding.check().then((refusal) => {
+        if (stopped?.() === true) return undefined;
+        return refusal ?? run();
+      });
+    };
     /*
      * A chat moved since its runtime was launched starts again under the
      * session that holds it now, at its next turn boundary, which this is, as
@@ -2558,14 +2573,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       return relaunchChat(owner, session.chatUri, moved.credentials, moved.directory).then(() => {
         const back = byChat.get(session.chatUri)?.chat;
         if (back === undefined) throw new Error(`${session.chatUri} did not start again`);
-        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay, admittedAs);
+        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay, admittedAs, queuedStanding);
       });
     }
     // Carried to another host where this session runs on one, and the host
     // there runs the command a start's text names.
     const relayed = relay !== undefined && session.relay !== undefined;
     const command = relayed ? undefined : commandIn(session, text);
-    if (command !== undefined) {
+    if (command !== undefined) return withStanding(() => {
       const by = sender === undefined ? undefined : ownerFor(sender);
       if (by !== undefined) senders.set(turnId, by);
       if (sender !== undefined) sentBy.set(turnId, sender);
@@ -2578,7 +2593,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       }
       ctx.bang(session, session.chatUri, turnId, command);
       return undefined;
-    }
+    });
     /*
      * A relaunch the session owes for a change of config, run here as the
      * turn's preparation, since this is the session's next turn boundary: the
@@ -2590,7 +2605,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       return relaunch(session.uri).then(() => {
         const back = byChat.get(chatUri)?.chat;
         if (back === undefined) throw new Error(`${chatUri} did not start again`);
-        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay, admittedAs);
+        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay, admittedAs, queuedStanding);
       });
     }
     /*
@@ -2678,7 +2693,15 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
           }
           ctx.adoptExternalSession(session.uri);
         }
-        void sendTurn(session, turnId, text, model, from, attachments, stopped);
+        const beforeSend = queuedStanding === undefined ? undefined : async (): Promise<boolean> => {
+          if (stopped?.() === true) return false;
+          const refusal = await queuedStanding.check();
+          if (stopped?.() === true) return false;
+          if (refusal === undefined) return true;
+          queuedStanding.refuse(refusal);
+          return false;
+        };
+        void sendTurn(session, turnId, text, model, from, attachments, stopped, beforeSend);
       }
       return undefined;
     };

@@ -7,6 +7,7 @@ import { canvasResource, chatUriFor } from '../src/host/channels.js';
 import { buildSubagentChatUri, chatUriFormatOf, subagentChatUri } from '../src/vscode/chatminting.js';
 import { posixUriOf, uriOf } from '../src/resources/fileuri.js';
 import { createPeer, receive } from '../src/rpc.js';
+import { STANDING_CHECK } from '../src/queued-standing.js';
 import { machinePathOf } from '../src/machines/machine.js';
 import { nestedAgent } from '../src/sessions/nested.js';
 import { Status } from '../src/sessions/catalog.js';
@@ -100,18 +101,26 @@ const trusting = (): Peer & { seen: { method: string; params: Bag }[] } => ({
  * kill grace, four seconds a case. `stays` is the process that takes its kill
  * and stays, for a case that ends it with `crash` itself.
  */
-const innerHost = (agent: Agent, more: Partial<HostOptions> = {}, { stays = false }: { stays?: boolean } = {}) => {
+const innerHost = (agent: Agent, more: Partial<HostOptions> = {}, { stays = false, silentHub = false }: { stays?: boolean; silentHub?: boolean } = {}) => {
   const host = createHost({ path: REPO_ROOT, agents: [agent], ...more });
   let toOuter: ((text: string) => void) | undefined;
   const ends = listeners();
   const stderr: ((chunk: unknown) => void)[] = [];
+  const checks: Bag[] = [];
   const innerWire: Wire = {
-    send: (text) => { toOuter?.(text); },
+    send: (text) => {
+      const frame = JSON.parse(text) as Bag;
+      if (frame.method === STANDING_CHECK) {
+        checks.push(frame.params);
+        if (silentHub) return;
+      }
+      toOuter?.(text);
+    },
     close: () => { /* the fake process stays open until the test ends it */ },
     isOpen: () => true,
   };
   const peer = createPeer(innerWire);
-  const accepted = host.accept(peer);
+  const accepted = host.accept(peer, undefined, true);
   const handler: Handler = (request) => accepted.handle(request);
   const signals: string[] = [];
   const messages: Bag[] = [];
@@ -143,6 +152,7 @@ const innerHost = (agent: Agent, more: Partial<HostOptions> = {}, { stays = fals
     signals,
     /** Everything the proxy wrote, parsed, in order. */
     messages,
+    checks,
     /** One of the host's own stderr lines. */
     say: (line: string): void => { for (const listener of stderr) listener(`${line}\n`); },
     /** The host's process going away, which is what a machine being removed does. */
@@ -968,6 +978,60 @@ it('gives a message queued on a nested session the origin of the client outside 
   expect(told('session/creationFailed')).toEqual([]);
   expect(told('chat/pendingMessageSet')[0]?.origin).toEqual({ clientId: 'window', clientSeq: 5 });
   await host.close();
+});
+
+it('rechecks queued membership on the hub before the nested backend starts', async () => {
+  const received: string[] = [];
+  let finishRunning: (() => void) | undefined;
+  const { agent } = scriptedAgent((runtime, turnId, text) => {
+    received.push(text);
+    const finish = () => runtime.emit('chat', { type: 'chat/turnComplete', turnId, duration: 0 });
+    if (turnId === 'running') finishRunning = finish;
+    else finish();
+  });
+  const inner = innerHost(agent);
+  const { seen, emit } = recorder();
+  const session = nestedAgent(agent, { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 }).create(start(emit));
+  const send = (id: string, source: NonNullable<Parameters<NonNullable<typeof session.relay>>[3]>) =>
+    session.relay?.('chat', { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text: id } }, undefined, source);
+  let standing = true;
+  try {
+    session.sendMessage('running', 'running');
+    await until(() => finishRunning !== undefined);
+    send('removed', { id: 'member', roles: [], can: () => true, standing: () => standing });
+    send('member-still-standing', { id: 'other', roles: [], can: () => true, standing: () => true });
+    send('host-work', 'host');
+    await until(() => ((session.chatState() as Bag).queuedMessages ?? []).length === 3);
+    expect(inner.checks).toEqual([]);
+    standing = false;
+    finishRunning?.();
+    await until(() => received.includes('host-work'));
+
+    expect(received).toEqual(['running', 'member-still-standing', 'host-work']);
+    expect(seen.some(({ action }) => action.type === 'chat/turnComplete' && action.turnId === 'running')).toBe(true);
+    expect(seen.find(({ action }) => action.type === 'chat/error')?.action.part.error.errorType).toBe('principal-removed');
+    expect(inner.checks).toEqual(['removed', 'member-still-standing', 'host-work'].map((id) => ({ session: 'ahp-session:/outer', id })));
+  } finally {
+    await session.close();
+  }
+});
+
+it('refuses a nested queued turn when the hub does not answer the standing check', async () => {
+  const received: string[] = [];
+  const { agent } = scriptedAgent((_runtime, _turnId, text) => { received.push(text); });
+  const inner = innerHost(agent, {}, { silentHub: true });
+  const { seen, emit } = recorder();
+  const session = nestedAgent(agent, { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 }).create(start(emit));
+  try {
+    session.relay?.('chat', { type: 'chat/pendingMessageSet', kind: 'queued', id: 'silent', message: { text: 'silent' } }, undefined,
+      { id: 'member', roles: [], can: () => true, standing: () => true });
+    await until(() => seen.some(({ action }) => action.type === 'chat/error'));
+    expect(inner.checks).toHaveLength(1);
+    expect(seen.find(({ action }) => action.type === 'chat/error')?.action.part.error.errorType).toBe('hub-unreachable');
+    expect(received).toEqual([]);
+  } finally {
+    await session.close();
+  }
 });
 
 /*

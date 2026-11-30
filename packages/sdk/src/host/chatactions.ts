@@ -11,6 +11,7 @@ import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import { readAgentPermissionResponseMeta } from '../vscode/agentpermissionresponsemeta.js';
 import { filterChatConfigValues, validateChatConfigWrite } from './chatconfig.js';
 import { heldToGrants } from './gate.js';
+import { isNestedHub, queuedId } from '../queued-standing.js';
 import type { ConfigSchema } from './chatconfig.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
@@ -558,7 +559,10 @@ export function chatAction(
   if (relaying?.relay !== undefined) {
     const kind = byChat.has(channel) ? 'chat' : 'session';
     if (type !== 'chat/turnStarted') {
-      relaying.relay(kind, action, origin);
+      const source = queuedId(action) === undefined || isNestedHub(connection) ? undefined
+        : connection.root === true ? 'host'
+          : connection.principal ?? (heldToGrants(connection, ctx.options.users !== undefined) ? undefined : 'host');
+      relaying.relay(kind, action, origin, source);
       return;
     }
     if ((kept.flags(idOf(relaying.uri)) & Status.IsArchived) !== 0) {

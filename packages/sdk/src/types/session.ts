@@ -7,6 +7,7 @@ import type { BoundTool } from './agent.js';
 import type { Account } from './probe.js';
 import type { ClientCallAnswer } from '../tools/clientcalls.js';
 import type { AgentPermissionDecisionSource } from '../vscode/agentpermissionresponsemeta.js';
+import type { QueuedSource } from '../queued-standing.js';
 
 export type { MessageAttachment };
 
@@ -588,9 +589,10 @@ export interface Session {
    * A turn's start is admitted here first, its policy and its machine, and
    * carried once this host admits it. With no `origin` the action is this
    * host's own, said here already and carried as it is: a message it queues
-   * for the chat, which the host there runs.
+   * for the chat, which the host there runs. `queuedSource` is kept here for
+   * the check the host there asks for before a queued turn begins.
    */
-  relay?(channel: 'session' | 'chat', action: Bag, origin?: ActionOrigin): void;
+  relay?(channel: 'session' | 'chat', action: Bag, origin?: ActionOrigin, queuedSource?: QueuedSource): void;
 
   /**
    * Hand one steering message to the turn that is running.

@@ -15,6 +15,8 @@
  */
 
 import { holdsTheQueue, idOf } from '../sessions/catalog.js';
+import { canCheckStanding, checkQueuedStanding, isNestedHub } from '../queued-standing.js';
+import type { StandingRefusal } from '../queued-standing.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
 import type { Chosen, MessageAttachment, MessageFrom } from '../types/session.js';
@@ -35,6 +37,13 @@ interface Sender {
   owner?: Owner | undefined;
   principal?: Principal | undefined;
 }
+
+const standingMessages = {
+  'principal-removed': REMOVED_TURN,
+  'hub-unreachable': 'The hub did not confirm standing for this queued item.',
+  'queued-origin-unknown': 'The hub no longer holds the sender of this queued item.',
+  'hub-no-standing-capability': 'The hub does not support checking queued work. Upgrade the hub.',
+} satisfies Record<StandingRefusal | 'hub-no-standing-capability', string>;
 
 /** What the drain keeps of one chat. */
 interface Kept {
@@ -219,17 +228,20 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     const lead = sessions.get(owner.uri);
     const provider = lead === undefined ? 'This provider' : ctx.getProviderForChat(lead, chat).provider;
-    const rejected = (why: string): void => {
-      const removed = why === REMOVED_TURN;
-      ended('rejected', removed ? 'principal-removed' : 'rejected', why);
-      if (removed) queueMicrotask(() => { tryConsume(chat); });
-    };
     const connection = sender?.connection;
-    if (head !== steering && connection?.root === true && connection.clientId.startsWith('ahpd-nested-')) {
-      const reason = 'hub-no-standing-capability';
-      log(`@gate/${reason} ${chat}: queued item ${id} refused (hub protocol ${connection.protocolVersion ?? 'unknown'})`, 'warn');
-      ended('rejected', reason, 'The hub does not support checking queued work. Upgrade the hub.');
-      queueMicrotask(() => { tryConsume(chat); });
+    const hub = head !== steering && isNestedHub(connection) ? connection : undefined;
+    let standingRefusal: keyof typeof standingMessages | undefined;
+    const rejected = (why: string): void => {
+      const reason = standingRefusal ?? (why === REMOVED_TURN ? 'principal-removed' : undefined);
+      if (standingRefusal !== undefined && hub !== undefined) {
+        log(`@gate/${standingRefusal} ${chat}: queued item ${id} refused (hub protocol ${hub.protocolVersion ?? 'unknown'})`, 'warn');
+      }
+      ended('rejected', reason ?? 'rejected', why);
+      if (reason !== undefined) queueMicrotask(() => { tryConsume(chat); });
+    };
+    if (hub !== undefined && !canCheckStanding(hub)) {
+      standingRefusal = 'hub-no-standing-capability';
+      rejected(standingMessages[standingRefusal]);
       return;
     }
     if (sender?.principal?.standing?.() === false) {
@@ -248,10 +260,17 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       return;
     }
     // Its start is the drain's, said above, so nothing more is said for it.
+    const queuedStanding = hub === undefined ? undefined : {
+      check: async (): Promise<string | undefined> => {
+        standingRefusal = await checkQueuedStanding(hub, owner.uri, id);
+        return standingRefusal === undefined ? undefined : standingMessages[standingRefusal];
+      },
+      refuse: rejected,
+    };
     ctx.beginTurn(
       () => ctx.beginOrRun(owner.chat, provider, turnId, String(message.text ?? ''), ctx.modelIn(message.model), ctx.messageFrom(message),
         sender?.connection, attached.attachments, () => undefined, () => ctx.cancelledTurns.get(chat)?.has(turnId) === true,
-        undefined, sender?.principal),
+        undefined, sender?.principal, queuedStanding),
       rejected,
       (why) => { ended('error', 'sendFailed', why); },
     );
@@ -289,7 +308,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       if (queued?.taken !== undefined || queued?.withdrawn !== undefined) kept.hooks.set(id, queued);
       const action = { type: 'chat/pendingMessageSet', kind: 'queued', id, message: ctx.messageOf(text, queued?.model, from) };
       dispatch(chat, action);
-      if (relayed(chat)) byChat.get(chat)?.chat.relay?.('chat', action);
+      if (relayed(chat)) {
+        const source = isNestedHub(connection) ? undefined : principal ?? (owner?.startsWith('user:') ? undefined : 'host');
+        byChat.get(chat)?.chat.relay?.('chat', action, undefined, source);
+      }
     },
     dequeue: (chat, id) => {
       const kept = chats.get(chat);
