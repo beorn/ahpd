@@ -66,6 +66,10 @@ Upstream status is one of:
 
 ## Patches
 
+### ACP: managed seats adopt the current Codex adapter at spawn
+
+- `2313e766` · resolve the held command and each argument against the installed trial bundle when both paths have matching managed provenance and relative file paths. Stored records and custom paths keep their original values. · #39837 · not upstreamable: the matcher names hh's Nix trial outputs. Remove when agent records store plugin-root-relative paths and resolve them at spawn (#39840).
+
 ### Listener: a web page this host does not serve cannot open the socket
 - (this branch) · the WebSocket handshake now refuses an `Origin` this host does not answer to, before the token is looked at: 403 `@gate/ws-foreign-origin: this host does not answer a web page at <origin>`. The origins answered are the loopback names at the bound port, the deployment's own `resource` name, and each `--origin`, read per request from the same `apiOrigins` the HTTP API mount uses. A client that sends no `Origin` (every program) is unaffected. Measured before the change on a tokenless host: a page origin opened the socket and answered `resourceRead file:///etc/hostname` and `resourceWrite`; with a token the same page was 401, so the origin gate is the defence that holds when a token leaks. The plain answers (401, 426, and the 403 refusal) no longer send `access-control-allow-origin: *`, so a page served anywhere cannot fingerprint a local host by reading a status · #39719 · upstream ask not written (upstream `main` captures `Origin` and never compares it, and its plain answers send `access-control-allow-origin: *`)
 
