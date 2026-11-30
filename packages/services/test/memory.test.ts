@@ -113,6 +113,31 @@ describe('a per-run memory cap (#39156 C)', () => {
     expect(seen.filter((one) => one.startsWith('PATCH /process/stop/'))).toHaveLength(0);
   });
 
+  it('holds an episode it could not measure and clears it only on a measured pass below the alarm', async () => {
+    mem.set('backup', 3.5 * 1024 ** 3);
+    const first = await checkMemory(machine, LOCAL_ONLY);
+    if (!first.ok) throw new Error(first.message);
+    expect(first.active).toMatchObject([{ name: 'backup', condition: 'alarm', rssBytes: Math.round(3.5 * 1024 ** 3) }]);
+    // The next pass answers the pid with no memory figure while the process still runs: the episode is unmeasured,
+    // never dropped, or a running service would read as a measured recovery downstream (@cto f6128707).
+    mem.delete('backup');
+    const unreadable = await checkMemory(machine, LOCAL_ONLY);
+    if (!unreadable.ok) throw new Error(unreadable.message);
+    expect(unreadable.alarmed).toHaveLength(0);
+    expect(unreadable.active).toEqual([
+      { name: 'backup', condition: 'alarm', unmeasured: 'process-compose reported no memory for this pid' },
+    ]);
+    // Only a measured pass below the alarm deletes the episode, and the next crossing alarms once more.
+    mem.set('backup', 1024 * 1024);
+    const calm = await checkMemory(machine, LOCAL_ONLY);
+    if (!calm.ok) throw new Error(calm.message);
+    expect(calm.active).toHaveLength(0);
+    mem.set('backup', 3.5 * 1024 ** 3);
+    const again = await checkMemory(machine, LOCAL_ONLY);
+    if (!again.ok) throw new Error(again.message);
+    expect(again.alarmed).toMatchObject([{ name: 'backup', bytes: Math.round(3.5 * 1024 ** 3) }]);
+  });
+
   it('restarts the process once above the kill value, never stops it, and records both pids', async () => {
     mem.set('backup', 4.5 * 1024 ** 3);
     const answer = await checkMemory(machine, LOCAL_ONLY);

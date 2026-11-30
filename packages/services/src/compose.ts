@@ -714,12 +714,17 @@ const RESTART_CONFIRM_STEP_MS = 200;
 export interface MemoryEpisode {
   readonly name: string;
   readonly condition: 'alarm' | 'kill';
-  /** The demand the check measured for this service. */
-  readonly rssBytes: number;
+  /** The demand the check measured for this service. Present exactly when the pass measured it. */
+  readonly rssBytes?: number;
   /** The value the condition is measured against: the alarm for an alarm, the kill for a kill. */
-  readonly limitBytes: number;
-  readonly alarmBytes: number;
-  readonly killBytes: number;
+  readonly limitBytes?: number;
+  readonly alarmBytes?: number;
+  readonly killBytes?: number;
+  /**
+   * Why this pass could not read the service's bytes (@cto f6128707). Present with no byte field: the live condition
+   * is held, never read as a recovery, until a pass measures the service below its alarm.
+   */
+  readonly unmeasured?: string;
   /** A kill's restart: the pid before and after, when the check measured them. */
   readonly pidBefore?: number;
   readonly pidAfter?: number;
@@ -842,10 +847,22 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
     writeFileSync(memoryStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     const active: MemoryEpisode[] = [];
     for (const [name, condition] of Object.entries(state)) {
+      if (condition !== 'alarm' && condition !== 'kill') continue;
       const mem = bytes.get(name);
       const cap = caps.get(name);
-      if (mem === undefined || cap === undefined) continue;
-      if (condition !== 'alarm' && condition !== 'kill') continue;
+      // Dropping the episode on an unreadable pass made a running service read as a measured recovery on the
+      // steward's side. Say what could not be read and keep the episode until a measured pass cures it.
+      if (mem === undefined || cap === undefined) {
+        active.push({
+          name,
+          condition,
+          unmeasured:
+            mem === undefined
+              ? 'process-compose reported no memory for this pid'
+              : 'the service entry declares no readable memory caps',
+        });
+        continue;
+      }
       const kill = killedThisPass.get(name);
       active.push({
         name,

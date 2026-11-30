@@ -516,6 +516,15 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
       const nextAlerts = new Map<string, DriftAlert>();
       for (const one of answer.active) {
         const ref = `${DRIFT_REF}memory:${one.name}`;
+        if (one.unmeasured !== undefined || one.rssBytes === undefined || one.alarmBytes === undefined || one.killBytes === undefined) {
+          // An episode we could not measure stays live in the snapshot; the alert says so rather than inventing numbers.
+          nextAlerts.set(ref, {
+            ref,
+            level: one.condition === 'kill' ? 'error' : 'warning',
+            text: `${one.name}: its memory ${one.condition} is held because this pass could not measure it (${one.unmeasured ?? 'no measured bytes'})`,
+          });
+          continue;
+        }
         nextAlerts.set(ref, {
           ref,
           level: one.condition === 'kill' ? 'error' : 'warning',
