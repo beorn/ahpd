@@ -103,8 +103,8 @@ it('takes the client token as that server header after the wait, and a re-aim re
   // Signed in, the server waits for nothing and its customization is the CLI's answer: connected.
   expect(session.awaiting?.()).toEqual([]);
   expect(stateOf(session)).toMatchObject({ kind: 'ready' });
-  // A second token replaces the first rather than adding beside it.
-  expect(await session.authenticated?.(URL, 'second')).toBe(true);
+  // Renewal addresses the server that took the first token.
+  expect(await session.authenticated?.(URL, 'second', 'claude-internal:/mcp/docs#mcp=docs')).toBe(true);
   expect(header(sdk.declared.at(-1))).toBe('Bearer second');
   expect(sdk.reconnected).toEqual(['docs', 'docs']);
   await session.close();
