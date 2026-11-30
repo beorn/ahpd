@@ -25,6 +25,12 @@ test('hightea pins services, so the pack step must list it', () => {
   expect(PACKED).toContain('services')
 })
 
+// #39829: hightea pins @ahpd/agent-claude from the same release tag; a cut that omitted it answered 404 for that
+// one URL while every other pinned package resolved, so the consumer that pinned the new tag could not install.
+test('hightea pins agent-claude, so the pack step must list it', () => {
+  expect(PACKED).toContain('agent-claude')
+})
+
 test('the packed tarball carries the stamped version and compiled entry, and restores the checkout manifest', async () => {
   const manifest = join(root, 'packages/services/package.json')
   const before = await readFile(manifest, 'utf8')
