@@ -4,6 +4,7 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { uriOf } from '../resources/fileuri.js';
 import { bag, str } from '../utils/values.js';
+import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
 import { BANG } from './common.js';
@@ -364,6 +365,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        */
       connection.protocolVersion = agreed;
       connection.arrival = 'initialize';
+      const standingCheck = rememberStandingCapability(connection, params._meta);
       clientVersions.set(connection.clientId, agreed);
       // Met, so a later `reconnect` under this id is answerable.
       known.add(connection.clientId);
@@ -468,6 +470,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
       // between two of its subscribes.
       ctx.reconcile();
       log(`${connection.clientId} connected, speaking ${agreed}`);
+      if (standingCheck) queueMicrotask(() => { ctx.standingHubInitialized(connection); });
       return {
         protocolVersion: agreed,
         serverSeq: ctx.serverSeq,
@@ -567,6 +570,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
          * worktree five are its dev container flow.
          */
         _meta: {
+          ...(standingCheck ? { [STANDING_CHECK]: true } : {}),
           'vscode.removeSessionArtifact': true,
           'vscode.detachedWorktrees': true,
           // The worktree cleanup four, where this host makes worktrees at all.
