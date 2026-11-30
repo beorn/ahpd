@@ -2,15 +2,17 @@ import { createHash, generateKeyPairSync, verify } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHost, fileUsers, servedRecords, type Peer } from '@ahpd/sdk';
 import { expect, test } from 'vitest';
-import { askIndexSigner, redactAskIndexSignerReply } from '../src/ask-index-signer.js';
+import { clearFolder } from '../../../tools/holders.ts';
+import { ASK_INDEX_SIGN_METHOD, askIndexSigner, redactAskIndexSignerReply } from '../src/ask-index-signer.js';
 
 const payload = {
   workspaceId: 'ws_acme', roomId: 'r_source', alertRoomId: 'r_alerts', agentMemberId: 'mem_watcher',
   cureMemberId: 'mem_owner', key: 'ask-index-send:r_source', operation: 'create', firstFailureAt: 1796011000000,
 };
 
-test('the owner-enrolled host signs only its configured Ask incident operation', async () => {
+test('the owner-enrolled host signs only its configured Ask incident operation', async ({ onTestFinished }) => {
   const configDir = await mkdtemp(join(tmpdir(), 'ask-index-signer-'));
   const memberAsk = join(configDir, 'member-ask');
   await mkdir(memberAsk, { mode: 0o700 });
@@ -23,9 +25,21 @@ test('the owner-enrolled host signs only its configured Ask incident operation',
   }), { mode: 0o600 });
   const logs: string[] = [];
   const method = askIndexSigner(configDir, line => logs.push(line));
+  const usersFile = join(configDir, 'users.json');
+  await writeFile(usersFile, '{"users":[]}');
+  const host = createHost({
+    path: configDir, agents: [], users: fileUsers({ path: usersFile }),
+    methods: servedRecords('ahpd', [], { [ASK_INDEX_SIGN_METHOD]: method }).methods,
+  });
+  onTestFinished(async () => { await host.close(); clearFolder(configDir); });
+  const peer: Peer = { send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} };
+  const enrolled = host.accept(peer, { id: 'plugin:hightea-host', plugin: 'hightea-host', roles: [], can: () => false });
+  await enrolled.handle({ method: 'initialize', params: { clientId: 'watcher-fixture', protocolVersions: ['0.9.0'] } });
+  type Signed = { keyId: string; operationSignature: string; postSignature?: { createdAt: string; signature: string } };
   const call = (input: Record<string, unknown>, owner: 'plugin:hightea-host' | 'user:other' = 'plugin:hightea-host') =>
-    method.handle(input, undefined, 'fixture', owner) as Promise<{ keyId: string; operationSignature: string; postSignature?: { createdAt: string; signature: string } }>;
-  const signed = await call(payload);
+    method.handle(input, undefined, 'fixture', owner) as Promise<Signed>;
+  // The grant gate must let this command through on the enrolled connection alone.
+  const signed = await enrolled.handle({ method: ASK_INDEX_SIGN_METHOD, params: payload }) as Signed;
   expect(signed.keyId).toBe(keyId);
   const canonical = '["hightea.ask-index-incident.v1","ws_acme","r_source","r_alerts","mem_watcher","mem_owner","ask-index-send:r_source",1796011000000,"create",null,null]';
   expect(verify(null, Buffer.from(canonical), publicKey, Buffer.from(signed.operationSignature, 'base64url'))).toBe(true);

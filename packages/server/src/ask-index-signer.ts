@@ -6,6 +6,7 @@ import { RpcError, type PluginMethod } from '@ahpd/sdk';
 
 export const ASK_INDEX_SIGN_METHOD = 'x-hightea/ask-index/sign';
 
+const highteaHost = 'hightea-host';
 const roomId = /^r_[A-Za-z0-9_-]{1,64}$/u;
 const memberId = /^mem_[A-Za-z0-9_-]{1,64}$/u;
 const scopeFields = ['alertRoomId', 'agentMemberId', 'cureMemberId'] as const;
@@ -60,8 +61,10 @@ async function readPrivateFile(path: string, field: string): Promise<string> {
 export function askIndexSigner(configDir: string, log: (message: string) => void): PluginMethod {
   return {
     grant: 'agent:host',
+    // Admit this operation on the enrolled plugin's existing connection without granting host-record writes.
+    authorize: async (_params, reader) => reader.plugin === highteaHost,
     async handle(params, _reader, _client, owner) {
-      if (owner !== 'plugin:hightea-host') refuse('caller', 'only the enrolled Hightea host plugin can request signatures');
+      if (owner !== `plugin:${highteaHost}`) refuse('caller', 'only the enrolled Hightea host plugin can request signatures');
       const { operation } = params;
       if (operation !== 'create' && operation !== 'withdraw') refuse('operation', 'expected create or withdraw');
       const allowedFields = operation === 'create' ? fields : [...fields, 'askId', 'ifVersion'];
