@@ -1,5 +1,7 @@
 import { expect, it } from 'vitest';
 import { createQueueDrain } from '../src/host/queuedrain.js';
+import { checkPendingStanding, rememberStandingCapability, STANDING_CHECK } from '../src/queued-standing.js';
+import type { StandingFailure } from '../src/queued-standing.js';
 import type { HostContext } from '../src/host/context.js';
 import type { Bag } from '../src/types/common.js';
 import type { Connection } from '../src/types/host.js';
@@ -95,6 +97,23 @@ it('refuses unclassified queued work on an older nested hub connection', async (
     type: 'chat/error',
     part: expect.objectContaining({ error: expect.objectContaining({ errorType: 'hub-no-standing-capability' }) }),
   }));
+});
+
+it('reports an invalid standing reply by name and waits for a valid admission', async () => {
+  let attempts = 0;
+  const hub = {
+    root: true,
+    clientId: 'ahpd-nested-fixture',
+    peer: {
+      request: async () => ++attempts === 1 ? { admit: false, reason: 'unexpected' } : { admit: true },
+    },
+  } as Connection;
+  rememberStandingCapability(hub, { [STANDING_CHECK]: true });
+  const reports: StandingFailure[] = [];
+
+  await expect(checkPendingStanding(hub, 'session-1', 'q1', () => true, (failure) => { reports.push(failure); })).resolves.toBeUndefined();
+  expect(reports).toEqual([{ reason: 'hub-answer-invalid', detail: expect.stringContaining('unexpected') }]);
+  expect(attempts).toBe(2);
 });
 
 it('refuses the revoked principal’s queued turn and drains the next message', async () => {

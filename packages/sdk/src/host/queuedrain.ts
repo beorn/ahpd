@@ -15,8 +15,8 @@
  */
 
 import { holdsTheQueue, idOf } from '../sessions/catalog.js';
-import { canCheckStanding, checkQueuedStanding, isNestedHub } from '../queued-standing.js';
-import type { StandingRefusal } from '../queued-standing.js';
+import { canCheckStanding, checkPendingStanding, isNestedHub } from '../queued-standing.js';
+import type { StandingFailure } from '../queued-standing.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
 import type { Chosen, MessageAttachment, MessageFrom } from '../types/session.js';
@@ -40,13 +40,14 @@ interface Sender {
 
 const standingMessages = {
   'principal-removed': REMOVED_TURN,
-  'hub-unreachable': 'The hub did not confirm standing for this queued item.',
   'queued-origin-unknown': 'The hub no longer holds the sender of this queued item.',
   'hub-no-standing-capability': 'The hub does not support checking queued work. Upgrade the hub.',
-} satisfies Record<StandingRefusal | 'hub-no-standing-capability', string>;
+} satisfies Record<Exclude<StandingFailure, { detail: string }>['reason'], string>;
 
 /** What the drain keeps of one chat. */
 interface Kept {
+  /** A pending message whose admission has not completed. */
+  checking?: symbol;
   /** Who sent each pending message, by its id. */
   senders: Map<string, Sender>;
   /** The steering messages the chat's backend was handed and has not given back. */
@@ -94,9 +95,14 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   const { byChat, sessions, dispatch, log } = ctx;
   const chats = new Map<string, Kept>();
   const keptOf = (chat: string): Kept => {
-    const one = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), admitted: new Map<string, string>(), hooks: new Map<string, QueuedHooks>() };
+    const one: Kept = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), admitted: new Map<string, string>(), hooks: new Map<string, QueuedHooks>() };
     chats.set(chat, one);
     return one;
+  };
+
+  const reportStanding = (hub: Connection, chat: string, id: string, failure: StandingFailure): void => {
+    const disposition = 'detail' in failure ? `held: ${failure.detail}` : 'refused';
+    log(`@gate/${failure.reason} ${chat}: pending item ${id} ${disposition} (hub protocol ${hub.protocolVersion ?? 'unknown'})`, 'warn');
   };
   /**
    * Whether the chat's session runs on another host, whose drain runs the
@@ -124,39 +130,72 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const steering = state?.steeringMessage as Bag | undefined;
     const kept = chats.get(chat);
     if (kept !== undefined) for (const id of [...kept.submitted]) if (steering?.id !== id) kept.submitted.delete(id);
-    const session = byChat.get(chat)?.chat;
+    const owner = byChat.get(chat);
+    const session = owner?.chat;
     if (state?.activeTurn === undefined || steering === undefined || session?.sendSteeringMessage === undefined) return;
     const id = String(steering.id ?? '');
-    const { submitted, senders } = keptOf(chat);
-    if (submitted.has(id)) return;
-    submitted.add(id);
+    const held = keptOf(chat);
+    const { submitted, senders } = held;
+    if (submitted.has(id) || held.checking !== undefined) return;
+    const sender = senders.get(id);
     const message = (steering.message ?? {}) as Bag;
     const from = ctx.messageFrom(message);
     // The message as the chat holds it, as the reference host hands steering on.
     const attachments = Array.isArray(message.attachments) ? message.attachments as MessageAttachment[] : undefined;
-    const handoff = session.sendSteeringMessage({
-      id,
-      text: String(message.text ?? ''),
-      ...(attachments === undefined ? {} : { attachments }),
-      ...(from === undefined ? {} : { from }),
-    });
-    if (handoff === false) submitted.delete(id);
-    else if (handoff instanceof Promise) {
-      handoff.then(
-        (sent) => {
-          const now = ctx.stateOf(chat);
-          if (sent) {
-            if (now !== undefined && now.activeTurn === undefined && now.steeringMessage !== undefined) tryConsume(chat);
-            return;
-          }
-          if ((now?.steeringMessage as Bag | undefined)?.id !== id) return;
-          chats.get(chat)?.submitted.delete(id);
-          if (now?.activeTurn !== undefined) handSteering(chat);
-          else tryConsume(chat);
-        },
-        (error: unknown) => { log.error(`${chat}: steering ${id} was not handed on: ${error instanceof Error ? error.message : String(error)}`); },
-      );
+    const deliver = (): void => {
+      submitted.add(id);
+      const handoff = session.sendSteeringMessage?.({
+        id,
+        text: String(message.text ?? ''),
+        ...(attachments === undefined ? {} : { attachments }),
+        ...(from === undefined ? {} : { from }),
+      });
+      if (handoff === false) submitted.delete(id);
+      else if (handoff instanceof Promise) {
+        handoff.then(
+          (sent) => {
+            const now = ctx.stateOf(chat);
+            if (sent) {
+              if (now !== undefined && now.activeTurn === undefined && now.steeringMessage !== undefined) tryConsume(chat);
+              return;
+            }
+            if ((now?.steeringMessage as Bag | undefined)?.id !== id) return;
+            chats.get(chat)?.submitted.delete(id);
+            if (now?.activeTurn !== undefined) handSteering(chat);
+            else tryConsume(chat);
+          },
+          (error: unknown) => { log.error(`${chat}: steering ${id} was not handed on: ${error instanceof Error ? error.message : String(error)}`); },
+        );
+      }
+    };
+    const hub = sender?.connection;
+    if (hub === undefined || !isNestedHub(hub) || owner === undefined) {
+      deliver();
+      return;
     }
+    const reservation = Symbol();
+    held.checking = reservation;
+    const turnId = (state.activeTurn as Bag).id;
+    const current = (): boolean => {
+      const now = ctx.stateOf(chat);
+      return chats.get(chat) === held && held.checking === reservation && byChat.get(chat)?.chat === session
+        && now?.steeringMessage === steering && (now.activeTurn as Bag | undefined)?.id === turnId && senders.get(id) === sender;
+    };
+    void checkPendingStanding(hub, owner.uri, id, current, (why) => { reportStanding(hub, chat, id, why); }).then((failure) => {
+      const stillPending = current();
+      if (held.checking === reservation) delete held.checking;
+      if (!stillPending) {
+        handSteering(chat);
+        tryConsume(chat);
+      } else if (failure === undefined) deliver();
+      else if (!('detail' in failure)) {
+        senders.delete(id);
+        dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'steering', id });
+      }
+    }, (error: unknown) => {
+      if (held.checking === reservation) delete held.checking;
+      log.error(`${chat}: steering ${id} could not be checked: ${error instanceof Error ? error.message : String(error)}`);
+    });
   };
 
   /**
@@ -174,6 +213,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     if (state === undefined || owner === undefined || state.activeTurn !== undefined) return;
     const steering = state.steeringMessage as Bag | undefined;
     const kept = keptOf(chat);
+    if (kept.checking !== undefined) return;
     if (steering !== undefined && kept.submitted.has(String(steering.id ?? ''))) return;
     if (holdsTheQueue(Array.isArray(state.turns) ? (state.turns as Bag[]).at(-1) : undefined)) return;
     const head = steering ?? (Array.isArray(state.queuedMessages) ? (state.queuedMessages as Bag[])[0] : undefined);
@@ -181,14 +221,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const id = String(head.id ?? '');
     const message = (head.message ?? {}) as Bag;
     const sender = kept.senders.get(id);
-    kept.senders.delete(id);
+    const connection = sender?.connection;
+    const hub = isNestedHub(connection) ? connection : undefined;
     const turnId = crypto.randomUUID();
     const since = Date.now();
-    kept.admitted.set(turnId, id);
-    // The message's own hook, told before the turn is said, so a run it starts is running when the turn begins.
-    const hooks = kept.hooks.get(id);
-    kept.hooks.delete(id);
-    hooks?.taken?.(turnId);
     /*
      * The turn of whoever queued the message: the owner it was queued for, a
      * message of this host's, or the person on the connection that sent it.
@@ -197,11 +233,38 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
      */
     const start: Bag = { type: 'chat/turnStarted', turnId, startedAt: new Date(since).toISOString(), message, queuedMessageId: id };
     const by = sender?.owner ?? (sender?.connection === undefined ? undefined : ctx.ownerFor(sender.connection));
-    if (by !== undefined) {
-      ctx.senders.set(turnId, by);
-      ctx.kept.setSender(idOf(owner.uri), turnId, by);
-    }
-    dispatch(chat, by === undefined ? start : ctx.withSenderSaid(start, by));
+    let started = false;
+    const sayStart = (): void => {
+      started = true;
+      kept.senders.delete(id);
+      kept.admitted.set(turnId, id);
+      const hooks = kept.hooks.get(id);
+      kept.hooks.delete(id);
+      hooks?.taken?.(turnId);
+      if (by !== undefined) {
+        ctx.senders.set(turnId, by);
+        ctx.kept.setSender(idOf(owner.uri), turnId, by);
+      }
+      dispatch(chat, by === undefined ? start : ctx.withSenderSaid(start, by));
+    };
+    const reservation = Symbol();
+    const current = (): boolean => {
+      const now = ctx.stateOf(chat);
+      return kept.checking === reservation && chats.get(chat) === kept && byChat.get(chat)?.uri === owner.uri
+        && now?.activeTurn === undefined && kept.senders.get(id) === sender
+        && (now?.steeringMessage ?? (now?.queuedMessages as Bag[] | undefined)?.[0]) === head;
+    };
+    const release = (): void => { if (kept.checking === reservation) delete kept.checking; };
+    const project = (): boolean => {
+      if (started) return true;
+      const stillPending = current();
+      release();
+      if (stillPending) sayStart();
+      else queueMicrotask(() => { handSteering(chat); tryConsume(chat); });
+      return stillPending;
+    };
+    if (hub === undefined) sayStart();
+    else kept.checking = reservation;
     /*
      * Ended by this host, so nothing held against the turn is let go by
      * anything else, and its `turn_end` says how: `rejected` for a start
@@ -211,8 +274,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostTurnStarter.ts#L95-L111
      */
     const ended = (ending: 'rejected' | 'error', errorType: string, why: string): void => {
+      const projected = project();
       ctx.forgetSender(turnId);
       ctx.forgetKeys(turnId);
+      if (!projected) return;
       dispatch(chat, {
         type: 'chat/error',
         turnId,
@@ -228,20 +293,15 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     const lead = sessions.get(owner.uri);
     const provider = lead === undefined ? 'This provider' : ctx.getProviderForChat(lead, chat).provider;
-    const connection = sender?.connection;
-    const hub = head !== steering && isNestedHub(connection) ? connection : undefined;
-    let standingRefusal: keyof typeof standingMessages | undefined;
     const rejected = (why: string): void => {
-      const reason = standingRefusal ?? (why === REMOVED_TURN ? 'principal-removed' : undefined);
-      if (standingRefusal !== undefined && hub !== undefined) {
-        log(`@gate/${standingRefusal} ${chat}: queued item ${id} refused (hub protocol ${hub.protocolVersion ?? 'unknown'})`, 'warn');
-      }
-      ended('rejected', reason ?? 'rejected', why);
-      if (reason !== undefined) queueMicrotask(() => { tryConsume(chat); });
+      ended('rejected', why === REMOVED_TURN ? 'principal-removed' : 'rejected', why);
+      if (why === REMOVED_TURN) queueMicrotask(() => { tryConsume(chat); });
     };
     if (hub !== undefined && !canCheckStanding(hub)) {
-      standingRefusal = 'hub-no-standing-capability';
-      rejected(standingMessages[standingRefusal]);
+      const reason = 'hub-no-standing-capability';
+      reportStanding(hub, chat, id, { reason });
+      ended('rejected', reason, standingMessages[reason]);
+      queueMicrotask(() => { tryConsume(chat); });
       return;
     }
     if (sender?.principal?.standing?.() === false) {
@@ -259,18 +319,28 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       ended('error', 'sendFailed', attached.refusal);
       return;
     }
-    // Its start is the drain's, said above, so nothing more is said for it.
-    const queuedStanding = hub === undefined ? undefined : {
-      check: async (): Promise<string | undefined> => {
-        standingRefusal = await checkQueuedStanding(hub, owner.uri, id);
-        return standingRefusal === undefined ? undefined : standingMessages[standingRefusal];
+    const queuedAdmission = hub === undefined ? undefined : {
+      allow: async (): Promise<boolean> => {
+        const failure = await checkPendingStanding(hub, owner.uri, id, current, (why) => { reportStanding(hub, chat, id, why); });
+        if (failure === undefined && current()) return project();
+        if (failure !== undefined && !('detail' in failure) && current()) {
+          ended('rejected', failure.reason, standingMessages[failure.reason]);
+          queueMicrotask(() => { tryConsume(chat); });
+          return false;
+        }
+        const changed = !current();
+        release();
+        ctx.forgetSender(turnId);
+        ctx.forgetKeys(turnId);
+        if (changed) queueMicrotask(() => { handSteering(chat); tryConsume(chat); });
+        return false;
       },
-      refuse: rejected,
+      failed: (errorType: string, why: string) => { ended('error', errorType, why); },
     };
     ctx.beginTurn(
       () => ctx.beginOrRun(owner.chat, provider, turnId, String(message.text ?? ''), ctx.modelIn(message.model), ctx.messageFrom(message),
         sender?.connection, attached.attachments, () => undefined, () => ctx.cancelledTurns.get(chat)?.has(turnId) === true,
-        undefined, sender?.principal, queuedStanding),
+        undefined, sender?.principal, queuedAdmission),
       rejected,
       (why) => { ended('error', 'sendFailed', why); },
     );

@@ -101,7 +101,7 @@ const trusting = (): Peer & { seen: { method: string; params: Bag }[] } => ({
  * kill grace, four seconds a case. `stays` is the process that takes its kill
  * and stays, for a case that ends it with `crash` itself.
  */
-const innerHost = (agent: Agent, more: Partial<HostOptions> = {}, { stays = false, silentHub = false }: { stays?: boolean; silentHub?: boolean } = {}) => {
+const innerHost = (agent: Agent, more: Partial<HostOptions> = {}, { stays = false, silentHubChecks = 0 }: { stays?: boolean; silentHubChecks?: number } = {}) => {
   const host = createHost({ path: REPO_ROOT, agents: [agent], ...more });
   let toOuter: ((text: string) => void) | undefined;
   const ends = listeners();
@@ -112,7 +112,7 @@ const innerHost = (agent: Agent, more: Partial<HostOptions> = {}, { stays = fals
       const frame = JSON.parse(text) as Bag;
       if (frame.method === STANDING_CHECK) {
         checks.push(frame.params);
-        if (silentHub) return;
+        if (checks.length <= silentHubChecks) return;
       }
       toOuter?.(text);
     },
@@ -320,7 +320,7 @@ interface Told {
  */
 const scriptedAgent = (
   onBegin: (session: Start, turnId: string, text: string) => void,
-  extra: { models?: { id: string; name: string }[]; awaiting?: string[]; customizations?: Bag[]; expiry?: boolean } = {},
+  extra: { models?: { id: string; name: string }[]; awaiting?: string[]; customizations?: Bag[]; expiry?: boolean; onSteering?: (text: string) => void } = {},
 ): { agent: Agent; told: Told } => {
   const told: Told = { confirmed: [], answered: [], signedIn: [], expired: [], backgrounded: [], order: [] };
   const agent = {
@@ -347,6 +347,9 @@ const scriptedAgent = (
         session.emit('chat', { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text } });
         onBegin(session, turnId, text);
       },
+      ...(extra.onSteering === undefined ? {} : {
+        sendSteeringMessage: ({ text }: { text: string }) => { extra.onSteering?.(text); return true; },
+      }),
       changeModel: () => {},
       changeAgent: () => {},
       confirm: (toolCallId: string, approved: boolean, optionId?: string) => {
@@ -1016,19 +1019,53 @@ it('rechecks queued membership on the hub before the nested backend starts', asy
   }
 });
 
-it('refuses a nested queued turn when the hub does not answer the standing check', async () => {
+it('keeps a nested queued turn through a silent standing check and runs it when the hub recovers', async () => {
   const received: string[] = [];
-  const { agent } = scriptedAgent((_runtime, _turnId, text) => { received.push(text); });
-  const inner = innerHost(agent, {}, { silentHub: true });
+  const { agent } = scriptedAgent((runtime, turnId, text) => {
+    received.push(text);
+    runtime.emit('chat', { type: 'chat/turnComplete', turnId, duration: 0 });
+  });
+  const inner = innerHost(agent, {}, { silentHubChecks: 1 });
   const { seen, emit } = recorder();
   const session = nestedAgent(agent, { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 }).create(start(emit));
   try {
     session.relay?.('chat', { type: 'chat/pendingMessageSet', kind: 'queued', id: 'silent', message: { text: 'silent' } }, undefined,
       { id: 'member', roles: [], can: () => true, standing: () => true });
-    await until(() => seen.some(({ action }) => action.type === 'chat/error'));
-    expect(inner.checks).toHaveLength(1);
-    expect(seen.find(({ action }) => action.type === 'chat/error')?.action.part.error.errorType).toBe('hub-unreachable');
+    await until(() => inner.checks.length === 1);
     expect(received).toEqual([]);
+    expect((session.chatState() as Bag).queuedMessages?.map((message: Bag) => message.id)).toEqual(['silent']);
+    await until(() => received.length > 0);
+    expect(received).toEqual(['silent']);
+    expect(inner.checks).toHaveLength(2);
+    expect(seen.some(({ action }) => action.type === 'chat/error')).toBe(false);
+  } finally {
+    await session.close();
+  }
+});
+
+it('refuses revoked steering at the nested backend and lets the active turn finish', async () => {
+  const steering: string[] = [];
+  let finish: (() => void) | undefined;
+  const { agent } = scriptedAgent((runtime, turnId) => {
+    finish = () => runtime.emit('chat', { type: 'chat/turnComplete', turnId, duration: 0 });
+  }, { onSteering: (text) => { steering.push(text); } });
+  const inner = innerHost(agent, {}, { silentHubChecks: 1 });
+  const { seen, emit } = recorder();
+  const session = nestedAgent(agent, { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 }).create(start(emit));
+  let standing = true;
+  try {
+    session.sendMessage('running', 'running');
+    await until(() => finish !== undefined);
+    session.relay?.('chat', { type: 'chat/pendingMessageSet', kind: 'steering', id: 'correction', message: { text: 'correction' } }, undefined,
+      { id: 'member', roles: [], can: () => true, standing: () => standing });
+    await until(() => inner.checks.length === 1);
+    standing = false;
+    await until(() => seen.some(({ action }) => action.type === 'chat/pendingMessageRemoved' && action.id === 'correction'));
+    expect(steering).toEqual([]);
+    expect((session.chatState() as Bag).activeTurn?.id).toBe('running');
+    finish?.();
+    await until(() => seen.some(({ action }) => action.type === 'chat/turnComplete' && action.turnId === 'running'));
+    expect(seen.some(({ action }) => action.type === 'chat/error')).toBe(false);
   } finally {
     await session.close();
   }

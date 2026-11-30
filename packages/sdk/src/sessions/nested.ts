@@ -54,7 +54,7 @@ import { canvasResource, chatOfCanvas } from '../host/channels.js';
 import { STOP_FLAG } from '../host/background.js';
 import { ANSWER_TIMEOUT } from '../rpc.js';
 import { computerId } from '../machines/computers.js';
-import { NESTED_CLIENT_PREFIX, queuedId, STANDING_CHECK } from '../queued-standing.js';
+import { NESTED_CLIENT_PREFIX, pendingId, STANDING_CHECK } from '../queued-standing.js';
 import type { QueuedSource } from '../queued-standing.js';
 import { bag } from '../utils/values.js';
 import type { Agent, Start } from '../types/agent.js';
@@ -1173,7 +1173,8 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
           }
         }
         if (channel === 'chat') {
-          if (action.type === 'chat/pendingMessageRemoved' && action.kind === 'queued') queuedSources.delete(action.id);
+          if (action.type === 'chat/pendingMessageRemoved' && chat?.steeringMessage?.id !== action.id
+            && !chat?.queuedMessages?.some((message) => message.id === action.id)) queuedSources.delete(action.id);
           if (action.type === 'chat/turnStarted') {
             turn = action.turnId;
             // The node projects the start before it asks. Retain the binding until the turn ends.
@@ -1662,13 +1663,14 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
         }
       }
       gate(() => {
-        const item = queuedId(action);
+        const item = pendingId(action);
         if (item !== undefined) {
           const existing = queuedSources.get(item);
           const sameSender = existing === undefined || existing === source
             || (existing !== 'host' && source !== undefined && source !== 'host'
               && existing.id === source.id && existing.plugin === source.plugin && existing.token === source.token);
-          const unbound = existing === undefined && chat?.queuedMessages?.some((message) => message.id === item) === true;
+          const unbound = existing === undefined && (chat?.steeringMessage?.id === item
+            || chat?.queuedMessages?.some((message) => message.id === item) === true);
           const refusal: [string, string] | undefined = item === '' || source === undefined || unbound ? ['queued-origin-unknown', 'The queued item has no known sender.']
             : !sameSender ? ['queued-origin-conflict', 'This queued item belongs to another sender.']
             : !nodeChecksStanding && source !== 'host' && source.plugin === undefined
@@ -1747,7 +1749,8 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
     },
     /* Taken only while the inner chat has a turn running. */
     sendSteeringMessage: ({ id: steerId, text, from }: SteeringMessage): boolean => {
-      if (chat?.activeTurn === undefined) return false;
+      if (chat?.activeTurn === undefined || queuedSources.has(steerId)) return false;
+      queuedSources.set(steerId, 'host');
       carry('chat', {
         type: 'chat/pendingMessageSet',
         kind: 'steering',
