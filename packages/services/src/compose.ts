@@ -711,26 +711,36 @@ const RESTART_CONFIRM_STEP_MS = 200;
  * One service's live memory condition, rebuilt at every check from the machine's own memory state (#39617). The
  * steward reads this instead of the alert's prose, so the page carries the numbers the check measured.
  */
-export interface MemoryEpisode {
+export type MemoryEpisode = {
   readonly name: string;
   readonly condition: 'alarm' | 'kill';
-  /** The demand the check measured for this service. Present exactly when the pass measured it. */
-  readonly rssBytes?: number;
-  /** The value the condition is measured against: the alarm for an alarm, the kill for a kill. */
-  readonly limitBytes?: number;
-  readonly alarmBytes?: number;
-  readonly killBytes?: number;
-  /**
-   * Why this pass could not read the service's bytes (@cto f6128707). Present with no byte field: the live condition
-   * is held, never read as a recovery, until a pass measures the service below its alarm.
-   */
-  readonly unmeasured?: string;
   /** A kill's restart: the pid before and after, when the check measured them. */
   readonly pidBefore?: number;
   readonly pidAfter?: number;
   /** process-compose refused the restart, or reported no replacement pid. The episode is still live. */
   readonly restartRefused?: string;
-}
+} & (
+  | {
+      /** The demand the check measured for this service. */
+      readonly rssBytes: number;
+      /** The value the condition is measured against: the alarm for an alarm, the kill for a kill. */
+      readonly limitBytes: number;
+      readonly alarmBytes: number;
+      readonly killBytes: number;
+      readonly unmeasured?: never;
+    }
+  | {
+      /**
+       * Why this pass could not read the service's bytes (@cto f6128707): the live condition is held, never read as a
+       * recovery, until a pass measures the service below its alarm.
+       */
+      readonly unmeasured: string;
+      readonly rssBytes?: never;
+      readonly limitBytes?: never;
+      readonly alarmBytes?: never;
+      readonly killBytes?: never;
+    }
+);
 
 /** What one memory check found. */
 export interface MemoryReport {
