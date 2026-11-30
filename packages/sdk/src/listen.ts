@@ -275,9 +275,10 @@ const SPEAKS_AHP = 'ahpd speaks the Agent Host Protocol over WebSocket';
 /**
  * The headers of a plain request's answer.
  *
- * Any origin may read it, so a page served from anywhere can test a token.
+ * No `access-control-allow-origin`: a page served from anywhere could otherwise
+ * fingerprint a local host by reading a 401, a 426 or a refusal.
  */
-const PLAIN_HEADERS = { 'content-type': 'text/plain', 'access-control-allow-origin': '*' } as const;
+const PLAIN_HEADERS = { 'content-type': 'text/plain' } as const;
 
 /**
  * The status, the body and the headers of a plain request's answer: 401 with

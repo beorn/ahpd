@@ -163,11 +163,14 @@ it('leaves the forwarded claim off a socket whose request carried none', async (
   expect(openings[0]).not.toHaveProperty('forwardedFor');
 });
 
-it('gives a Node socket the User-Agent and the Origin its request carried, as sent', async () => {
+it('gives a Node socket the User-Agent and the Origin of the page this host serves, as sent', async () => {
   openings.length = 0;
   running = await listen({ port: 0 }, watching);
-  expect(await knock(`ws://127.0.0.1:${running.port}`, { 'user-agent': 'ahpc/test', origin: 'https://example.test' })).toBe('open');
-  expect(openings[0]).toMatchObject({ userAgent: 'ahpc/test', origin: 'https://example.test' });
+  // The handshake gate refuses a foreign page before this point (listen-origin.test.ts); the loopback page
+  // at the bound port is the one this host serves, and what it carried rides to the peer unchanged.
+  const own = `http://127.0.0.1:${running.port}`;
+  expect(await knock(`ws://127.0.0.1:${running.port}`, { 'user-agent': 'ahpc/test', origin: own })).toBe('open');
+  expect(openings[0]).toMatchObject({ userAgent: 'ahpc/test', origin: own });
 });
 
 it('leaves the User-Agent and the Origin off a socket whose request carried neither', async () => {
@@ -200,12 +203,12 @@ it('answers a plain request 401 when the handshake would refuse its token, and 4
   for (const refused of [await ask(), await ask('nope'), await ask(undefined, { authorization: 'Bearer nope' })]) {
     expect(refused.status).toBe(401);
     expect(await refused.text()).toBe('A connection token is required');
-    expect(refused.headers.get('access-control-allow-origin')).toBe('*');
+    expect(refused.headers.get('access-control-allow-origin')).toBeNull();
   }
   for (const admitted of [await ask(ROOT), await ask('ana-secret'), await ask(undefined, { authorization: `Bearer ${ROOT}` })]) {
     expect(admitted.status).toBe(426);
     expect(await admitted.text()).toBe('ahpd speaks the Agent Host Protocol over WebSocket');
-    expect(admitted.headers.get('access-control-allow-origin')).toBe('*');
+    expect(admitted.headers.get('access-control-allow-origin')).toBeNull();
   }
 });
 
@@ -228,7 +231,7 @@ it('answers every plain request 426 when no connection token is required', async
   running = await listen({ port: 0 }, watching);
   for (const admitted of [await ask(), await ask('nope')]) {
     expect(admitted.status).toBe(426);
-    expect(admitted.headers.get('access-control-allow-origin')).toBe('*');
+    expect(admitted.headers.get('access-control-allow-origin')).toBeNull();
   }
 });
 
@@ -240,6 +243,6 @@ it('decides a plain request and a handshake with the same door', async () => {
   expect(await door('/?tkn=nope', null)).toEqual({ admitted: false });
   const answered = await plainAnswer(door, new Request('http://127.0.0.1/?tkn=nope'));
   expect(answered.status).toBe(401);
-  expect(answered.headers.get('access-control-allow-origin')).toBe('*');
+  expect(answered.headers.get('access-control-allow-origin')).toBeNull();
   expect((await plainAnswer(door, new Request(`http://127.0.0.1/?tkn=${ROOT}`))).status).toBe(426);
 });

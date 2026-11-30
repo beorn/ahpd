@@ -556,16 +556,16 @@ describe('the handlers, called with a Request', () => {
     expect(await plain.text()).toBe('ahpd speaks the Agent Host Protocol over WebSocket');
   });
 
-  it('answers a plain request 401 for a refused token and 426 for an admitted one, from any origin', async () => {
+  it('answers a plain request 401 for a refused token and 426 for an admitted one, with no header a page could read', async () => {
     const handler = withoutApi(doorOf({ token: 'root-secret' }));
     for (const refused of [await handler(request('/')), await handler(request('/', 'nope')), await handler(request('/?tkn=nope'))]) {
       expect(refused.status).toBe(401);
       expect(await refused.text()).toBe('A connection token is required');
-      expect(refused.headers.get('access-control-allow-origin')).toBe('*');
+      expect(refused.headers.get('access-control-allow-origin')).toBeNull();
     }
     for (const admitted of [await handler(request('/', 'root-secret')), await handler(request('/?tkn=root-secret'))]) {
       expect(admitted.status).toBe(426);
-      expect(admitted.headers.get('access-control-allow-origin')).toBe('*');
+      expect(admitted.headers.get('access-control-allow-origin')).toBeNull();
     }
     const missing = await handler(request('/api/x', 'root-secret'));
     expect(missing.status).toBe(404);
@@ -593,11 +593,11 @@ describe('a plain request tests the token', () => {
       const refused = await knock(one, token);
       expect(refused.status).toBe(401);
       expect(await refused.text()).toBe('A connection token is required');
-      expect(refused.headers.get('access-control-allow-origin')).toBe('*');
+      expect(refused.headers.get('access-control-allow-origin')).toBeNull();
     }
     const admitted = await knock(one, 'root-secret');
     expect(admitted.status).toBe(426);
-    expect(admitted.headers.get('access-control-allow-origin')).toBe('*');
+    expect(admitted.headers.get('access-control-allow-origin')).toBeNull();
     const api = await get(`http://127.0.0.1:${String(one.port)}/api/status`, 'root-secret');
     expect(api.status).toBe(404);
   }, 30000);
@@ -607,10 +607,10 @@ describe('a plain request tests the token', () => {
     const refused = await knock(one, 'nope');
     expect(refused.status).toBe(401);
     expect(await refused.text()).toBe('A connection token is required');
-    expect(refused.headers.get('access-control-allow-origin')).toBe('*');
+    expect(refused.headers.get('access-control-allow-origin')).toBeNull();
     for (const admitted of [await knock(one, token), await knock(one, member)]) {
       expect(admitted.status).toBe(426);
-      expect(admitted.headers.get('access-control-allow-origin')).toBe('*');
+      expect(admitted.headers.get('access-control-allow-origin')).toBeNull();
     }
     const api = await get(`http://127.0.0.1:${String(one.port)}/api/status`);
     expect(api.status).toBe(401);
