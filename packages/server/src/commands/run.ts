@@ -9,6 +9,7 @@
  */
 
 import { serviceIdentityEnvironment } from '../service-identity.js';
+import { ASK_INDEX_SIGN_METHOD, askIndexSigner, redactAskIndexSignerReply } from '../ask-index-signer.js';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -912,7 +913,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   const traffic = new Map<number, ClientCounts>();
   const tap: Tap = (from, text, peer) => {
-    capture.write?.(lineFor(from, text, peer, transport));
+    capture.write?.(lineFor(from, from === 'host' ? redactAskIndexSignerReply(text) : text, peer, transport));
     traffic.set(peer, countFrame(traffic.get(peer), from, Buffer.byteLength(text, 'utf8'), Date.now()));
   };
 
@@ -1284,7 +1285,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   const lists = servedRecords(
     'ahpd',
     [...(peopleLists?.channels ?? []), ...policyLists.channels, pluginLists.channel, adapterLists.channel, engineLists.channel, connectorLists.channel, agentLists.channel, tunnels.channel, clients.channel, summary],
-    { ...peopleLists?.methods, ...policyLists.methods, ...pluginLists.methods, ...connectorLists.methods, ...agentLists.methods, [OPERATION_COMMAND]: operationCommand, [COMPLETIONS_COMMAND]: completionsCommand({ connectors: () => connectorLists.refs() }) },
+    { ...peopleLists?.methods, ...policyLists.methods, ...pluginLists.methods, ...connectorLists.methods, ...agentLists.methods, [OPERATION_COMMAND]: operationCommand, [COMPLETIONS_COMMAND]: completionsCommand({ connectors: () => connectorLists.refs() }), [ASK_INDEX_SIGN_METHOD]: askIndexSigner(configDir(), stamp) },
   );
 
   /*
