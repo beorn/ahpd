@@ -108,6 +108,20 @@ describe('a promoted landing (#39156 A)', () => {
     expect(seen.filter((one) => one.startsWith('POST /process/restart/'))).toHaveLength(0);
   });
 
+  it('does not treat a legacy or a newly recreated baseline as proof of a restart (#39591)', async () => {
+    const stateFile = join(dir, 'landings.json');
+    const landing = join(dir, 'releases', 'a');
+    expect(measureLandingRestarts(machine).get('web')).toMatchObject({ state: 'unknown', landing });
+    writeFileSync(stateFile, JSON.stringify({ web: landing }));
+    expect(measureLandingRestarts(machine).get('web')).toMatchObject({ state: 'unknown', landing });
+    rmSync(stateFile);
+    const first = await checkLandings(machine, LOCAL_ONLY);
+    if (!first.ok) throw new Error(first.message);
+    expect(first.restarted).toHaveLength(0);
+    expect(measureLandingRestarts({ ...machine }).get('web')).toMatchObject({ state: 'unknown', landing });
+    expect(seen.filter((one) => one.startsWith('POST /process/restart/'))).toHaveLength(0);
+  });
+
   it('restarts the resident when the landing moves, and records both pids and the elapsed time', async () => {
     const first = await checkLandings(machine, LOCAL_ONLY);
     if (!first.ok) throw new Error(first.message);
@@ -186,14 +200,25 @@ describe('a refused landing restart (#39588)', () => {
       await check();
       expect(attempts()).toBe(4);
 
+      const current = join(dir, 'releases', 'c');
+      mkdirSync(current);
+      rmSync(join(dir, 'landing-web'));
+      symlinkSync(current, join(dir, 'landing-web'));
+      expect((await check()).incidents).toEqual([{ name: 'web', message: expect.stringContaining(current) }]);
+      expect(attempts()).toBe(5);
       refuse.delete('web');
-      elapsed = 122_000;
       const recovered = await check();
       if (!recovered.ok) throw new Error(recovered.message);
       expect(recovered.restarted.map((one) => one.name)).toEqual(['web']);
       expect(recovered.incidents).toEqual([]);
-      expect(attempts()).toBe(5);
-      expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'applied', landing });
+      expect(attempts()).toBe(6);
+      expect(measureLandingRestarts({ ...machine }).get('web')).toEqual({ state: 'applied', landing: current });
+      expect(JSON.parse(readFileSync(join(dir, 'landings.json'), 'utf8')).web).toEqual({
+        kind: 'restarted', identity: current, pid: 333, at: expect.any(String),
+      });
+      rmSync(join(dir, 'landing-web'));
+      symlinkSync(landing, join(dir, 'landing-web'));
+      expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'pending', landing });
       writeFileSync(join(dir, 'landings.json'), 'corrupt state');
       expect(measureLandingRestarts(machine).get('web')).toEqual({
         state: 'unknown', landing, reason: expect.stringContaining('landings.json'),
@@ -203,6 +228,17 @@ describe('a refused landing restart (#39588)', () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  it('keeps the landing pending when restart is acknowledged but the pid does not change', async () => {
+    await checkLandings(machine, LOCAL_ONLY);
+    const landing = join(dir, 'releases', 'b');
+    rmSync(join(dir, 'landing-web'));
+    symlinkSync(landing, join(dir, 'landing-web'));
+    next.delete('web');
+    const refused = await checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 30 });
+    expect(refused).toMatchObject({ ok: false, message: expect.stringContaining('without a replacement pid') });
+    expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'pending', landing });
   });
 });
 

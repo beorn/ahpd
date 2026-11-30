@@ -1020,11 +1020,37 @@ const landingStateFile = (machine: Machine): string => join(machine.configDir, '
 const isRecordOfStrings = (value: unknown): value is Record<string, string> =>
   typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every((one) => typeof one === 'string');
 
-function readLandingState(machine: Machine): Record<string, string> {
+type LandingEntry =
+  | { readonly kind: 'baseline'; readonly identity: string }
+  | { readonly kind: 'restarted'; readonly identity: string; readonly pid: number; readonly at: string };
+type LandingState = Record<string, LandingEntry>;
+
+function readLandingState(machine: Machine): LandingState {
   const file = landingStateFile(machine);
   const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
-  if (!isRecordOfStrings(parsed)) throw new Error(`${file} must map service names to landing identities`);
-  return parsed;
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`${file} must map service names to landing entries`);
+  }
+  const state: LandingState = Object.create(null);
+  for (const [name, value] of Object.entries(parsed)) {
+    if (typeof value === 'string') {
+      state[name] = { kind: 'baseline', identity: value };
+      continue;
+    }
+    if (typeof value?.identity === 'string') {
+      if (value.kind === 'baseline') {
+        state[name] = { kind: 'baseline', identity: value.identity };
+        continue;
+      }
+      if (value.kind === 'restarted' && Number.isSafeInteger(value.pid) && value.pid > 0 &&
+        typeof value.at === 'string' && Number.isFinite(Date.parse(value.at))) {
+        state[name] = { kind: 'restarted', identity: value.identity, pid: value.pid, at: value.at };
+        continue;
+      }
+    }
+    throw new Error(`${file} has an invalid landing entry for ${name}`);
+  }
+  return state;
 }
 
 /** The landing identities this machine's file names, by service. */
@@ -1059,7 +1085,7 @@ export type LandingRestartObservation =
 
 export function measureLandingRestarts(machine: ComposeMachine): Map<string, LandingRestartObservation> {
   const landingPaths = landingsOf(machine);
-  let applied: Record<string, string> | undefined;
+  let applied: LandingState | undefined;
   let unreadable: string | undefined;
   try {
     applied = readLandingState(machine);
@@ -1067,12 +1093,12 @@ export function measureLandingRestarts(machine: ComposeMachine): Map<string, Lan
   catch (error) {
     unreadable = `cannot read ${landingStateFile(machine)}: ${describeLandingError(error)}`;
   }
-  return new Map([...landingPaths].map(([name, target]) => {
+  return new Map([...landingPaths].map(([name, target]): [string, LandingRestartObservation] => {
     const landing = landingIdentity(target);
     const seen = applied?.[name];
-    return [name, seen === undefined
-      ? { state: 'unknown', landing, reason: unreadable ?? `${name} has no recorded landing identity` }
-      : { state: seen === landing ? 'applied' : 'pending', landing }];
+    if (seen !== undefined && seen.identity !== landing) return [name, { state: 'pending', landing }];
+    if (seen?.kind === 'restarted') return [name, { state: 'applied', landing }];
+    return [name, { state: 'unknown', landing, reason: unreadable ?? `${name} has no confirmed restart for this landing` }];
   }));
 }
 
@@ -1136,8 +1162,8 @@ async function restartAndConfirmPid(
  * The identity is where the entry's landing resolves to now, so a promotion reads as a different real path and
  * nothing else counts as one. The first check for a service records the baseline and restarts nothing: a machine
  * never checked has no before to compare. A restart is followed by a bounded wait for a pid that differs, so the
- * recorded new pid is the one process-compose started rather than a guess; when none appears in the window the
- * restart is still recorded, with `newPid: null`, instead of pretending it worked.
+ * recorded new pid is the one process-compose started rather than a guess. A restart call without a confirmed
+ * replacement pid leaves the last landing in place and is eligible for retry.
  */
 export async function checkLandings(
   machine: Machine,
@@ -1154,7 +1180,7 @@ export async function checkLandings(
   try {
     const landings = landingsOf(machine);
     if (landings.size === 0) return { ok: true, checked: 0, restarted: [], incidents: incidents() };
-    let state: Record<string, string>;
+    let state: LandingState;
     try {
       state = readLandingState(machine);
     }
@@ -1162,7 +1188,7 @@ export async function checkLandings(
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         return refuse('DRIVER_FAILED', `cannot read ${landingStateFile(machine)}: ${describeLandingError(error)}`);
       }
-      state = {};
+      state = Object.create(null);
     }
     // The common case is nothing moved, and then the driver asks process-compose nothing at all: every tick of a
     // short cadence costs one symlink read per service, not a socket round trip.
@@ -1170,9 +1196,9 @@ export async function checkLandings(
     let baselined = false;
     for (const [name, target] of landings) {
       const identity = landingIdentity(target);
-      const seen = state[name];
+      const seen = state[name]?.identity;
       if (seen === undefined) {
-        state[name] = identity;
+        state[name] = { kind: 'baseline', identity };
         baselined = true;
         continue;
       }
@@ -1199,7 +1225,8 @@ export async function checkLandings(
       const { pid: newPid, callFailed, elapsedMs } = await restartAndConfirmPid(machine, name, oldPid ?? undefined, {
         timeoutMs, pollMs,
       });
-      if (callFailed !== undefined && newPid === undefined) {
+      if (newPid === undefined) {
+        const reason = callFailed ?? `process-compose acknowledged the restart without a replacement pid within ${timeoutMs} ms`;
         const previous = failures.get(name);
         const failure = previous?.identity === identity
           ? previous
@@ -1209,19 +1236,19 @@ export async function checkLandings(
           failure.retryAt = Date.now() + LANDING_RETRY_MS;
         }
         if (failure.attempts >= LANDING_REFUSAL_LIMIT || failure.incident !== undefined) {
-          failure.incident = `${name}: restart for landing ${identity} was refused by process-compose: ${callFailed}`;
+          failure.incident = `${name}: restart for landing ${identity} was not confirmed: ${reason}`;
         } else {
-          refused.push(`${name}: ${callFailed}`);
+          refused.push(`${name}: ${reason}`);
         }
         failures.set(name, failure);
         continue;
       }
       const restart: LandingRestart = {
-        name, from: seen, to: identity, oldPid, newPid: newPid ?? null, elapsedMs,
+        name, from: seen, to: identity, oldPid, newPid, elapsedMs,
         ...(callFailed === undefined ? {} : { callFailed }),
       };
       restarted.push(restart);
-      state[name] = identity;
+      state[name] = { kind: 'restarted', identity, pid: newPid, at: new Date().toISOString() };
       save();
       failures.delete(name);
       writeLog(machine.changeLog, {
