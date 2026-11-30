@@ -157,7 +157,7 @@ const systemOf = (state: Bag): Bag => {
 it('adds the kind\'s system tunnel after listening, and starts only the enabled records', async () => {
   seed('kept', { kind: 'fixture', plugin: 'tunnel-fixture', purpose: 'person', enabled: true, port: 8081 });
   seed('off', { kind: 'fixture', plugin: 'tunnel-fixture', purpose: 'person', enabled: false, port: 8082 });
-  const one = await daemon({ plugins: [FIXTURE], sessions: 'memory', automations: 'memory' });
+  const one = await daemon({ plugins: [FIXTURE], withoutConnectionToken: true, sessions: 'memory', automations: 'memory' });
 
   const state = await stateOf(one);
   const system = systemOf(state);
@@ -178,7 +178,7 @@ it('adds the kind\'s system tunnel after listening, and starts only the enabled 
 });
 
 it('answers a route to a tunnel\'s URL, which was never configured', async () => {
-  const one = await daemon({ plugins: [FIXTURE], sessions: 'memory', automations: 'memory' });
+  const one = await daemon({ plugins: [FIXTURE], withoutConnectionToken: true, sessions: 'memory', automations: 'memory' });
   const system = systemOf(await stateOf(one));
   const host = new URL(String(system['url'])).hostname;
 
@@ -206,7 +206,7 @@ it('answers the API a tunnel\'s URL with tunnelHosts on', async () => {
 
 // Sends SIGTERM, which Windows delivers as a kill: the daemon never runs its stop.
 it.skipIf(!posix)('stops every running tunnel before the plugins hear stopping', async () => {
-  const one = await daemon({ plugins: [FIXTURE], sessions: 'memory', automations: 'memory' });
+  const one = await daemon({ plugins: [FIXTURE], withoutConnectionToken: true, sessions: 'memory', automations: 'memory' });
   const system = systemOf(await stateOf(one));
 
   one.child.kill('SIGTERM');

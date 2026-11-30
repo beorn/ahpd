@@ -609,7 +609,8 @@ describe('the record on disk', () => {
   } => {
     const child = spawn(
       process.execPath,
-      [MAIN, '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check', ...argv],
+      [MAIN, '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND,
+        '--sessions', 'memory', '--automations', 'memory', '--no-update-check', ...argv],
       {
         cwd: REPO,
         env: {

@@ -226,7 +226,7 @@ const status = (text: string): number => Number(/^HTTP\/1\.1 (\d+)/u.exec(text)?
 
 describe('a malformed request', () => {
   it('answers 400 with the API off, and the daemon keeps answering', async () => {
-    const one = await daemon({ plugins: [BACKEND] });
+    const one = await daemon({ plugins: [BACKEND] }, ['--without-connection-token']);
     const said = await raw(one.port, 'GET /api/status HTTP/1.1\r\nHost: a b\r\nConnection: close\r\n\r\n');
     expect(said.startsWith('HTTP/1.1 400')).toBe(true);
     const after = await get(`http://127.0.0.1:${String(one.port)}/api/status`);
@@ -314,7 +314,7 @@ const guarded = async (): Promise<{ one: Daemon; member: string; admin: string; 
 
 describe('httpApi in the configuration', () => {
   it('answers /api with 404 when it is off', async () => {
-    const one = await daemon({ plugins: [BACKEND] });
+    const one = await daemon({ plugins: [BACKEND] }, ['--without-connection-token']);
     expect(one.apiPort).toBe(-1);
     const response = await get(`http://127.0.0.1:${String(one.port)}/api/status`);
     expect(response.status).toBe(404);
@@ -356,8 +356,13 @@ describe('httpApi in the configuration', () => {
   }, 20000);
 
   it('starts with a users directory and no deployment token', async () => {
+    const directory = fileUsers({ path: usersFile });
+    await directory.add('fixture-admin', ['admin']);
+    const credential = await directory.mint('fixture-admin');
     const one = await daemon({ httpApi: true,users: usersFile, plugins: [BACKEND] });
     expect(one.apiPort).toBe(one.port);
+    const response = await get(`http://127.0.0.1:${String(one.apiPort)}/api/user/list`, credential);
+    expect(response.status).toBe(200);
   }, 30000);
 });
 
@@ -685,9 +690,12 @@ describe('a request signs in', () => {
 
   // The stand-in npm is a shell script, which Windows does not run.
   it.skipIf(!posix)('serves a plugin update only to the deployment token, and answers what moved', async () => {
+    const manifest = { entry: './index.mjs' };
     writeFileSync(join(home, 'ahpd', 'package.json'), JSON.stringify({ dependencies: { 'left-pad': '^1.0.0', 'right-pad': '^1.0.0' } }));
     mkdirSync(join(home, 'ahpd', 'node_modules', 'left-pad'), { recursive: true });
-    writeFileSync(join(home, 'ahpd', 'node_modules', 'left-pad', 'package.json'), JSON.stringify({ name: 'left-pad', version: '1.0.0' }));
+    writeFileSync(join(home, 'ahpd', 'node_modules', 'left-pad', 'package.json'), JSON.stringify({
+      name: 'left-pad', version: '1.0.0', ahpd: manifest,
+    }));
     const log = join(home, 'npm.log');
     const directory = fileUsers({ path: usersFile });
     await directory.add('root', ['admin']);
@@ -695,7 +703,7 @@ describe('a request signs in', () => {
     const one = await daemon(
       { httpApi: true,plugins: [BACKEND] },
       ['--connection-token', 'root-secret', '--users', usersFile],
-      fakeNpm({ FAKE_NPM_LOG: log, FAKE_NPM_LANDS: 'left-pad 1.3.0' }),
+      fakeNpm({ FAKE_NPM_LOG: log, FAKE_NPM_LANDS: 'left-pad 1.3.0', FAKE_NPM_AHPD: JSON.stringify(manifest) }),
     );
     const url = `http://127.0.0.1:${String(one.port)}/api/plugin/update`;
     const refused = await post(url, admin, { name: ['all'] });
@@ -709,8 +717,9 @@ describe('a request signs in', () => {
     expect((await mixed.json() as { message: string }).message).toContain('ahpd plugin update all');
 
     const moved = await post(url, 'root-secret', { name: ['left-pad'] });
-    expect(moved.status).toBe(200);
-    expect(await moved.json()).toEqual({ plugins: [{ name: 'left-pad', from: '1.0.0', to: '1.3.0' }], restart: true });
+    const movedBody = await moved.json();
+    expect(moved.status, JSON.stringify(movedBody)).toBe(200);
+    expect(movedBody).toEqual({ plugins: [{ name: 'left-pad', from: '1.0.0', to: '1.3.0' }], restart: true });
     expect(readFileSync(log, 'utf8')).toContain(`start install --prefix ${join(home, 'ahpd')} --legacy-peer-deps @ahpd/sdk@${version()} left-pad@latest`);
 
     // The same update again moves nothing: an empty list, and no restart.

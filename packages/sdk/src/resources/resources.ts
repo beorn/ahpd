@@ -1,4 +1,4 @@
-import { constants, watch as watchPath } from 'node:fs';
+import { constants, realpathSync, statSync, watch as watchPath } from 'node:fs';
 import { cp, lstat, open, mkdir as makeDir, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,15 +7,7 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import type { Entry, Metadata, Read, ReadRange, ResourceChange, ResourceStore, WatchOptions, Watcher, Write } from '../types/resources.js';
 
 /**
- * The host's filesystem, as the reference host serves it: all of it.
- *
- * The connection token is the boundary, not the served directories. A client
- * that may connect may list any directory, which is what the window's folder
- * dialog does to let somebody pick where a session goes - it walks the disk
- * through `resourceList` and checks the pick with `resourceResolve`, and a
- * host that refused everything outside `--path` left that dialog able to
- * pick nothing. `--path` says where the catalogue looks and where a session
- * goes by default; it never said who may read what.
+ * A host's filesystem, optionally restricted to a deployment's declared roots.
  *
  * `node:fs/promises` and `node:path` are used here because all three
  * supported runtimes provide them.
@@ -137,6 +129,76 @@ export async function writable(uri: string): Promise<string> {
   }
 }
 
+type PathMode = 'target' | 'write' | 'entry';
+type FilePath = (uri: string, operation: string, mode?: PathMode) => Promise<string>;
+
+const unrestrictedPath: FilePath = async (uri, _operation, mode) => {
+  if (mode === 'write') return writable(uri);
+  const target = await allowed(uri);
+  return mode === 'entry' ? pathOf(uri) : target;
+};
+
+export class FileRootError extends RpcError {
+  readonly reason: string;
+
+  constructor(operation: string, reason: string) {
+    super(REFUSED, `@gate/ahpd-file-root: ${operation}: ${reason}`);
+    this.reason = reason;
+  }
+}
+
+/** Resolve a missing path from its nearest existing ancestor without accepting dangling links. */
+async function realOrMissing(path: string, operation: string): Promise<string> {
+  try { return await realpath(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new FileRootError(operation, 'Cannot resolve the file target.');
+    }
+  }
+  try {
+    await lstat(path);
+  }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new FileRootError(operation, 'Cannot resolve the file entry.');
+    }
+    const parent = dirname(path);
+    if (parent !== path) return join(await realOrMissing(parent, operation), basename(path));
+  }
+  throw new FileRootError(operation, 'Cannot resolve the file target.');
+}
+
+function restrictedPath(roots: readonly string[]): FilePath {
+  const canonical = roots.map((root) => {
+    try {
+      const path = realpathSync(root);
+      if (statSync(path).isDirectory()) return path;
+    }
+    catch { /* name the configured directory without filesystem error details */ }
+    throw new FileRootError('startup', `Cannot resolve declared directory ${JSON.stringify(root)}.`);
+  });
+  const check = (path: string, operation: string): string => {
+    if (canonical.some((root) => {
+      const child = relative(root, path);
+      return child !== '..' && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+    })) return path;
+    throw new FileRootError(operation, 'The file target is outside the declared folders.');
+  };
+  return async (uri, operation, mode = 'target') => {
+    if (canonical.length === 0) throw new FileRootError(operation, 'No file folders are declared.');
+    const asked = pathOf(uri);
+    if (!isAbsolute(asked) || (process.platform === 'win32' && asked.startsWith('\\\\'))) {
+      throw new FileRootError(operation, 'The file target must be a local absolute path.');
+    }
+    const target = check(await realOrMissing(asked, operation), operation);
+    if (mode === 'target' || dirname(asked) === asked) return target;
+    // Mutations and no-follow metadata act on the final directory entry.
+    // Check that entry as well as what it resolves to before returning it.
+    const parent = await realOrMissing(dirname(asked), operation);
+    return check(join(parent, basename(asked)), operation);
+  };
+}
+
 /** The validator `resourceWrite`'s `ifMatch` compares against. */
 const tagOf = (size: number, mtimeMs: number): string => `W/"${size.toString(16)}-${Math.trunc(mtimeMs).toString(16)}"`;
 
@@ -146,8 +208,8 @@ const tagOf = (size: number, mtimeMs: number): string => `W/"${size.toString(16)
 const writes = new Map<string, Promise<void>>();
 
 /** One directory's entries, names only. */
-export async function list(uri: string): Promise<Entry[]> {
-  const path = await allowed(uri);
+export async function list(uri: string, filePath = unrestrictedPath, operation = 'list'): Promise<Entry[]> {
+  const path = await filePath(uri, operation);
   const found = await readdir(path, { withFileTypes: true }).catch(() => {
     throw new RpcError(NOT_FOUND, `No directory at ${uri}`);
   });
@@ -165,9 +227,8 @@ export async function list(uri: string): Promise<Entry[]> {
  * the link points at, or what the link is - and they have different answers
  * for size and type.
  */
-export async function resolve(uri: string, followSymlinks = true): Promise<Metadata> {
-  const path = await allowed(uri);
-  const asked = followSymlinks ? path : pathOf(uri);
+export async function resolve(uri: string, followSymlinks = true, filePath = unrestrictedPath): Promise<Metadata> {
+  const asked = await filePath(uri, 'resolve', followSymlinks ? 'target' : 'entry');
   // `stat` describes the destination.  A caller that explicitly declined to
   // follow links asked about the directory entry itself, for which `lstat` is
   // the corresponding operation.
@@ -175,7 +236,7 @@ export async function resolve(uri: string, followSymlinks = true): Promise<Metad
     throw new RpcError(NOT_FOUND, `Nothing at ${uri}`);
   });
   return {
-    uri: uriOf(followSymlinks ? path : asked),
+    uri: uriOf(asked),
     type: found.isDirectory() ? 'directory' : found.isSymbolicLink() ? 'symlink' : 'file',
     ...(found.isDirectory() ? {} : { size: found.size }),
     mtime: found.mtime.toISOString(),
@@ -212,9 +273,10 @@ function textual(bytes: Buffer): boolean {
  * hundred thousand times, so anything not recognisably textual comes back
  * base64 whatever was asked for - which the protocol allows for exactly this.
  */
-export async function read(uri: string, wanted?: string): Promise<Read> {
-  const path = await allowed(uri);
-  const bytes = await readFile(path).catch(() => {
+export async function read(uri: string, wanted?: string, filePath = unrestrictedPath): Promise<Read> {
+  const path = await filePath(uri, 'read');
+  const flags = filePath === unrestrictedPath ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW;
+  const bytes = await readFile(path, { flag: flags }).catch(() => {
     throw new RpcError(NOT_FOUND, `No file at ${uri}`);
   });
   if (wanted === 'base64' || !textual(bytes)) {
@@ -247,9 +309,10 @@ function wholeUtf8(bytes: Buffer): Buffer {
  * not UTF-8 does.
  * https://github.com/microsoft/agent-host-protocol/blob/v1.1.0/types/common/commands.ts#L866-L920
  */
-export async function readRange(uri: string, wanted: string | undefined, range: ReadRange): Promise<Read> {
-  const path = await allowed(uri);
-  const handle = await open(path, 'r').catch(() => {
+export async function readRange(uri: string, wanted: string | undefined, range: ReadRange, filePath = unrestrictedPath): Promise<Read> {
+  const path = await filePath(uri, 'readRange');
+  const flags = filePath === unrestrictedPath ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW;
+  const handle = await open(path, flags).catch(() => {
     throw new RpcError(NOT_FOUND, `No file at ${uri}`);
   });
   try {
@@ -276,12 +339,15 @@ export async function readRange(uri: string, wanted: string | undefined, range: 
  * `@src/ho` complete to `@src/host.ts` rather than looking for a file called
  * `src/ho`.
  */
-export async function complete(typed: string, base: string, limit = 50): Promise<string[]> {
+export async function complete(typed: string, base: string, limit = 50, filePath = unrestrictedPath): Promise<string[]> {
   const cut = typed.lastIndexOf('/');
   const inside = cut === -1 ? '' : typed.slice(0, cut + 1);
   const prefix = cut === -1 ? typed : typed.slice(cut + 1);
   const where = join(base, inside);
-  const found = await list(uriOf(where)).catch(() => [] as Entry[]);
+  const found = await list(uriOf(where), filePath, 'complete').catch((error: unknown) => {
+    if (error instanceof FileRootError) throw error;
+    return [] as Entry[];
+  });
   return found
     .filter((entry) => entry.name.toLowerCase().startsWith(prefix.toLowerCase()))
     // A directory keeps its slash, so the next keystroke goes into it rather
@@ -304,7 +370,7 @@ export async function complete(typed: string, base: string, limit = 50): Promise
  * putting it back is both the simplest form and the only one that can honour
  * `insert` at all.
  */
-export async function write(uri: string, content: Write): Promise<void> {
+export async function write(uri: string, content: Write, filePath = unrestrictedPath): Promise<void> {
   /*
    * `ahpc` carries a second copy of everything below, in its `publish.ts`.
    *
@@ -315,7 +381,7 @@ export async function write(uri: string, content: Write): Promise<void> {
    * What is not deliberate is fixing one and not the other: everything here
    * was wrong in both at once, and was corrected in both at once.
    */
-  const path = await writable(uri);
+  const path = await filePath(uri, 'write', 'write');
   const before = writes.get(path) ?? Promise.resolve();
   const operation = before.catch(() => {}).then(() => writeAt(path, uri, content));
   writes.set(path, operation);
@@ -418,8 +484,8 @@ async function writeAt(path: string, uri: string, content: Write): Promise<void>
  * than emptied: the protocol has the flag so that deleting a tree is
  * something a client asked for in as many words.
  */
-export async function erase(uri: string, recursive = false): Promise<void> {
-  const path = await writable(uri);
+export async function erase(uri: string, recursive = false, filePath = unrestrictedPath): Promise<void> {
+  const path = await filePath(uri, 'delete', 'write');
   const found = await stat(path).catch(() => {
     throw new RpcError(NOT_FOUND, `Nothing at ${uri}`);
   });
@@ -432,8 +498,8 @@ export async function erase(uri: string, recursive = false): Promise<void> {
 }
 
 /** Make a directory, and the parents it needs. */
-export async function mkdir(uri: string): Promise<void> {
-  const path = await writable(uri);
+export async function mkdir(uri: string, filePath = unrestrictedPath): Promise<void> {
+  const path = await filePath(uri, 'mkdir', 'write');
   await makeDir(path, { recursive: true }).catch((error: NodeJS.ErrnoException) => {
     // `recursive` already tolerates an existing directory, so this is a *file*
     // in the way - which is a different thing to say.
@@ -452,9 +518,9 @@ export async function mkdir(uri: string): Promise<void> {
  * followed through a symbolic link at the destination, for the same reason a
  * write is not.
  */
-async function pair(source: string, destination: string, failIfExists: boolean) {
-  const from = await allowed(source);
-  const to = await writable(destination);
+async function pair(source: string, destination: string, failIfExists: boolean, filePath: FilePath, operation: string) {
+  const from = await filePath(source, operation);
+  const to = await filePath(destination, operation, 'write');
   await stat(from).catch(() => {
     throw new RpcError(NOT_FOUND, `Nothing at ${source}`);
   });
@@ -468,22 +534,29 @@ async function pair(source: string, destination: string, failIfExists: boolean) 
 }
 
 /** Rename. */
-export async function move(source: string, destination: string, failIfExists = false): Promise<void> {
-  const { from, to } = await pair(source, destination, failIfExists);
+export async function move(source: string, destination: string, failIfExists = false, filePath = unrestrictedPath): Promise<void> {
+  const { from, to } = await pair(source, destination, failIfExists, filePath, 'move');
   await rename(from, to).catch((error: NodeJS.ErrnoException) => {
     throw new RpcError(REFUSED, `Could not move ${source}: ${error.message}`);
   });
 }
 
 /** Copy. */
-export async function copy(source: string, destination: string, failIfExists = false): Promise<void> {
-  const { from, to } = await pair(source, destination, failIfExists);
+export async function copy(source: string, destination: string, failIfExists = false, filePath = unrestrictedPath): Promise<void> {
+  const { from, to } = await pair(source, destination, failIfExists, filePath, 'copy');
   const found = await stat(from);
   // Files use the same guarded open as resourceWrite; directories need a tree walk.
+  const filter = filePath === unrestrictedPath ? undefined : async (source: string, destination: string) => {
+    await filePath(source, 'copy');
+    await filePath(destination, 'copy', 'write');
+    return true;
+  };
+  const flags = filePath === unrestrictedPath ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW;
   const run = found.isDirectory()
-    ? cp(from, to, { recursive: true, force: !failIfExists, errorOnExist: failIfExists })
-    : readFile(from).then((bytes) => write(uriOf(to), { data: bytes.toString('base64'), encoding: 'base64' }));
+    ? cp(from, to, { recursive: true, force: !failIfExists, errorOnExist: failIfExists, ...(filter === undefined ? {} : { filter }) })
+    : readFile(from, { flag: flags }).then((bytes) => write(uriOf(to), { data: bytes.toString('base64'), encoding: 'base64' }, filePath));
   await run.catch((error: NodeJS.ErrnoException) => {
+    if (error instanceof FileRootError) throw error;
     throw new RpcError(REFUSED, `Could not copy ${source}: ${error.message}`);
   });
 }
@@ -556,8 +629,9 @@ export async function watch(
   uri: string,
   options: WatchOptions,
   onChange: (changes: ResourceChange[]) => void,
+  filePath = unrestrictedPath,
 ): Promise<Watcher> {
-  const path = await allowed(uri);
+  const path = await filePath(uri, 'watch');
   const target = await stat(path).catch(() => {
     throw new RpcError(NOT_FOUND, `Nothing at ${uri}`);
   });
@@ -596,7 +670,16 @@ export async function watch(
     void (async () => {
       const items: ResourceChange[] = [];
       for (const full of held) {
-        const found = await stat(full).catch(() => undefined);
+        let target = full;
+        if (filePath !== unrestrictedPath) {
+          try { target = await filePath(full, 'watch'); }
+          catch (error) {
+            // An event is not a new file grant. Skip entries outside the store.
+            if (error instanceof FileRootError) continue;
+            throw error;
+          }
+        }
+        const found = await stat(target).catch(() => undefined);
         if (found === undefined) {
           announced.delete(full);
           items.push({ uri: uriOf(full), type: 'deleted' });
@@ -640,6 +723,8 @@ export async function watch(
 
 /**
  * The filesystem this process is on, as a host's `ResourceStore`.
+ * An undefined `roots` is unrestricted. An empty `roots` array denies every
+ * file operation. A nonempty array grants the canonical declared directories.
  *
  * Kept out of `createHost` so the protocol imports no runtime: this file is
  * the one that touches `node:fs`, and a host that never opens a file never
@@ -649,8 +734,19 @@ export async function watch(
  * createHost({ path, agents, resources: fileResources() });
  * ```
  */
-export const fileResources = (): ResourceStore => ({
-  list, read, readRange, resolve, complete,
-  write, delete: erase, mkdir, move, copy,
-  watch,
-});
+export function fileResources({ roots }: { roots?: readonly string[] | undefined } = {}): ResourceStore {
+  const filePath = roots === undefined ? unrestrictedPath : restrictedPath(roots);
+  return {
+    list: (uri) => list(uri, filePath),
+    read: (uri, wanted) => read(uri, wanted, filePath),
+    readRange: (uri, wanted, range) => readRange(uri, wanted, range, filePath),
+    resolve: (uri, followSymlinks) => resolve(uri, followSymlinks, filePath),
+    complete: (typed, base, limit) => complete(typed, base, limit, filePath),
+    write: (uri, content) => write(uri, content, filePath),
+    delete: (uri, recursive) => erase(uri, recursive, filePath),
+    mkdir: (uri) => mkdir(uri, filePath),
+    move: (source, destination, failIfExists) => move(source, destination, failIfExists, filePath),
+    copy: (source, destination, failIfExists) => copy(source, destination, failIfExists, filePath),
+    watch: (uri, options, onChange) => watch(uri, options, onChange, filePath),
+  };
+}

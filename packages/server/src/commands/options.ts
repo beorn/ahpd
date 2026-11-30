@@ -630,7 +630,7 @@ export const serverFields = {
   host: {
     type: 'string',
     title: 'Bind address',
-    description: 'Bind here. Default 127.0.0.1. Pass 0.0.0.0 to accept from other machines, which needs a token.',
+    description: 'Bind here. Default 127.0.0.1. Network listeners require a connection token or users file unless explicit development mode is selected.',
     cli: { value: 'ADDR' },
   },
   stdio: {
@@ -666,7 +666,7 @@ export const serverFields = {
   },
   withoutConnectionToken: {
     type: 'boolean',
-    description: 'Accept any connection. Only when the port is already reachable by nobody else.',
+    description: 'Allow startup without connection authentication for local development. Use only on a private listener.',
   },
   configFile: {
     type: 'string',
@@ -1716,9 +1716,12 @@ export function secret(options: Options): { token?: string; from: string } {
     writeFileSync(options.tokenFile, `${made}\n`, { mode: 0o600 });
     return { token: made, from: `token: written to ${options.tokenFile}` };
   }
-  // Loopback needs no secret - anything reaching it is already on this
-  // machine. Any other address does, and starting without one there would be
-  // a host on the network that anybody can drive.
+  if (!options.stdio) {
+    // The foreground start validates the directory before binding any listener.
+    if (options.users !== undefined) return { from: 'users: from --users' };
+    stop('@gate/ahpd-network-auth: Network startup requires --connection-token, --connection-token-file, or a nonempty --users file. '
+      + 'For local development, explicitly pass --without-connection-token.');
+  }
   const loopback = options.host === '127.0.0.1' || options.host === '::1' || options.host === 'localhost';
   if (!loopback) {
     stop(`Binding ${options.host} exposes this host beyond this machine.\n`
