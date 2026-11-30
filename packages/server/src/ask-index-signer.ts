@@ -29,6 +29,16 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** The real reply goes only to the authorized Hightea peer. A local debugging capture redacts its proofs. */
+export function redactAskIndexSignerReply(text: string): string {
+  if (!text.includes('"operationSignature"')) return text;
+  let frame: unknown;
+  try { frame = JSON.parse(text); } catch { return text; }
+  if (!record(frame) || !record(frame.result) || typeof frame.result.operationSignature !== 'string') return text;
+  const { operationSignature: _operation, postSignature: _post, ...metadata } = frame.result;
+  return JSON.stringify({ ...frame, result: { ...metadata, signatures: '[redacted]' } });
+}
+
 async function readPrivateFile(path: string, field: string): Promise<string> {
   try {
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -96,7 +106,23 @@ export function askIndexSigner(configDir: string, log: (message: string) => void
         cureMemberId, key, firstFailureAt, operation, askId, ifVersion,
       ]));
       log(`Ask index watcher ${agentMemberId} in room ${alertRoomId}: ${operation} ${key}`);
-      return { keyId, operationSignature: sign(null, bytes, privateKey).toString('base64url') };
+      const operationSignature = sign(null, bytes, privateKey).toString('base64url');
+      if (operation === 'withdraw') return { keyId, operationSignature };
+
+      // Same version-1 signed-post fields as a member-ask post. The daemon supplies the text and reply id.
+      const createdAt = new Date().toISOString();
+      const post = Buffer.from(JSON.stringify({
+        v: 1,
+        workspaceId,
+        roomId: alertRoomId,
+        rootMessageId: null,
+        authorMemberId: agentMemberId,
+        clientId: `ask:${key}:${firstFailureAt}`,
+        body: `@[Alert owner](${cureMemberId}) The Ask list for room ${sourceRoomId} has not updated for at least 15 minutes.`,
+        attachmentIds: [],
+        createdAt,
+      }));
+      return { keyId, operationSignature, postSignature: { keyId, createdAt, signature: sign(null, post, privateKey).toString('base64url') } };
     },
   };
 }

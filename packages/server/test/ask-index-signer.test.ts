@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
-import { askIndexSigner } from '../src/ask-index-signer.js';
+import { askIndexSigner, redactAskIndexSignerReply } from '../src/ask-index-signer.js';
 
 const payload = {
   workspaceId: 'ws_acme', roomId: 'r_source', alertRoomId: 'r_alerts', agentMemberId: 'mem_watcher',
@@ -24,11 +24,21 @@ test('the owner-enrolled host signs only its configured Ask incident operation',
   const logs: string[] = [];
   const method = askIndexSigner(configDir, line => logs.push(line));
   const call = (input: Record<string, unknown>, owner: 'plugin:hightea-host' | 'user:other' = 'plugin:hightea-host') =>
-    method.handle(input, undefined, 'fixture', owner) as Promise<{ keyId: string; operationSignature: string }>;
+    method.handle(input, undefined, 'fixture', owner) as Promise<{ keyId: string; operationSignature: string; postSignature?: { createdAt: string; signature: string } }>;
   const signed = await call(payload);
   expect(signed.keyId).toBe(keyId);
   const canonical = '["hightea.ask-index-incident.v1","ws_acme","r_source","r_alerts","mem_watcher","mem_owner","ask-index-send:r_source",1796011000000,"create",null,null]';
   expect(verify(null, Buffer.from(canonical), publicKey, Buffer.from(signed.operationSignature, 'base64url'))).toBe(true);
+  expect(signed.postSignature).toBeDefined();
+  const post = JSON.stringify({
+    v: 1, workspaceId: 'ws_acme', roomId: 'r_alerts', rootMessageId: null, authorMemberId: 'mem_watcher',
+    clientId: 'ask:ask-index-send:r_source:1796011000000',
+    body: '@[Alert owner](mem_owner) The Ask list for room r_source has not updated for at least 15 minutes.',
+    attachmentIds: [], createdAt: signed.postSignature!.createdAt,
+  });
+  expect(verify(null, Buffer.from(post), publicKey, Buffer.from(signed.postSignature!.signature, 'base64url'))).toBe(true);
+  const capture = redactAskIndexSignerReply(JSON.stringify({ jsonrpc: '2.0', id: 'fixture', result: signed }));
+  expect(JSON.parse(capture)).toEqual({ jsonrpc: '2.0', id: 'fixture', result: { keyId, signatures: '[redacted]' } });
   expect(logs).toEqual(['Ask index watcher mem_watcher in room r_alerts: create ask-index-send:r_source']);
   expect(logs.join('')).not.toContain(signed.operationSignature);
 
