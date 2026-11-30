@@ -1032,6 +1032,7 @@ export function piSession(
       ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
       ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
       ...(tools.length > 0 ? { tools } : {}),
+      ...(options.builtinTools === false ? { builtinTools: false } : {}),
       /*
        * The host's shell authentication variables, for the shell pi runs
        * commands in: pi is in this process, so there is no agent process to
@@ -1054,6 +1055,10 @@ export function piSession(
       ...(found === undefined || off.size === 0 ? {} : { switchedOff: switchedOffPaths(found, off) }),
     });
     live = backend;
+    const activeTools = backend.activeTools?.();
+    if (activeTools !== undefined) {
+      options.log?.(`${provider}: session ${backend.id} active tools: ${activeTools.join(', ') || '(none)'}`, 'info');
+    }
     /*
      * What pi loaded, listed and said where it moved, as the CLI's own list is
      * said once it answers.

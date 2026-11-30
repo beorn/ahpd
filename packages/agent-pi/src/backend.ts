@@ -159,6 +159,8 @@ export interface PiBackend {
   resume(): Promise<boolean>;
   /** Stop, and let go of what the session was holding: pi's own `dispose`. */
   dispose(): void;
+  /** The active tool names pi offers the model on this session, when available. */
+  activeTools?(): string[] | undefined;
 }
 
 /** How to build one. */
@@ -192,6 +194,8 @@ export interface BackendOptions {
   trustProject?: boolean;
   /** The custom tools pi offers the model, on top of its own. */
   tools?: ToolDefinition[];
+  /** Whether pi's own built-in tools (read, bash, powershell, edit, write, grep, find, ls) are offered. On by default. */
+  builtinTools?: boolean;
   /**
    * Variables for the shells pi runs commands in, over the environment it
    * would otherwise give them.
@@ -323,7 +327,7 @@ export async function openPi(options: BackendOptions): Promise<PiBackend> {
    * shell - the host's terminal tool does - and that one is left as it is.
    */
   const shellWithEnv = ((): ToolDefinition | undefined => {
-    if (options.env === undefined) return undefined;
+    if (options.builtinTools === false || options.env === undefined) return undefined;
     const spawnHook = (context: BashSpawnContext): BashSpawnContext => ({
       ...context,
       env: { ...context.env, ...options.env },
@@ -338,14 +342,27 @@ export async function openPi(options: BackendOptions): Promise<PiBackend> {
   const customTools = shellWithEnv === undefined
     ? options.tools
     : [...(options.tools ?? []), shellWithEnv];
+  const disableBuiltins = options.builtinTools === false;
   const { session } = await sdk.createAgentSessionFromServices({
     services,
     sessionManager,
+    ...(disableBuiltins ? { noTools: 'builtin' as const, excludeTools: PI_BUILTIN_TOOLS } : {}),
     ...(customTools !== undefined && customTools.length > 0 ? { customTools } : {}),
   });
+  if (disableBuiltins) {
+    const allowed = new Set((customTools ?? []).map((one) => one.name));
+    const unexpected = session.getActiveToolNames().filter((name) => !allowed.has(name));
+    if (unexpected.length > 0) {
+      session.dispose();
+      throw new Error(`@ahpd/agent-pi: builtinTools=false refused unexpected active tools: ${unexpected.join(', ')}`);
+    }
+  }
   if (endpoint !== undefined) await registerEndpoint(sdk, session.modelRuntime, endpoint);
   return wrap(sdk, session, found);
 }
+
+/** The built-in tools pi registers by default, excluded when `builtinTools` is false. */
+const PI_BUILTIN_TOOLS = ['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls'];
 
 /** How long an endpoint's model list may take before it is read as none. */
 const ENDPOINT_TIMEOUT_MS = 10_000;
@@ -782,5 +799,6 @@ function wrap(sdk: Pi, session: AgentSession, found: PiResources): PiBackend {
       return true;
     },
     dispose: () => { session.dispose(); },
+    activeTools: () => (typeof session.getActiveToolNames === 'function' ? session.getActiveToolNames() : undefined),
   };
 }

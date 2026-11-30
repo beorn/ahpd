@@ -56,6 +56,7 @@ it('lists its options and a record\'s fields by purpose', async () => {
     'baseUrl',
     'apiKey',
     'hostTools',
+    'builtinTools',
     'projectTrust',
     'sessionDir',
   ]);
@@ -66,6 +67,7 @@ it('lists its options and a record\'s fields by purpose', async () => {
     'apiKey',
     'hostTools',
     'env',
+    'builtinTools',
     'projectTrust',
     'sessionDir',
   ]);
