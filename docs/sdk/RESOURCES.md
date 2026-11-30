@@ -18,7 +18,9 @@ Terms, one line each:
 
 ## What `file:` serves
 
-The whole filesystem this process can see, as the reference host serves it: any directory may be listed and any file read by a connection the token admits. A window's folder dialog walks the disk through `resourceList` and checks the pick with `resourceResolve`. `paths` says where the catalogue looks and, under the default `workspacelessFolder`, where a session goes when a client names none.
+The daemon grants access to the directories explicitly configured in `paths` or passed with `--path`. It resolves those directories at startup and refuses a missing directory. The implicit startup directory grants no file access. A window's folder dialog can browse the declared folders. Network startup requires a connection token or a nonempty users directory. Local development can explicitly select `--without-connection-token`.
+
+SDK hosts can pass `fileResources({ roots })` with their own folder grants. An empty array denies every file operation. Omitting `roots` gives SDK hosts unrestricted filesystem access.
 
 Reading resolves the path through symlinks where it exists, so what is opened is what a listing showed rather than the text that was sent. Writing resolves the *parent* instead, because the thing being written may not be there yet, and the final open carries `O_NOFOLLOW` and refuses a symbolic link rather than following it out of where the write was aimed. A read reports its own encoding: bytes that are valid UTF-8 with no zero byte come back `utf-8`, and anything else comes back `base64` whatever the client asked for, so a client that asked for text and got a PNG is not handed four hundred thousand replacement characters.
 
@@ -36,7 +38,7 @@ One method per act, and the grants below are per operation because of it.
 | `resourceDelete` | Remove a file, or a directory when `recursive` |
 | `resourceMove` | Rename, refused across two schemes |
 | `resourceCopy` | Copy, refused across two schemes |
-| `resourceRequest` | May I read or write this. Answered yes for any URI without withholding anything, as VS Code's host answers it; one under the client scheme is asked of the client it names |
+| `resourceRequest` | Acknowledge the request. File operations remain subject to the declared folders. One under the client scheme is asked of the client it names |
 | `createResourceWatch` | A channel that reports what changes under a path |
 | `completions` | `@` completes a file under the session's working directories, listed by the host's `workspaceFiles` port and ranked as VS Code's Quick Open ranks it |
 

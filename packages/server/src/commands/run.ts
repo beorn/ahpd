@@ -368,6 +368,7 @@ export const identifyWith = (
 export async function runForeground(options: Options, typed: Readonly<Record<string, unknown>> = {}): Promise<void> {
   const { token, from } = secret(options);
   const requiresUsers = !options.stdio && !options.open && token === undefined;
+  const resources = fileResources({ roots: options.startFolder === undefined ? options.paths : [] });
   const joined = process.env[JOINED_SESSION_ENV];
   /*
    * The names this deployment hands down to every server it spawns (#39633).
@@ -1470,7 +1471,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * of a file passes its own; one with no shell passes no terminals and says
      * `-32601` when asked for one.
      */
-    resources: fileResources(),
+    resources,
     /*
      * The shells this host opens, with the operator's environment when there
      * is one. A daemon run as a service has an environment of its own, and

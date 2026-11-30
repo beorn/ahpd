@@ -330,7 +330,7 @@ export interface HostOptions {
    * The files a client may read, and complete an `@` into.
    *
    * Left out, no `resource*` command is served. `fileResources()` is the one
-   * that ships with this package, and the daemon uses it.
+   * that ships with this package. The daemon passes the declared roots.
    */
   resources?: ResourceStore;
   /**

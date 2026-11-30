@@ -6,10 +6,36 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { alive, BACKEND, cli, config, daemonEnv, ENV, gone, home, knock, MAIN, MULTILINE, recordOf, REPO, SKIPS, SLOW_START, spawned, THROWS } from './cli.js';
+import { alive, BACKEND, cli, config, daemonEnv, ENV, gone, home, INITIALIZE, knock, MAIN, MULTILINE, recordOf, REPO, rpc, SKIPS, SLOW_START, spawned, THROWS } from './cli.js';
 
 describe('start, stop and status', () => {
+  it('serves authenticated files inside the declared folder and refuses its sibling', async () => {
+    const granted = join(home, 'granted');
+    mkdirSync(granted);
+    const allowed = join(granted, 'file.txt');
+    const denied = join(home, 'sibling.txt');
+    writeFileSync(allowed, 'allowed daemon fixture');
+    writeFileSync(denied, 'other daemon fixture');
+
+    const begun = await cli([
+      'start', '--port', '0', '--path', granted, '--connection-token', 'fixture-token',
+      '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+    ]);
+    expect(begun.code, begun.stderr).toBe(0);
+    const record = recordOf();
+    spawned.push(record.pid);
+    if (record.connectUrl === undefined) throw new Error('The fixture did not announce an authenticated URL.');
+    const read = (path: string) => ({
+      method: 'resourceRead',
+      params: { channel: 'ahp-root://', uri: pathToFileURL(path).href },
+    });
+    await expect(rpc(record.connectUrl, [INITIALIZE, read(allowed)]))
+      .resolves.toEqual([expect.any(Object), expect.objectContaining({ data: 'allowed daemon fixture' })]);
+    await expect(rpc(record.connectUrl, [INITIALIZE, read(denied)])).rejects.toThrow('@gate/ahpd-file-root: read');
+  }, 40000);
+
   it('says none is running when none is, from stop and from status', async () => {
     for (const verb of ['stop', 'status']) {
       const said = await cli([verb]);
