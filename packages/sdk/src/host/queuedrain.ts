@@ -224,6 +224,14 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       ended('rejected', removed ? 'principal-removed' : 'rejected', why);
       if (removed) queueMicrotask(() => { tryConsume(chat); });
     };
+    const connection = sender?.connection;
+    if (head !== steering && connection?.root === true && connection.clientId.startsWith('ahpd-nested-')) {
+      const reason = 'hub-no-standing-capability';
+      log(`@gate/${reason} ${chat}: queued item ${id} refused (hub protocol ${connection.protocolVersion ?? 'unknown'})`, 'warn');
+      ended('rejected', reason, 'The hub does not support checking queued work. Upgrade the hub.');
+      queueMicrotask(() => { tryConsume(chat); });
+      return;
+    }
     if (sender?.principal?.standing?.() === false) {
       rejected(REMOVED_TURN);
       return;
