@@ -51,7 +51,8 @@ export { ripgrepFiles } from './resources/workspacefiles.js';
 export { localPath, uriOf } from './resources/fileuri.js';
 export { clientPluginsIn } from './plugins/clientplugins.js';
 export { partsOf as pluginPartsOf } from './plugins/pluginparts.js';
-export { mcpServerCustomization, mcpServerIdOf, protectedResource } from './plugins/mcpserver.js';
+export { highteaTools, managedTurnOf, mcpServerCustomization, mcpServerIdOf, offeredServers, protectedResource } from './plugins/mcpserver.js';
+export type { ManagedTurn } from './plugins/mcpserver.js';
 export { shellTerminals } from './machines/terminals.js';
 export { isShellName, shellEnvOf } from './machines/shellenv.js';
 export type { ShellEnv } from './machines/shellenv.js';
@@ -66,10 +67,12 @@ export { readSkillArgumentHint, withSkillArgumentHintMeta } from './vscode/skill
 export type { AgentPermissionDecisionSource } from './vscode/agentpermissionresponsemeta.js';
 export { managedRuleOf } from './host/permissions.js';
 export { hostTools } from './tools/index.js';
-export { answerTools, toolServers, TOOLS_PREFIX } from './tools/server.js';
+export { answerTools, challengeFrom, MCP_PROTOCOL, MCP_PROTOCOL_HEADER, MCP_SESSION_HEADER, toolServers, TOOLS_PREFIX } from './tools/server.js';
 export type {
   MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServerOptions, ToolsServers, UpstreamRefusal,
 } from './tools/server.js';
+export { createMcpHttpClient } from './tools/client.js';
+export type { McpCallResult, McpContentBlock, McpHttpClient, McpHttpClientOptions, McpTool } from './tools/client.js';
 export { createClientCalls, DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from './tools/clientcalls.js';
 export type { ClientCall, ClientCallAnswer, ClientCalls, ClientCallsOptions } from './tools/clientcalls.js';
 export { toMcpContent } from './tools/mcpcontent.js';
@@ -124,7 +127,7 @@ export type { FilePoliciesOptions } from './access/policies.js';
 export { checkMeta, META_LIMIT, parseMeta } from './access/meta.js';
 export { bag, currentOwner, isRecord, ownerFilter, ownerOf, ownerOfPrincipal, reason, str, strings } from './utils/values.js';
 export { absentResource, asFile, bodyText, isRecordPath, isRecordSlug, memoryRecords, putRecord, RECORD_PATH, RECORD_SLUG, removeRecord, splitResource } from './resources/records.js';
-export { secretRef, fromEnvRef, looksLikeCredentialName, scopeOf, readSecret, readSecrets } from './access/vault.js';
+export { secretRef, fromEnvRef, looksLikeCredentialHeader, looksLikeCredentialName, scopeOf, readSecret, readSecrets } from './access/vault.js';
 export type { SecretScope } from './access/vault.js';
 export { decide, keyRowOf } from './access/decide.js';
 export type { Asked, Decision } from './access/decide.js';

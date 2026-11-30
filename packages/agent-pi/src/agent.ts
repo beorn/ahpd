@@ -242,11 +242,14 @@ export function piAgent(
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgent.ts#L7933-L7939
      */
     create: (start) => {
+      // Read the record fresh so live record edits (hostTools, builtinTools, mcpServers, etc.) apply to new sessions.
+      const fresh = options.recordOf?.();
+      const current: PiOptions = fresh === undefined ? options : { ...options, ...fresh };
       const resume = start.resume ?? (start.chatId === undefined ? imported.get(start.uri) : undefined);
-      if (resume === undefined) return piSession(options, start, options.open);
+      if (resume === undefined) return piSession(current, start, current.open);
       return (async (): Promise<Session> => {
-        const earlier = await replayed(options, resume, [start.workingDirectory ?? ensureWorkspacelessScratchDir(start.uri)]);
-        return piSession(options, { ...start, resume }, options.open, async () => earlier);
+        const earlier = await replayed(current, resume, [start.workingDirectory ?? ensureWorkspacelessScratchDir(start.uri)]);
+        return piSession(current, { ...start, resume }, current.open, async () => earlier);
       })();
     },
   };

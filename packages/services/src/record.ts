@@ -160,6 +160,11 @@ export interface ServiceRecord {
   /** The per-run memory cap: an alarm value and a kill value, read at each check (#39156 C). */
   readonly memory?: ServiceMemory;
   /**
+   * The mailbox paged for this service's memory alarm and kill (#39617). The steward sends the incident to this seat,
+   * and to `@chief` when the entry declares none, so a memory episode never depends on one configured recipient.
+   */
+  readonly owner?: string;
+  /**
    * The child's own identity (#39156 B): the name the published service declaration lists as this service's child.
    * The wrapper mints a token for it at every start, so the child acts as itself, never as the parent's service row.
    */
@@ -184,11 +189,12 @@ export interface ServicePatch {
   readonly deploy?: ServiceDeployDeclaration | null;
   readonly source?: ServiceSource | null;
   readonly memory?: ServiceMemory | null;
+  readonly owner?: string | null;
   readonly child?: string | null;
 }
 
 /** The neutral fields, in the order they are written; `list` answers them as the capability list. */
-export const FIELDS = ['name', 'command', 'cwd', 'landing', 'env', 'schedule', 'restart', 'depends_on', 'health', 'deploy', 'source', 'memory', 'child'] as const;
+export const FIELDS = ['name', 'command', 'cwd', 'landing', 'env', 'schedule', 'restart', 'depends_on', 'health', 'deploy', 'source', 'memory', 'owner', 'child'] as const;
 
 /** The native key a deploy declaration is written under: process-compose ignores `x-` extensions. */
 export const DEPLOY_KEY = 'x-hh-deploy';
@@ -198,6 +204,15 @@ export const SOURCE_KEY = 'x-hh-source';
 
 /** The native key a service's per-run memory cap is written under, beside the deploy declaration and its source. */
 export const MEMORY_KEY = 'x-hh-memory';
+
+/**
+ * The native key a service's page owner is written under (#39617), beside its source and memory cap. A seat name, not
+ * a routing table: an entry without one pages `@chief`.
+ */
+export const OWNER_KEY = 'x-hh-owner';
+
+/** A seat name as Wire writes it: one `@`-led path of letters, digits, `_`, `.` or `-`. */
+const SEAT = /^@[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/u;
 
 /** The extension key an entry names its landing under: process-compose ignores `x-` keys, as it does `x-hh-deploy`. */
 export const LANDING_KEY = 'x-hh-landing';
@@ -314,6 +329,14 @@ export function readDeploy(value: unknown): ServiceDeployDeclaration | string {
   return out as unknown as ServiceDeployDeclaration;
 }
 
+/** One page owner, or the sentence saying why the value is not one. */
+export function readOwner(value: unknown): { owner: string } | { why: string } {
+  if (typeof value !== 'string') return { why: 'it is a seat name such as "@dev/10"' };
+  if (value.includes('{{')) return { why: 'it holds "{{", which process-compose reads as a template' };
+  if (!SEAT.test(value)) return { why: 'it is a seat name such as "@dev/10": one @, then letters, digits, "_", "." or "-"' };
+  return { owner: value };
+}
+
 /** One source, or the sentence saying why the value is not one. */
 export function readSource(value: unknown): ServiceSource | string {
   if (!isObject(value)) return 'it is an object { kind, id }';
@@ -340,7 +363,7 @@ export function checkPatch(patch: unknown): Invalid | undefined {
   for (const key of Object.keys(patch)) {
     if (!(FIELDS as readonly string[]).includes(key)) return bad(`"${key}" is not a service field; the fields are ${FIELDS.join(', ')}`);
   }
-  const { name, command, cwd, landing, env, schedule, restart, depends_on: depends, health, deploy, source, memory, child } = patch;
+  const { name, command, cwd, landing, env, schedule, restart, depends_on: depends, health, deploy, source, memory, owner, child } = patch;
   if (typeof name !== 'string' || !SAFE_NAME.test(name)) return bad('name must be letters, digits, "_", "." or "-", starting with a letter or digit');
   const text = (field: string, value: unknown): Invalid | undefined => {
     if (typeof value !== 'string' || value.trim() === '') return bad(`${field} must be a non-empty string`);
@@ -435,6 +458,10 @@ export function checkPatch(patch: unknown): Invalid | undefined {
       if (size) return size;
       if (bytesOfSize(memory[key] as string) === undefined) return bad(`memory.${key} is not a size such as 3G, 512M or 1024K`);
     }
+  }
+  if (owner !== undefined && owner !== null) {
+    const read = readOwner(owner);
+    if ('why' in read) return bad(`owner: ${read.why}`);
   }
   if (child !== undefined && child !== null) {
     if (typeof child !== 'string') return bad('child must be the name the service declaration lists');
@@ -619,6 +646,13 @@ export function fromNative(name: string, entry: unknown): ServiceRecord | string
     record['source'] = read;
   }
 
+  const owner = entry[OWNER_KEY];
+  if (owner !== undefined && owner !== null) {
+    const read = readOwner(owner);
+    if ('why' in read) return `its ${OWNER_KEY} is not a page owner the driver knows: ${read.why}`;
+    record['owner'] = read.owner;
+  }
+
   const cap = entry[MEMORY_KEY];
   if (cap !== undefined && cap !== null) {
     if (!isObject(cap)) return `its ${MEMORY_KEY} is not a mapping`;
@@ -751,6 +785,7 @@ export function nativeChanges(before: ServiceRecord | undefined, after: ServiceR
       leaf([SOURCE_KEY, 'id'], after.source.id);
     }
   }
+  if (changed('owner')) leaf([OWNER_KEY], after.owner);
   if (changed('memory')) {
     if (after.memory === undefined) leaf([MEMORY_KEY], undefined);
     else {

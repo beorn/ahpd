@@ -164,6 +164,17 @@ export interface PiOptions {
    */
   builtinTools?: boolean;
   /**
+   * The MCP servers this record is offered, by their names in the host's
+   * `mcpServers`. Absent, it inherits them all; present, it is handed exactly
+   * these, and a name the host does not offer fails loudly.
+   */
+  mcpServers?: readonly string[];
+  /**
+   * Read a named secret from the host's vault, for `{ "$secret": "..." }`
+   * references in an offered MCP server's headers.
+   */
+  secret?: (name: string) => Promise<string>;
+  /**
    * Variables the record names, by name, as pi's runtime takes them.
    *
    * A record's key is here, read back from the vault by the channel. The

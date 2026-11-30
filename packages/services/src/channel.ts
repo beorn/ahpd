@@ -26,7 +26,8 @@ import {
   LANDING_REFUSED_REF,
   type LandingRestartObservation,
   acknowledgeFiles, changesAt, controlService, listServices, putService, removeService, serviceLogs,
-  type AcknowledgeParams, type Answer, type Caller, type Listing, type Machine, type PutParams, type Refusal,
+  type AcknowledgeParams, type Answer, type Caller, type Listing, type Machine, type MemoryEpisode, type PutParams,
+  type Refusal,
 } from './compose.js';
 import { DRIFT_REF, type DriftAlert, type DriftFacts } from './drift.js';
 import { CUT_COMMAND_REF, GAVE_UP_REF, SCHEDULED_FAILED_REF } from './watch.js';
@@ -145,6 +146,11 @@ export interface ServiceRow {
   /** The drift alerts about this service. */
   readonly alerts: readonly DriftAlert[];
   readonly landingRestartPending?: LandingRestartObservation;
+  /**
+   * This service's live memory condition (#39617), measured by the memory check. Absent when it is under its alarm, so
+   * a reader that finds none and a measured running state knows the episode ended.
+   */
+  readonly memory?: MemoryEpisode;
 }
 
 /** What a subscriber to `x-hh-services://` holds. */
@@ -163,7 +169,7 @@ export interface ServicesState {
   readonly error?: string;
 }
 
-const NAMED = [`${DRIFT_REF}not-loaded:`, `${DRIFT_REF}not-in-files:`, GAVE_UP_REF, CUT_COMMAND_REF, SCHEDULED_FAILED_REF, LANDING_REFUSED_REF];
+const NAMED = [`${DRIFT_REF}not-loaded:`, `${DRIFT_REF}not-in-files:`, `${DRIFT_REF}memory:`, GAVE_UP_REF, CUT_COMMAND_REF, SCHEDULED_FAILED_REF, LANDING_REFUSED_REF];
 
 /** The service a drift alert is about, or nothing for one about the machine. */
 const aboutService = (alert: DriftAlert): string | undefined => {
@@ -175,7 +181,13 @@ const aboutService = (alert: DriftAlert): string | undefined => {
  * The snapshot: one row per service the files define or process-compose holds,
  * each with its alerts, and the machine's own alerts beside them.
  */
-export function servicesState(machine: string, listing: Answer<Listing>, running: DriftFacts['running'] | undefined, alerts: readonly DriftAlert[]): ServicesState {
+export function servicesState(
+  machine: string,
+  listing: Answer<Listing>,
+  running: DriftFacts['running'] | undefined,
+  alerts: readonly DriftAlert[],
+  episodes: ReadonlyMap<string, MemoryEpisode> = new Map(),
+): ServicesState {
   const held = typeof running === 'object' ? new Map(running.map((one) => [one.name, one])) : undefined;
   const stateOf = (name: string): ServiceRow['state'] => {
     if (running === undefined) return { status: 'unknown', why: 'process-compose has not been read yet' };
@@ -191,22 +203,26 @@ export function servicesState(machine: string, listing: Answer<Listing>, running
     };
   };
   const named = (name: string): DriftAlert[] => alerts.filter((one) => aboutService(one) === name);
+  const memoryOf = (name: string): { memory?: MemoryEpisode } => {
+    const episode = episodes.get(name);
+    return episode === undefined ? {} : { memory: episode };
+  };
   const rows: ServiceRow[] = [];
   const seen = new Set<string>();
   if (listing.ok) {
     for (const record of listing.services) {
       seen.add(record.name);
-      rows.push({ name: record.name, record, inFiles: true, state: stateOf(record.name), alerts: named(record.name) });
+      rows.push({ name: record.name, record, inFiles: true, state: stateOf(record.name), alerts: named(record.name), ...memoryOf(record.name) });
     }
     for (const one of listing.readOnly) {
       seen.add(one.name);
-      rows.push({ name: one.name, readOnly: one.reason, inFiles: true, state: stateOf(one.name), alerts: named(one.name) });
+      rows.push({ name: one.name, readOnly: one.reason, inFiles: true, state: stateOf(one.name), alerts: named(one.name), ...memoryOf(one.name) });
     }
   }
   for (const name of [...(held?.keys() ?? [])].sort((a, b) => a.localeCompare(b))) {
     if (seen.has(name)) continue;
     // Held by process-compose and defined by no file the listing read: shown, so its alert has a row to sit on.
-    if (listing.ok) rows.push({ name, inFiles: false, state: stateOf(name), alerts: named(name) });
+    if (listing.ok) rows.push({ name, inFiles: false, state: stateOf(name), alerts: named(name), ...memoryOf(name) });
   }
   return {
     machine,

@@ -70,6 +70,7 @@ it('lists its options and a record\'s fields by purpose', async () => {
     'builtinTools',
     'projectTrust',
     'sessionDir',
+    'mcpServers',
   ]);
 });
 

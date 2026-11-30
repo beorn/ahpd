@@ -25,11 +25,16 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bag, createClientCalls, ensureWorkspacelessScratchDir, idFor, mergeLogicalTurnUsage, partsOf, reason, statusOf, titleFrom, uriOf } from '@ahpd/sdk';
-import type {
-  Bag, BoundTool, Chosen, CommandTerminal, MessageAttachment, MessageFrom, PendingConfirmation, PermissionKind, Session, Start, StatusBits, ToolEffects, TurnOptions,
+import {
+  bag, createClientCalls, createMcpHttpClient, ensureWorkspacelessScratchDir, highteaTools, idFor,
+  looksLikeCredentialHeader, managedTurnOf, mcpServerCustomization, mergeLogicalTurnUsage, offeredServers,
+  partsOf, protectedResource, reason, secretRef, statusOf, titleFrom, uriOf,
 } from '@ahpd/sdk';
-import type { AgentSessionEvent, ToolCallEvent, ToolCallEventResult } from '@earendil-works/pi-coding-agent';
+import type {
+  Bag, BoundTool, Chosen, CommandTerminal, HttpMcpServer, McpHttpClient, MessageAttachment, MessageFrom,
+  PendingConfirmation, PermissionKind, Session, Start, StatusBits, ToolEffects, TurnOptions, UpstreamRefusal,
+} from '@ahpd/sdk';
+import type { AgentSessionEvent, ToolCallEvent, ToolCallEventResult, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { AssistantMessage, ImageContent } from '@earendil-works/pi-ai';
 import { openPi } from './backend.js';
 import type { BackendOptions, PiBackend } from './backend.js';
@@ -40,7 +45,7 @@ import { addUsage, callPartOf, describe, mapEvent, readyRow, stampStart, untime 
 import { listed } from './models.js';
 import { replayed } from './replay.js';
 import type { ReplayPi } from './replay.js';
-import { toPiTool } from './tools.js';
+import { mcpToolToPiTool, toPiTool } from './tools.js';
 import type { PiOptions, PiTurn, WatchedSession, WatchedTurn } from './types.js';
 import { INTERRUPTED, MESSAGE_ENTRY, modeOf, PERMISSION_MODES, permissionModeProperty, UNTITLED } from './types.js';
 
@@ -109,6 +114,12 @@ interface PendingTurn {
   attachments?: MessageAttachment[] | undefined;
   options?: TurnOptions | undefined;
 }
+
+/** Internal test inspector: count of currently held per-turn managed MCP bearers (not re-exported from package index). */
+const managedBearerCounts = new WeakMap<Session, () => number>();
+
+/** Number of per-turn managed MCP bearers currently held by `session` (never exposes token values). */
+export const managedBearerCount = (session: Session): number => managedBearerCounts.get(session)?.() ?? 0;
 
 /**
  * One conversation over one embedded pi.
@@ -181,14 +192,176 @@ export function piSession(
   const turns: Bag[] = [...(start.seed ?? [])];
   const seeds: Bag[] = [...(start.seedCustomizations ?? [])];
   /*
+   * Configured MCP servers offered to this session, narrowed by the record's
+   * `mcpServers` allow-list (unknown names throw MCP_SERVER_UNKNOWN loudly).
+   * Only HTTP servers are supported; non-HTTP servers are published in error
+   * state and logged once.
+   */
+  const offeredMcp = offeredServers(start.mcpServers, options.mcpServers, provider);
+  const mcpClients = new Map<string, McpHttpClient>();
+  const serverTokens = new Map<string, string>();
+  const managedServerTokens = new Map<string, Map<string, { token: string; deliveryId: string; expiresAt: number }>>();
+  const mcpResources = new Map<string, Bag>();
+  let promptBegun = false;
+  let mcpCustomizations: Bag[] = Object.entries(offeredMcp).map(([name, server]) => {
+    const uri = `pi-internal:/mcp/${encodeURIComponent(name)}`;
+    if (server.type !== 'http') {
+      options.log?.(`${provider}: MCP server ${name} is not HTTP; pi only supports HTTP MCP servers`, 'warn');
+      return mcpServerCustomization(uri, name, {
+        kind: 'error',
+        error: { errorType: 'mcpServerFailed', message: 'pi only supports HTTP MCP servers' },
+      });
+    }
+    if (server.requiresClientToken === true) {
+      return mcpServerCustomization(uri, name, {
+        kind: 'authRequired',
+        reason: 'required',
+        resource: { resource: server.url, resource_name: name },
+      });
+    }
+    return mcpServerCustomization(uri, name, { kind: 'starting' });
+  });
+  /*
    * pi's own skills, prompt templates and extensions, as the last pi built for
    * this session found them, and the ids of those this session switched off.
    */
   let found: PiResources | undefined;
   let own: Bag[] = [];
   const off = new Set<string>();
+  const publishedCustomizations = (): Bag[] => [...seeds, ...mcpCustomizations, ...own];
   /** The list as this session last said it. */
-  let saidCustomizations = JSON.stringify(seeds);
+  let saidCustomizations = JSON.stringify(publishedCustomizations());
+  const publishCustomizations = (): void => {
+    const listing = publishedCustomizations();
+    const encoded = JSON.stringify(listing);
+    if (encoded === saidCustomizations) return;
+    saidCustomizations = encoded;
+    emit('session', { type: 'session/customizationsChanged', customizations: listing });
+  };
+  const setMcpState = (name: string, state: Bag): void => {
+    const uri = `pi-internal:/mcp/${encodeURIComponent(name)}`;
+    mcpCustomizations = mcpCustomizations.map((one) => (String(one.name) === name ? mcpServerCustomization(uri, name, state) : one));
+    publishCustomizations();
+  };
+  const signInNeeded = async (
+    name: string,
+    url: string,
+    why: 'required' | 'expired' | 'insufficientScope',
+    said: Partial<UpstreamRefusal> = {},
+  ): Promise<void> => {
+    const declared: Bag = { resource: url, resource_name: name };
+    const resource = highteaTools(offeredMcp[name]) ? declared : mcpResources.get(name)
+      ?? await protectedResource(url, name, 15_000, said.metadataUrl).catch((err) => {
+        options.log?.(`${provider}: protected resource discovery for ${name} failed (${reason(err)}); using declared URL`, 'warn');
+        return declared;
+      });
+    mcpResources.set(name, resource);
+    const scopes = said.scope !== undefined
+      ? said.scope.split(' ').filter((one) => one !== '')
+      : Array.isArray(resource.scopes_supported)
+        ? resource.scopes_supported.filter((one: unknown): one is string => typeof one === 'string')
+        : [];
+    const next: Bag = {
+      kind: 'authRequired',
+      reason: why,
+      resource,
+      ...(scopes.length > 0 ? { requiredScopes: scopes } : {}),
+    };
+    const was = mcpCustomizations.find((one) => String(one.name) === name)?.state as Bag | undefined;
+    if (was !== undefined && was.kind === next.kind && was.reason === next.reason
+      && JSON.stringify(was.resource) === JSON.stringify(next.resource)
+      && JSON.stringify(was.requiredScopes ?? []) === JSON.stringify(next.requiredScopes ?? [])) return;
+    setMcpState(name, next);
+  };
+  const dropTurnBearers = (turnId: string): void => {
+    for (const [serverName, held] of managedServerTokens) {
+      held.delete(turnId);
+      if (held.size === 0) managedServerTokens.delete(serverName);
+    }
+  };
+  const resolveMcpHeaders = async (
+    name: string,
+    server: HttpMcpServer,
+    managed: boolean,
+  ): Promise<{ headers: Record<string, string> | undefined; secrets: string[] }> => {
+    if (server.headers === undefined) return { headers: undefined, secrets: [] };
+    const out: Record<string, string> = {};
+    const secrets: string[] = [];
+    for (const [header, value] of Object.entries(server.headers)) {
+      if (managed && header.toLowerCase() === 'authorization') continue;
+      const referenced = secretRef(value);
+      if (referenced === undefined) {
+        if (typeof value !== 'string') {
+          throw new Error(`MCP_SERVER_VALUE_NOT_A_STRING: ${name} header ${header} is not a string`);
+        }
+        out[header] = value;
+        // Also redact secret-bearing static headers already resolved upstream (e.g. rootServersFor).
+        if (looksLikeCredentialHeader(header) && value !== '') secrets.push(value);
+      }
+      else {
+        if (options.secret === undefined) {
+          throw new Error(`MCP_SERVER_SECRET_UNREADABLE: ${name} header ${header} names ${referenced}, and this agent has no vault`);
+        }
+        const held = await options.secret(referenced);
+        if (typeof held !== 'string' || held === '') {
+          throw new Error(`MCP_SERVER_SECRET_UNREADABLE: ${name} header ${header} names ${referenced}, which the vault does not hold`);
+        }
+        out[header] = held;
+        secrets.push(held);
+      }
+    }
+    return { headers: out, secrets };
+  };
+  const mcpToolsFor = async (): Promise<ToolDefinition[]> => {
+    const out: ToolDefinition[] = [];
+    for (const [name, server] of Object.entries(offeredMcp)) {
+      if (server.type !== 'http') continue;
+      const needsClientToken = server.requiresClientToken === true;
+      const serverUrl = server.url;
+      const managed = highteaTools(server);
+      let client = mcpClients.get(name);
+      if (client === undefined) {
+        const { headers, secrets } = await resolveMcpHeaders(name, server, managed);
+        client = createMcpHttpClient({
+          url: serverUrl,
+          name,
+          ...(headers === undefined ? {} : { headers }),
+          ...(secrets.length > 0 ? { secrets } : {}),
+          ...(needsClientToken ? { requiresClientToken: true } : {}),
+          tokenNow: () => {
+            if (!managed) return serverTokens.get(name);
+            if (!promptBegun || cancelled || typeof active?.id !== 'string') return undefined;
+            const held = managedServerTokens.get(name)?.get(active.id);
+            return held !== undefined && held.expiresAt > Date.now() ? held.token : undefined;
+          },
+          refused: (said) => {
+            if (managed) {
+              if (typeof active?.id === 'string') managedServerTokens.get(name)?.delete(active.id);
+            }
+            else {
+              serverTokens.delete(name);
+            }
+            void signInNeeded(name, serverUrl, said.status === 403 && said.scope !== undefined ? 'insufficientScope' : 'required', said);
+          },
+        });
+        mcpClients.set(name, client);
+      }
+      try {
+        const listedTools = await client.listTools();
+        if (!managed && !needsClientToken) setMcpState(name, { kind: 'ready' });
+        for (const tool of listedTools) {
+          const boundClient = client;
+          out.push(await mcpToolToPiTool(tool, (args, signal) => boundClient.callTool(tool.name, args, signal)));
+        }
+      }
+      catch (err) {
+        const message = reason(err);
+        setMcpState(name, { kind: 'error', error: { errorType: 'mcpServerFailed', message } });
+        throw err;
+      }
+    }
+    return out;
+  };
   let active: Bag | undefined;
   /** The running turn's mapping, so an event knows what it belongs to. */
   let mapping: PiTurn | undefined;
@@ -825,6 +998,8 @@ export function piSession(
     active = undefined;
     mapping = undefined;
     cancelled = false;
+    promptBegun = false;
+    dropTurnBearers(turnId);
     if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration: attempt });
     else if (ending === 'cancelled') emit('chat', { type: 'chat/turnCancelled', turnId, duration: attempt });
     else {
@@ -1004,8 +1179,10 @@ export function piSession(
     const building = [...offering];
     built = building;
     // A client's call waits for the answer its client sends.
-    const tools = (await Promise.all(building.map((one) => toPiTool(one, (_bound, toolCallId) => calls.wait(toolCallId), openedFor, options.log))))
+    const boundTools = (await Promise.all(building.map((one) => toPiTool(one, (_bound, toolCallId) => calls.wait(toolCallId), openedFor, options.log))))
       .flatMap((tool) => (tool === undefined ? [] : [tool]));
+    const mcpTools = await mcpToolsFor();
+    const tools = [...boundTools, ...mcpTools];
     // An empty entry is not an instruction, and pi would put a blank paragraph
     // in the system prompt for one.
     const instructions = (start.instructions ?? []).filter((one) => one.trim() !== '');
@@ -1065,11 +1242,7 @@ export function piSession(
      */
     found = backend.resources();
     own = piCustomizations(found, off);
-    const listing = [...seeds, ...own];
-    if (JSON.stringify(listing) !== saidCustomizations) {
-      saidCustomizations = JSON.stringify(listing);
-      emit('session', { type: 'session/customizationsChanged', customizations: listing });
-    }
+    publishCustomizations();
     unsubscribe = backend.subscribe(heard);
     record = watch(provider, {
       id: backend.id,
@@ -1353,6 +1526,7 @@ export function piSession(
         if (told.length > 0) await backend.sendCustomMessage(told.join('\n\n'));
         promptedAfter = backend.leaf();
         prompted = turnId;
+        promptBegun = true;
         await backend.prompt(asked.text, asked.images);
         /*
          * `prompt` settling is not the turn ending: pi raises `agent_settled`
@@ -1362,6 +1536,10 @@ export function piSession(
       }
       catch (error) {
         if (active?.id === turnId) finish('error', reason(error));
+      }
+      finally {
+        // Explicit drop at turn end so no bearer lingers waiting for its JWT expiry if the turn ended outside finish().
+        if (active?.id !== turnId) dropTurnBearers(turnId);
       }
     })();
   };
@@ -1376,7 +1554,7 @@ export function piSession(
   /** The model a client picked, taken by the next send: pi keeps a model it took. */
   let chosen: Chosen | undefined;
 
-  return {
+  const session: Session = {
     uri: start.uri,
     chatUri: start.chatUri,
 
@@ -1386,7 +1564,7 @@ export function piSession(
     // included, so it cuts where the turn ended rather than where it began.
     forkPoint: (turnId) => ends.get(turnId),
     endPoint: (turnId) => ends.get(turnId),
-    customizations: () => [...seeds, ...own],
+    customizations: () => publishedCustomizations(),
     allTurns: () => turns,
 
     status: (): number => statusOf(bits()),
@@ -1431,7 +1609,7 @@ export function piSession(
       defaultChat: start.chatUri,
       chats: [{ resource: start.chatUri, title }],
       workingDirectories: [uriOf(where)],
-      customizations: [...seeds, ...own],
+      customizations: publishedCustomizations(),
       // The requests still waiting - the questions and the calls a client has
       // to run - each as `session/inputNeededSet` sent it, so a client that
       // subscribes while one waits can answer it.
@@ -1582,6 +1760,7 @@ export function piSession(
       void (async () => {
         try {
           const backend = await opened();
+          promptBegun = true;
           if (!await backend.resume()) {
             finish('error', 'pi has no failed reply or cut-off request to continue from');
             return;
@@ -1591,6 +1770,9 @@ export function piSession(
         }
         catch (error) {
           finish('error', reason(error), true);
+        }
+        finally {
+          if (active?.id !== turnId) dropTurnBearers(turnId);
         }
       })();
     },
@@ -1732,12 +1914,71 @@ export function piSession(
       if (opening !== undefined || live !== undefined) stale = true;
       return true;
     },
-    // pi's MCP servers are its extensions' business.
+    authenticated: async (resource, token, server) => {
+      const named = mcpCustomizations.find((one) => one.id === server)?.name;
+      if (typeof named !== 'string') {
+        options.log?.(`authenticate for MCP server ${server}: this session holds no server of that id`, 'warn');
+        return false;
+      }
+      const configured = offeredMcp[named];
+      if (configured?.type !== 'http') {
+        options.log?.(`authenticate for ${named}: this session reaches no HTTP MCP server of that name`, 'warn');
+        return false;
+      }
+      if (highteaTools(configured)) {
+        const managed = managedTurnOf(token, start.chatUri);
+        if (resource !== configured.url || managed === undefined || turns.some((one) => one.id === managed.turnId)) {
+          options.log?.(`authenticate for ${named}: no credential for a current or upcoming delivery in this chat`, 'warn');
+          return false;
+        }
+        const heldByTurn = managedServerTokens.get(named) ?? new Map();
+        const held = heldByTurn.get(managed.turnId);
+        if (held !== undefined && held.deliveryId !== managed.deliveryId) {
+          options.log?.(`authenticate for ${named}: the turn already has a different delivery`, 'warn');
+          return false;
+        }
+        for (const [id, previous] of heldByTurn) if (previous.expiresAt <= Date.now()) heldByTurn.delete(id);
+        heldByTurn.set(managed.turnId, { token, deliveryId: managed.deliveryId, expiresAt: managed.expiresAt });
+        managedServerTokens.set(named, heldByTurn);
+        // Keep the declared address in the customization across turns so the gateway targets the same server id.
+        return true;
+      }
+      serverTokens.set(named, token);
+      const current = mcpCustomizations.find((one) => String(one.name) === named)?.state as Bag | undefined;
+      if (current?.kind === 'authRequired') setMcpState(named, { kind: 'ready' });
+      return true;
+    },
+    expired: async (_resource, server) => {
+      const named = mcpCustomizations.find((one) => one.id === server)?.name;
+      const configured = typeof named === 'string' ? offeredMcp[named] : undefined;
+      if (typeof named !== 'string' || configured?.type !== 'http') return false;
+      if (highteaTools(configured)) {
+        // #156: a revoke for a previous turn can arrive after the next turn's bearer was staged.
+        const id = active?.id;
+        const heldByTurn = managedServerTokens.get(named);
+        const held = typeof id === 'string' ? heldByTurn?.get(id) : undefined;
+        if (held === undefined) return true;
+        if (held.expiresAt > Date.now()) {
+          options.log?.(`The running turn's bearer for ${named} stays until the turn ends or the bearer expires`, 'warn');
+          return true;
+        }
+        heldByTurn?.delete(String(id));
+      }
+      else if (!serverTokens.delete(named)) return false;
+      await signInNeeded(named, configured.url, 'expired');
+      return true;
+    },
+    // pi's MCP servers are configured on the host; runtime start/stop stays unsupported.
     startMcpServer: async () => false,
     stopMcpServer: async () => false,
 
     close: () => {
       closed = true;
+      promptBegun = false;
+      serverTokens.clear();
+      managedServerTokens.clear();
+      for (const client of mcpClients.values()) client.close();
+      mcpClients.clear();
       calls.release('The turn was stopped');
       releasePending('The turn was stopped', true);
       /*
@@ -1771,4 +2012,10 @@ export function piSession(
       opening = undefined;
     },
   };
+  managedBearerCounts.set(session, () => {
+    let total = 0;
+    for (const held of managedServerTokens.values()) total += held.size;
+    return total;
+  });
+  return session;
 }

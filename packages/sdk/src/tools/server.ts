@@ -32,8 +32,15 @@ import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS, type ClientCallAnswer } from './clientc
 /** Where these endpoints are served, on the host's own listener. */
 export const TOOLS_PREFIX = '/ahp-mcp';
 
+/** The revision of the MCP Streamable HTTP transport this package speaks. */
+export const MCP_PROTOCOL = '2025-06-18';
+
+/** Streamable HTTP session and protocol headers shared by server and client. */
+export const MCP_SESSION_HEADER = 'mcp-session-id';
+export const MCP_PROTOCOL_HEADER = 'mcp-protocol-version';
+
 /** The revision of the transport this server speaks. */
-const PROTOCOL = '2025-06-18';
+const PROTOCOL = MCP_PROTOCOL;
 
 /** One text encoder for every stream this server writes to. */
 const ENCODER = new TextEncoder();
@@ -224,8 +231,19 @@ interface Proxied extends ProxyUpstream {
 }
 
 /** One parameter of a `WWW-Authenticate` challenge: `scope` (RFC 6750 §3) or `resource_metadata` (RFC 9728 §5.1). */
-const paramIn = (challenge: string | null, name: 'scope' | 'resource_metadata'): string | undefined =>
+export const paramIn = (challenge: string | null, name: 'scope' | 'resource_metadata'): string | undefined =>
   new RegExp(`\\b${name}="([^"]*)"`, 'u').exec(challenge ?? '')?.[1];
+
+/** Parse a 401/403 `WWW-Authenticate` header into an `UpstreamRefusal`. */
+export const challengeFrom = (status: 401 | 403, challenge: string | null): UpstreamRefusal => {
+  const scope = paramIn(challenge, 'scope');
+  const metadataUrl = paramIn(challenge, 'resource_metadata');
+  return {
+    status,
+    ...(scope === undefined ? {} : { scope }),
+    ...(metadataUrl === undefined ? {} : { metadataUrl }),
+  };
+};
 
 /**
  * The sentence an upstream refusal said, when it said a JSON-RPC error.
@@ -237,7 +255,7 @@ const paramIn = (challenge: string | null, name: 'scope' | 'resource_metadata'):
  * it is bounded and stripped of control characters before it goes on
  * (#38864, @cto 2026-11-28).
  */
-const SAID_MAX = 500;
+export const SAID_MAX = 500;
 
 /**
  * The request a frame carries, named for a refusal: `tools/call hightea_thread_read`, or just its method.
