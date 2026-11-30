@@ -44,6 +44,10 @@ export const hostTools = (): HostTool[] => [
       inputSchema: { type: 'object', properties: { uri: { type: 'string' } }, required: ['uri'] },
       annotations: { title: 'Read a resource this host serves', readOnlyHint: true },
     },
+    // The one input that names what it reads. A file: URI inside the caller's
+    // folder is read; a client's scheme is refused for a bounded role, because
+    // it is not a file this host holds (#39713).
+    resourceInputs: ['uri'],
     run: async (input, at) => await at.read(String(input.uri ?? '')),
   },
   {

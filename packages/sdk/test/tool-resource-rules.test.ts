@@ -265,3 +265,40 @@ it('answers broken, never unbounded, for a caller the users file cannot speak fo
   // The directory's own principal answers what it holds.
   expect(reachOfCaller({ id: 'cy', roles: [], can: () => true, ...directory }, true)).toEqual({ kind: 'unbounded' });
 });
+
+it('holds the host\'s own declared tools to the rules: ahp_resource and create_session', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving(hostTools(), { ...bounded(written), onDecision: (line) => written.push(line) });
+  // The two @cto named are the ones that declare a place a call can reach.
+  const declared = (name: string) => hostTools().find((one) => one.definition.name === name)?.resourceInputs;
+  expect(declared('ahp_resource')).toEqual(['uri']);
+  expect(declared('create_session')).toEqual(['workspace']);
+  // Outside the folder: refused, and the rule and folder are named.
+  const outsideFile = await call(servers, endpoint, 'ahp_resource', { uri: `file://${join(base, 'secret.txt')}` });
+  expect(outsideFile.isError).toBe(true);
+  expect(outsideFile.text).toContain('is outside');
+  expect(written.at(-1)).toContain('tool=ahp_resource');
+  expect(written.at(-1)).toContain('reason=outside-rule');
+  // Absent: refused rather than guessed at.
+  const absent = await call(servers, endpoint, 'create_session', { relationship: 'currentSession', prompt: 'x', title: 'y' });
+  expect(absent.isError).toBe(true);
+  expect(absent.text).toContain('workspace names no file path');
+  expect(written.at(-1)).toContain('reason=no-target-in-workspace');
+  const outside = await call(servers, endpoint, 'create_session', { relationship: 'independent', prompt: 'x', title: 'y', workspace: join(base, 'elsewhere') });
+  expect(outside.isError).toBe(true);
+  expect(outside.text).toContain('is outside');
+});
+
+it('lets a declared path inside the folder through, and records the allow', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving(hostTools(), { ...bounded(written), onDecision: (line) => written.push(line) });
+  const inside = join(open, 'inside.txt');
+  // The run itself needs a live host and throws here; what this proves is the
+  // decision - the call got past the rules and was recorded as an allow.
+  await servers.request(new Request(endpoint.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ahp_resource', arguments: { uri: inside } } }),
+  }));
+  expect(written).toEqual([`access allow tool=ahp_resource resource=${inside} rule=${RULES}`]);
+});

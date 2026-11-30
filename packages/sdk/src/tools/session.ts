@@ -952,6 +952,13 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    /*
+     * The one input that names a place this call can reach outside its own
+     * session: an independent session's workspace may be any folder on the
+     * host. A bounded role's call is held to its rules there, and one that
+     * names no workspace is refused rather than guessed at (#39713).
+     */
+    resourceInputs: ['workspace'],
     run: async (input, at) => {
       const tool = 'create_session';
       allowed(at, 'session:write');
