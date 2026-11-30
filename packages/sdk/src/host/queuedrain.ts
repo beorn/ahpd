@@ -19,6 +19,7 @@ import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
 import type { Chosen, MessageAttachment, MessageFrom } from '../types/session.js';
 import type { Owner } from '../types/usage.js';
+import type { Principal } from '../types/users.js';
 import type { Origin } from './state.js';
 import type { HostContext } from './context.js';
 
@@ -31,6 +32,7 @@ import type { HostContext } from './context.js';
 interface Sender {
   connection?: Connection | undefined;
   owner?: Owner | undefined;
+  principal?: Principal | undefined;
 }
 
 /** What the drain keeps of one chat. */
@@ -230,7 +232,8 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     // Its start is the drain's, said above, so nothing more is said for it.
     ctx.beginTurn(
       () => ctx.beginOrRun(owner.chat, provider, turnId, String(message.text ?? ''), ctx.modelIn(message.model), ctx.messageFrom(message),
-        sender?.connection, attached.attachments, () => undefined, () => ctx.cancelledTurns.get(chat)?.has(turnId) === true),
+        sender?.connection, attached.attachments, () => undefined, () => ctx.cancelledTurns.get(chat)?.has(turnId) === true,
+        undefined, sender?.principal),
       (why) => { ended('rejected', 'rejected', why); },
       (why) => { ended('error', 'sendFailed', why); },
     );
@@ -238,7 +241,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
 
   return {
     pendingSet: (chat, id, connection) => {
-      keptOf(chat).senders.set(id, { connection });
+      const owner = connection === undefined ? undefined : ctx.ownerFor(connection);
+      const principal = connection?.root === true ? undefined : connection?.principal;
+      keptOf(chat).senders.set(id, { connection, owner, principal });
       handSteering(chat);
       tryConsume(chat);
     },
@@ -259,7 +264,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     },
     enqueue: (chat, id, text, from, by, queued) => {
       const kept = keptOf(chat);
-      kept.senders.set(id, { connection: by?.connection, owner: by?.owner });
+      const connection = by?.connection;
+      const owner = by?.owner ?? (connection === undefined ? undefined : ctx.ownerFor(connection));
+      const principal = connection?.root === true ? undefined : connection?.principal ?? ctx.principalFor(owner);
+      kept.senders.set(id, { connection, owner, principal });
       if (queued?.taken !== undefined || queued?.withdrawn !== undefined) kept.hooks.set(id, queued);
       const action = { type: 'chat/pendingMessageSet', kind: 'queued', id, message: ctx.messageOf(text, queued?.model, from) };
       dispatch(chat, action);
