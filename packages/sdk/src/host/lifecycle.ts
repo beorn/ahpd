@@ -21,7 +21,7 @@ import { mayUseAgent, mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import { keepChatAttachment, resolveChatAttachment } from './chatattachment.js';
 import { openLink } from '../tools/session.js';
 import { readCreatedBy, readMultiRoot, readOrigin } from '../sessions/remotesession.js';
-import { agentRefusal, HOSTS_OWN, bangCommand, noProvider } from './common.js';
+import { agentRefusal, HOSTS_OWN, bangCommand, noProvider, REMOVED_TURN } from './common.js';
 import { BINDINGS_KEY, checkBindings } from '../connectors/bindings.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import type { Bag } from '../types/common.js';
@@ -2542,8 +2542,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     if (ctx.refusing !== undefined) return ctx.refusing;
     const admittedAs = queuedPrincipal ?? (sender?.root === true ? undefined : sender?.principal);
     const removed = (): boolean => admittedAs?.standing?.() === false;
-    const removalReason = 'principal-removed: Sign in again before starting a turn.';
-    if (removed()) return removalReason;
+    if (removed()) return REMOVED_TURN;
     /*
      * A chat moved since its runtime was launched starts again under the
      * session that holds it now, at its next turn boundary, which this is, as
@@ -2622,7 +2621,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const run = (): string | undefined => {
       // A turn stopped while it was prepared is never handed to the backend.
       if (stopped?.() === true) return undefined;
-      if (removed()) return removalReason;
+      if (removed()) return REMOVED_TURN;
       /*
        * A turn asked for while one runs is begun all the same, with no refusal
        * in between: its start is said at once, so it takes the running turn's

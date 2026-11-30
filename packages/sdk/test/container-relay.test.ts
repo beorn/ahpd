@@ -1,10 +1,14 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { WebSocket } from 'ws';
 import { createHost, ROOT } from '../src/host.js';
+import { fileUsers } from '../src/access/users.js';
+import { listen } from '../src/listen.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { ContainerPort, ContainerSink } from '../src/types/containers.js';
 import type { Peer } from '../src/types/rpc.js';
@@ -132,6 +136,48 @@ const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {
   }
   throw new Error(`still waiting after ${ms} ms`);
 };
+
+it('closes a removed principal with a reason and ends its client-owned relay', async () => {
+  const port = onAStdin();
+  const usersPath = join(root, 'users.json');
+  writeFileSync(usersPath, JSON.stringify({ roles: {}, users: [] }));
+  const users = fileUsers({ path: usersPath });
+  await users.add('ana', ['admin']);
+  const principal = await users.principalOf!('ana');
+  expect(principal).toBeDefined();
+  const host = createHost({ path: root, agents: [echo({ path: root, pace: 0 })], users, containers: port });
+  let accepted: ReturnType<typeof host.accept> | undefined;
+  const server = await listen({ port: 0 }, (peer, _principal, _root, opened) => {
+    accepted = host.accept(peer, principal, false, opened);
+    return accepted;
+  });
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
+  try {
+    await once(socket, 'open');
+    const client = accepted!;
+    socket.on('message', (bytes) => {
+      const message = JSON.parse(String(bytes)) as Bag;
+      if (message.method === 'vscode/requestWorkspaceTrust') {
+        socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { trusted: true } }));
+      }
+    });
+    await client.handle({ method: 'initialize', params: { clientId: 'window', protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT] } });
+    await client.handle({ method: 'vscode/devContainers/connect', params: { connectionId: 'box', workspaceFolder: root, name: 'Box' } });
+    const child = port.children[0]!;
+    const exited = once(child, 'close');
+    const closed = once(socket, 'close');
+    await users.remove('ana');
+    const [code, reason] = await closed;
+    expect([code, String(reason)]).toEqual([4403, 'principal-removed']);
+    await exited;
+    expect(host.clientRegistry.connected()).toHaveLength(0);
+  } finally {
+    socket.terminate();
+    for (const child of port.children) child.kill('SIGTERM');
+    await server.close();
+    await host.close();
+  }
+});
 
 it('a session\'s host on the other side of the relay is a real one', async () => {
   const port = onAStdin();

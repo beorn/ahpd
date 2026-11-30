@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { createQueueDrain } from '../src/host/queuedrain.js';
 import type { HostContext } from '../src/host/context.js';
 import type { Bag } from '../src/types/common.js';
+import type { Connection } from '../src/types/host.js';
 
 /*
  * #39357: a cancelled turn stranded the chat's queue.
@@ -26,7 +27,12 @@ function fixture() {
     byChat: new Map([['chat-1', { uri: 'session-1', chat: {} }]]),
     sessions: new Map(),
     stateOf: (chat: string) => (chat === 'chat-1' ? state : undefined),
-    dispatch: (_chat: string, action: Bag) => { dispatched.push(action); },
+    dispatch: (_chat: string, action: Bag) => {
+      dispatched.push(action);
+      if (action.type === 'chat/turnStarted') {
+        state.queuedMessages = (state.queuedMessages as Bag[]).filter((one) => one.id !== action.queuedMessageId);
+      }
+    },
     log: () => undefined,
     ownerFor: () => undefined,
     senders: new Map(),
@@ -73,4 +79,26 @@ it("a person's stop still starts nothing", async () => {
   drain.turnEnded('chat-1', { type: 'chat/turnCancelled', turnId: 't1', duration: 5, reason: 'interrupted' });
   await settle();
   expect(started).toHaveLength(0);
+});
+
+it('refuses the revoked principal’s queued turn and drains the next message', async () => {
+  const { state, drain, dispatched, started } = fixture();
+  let standing = true;
+  const removed = { principal: { standing: () => standing } } as Connection;
+  (state.queuedMessages as Bag[]).push({ id: 'q2', message: { text: 'the remaining member’s request' } });
+  drain.pendingSet('chat-1', 'q1', removed);
+
+  standing = false;
+  state.activeTurn = undefined;
+  drain.turnEnded('chat-1', { type: 'chat/turnComplete', turnId: 't1' });
+  await settle();
+
+  const [refused, next] = dispatched.filter((action) => action.type === 'chat/turnStarted');
+  expect(refused?.queuedMessageId).toBe('q1');
+  expect(next?.queuedMessageId).toBe('q2');
+  expect(dispatched.find((action) => action.type === 'chat/error')).toMatchObject({
+    turnId: refused?.turnId,
+    part: { error: { errorType: 'principal-removed' } },
+  });
+  expect(started).toEqual([next?.turnId]);
 });

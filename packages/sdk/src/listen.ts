@@ -1,4 +1,4 @@
-import { createPeer, receive } from './rpc.js';
+import { createPeer, receive, withRemovedClose } from './rpc.js';
 import { watchClient } from './liveness.js';
 import type {
   Admission, Bounds, Connected, Door, DoorOptions, Listener, ListenOptions, NodeRequestListener, OnConnect, Opened, Raw, RequestHandler, RequestsListener, RequestsOptions, Runtime, Silent, StdioOptions, Tap,
@@ -55,6 +55,10 @@ const take = (held: Connected | Raw, peer: Peer, text: string): void => {
 
 /** What the host said becomes of a silent client: a raw connection says nothing, and is closed. */
 const silentOf = (held: Connected | Raw): Silent | undefined => ('raw' in held ? undefined : held.silent);
+
+const closeRemovedSocket = (socket: { close(code?: number, reason?: string): void }): void => {
+  socket.close(4403, 'principal-removed');
+};
 
 /** Where a connection came in, what it is and which node it is, as the connection handler is told it. */
 const openedOf = (seen: {
@@ -326,12 +330,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
         open(ws: BunSocket) {
           const number = ++accepted;
           const seen = tapping(options.tap, number);
-          const peer = createPeer({
+          const peer = createPeer(withRemovedClose({
             send: (text) => { seen.out(text); ws.send(text); },
             close: () => ws.close(),
             isOpen: () => ws.readyState === 1,
             buffered: () => ws.getBufferedAmount(),
-          }, bounding);
+          }, () => closeRemovedSocket(ws)), bounding);
           const arrival = ws.data as {
             principal?: Principal; root?: boolean; node?: string; url?: string; address?: string; forwardedFor?: string;
             userAgent?: string; origin?: string;
@@ -418,12 +422,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       socket.onopen = () => {
         const number = ++accepted;
         const seen = tapping(options.tap, number);
-        const peer = createPeer({
+        const peer = createPeer(withRemovedClose({
           send: (text) => { seen.out(text); socket.send(text); },
           close: () => socket.close(),
           isOpen: () => socket.readyState === 1,
           buffered: () => socket.bufferedAmount,
-        }, bounding);
+        }, () => closeRemovedSocket(socket)), bounding);
         // Closed over rather than carried on the socket: this handler already
         // has the answer the upgrade was decided on.
         const connected = onConnect(peer, identity.principal, identity.root, openedOf({
@@ -524,12 +528,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
   server.on('connection', (socket, request) => {
     const number = ++accepted;
     const seen = tapping(options.tap, number);
-    const peer = createPeer({
+    const peer = createPeer(withRemovedClose({
       send: (text) => { seen.out(text); socket.send(text); },
       close: () => socket.close(),
       isOpen: () => socket.readyState === 1,
       buffered: () => socket.bufferedAmount,
-    }, bounding);
+    }, () => closeRemovedSocket(socket)), bounding);
     const arrival = decided.get(request);
     const connected = onConnect(peer, arrival?.principal, arrival?.root, openedOf({
       url: request.url,
@@ -837,7 +841,7 @@ interface NodeServer {
 
 interface NodeSocket {
   send(text: string): void;
-  close(): void;
+  close(code?: number, reason?: string): void;
   readyState: number;
   /** What `ws` has taken and the client has not read, as `@types/ws` declares it. */
   bufferedAmount: number;

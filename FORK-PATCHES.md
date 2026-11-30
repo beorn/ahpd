@@ -66,6 +66,9 @@ Upstream status is one of:
 
 ## Patches
 
+### SDK: revoked principals lose live access
+- (this branch) · close a removed principal’s WebSocket with `principal-removed`, release its subscriptions, and recheck the queued principal before dispatching a turn. Shared host turns already running continue. A removed principal’s client-owned relays end with its connection, as on disconnect. Upstream `people-roles-and-grants.md` keeps the socket open · #39634 · upstream ask not written
+
 ### Release: the published tarballs run on node 22
 - (this branch) · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
 

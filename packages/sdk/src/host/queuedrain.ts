@@ -22,6 +22,7 @@ import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
 import type { Origin } from './state.js';
 import type { HostContext } from './context.js';
+import { REMOVED_TURN } from './common.js';
 
 /**
  * Who sent a pending message, kept by this host beside the chat's state and
@@ -218,6 +219,15 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     const lead = sessions.get(owner.uri);
     const provider = lead === undefined ? 'This provider' : ctx.getProviderForChat(lead, chat).provider;
+    const rejected = (why: string): void => {
+      const removed = why === REMOVED_TURN;
+      ended('rejected', removed ? 'principal-removed' : 'rejected', why);
+      if (removed) queueMicrotask(() => { tryConsume(chat); });
+    };
+    if (sender?.principal?.standing?.() === false) {
+      rejected(REMOVED_TURN);
+      return;
+    }
     /*
      * The chats the message attaches, read out as the turn is sent, as a
      * client's start's are: one that cannot be read ends the turn, as the
@@ -234,7 +244,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       () => ctx.beginOrRun(owner.chat, provider, turnId, String(message.text ?? ''), ctx.modelIn(message.model), ctx.messageFrom(message),
         sender?.connection, attached.attachments, () => undefined, () => ctx.cancelledTurns.get(chat)?.has(turnId) === true,
         undefined, sender?.principal),
-      (why) => { ended('rejected', 'rejected', why); },
+      rejected,
       (why) => { ended('error', 'sendFailed', why); },
     );
   };

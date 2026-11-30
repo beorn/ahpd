@@ -103,11 +103,11 @@ const failer = (): Agent => {
 };
 
 /** One host with somebody to name, Ana connected to it, and one session of `provider`. */
-async function signedIn(over: Partial<HostOptions> = {}, provider = 'echo') {
+async function signedIn(over: Partial<HostOptions> = {}, provider = 'echo', person = ANA) {
   const host = createHost({ path: DIR, agents: [echo({ path: DIR, pace: 0 })], users: directory(), ...over });
   const owners = built.at(-1)!;
   const p = peer();
-  const client = host.accept(p, ANA);
+  const client = host.accept(p, person);
   await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
   await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/s', provider } });
   // The chat the host minted for the session, read off its state.
@@ -120,6 +120,55 @@ async function signedIn(over: Partial<HostOptions> = {}, provider = 'echo') {
 }
 
 const EMPTY = { senders: [], sentBy: [] };
+
+it('a running shared turn completes after its sender is removed', async () => {
+  let standing = true;
+  let notifyChange: (() => void) | undefined;
+  let finish: (() => void) | undefined;
+  const prompts: string[] = [];
+  const users: Users = { ...directory(), watch: (change) => {
+    notifyChange = change;
+    return { close: () => { notifyChange = undefined; } };
+  } };
+  const inner = echo({ path: DIR, pace: 0 });
+  const agent = { ...inner, create: (start: Parameters<typeof inner.create>[0]) => {
+    const session = inner.create(start);
+    return { ...session, sendMessage: (turnId: string, text: string) => {
+      prompts.push(text);
+      if (turnId === 'running') finish = () => start.emit('chat', { type: 'chat/turnComplete', turnId, duration: 1 });
+      else session.sendMessage(turnId, text);
+    } };
+  } };
+  const { host, client, peer: removed, chat, dispatch } = await signedIn({ agents: [agent], users }, 'echo', { ...ANA, standing: () => standing });
+  try {
+    const remaining = peer();
+    const other = host.accept(remaining, { ...ANA, id: 'bea' });
+    await other.handle({ method: 'initialize', params: { clientId: 'bea', protocolVersions: ['0.9.0'] } });
+    await other.handle({ method: 'subscribe', params: { channel: chat } });
+    await dispatch({ type: 'chat/turnStarted', turnId: 'running', message: { origin: { kind: 'user' }, text: 'running turn' } });
+    await vi.waitFor(() => expect(finish).toBeDefined());
+    await dispatch({ type: 'chat/pendingMessageSet', kind: 'queued', id: 'waiting', message: { origin: { kind: 'user' }, text: 'queued turn' } });
+    const closed = vi.fn(() => { client.close(); });
+    removed.close = closed;
+    expect(notifyChange).toBeDefined();
+    standing = false;
+    notifyChange!();
+    expect(closed).toHaveBeenCalledOnce();
+    const received = removed.notes.length;
+
+    finish!();
+    const actions = () => remaining.notes.filter((note) => note.method === 'action').map((note) => (note.params as Bag).action);
+    await vi.waitFor(() => expect(actions()).toContainEqual(expect.objectContaining({ type: 'chat/turnComplete', turnId: 'running' })));
+    await vi.waitFor(() => expect(actions()).toContainEqual(expect.objectContaining({
+      type: 'chat/error', part: expect.objectContaining({ error: expect.objectContaining({ errorType: 'principal-removed' }) }),
+    })));
+    expect(prompts).toEqual(['running turn']);
+    expect(removed.notes).toHaveLength(received);
+    other.close();
+  } finally {
+    await host.close();
+  }
+});
 
 describe('a turn lets go of its sender', () => {
   it('when a queued message becomes a turn and completes', async () => {

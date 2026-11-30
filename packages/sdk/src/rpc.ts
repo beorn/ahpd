@@ -14,6 +14,19 @@
  */
 
 import type { Bounding, Handler, Peer, Request, Wire } from './types/rpc.js';
+
+const removedClose = Symbol('principal removed close');
+type RemovedClose = { [removedClose]?: () => void };
+
+/** Carry a native WebSocket close reason without changing the public Wire or Peer. */
+export const withRemovedClose = (wire: Wire, close: () => void): Wire => Object.assign(wire, { [removedClose]: close });
+
+export const closeRemovedPeer = (peer: Peer & RemovedClose): void => {
+  const close = peer[removedClose];
+  if (close === undefined) peer.close();
+  else close();
+};
+
 export const PARSE_ERROR = -32700;
 export const INVALID_REQUEST = -32600;
 export const METHOD_NOT_FOUND = -32601;
@@ -215,7 +228,17 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     return queued > bound.limit() ? queued : undefined;
   };
 
-  const peer: Peer = {
+  const close = (removed = false): void => {
+    for (const [id, held] of [...waiting]) {
+      waiting.delete(id);
+      held.settle(new RpcClosed(held.method));
+    }
+    const named = removed ? (wire as Wire & RemovedClose)[removedClose] : undefined;
+    if (named === undefined) wire.close();
+    else named();
+  };
+
+  const peer: Peer & RemovedClose = {
     send: (message) => {
       if (!wire.isOpen()) return;
       const queued = behind();
@@ -291,15 +314,8 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
         failure.data,
       ));
     },
-    close: () => {
-      // Everything in flight, before the socket goes: a promise left pending
-      // on a dead connection never settles at all.
-      for (const [id, held] of [...waiting]) {
-        waiting.delete(id);
-        held.settle(new RpcClosed(held.method));
-      }
-      wire.close();
-    },
+    close: () => close(),
+    [removedClose]: () => close(true),
     // Reported rather than kept: what the socket holds is the socket's own
     // number, and it moves with what the client reads.
     buffered: () => wire.buffered?.(),
