@@ -445,6 +445,17 @@ process.exit(7);
 
 interface TreePids { readonly self: number; readonly grand: number; readonly pgrp: number }
 
+/** A program that dies at once and leaves a survivor that ignores SIGTERM, so the stop cannot finish inside the grace. */
+const STUBBORN_CRASHING_TREE = `
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const grand = spawn('/bin/sh', ['-c', 'trap "" TERM; while :; do sleep 0.1; done'], { stdio: 'ignore' });
+const stat = fs.readFileSync('/proc/self/stat', 'utf8');
+const pgrp = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[2]);
+fs.writeFileSync(process.argv[2], JSON.stringify({ self: process.pid, grand: grand.pid, pgrp }));
+process.exit(7);
+`;
+
 /** The pids of a process group that are still running, read straight from /proc: an independent witness. */
 const groupRunning = (pgrp: number): number[] => {
   const running: number[] = [];
@@ -585,6 +596,31 @@ it('says at the start when a pc-managed program cannot be watched, and runs it a
   expect(end).toEqual({ code: 0 });
   expect(existsSync(join(dir, 'unwatched'))).toBe(true);
   expect(said.join('')).toContain('its exit is not watched');
+});
+
+it('keeps its own signal handler installed through the stop, so the group signal cannot end the wrapper early', async () => {
+  // In production the wrapper is IN the group it stops, so the group's SIGTERM reaches it. Removing the handler first
+  // meant the kernel ended the wrapper before it removed the token or named a survivor (measured live, #39545).
+  writeFileSync(join(dir, 'stubborn.cjs'), STUBBORN_CRASHING_TREE);
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  const before = new Set(process.listeners('SIGTERM'));
+  const start = treeStart({
+    stopGraceMs: 400,
+    forward: ['SIGTERM'],
+    mintChild: async () => ({ actor: 'hightea', kind: 'service' as const, tokenFile }),
+  });
+  const running = secretsExec(['hightea', '--child', 'hightea', '--', `node ${join(dir, 'stubborn.cjs')} ${join(dir, 'stubborn.json')}`], start.options);
+  await waitFor(() => existsSync(join(dir, 'stubborn.json')));
+  const tree = JSON.parse(readFileSync(join(dir, 'stubborn.json'), 'utf8')) as TreePids;
+  // The child has exited, so the stop is in flight (the tree it left outlives the grace); the handler must still be there.
+  await new Promise((done) => { setTimeout(done, 100); });
+  const added = process.listeners('SIGTERM').filter((one) => !before.has(one));
+  expect(added).toHaveLength(1);
+  expect(await running).toEqual({ code: 7 });
+  expect(process.listeners('SIGTERM')).not.toContain(added[0]);
+  await waitFor(() => groupRunning(tree.pgrp).length === 0);
+  expect(groupRunning(tree.pgrp)).toEqual([]);
 });
 
 it('refuses a --child start from a wrapper that leads no process group, rather than leave a restart unable to stop it', async () => {
