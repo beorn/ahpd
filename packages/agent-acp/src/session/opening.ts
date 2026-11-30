@@ -210,13 +210,15 @@ export const managedTurnOf = (token: string, chatUri: string | undefined) => {
  * a server, so it is said as `authRequired`: `insufficientScope` for a 403
  * that named a scope, `required` otherwise.
  */
-const proxyOf = (ctx: SessionContext, name: string, server: { url: string; headers?: Record<string, string> }): ProxyEndpoint | undefined => {
+const proxyOf = (ctx: SessionContext, name: string, server: { url: string; headers?: Record<string, string>; answerBudgetMs?: number }): ProxyEndpoint | undefined => {
   const held = ctx.proxies.get(name);
   if (held !== undefined) return held;
   const managed = highteaTools(ctx.start.mcpServers?.[name]);
   const opened = ctx.start.proxyServer?.({
     url: server.url,
+    name,
     ...(server.headers === undefined ? {} : { headers: server.headers }),
+    ...(server.answerBudgetMs === undefined ? {} : { answerBudgetMs: server.answerBudgetMs }),
     tokenNow: () => {
       if (!managed) return ctx.serverTokens.get(name);
       if (!ctx.promptBegun || ctx.cancelRequested || typeof ctx.active?.id !== 'string') return undefined;

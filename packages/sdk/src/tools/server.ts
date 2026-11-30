@@ -129,12 +129,21 @@ export interface UpstreamRefusal {
 export interface ProxyUpstream {
   /** The upstream server's URL, from the session's own configuration. */
   url: string;
+  /** What this upstream is called, so a bound's refusal can name it (#39585). */
+  name?: string;
   /** Headers its configuration names, sent on every request. */
   headers?: Record<string, string>;
   /** The token to send now, in place of a configured Authorization while it answers one. */
   tokenNow?: () => string | undefined;
   /** Told when the upstream refuses the token it was sent. */
   refused?: (refusal: UpstreamRefusal) => void;
+  /**
+   * How long one request may wait for the upstream's answer, in milliseconds.
+   *
+   * Unset is UPSTREAM_ANSWER_BUDGET_MS; zero is no bound, for a server that
+   * answers slowly by design.
+   */
+  answerBudgetMs?: number;
 }
 
 /** What a `ToolsServers` was built from. */
@@ -230,6 +239,26 @@ const paramIn = (challenge: string | null, name: 'scope' | 'resource_metadata'):
  */
 const SAID_MAX = 500;
 
+/**
+ * The request a frame carries, named for a refusal: `tools/call hightea_thread_read`, or just its method.
+ */
+const requestLabel = (sent: ArrayBuffer | undefined, method: string): string => {
+  if (sent === undefined) return method;
+  try {
+    const said = JSON.parse(DECODER.decode(sent)) as unknown;
+    const one = (Array.isArray(said) ? said[0] : said) as { method?: unknown; params?: { name?: unknown } } | null;
+    const called = typeof one?.method === 'string' ? one.method : method;
+    const name = one?.params?.name;
+    return typeof name === 'string' && name !== '' ? `${called} ${name}` : called;
+  }
+  catch {
+    return method;
+  }
+};
+
+/** A bound in seconds as a sentence carries it: `30`, `0.25`. */
+const secondsOf = (ms: number): string => (ms % 1000 === 0 ? String(ms / 1000) : (ms / 1000).toFixed(2).replace(/0+$/u, '').replace(/\.$/u, ''));
+
 const saidBy = (text: string): string | undefined => {
   try {
     const said = JSON.parse(text) as unknown;
@@ -286,6 +315,15 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   const abort = new AbortController();
   proxied.inflight.add(abort);
   const sent = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
+  /*
+   * A call the upstream holds open is bounded here too (#39585): the child's
+   * own MCP client gives up at 300 s, and until then silence is all it has.
+   * The turn's abort still ends the call at once; whichever fires first.
+   */
+  const budgetMs = proxied.answerBudgetMs ?? UPSTREAM_ANSWER_BUDGET_MS;
+  const budget = new AbortController();
+  const expiry = budgetMs > 0 ? setTimeout(() => { budget.abort(); }, budgetMs) : undefined;
+  const signal = AbortSignal.any([abort.signal, budget.signal]);
   // The turn can end while the sender is still writing the body.
   const token = proxied.tokenNow?.();
   const configured = Object.entries(proxied.headers ?? {}).find(([name]) => name.toLowerCase() === 'authorization')?.[1];
@@ -298,13 +336,20 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
       headers,
       ...(sent === undefined ? {} : { body: sent }),
       redirect: 'manual',
-      signal: abort.signal,
+      signal,
     });
   }
   catch {
+    if (expiry !== undefined) clearTimeout(expiry);
     proxied.inflight.delete(abort);
+    if (!abort.signal.aborted && budget.signal.aborted) {
+      const name = proxied.name ?? 'The upstream MCP server';
+      const said = refusedFrame(sent, `${name} tools upstream did not answer in ${secondsOf(budgetMs)} s (server ${name}, request ${requestLabel(sent, request.method)})`);
+      return said === undefined ? new Response(null, { status: 202 }) : json(200, said);
+    }
     return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
   }
+  if (expiry !== undefined) clearTimeout(expiry);
   if (answer.status >= 300 && answer.status < 400) {
     proxied.inflight.delete(abort);
     await answer.body?.cancel();
@@ -451,6 +496,17 @@ const listChanged = (serving: Serving): void => {
  * the model made the call (#39059).
  */
 const ANSWER_BUDGET_MS = 60_000;
+
+/*
+ * How long a pass-through may wait for its upstream's answer (#39585).
+ *
+ * Separate from ANSWER_BUDGET_MS because it bounds a network wait, not a
+ * tool's own work: the child's MCP client gives up at 300 s, and until then a
+ * stopped upstream is silence - neither an answer nor a reason to stop
+ * retrying. A server whose answers are slow by design says so with its own
+ * `answerBudgetMs`.
+ */
+export const UPSTREAM_ANSWER_BUDGET_MS = 30_000;
 
 /**
  * One tool's work, refused to this server's clock rather than to the work's own.
