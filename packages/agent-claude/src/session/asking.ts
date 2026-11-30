@@ -282,11 +282,10 @@ export function createAsking(ctx: SessionContext): Asking {  /**
         // The same builder a restored question is drawn from, so the two are
         // one thing rather than two that have to be kept alike.
         const { request, asked } = questionRequest(input, id);
-        const turnId = String(turn.id);
         // `chat` is required on every session input request.
-        const sessionRequest: Bag = { id, chat: where, kind: 'chatInput', turnId, request };
+        const sessionRequest: Bag = { id, chat: where, kind: 'chatInput', request };
         pending.set(id, { id, request: sessionRequest, input, asked, answers: new Map(), settle: done });
-        ctx.emitOn(scope, { type: 'chat/inputRequested', turnId, request });
+        ctx.emitOn(scope, { type: 'chat/inputRequested', request });
         ctx.inputNeededSet(sessionRequest);
         return;
       }

@@ -703,9 +703,12 @@ it('holds a part-way answer on the request, and says nothing of the client\'s an
   expect(sent.some((one) => one.type === 'chat/inputAnswerChanged')).toBe(false);
   // A client that arrives now reads it off the request.
   const needed = (session.sessionState().inputNeeded ?? []) as Bag[];
-  expect(needed.find((one) => one.kind === 'chatInput')?.turnId).toBe('t1');
-  expect(sent.find((one) => one.type === 'chat/inputRequested')?.turnId).toBe('t1');
-  expect((needed.find((one) => one.kind === 'chatInput')?.request as Bag | undefined)?.answers).toEqual({ Colour: said.Colour });
+  const entry = needed.find((one) => one.kind === 'chatInput');
+  const action = sent.find((one) => one.type === 'chat/inputRequested');
+  expect(action).toMatchObject({ request: { id: 'toolu_ask' } });
+  expect(action).not.toHaveProperty('turnId');
+  expect(entry).not.toHaveProperty('turnId');
+  expect((entry?.request as Bag | undefined)?.answers).toEqual({ Colour: said.Colour });
   sdk.hold = Promise.resolve();
 });
 
