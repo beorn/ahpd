@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { checkLandings, type ComposeMachine } from '../src/compose.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkLandings, measureLandingRestarts, type ComposeMachine } from '../src/compose.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
@@ -155,6 +155,54 @@ describe('a refused landing restart (#39588)', () => {
     // api restarted once, in the pass that refused web; the retry never touches it again.
     expect(seen.filter((one) => one === 'POST /process/restart/api')).toHaveLength(1);
     expect(seen.filter((one) => one === 'POST /process/restart/web')).toHaveLength(2);
+  });
+
+  it('backs off after three refusals for the same landing and retries after a minute (#39591)', async () => {
+    const check = () => checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 30 });
+    const attempts = () => seen.filter((one) => one === 'POST /process/restart/web').length;
+    const wallClock = Date.now;
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => wallClock() + elapsed);
+    try {
+      await check();
+      rmSync(join(dir, 'landing-web'));
+      symlinkSync(join(dir, 'releases', 'b'), join(dir, 'landing-web'));
+      refuse.add('web');
+      const landing = join(dir, 'releases', 'b');
+      expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'pending', landing });
+
+      expect((await check()).incidents).toEqual([]);
+      expect((await check()).incidents).toEqual([]);
+      const incident = (await check()).incidents;
+      expect(incident).toEqual([{ name: 'web', message: expect.stringContaining('refused web') }]);
+      expect(attempts()).toBe(3);
+      elapsed = 59_000;
+      expect((await check()).incidents).toEqual(incident);
+      expect(attempts()).toBe(3);
+
+      elapsed = 61_000;
+      expect((await check()).incidents).toEqual(incident);
+      expect(attempts()).toBe(4);
+      await check();
+      expect(attempts()).toBe(4);
+
+      refuse.delete('web');
+      elapsed = 122_000;
+      const recovered = await check();
+      if (!recovered.ok) throw new Error(recovered.message);
+      expect(recovered.restarted.map((one) => one.name)).toEqual(['web']);
+      expect(recovered.incidents).toEqual([]);
+      expect(attempts()).toBe(5);
+      expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'applied', landing });
+      writeFileSync(join(dir, 'landings.json'), 'corrupt state');
+      expect(measureLandingRestarts(machine).get('web')).toEqual({
+        state: 'unknown', landing, reason: expect.stringContaining('landings.json'),
+      });
+      expect((await check()).ok).toBe(false);
+      expect(readFileSync(join(dir, 'landings.json'), 'utf8')).toBe('corrupt state');
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

@@ -34,7 +34,7 @@ import {
   rpcError, servicesChannel, serviceProvider, servicesProvider, servicesState,
   type Driver, type ServicesChannel, type ServicesProvider, type ServicesState,
 } from './channel.js';
-import { RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, type ComposeMachine, type MemoryKill } from './compose.js';
+import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
 import { GAVE_UP_REF, readOutcomes, watchAlerts, writeOutcomes } from './watch.js';
@@ -197,8 +197,21 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   let raised = new Map<string, string>();
   let running: DriftFacts['running'] | undefined;
   let alerts: DriftAlert[] = [];
+  let landingAlerts: DriftAlert[] = [];
+  let raisedLandingAlerts = new Map<string, string>();
   // The listing is read fresh each time (a file read), so a row a put just wrote is there before the next drift check.
-  const state = (): ServicesState => servicesState(machine.name, driver.list(machine), running, alerts);
+  const state = (): ServicesState => {
+    const snapshot = servicesState(machine.name, driver.list(machine), running, [...alerts, ...landingAlerts]);
+    if (snapshot.error !== undefined) return snapshot;
+    const measured = measureLandingRestarts(machine);
+    return {
+      ...snapshot,
+      rows: snapshot.rows.map((row) => {
+        const landingRestartPending = measured.get(row.name);
+        return landingRestartPending === undefined ? row : { ...row, landingRestartPending };
+      }),
+    };
+  };
   let handle: ServicesChannelHandle | undefined;
   const publish = (): void => {
     try {
@@ -451,12 +464,22 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
     landingInFlight = true;
     try {
       const answer = await checkLandings(machine, { principal: 'services-plugin', remote: false });
+      let alertsChanged = false;
+      if (answer.incidents !== undefined) {
+        landingAlerts = answer.incidents.map(({ name, message }) => ({
+          level: 'error', ref: `${LANDING_REFUSED_REF}${name}`, text: message,
+        }));
+        const previous = raisedLandingAlerts;
+        raisedLandingAlerts = showDrift(host, previous, landingAlerts);
+        alertsChanged = previous.size !== raisedLandingAlerts.size ||
+          landingAlerts.some((one) => previous.get(one.ref) !== one.text);
+      }
+      if (alertsChanged || (answer.ok && answer.restarted.length > 0)) publish();
       if (!answer.ok) {
         host.alert({ level: 'error', text: `the landing check failed: ${answer.message}`, ref: `${DRIFT_REF}landing` });
         return;
       }
       host.clearAlert(`${DRIFT_REF}landing`);
-      if (answer.restarted.length > 0) publish();
     }
     catch (error) {
       host.alert({ level: 'error', text: `the landing check failed: ${(error as Error).message}`, ref: `${DRIFT_REF}landing` });

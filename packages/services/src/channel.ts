@@ -23,6 +23,8 @@
  * they agree.
  */
 import {
+  LANDING_REFUSED_REF,
+  type LandingRestartObservation,
   acknowledgeFiles, changesAt, controlService, listServices, putService, removeService, serviceLogs,
   type AcknowledgeParams, type Answer, type Caller, type Listing, type Machine, type PutParams, type Refusal,
 } from './compose.js';
@@ -142,6 +144,7 @@ export interface ServiceRow {
   };
   /** The drift alerts about this service. */
   readonly alerts: readonly DriftAlert[];
+  readonly landingRestartPending?: LandingRestartObservation;
 }
 
 /** What a subscriber to `x-hh-services://` holds. */
@@ -160,7 +163,7 @@ export interface ServicesState {
   readonly error?: string;
 }
 
-const NAMED = [`${DRIFT_REF}not-loaded:`, `${DRIFT_REF}not-in-files:`, GAVE_UP_REF, CUT_COMMAND_REF, SCHEDULED_FAILED_REF];
+const NAMED = [`${DRIFT_REF}not-loaded:`, `${DRIFT_REF}not-in-files:`, GAVE_UP_REF, CUT_COMMAND_REF, SCHEDULED_FAILED_REF, LANDING_REFUSED_REF];
 
 /** The service a drift alert is about, or nothing for one about the machine. */
 const aboutService = (alert: DriftAlert): string | undefined => {

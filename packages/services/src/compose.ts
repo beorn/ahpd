@@ -997,20 +997,34 @@ export interface LandingCheck {
   readonly restarted: readonly LandingRestart[];
 }
 
+export const LANDING_REFUSED_REF = 'landing-restart-refused:';
+const LANDING_REFUSAL_LIMIT = 3;
+const LANDING_RETRY_MS = 60_000;
+
+interface LandingFailure {
+  identity: string;
+  attempts: number;
+  retryAt: number;
+  incident?: string;
+}
+
+// Each plugin instance owns its machine object and serializes its landing checks.
+// Counts reset when the plugin restarts. An open incident survives a change of landing within the same instance.
+const landingFailures = new WeakMap<ComposeMachine, Map<string, LandingFailure>>();
+type LandingAnswer = Answer<LandingCheck> & {
+  readonly incidents?: readonly { readonly name: string; readonly message: string }[];
+};
+
 const landingStateFile = (machine: Machine): string => join(machine.configDir, 'landings.json');
 
 const isRecordOfStrings = (value: unknown): value is Record<string, string> =>
   typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every((one) => typeof one === 'string');
 
-/** The identities last seen per service; an unreadable file reads as none, because it holds only a baseline. */
 function readLandingState(machine: Machine): Record<string, string> {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(landingStateFile(machine), 'utf8'));
-    return isRecordOfStrings(parsed) ? parsed : {};
-  }
-  catch {
-    return {};
-  }
+  const file = landingStateFile(machine);
+  const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+  if (!isRecordOfStrings(parsed)) throw new Error(`${file} must map service names to landing identities`);
+  return parsed;
 }
 
 /** The landing identities this machine's file names, by service. */
@@ -1038,6 +1052,31 @@ function landingIdentity(target: string): string {
     return target;
   }
 }
+
+export type LandingRestartObservation =
+  | { readonly state: 'pending' | 'applied'; readonly landing: string }
+  | { readonly state: 'unknown'; readonly landing: string; readonly reason: string };
+
+export function measureLandingRestarts(machine: ComposeMachine): Map<string, LandingRestartObservation> {
+  const landingPaths = landingsOf(machine);
+  let applied: Record<string, string> | undefined;
+  let unreadable: string | undefined;
+  try {
+    applied = readLandingState(machine);
+  }
+  catch (error) {
+    unreadable = `cannot read ${landingStateFile(machine)}: ${describeLandingError(error)}`;
+  }
+  return new Map([...landingPaths].map(([name, target]) => {
+    const landing = landingIdentity(target);
+    const seen = applied?.[name];
+    return [name, seen === undefined
+      ? { state: 'unknown', landing, reason: unreadable ?? `${name} has no recorded landing identity` }
+      : { state: seen === landing ? 'applied' : 'pending', landing }];
+  }));
+}
+
+const describeLandingError = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
 /** Every process-compose process and its pid, or the reason it could not be read. */
 async function pidsOf(pc: PcSocket): Promise<Map<string, number> | string> {
@@ -1104,14 +1143,27 @@ export async function checkLandings(
   machine: Machine,
   caller: Caller,
   wait: { readonly pidPollMs?: number; readonly pidTimeoutMs?: number } = {},
-): Promise<Answer<LandingCheck>> {
+): Promise<LandingAnswer> {
   if (!isCompose(machine)) return unsupported('landings', machine);
   const pollMs = wait.pidPollMs ?? 50;
   const timeoutMs = wait.pidTimeoutMs ?? 5000;
+  const failures = landingFailures.get(machine) ?? new Map<string, LandingFailure>();
+  landingFailures.set(machine, failures);
+  const incidents = () => [...failures].flatMap(([name, failure]) =>
+    failure.incident === undefined ? [] : [{ name, message: failure.incident }]);
   try {
     const landings = landingsOf(machine);
-    if (landings.size === 0) return { ok: true, checked: 0, restarted: [] };
-    const state = readLandingState(machine);
+    if (landings.size === 0) return { ok: true, checked: 0, restarted: [], incidents: incidents() };
+    let state: Record<string, string>;
+    try {
+      state = readLandingState(machine);
+    }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return refuse('DRIVER_FAILED', `cannot read ${landingStateFile(machine)}: ${describeLandingError(error)}`);
+      }
+      state = {};
+    }
     // The common case is nothing moved, and then the driver asks process-compose nothing at all: every tick of a
     // short cadence costs one symlink read per service, not a socket round trip.
     const moved: Array<{ readonly name: string; readonly from: string; readonly to: string }> = [];
@@ -1124,12 +1176,15 @@ export async function checkLandings(
         baselined = true;
         continue;
       }
-      if (seen !== identity) moved.push({ name, from: seen, to: identity });
+      const failure = failures.get(name);
+      if (seen !== identity && (failure?.identity !== identity || Date.now() >= failure.retryAt)) {
+        moved.push({ name, from: seen, to: identity });
+      }
     }
     const save = (): void => writeFileSync(landingStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
-    const finish = (restarted: readonly LandingRestart[]): Answer<LandingCheck> => {
+    const finish = (restarted: readonly LandingRestart[]): LandingAnswer => {
       if (baselined || restarted.length > 0) save();
-      return { ok: true, checked: landings.size, restarted };
+      return { ok: true, checked: landings.size, restarted, incidents: incidents() };
     };
     if (moved.length === 0) return finish([]);
     const before = await pidsOf(machine.backend.pc);
@@ -1145,7 +1200,20 @@ export async function checkLandings(
         timeoutMs, pollMs,
       });
       if (callFailed !== undefined && newPid === undefined) {
-        refused.push(`${name}: ${callFailed}`);
+        const previous = failures.get(name);
+        const failure = previous?.identity === identity
+          ? previous
+          : { identity, attempts: 0, retryAt: 0, ...(previous?.incident === undefined ? {} : { incident: previous.incident }) };
+        failure.attempts += 1;
+        if (failure.attempts >= LANDING_REFUSAL_LIMIT) {
+          failure.retryAt = Date.now() + LANDING_RETRY_MS;
+        }
+        if (failure.attempts >= LANDING_REFUSAL_LIMIT || failure.incident !== undefined) {
+          failure.incident = `${name}: restart for landing ${identity} was refused by process-compose: ${callFailed}`;
+        } else {
+          refused.push(`${name}: ${callFailed}`);
+        }
+        failures.set(name, failure);
         continue;
       }
       const restart: LandingRestart = {
@@ -1155,6 +1223,7 @@ export async function checkLandings(
       restarted.push(restart);
       state[name] = identity;
       save();
+      failures.delete(name);
       writeLog(machine.changeLog, {
         principal: caller.principal, op: 'landing-restart', name, before: null, after: null,
         fileHashBefore: null, fileHashAfter: null, landing: restart,
@@ -1163,7 +1232,10 @@ export async function checkLandings(
     if (refused.length > 0) {
       if (baselined) save();
       const done = restarted.length === 0 ? '' : `; restarted ${restarted.map((one) => one.name).join(', ')}`;
-      return refuse('PC_REFUSED', `restart for a promoted landing refused: ${refused.join('; ')}${done}; the refused ones are retried next pass`);
+      return {
+        ...refuse('PC_REFUSED', `restart for a promoted landing refused: ${refused.join('; ')}${done}; the refused ones are retried next pass`),
+        incidents: incidents(),
+      };
     }
     return finish(restarted);
   }
