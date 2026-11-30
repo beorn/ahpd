@@ -190,6 +190,16 @@ export interface BoundTool {
    * reason as `deferLoading`. Undefined leaves the harness's tools as they are.
    */
   overridesBuiltInTool?: boolean;
+  /**
+   * The tool's own input properties that hold a file path, carried from
+   * `HostTool.resourceInputs` (#39713).
+   *
+   * The tools server reads these at call time and refuses a call whose path is
+   * outside the caller's rules; a bounded caller's call to a tool that names
+   * none is refused. Absent means the tool declares nothing, which is the same
+   * refusal for a bounded caller and no change for anybody else.
+   */
+  resourceInputs?: readonly string[];
 }
 
 /**

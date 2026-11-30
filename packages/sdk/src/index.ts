@@ -133,7 +133,7 @@ export { decide, keyRowOf } from './access/decide.js';
 export type { Asked, Decision } from './access/decide.js';
 export { chargeFor, countCall, COUNTED, keysOf, limitsOf } from './usage/charge.js';
 export type { Charge, ChargeOptions, ChargeRefusal, LimitFigure, LimitMember, PayOrder } from './usage/charge.js';
-export { fileUsers, grantProblem, holds, resourceReach, signInRecord } from './access/users.js';
+export { fileUsers, grantProblem, holds, reachOfCaller, resourceReach, signInRecord } from './access/users.js';
 export type { FileUserOptions } from './access/users.js';
 export { parseResourceSelector, resolveSelector, selectorCovers, selectorText } from './access/resourcerules.js';
 export type { ResourceSelector, ResourceSelectorRead } from './access/resourcerules.js';

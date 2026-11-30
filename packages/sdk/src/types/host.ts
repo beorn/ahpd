@@ -1585,6 +1585,21 @@ interface HostToolCommon {
    */
   overridesBuiltInTool?: boolean;
   /**
+   * What this tool touches, when it touches files (#39713, ADR-0037).
+   *
+   * The names of the tool's own input properties that hold a file path or a
+   * `file:` URI - typically `path`, `source` and `destination`. The host reads
+   * exactly these at call time and holds each to the caller's file rules the
+   * way `file:get` is held, so a bounded caller's tool call reaches only what
+   * its folder rule covers. It is a declaration, not a guess: a bounded caller
+   * is refused a tool that names none, rather than having an argument guessed
+   * at and admitted.
+   *
+   * The published `ToolDefinition` never carries it, as `deferLoading` is
+   * never carried: it is the host's own statement about the tool.
+   */
+  resourceInputs?: readonly string[];
+  /**
    * The grant a person needs to see this tool where no session asks.
    *
    * Only read for a tool that says `sessionless: true`, and only by the list

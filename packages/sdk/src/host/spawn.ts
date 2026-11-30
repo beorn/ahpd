@@ -1,3 +1,4 @@
+import { reachOfCaller } from '../access/users.js';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { chatReducer } from '@microsoft/agent-host-protocol';
@@ -1416,6 +1417,10 @@ export function createSpawn(ctx: HostContext): Spawn {
         ask?.runClient,
         ask?.toolsChanged,
         ask?.mayRun,
+        // The caller's own file rules, read afresh at each call: a tool that
+        // declares a path is held to them exactly as a `file:get` request is
+        // (#39713 slice 2).
+        () => reachOfCaller(ctx.principalFor(kept.owner(idOf(uri))), ctx.options.users !== undefined),
       );
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];

@@ -198,6 +198,7 @@ const TOOL_OPTIONAL: Record<string, Kind> = {
   isEnabledForSession: 'function',
   forSession: 'function',
   deferLoading: 'boolean',
+  resourceInputs: 'array',
 };
 
 /** Check one `registerTool` value against `HostTool`. */

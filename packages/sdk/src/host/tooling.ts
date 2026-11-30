@@ -3085,6 +3085,7 @@ export function createTooling(ctx: HostContext): Tooling {
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
         ...(deferLoading !== undefined ? { deferLoading } : {}),
         ...(one.overridesBuiltInTool !== undefined ? { overridesBuiltInTool: one.overridesBuiltInTool } : {}),
+        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
       };
     }),
   ];

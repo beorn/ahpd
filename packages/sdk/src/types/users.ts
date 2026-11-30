@@ -114,6 +114,16 @@ export interface Principal {
    */
   resourceRules?(grant: Grant): ResourceRuleAnswer;
   /**
+   * What their file actions reach, as one answer for every grant they hold.
+   *
+   * The union a caller asks for when it knows a call touches files but not
+   * which action it is - a tool whose own declaration names the paths and not
+   * the operation (#39713 slice 2). `unbounded` when any file grant they hold
+   * names no rule, and `broken` when one names a rule that does not resolve.
+   * Absent is the same as `unbounded`, for a principal built by hand.
+   */
+  fileReach?(): ResourceRuleAnswer;
+  /**
    * Whether they are still somebody this host knows.
    *
    * The directory re-reads its file on every question, and this is the promise
@@ -518,6 +528,20 @@ export type ResourceRuleAnswer =
   | { readonly kind: 'bounded'; readonly selectors: readonly ResourceSelector[] }
   | { readonly kind: 'unbounded' }
   | { readonly kind: 'broken'; readonly problem: string };
+
+/**
+ * A principal the users file answered: one that can always say what a file call
+ * reaches, whatever roles they hold (#39713 slice 2).
+ *
+ * `Principal` leaves `fileReach` optional for one a provider built by hand.
+ * A directory principal is one this file produced, and this file is where the
+ * rules live, so the answer is never "no idea": a caller that had to guess
+ * would guess unbounded, and this is the type that keeps the guess out.
+ */
+export interface DirectoryPrincipal extends Principal {
+  fileReach(): ResourceRuleAnswer;
+}
+
 
 /**
  * A role this install defines, and the whole of what it confers.

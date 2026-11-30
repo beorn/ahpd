@@ -233,7 +233,10 @@ it('reads an old users grant as the user subject, and says so once per role', as
   expect(said.some((one) => one.includes('role reader'))).toBe(true);
   await users.list();
   await users.list();
-  expect(said.length).toBe(2);
+  // And once for the file: no role bounds a file grant, so the whole disk is a
+  // grant nobody wrote down (#39713).
+  expect(said.filter((one) => one.includes('no folder or file rule is declared')).length).toBe(1);
+  expect(said.length).toBe(3);
 });
 
 it('gives each scheme its own subject, so a role may see teams and not people', async () => {
