@@ -77,6 +77,8 @@ import {
   usageProvider,
   AGENT_RECORD_VARIABLE,
   loggerOf,
+  parseResourceSelector,
+  resolveSelector,
 } from '@ahpd/sdk';
 import { logLine, written } from '../logline.js';
 import { CONTAINER_STOP, CONTROL_ENV, DETACHED_ENV, SERVICE_ENV, claim, forget, recordOf, running, serviceIn, start as startDaemon, sweepTemps } from '../daemon.js';
@@ -285,6 +287,31 @@ const requireUsersFile = (path: string, requiredForNetwork: boolean): void => {
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     stop(`${gate}: ${path} holds ${Array.isArray(parsed) ? 'an array' : typeof parsed}, not an object with "roles" and "users"; the directory would read it as nobody.`);
+  }
+  /*
+   * A role's resource rule is resolved here, and a rule that cannot be resolved
+   * stops the start (#39713, ADR-0037).
+   *
+   * A selector written beside a grant is what bounds `file:get` to a folder.
+   * Reading one that names a path nobody can resolve as "matches nothing"
+   * would leave the role with a file grant and no reach at all, or - worse, if
+   * the role was meant to be bounded - the whole disk when the rule is dropped
+   * quietly. It is named instead, with the folder and the role, the way this
+   * guard names a users file it cannot read.
+   */
+  const roles = (parsed as { roles?: unknown }).roles;
+  if (typeof roles === 'object' && roles !== null && !Array.isArray(roles)) {
+    for (const [name, rules] of Object.entries(roles as Record<string, unknown>)) {
+      if (!Array.isArray(rules)) continue;
+      for (const one of rules) {
+        const spelled = parseResourceSelector(one);
+        // Not a selector is a grant, and the directory reports what it cannot read
+        // there; this guard is only about a rule that names a place.
+        if (!spelled.ok) continue;
+        const resolved = resolveSelector(spelled.selector);
+        if (!resolved.ok) stop(`${gate}: role ${name} names ${resolved.problem}. Create it, or write the path it resolves to.`);
+      }
+    }
   }
 };
 

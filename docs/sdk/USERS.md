@@ -205,6 +205,40 @@ the scheme behind it is the only thing that knows what its operations are. A fil
 that is malformed is read as nobody - it fails closed - and it is never written
 over.
 
+### What a grant applies to
+
+A grant names an action and nothing else, so `file:get` on its own is every path
+on the host. A role bounds it by naming the places it applies to in the same
+array, as a **resource rule** (#39713, ADR-0037):
+
+```json
+{
+  "roles": {
+    "dev": ["file:get", "file:put", "folder:/hh/var/@dev8"],
+    "ops": ["file:get", "file:/etc/hosts"]
+  },
+  "users": [{ "id": "ana", "roles": ["dev"] }]
+}
+```
+
+- `folder:<absolute path>` covers that folder and what resolves under it;
+  `file:<absolute path>` covers exactly that file.
+- Containment is by **realpath**, never by string prefix: a path that climbs out
+  with `..`, or a symlink that points outside a granted folder, is refused for
+  where it really resolves, and the refusal names the rule and the folder.
+- A rule naming a folder or file that does not resolve stops the start, the way
+  a users file that cannot be read does. A typo is never read as "matches
+  nothing", and a broken rule is never dropped: dropping it would hand the role
+  the whole disk the rule was there to take away.
+- A role that names no rule reaches everything its grants say, and the host says
+  so once at start - silence is not a declaration.
+- The rules are re-read with the roles on every question, and every write of
+  this directory re-emits them beside the grants, so `user add` cannot widen a
+  role by forgetting one.
+- A refusal is written to the host log as one `access deny` line naming the
+  actor, the action, the path and the rule, and the allow of every write as one
+  `access allow` line. Plain reads are not recorded until their volume is known.
+
 A `users:read` or `users:write` written before the split is read as `user:read`
 or `user:write` and nothing more, and the daemon says so once at start for each
 role it read that way. An old grant used to cover people, teams, projects and

@@ -269,6 +269,30 @@ export const ACTION_NEEDS: Record<string, Grant> = {
 };
 
 /**
+ * Where each gated method names the resource it touches (#39713, ADR-0037).
+ *
+ * A rule bounds a *path*, and a method that names its target under a key this
+ * table does not know is a method no rule can bound. So the table is the whole
+ * of where the gate looks, and a file method missing from it is refused for a
+ * bounded principal rather than admitted: an unlisted key is a hole in the
+ * rule, and a hole is the whole disk. A new file method adds its keys here, or
+ * it reaches nobody whose reach is bounded.
+ */
+export const TARGETS: Record<string, readonly string[]> = {
+  resourceList: ['uri'],
+  resourceRead: ['uri'],
+  resourceResolve: ['uri'],
+  createResourceWatch: ['uri'],
+  completions: ['uri'],
+  resourceWrite: ['uri'],
+  resourceDelete: ['uri'],
+  resourceMkdir: ['uri'],
+  resourceMove: ['source', 'destination'],
+  resourceCopy: ['source', 'destination'],
+  resourceRequest: ['uri'],
+};
+
+/**
  * The methods no capability covers, and why each.
  *
  * `initialize`, `reconnect` and `ping` are the handshake: a client that cannot

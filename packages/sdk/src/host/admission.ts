@@ -1,7 +1,8 @@
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerSource } from '../machines/computers.js';
+import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '../access/resourcerules.js';
 import { isRootChannel, methodIn, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason } from './gate.js';
+import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
@@ -344,6 +345,7 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
   const denied = (who: Principal, needed: readonly Grant[], excused: ReadonlySet<Grant>): void => {
     const missing = needed.find((one) => excused.has(one) !== true && !who.can(one));
     if (missing === undefined) return;
+    ctx.log(`access deny actor=${who.id} action=${missing} resource=- rule=- reason=no-grant`, 'warn');
     // No `request` key: a role is not something a client can negotiate,
     // and the protocol says that field is omitted when no grant would
     // resolve the denial. Its absence is what tells a client to stop
@@ -361,6 +363,77 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
    * grant is required; everything else is refused or admitted before this
    * returns, so a caller that awaits a `void` has still had its answer.
    */
+  /**
+   * The methods whose *allow* is written down: a write, per ADR-0037.
+   *
+   * A plain read is measured before it is recorded, which is the ADR's own
+   * rule; every refusal is written down either way.
+   */
+  const AUDITED_ALLOWS = new Set([
+    'resourceWrite', 'resourceDelete', 'resourceMkdir', 'resourceMove', 'resourceCopy', 'resourceRequest',
+  ]);
+
+  /**
+   * What a role's rule bounds, refused by name (#39713, ADR-0037).
+   *
+   * The grant says whether the action is theirs and the rule says where it
+   * reaches. A target is resolved through the disk before it is compared, so a
+   * `..` or a symlink that leaves a granted folder is refused for the path it
+   * really names, and both sides of the refusal are written down: every denial,
+   * and the allow of every write.
+   */
+  const ruleRefused = (method: string, params: Record<string, unknown>, who: Principal, needed: readonly Grant[]): void => {
+    const grant = needed.find((one) => one.startsWith('file:'));
+    if (grant === undefined || who.resourceRules === undefined) return;
+    const answer = who.resourceRules(grant);
+    if (answer.kind === 'unbounded') return;
+    if (answer.kind === 'broken') {
+      ctx.log(`access deny actor=${who.id} action=${grant} resource=- rule=- reason=rule-does-not-resolve detail=${JSON.stringify(answer.problem)}`, 'warn');
+      throw new RpcError(-32009, `${who.id} may not ${grant}: ${answer.problem}`);
+    }
+    const rules = answer.selectors.map(selectorText).join(' ');
+    /*
+     * A bounded role is refused when the method's target cannot be found.
+     *
+     * The keys are read from `TARGETS` and nowhere else, so a method whose
+     * target sits under a key the gate never learned is refused rather than
+     * admitted: a bounded role reaching nothing is the point, and a silent
+     * admission here would be the whole disk back.
+     */
+    const keys = ownIn(TARGETS, method);
+    const named = keys === undefined
+      ? []
+      : keys.map((key) => params[key]).filter((one): one is string => typeof one === 'string');
+    if (named.length === 0) {
+      ctx.log(`access deny actor=${who.id} action=${grant} resource=- rule=${rules} reason=no-declared-target`, 'warn');
+      throw new RpcError(-32009, `${who.id} may not ${grant}: cannot find the resource ${method} touches, so a bounded role is refused`);
+    }
+    for (const uri of named) {
+      if (schemeOf(uri) !== 'file' && schemeOf(uri) !== '') {
+        ctx.log(`access deny actor=${who.id} action=${grant} resource=${JSON.stringify(uri)} rule=${rules} reason=not-a-file-resource`, 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${uri} is not a file resource a rule can bound`);
+      }
+      const path = uri.startsWith('file:') ? pathOfFileUri(uri) : { ok: true as const, value: uri };
+      if (!path.ok) {
+        ctx.log(`access deny actor=${who.id} action=${grant} resource=${JSON.stringify(uri)} rule=${rules} reason=not-a-path`, 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${path.problem}`);
+      }
+      const target = resolveTarget(path.value);
+      if (!target.ok) {
+        ctx.log(`access deny actor=${who.id} action=${grant} resource=${JSON.stringify(uri)} rule=${rules} reason=does-not-resolve`, 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${target.problem}`);
+      }
+      const rule = coveringSelector(answer.selectors, target.value);
+      if (rule === undefined) {
+        ctx.log(`access deny actor=${who.id} action=${grant} resource=${target.value} rule=${rules} reason=outside-rule`, 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant} here: ${target.value} is outside ${rules}`);
+      }
+      if (AUDITED_ALLOWS.has(method)) {
+        ctx.log(`access allow actor=${who.id} action=${grant} resource=${target.value} rule=${selectorText(rule)}`, 'info');
+      }
+    }
+  };
+
   const admit = (method: string, params: Record<string, unknown>): void | Promise<void> => {
     if (!heldToGrants(connection, ctx.options.users !== undefined)) return;
     spelled(params, 'channel');
@@ -391,8 +464,14 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     const excused = ownRecord(method, params, who)
       ? new Set<Grant>(['user:get'])
       : excusedBy(method, params, who);
-    if (excused instanceof Promise) return excused.then((held) => { denied(who, needed, new Set([...held, ...own])); });
+    if (excused instanceof Promise) {
+      return excused.then((held) => {
+        denied(who, needed, new Set([...held, ...own]));
+        ruleRefused(method, params, who, needed);
+      });
+    }
     denied(who, needed, new Set([...excused, ...own]));
+    ruleRefused(method, params, who, needed);
   };
 
   return { admit };
