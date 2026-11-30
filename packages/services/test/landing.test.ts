@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { checkLandings, type ComposeMachine } from '../src/compose.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkLandings, measureLandingRestarts, type ComposeMachine } from '../src/compose.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
@@ -108,6 +108,20 @@ describe('a promoted landing (#39156 A)', () => {
     expect(seen.filter((one) => one.startsWith('POST /process/restart/'))).toHaveLength(0);
   });
 
+  it('does not treat a legacy or a newly recreated baseline as proof of a restart (#39591)', async () => {
+    const stateFile = join(dir, 'landings.json');
+    const landing = join(dir, 'releases', 'a');
+    expect(measureLandingRestarts(machine).get('web')).toMatchObject({ state: 'unknown', landing });
+    writeFileSync(stateFile, JSON.stringify({ web: landing }));
+    expect(measureLandingRestarts(machine).get('web')).toMatchObject({ state: 'unknown', landing });
+    rmSync(stateFile);
+    const first = await checkLandings(machine, LOCAL_ONLY);
+    if (!first.ok) throw new Error(first.message);
+    expect(first.restarted).toHaveLength(0);
+    expect(measureLandingRestarts({ ...machine }).get('web')).toMatchObject({ state: 'unknown', landing });
+    expect(seen.filter((one) => one.startsWith('POST /process/restart/'))).toHaveLength(0);
+  });
+
   it('restarts the resident when the landing moves, and records both pids and the elapsed time', async () => {
     const first = await checkLandings(machine, LOCAL_ONLY);
     if (!first.ok) throw new Error(first.message);
@@ -155,6 +169,76 @@ describe('a refused landing restart (#39588)', () => {
     // api restarted once, in the pass that refused web; the retry never touches it again.
     expect(seen.filter((one) => one === 'POST /process/restart/api')).toHaveLength(1);
     expect(seen.filter((one) => one === 'POST /process/restart/web')).toHaveLength(2);
+  });
+
+  it('backs off after three refusals for the same landing and retries after a minute (#39591)', async () => {
+    const check = () => checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 30 });
+    const attempts = () => seen.filter((one) => one === 'POST /process/restart/web').length;
+    const wallClock = Date.now;
+    let elapsed = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => wallClock() + elapsed);
+    try {
+      await check();
+      rmSync(join(dir, 'landing-web'));
+      symlinkSync(join(dir, 'releases', 'b'), join(dir, 'landing-web'));
+      refuse.add('web');
+      const landing = join(dir, 'releases', 'b');
+      expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'pending', landing });
+
+      expect((await check()).incidents).toEqual([]);
+      expect((await check()).incidents).toEqual([]);
+      const incident = (await check()).incidents;
+      expect(incident).toEqual([{ name: 'web', message: expect.stringContaining('refused web') }]);
+      expect(attempts()).toBe(3);
+      elapsed = 59_000;
+      expect((await check()).incidents).toEqual(incident);
+      expect(attempts()).toBe(3);
+
+      elapsed = 61_000;
+      expect((await check()).incidents).toEqual(incident);
+      expect(attempts()).toBe(4);
+      await check();
+      expect(attempts()).toBe(4);
+
+      const current = join(dir, 'releases', 'c');
+      mkdirSync(current);
+      rmSync(join(dir, 'landing-web'));
+      symlinkSync(current, join(dir, 'landing-web'));
+      expect((await check()).incidents).toEqual([{ name: 'web', message: expect.stringContaining(current) }]);
+      expect(attempts()).toBe(5);
+      refuse.delete('web');
+      const recovered = await check();
+      if (!recovered.ok) throw new Error(recovered.message);
+      expect(recovered.restarted.map((one) => one.name)).toEqual(['web']);
+      expect(recovered.incidents).toEqual([]);
+      expect(attempts()).toBe(6);
+      expect(measureLandingRestarts({ ...machine }).get('web')).toEqual({ state: 'applied', landing: current });
+      expect(JSON.parse(readFileSync(join(dir, 'landings.json'), 'utf8')).web).toEqual({
+        kind: 'restarted', identity: current, pid: 333, at: expect.any(String),
+      });
+      rmSync(join(dir, 'landing-web'));
+      symlinkSync(landing, join(dir, 'landing-web'));
+      expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'pending', landing });
+      writeFileSync(join(dir, 'landings.json'), 'corrupt state');
+      expect(measureLandingRestarts(machine).get('web')).toEqual({
+        state: 'unknown', landing, reason: expect.stringContaining('landings.json'),
+      });
+      expect((await check()).ok).toBe(false);
+      expect(readFileSync(join(dir, 'landings.json'), 'utf8')).toBe('corrupt state');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('keeps the landing pending when restart is acknowledged but the pid does not change', async () => {
+    await checkLandings(machine, LOCAL_ONLY);
+    const landing = join(dir, 'releases', 'b');
+    rmSync(join(dir, 'landing-web'));
+    symlinkSync(landing, join(dir, 'landing-web'));
+    next.delete('web');
+    const refused = await checkLandings(machine, LOCAL_ONLY, { pidTimeoutMs: 30 });
+    expect(refused).toMatchObject({ ok: false, message: expect.stringContaining('without a replacement pid') });
+    expect(measureLandingRestarts(machine).get('web')).toEqual({ state: 'pending', landing });
   });
 });
 
