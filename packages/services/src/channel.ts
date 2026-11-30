@@ -115,7 +115,9 @@ const operation = (id: string, label: string, description: string, scopes: strin
 /** The operations, each under the grant named for it (@cto 4b13c0d6). */
 export const OPERATIONS: readonly ServiceOperation[] = [
   operation('put', 'Put a service', 'Creates or changes one service in this machine\'s own file, against the version read.', ['list'],
-    schema({ service: { type: 'object' }, ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['service', 'ifVersion'])),
+    schema({ service: { type: 'object' }, ifVersion: { type: 'string' }, seen: { type: 'string' },
+      wrapper: { ...schema({ installed: { type: 'string' } }, ['installed']), additionalProperties: false },
+    }, ['service', 'ifVersion'])),
   operation('remove', 'Remove a service', 'Takes one service out of this machine\'s own file, against the version read.', [SUBJECT],
     schema({ ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['ifVersion'])),
   operation('start', 'Start', 'Starts one process under this machine\'s process-compose.', [SUBJECT]),
