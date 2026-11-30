@@ -77,6 +77,12 @@ export interface Options {
   configFile?: string;
   /** The file the people who may use this host are in, when there are any. */
   users?: string;
+  /**
+   * The module that checks an identity token this host did not mint, named by absolute path (#39908, ADR-0037).
+   *
+   * One check, kept by the composing layer: a host with seats in its users file refuses to start without one.
+   */
+  identityVerifier?: string;
   /** The identifier this host advertises for its own sign-in. */
   resource?: string;
   /** The origins this host also answers to, beside its own names. */
@@ -677,6 +683,11 @@ export const serverFields = {
     type: 'string',
     description: 'The people who may use this host.',
     cli: { value: 'FILE' },
+  },
+  identityVerifier: {
+    type: 'string',
+    description: 'The module that checks a seat\'s identity token, by absolute path. Required when the users file names seats.',
+    cli: { flag: '--identity-verifier', value: 'MODULE' },
   },
   resource: {
     type: 'string',

@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-session.js';
 import { canonicalFromCli, check, createRegistry, optionTable, optionsOf, tokenize } from '@cofold/commands';
 import type { Command, JsonSchema, Registry } from '@cofold/commands';
+import { loadIdentityVerifier } from '@ahpd/sdk';
 import type { Agent, Alert, LogLevel, AutomationStore, AutomationsOptions, ClientCounts, ClientRegistry, CommandSplitter, Connected, Contribution, DoorOptions, HostEventOf, HostHandlers, HostOptions, Loaded, Opened, Peer, PluginContext, Principal, Raw, RequestHandler, Route, ServedAdapter, ServedEngine, ServedTunnelKind, OperationChannel, SessionStore, Tap, TunnelsChannel, Usage, Users, Vault } from '@ahpd/sdk';
 import { sweep } from '@ahpd/deploy';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
@@ -267,7 +268,7 @@ export const wholeFiles = (users?: string): string[] => [
  * granting nobody, which is the silent state this refusal ends: the file is
  * named, and so is the change that fixes it (@gate/host-users-missing).
  */
-const requireUsersFile = (path: string, requiredForNetwork: boolean): void => {
+const requireUsersFile = (path: string, requiredForNetwork: boolean, hasIdentityVerifier: boolean): void => {
   const gate = requiredForNetwork ? '@gate/ahpd-network-auth' : '@gate/host-users-missing';
   let text: string;
   try {
@@ -287,6 +288,41 @@ const requireUsersFile = (path: string, requiredForNetwork: boolean): void => {
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     stop(`${gate}: ${path} holds ${Array.isArray(parsed) ? 'an array' : typeof parsed}, not an object with "roles" and "users"; the directory would read it as nobody.`);
+  }
+  /*
+   * The seats this host speaks for (#39908, ADR-0037), read here beside the roles.
+   *
+   * A seat signs in only with its Hab ID token, so a file that names seats and no verifier leaves every
+   * one of them unreachable while the host starts happily - the silent state this refusal ends. Each seat
+   * maps to exactly one member and each member to exactly one seat: a shared member would make two seats
+   * one identity, and the host would not know which reach it was granting.
+   */
+  const seats = (parsed as { seats?: unknown }).seats;
+  if (seats !== undefined) {
+    if (!Array.isArray(seats)) stop(`${gate}: ${path} names seats that are not a list. Write [{"seat": "@name", "member": "..."}].`);
+    if (seats.length > 0 && !hasIdentityVerifier) {
+      stop(
+        '@gate/host-users-seats-without-verifier: ' + path + ' names seats and this host has no identity verifier, so no seat could ever '
+        + 'sign in. Name one with --identity-verifier <module> (or in the configuration file), or remove the seats.',
+      );
+    }
+    const seenSeats = new Set<string>();
+    const seenMembers = new Set<string>();
+    for (const entry of seats) {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) stop(`${gate}: ${path} names a seat that is not an object.`);
+      const seat = (entry as { seat?: unknown }).seat;
+      const member = (entry as { member?: unknown }).member;
+      const roles = (entry as { roles?: unknown }).roles;
+      if (typeof seat !== 'string' || !seat.startsWith('@') || seat.length < 2) stop(`${gate}: ${path} names a seat that is not "@name".`);
+      if (typeof member !== 'string' || member.length === 0) stop(`${gate}: ${path} maps ${seat} to no member.`);
+      if (roles !== undefined && (!Array.isArray(roles) || roles.some((one) => typeof one !== 'string'))) {
+        stop(`${gate}: ${path} gives ${seat} roles that are not a list of names.`);
+      }
+      if (seenSeats.has(seat)) stop(`@gate/host-users-seat-shared: ${path} maps ${seat} to more than one member.`);
+      if (seenMembers.has(member)) stop(`@gate/host-users-seat-shared: ${path} maps ${member} to more than one seat.`);
+      seenSeats.add(seat);
+      seenMembers.add(member);
+    }
   }
   /*
    * A role's resource rule is resolved here, and a rule that cannot be resolved
@@ -514,7 +550,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * A path that is not a readable users file stops the start rather than
    * leaving a host that names nobody and says nothing about it.
    */
-  if (options.users !== undefined) requireUsersFile(options.users, requiresUsers);
+  /*
+   * The identity verifier this host names, loaded once at the start (#39908, ADR-0037).
+   *
+   * The path is configuration and never a request, and the loader refuses a relative path, a module or
+   * directory another user may write, and an interface this host does not speak. A fault stops the start
+   * by name: a host asked to check identity and unable to is not a host that skips the check.
+   */
+  const identityVerifier = options.identityVerifier === undefined
+    ? undefined
+    : await loadIdentityVerifier(options.identityVerifier).catch((error: unknown) =>
+      stop(`@gate/identity-verifier-unloadable: ${error instanceof Error ? error.message : String(error)}`));
+  if (options.users !== undefined) requireUsersFile(options.users, requiresUsers, identityVerifier !== undefined);
   const users = options.users === undefined
     ? undefined
     : fileUsers({
@@ -530,6 +577,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
       ...(options.issuerVerify === undefined ? {} : { issuerVerify: options.issuerVerify }),
       requireIssuer: options.requireIssuer,
       tokensPerPerson: options.tokensPerPerson,
+      ...(identityVerifier === undefined ? {} : { identityVerifier }),
       onProblem: (line) => { stamp(line, 'warn'); },
     });
   if (requiresUsers && ((await users?.list())?.length ?? 0) === 0) {
