@@ -876,6 +876,31 @@ it('requires agent:host for the host record and the same person for a user recor
   await close();
 });
 
+it('refuses a non-host caller the check and the edit of a host agent, running no probe and moving nothing', async () => {
+  const { host, users, collection, close } = await served();
+  const fa = await as(host, users, 'fa');
+  expect(await fa.call('x-ahpd/agents/put', {
+    id: 'theirs', engine: 'prober', owner: 'host', name: 'Theirs', config: { target: 'a' },
+  })).toMatchObject({ result: { state: 'ready' } });
+  probed.splice(0);
+  const before = await collection.get('theirs');
+  // `cy` writes its own records, and this one is the host's. A check builds a
+  // backend and asks its probe, so a caller outside the host's authority must
+  // not reach it; an edit is refused for the same owner rule, and neither the
+  // probe list nor the stored record may move.
+  const cy = await as(host, users, 'cy');
+  expect(await cy.call('x-ahpd/agents/check', { id: 'theirs' })).toMatchObject({ code: -32009 });
+  expect(await cy.call('x-ahpd/agents/put', {
+    id: 'theirs', engine: 'prober', owner: 'user:cy', name: 'Mine', config: { target: 'b' },
+  })).toMatchObject({ code: -32009 });
+  expect(probed).toEqual([]);
+  expect(await collection.get('theirs')).toEqual(before);
+  // The host's own caller still checks it, and that is the only probe made.
+  expect(await fa.call('x-ahpd/agents/check', { id: 'theirs' })).toMatchObject({ result: { id: 'theirs' } });
+  expect(probed).toEqual(['theirs']);
+  await close();
+});
+
 it("removes a record's secrets, and takes the agent out of the list", async () => {
   const { host, users, collection, vault, close } = await served();
   const cy = await as(host, users, 'cy');
