@@ -161,6 +161,30 @@ export interface Spawn {
   completePlan(chat: string, turn: string): void;
 }
 
+/**
+ * The names a deployment passes down to every server it spawns, read from this
+ * host's own environment (#39633).
+ *
+ * An entry is an exact name, or a prefix followed by `*`, so a deployment names
+ * a family once (`HAB_*`) instead of each member and every member it grows. A
+ * name the list does not select is not passed: a server gets the portable set
+ * and whatever its record names, and the rest stays with this host, where a
+ * tool call cannot print it.
+ */
+export const passedEnvironment = (
+  list: readonly string[] | undefined,
+  parent: Readonly<Record<string, string | undefined>>,
+): Record<string, string> => {
+  if (list === undefined || list.length === 0) return {};
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(parent)) {
+    if (value === undefined) continue;
+    const selected = list.some((entry) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry));
+    if (selected) env[name] = value;
+  }
+  return env;
+};
+
 /** The operator's policy with the auto-approval restriction a session holds, which is its owner's own on a host with users. */
 const restrictedAt = (policy: SchemaPolicy, restricted: boolean): SchemaPolicy => {
   const { autoApprovePolicyRestricted: _host, ...rest } = policy;
@@ -1211,6 +1235,16 @@ export function createSpawn(ctx: HostContext): Spawn {
      */
     const helperEnv = machine === undefined ? ctx.shellAuth.envFor(chatUri) : {};
     /*
+     * The deployment's own pointers, as its pass list names them (#39633).
+     *
+     * A spawn hands a server a portable set of names and nothing else, so the
+     * names this deployment keeps its configuration, state, socket and
+     * toolchain under travel only because it named them here. The chat's
+     * helper variables go over the top: they are this host's per-chat secret
+     * and are not a deployment-wide pointer.
+     */
+    const servedEnv: Record<string, string> = { ...passedEnvironment(options.childEnvPass, process.env), ...helperEnv };
+    /*
      * A machine whose port can hand over a socket, which is a node that dialled
      * this host: the host inside it is reached over that socket instead of a
      * command. The port is asked for every machine, so the answer for one it
@@ -1560,7 +1594,7 @@ export function createSpawn(ctx: HostContext): Spawn {
        * The helper's variables, on this host only, and only while the setting
        * is on: `envFor` answers nothing otherwise.
        */
-      ...(Object.keys(helperEnv).length === 0 ? {} : { env: frozenCopy(helperEnv) }),
+      ...(Object.keys(servedEnv).length === 0 ? {} : { env: frozenCopy(servedEnv) }),
       ...(credentials && Object.keys(credentials).length > 0 ? { credentials } : {}),
       ...(workingDirectory !== undefined ? { workingDirectory } : {}),
       ...(additional !== undefined && additional.length > 0 ? { additional: frozenCopy(additional) } : {}),

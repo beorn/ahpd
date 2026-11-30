@@ -716,6 +716,61 @@ export const shellEnvProblems = (held: unknown): string[] => {
 };
 
 /**
+ * The variable a deployment names its child-environment pass list in (#39633).
+ *
+ * It lives in the deployment's own unit configuration rather than in this
+ * project, because which names a host must keep is a fact about the
+ * deployment: `HAB_*` and `XDG_*` are ours, and another install's are its own.
+ * A server spawned by this daemon no longer inherits the whole environment, so
+ * a pointer a deployment needs past that boundary is declared here once.
+ */
+export const CHILD_ENV_PASS_VARIABLE = 'AHPD_CHILD_ENV_PASS';
+
+/** The pass list as the variable spells it: names separated by whitespace or commas, each kept once, in order. */
+export const childEnvPassOf = (text: string | undefined): string[] => {
+  if (text === undefined) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of text.split(/[\s,]+/)) {
+    if (entry === '' || seen.has(entry)) continue;
+    seen.add(entry);
+    out.push(entry);
+  }
+  return out;
+};
+
+/** A name whose last word is a credential's, whatever a deployment meant by it. */
+const CREDENTIAL_LAST_WORD = /(^|_)(API_?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|CREDENTIALS)$/i;
+
+/** A name in a provider's own namespace, where a key is what the name holds. */
+const PROVIDER_NAMESPACE = /^(ANTHROPIC|OPENAI|AZURE_OPENAI|GEMINI|GOOGLE_API|GCP|AWS_SECRET|AWS_SESSION|HUGGINGFACE|HF|GROQ|MISTRAL|COHERE|REPLICATE|TOGETHER|FIREWORKS|DEEPSEEK|XAI|OPENROUTER|PERPLEXITY|LUNAROUTE|LLM)_/i;
+
+/**
+ * What is wrong with a child-environment pass list, one line each, or nothing.
+ *
+ * A name that is not a shell variable name, or a prefix that is not one, is
+ * refused because nothing on the other side could read it. A name that looks
+ * like a credential is refused by name under `@gate/child-env-pass-credential`:
+ * a credential a server needs travels through a vault entry or the record's own
+ * reference, so that the one program that needs it holds it, and inheriting it
+ * is exactly what the allowlist exists to stop (#39633).
+ */
+export const childEnvPassProblems = (list: readonly string[]): string[] => {
+  const problems: string[] = [];
+  for (const entry of list) {
+    const name = entry.endsWith('*') ? entry.slice(0, -1) : entry;
+    if (name === '' || !isShellName(name)) {
+      problems.push(`${CHILD_ENV_PASS_VARIABLE}: ${entry} is not a variable name or a name prefix ending in *`);
+      continue;
+    }
+    if (CREDENTIAL_LAST_WORD.test(name) || PROVIDER_NAMESPACE.test(name)) {
+      problems.push(`@gate/child-env-pass-credential: ${CHILD_ENV_PASS_VARIABLE}: ${entry} looks like a credential, and a credential travels through a vault entry or a record's own reference, never by inheritance`);
+    }
+  }
+  return problems;
+};
+
+/**
  * What is wrong with an `eligibleForAutoApproval` value, one line each, or
  * nothing: each tool's value is `true` or `false`, as VS Code's setting
  * declares it.
