@@ -850,12 +850,13 @@ export function fileUsers(options: FileUserOptions): Users {
        *
        * A line that names no seat or no member is said once and dropped: the start refuses such a file
        * by name, and this reader fails closed for anything that reached it another way. A seat or member
-       * the file maps twice keeps its first line and says so, because two lines for one member is two
-       * seats claiming one identity and there is no answer here that is not one of them.
+       * the file maps twice drops every line that names it, and says so: two lines for one member are
+       * two seats claiming one identity, and keeping either would hand one seat the other's reach, so
+       * both stand for nobody until the file says one.
        */
-      const seatLines: SeatRecord[] = [];
-      const seenSeats = new Set<string>();
-      const seenMembers = new Set<string>();
+      const written: SeatRecord[] = [];
+      const seatCount = new Map<string, number>();
+      const memberCount = new Map<string, number>();
       for (const one of Array.isArray(held.seats) ? held.seats : []) {
         const seat = typeof one === 'object' && one !== null ? (one as { seat?: unknown }).seat : undefined;
         const member = typeof one === 'object' && one !== null ? (one as { member?: unknown }).member : undefined;
@@ -864,14 +865,15 @@ export function fileUsers(options: FileUserOptions): Users {
           once(`${options.path}: a seat line names no seat or no member, so it is ignored`);
           continue;
         }
-        if (seenSeats.has(seat) || seenMembers.has(member)) {
-          once(`${options.path}: ${seat} or ${member} is mapped twice, so only its first line is read`);
-          continue;
-        }
-        seenSeats.add(seat);
-        seenMembers.add(member);
-        seatLines.push({ seat, member, ...(roles === undefined ? {} : { roles: strings(roles) }) });
+        seatCount.set(seat, (seatCount.get(seat) ?? 0) + 1);
+        memberCount.set(member, (memberCount.get(member) ?? 0) + 1);
+        written.push({ seat, member, ...(roles === undefined ? {} : { roles: strings(roles) }) });
       }
+      const seatLines = written.filter((one) => {
+        if ((seatCount.get(one.seat) ?? 0) === 1 && (memberCount.get(one.member) ?? 0) === 1) return true;
+        once(`${options.path}: ${one.seat} or ${one.member} is mapped twice, so neither seat stands for anybody`);
+        return false;
+      });
       return {
         file: {
           roles,
@@ -1277,22 +1279,29 @@ export function fileUsers(options: FileUserOptions): Users {
      */
     const stamped = grantsOf(fromIssuer, read().file);
     /**
+     * This principal's record as it stands now: a person's, or a seat's when one was verified.
+     *
+     * A seat is read from the seats list, because that one line says which member it speaks as, and
+     * it stands for nobody unless that line is still the only one: a seat the list has dropped, one
+     * mapped to two members, and one whose member has changed all answer nothing, so the reach this
+     * principal carries can never be a member the file no longer gives it. That answer is what
+     * `standing` refuses the command on, which is the one check `admit` makes for a seat.
+     */
+    const current = (file: UserFile): UserRecord | undefined => {
+      if (seat === undefined) return (file.users ?? []).find((one) => one.id === record.id);
+      const lines = (file.seats ?? []).filter((held) => held.seat === record.id);
+      if (lines.length !== 1) return undefined;
+      const one = lines[0] as SeatRecord;
+      if (one.member !== seat.member) return undefined;
+      if ((file.seats ?? []).some((held) => held.member === seat.member && held.seat !== one.seat)) return undefined;
+      return { id: one.seat, roles: [...(one.roles ?? [])], token: '' };
+    };
+    /**
      * Their record as it stands now, and what it holds.
      *
      * Empty for somebody who is no longer in the file, which is what
      * `standing` answers separately.
      */
-    /**
-     * This principal's record as it stands now: a person's, or a seat's when one was verified.
-     *
-     * A seat is read from the seats list, because that one line says which member it speaks as; a
-     * seat that line no longer holds stands for nobody, exactly as a removed person does.
-     */
-    const current = (file: UserFile): UserRecord | undefined => {
-      if (seat === undefined) return (file.users ?? []).find((one) => one.id === record.id);
-      const one = (file.seats ?? []).find((held) => held.seat === record.id);
-      return one === undefined ? undefined : { id: one.seat, roles: [...(one.roles ?? [])], token: '' };
-    };
     const holding = (): { memberships: string[]; primary?: string } => {
       const { file } = read();
       const one = current(file);

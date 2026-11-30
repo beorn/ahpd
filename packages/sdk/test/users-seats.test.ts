@@ -82,3 +82,18 @@ it('a token the verifier does not verify still reaches a person\'s own record, s
   expect(person?.seat).toBeUndefined();
   expect(person?.can('session:read')).toBe(true);
 });
+
+it('a seat whose member changes, or whose member a second seat claims, stands for nobody', async () => {
+  const file = usersFile('seats-moved.json', SEATS);
+  const users = fileUsers({ path: file, identityVerifier: { verifyIdentity: async () => verified('@chief/chat') } });
+  const who = await users.verify('hab-token');
+  expect(who?.standing?.()).toBe(true);
+  writeFileSync(file, JSON.stringify({ ...SEATS, seats: [{ seat: '@chief/chat', member: 'mem_other' }] }));
+  expect(who?.standing?.()).toBe(false);
+  writeFileSync(file, JSON.stringify({
+    ...SEATS,
+    seats: [{ seat: '@chief/chat', member: 'mem_chief_chat' }, { seat: '@chief/other', member: 'mem_chief_chat' }],
+  }));
+  expect(who?.standing?.()).toBe(false);
+  expect(who?.can('session:read')).toBe(false);
+});
