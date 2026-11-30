@@ -503,6 +503,12 @@ it('gives a session to the person who owns it, and to session:others', async () 
   expect(await call(bo.client, 'disposeSession', { channel: 'claude:/mine' }))
     .toMatchObject({ code: -32009, message: expect.stringContaining('@gate/session-others') });
 
+  // A session-scoped command that names no session is refused, not waved
+  // through - and nothing is disposed: the owner still reads it.
+  expect(await call(bo.client, 'disposeSession', {}))
+    .toMatchObject({ code: -32009, message: expect.stringContaining('@gate/session-others') });
+  expect(await call(ana.client, 'subscribe', { channel: 'claude:/mine' })).toHaveProperty('result');
+
   // A coordinator role granted the action reads it, and so does admin.
   for (const token of ['co', 'ad']) {
     const one = await withRole(made, token);

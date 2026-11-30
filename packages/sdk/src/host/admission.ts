@@ -470,7 +470,13 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     // session at all, and is gated by that scheme's own grant.
     if (!needed.some((one) => one.startsWith('session:') || one.startsWith('chat:'))) return;
     const channel = typeof params.channel === 'string' ? params.channel : '';
-    if (channel === '') return;
+    // A session-scoped command that names no session cannot have its owner
+    // checked, so it is refused rather than waved through: unknown is never
+    // open, the same rule an unknown owner follows.
+    if (channel === '') {
+      ctx.log(`access deny actor=${who.id} action=session:others method=${method} reason=no-channel`, 'warn');
+      throw new RpcError(-32009, `@gate/session-others ${method} names no session, so its owner cannot be checked`);
+    }
     // A plugin reading a session of an agent it registered is excused its
     // grants there, and the owner rule is the same question: its agent's work
     // is its own (#39713 row 4 keeps that excuse).
