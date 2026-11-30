@@ -43,6 +43,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/automations.ts', "if (options.users !== undefined && computerSource(config.computer) !== undefined && owner?.startsWith('user:') === true) {", 'grant', "an automation's owner, not a connection (806f0ee5)"],
   ['host/automations.ts', "if (options.users !== undefined && owner?.startsWith('user:') === true) {", 'identity', 'whether an automation has a person as owner', 2],
   ['host/automations.ts', 'if (owner === undefined && options.users !== undefined) return [];', 'identity', "whose windows an automation owner's MCP sign-in is asked of; no grant is decided (#463 sync, upstream connectionsOf)"],
+  ['host/chatactions.ts', ": connection.principal ?? (heldToGrants(connection, ctx.options.users !== undefined) ? undefined : 'host');", 'grant', 'host attribution on a relayed queued action, through heldToGrants'],
   ['host/chatactions.ts', 'const keeps = store !== undefined && (!heldToGrants(connection, ctx.options.users !== undefined)', 'grant', 'keeping a decision, through heldToGrants'],
   ['host/chatactions.ts', "if (allowsAll && heldToGrants(connection, ctx.options.users !== undefined) && connection.principal?.can('session:configure') !== true) {", 'grant', 'Allow All, through heldToGrants'],
   ['host/chatactions.ts', 'if (ctx.options.users === undefined || folder === undefined || person === undefined) break;', 'identity', "where a person's rules are kept"],
