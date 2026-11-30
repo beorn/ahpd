@@ -218,8 +218,17 @@ const main = async () => {
   let packed = []
   try {
     for (const held of stamped) {
-      await writeFile(held.path, stampManifestText(held.original, held.expected, versions))
+      const manifest = JSON.parse(stampManifestText(held.original, held.expected, versions))
+      const entry = manifest.exports?.['.']
+      // A consumer can enable the development condition. Its installed entry still needs compiled JavaScript.
+      if (entry?.development !== undefined) {
+        if (typeof entry.default !== 'string' || !entry.default.startsWith('./dist/')) {
+          refuse(`packages/${held.packageName} has no compiled default export to pack`)
+        }
+        delete entry.development
+      }
       written.push(held)
+      await writeFile(held.path, `${JSON.stringify(manifest, null, 2)}\n`)
     }
     for (const held of stamped.filter((one) => packing.includes(one.packageName))) {
       execFileSync(pnpm[0], [...pnpm.slice(1), 'pack', '--pack-destination', out], {
@@ -236,6 +245,9 @@ const main = async () => {
       }
       if (manifest.version !== held.expected) {
         refuse(`${tarball} carries version ${manifest.version}, not the ${held.expected} its name and every pinned URL state`)
+      }
+      if (manifest.exports?.['.']?.development !== undefined) {
+        refuse(`${tarball} still exports the checkout's development source`)
       }
       packed.push({ packageName: held.packageName, manifest })
     }

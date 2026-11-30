@@ -237,6 +237,7 @@ Upstream status is one of:
 - `6019a9fcf` · trigger the services check from Process Compose state events and keep periodic checks during a stream outage · #38222 · not upstreamable: same Hightea package
 
 ### Our own process docs
+- (this branch) · the fork packer publishes the compiled entry under every consumer condition and restores the development source export in the checkout · #39477 with the Node 22 Hightea repin in #39413 · fork release packaging
 - `c17289eb2`, `4c403b657` · every upstream post gets `/pro` and an independent Fable critique first, and prior art is checked before any ahpd change · #38236 · not upstreamable: our review process
 - `594b14cc8` · this file moves to `main`, since `main` is the release line · #463 · not upstreamable: the fork's own ledger
 - `f79cad01a`, `0cbb6e169` · the first #38436 pass rows 29 unrowed patches, and names where the #38233 row and its fixups landed · #38436 · not upstreamable: the fork's own ledger
