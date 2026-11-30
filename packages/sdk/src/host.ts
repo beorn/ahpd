@@ -1335,6 +1335,28 @@ export function createHost(options: HostOptions): Host {
    * A dispatch said already is answered, and what failed of it after is this
    * host's to log.
    */
+  /**
+   * The end of a turn whose start was refused.
+   *
+   * A client applies a start before it sends it, and a refusal reaches every
+   * subscriber as that start with `rejectionReason` beside it: nothing ends
+   * it, so a client draws a turn that never finishes (#39629). The end is
+   * said on the chat the start named, in the refusal's own words, and raised
+   * as any other turn's end is - the same shape `unsent` gives a start this
+   * host will not send.
+   */
+  const endRefusedTurn = (channel: string, action: Record<string, unknown>, reason: string): void => {
+    const chat = spaceOf(channel) === 'chat' ? channel : (sessions.get(channel)?.defaultChat ?? channel);
+    const turnId = String(action.turnId ?? '');
+    const error = { errorType: 'rejected', message: reason };
+    emit(chat, { type: 'chat/error', turnId, duration: 0, part: { kind: 'error', error } }, undefined);
+    ctx.raiseTurnEnd({
+      session: spaceOf(chat) === 'chat' ? sessionFor(chat) : chat,
+      channel: chat,
+      turnId,
+      reason: { kind: 'rejected', error, recoverable: true },
+    });
+  };
   const refuse = (
     peer: Peer,
     channel: string,
@@ -1348,6 +1370,9 @@ export function createHost(options: HostOptions): Host {
     deltas.flush();
     emit(channel, action, origin, requestAudience(channel, action, origin), { reason, by: peer });
     peer.notify('action', { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason });
+    // The refusal was said; the turn it started is ended, so no client keeps a
+    // turn that never finishes.
+    if (action.type === 'chat/turnStarted') endRefusedTurn(channel, action, reason);
   };
   /**
    * Let a watch's watchers go once nobody has listened to them for VS Code's

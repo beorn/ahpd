@@ -607,6 +607,36 @@ it('takes the capability away the moment the credential is given back', async ()
   expect(await call(client, 'listSessions', { channel: ROOT })).toMatchObject({ code: -32007 });
 });
 
+/*
+ * A client applies a start before it sends it, so a refused start that is only
+ * answered with `rejectionReason` leaves it drawing a turn that never ends.
+ * The refusal is said, and the turn it started is ended in the same words.
+ * #39629 (docs/checks/ahpd-hub/results.md G7).
+ */
+it('ends a refused turn start in the refusal\'s words, so no client keeps a turn that never finishes', async () => {
+  const made = host({ users: directory({}), agents: [{ ...echo({ path: root, pace: 0 }), provider: 'claude', displayName: 'Claude' }], automations: memoryAutomations() });
+  const owner = await holding(made, 'o', ['session:write', 'session:read', 'session:create', 'chat:create']);
+  expect(await call(owner.client, 'createSession', { channel: 'ahp-session:/one', provider: 'claude' })).toHaveProperty('result');
+  expect(await call(owner.client, 'createChat', { channel: 'ahp-session:/one', chat: 'ahp-chat:/one' })).toHaveProperty('result');
+
+  // A guest may read the chat and may not speak in it: the refusal is the
+  // gate's, before any backend is handed the turn.
+  const guest = await holding(made, 'g', ['session:read']);
+  await guest.client.handle({ method: 'subscribe', params: { channel: 'ahp-chat:/one' } });
+  await guest.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'g1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hello' } });
+
+  const said = guest.seen.seen
+    .filter((one) => one.method === 'action')
+    .map((one) => one.params as { channel: string; action: Bag; serverSeq: number; rejectionReason?: string });
+  const refused = said.filter((one) => one.action.type === 'chat/turnStarted' && one.rejectionReason !== undefined);
+  expect(refused.map((one) => one.rejectionReason)).toEqual(['g may not chat:send here']);
+  // The start is said in the refusal, and the turn it started ends after it.
+  const ended = said.filter((one) => one.action.type === 'chat/error' && one.action.turnId === 'g1');
+  expect(ended).toHaveLength(1);
+  expect((ended[0]?.action.part as Bag).error).toEqual({ errorType: 'rejected', message: 'g may not chat:send here' });
+  expect(ended[0]?.serverSeq ?? 0).toBeGreaterThan(refused[0]?.serverSeq ?? Number.MAX_SAFE_INTEGER);
+});
+
 /**
  * What the root snapshot tells this connection about itself. Absent bag where it says nothing.
  *
