@@ -26,6 +26,7 @@ let server: Server;
 let seen: Seen[];
 /** What the fake process-compose answers, by "METHOD url"; anything else is 200 {name}. */
 let answers: Map<string, [number, unknown]>;
+let beforeReply: (() => Promise<void>) | undefined;
 let machine: ComposeMachine;
 
 const LOCAL_ONLY = { principal: 'local:bjorn', remote: false };
@@ -48,8 +49,10 @@ beforeEach(async () => {
   writeFileSync(join(dir, 'token'), 'a-token-of-twenty-chars-or-more\n');
   seen = [];
   answers = new Map();
-  server = createServer((req, res) => {
+  beforeReply = undefined;
+  server = createServer(async (req, res) => {
     seen.push({ method: req.method!, url: req.url!, token: req.headers['x-pc-token-key'] as string | undefined });
+    if (beforeReply !== undefined) await beforeReply();
     const [status, body] = answers.get(`${req.method} ${req.url}`) ?? [200, { name: 'ok' }];
     res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
   });
@@ -192,6 +195,56 @@ describe('an edit changes only the neutral field it carries (rule: every other b
 });
 
 describe('ifVersion (rule: a stale write is refused with the difference, never merged)', () => {
+  it('keeps another writer out until the first writer finishes its reload', async () => {
+    writeFileSync(local, 'processes:\n  web:\n    command: one\n  worker:\n    command: two\n');
+    const baseVersion = version();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    beforeReply = async () => {
+      beforeReply = undefined;
+      entered.resolve();
+      await release.promise;
+    };
+    const first = putService(machine, REMOTE, { service: { name: 'web', cwd: '/srv/web' }, ifVersion: baseVersion });
+    await entered.promise;
+    try {
+      const sameBase = await removeService(machine, LOCAL_ONLY, { name: 'worker', ifVersion: baseVersion });
+      expect(sameBase.ok).toBe(false);
+      const competing = await removeService(machine, LOCAL_ONLY, { name: 'worker', ifVersion: version() });
+      expect(competing.ok).toBe(false);
+      expect(seen).toHaveLength(1);
+    } finally {
+      release.resolve();
+      await first;
+    }
+    expect(await first).toMatchObject({ ok: true, changed: true });
+    expect(await removeService(machine, LOCAL_ONLY, { name: 'worker', ifVersion: baseVersion })).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+  });
+
+  it('uses an allowed installed wrapper for one existing row and can restore the original bytes', async () => {
+    const old = join(dir, 'old/bin/ahpd');
+    const next = join(dir, 'next/bin/ahpd');
+    for (const executable of [old, next]) {
+      mkdirSync(join(executable, '..'), { recursive: true });
+      writeFileSync(executable, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    }
+    machine = { ...machine, installedWrappers: [old, next] };
+    const before = `processes:\n  web:\n    command: ${old} secrets exec web --child web -- 'node server.js'\n  worker:\n    command: other\n`;
+    writeFileSync(local, before);
+    const edited = await putService(machine, LOCAL_ONLY, {
+      service: { name: 'web' }, ifVersion: version(), wrapper: { installed: next },
+    });
+    expect(edited).toMatchObject({ ok: true, changed: true });
+    expect(read()).toBe(before.replace(old, next));
+    expect(seen.map(({ method, url }) => `${method} ${url}`)).toEqual(['POST /project/configuration']);
+    if (!edited.ok) throw Error(edited.message);
+    const restored = await putService(machine, LOCAL_ONLY, {
+      service: { name: 'web' }, ifVersion: edited.ifVersion, wrapper: { installed: old },
+    });
+    expect(restored).toMatchObject({ ok: true, changed: true, ifVersion: sha(before) });
+    expect(read()).toBe(before);
+  });
+
   it('refuses a put made against an older version, shows what changed, and leaves the file as it is', async () => {
     writeFileSync(local, 'processes:\n  web:\n    command: one\n');
     const read1 = version();
