@@ -21,7 +21,7 @@ import { mayUseAgent, mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import { keepChatAttachment, resolveChatAttachment } from './chatattachment.js';
 import { openLink } from '../tools/session.js';
 import { readCreatedBy, readMultiRoot, readOrigin } from '../sessions/remotesession.js';
-import { agentRefusal, HOSTS_OWN, bangCommand, noProvider } from './common.js';
+import { agentRefusal, HOSTS_OWN, bangCommand, noProvider, REMOVED_TURN } from './common.js';
 import { BINDINGS_KEY, checkBindings } from '../connectors/bindings.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import type { Bag } from '../types/common.js';
@@ -301,6 +301,7 @@ export interface Lifecycle {
     said?: () => void,
     stopped?: () => boolean,
     relay?: (on: Session) => void,
+    queuedPrincipal?: Principal,
   ): string | undefined | Promise<string | undefined>;
   /** A turn this host begins itself, with no client's start behind it: said, then sent. */
   startTurn(session: Session, turnId: string, text: string, model: Chosen | undefined, from?: MessageFrom, attachments?: MessageAttachment[]): Promise<void> | undefined;
@@ -2526,6 +2527,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     said?: () => void,
     stopped?: () => boolean,
     relay?: (on: Session) => void,
+    queuedPrincipal?: Principal,
   ): string | undefined | Promise<string | undefined> => {
     /*
      * No new turn while an embedder is on its way out, a command's as much as
@@ -2538,6 +2540,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * stop, rather than only saying so.
      */
     if (ctx.refusing !== undefined) return ctx.refusing;
+    const admittedAs = queuedPrincipal ?? (sender?.root === true ? undefined : sender?.principal);
+    const removed = (): boolean => admittedAs?.standing?.() === false;
+    if (removed()) return REMOVED_TURN;
     /*
      * A chat moved since its runtime was launched starts again under the
      * session that holds it now, at its next turn boundary, which this is, as
@@ -2553,7 +2558,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       return relaunchChat(owner, session.chatUri, moved.credentials, moved.directory).then(() => {
         const back = byChat.get(session.chatUri)?.chat;
         if (back === undefined) throw new Error(`${session.chatUri} did not start again`);
-        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay);
+        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay, admittedAs);
       });
     }
     // Carried to another host where this session runs on one, and the host
@@ -2585,7 +2590,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       return relaunch(session.uri).then(() => {
         const back = byChat.get(chatUri)?.chat;
         if (back === undefined) throw new Error(`${chatUri} did not start again`);
-        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay);
+        return beginOrRun(back, provider, turnId, text, model, from, sender, attachments, said, stopped, relay, admittedAs);
       });
     }
     /*
@@ -2616,6 +2621,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const run = (): string | undefined => {
       // A turn stopped while it was prepared is never handed to the backend.
       if (stopped?.() === true) return undefined;
+      if (removed()) return REMOVED_TURN;
       /*
        * A turn asked for while one runs is begun all the same, with no refusal
        * in between: its start is said at once, so it takes the running turn's

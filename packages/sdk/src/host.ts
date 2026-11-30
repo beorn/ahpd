@@ -27,7 +27,7 @@ import type {
   SubscribeView, ToolDefinition,
 } from '@microsoft/agent-host-protocol';
 import type { WireTurn } from './types/wire.js';
-import { INVALID_PARAMS, RpcError, METHOD_NOT_FOUND } from './rpc.js';
+import { closeRemovedPeer, INVALID_PARAMS, RpcError, METHOD_NOT_FOUND } from './rpc.js';
 import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
@@ -2116,16 +2116,28 @@ export function createHost(options: HostOptions): Host {
    * condition is asked again by `replace` rather than read once here.
    */
   const listeningForUsers = (): boolean => (options.events?.users_changed?.length ?? 0) > 0;
-  const watchingUsers = (): boolean => listeningForUsers() || options.agentOwners !== undefined;
+  const watchingUsers = (): boolean => listeningForUsers() || options.agentOwners !== undefined
+    || [...connections].some((one) => one.root !== true && one.principal?.standing !== undefined);
   const openUsersWatch = (): { close(): void } | undefined => watchingUsers()
     ? options.users?.watch?.(() => {
+      for (const connection of connections) {
+        if (connection.root !== true && connection.principal?.standing?.() === false) {
+          closeRemovedPeer(connection.peer);
+        }
+      }
       if (listeningForUsers()) void fire({ type: 'users_changed' });
       // Said whatever the list holds: what each connection is shown of it
       // follows its person's grants, which the directory has just moved.
-      dispatch(ROOT, { type: 'root/agentsChanged', agents: descriptors() });
+      if (listeningForUsers() || options.agentOwners !== undefined) {
+        dispatch(ROOT, { type: 'root/agentsChanged', agents: descriptors() });
+      }
     })
     : undefined;
   let usersWatch = openUsersWatch();
+  const updateUsersWatch = (): void => {
+    if (watchingUsers()) usersWatch ??= openUsersWatch();
+    else if (usersWatch !== undefined) { usersWatch.close(); usersWatch = undefined; }
+  };
 
   /** Whether a session still runs on one backend, by the id it was served under. */
   const runningOn = (provider: string): boolean => {
@@ -2288,8 +2300,7 @@ export function createHost(options: HostOptions): Host {
       ctx.contributing = permitted([...ctx.contributed, ...ctx.actionTools]);
       wireChannels();
       wirePlugins();
-      if (watchingUsers() && usersWatch === undefined) usersWatch = openUsersWatch();
-      else if (!watchingUsers() && usersWatch !== undefined) { usersWatch.close(); usersWatch = undefined; }
+      updateUsersWatch();
       unwatchProbes(false);
       for (const provider of fresh) {
         const agent = agents.get(provider);
@@ -2546,6 +2557,7 @@ export function createHost(options: HostOptions): Host {
        */
       if (principal !== undefined) principals.set(ownerOfPrincipal(principal), principal);
       connections.add(connection);
+      updateUsersWatch();
 
       const conn = {
         connection, alive: true, containers: new Map(), subscriptions: new Map(), imports: noStagedImports(),
@@ -2782,7 +2794,9 @@ export function createHost(options: HostOptions): Host {
               && !(fixed === ROOT && isRootChannel(named))) {
               throw new RpcError(INVALID_PARAMS, `${request.method} is answered on ${fixed}, not on ${named}`);
             }
-            return await handler(request.params);
+            const result = await handler(request.params);
+            if (request.method === 'authenticate') updateUsersWatch();
+            return result;
           } catch (error) {
             connection.refused = (connection.refused ?? 0) + 1;
             /*
@@ -2818,6 +2832,7 @@ export function createHost(options: HostOptions): Host {
             }
           }
           const departed = connections.delete(connection);
+          if (departed) updateUsersWatch();
           // Said once, however often the close is asked for.
           if (departed && connection.socket !== undefined) clientsChanged({ socket: connection.socket, joined: false });
           // A client with no connection left is gone from now, which its

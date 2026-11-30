@@ -51,6 +51,9 @@ export const served = <T>(operation: T | undefined, name: string, uri: string): 
 /** What a request that would start something is refused with once the host is closing. */
 export const CLOSING = 'This host is closing, so nothing new starts on it';
 
+/** The queued principal no longer has standing when its turn would start. */
+export const REMOVED_TURN = 'principal-removed: Sign in again before starting a turn.';
+
 /**
  * What a session start hears for a provider this host does not hold, in the
  * reference host's words, the provider named or `(none)`.
