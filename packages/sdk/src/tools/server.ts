@@ -316,13 +316,42 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   proxied.inflight.add(abort);
   const sent = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
   /*
-   * A call the upstream holds open is bounded here too (#39585): the child's
-   * own MCP client gives up at 300 s, and until then silence is all it has.
+   * A request that carries one is waiting for an answer, and that wait is
+   * bounded here (#39585): the child's own MCP client gives up at 300 s, and
+   * until then a stopped upstream is silence - neither an answer nor a reason
+   * to stop waiting. The bound runs to the end of the answer's body and not
+   * only to its headers, because an upstream that sends headers and then stalls
+   * is the same silence (@cto 2026-11-30). A `GET` asks for the server's
+   * stream, which is silent between events by design, so it has no bound past
+   * the headers - which is where it was before.
+   *
    * The turn's abort still ends the call at once; whichever fires first.
    */
   const budgetMs = proxied.answerBudgetMs ?? UPSTREAM_ANSWER_BUDGET_MS;
+  const bounded = sent !== undefined && budgetMs > 0;
   const budget = new AbortController();
-  const expiry = budgetMs > 0 ? setTimeout(() => { budget.abort(); }, budgetMs) : undefined;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  /** Start the bound again: from now until the answer, or until its next event. */
+  const arm = (): void => {
+    if (expiry !== undefined) clearTimeout(expiry);
+    expiry = bounded ? setTimeout(() => { budget.abort(); }, budgetMs) : undefined;
+  };
+  /** Let the bound go: the answer arrived whole, or the caller has gone. */
+  const hold = (): void => {
+    if (expiry !== undefined) clearTimeout(expiry);
+    expiry = undefined;
+  };
+  /** The upstream's silence, in one sentence named for it (#39585). */
+  const waited = (): string => {
+    const name = proxied.name ?? new URL(proxied.url).host;
+    return `${name} tools upstream did not answer in ${secondsOf(budgetMs)} s (server ${name}, request ${requestLabel(sent, request.method)})`;
+  };
+  /** What that silence is answered with: the call's own error, in the call's own place. */
+  const silence = (): Response => {
+    const said = refusedFrame(sent, waited());
+    return said === undefined ? new Response(null, { status: 202 }) : json(200, said);
+  };
+  arm();
   const signal = AbortSignal.any([abort.signal, budget.signal]);
   // The turn can end while the sender is still writing the body.
   const token = proxied.tokenNow?.();
@@ -340,17 +369,13 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     });
   }
   catch {
-    if (expiry !== undefined) clearTimeout(expiry);
+    hold();
     proxied.inflight.delete(abort);
-    if (!abort.signal.aborted && budget.signal.aborted) {
-      const name = proxied.name ?? 'The upstream MCP server';
-      const said = refusedFrame(sent, `${name} tools upstream did not answer in ${secondsOf(budgetMs)} s (server ${name}, request ${requestLabel(sent, request.method)})`);
-      return said === undefined ? new Response(null, { status: 202 }) : json(200, said);
-    }
+    if (!abort.signal.aborted && budget.signal.aborted) return silence();
     return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
   }
-  if (expiry !== undefined) clearTimeout(expiry);
   if (answer.status >= 300 && answer.status < 400) {
+    hold();
     proxied.inflight.delete(abort);
     await answer.body?.cancel();
     return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
@@ -371,7 +396,10 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
      * result nor a challenge to act on and holds the call open until its own timeout, which is the silence
      * this pass-through exists to avoid. So the status stops here and only the sentence goes on.
      */
+    // Read under the same bound: a refusal whose own body stalls is still a refusal, and
+    // the status alone is enough to say what happened.
     const said = await answer.text().catch(() => '');
+    hold();
     proxied.inflight.delete(abort);
     const refusal = refusedFrame(sent, saidBy(said) ?? `This server needs a sign-in: the request was refused with ${String(answer.status)} before it ran`);
     return refusal === undefined ? new Response(null, { status: 202 }) : json(200, refusal);
@@ -382,8 +410,72 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     if (value !== null) back.set(name, value);
   }
   const done = (): void => { proxied.inflight.delete(abort); };
-  const body = answer.body === null ? null : answer.body.pipeThrough(new TransformStream({ flush: done }));
-  if (body === null) done();
+  const events = (answer.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
+  if (answer.body === null) {
+    done();
+    return new Response(null, { status: answer.status, headers: back });
+  }
+  /*
+   * A whole answer is collected under the bound rather than streamed through:
+   * a body cut off mid-JSON is a parse error a model cannot act on, where the
+   * named refusal is the call's own answer (@cto 2026-11-30). An event stream
+   * is not a whole answer - it arrives over time by design - so it is passed
+   * through, with the bound restarted on each event, and the refusal written
+   * into the stream where none comes.
+   */
+  if (bounded && !events) {
+    let whole: ArrayBuffer | undefined;
+    try {
+      whole = await answer.arrayBuffer();
+    }
+    catch {
+      whole = undefined;
+    }
+    done();
+    if (whole === undefined) {
+      if (!abort.signal.aborted && budget.signal.aborted) return silence();
+      return json(502, failure(null, -32001, 'The upstream MCP server stopped before it answered'));
+    }
+    return new Response(whole.byteLength === 0 ? null : whole, { status: answer.status, headers: back });
+  }
+  const reader = answer.body.getReader();
+  let held: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let resumed: (() => void) | undefined;
+  let gone = false;
+  const pump = async (): Promise<void> => {
+    try {
+      for (;;) {
+        const part = await reader.read();
+        if (gone) return;
+        if (part.done) {
+          held?.close();
+          done();
+          return;
+        }
+        arm();
+        held?.enqueue(part.value);
+        // The reader sets the pace: nothing is read ahead of what it has room for.
+        if ((held?.desiredSize ?? 1) > 0) continue;
+        await new Promise<void>((again) => { resumed = again; });
+      }
+    }
+    catch (problem) {
+      done();
+      if (gone) return;
+      if (!abort.signal.aborted && budget.signal.aborted && held !== undefined) {
+        const said = refusedFrame(sent, waited());
+        if (said !== undefined) held.enqueue(ENCODER.encode(`data: ${JSON.stringify(said)}\n\n`));
+        held.close();
+        return;
+      }
+      held?.error(problem);
+    }
+  };
+  const body = new ReadableStream<Uint8Array>({
+    start: (controller) => { held = controller; void pump(); },
+    pull: () => { resumed?.(); resumed = undefined; },
+    cancel: () => { gone = true; done(); void reader.cancel(); },
+  });
   return new Response(body, { status: answer.status, headers: back });
 };
 
