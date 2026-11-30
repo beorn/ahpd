@@ -377,7 +377,7 @@ describe('a first-party plugin', { timeout: IMPORT_CASE_MS }, () => {
       'model', 'baseUrl', 'models', 'instructions', 'computerConfigDir', 'store', 'memory', 'tools', 'strictTools', 'apiKey',
       'resource', 'autoCompactTokens', 'autoCompactAt', 'catalogueTimeoutMs', 'hostTools',
     ]],
-    ['agent-pi', ['model', 'baseUrl', 'apiKey', 'projectTrust', 'sessionDir', 'hostTools']],
+    ['agent-pi', ['model', 'baseUrl', 'apiKey', 'projectTrust', 'sessionDir', 'hostTools', 'builtinTools']],
     ['bot', ['root', 'mainTurnPostMessageAbsent', 'instructionsIn', 'contextIn', 'askIn', 'secondSession', 'agentChange']],
     ['computer', [
       'runtime', 'command', 'args', 'ssh', 'libvirt', 'proxmox', 'env', 'image', 'cpus', 'memory', 'max', 'label',

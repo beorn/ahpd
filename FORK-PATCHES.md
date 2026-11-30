@@ -263,6 +263,7 @@ Upstream status is one of:
 - `b16e4361e`, `3ab1bedf2`, `2edac8f53` (hh/integration `51ada35c0`, `c85cf2030`) · the fork release packs with `scripts/pack-fork-release.mjs`: every packed manifest is stamped to `<x.y.z>-<suffix>` before anything is packed (a sibling's `workspace:*` resolves from its manifest, so one-at-a-time stamping shipped deploy naming an unstamped services), every manifest is restored in one `finally` even when a refusal unwinds through it, a peer on a packed sibling is packed as its exact stamped version (a base range excludes the fork's prerelease, and npm then swaps in the registry release), and each tarball's sibling dependencies and peers and the lock's importer entries are read back and refused unless they name the packed version · #38983 (@cto a76b1ed6, fd4b9906; @dev/6 review) · not upstreamable: the fork's own release step
 
 ### Rebase repairs and test-only fixups
+- (this branch) · include `builtinTools` in the exact agent-pi manifest loader assertion · #39783 · not upstreamable: checks the option declared by the fork's agent-pi manifest change `492047737`.
 - `dae7f13d4` (PR #24; hh/integration `173a6ff76`, `c24cccacf`) · `@bearly/durable-file` from the registry, and each plugin-route daemon with its own `XDG_CONFIG_HOME` so the store's one-writer fence does not refuse the other three · #38185 · upstream ask not written (test-only; the durable-file change is a rebase repair named under Rebase below)
 
 ### Superseded
