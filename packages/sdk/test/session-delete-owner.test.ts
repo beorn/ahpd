@@ -207,11 +207,13 @@ it('refuses a member who is neither the owner nor a session:* holder, and delete
   await saying(clients.ana!, 'theirs', 'hi');
   await settle();
 
-  // Bob holds `session:write`, so the gate admits him and this check is the
-  // only thing standing between a colleague and a permanent delete.
+  // Bob holds `session:write` and not `session:others`, so the one rule in
+  // the gate is what stands between a colleague and a permanent delete
+  // (#39713 row 4); the handler keeps the same check for the sessionless
+  // `delete_session` tool, which has no connection to ask.
   await expect(dispose(clients.bob!, 'theirs')).rejects.toMatchObject({
     code: -32009,
-    message: "Only the session's owner can delete it.",
+    message: expect.stringContaining('@gate/session-others'),
   });
 
   expect(back.deleted).toEqual([]);

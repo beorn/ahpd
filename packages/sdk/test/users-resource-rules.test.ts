@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -8,6 +8,7 @@ import { createHost, ROOT } from '../src/host.js';
 import { NEEDS, TARGETS } from '../src/host/gate.js';
 import { fileResources } from '../src/resources/resources.js';
 import { echo } from '../../../examples/echo/agent.js';
+import { clearFolder } from '../../../tools/holders.ts';
 import { RECORD, call, hello, signIn } from './users-gate-helpers.js';
 
 /*
@@ -40,7 +41,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const one of made.splice(0)) await one.close();
-  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  clearFolder(base);
 });
 
 /** A signed-in client of a file host whose directory is the users file above. */

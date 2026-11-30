@@ -318,7 +318,7 @@ it('sends the same list to every connection when there is no directory', async (
  * code with the daemon's permissions, so `plugin:write` may not confer it.
  * Only a grant naming the operation, `plugin:*` or admin's `*:*` holds it.
  */
-const UNGROUPED: Record<string, string[]> = { plugin: ['install'] };
+const UNGROUPED: Record<string, string[]> = { plugin: ['install'], session: ['others'] };
 
 interface Subject {
   title: string;

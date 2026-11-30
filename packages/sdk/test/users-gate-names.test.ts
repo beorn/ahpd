@@ -127,7 +127,7 @@ it('keeps terminals and sessions from being named after each other', async () =>
 it('refuses turns for a name that is nobody\'s session or chat', async () => {
   const one = { ...echo({ path: root, pace: 0 }), provider: 'claude', displayName: 'Claude' };
   const made = host({
-    users: directory({ a: ['file:read', 'session:read', 'session:write', 'terminal:read', 'terminal:write'] }),
+    users: directory({ a: ['file:read', 'session:read', 'session:write', 'session:others', 'terminal:read', 'terminal:write'] }),
     agents: [{
       ...one,
       list: async () => [onDisk('one')],
@@ -264,7 +264,7 @@ it('hears a change of files only from the client a watch was asked of, on the ch
 
 it('keeps a session\'s marks out of a file named after it', async () => {
   const { agent } = listingOne();
-  const made = host({ users: directory({ a: ['file:read', 'session:read', 'session:write'], g: ['file:read'] }), agents: [agent] });
+  const made = host({ users: directory({ a: ['file:read', 'session:read', 'session:write', 'session:others'], g: ['file:read'] }), agents: [agent] });
   const admin = await withRole(made, 'a');
   await admin.send('ahp-session:/disk/annotations', {
     type: 'annotations/set',
@@ -399,7 +399,7 @@ it('keeps every family of action to its own kind of channel', async () => {
 it('keeps a name in a provider\'s scheme for a session, before anything has listed it', async () => {
   const { agent } = listingOne();
   const made = host({
-    users: directory({ a: ['file:read', 'session:read', 'session:write', 'terminal:read', 'terminal:write'] }),
+    users: directory({ a: ['file:read', 'session:read', 'session:write', 'session:others', 'terminal:read', 'terminal:write'] }),
     agents: [agent],
     terminals: shellTerminals(),
   });
@@ -430,7 +430,7 @@ it('keeps a name in a provider\'s scheme for a session, before anything has list
 it('keeps a terminal named like a session\'s marks what it is once the session is listed', async () => {
   const { agent } = listingOne();
   const made = host({
-    users: directory({ a: ['file:read', 'session:read', 'session:write', 'terminal:read', 'terminal:write'] }),
+    users: directory({ a: ['file:read', 'session:read', 'session:write', 'session:others', 'terminal:read', 'terminal:write'] }),
     agents: [agent],
     terminals: shellTerminals(),
   });

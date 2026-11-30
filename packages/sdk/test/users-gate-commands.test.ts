@@ -621,7 +621,9 @@ it('ends a refused turn start in the refusal\'s words, so no client keeps a turn
 
   // A guest may read the chat and may not speak in it: the refusal is the
   // gate's, before any backend is handed the turn.
-  const guest = await holding(made, 'g', ['session:read']);
+  // `session:others` so the refusal this test is about is the chat's grant and
+  // not the session's owner (#39713 row 4).
+  const guest = await holding(made, 'g', ['session:read', 'session:others']);
   await guest.client.handle({ method: 'subscribe', params: { channel: 'ahp-chat:/one' } });
   await guest.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'g1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hello' } });
 

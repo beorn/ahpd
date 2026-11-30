@@ -401,9 +401,10 @@ function harness(provider: string, ids: string[], started: string[]): Agent {
  * A plugin's own connection, as the host makes one: since #38446 it is held to the grants its entry names even with
  * no users directory, so the principal carries them. These are the ones these steps use, each named by the refusal
  * that asked for it: list and read the catalogue, show external sessions (`root/configChanged`), send a turn and see
- * its state.
+ * its state. `session:others` lets it browse and adopt a session no record here owns yet, which a session provider
+ * does on purpose and which #39713 row 4 holds to that measured grant rather than reading as nobody's.
  */
-const PLUGIN_GRANTS: readonly string[] = ['session:list', 'session:read', 'config:change', 'chat:send', 'session:state'];
+const PLUGIN_GRANTS: readonly string[] = ['session:list', 'session:read', 'session:others', 'config:change', 'chat:send', 'session:state'];
 const pluginWho = (id: string, plugin: string): Principal =>
   ({ id, roles: [] as string[], plugin, can: (grant: string) => PLUGIN_GRANTS.includes(grant) }) as unknown as Principal;
 
