@@ -87,6 +87,32 @@ export function createServers(ctx: SessionContext): Servers {
 
   /** What each server that needs signing in published about itself, by name. */
   const wanted = new Map<string, Published>();
+  const declaredResource = (entry: Bag | undefined): string | undefined =>
+    entry?.['requiresClientToken'] === true ? urlOf(entry) : undefined;
+
+  // A marked declaration can need the client's token even when the CLI connects.
+  for (const [name, entry] of Object.entries(mcpServers)) {
+    if (isHostInjectedMcpServerName(name)) continue;
+    const resource = declaredResource(entry);
+    if (resource !== undefined) wanted.set(name, { resource, resource_name: name });
+  }
+
+  /** Add unreported declarations and project their pending sign-in in the client list. */
+  const withDeclared = (rows: unknown[]): unknown[] => {
+    const seen = new Set(rows.map((raw) => str(bag(raw).name)));
+    const missing = Object.keys(ctx.mcpServers)
+      .filter((name) => !seen.has(name) && !isHostInjectedMcpServerName(name))
+      .map((name) => ({ name }));
+    return [...rows, ...missing].map((raw) => {
+      const row = bag(raw);
+      const name = str(row.name);
+      if (name === undefined || (row.status !== undefined && row.status !== 'connected')) return raw;
+      const resource = declaredResource(ctx.mcpServers[name]);
+      return resource !== undefined && wanted.get(name)?.resource === resource
+        ? { ...row, status: 'needs-auth' }
+        : raw;
+    });
+  };
 
   /**
    * What each server a client's token signed in published about itself, by
@@ -182,7 +208,7 @@ export function createServers(ctx: SessionContext): Servers {
     const own = (given: unknown[]): unknown[] => given.filter((raw) => !skills.mine(str(bag(raw).name) ?? ''));
     ctx.customizations = customizationsOf(
       { ...reported.init, ...(Array.isArray(reported.init.commands) ? { commands: own(reported.init.commands) } : {}) },
-      reported.mcp, own(reported.skills), wanted, plugins, handed, off, diskNow(), stopRequested, lapsed,
+      withDeclared(reported.mcp), own(reported.skills), wanted, plugins, handed, off, diskNow(), stopRequested, lapsed,
     );
     skills.lay(ctx.customizations);
     if (JSON.stringify(ctx.customizations) !== was) {
@@ -267,7 +293,8 @@ export function createServers(ctx: SessionContext): Servers {
     reported.mcp = found;
     await discover(found);
     const disk = diskNow();
-    for (const raw of found) {
+    const visible = withDeclared(found);
+    for (const raw of visible) {
       const server = bag(raw);
       const name = str(server.name);
       if (!name) continue;
@@ -338,13 +365,12 @@ export function createServers(ctx: SessionContext): Servers {
     /*
      * And the ones that are no longer there.
      *
-     * A server taken out of the configuration stops being reported, and a
-     * customization list that only ever grew left it drawn for as long as the
-     * session ran. Said one at a time rather than by re-sending the list: the
+     * Drop a row once neither the declaration nor the CLI names its server.
+     * Say it one at a time rather than by re-sending the list: the
      * removal is the change, and a list re-sent on every refresh is the row
      * redrawn whether or not anything moved.
      */
-    const still = new Set(found.map((raw) => str(bag(raw).name) ?? ''));
+    const still = new Set(visible.map((raw) => str(bag(raw).name) ?? ''));
     for (const name of [...wanted.keys(), ...signedIn.keys()]) {
       if (still.has(name)) continue;
       wanted.delete(name);
@@ -542,9 +568,9 @@ export function createServers(ctx: SessionContext): Servers {
    * reads until the agent reports its own; the scan adds what the seeds do not
    * hold, the working directory's scope among it, each file under the name the
    * CLI knows it by and each server a settings file declares as stopped, as
-   * VS Code's scan lists one before its session starts. The servers are the
-   * scan's alone, since the seeds' carry the states of a CLI this session does
-   * not run, and each switch kept for the first CLI is on its row.
+   * VS Code's scan lists one before its session starts. The session adds its
+   * own declared servers to the scan and applies each switch kept for the
+   * first CLI to its row.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts#L1499-L1533
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/customizations/scan/claudeMcpScan.ts#L43-L51
    */
@@ -554,7 +580,10 @@ export function createServers(ctx: SessionContext): Servers {
       .map((name) => ({ name }));
     const skills = named('skill');
     const handed = new Set((ctx.options.plugins ?? []).map((one) => one.path));
-    const scanned = customizationsOf({ commands: skills, agents: named('agent') }, named('mcpServer'), skills, wanted, [], handed, [], disk, stopRequested, lapsed);
+    const scanned = customizationsOf(
+      { commands: skills, agents: named('agent') }, withDeclared(named('mcpServer')),
+      skills, wanted, [], handed, [], disk, stopRequested, lapsed,
+    );
     const own = (ctx.options.seedCustomizations ?? []).filter((one) => str(one.type) !== 'mcpServer');
     const held = new Set(own.map((one) => str(one.id)));
     return [...own, ...scanned.filter((one) => !held.has(str(one.id)))].map((one) => {
