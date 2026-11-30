@@ -470,7 +470,11 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   landings.unref();
   // #39156 acceptance C: the memory cap process-compose does not enforce. An alarm and a kill are alerts of this
   // plugin's own, raised and cleared per service, so a reader sees them beside the drift and gave-up alerts.
+  // Several slow restarts can outlast a tick. Finish writing the episode before reading it again.
+  let memoryInFlight = false;
   const checkMemoryCap = async (): Promise<void> => {
+    if (memoryInFlight) return;
+    memoryInFlight = true;
     try {
       const answer = await checkMemory(machine, { principal: 'services-plugin', remote: false });
       if (!answer.ok) {
@@ -488,6 +492,9 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
     }
     catch (error) {
       host.alert({ level: 'error', text: `the memory check failed: ${(error as Error).message}`, ref: `${DRIFT_REF}memory` });
+    }
+    finally {
+      memoryInFlight = false;
     }
   };
   void checkMemoryCap();

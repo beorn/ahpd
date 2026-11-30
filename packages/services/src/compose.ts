@@ -697,6 +697,8 @@ export interface MemoryKill {
    * read within {@link RESTART_CONFIRM_MS}, so a pid read before process-compose swapped it never passes as a restart.
    */
   readonly pidAfter?: number;
+  /** The restart call failed, but process-compose reported a replacement pid. */
+  readonly callFailed?: string;
   /** process-compose refused the restart: its answer, as the change log records it. The service may still be over its cap. */
   readonly refused?: string;
 }
@@ -777,15 +779,18 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
       if (mem === undefined) continue;
       if (mem >= cap.killBytes) {
         if (state[name] === 'kill') continue;
-        const restartRoute = ROUTES.restart(name);
-        const restarted = await pcRequest(machine.backend.pc, restartRoute[0], restartRoute[1]);
         const pidBefore = pids.get(name);
-        const refusal = restarted.status === 200 ? undefined : pcFailure(restarted);
-        const pidAfter = refusal === undefined ? await newPidOf(machine, name, pidBefore) : undefined;
+        const { pid: pidAfter, callFailed } = await restartAndConfirmPid(machine, name, pidBefore, {
+          timeoutMs: RESTART_CONFIRM_MS, pollMs: RESTART_CONFIRM_STEP_MS,
+        });
+        const refusal = callFailed !== undefined && pidAfter === undefined
+          ? `${callFailed}; no replacement pid observed within ${RESTART_CONFIRM_MS} ms`
+          : undefined;
         const report: MemoryKill = {
           name, bytes: mem, killBytes: cap.killBytes,
           ...(pidBefore === undefined ? {} : { pidBefore }),
           ...(pidAfter === undefined ? {} : { pidAfter }),
+          ...(pidAfter !== undefined && callFailed !== undefined ? { callFailed } : {}),
           ...(refusal === undefined ? {} : { refused: refusal }),
         };
         state[name] = 'kill';
@@ -816,31 +821,6 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
   catch (error) {
     return failed(error);
   }
-}
-
-/**
- * The pid process-compose reports for a restarted process, once it is a positive number different from the one before;
- * re-read every {@link RESTART_CONFIRM_STEP_MS} up to {@link RESTART_CONFIRM_MS}, then undefined: not confirmed (#39511).
- */
-async function newPidOf(machine: ComposeMachine, name: string, before: number | undefined): Promise<number | undefined> {
-  const deadline = Date.now() + RESTART_CONFIRM_MS;
-  for (;;) {
-    const now = await pidOf(machine, name);
-    if (now !== undefined && now > 0 && now !== before) return now;
-    if (Date.now() >= deadline) return undefined;
-    await new Promise((done) => setTimeout(done, RESTART_CONFIRM_STEP_MS));
-  }
-}
-
-/** The pid process-compose reports for one process now, or undefined when it cannot be read (#39511). */
-async function pidOf(machine: ComposeMachine, name: string): Promise<number | undefined> {
-  const [method, path] = ROUTES.processes();
-  const answer = await pcRequest(machine.backend.pc, method, path);
-  if (answer.status !== 200) return undefined;
-  const data = (answer.body as { data?: unknown } | undefined)?.data;
-  if (!Array.isArray(data)) return undefined;
-  const found = (data as Array<{ name?: unknown; pid?: unknown }>).find((one) => one?.name === name);
-  return typeof found?.pid === 'number' ? found.pid : undefined;
 }
 
 /** A slot a scheduled service missed while the driver was not watching, and the run that answered it. */
@@ -1060,10 +1040,10 @@ function landingIdentity(target: string): string {
 }
 
 /** Every process-compose process and its pid, or the reason it could not be read. */
-async function pidsOf(machine: ComposeMachine): Promise<Map<string, number> | string> {
+async function pidsOf(pc: PcSocket): Promise<Map<string, number> | string> {
   const [method, path] = ROUTES.processes();
   try {
-    const answer = await pcRequest(machine.backend.pc, method, path);
+    const answer = await pcRequest(pc, method, path);
     if (answer.status !== 200) return pcFailure(answer);
     const data = (answer.body as { data?: unknown } | undefined)?.data;
     if (!Array.isArray(data)) return `GET /processes answered without a list of named processes: ${JSON.stringify(answer.body)}`;
@@ -1079,6 +1059,37 @@ async function pidsOf(machine: ComposeMachine): Promise<Map<string, number> | st
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+/** process-compose can finish a restart after the HTTP call times out. Confirm it against the supervisor's pid. */
+async function restartAndConfirmPid(
+  machine: ComposeMachine,
+  name: string,
+  oldPid: number | undefined,
+  wait: { readonly timeoutMs: number; readonly pollMs: number },
+): Promise<{ readonly pid: number | undefined; readonly callFailed: string | undefined; readonly elapsedMs: number }> {
+  const started = Date.now();
+  const [method, path] = ROUTES.restart(name);
+  let callFailed: string | undefined;
+  try {
+    const answer = await pcRequest(machine.backend.pc, method, path);
+    if (answer.status !== 200) callFailed = pcFailure(answer);
+  }
+  catch (error) {
+    callFailed = error instanceof Error ? error.message : String(error);
+  }
+  const deadline = Date.now() + wait.timeoutMs;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { pid: undefined, callFailed, elapsedMs: Date.now() - started };
+    const pc = machine.backend.pc;
+    const pids = await pidsOf({ ...pc, timeoutMs: Math.min(remaining, pc.timeoutMs ?? remaining) });
+    const pid = typeof pids === 'string' ? undefined : pids.get(name);
+    const changed = pid !== undefined && pid > 0 && pid !== oldPid && (oldPid !== undefined || callFailed === undefined);
+    const now = Date.now();
+    if (changed || now >= deadline) return { pid: changed ? pid : undefined, callFailed, elapsedMs: now - started };
+    await sleep(Math.min(wait.pollMs, deadline - now));
+  }
+}
 
 /**
  * #39156 acceptance A: a promoted landing restarts the resident, and the old and the new pids are recorded.
@@ -1121,7 +1132,7 @@ export async function checkLandings(
       return { ok: true, checked: landings.size, restarted };
     };
     if (moved.length === 0) return finish([]);
-    const before = await pidsOf(machine);
+    const before = await pidsOf(machine.backend.pc);
     if (typeof before === 'string') return refuse('DRIVER_FAILED', `landings: ${before}`);
     const restarted: LandingRestart[] = [];
     // #39588: a refused restart is named and the pass goes on. Each restart that worked is saved as it lands, so the
@@ -1130,39 +1141,16 @@ export async function checkLandings(
     const refused: string[] = [];
     for (const { name, from: seen, to: identity } of moved) {
       const oldPid = before.get(name) ?? null;
-      const started = Date.now();
-      const [method, path] = ROUTES.restart(name);
-      // #39588 (second half): process-compose answers a restart only once the old process has stopped, so a slow stop
-      // outlasts the socket timeout (the call throws) though the restart goes ahead. A failed call is a refusal only
-      // when no new pid appears; otherwise the restart happened, and repeating it each tick was the loop that kept
-      // SIGTERMing yrd-hightea and telegram on 2026-11-29 15:33-15:39 with no change-log row.
-      let callFailure: string | undefined;
-      try {
-        const answer = await pcRequest(machine.backend.pc, method, path);
-        if (answer.status !== 200) callFailure = pcFailure(answer);
-      }
-      catch (error) {
-        callFailure = (error as Error).message;
-      }
-      let newPid: number | null = null;
-      const deadline = started + timeoutMs;
-      for (;;) {
-        const now = await pidsOf(machine);
-        const pid = typeof now === 'string' ? undefined : now.get(name);
-        if (pid !== undefined && pid !== oldPid) {
-          newPid = pid;
-          break;
-        }
-        if (Date.now() >= deadline) break;
-        await sleep(pollMs);
-      }
-      if (callFailure !== undefined && newPid === null) {
-        refused.push(`${name}: ${callFailure}`);
+      const { pid: newPid, callFailed, elapsedMs } = await restartAndConfirmPid(machine, name, oldPid ?? undefined, {
+        timeoutMs, pollMs,
+      });
+      if (callFailed !== undefined && newPid === undefined) {
+        refused.push(`${name}: ${callFailed}`);
         continue;
       }
       const restart: LandingRestart = {
-        name, from: seen, to: identity, oldPid, newPid, elapsedMs: Date.now() - started,
-        ...(callFailure === undefined ? {} : { callFailed: callFailure }),
+        name, from: seen, to: identity, oldPid, newPid: newPid ?? null, elapsedMs,
+        ...(callFailed === undefined ? {} : { callFailed }),
       };
       restarted.push(restart);
       state[name] = identity;

@@ -26,6 +26,7 @@ let mem: Map<string, number>;
 let pid: Map<string, number>;
 let restartStatus: number;
 let restartKeepsPid: boolean;
+let restartReply: 'answer' | 'disconnect' | 'hang';
 
 const LOCAL_ONLY = { principal: 'local:bjorn', remote: false };
 const changeLog = (): Array<Record<string, unknown>> =>
@@ -52,6 +53,7 @@ beforeEach(async () => {
   pid = new Map([['backup', 100], ['api', 200]]);
   restartStatus = 200;
   restartKeepsPid = false;
+  restartReply = 'answer';
   server = createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
     if (req.method === 'GET' && req.url === '/processes') {
@@ -64,6 +66,11 @@ beforeEach(async () => {
       // process-compose answers once the new process runs: a fresh pid, and memory back to its start.
       const name = decodeURIComponent(restart[1]!);
       if (!restartKeepsPid) pid.set(name, (pid.get(name) ?? 0) + 1);
+      if (restartReply === 'hang') return;
+      if (restartReply === 'disconnect') {
+        req.socket.destroy();
+        return;
+      }
       mem.set(name, 1024 * 1024);
     }
     if (restart !== null && restartStatus !== 200) {
@@ -133,12 +140,43 @@ describe('a per-run memory cap (#39156 C)', () => {
     expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(2);
   });
 
+  it('records a replacement PID when the restart connection closes before the response', async () => {
+    restartReply = 'disconnect';
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.killed).toMatchObject([{ name: 'backup', pidBefore: 100, pidAfter: 101, callFailed: expect.stringContaining('socket hang up') }]);
+    expect(answer.killed[0]).not.toHaveProperty('refused');
+    const again = await checkMemory(machine, LOCAL_ONLY);
+    if (!again.ok) throw new Error(again.message);
+    expect(again.killed).toHaveLength(0);
+    expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(1);
+    expect(changeLog()).toMatchObject([{ op: 'memory-kill', name: 'backup', memory: { pidBefore: 100, pidAfter: 101 } }]);
+  });
+
+  it('records the timeout and confirmation window when no replacement PID appears', async () => {
+    restartReply = 'hang';
+    restartKeepsPid = true;
+    machine = { ...machine, backend: { ...machine.backend, pc: { ...machine.backend.pc, timeoutMs: 250 } } };
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    const killed = answer.killed[0];
+    expect(killed?.refused).toMatch(/no answer within 250 ms; no replacement pid observed within 2000 ms/);
+    expect(killed).not.toHaveProperty('pidAfter');
+    const again = await checkMemory(machine, LOCAL_ONLY);
+    if (!again.ok) throw new Error(again.message);
+    expect(again.killed).toHaveLength(0);
+    expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(1);
+    expect(changeLog()).toMatchObject([{ op: 'memory-kill', name: 'backup', refused: { code: 'PC_REFUSED' } }]);
+  });
+
   it('records a refused restart loudly and does not repeat it while the process stays over its kill value', async () => {
     restartStatus = 400;
     mem.set('backup', 4.5 * 1024 ** 3);
     const answer = await checkMemory(machine, LOCAL_ONLY);
     if (!answer.ok) throw new Error(answer.message);
-    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100, refused: 'process-compose answered 400: process is not running' }]);
+    expect(answer.killed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), killBytes: 4 * 1024 ** 3, pidBefore: 100, refused: 'process-compose answered 400: process is not running; no replacement pid observed within 2000 ms' }]);
     const line = changeLog().find((one) => one.op === 'memory-kill');
     expect(line).toMatchObject({ name: 'backup', refused: { code: 'PC_REFUSED' } });
     const again = await checkMemory(machine, LOCAL_ONLY);
