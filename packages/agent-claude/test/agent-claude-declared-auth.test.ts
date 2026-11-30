@@ -64,6 +64,7 @@ const settle = async (): Promise<void> => { await new Promise((resolve) => { set
 
 // A port nothing answers on: the wait names the entry's own URL as its resource, as the MCP authorization spec does.
 const URL = 'http://127.0.0.1:1/mcp';
+const SERVER = 'claude-internal:/mcp/docs#mcp=docs';
 const header = (servers: Record<string, Bag> | undefined): unknown => (servers?.['docs']?.headers as Bag | undefined)?.['Authorization'];
 const stateOf = (session: { customizations: () => Bag[] }): Bag | undefined =>
   (session.customizations() as Bag[]).find((one) => one['name'] === 'docs')?.['state'] as Bag | undefined;
@@ -104,9 +105,15 @@ it('takes the client token as that server header after the wait, and a re-aim re
   expect(session.awaiting?.()).toEqual([]);
   expect(stateOf(session)).toMatchObject({ kind: 'ready' });
   // Renewal addresses the server that took the first token.
-  expect(await session.authenticated?.(URL, 'second', 'claude-internal:/mcp/docs#mcp=docs')).toBe(true);
+  expect(await session.authenticated?.(URL, 'second', SERVER)).toBe(true);
   expect(header(sdk.declared.at(-1))).toBe('Bearer second');
   expect(sdk.reconnected).toEqual(['docs', 'docs']);
+
+  // A later provider refresh still reports connected after sign-in.
+  expect(await session.startMcpServer?.(SERVER)).toBe(true);
+  expect(sdk.mcp).toEqual([{ name: 'docs', status: 'connected' }]);
+  expect(stateOf(session)).toMatchObject({ kind: 'ready' });
+  expect(session.awaiting?.()).toEqual([]);
   await session.close();
 });
 
