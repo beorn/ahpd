@@ -76,6 +76,7 @@ A record of the engine holds what one pi agent runs on, and the channel owns its
 | `apiKey` | The key that endpoint's requests carry. Kept in the vault, as a `secret` field |
 | `hostTools` | Whether the host's own tools reach this agent's sessions. Off drops them and keeps each client's tools |
 | `builtinTools` | Whether pi's own built-in tools reach this agent's sessions. Off drops them so only custom tools remain |
+| `mcpServers` | The MCP servers this agent is offered, by their names in the host's `mcpServers`; unknown names fail loudly |
 | `env` | Variables pi is given, by name |
 | `projectTrust` | `trust` or `deny`, as above |
 | `sessionDir` | Where this agent's pi sessions live. Host records only |

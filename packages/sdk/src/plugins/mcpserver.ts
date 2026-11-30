@@ -1,4 +1,65 @@
 import type { Bag } from '../types/common.js';
+import type { HttpMcpServer, McpServer } from '../types/agent.js';
+import { bag } from '../utils/values.js';
+
+/** One managed Hightea turn decoded from a per-delivery JWT bearer. */
+export interface ManagedTurn {
+  readonly turnId: string;
+  readonly deliveryId: string;
+  readonly expiresAt: number;
+}
+
+/**
+ * Hab's configured Hightea tools endpoint, marked as needing a client token.
+ *
+ * One definition shared by every backend that binds Hightea's loopback MCP
+ * server (agent-acp, agent-pi).
+ */
+export const highteaTools = (server: McpServer | undefined): server is HttpMcpServer =>
+  server?.type === 'http' && server.requiresClientToken === true
+  && Object.keys(server.headers ?? {}).some((header) => header.toLowerCase() === 'hightea-host');
+
+/**
+ * Select a managed Hightea delivery locally from its JWT payload.
+ * Hightea verifies its signature and authority upstream.
+ */
+export const managedTurnOf = (token: string, chatUri: string | undefined): ManagedTurn | undefined => {
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((part) => !/^[\w-]+$/u.test(part))) return undefined;
+  let claims: Bag;
+  try {
+    claims = bag(JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')));
+  }
+  catch {
+    return undefined;
+  }
+  const { turnId, deliveryId, exp, chatId } = claims;
+  if (typeof turnId !== 'string' || turnId === '' || typeof deliveryId !== 'string' || deliveryId === ''
+    || typeof exp !== 'number' || !Number.isFinite(exp) || exp * 1000 <= Date.now()
+    || (chatId !== undefined && chatId !== chatUri)) return undefined;
+  return { turnId, deliveryId, expiresAt: exp * 1000 };
+};
+
+/**
+ * The host's MCP servers this record is offered, by the names it declares (#39079).
+ *
+ * A record that declares nothing is handed the whole map. A record that declares
+ * names is handed exactly those; a name the host does not offer fails loudly
+ * and by name rather than opening a session short a server its record named.
+ */
+export const offeredServers = <T>(
+  all: Record<string, T> | undefined,
+  declared: readonly string[] | undefined,
+  who: string,
+): Record<string, T> => {
+  const offered = all ?? {};
+  if (declared === undefined) return offered;
+  const missing = declared.filter((name) => !(name in offered));
+  if (missing.length > 0) {
+    throw new Error(`MCP_SERVER_UNKNOWN: ${who} names ${missing.join(', ')}, which the host does not offer`);
+  }
+  return Object.fromEntries(Object.entries(offered).filter(([name]) => declared.includes(name)));
+};
 
 /**
  * The id an MCP server's customization is published under.
