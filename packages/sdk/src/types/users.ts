@@ -42,6 +42,15 @@ export type Grant = `${string}:${string}`;
 export interface Principal {
   /** The id on their record. */
   readonly id: string;
+  /**
+   * The agent member this principal speaks as, when it is a fleet seat (#39908).
+   *
+   * Present exactly when the host's identity verifier named this seat, so a command
+   * that names an agent may bind it: the proof is the kind, and the member is the one
+   * the users file maps the seat to. Absent for a person, a team key, a plugin and the
+   * root connection.
+   */
+  readonly seat?: { readonly member: string; readonly proof: 'hab-id-token' };
   /** The roles the record gave them, as written, and the roles their sign-in added. */
   readonly roles: readonly string[];
   /**
@@ -483,6 +492,25 @@ export interface UserFile {
   /** The projects this install names, which a membership spells after its colon. */
   projects?: Named[];
   users?: UserRecord[];
+  /**
+   * The fleet seats this host speaks for (#39908, ADR-0037).
+   *
+   * A seat is not a person: it holds no secret of its own here and signs in only
+   * with its Hab ID token, checked by the identity verifier the composing layer
+   * names. Each line maps one seat to exactly one agent member - the member its
+   * tools reach and no other - and a file that names seats with no verifier
+   * refuses the start rather than leaving every one of them unreachable in
+   * silence.
+   */
+  seats?: SeatRecord[];
+}
+
+/** One seat and the one agent member it speaks as: the reach of a seat is its member's tools. */
+export interface SeatRecord {
+  readonly seat: string;
+  readonly member: string;
+  /** The roles the seat's principal holds. None by default: a seat reaches its member's tools, not the host's files. */
+  readonly roles?: readonly string[];
 }
 
 /**

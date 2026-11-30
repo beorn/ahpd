@@ -8,9 +8,10 @@ import { checkKeyLimits } from './policies.js';
 import { checkMeta } from './meta.js';
 import { parseResourceSelector, resolveSelector } from './resourcerules.js';
 import { covers, membership, scopeFor } from '../usage/scopes.js';
+import { identify, type IdentityVerifier } from '../host/identity.js';
 import type { PolicyLimit } from '../types/policies.js';
 import type {
-  DirectoryPrincipal, Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, RoleRules, TokenRecord, UserFile, UserRecord, Users,
+  DirectoryPrincipal, Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, RoleRules, SeatRecord, TokenRecord, UserFile, UserRecord, Users,
 } from '../types/users.js';
 import { strings } from '../utils/values.js';
 
@@ -468,6 +469,15 @@ export interface FileUserOptions {
    */
   issuer?: string;
   /**
+   * The verifier a seat's Hab ID token is checked by (#39908), when this host names one.
+   *
+   * Loaded and permission-checked at the start; absent, a users file that names
+   * seats refuses the start rather than leaving every seat unreachable in silence.
+   * The check itself is not implemented here: the composing layer's module owns it,
+   * and this reader only maps a verified seat to the member the file gives it.
+   */
+  identityVerifier?: IdentityVerifier;
+  /**
    * How a record's own `issuer` becomes the server this host asks.
    *
    * Defaults to `issuerFrom`, which knows the `github` preset and an OpenID
@@ -835,12 +845,40 @@ export function fileUsers(options: FileUserOptions): Users {
       const teams = entries(held.teams);
       const projects = entries(held.projects);
       const { teams: teamNames, projects: projectNames } = spellingOf(held);
+      /*
+       * The seats, as the file spells them (#39908).
+       *
+       * A line that names no seat or no member is said once and dropped: the start refuses such a file
+       * by name, and this reader fails closed for anything that reached it another way. A seat or member
+       * the file maps twice keeps its first line and says so, because two lines for one member is two
+       * seats claiming one identity and there is no answer here that is not one of them.
+       */
+      const seatLines: SeatRecord[] = [];
+      const seenSeats = new Set<string>();
+      const seenMembers = new Set<string>();
+      for (const one of Array.isArray(held.seats) ? held.seats : []) {
+        const seat = typeof one === 'object' && one !== null ? (one as { seat?: unknown }).seat : undefined;
+        const member = typeof one === 'object' && one !== null ? (one as { member?: unknown }).member : undefined;
+        const roles = typeof one === 'object' && one !== null ? (one as { roles?: unknown }).roles : undefined;
+        if (typeof seat !== 'string' || seat === '' || typeof member !== 'string' || member === '') {
+          once(`${options.path}: a seat line names no seat or no member, so it is ignored`);
+          continue;
+        }
+        if (seenSeats.has(seat) || seenMembers.has(member)) {
+          once(`${options.path}: ${seat} or ${member} is mapped twice, so only its first line is read`);
+          continue;
+        }
+        seenSeats.add(seat);
+        seenMembers.add(member);
+        seatLines.push({ seat, member, ...(roles === undefined ? {} : { roles: strings(roles) }) });
+      }
       return {
         file: {
           roles,
           ...(Object.keys(roleRules).length === 0 ? {} : { roleRules }),
           ...(teams.length === 0 ? {} : { teams }),
           ...(projects.length === 0 ? {} : { projects }),
+          ...(seatLines.length === 0 ? {} : { seats: seatLines }),
           users: (Array.isArray(held.users) ? held.users : [])
             .filter((one): one is UserRecord => typeof one === 'object' && one !== null && typeof (one as UserRecord).id === 'string')
             .map((one) => {
@@ -1222,6 +1260,7 @@ export function fileUsers(options: FileUserOptions): Users {
     expiresAt?: number,
     minted?: TokenRecord,
     local = false,
+    seat?: Principal['seat'],
   ): DirectoryPrincipal => {
     // Said once, as the record is verified, so a role that nothing defines is
     // in the log even though every command resolves the roles again below -
@@ -1243,9 +1282,20 @@ export function fileUsers(options: FileUserOptions): Users {
      * Empty for somebody who is no longer in the file, which is what
      * `standing` answers separately.
      */
+    /**
+     * This principal's record as it stands now: a person's, or a seat's when one was verified.
+     *
+     * A seat is read from the seats list, because that one line says which member it speaks as; a
+     * seat that line no longer holds stands for nobody, exactly as a removed person does.
+     */
+    const current = (file: UserFile): UserRecord | undefined => {
+      if (seat === undefined) return (file.users ?? []).find((one) => one.id === record.id);
+      const one = (file.seats ?? []).find((held) => held.seat === record.id);
+      return one === undefined ? undefined : { id: one.seat, roles: [...(one.roles ?? [])], token: '' };
+    };
     const holding = (): { memberships: string[]; primary?: string } => {
       const { file } = read();
-      const one = (file.users ?? []).find((now) => now.id === record.id);
+      const one = current(file);
       if (one === undefined) return { memberships: [] };
       const { teams, projects } = spellingOf(file);
       return settledOf(one, teams, projects);
@@ -1261,6 +1311,7 @@ export function fileUsers(options: FileUserOptions): Users {
      */
     return Object.freeze({
       id: record.id,
+      ...(seat === undefined ? {} : { seat }),
       /*
        * The token they signed in with, when it was one of their own.
        *
@@ -1350,7 +1401,7 @@ export function fileUsers(options: FileUserOptions): Users {
        */
       standing: () => {
         const { file } = read();
-        if (!(file.users ?? []).some((one) => one.id === record.id)) return false;
+        if (current(file) === undefined) return false;
         if (minted === undefined) return true;
         const live = readTokens().tokens.find((one) => one.id === minted.id);
         return live !== undefined
@@ -1359,7 +1410,7 @@ export function fileUsers(options: FileUserOptions): Users {
       },
       can: (grant: Grant) => {
         const { file } = read();
-        const now = (file.users ?? []).find((one) => one.id === record.id);
+        const now = current(file);
         if (now === undefined) return false;
         const person = grantsOf(now.roles, file);
         if (minted === undefined) return holds(person, grant) || holds(stamped, grant);
@@ -1389,7 +1440,7 @@ export function fileUsers(options: FileUserOptions): Users {
        */
       resourceRules: (grant: Grant): ResourceRuleAnswer => {
         const { file } = read();
-        const now = (file.users ?? []).find((one) => one.id === record.id);
+        const now = current(file);
         if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
         return rulesFor(now.roles, file, grant);
       },
@@ -1397,7 +1448,7 @@ export function fileUsers(options: FileUserOptions): Users {
       // which operation it is: a tool whose declaration names the paths.
       fileReach: (): ResourceRuleAnswer => {
         const { file } = read();
-        const now = (file.users ?? []).find((one) => one.id === record.id);
+        const now = current(file);
         if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
         return fileReachOf(now.roles, file);
       },
@@ -1482,6 +1533,31 @@ export function fileUsers(options: FileUserOptions): Users {
     verify: async (token) => {
       if (token === '') return undefined;
       const { file } = read();
+      /*
+       * A fleet seat (#39908, ADR-0037), before any local hash or issuer is asked.
+       *
+       * The token is the seat's Hab ID token, and the verifier the composing layer named is the one
+       * check on it: verified, the seats list says which one member it speaks as, and a verified seat
+       * the list does not name is nobody - never shown to an issuer, which is a request this token
+       * never asked for. A token the verifier does not verify falls through, because people sign in
+       * with tokens of their own on the same host.
+       */
+      const seats = file.seats ?? [];
+      if (seats.length > 0 && options.identityVerifier !== undefined) {
+        const answer = await identify(options.identityVerifier, token);
+        if (answer.ok) {
+          const held = seats.find((one) => one.seat === answer.verdict.actor);
+          if (held === undefined) return undefined;
+          return principalOf(
+            { id: held.seat, roles: [...(held.roles ?? [])], token: '' },
+            [],
+            answer.verdict.exp,
+            undefined,
+            false,
+            { member: held.member, proof: 'hab-id-token' },
+          );
+        }
+      }
       // The tokens file is read beside the users file, and once: this is the
       // one question that has to see both as they are at the same moment.
       const { tokens } = readTokens();

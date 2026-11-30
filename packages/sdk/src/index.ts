@@ -135,6 +135,11 @@ export { chargeFor, countCall, COUNTED, keysOf, limitsOf } from './usage/charge.
 export type { Charge, ChargeOptions, ChargeRefusal, LimitFigure, LimitMember, PayOrder } from './usage/charge.js';
 export { fileUsers, grantProblem, holds, reachOfCaller, resourceReach, signInRecord } from './access/users.js';
 export type { FileUserOptions } from './access/users.js';
+export {
+  IDENTITY_GATES, IDENTITY_VERIFIER_INTERFACE_VERSION, IdentityVerifierFault, checkIdentityVerifier, identify,
+  identityRefusal, loadIdentityVerifier,
+} from './host/identity.js';
+export type { IdentityAnswer, IdentityRefusalCode, IdentityVerdict, IdentityVerifier } from './host/identity.js';
 export { parseResourceSelector, resolveSelector, selectorCovers, selectorText } from './access/resourcerules.js';
 export type { ResourceSelector, ResourceSelectorRead } from './access/resourcerules.js';
 export { fileNodes, JOIN_PATH, liveNodes, nodesFileOf } from './nodes.js';
