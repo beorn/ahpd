@@ -837,6 +837,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // A host tool's call has the bound a client's has, the server's ten minutes unless the operator said.
     ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
     onProblem: (message) => { stamp(message, 'warn'); },
+    // The same line an admission writes, so a tool refusal is where every
+    // other access decision is (#39713, ADR-0037).
+    onDecision: (line) => { stamp(line, 'warn'); },
   });
   /*
    * The model API, under `/v1` and at the root paths, only while `modelApi` is

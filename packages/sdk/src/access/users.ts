@@ -1157,6 +1157,40 @@ export function fileUsers(options: FileUserOptions): Users {
   };
 
   /**
+   * The subject's whole file vocabulary, which is what a file-touching tool is
+   * held to when it declares paths and not an operation.
+   */
+  const FILE_GRANTS: readonly Grant[] = [
+    'file:list', 'file:get', 'file:resolve', 'file:watch', 'file:put',
+    'file:delete', 'file:mkdir', 'file:move', 'file:copy', 'file:request',
+  ];
+
+  /**
+   * What a role list reaches for files, asked once rather than per grant.
+   *
+   * The same walk as `rulesFor`, over every file grant a role holds: a role
+   * that names a `folder:` rule bounds all of them, and a role holding any file
+   * grant with no rule leaves the answer `unbounded` - the widest role wins, as
+   * it does there. A role with no file grant contributes nothing at all.
+   */
+  const fileReachOf = (roles: readonly string[], file: UserFile): ResourceRuleAnswer => {
+    const selectors: ResourceSelector[] = [];
+    let answered = false;
+    for (const role of roles) {
+      const grants = roleIn(file.roles, role) ?? roleIn(BUILT_IN, role) ?? [];
+      const touched = grants.some((held) => FILE_GRANTS.some((one) => holds(new Set<string>([held]), one)));
+      if (!touched) continue;
+      answered = true;
+      const rules = roleIn(file.roleRules, role);
+      if (rules?.broken !== undefined) return { kind: 'broken', problem: rules.broken };
+      if (rules === undefined) return { kind: 'unbounded' };
+      selectors.push(...rules.selectors);
+    }
+    if (!answered || selectors.length === 0) return { kind: 'unbounded' };
+    return { kind: 'bounded', selectors };
+  };
+
+  /**
    * The person, answered from the file every time the gate asks.
    *
    * The directory re-reads its file on every question, and this keeps that
@@ -1341,6 +1375,14 @@ export function fileUsers(options: FileUserOptions): Users {
         const now = (file.users ?? []).find((one) => one.id === record.id);
         if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
         return rulesFor(now.roles, file, grant);
+      },
+      // The same walk for a caller that knows the call touches files and not
+      // which operation it is: a tool whose declaration names the paths.
+      fileReach: (): ResourceRuleAnswer => {
+        const { file } = read();
+        const now = (file.users ?? []).find((one) => one.id === record.id);
+        if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
+        return fileReachOf(now.roles, file);
       },
     });
   };

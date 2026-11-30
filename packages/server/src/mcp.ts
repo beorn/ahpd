@@ -94,7 +94,17 @@ export function mcpHandler(options: McpOptions): RequestHandler {
         challenge: bearerChallenge(true),
       });
     }
-    const bound = { timeoutMs: options.timeoutMs, onProblem: options.onProblem };
+    const bound = {
+      timeoutMs: options.timeoutMs,
+      onProblem: options.onProblem,
+      // A person's tools are held to their file rules exactly as a session's are
+      // (#39713 slice 2): the grant on the door is what they may call, and a rule
+      // on a role is what a call may touch. Root reaches everything, as it does
+      // on the wire.
+      reach: () => (called.caller.kind === 'root'
+        ? { kind: 'unbounded' as const }
+        : called.caller.principal?.fileReach?.() ?? { kind: 'unbounded' as const }),
+    };
     if (called.caller.kind === 'root') {
       return answerTools(request, { tools: options.tools({ root: true }), toolsChanged: 'list', ...bound }, { name: 'ahpd', version: options.version });
     }

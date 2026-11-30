@@ -1,0 +1,207 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { toolServers, type ToolsEndpoint, type ToolsServers } from '../src/tools/server.js';
+import { hostTools } from '../src/tools/index.js';
+import { selectorText } from '../src/access/resourcerules.js';
+import type { BoundTool } from '../src/types/agent.js';
+import type { ResourceRuleAnswer } from '../src/types/users.js';
+
+/*
+ * A bounded caller's tool call, held to the same rules as its `file:*` requests
+ * (#39713 slice 2, ADR-0037).
+ *
+ * A tool publishes `resourceInputs`: the input properties that hold a path. The
+ * server resolves each of those at call time and refuses a call whose path is
+ * outside the caller's folders - and refuses a bounded caller outright for a
+ * tool that does not say what it touches, because a path guessed out of an
+ * argument nobody declared is the string-prefix mistake slice 1 removed.
+ */
+
+const ORIGIN = 'http://127.0.0.1:4242';
+
+let base: string;
+let open: string;
+let RULES: string;
+
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'ahpd-tool-rules-'));
+  open = join(base, 'open');
+  mkdirSync(open);
+  writeFileSync(join(open, 'inside.txt'), 'inside');
+  writeFileSync(join(base, 'secret.txt'), 'outside');
+  // A link that looks like it sits in the granted folder and does not.
+  symlinkSync(join(base, 'secret.txt'), join(open, 'escape.txt'));
+  RULES = selectorText({ kind: 'folder', realpath: open });
+});
+afterEach(() => {
+  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+/** A tool that takes one optional `path`, declaring it when `declares` is true. */
+const tool = (name: string, declares: boolean): BoundTool => ({
+  definition: {
+    name,
+    description: `${name} reads one file`,
+    inputSchema: { type: 'object' as const, properties: { path: { type: 'string' } } },
+  },
+  ...(declares ? { resourceInputs: ['path'] } : {}),
+  run: async (input: Record<string, unknown>) => `read ${String(input['path'] ?? '')}`,
+});
+
+/** What one message asked, answered by these servers over this endpoint. */
+const call = async (
+  servers: ToolsServers,
+  endpoint: ToolsEndpoint,
+  name: string,
+  args: Record<string, unknown>,
+): Promise<{ text: string; isError: boolean }> => {
+  const answered = await servers.request(new Request(endpoint.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  }));
+  if (answered === undefined) throw new Error('the endpoint answered nothing');
+  const said = await answered.json() as { result: { content: { text: string }[]; isError?: boolean } };
+  return { text: said.result.content[0]?.text ?? '', isError: said.result.isError === true };
+};
+
+/** A bounded caller whose rules are the `open` folder, and where decisions are written. */
+const bounded = (written: string[]) => ({
+  reach: (): ResourceRuleAnswer => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] }),
+  lines: written,
+});
+
+/** One endpoint over these tools, with these options. */
+const serving = (
+  tools: BoundTool[],
+  options: { reach?: () => ResourceRuleAnswer; onDecision?: (line: string) => void; mayRun?: Parameters<ToolsServers['open']>[3] } = {},
+): { servers: ToolsServers; endpoint: ToolsEndpoint } => {
+  const servers = toolServers({ origin: () => ORIGIN, ...(options.onDecision === undefined ? {} : { onDecision: options.onDecision }) });
+  const endpoint = servers.open(tools, undefined, undefined, options.mayRun, options.reach);
+  if (endpoint === undefined) throw new Error('the endpoint did not open');
+  return { servers, endpoint };
+};
+
+
+it('refuses a bounded caller a tool that says nothing about what it touches', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', false)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const said = await call(servers, endpoint, 'peek', { path: join(open, 'inside.txt') });
+  expect(said.isError).toBe(true);
+  expect(said.text).toContain('cannot find the resource peek touches');
+  expect(written).toEqual([`access deny tool=peek resource=- rule=${RULES} reason=no-declared-resource`]);
+});
+
+it('runs a declared path inside the folder and writes the allow', async () => {
+  const written: string[] = [];
+  const inside = join(open, 'inside.txt');
+  const { servers, endpoint } = serving([tool('peek', true)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const said = await call(servers, endpoint, 'peek', { path: inside });
+  expect(said.isError).toBe(false);
+  expect(said.text).toBe(`read ${inside}`);
+  expect(written).toEqual([`access allow tool=peek resource=${inside} rule=${RULES}`]);
+});
+
+it('refuses a declared file: URI inside the folder, and one outside it', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const inside = await call(servers, endpoint, 'peek', { path: `file://${join(open, 'inside.txt')}` });
+  expect(inside.isError).toBe(false);
+  const outside = await call(servers, endpoint, 'peek', { path: `file://${join(base, 'secret.txt')}` });
+  expect(outside.isError).toBe(true);
+  expect(outside.text).toContain('is outside');
+  expect(written.at(-1)).toBe(`access deny tool=peek resource=${join(base, 'secret.txt')} rule=${RULES} reason=outside-rule`);
+});
+
+it('refuses a `..` escape by where it really resolves', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const said = await call(servers, endpoint, 'peek', { path: `${open}/../secret.txt` });
+  expect(said.isError).toBe(true);
+  expect(said.text).toContain('is outside');
+  expect(written[0]).toContain('reason=outside-rule');
+});
+
+it('refuses a symlink that leaves the folder', async () => {
+  const { servers, endpoint } = serving([tool('peek', true)], { reach: () => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] }) });
+  const said = await call(servers, endpoint, 'peek', { path: join(open, 'escape.txt') });
+  expect(said.isError).toBe(true);
+  expect(said.text).toContain('is outside');
+});
+
+it('refuses a declared property that is absent or not a string', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const absent = await call(servers, endpoint, 'peek', {});
+  expect(absent.isError).toBe(true);
+  expect(absent.text).toContain('path names no file path');
+  const number = await call(servers, endpoint, 'peek', { path: 42 });
+  expect(number.isError).toBe(true);
+  expect(written.filter((line) => line.includes('reason=no-target-in-path'))).toHaveLength(2);
+});
+
+it('refuses a URI that is not a file, and a path that does not resolve', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const client = await call(servers, endpoint, 'peek', { path: 'vscode-agent-client://plugin/virtual/plugin/notes.md' });
+  expect(client.isError).toBe(true);
+  expect(client.text).toContain('is a vscode-agent-client URI');
+  expect(written.at(-1)).toContain('reason=not-a-file-scheme');
+  const nowhere = await call(servers, endpoint, 'peek', { path: join(base, 'secret.txt', 'leaf.txt') });
+  expect(nowhere.isError).toBe(true);
+  expect(written.at(-1)).toContain('reason=does-not-resolve');
+});
+
+it('refuses every tool of a role whose rule itself is broken', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], {
+    reach: () => ({ kind: 'broken', problem: 'folder:/nowhere does not resolve' }),
+    onDecision: (line) => written.push(line),
+  });
+  const said = await call(servers, endpoint, 'peek', { path: join(open, 'inside.txt') });
+  expect(said.isError).toBe(true);
+  expect(said.text).toContain('folder:/nowhere does not resolve');
+  expect(written).toEqual(['access deny tool=peek resource=- rule=- reason=broken-rule']);
+});
+
+it('hands the resolved paths to mayRun as its fourth argument', async () => {
+  const inside = join(open, 'inside.txt');
+  const asked: unknown[][] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], {
+    reach: () => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] }),
+    mayRun: async (_one, _input, _meta, resources) => { asked.push([...(resources ?? [])]); return true; },
+  });
+  await call(servers, endpoint, 'peek', { path: inside });
+  expect(asked).toEqual([[inside]]);
+});
+
+it('leaves an unbounded caller exactly as it was', async () => {
+  const written: string[] = [];
+  const outside = join(base, 'secret.txt');
+  const { servers, endpoint } = serving([tool('peek', true), tool('poke', false)], { onDecision: (line) => written.push(line) });
+  expect(await call(servers, endpoint, 'peek', { path: outside })).toEqual({ text: `read ${outside}`, isError: false });
+  // No declaration, and still runs: only a bounded caller is held to rules.
+  expect(await call(servers, endpoint, 'poke', { path: outside })).toEqual({ text: `read ${outside}`, isError: false });
+  expect(written).toEqual([]);
+});
+
+it('never allows one of this host\'s own tools to a bounded caller without a declaration', async () => {
+  const tools = hostTools();
+  expect(tools.length).toBeGreaterThan(0);
+  const written: string[] = [];
+  const { servers, endpoint } = serving(tools, { ...bounded(written), onDecision: (line) => written.push(line) });
+  for (const one of tools) {
+    const name = one.definition.name;
+    const said = await call(servers, endpoint, name, {});
+    if (one.resourceInputs === undefined) {
+      // Undeclared: refused for exactly that reason, never run.
+      expect(said.isError, `${name} ran for a bounded caller without declaring a resource`).toBe(true);
+      expect(said.text).toContain(`cannot find the resource ${name} touches`);
+    }
+    // Declared tools may still refuse for a missing property, but never for
+    // naming nothing - and an allow only ever names what was declared.
+    expect(written.filter((line) => line.startsWith('access allow tool=') && line.includes(` tool=${name} `))).toEqual([]);
+  }
+});

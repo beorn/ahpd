@@ -25,8 +25,10 @@
 
 import { timingSafeEqual } from 'node:crypto';
 import { INVALID_PARAMS } from '../rpc.js';
+import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '../access/resourcerules.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { BoundTool } from '../types/agent.js';
+import type { ResourceRuleAnswer } from '../types/users.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS, type ClientCallAnswer } from './clientcalls.js';
 
 /** Where these endpoints are served, on the host's own listener. */
@@ -85,6 +87,8 @@ export type MayRunTool = (
   tool: BoundTool,
   input: Record<string, unknown>,
   meta: Record<string, unknown> | undefined,
+  /** The paths the host resolved from the tool's `resourceInputs`, when it declares any. */
+  resources?: readonly string[],
 ) => Promise<boolean> | boolean;
 
 /** One session's endpoint, as a backend is handed it. */
@@ -177,6 +181,13 @@ export interface ToolsServerOptions {
   timeoutMs?: number;
   /** Where a call that ran out is said, once. */
   onProblem?: (message: string) => void;
+  /**
+   * Where a decision about a rule-bounded caller's call is written down.
+   *
+   * One line per refusal and per allow of a call that named paths, on the same
+   * observability path the host's own `access` lines take (#39713, ADR-0037).
+   */
+  onDecision?: (line: string) => void;
 }
 
 /**
@@ -202,6 +213,7 @@ export interface ToolsServers {
     runClient?: RunClientTool,
     toolsChanged?: ToolsChanged,
     mayRun?: MayRunTool,
+    reach?: () => ResourceRuleAnswer,
   ): ToolsEndpoint | undefined;
   /**
    * Open a pass-through to one upstream MCP server, under a path and a token
@@ -547,10 +559,14 @@ export interface ToolsServing {
   mayRun?: MayRunTool | undefined;
   /** The `GET` streams open for this serving, where it holds any. */
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
+  /** What the caller's file rules reach, asked at each call, where the caller is bounded. */
+  reach?: (() => ResourceRuleAnswer) | undefined;
   /** How long a host tool may run, in milliseconds: unset is ten minutes, zero is no limit. */
   timeoutMs?: number | undefined;
   /** Where a call that ran out is said, once. */
   onProblem?: ((message: string) => void) | undefined;
+  /** Where a rule decision is written down, where the caller records them. */
+  onDecision?: ((line: string) => void) | undefined;
 }
 
 /** What `initialize` answers as this server's name and version. */
@@ -566,6 +582,7 @@ interface Serving extends ToolsServing {
   runClient: RunClientTool | undefined;
   toolsChanged: ToolsChanged;
   mayRun: MayRunTool | undefined;
+  reach: (() => ResourceRuleAnswer) | undefined;
   streams: Set<ReadableStreamDefaultController<Uint8Array>>;
 }
 
@@ -662,6 +679,92 @@ const within = async (running: Promise<string> | string, ms: number): Promise<st
   }
 };
 
+/**
+ * What a rule-bounded caller's tool call may reach (#39713 slice 2, ADR-0037).
+ *
+ * A tool names the input properties that hold a path, and the host resolves
+ * each through the disk and holds it to the caller's file rules exactly as a
+ * `file:get` request is held. A bounded caller's call to a tool that names none
+ * is refused rather than guessed at - reading a path out of an argument nobody
+ * declared is the string-prefix mistake the first slice removed - and so is a
+ * declared property that is missing, is not a string, or names something that
+ * is not a file.
+ */
+const heldToRules = (
+  serving: ToolsServing,
+  found: BoundTool,
+  input: Record<string, unknown>,
+): { refused?: string; line?: string; allow?: string; resources: string[] } => {
+  const reach = serving.reach?.();
+  if (reach === undefined || reach.kind === 'unbounded') return { resources: [] };
+  const name = found.definition.name;
+  if (reach.kind === 'broken') {
+    return {
+      refused: `${name} is refused: ${reach.problem}`,
+      line: `access deny tool=${name} resource=- rule=- reason=broken-rule`,
+      resources: [],
+    };
+  }
+  const rules = reach.selectors.map(selectorText).join(' ');
+  const declared = found.resourceInputs;
+  if (declared === undefined || declared.length === 0) {
+    return {
+      refused: `${name} is refused: cannot find the resource ${name} touches, so a bounded role is refused`,
+      line: `access deny tool=${name} resource=- rule=${rules} reason=no-declared-resource`,
+      resources: [],
+    };
+  }
+  const resources: string[] = [];
+  for (const key of declared) {
+    const said = input[key];
+    if (typeof said !== 'string') {
+      return {
+        refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,
+        line: `access deny tool=${name} resource=- rule=${rules} reason=no-target-in-${key}`,
+        resources: [],
+      };
+    }
+    // A URI with a scheme that is not `file:` names something this host does
+    // not read off its own disk, so it is refused by its scheme rather than
+    // guessed at as a path that happens to begin with a colon. A Windows drive
+    // letter is a path and not a scheme.
+    const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/u.exec(said);
+    if (scheme !== null && scheme[1] !== 'file' && !/^[A-Za-z]:[\\/]/u.test(said)) {
+      return {
+        refused: `${name} is refused: ${JSON.stringify(said)} is a ${scheme[1]} URI, not a file this host reads`,
+        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=not-a-file-scheme`,
+        resources: [],
+      };
+    }
+    const path = said.startsWith('file:') ? pathOfFileUri(said) : { ok: true as const, value: said };
+
+    if (!path.ok) {
+      return {
+        refused: `${name} is refused: ${path.problem}`,
+        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=not-a-path`,
+        resources: [],
+      };
+    }
+    const target = resolveTarget(path.value);
+    if (!target.ok) {
+      return {
+        refused: `${name} is refused: ${target.problem}`,
+        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=does-not-resolve`,
+        resources: [],
+      };
+    }
+    if (coveringSelector(reach.selectors, target.value) === undefined) {
+      return {
+        refused: `${name} is refused here: ${target.value} is outside ${rules}`,
+        line: `access deny tool=${name} resource=${target.value} rule=${rules} reason=outside-rule`,
+        resources: [],
+      };
+    }
+    resources.push(target.value);
+  }
+  return { resources, allow: `access allow tool=${name} resource=${resources.join(',')} rule=${rules}` };
+};
+
 /** What one message asked for, answered against these tools. */
 const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): Promise<Record<string, unknown>> => {
   const params = (said.params ?? {}) as { name?: unknown; arguments?: unknown; _meta?: unknown };
@@ -675,18 +778,33 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
   if (found === undefined) return failure(said.id, INVALID_PARAMS, `No tool named ${String(params.name)}`);
   const input = (params.arguments ?? {}) as Record<string, unknown>;
   /*
+   * The rules first, because they are the narrowest thing a caller holds.
+   *
+   * A bounded caller's call is refused here when the tool names no path or
+   * names one outside its folders, and the refusal is a failed call rather
+   * than a failed request, as the question below is.
+   */
+  const ruled = heldToRules(serving, found, input);
+  if (ruled.refused !== undefined) {
+    if (ruled.line !== undefined) serving.onDecision?.(ruled.line);
+    return result(said.id, { content: [{ type: 'text', text: ruled.refused }], isError: true });
+  }
+  /*
    * The backend's question, before either branch runs anything.
    *
    * A refusal is a failed call rather than a failed request, like a tool that
    * throws: the model is the one that made the call, so the sentence belongs in
    * the content it reads.
    */
-  if (serving.mayRun !== undefined && !(await serving.mayRun(found, input, params._meta as Record<string, unknown> | undefined))) {
+  if (serving.mayRun !== undefined && !(await serving.mayRun(found, input, params._meta as Record<string, unknown> | undefined, ruled.resources))) {
     return result(said.id, {
       content: [{ type: 'text', text: `${String(params.name)} was declined by a person` }],
       isError: true,
     });
   }
+  // Written only once the call will run: a person declining after the rules
+  // allowed it is a different decision, recorded where it is made.
+  if (ruled.allow !== undefined) serving.onDecision?.(ruled.allow);
   /*
    * A tool that throws is a failed call and not a failed request: the model is
    * the one that has to be told, so the sentence goes in the content with
@@ -792,7 +910,7 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
   const info = { name: options.name ?? 'ahpd', version: options.version ?? '0' };
 
   return {
-    open: (tools, runClient, toolsChanged, mayRun) => {
+    open: (tools, runClient, toolsChanged, mayRun, reach) => {
       const origin = options.origin();
       if (origin === undefined) return undefined;
       const path = `${TOOLS_PREFIX}/${crypto.randomUUID()}`;
@@ -803,9 +921,11 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         runClient,
         toolsChanged: toolsChanged ?? 'list',
         mayRun,
+        reach,
         streams: new Set(),
         timeoutMs: options.timeoutMs,
         onProblem: options.onProblem,
+        onDecision: options.onDecision,
       });
       return {
         url: `${origin.replace(/\/$/, '')}${path}`,

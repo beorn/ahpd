@@ -114,6 +114,16 @@ export interface Principal {
    */
   resourceRules?(grant: Grant): ResourceRuleAnswer;
   /**
+   * What their file actions reach, as one answer for every grant they hold.
+   *
+   * The union a caller asks for when it knows a call touches files but not
+   * which action it is - a tool whose own declaration names the paths and not
+   * the operation (#39713 slice 2). `unbounded` when any file grant they hold
+   * names no rule, and `broken` when one names a rule that does not resolve.
+   * Absent is the same as `unbounded`, for a principal built by hand.
+   */
+  fileReach?(): ResourceRuleAnswer;
+  /**
    * Whether they are still somebody this host knows.
    *
    * The directory re-reads its file on every question, and this is the promise

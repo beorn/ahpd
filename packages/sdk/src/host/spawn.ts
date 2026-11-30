@@ -1416,6 +1416,21 @@ export function createSpawn(ctx: HostContext): Spawn {
         ask?.runClient,
         ask?.toolsChanged,
         ask?.mayRun,
+        // The caller's own file rules, read afresh at each call: a tool that
+        // declares a path is held to them exactly as a `file:get` request is
+        // (#39713 slice 2).
+        () => {
+          const person = ctx.principalFor(kept.owner(idOf(uri)));
+          // Nobody this host met: unbounded only where nothing bounds anybody.
+          // With a users directory, a session nobody signed in for reaches no
+          // file at all rather than the whole disk.
+          if (person === undefined) {
+            return ctx.options.users === undefined
+              ? { kind: 'unbounded' }
+              : { kind: 'broken', problem: 'this session has no signed-in person whose rules could bound it' };
+          }
+          return person.fileReach?.() ?? { kind: 'unbounded' };
+        },
       );
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];
