@@ -625,9 +625,12 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
     // Ending a run STOPS what it started before this wrapper exits, so process-compose's next start can never be
     // born beside a live tree from the previous one (#39355). A survivor is said out loud, never left as a silence.
     const done = async (end: ExecEnd): Promise<void> => {
-      for (const signal of signals) process.off(signal, pass);
       if (watching !== undefined) clearInterval(watching);
+      // The handlers stay installed THROUGH the stop: the group signal reaches this wrapper as well, and a wrapper
+      // that had already removed them would end by the kernel's default action before it removed the token or said a
+      // survivor was left (#39545, measured: the token file survived a supervisor death until this moved).
       const receipt = await stopGroup();
+      for (const signal of signals) process.off(signal, pass);
       if (!receipt.stopped) {
         say(`ahpd secrets exec ${line.service}: the program's process group ${String(group)} still has running members after SIGKILL; the next start will mint a child beside them\n`);
       }
