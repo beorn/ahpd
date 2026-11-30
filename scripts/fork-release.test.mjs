@@ -25,7 +25,7 @@ test('hightea pins services, so the pack step must list it', () => {
   expect(PACKED).toContain('services')
 })
 
-test('the packed tarball carries the stamped version, and the checkout is left as it was', async () => {
+test('the packed tarball carries the stamped version and compiled entry, and restores the checkout manifest', async () => {
   const manifest = join(root, 'packages/services/package.json')
   const before = await readFile(manifest, 'utf8')
   const out = await mkdtemp(join(tmpdir(), 'ahpd-fork-release-test-'))
@@ -34,7 +34,11 @@ test('the packed tarball carries the stamped version, and the checkout is left a
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   const tarball = join(out, 'hallohuman-hightea-services-0.16.0-beorn.0badf00d.tgz')
-  expect(packedVersion(tarball)).toBe('0.16.0-beorn.0badf00d')
+  const packed = packedManifest(tarball)
+  expect(packed.version).toBe('0.16.0-beorn.0badf00d')
+  expect(packed.engines.node).toBe('>=22')
+  expect(packed.exports['.']).toEqual({ types: './dist/index.d.ts', default: './dist/index.js' })
+  expect(JSON.parse(before).exports['.'].development).toBe('./src/index.ts')
   expect(await readFile(manifest, 'utf8')).toBe(before)
 }, 120_000)
 
