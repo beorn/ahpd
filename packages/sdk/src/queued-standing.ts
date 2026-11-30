@@ -50,7 +50,7 @@ async function askStanding(connection: Connection, session: string, id: string):
   return { reason: 'hub-answer-invalid', detail: `Unexpected reply: ${String(JSON.stringify(raw)).slice(0, 256)}` };
 }
 
-/** A stalled hub leaves the message pending, including after the retry budget expires. */
+/** A stalled hub leaves the message pending. Undefined means admitted or superseded, so recheck current before handing off. */
 export async function checkPendingStanding(
   connection: Connection, session: string, id: string,
   current: () => boolean, report: (failure: StandingFailure) => void,

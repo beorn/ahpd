@@ -44,10 +44,19 @@ const standingMessages = {
   'hub-no-standing-capability': 'The hub does not support checking queued work. Upgrade the hub.',
 } satisfies Record<Exclude<StandingFailure, { detail: string }>['reason'], string>;
 
+const WAITING_FOR_STANDING = 'Waiting for the hub to confirm standing';
+
+interface StandingHold {
+  id: string;
+  sender: Sender;
+  timers: ReturnType<typeof setTimeout>[];
+}
+
 /** What the drain keeps of one chat. */
 interface Kept {
   /** A pending message whose admission has not completed. */
   checking?: symbol;
+  standingHold?: StandingHold;
   /** Who sent each pending message, by its id. */
   senders: Map<string, Sender>;
   /** The steering messages the chat's backend was handed and has not given back. */
@@ -73,6 +82,8 @@ export interface QueueDrain {
   pendingRemoved(chat: string, id: string, kind: 'queued' | 'steering'): void;
   /** The queue reordered by a client, said already. */
   queueReordered(chat: string): void;
+  /** Retry retained work on the same hub connection after it initializes. */
+  standingHubInitialized(connection: Connection): void;
   /** A message this host queues itself, said as the host's, sent by `by` where it names one. */
   enqueue(
     chat: string, id: string, text: string, from: MessageFrom | undefined,
@@ -115,6 +126,38 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const state = ctx.stateOf(chat);
     return (state?.steeringMessage as Bag | undefined)?.id === id
       || (Array.isArray(state?.queuedMessages) && (state.queuedMessages as Bag[]).some((one) => one.id === id));
+  };
+
+  const clearStandingHold = (chat: string, kept: Kept, id?: string): void => {
+    const hold = kept.standingHold;
+    if (hold === undefined || (id !== undefined && id !== hold.id)) return;
+    for (const timer of hold.timers) clearTimeout(timer);
+    delete kept.standingHold;
+    if (ctx.stateOf(chat)?.activity === WAITING_FOR_STANDING) dispatch(chat, { type: 'chat/activityChanged' });
+  };
+
+  const drain = (chat: string): void => { handSteering(chat); tryConsume(chat); };
+
+  const holdStanding = (chat: string, kept: Kept, id: string, sender: Sender): void => {
+    const existing = kept.standingHold;
+    if (existing?.id === id && existing.sender === sender) {
+      if (ctx.stateOf(chat)?.activity !== WAITING_FOR_STANDING) {
+        dispatch(chat, { type: 'chat/activityChanged', activity: WAITING_FOR_STANDING });
+      }
+      return;
+    }
+    clearStandingHold(chat, kept);
+    const hold: StandingHold = { id, sender, timers: [] };
+    kept.standingHold = hold;
+    for (const delay of [30_000, 120_000]) {
+      const timer = setTimeout(() => {
+        if (chats.get(chat) !== kept || kept.standingHold !== hold || kept.senders.get(id) !== sender || !pending(chat, id)) return;
+        drain(chat);
+      }, delay);
+      timer.unref?.();
+      hold.timers.push(timer);
+    }
+    dispatch(chat, { type: 'chat/activityChanged', activity: WAITING_FOR_STANDING });
   };
 
   /**
@@ -183,6 +226,8 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     void checkPendingStanding(hub, owner.uri, id, current, (why) => { reportStanding(hub, chat, id, why); }).then((failure) => {
       const stillPending = current();
+      if (stillPending && failure !== undefined && 'detail' in failure && sender !== undefined) holdStanding(chat, held, id, sender);
+      else if (stillPending) clearStandingHold(chat, held, id);
       if (held.checking === reservation) delete held.checking;
       if (!stillPending) {
         handSteering(chat);
@@ -258,6 +303,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const project = (): boolean => {
       if (started) return true;
       const stillPending = current();
+      if (stillPending) clearStandingHold(chat, kept, id);
       release();
       if (stillPending) sayStart();
       else queueMicrotask(() => { handSteering(chat); tryConsume(chat); });
@@ -329,6 +375,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           return false;
         }
         const changed = !current();
+        if (!changed && failure !== undefined && sender !== undefined) holdStanding(chat, kept, id, sender);
         release();
         ctx.forgetSender(turnId);
         ctx.forgetKeys(turnId);
@@ -359,7 +406,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       const hooks = kept.hooks.get(id);
       kept.hooks.delete(id);
       hooks?.withdrawn?.();
-      if (!pending(chat, id)) kept.senders.delete(id);
+      if (!pending(chat, id)) {
+        kept.senders.delete(id);
+        clearStandingHold(chat, kept, id);
+      }
       // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L165-L173
       if (kind === 'steering' && kept.submitted.delete(id)) byChat.get(chat)?.chat.withdrawSteeringMessage?.(id);
       handSteering(chat);
@@ -368,6 +418,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     queueReordered: (chat) => {
       handSteering(chat);
       tryConsume(chat);
+    },
+    standingHubInitialized: (connection) => {
+      for (const [chat, kept] of chats) if (kept.standingHold?.sender.connection === connection) drain(chat);
     },
     enqueue: (chat, id, text, from, by, queued) => {
       const kept = keptOf(chat);
@@ -444,6 +497,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       if (origin === undefined && type === 'chat/pendingMessageSet' && action.kind === 'queued') tryConsume(chat);
     },
     forgetChatQueue: (chat) => {
+      for (const timer of chats.get(chat)?.standingHold?.timers ?? []) clearTimeout(timer);
       chats.delete(chat);
     },
   };

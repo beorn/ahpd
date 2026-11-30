@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createHost, ROOT } from '../src/host.js';
 import { canvasResource, chatUriFor } from '../src/host/channels.js';
 import { buildSubagentChatUri, chatUriFormatOf, subagentChatUri } from '../src/vscode/chatminting.js';
@@ -1042,6 +1042,41 @@ it('keeps a nested queued turn through a silent standing check and runs it when 
     await session.close();
   }
 });
+
+it('retries a held nested item on the scheduled re-drain after the hub exhausts the first budget', async () => {
+  const received: string[] = [];
+  const { agent } = scriptedAgent((runtime, turnId, text) => {
+    received.push(text);
+    runtime.emit('chat', { type: 'chat/turnComplete', turnId, duration: 0 });
+  });
+  const inner = innerHost(agent, {}, { silentHubChecks: 3 });
+  const { emit, seen } = recorder();
+  const session = nestedAgent(agent, { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 }).create(start(emit));
+  const realTimeout = globalThis.setTimeout;
+  let scheduled = 0;
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+    if (ms === 30_000) {
+      scheduled++;
+      expect((session.chatState() as Bag).queuedMessages?.map((message: Bag) => message.id)).toEqual(['held']);
+      expect(received).toEqual([]);
+      return realTimeout(callback, 10, ...args);
+    }
+    return realTimeout(callback, ms, ...args);
+  });
+  try {
+    session.relay?.('chat', { type: 'chat/pendingMessageSet', kind: 'queued', id: 'held', message: { text: 'held' } }, undefined,
+      { id: 'member', roles: [], can: () => true, standing: () => true });
+    const activities = () => seen.filter(({ action }) => action.type === 'chat/activityChanged').map(({ action }) => action.activity);
+    await until(() => received.length > 0 && activities().includes(undefined), 2_000);
+    expect(scheduled).toBe(1);
+    expect(inner.checks).toHaveLength(4);
+    expect(received).toEqual(['held']);
+    expect(activities()).toEqual(['Waiting for the hub to confirm standing', undefined]);
+  } finally {
+    timers.mockRestore();
+    await session.close();
+  }
+}, 12_000);
 
 it('refuses revoked steering at the nested backend and lets the active turn finish', async () => {
   const steering: string[] = [];

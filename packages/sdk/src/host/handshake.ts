@@ -470,6 +470,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
       // between two of its subscribes.
       ctx.reconcile();
       log(`${connection.clientId} connected, speaking ${agreed}`);
+      if (standingCheck) queueMicrotask(() => { ctx.standingHubInitialized(connection); });
       return {
         protocolVersion: agreed,
         serverSeq: ctx.serverSeq,
