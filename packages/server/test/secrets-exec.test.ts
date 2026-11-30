@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_USAGE, readExecLine, secretsExec, signalProgramMembers, stopProgramGroup, withResidentIdentity } from '../src/commands/secrets.js';
+import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_SUPERVISOR_GONE, EXIT_USAGE, readExecLine, secretsExec, signalProgramMembers, stopProgramGroup, withResidentIdentity } from '../src/commands/secrets.js';
 
 /*
  * #38277 slice 2: the secrets wrapper process-compose starts a program
@@ -540,6 +540,51 @@ it('stops the work a crashed program left behind before it answers, so no orphan
   expect(groupRunning(tree.pgrp)).toEqual([]);
   // The token this start minted was inherited by that tree; nothing live may still carry it.
   expect(holdersOf(tokenFile)).toEqual([]);
+});
+
+it('stops the program when the supervisor that started it is gone, so nothing runs untracked', async () => {
+  writeFileSync(join(dir, 'tree.cjs'), TREE);
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  // A supervisor that goes away is one whose pid is no longer this start's parent: the kernel reparents the wrapper.
+  let supervisor = 4321;
+  const start = treeStart({
+    stopGraceMs: 500,
+    watchMs: 25,
+    supervisor: () => supervisor,
+    mintChild: async () => ({ actor: 'hightea', kind: 'service' as const, tokenFile }),
+  });
+  const running = secretsExec(['hightea', '--child', 'hightea', '--', `node ${join(dir, 'tree.cjs')} ${join(dir, 'tree.json')}`], start.options);
+  await waitFor(() => existsSync(join(dir, 'tree.json')));
+  const tree = JSON.parse(readFileSync(join(dir, 'tree.json'), 'utf8')) as TreePids;
+  expect(groupRunning(tree.pgrp)).toContain(tree.grand);
+  // A read that fails is never "gone": the program keeps running, the wrapper says it once, and it keeps watching.
+  let settled = false;
+  void running.then(() => { settled = true; });
+  supervisor = undefined as unknown as number;
+  await new Promise((done) => { setTimeout(done, 100); });
+  expect(settled).toBe(false);
+  expect(groupRunning(tree.pgrp)).toContain(tree.grand);
+  expect(said.join('')).toContain('cannot be read');
+  supervisor = 777;
+  expect(await running).toEqual({ code: EXIT_SUPERVISOR_GONE });
+  // The whole tree, not just the shell, and the identity that start minted is gone with it.
+  await waitFor(() => groupRunning(tree.pgrp).length === 0);
+  expect(groupRunning(tree.pgrp)).toEqual([]);
+  expect(said.join('')).toContain('supervisor 4321 is gone');
+  expect(existsSync(tokenFile)).toBe(false);
+});
+
+it('says at the start when a pc-managed program cannot be watched, and runs it anyway', async () => {
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  const end = await secretsExec(['hightea', '--child', 'hightea', '--', `node -e "require('node:fs').writeFileSync('${join(dir, 'unwatched')}', 'ran')"`], options({
+    supervisor: () => undefined,
+    mintChild: async () => ({ actor: 'hightea', kind: 'service' as const, tokenFile }),
+  }));
+  expect(end).toEqual({ code: 0 });
+  expect(existsSync(join(dir, 'unwatched'))).toBe(true);
+  expect(said.join('')).toContain('its exit is not watched');
 });
 
 it('refuses a --child start from a wrapper that leads no process group, rather than leave a restart unable to stop it', async () => {
