@@ -269,16 +269,6 @@ export const ACTION_NEEDS: Record<string, Grant> = {
 };
 
 /**
- * The methods no capability covers, and why each.
- *
- * `initialize`, `reconnect` and `ping` are the handshake: a client that cannot
- * reach them cannot be told where to sign in, so gating them is a door with the
- * key on the inside. `authenticate` is how a person signs in, and gating it
- * would be a loop with no way out. `subscribe` is classified by its channel in
- * `capabilityFor` rather than by name, and is listed here only so the staleness
- * test sees it accounted for.
- */
-/**
  * Where each gated method names the resource it touches (#39713, ADR-0037).
  *
  * A rule bounds a *path*, and a method that names its target under a key this
@@ -302,6 +292,16 @@ export const TARGETS: Record<string, readonly string[]> = {
   resourceRequest: ['uri'],
 };
 
+/**
+ * The methods no capability covers, and why each.
+ *
+ * `initialize`, `reconnect` and `ping` are the handshake: a client that cannot
+ * reach them cannot be told where to sign in, so gating them is a door with the
+ * key on the inside. `authenticate` is how a person signs in, and gating it
+ * would be a loop with no way out. `subscribe` is classified by its channel in
+ * `capabilityFor` rather than by name, and is listed here only so the staleness
+ * test sees it accounted for.
+ */
 export const UNGATED = new Set([
   'initialize', 'reconnect', 'ping', 'authenticate', 'subscribe',
   // A boolean about whether this machine has Docker and the CLI, which the
