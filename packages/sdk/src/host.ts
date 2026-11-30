@@ -1643,9 +1643,8 @@ export function createHost(options: HostOptions): Host {
   };
 
   /**
-   * Every wait of one client is over, because the client is back: a
-   * connection of it arrived or subscribed, as the reference host disposes
-   * all of a client's disconnect timeouts when it connects again.
+   * A returning connection settles its presence and tool-call grace. A steward's
+   * residency hold stays until that session is actually watched again.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1412-L1414
    */
   const waitsOver = (clientId: string): void => {
@@ -1681,9 +1680,8 @@ export function createHost(options: HostOptions): Host {
    * that is active in a session or owns a call pending there.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1637-L1660
    *
-   * Nothing is kept for a client that holds neither there, which is every
-   * session a connection watched without ever announcing itself in it -
-   * `releaseActiveClientForSession` would take nothing out, so there is nothing to wait for.
+   * The authenticated steward can also keep a resident session it watched until
+   * its replacement establishes a watch or the same timer expires.
    *
    * A later close starts the wait again rather than leaving the first one
    * running: what is being measured is how long this client has been gone, and
