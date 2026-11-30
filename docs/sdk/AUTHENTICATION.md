@@ -21,7 +21,7 @@ How a client proves who it is. Two layers, and they are separate: the door decid
 | Where it is presented | `?tkn=` on the WebSocket URL, or a bearer header | the same, with the secret `ahpd user token` printed | the command, against the resource the host advertises |
 | What it answers | whether a socket may exist at all | that, and nothing else | who is on the other end, for a socket that arrived as nobody |
 | Identity | the host itself, when a directory is configured | the person it belongs to, unless the record or the host requires the issuer | the person the directory or the issuer resolves the token to |
-| How it is revoked | rotate the token, restart, everybody reconnects | `ahpd user rm`, and the next connection is refused; a minted token by `ahpd token rm` | `ahpd user rm`, and the next command is refused |
+| How it is revoked | rotate the token, restart, everybody reconnects | `ahpd user rm` closes the person's live connections and revokes their tokens; `ahpd token rm` revokes one minted token | `ahpd user rm` closes live connections authenticated as the removed user |
 | How many | one, shared | one full token per person, and up to `tokensPerPerson` minted ones | one per person |
 | Expiry | none | none, unless a minted token was given one | `expiresIn`, honoured |
 
