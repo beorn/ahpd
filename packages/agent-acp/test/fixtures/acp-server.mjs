@@ -2008,9 +2008,10 @@ const onLine = (line) => {
     return;
   }
   switch (message.method) {
-    case 'initialize':
-      if (process.argv.includes('--observe-pid-custody')) {
-        const prefix = process.env.HAB_ACP_PID_PREFIX;
+    case 'initialize': {
+      const prefix = process.env.HAB_ACP_PID_PREFIX;
+      if (process.argv.includes('--observe-pid-custody')
+        || (prefix !== undefined && process.argv.includes('--observe-pid-custody-if-configured'))) {
         if (prefix === undefined || LOG === undefined) throw new Error('pid custody fixture needs its prefix and log');
         appendFileSync(LOG, `${JSON.stringify({
           pid: process.pid, method: 'fixture/pid-at-initialize', at: Date.now(),
@@ -2060,6 +2061,7 @@ const onLine = (line) => {
         });
       }
       return;
+    }
 
     case 'authenticate':
       // The protocol's own `auth_required`, by the code the SDK's
