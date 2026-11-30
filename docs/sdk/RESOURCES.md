@@ -18,7 +18,7 @@ Terms, one line each:
 
 ## What `file:` serves
 
-The daemon grants access to the directories explicitly configured in `paths` or passed with `--path`. It resolves those directories at startup and refuses a missing directory. The implicit startup directory grants no file access. A window's folder dialog can browse the declared folders. Network startup requires a connection token or a nonempty users directory. Local development can explicitly select `--without-connection-token`.
+The daemon grants access to the directories explicitly configured in `paths` or passed with `--path`. It resolves those directories at startup and refuses a missing directory. Restart the daemon to apply changes to the file grants. The implicit startup directory grants no file access. A window's folder dialog can browse the declared folders. Network startup requires a connection token or a nonempty users directory. Local development can explicitly select `--without-connection-token`.
 
 SDK hosts can pass `fileResources({ roots })` with their own folder grants. An empty array denies every file operation. Omitting `roots` gives SDK hosts unrestricted filesystem access.
 
