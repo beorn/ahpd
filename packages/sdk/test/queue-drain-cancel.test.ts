@@ -81,6 +81,22 @@ it("a person's stop still starts nothing", async () => {
   expect(started).toHaveLength(0);
 });
 
+it('refuses unclassified queued work on an older nested hub connection', async () => {
+  const { state, drain, dispatched, started } = fixture();
+  const nested = { root: true, clientId: 'ahpd-nested-fixture' } as Connection;
+  drain.pendingSet('chat-1', 'q1', nested);
+
+  state.activeTurn = undefined;
+  drain.turnEnded('chat-1', { type: 'chat/turnComplete', turnId: 't1' });
+  await settle();
+
+  expect(started).toHaveLength(0);
+  expect(dispatched).toContainEqual(expect.objectContaining({
+    type: 'chat/error',
+    part: expect.objectContaining({ error: expect.objectContaining({ errorType: 'hub-no-standing-capability' }) }),
+  }));
+});
+
 it('refuses the revoked principal’s queued turn and drains the next message', async () => {
   const { state, drain, dispatched, started } = fixture();
   let standing = true;
