@@ -462,7 +462,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           openedBy(meant, connection.clientId, ownerFor(connection));
           // Recent in the residency, as a subscribe makes it.
           // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L11633-L11634
-          ctx.touch(meant);
+          ctx.touch(meant, connection);
         }
         catch { /* not subscribed, and the client will be told if it asks */ }
       }
@@ -845,7 +845,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         openedBy(meant, connection.clientId, ownerFor(connection));
         // Recent in the residency, as a subscribe makes it.
         // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L11633-L11634
-        ctx.touch(meant);
+        ctx.touch(meant, connection);
       }
       // Once every channel it came back for is watched, so none of them is
       // let go between two of its subscribes.

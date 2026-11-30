@@ -70,7 +70,7 @@ export interface Sleep {
    * residency's recency: when it starts, when a client subscribes to it and
    * when a turn starts in it.
    */
-  touch(channel: string): void;
+  touch(channel: string, connection?: Connection): void;
   /**
    * Let resident sessions go: each archived one, and then the least recent
    * while more are resident than `sessionResidencyLimit`.
@@ -250,6 +250,8 @@ export function createSleep(ctx: HostContext): Sleep {
     }
     const watcher = off ? undefined : watching(uri);
     if (watcher !== undefined) return `a client watches it: ${watcher}`;
+    const steward = off || stop ? undefined : ctx.residencyGrace(uri);
+    if (steward !== undefined) return `steward ${steward} can still reconnect`;
     return undefined;
   };
 
@@ -379,9 +381,10 @@ export function createSleep(ctx: HostContext): Sleep {
     return true;
   };
 
-  const touch = (channel: string): void => {
+  const touch = (channel: string, connection?: Connection): void => {
     const uri = residentOf(channel);
     if (uri === undefined || !residents().has(uri)) return;
+    if (connection !== undefined) ctx.rebindResidency(uri, connection);
     recency.delete(uri);
     recency.add(uri);
   };

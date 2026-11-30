@@ -832,7 +832,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       // The session it is of is the most recent, and one it opened may put
       // another past the residency limit.
       // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L11633-L11634
-      ctx.touch(meant);
+      ctx.touch(meant, connection);
       ctx.reconcile();
       // Nothing is awaited between the line above and this one, so
       // nothing can be dispatched in between: what the filter finds is

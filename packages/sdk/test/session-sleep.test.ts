@@ -19,7 +19,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import { createHost } from '../src/host.js';
 import { memorySessions } from '../src/sessions/sessions.js';
@@ -153,16 +153,17 @@ const clock = () => {
   };
 };
 
-type Options = Partial<Pick<HostOptions, 'sleepAfterMinutes' | 'sessionResidencyLimit' | 'terminals' | 'onEvent' | 'agentOffSessions'>> & {
+type Options = Partial<Pick<HostOptions, 'sleepAfterMinutes' | 'sessionResidencyLimit' | 'terminals' | 'onEvent' | 'agentOffSessions' | 'clientToolCallDisconnectTimeoutMs'>> & {
   /** Agents served beside `echo`. */
   also?: Agent[];
+  rootClientId?: string;
 };
 
 /** One host and one client watching the root. */
 async function serving(knobs: Knobs, options: Options = {}) {
   const dir = temp();
   const time = clock();
-  const { also = [], ...rest } = options;
+  const { also = [], rootClientId, ...rest } = options;
   const host = createHost({
     path: dir,
     agents: [wrapped(dir, knobs), ...also],
@@ -171,10 +172,10 @@ async function serving(knobs: Knobs, options: Options = {}) {
     timer: time.timer,
     ...rest,
   });
-  const client = host.accept(peer());
+  const client = host.accept(peer(), undefined, rootClientId !== undefined);
   await client.handle({
     method: 'initialize',
-    params: { clientId: 'window', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] },
+    params: { clientId: rootClientId ?? 'window', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] },
   });
 
   /** A session on `provider` with one finished turn, and the channels it is read on. */
@@ -363,6 +364,57 @@ it('keeps a session awake while a client is subscribed to it', async () => {
   await settle();
   expect(awake()).toBe(1);
   expect(knobs.closes).toEqual([]);
+});
+
+it('keeps idle seats through the steward reconnect grace, then releases an expired watch', async () => {
+  const knobs: Knobs = { closes: [], closed: [] };
+  const events: string[] = [];
+  const clientId = 'hab-ahp-steward-4eac2660-2453-479e-afa4-ad8774191e22';
+  const grace = 30_000;
+  const { host, client, open, time, awake } = await serving(knobs, {
+    rootClientId: clientId, sessionResidencyLimit: 1, clientToolCallDisconnectTimeoutMs: grace,
+    onEvent: (line) => events.push(line),
+  });
+  const one = await open('one');
+  const two = await open('two');
+  expect(awake()).toBe(2);
+
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  try {
+    client.close();
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(knobs.closes).toEqual([]);
+
+    const stranger = host.accept(peer());
+    const hello = { clientId, protocolVersions: ['0.9.0'] };
+    await stranger.handle({ method: 'initialize', params: hello });
+    await stranger.handle({ method: 'subscribe', params: { channel: one.chatUri } });
+    await stranger.handle({ method: 'unsubscribe', params: { channel: one.chatUri } });
+    stranger.close();
+    expect(knobs.closes).toEqual([]);
+
+    const replacement = host.accept(peer(), undefined, true);
+    await replacement.handle({ method: 'initialize', params: hello });
+    for (const channel of [one.chatUri, two.chatUri]) {
+      await replacement.handle({ method: 'subscribe', params: { channel } });
+    }
+    await vi.advanceTimersByTimeAsync(grace);
+    expect(knobs.starts).toBe(2);
+    expect(knobs.closes).toEqual([]);
+    expect(events.some((line) => line.includes('released its residency watch'))).toBe(false);
+
+    replacement.close();
+    await vi.advanceTimersByTimeAsync(grace - 1);
+    expect(knobs.closes).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(knobs.closed).toEqual(['one']);
+    expect(events).toContain(`steward ${clientId} released its residency watch for ${one.channel} after ${grace} ms disconnected`);
+    time.pass(31);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(knobs.closed).toEqual(['one', 'two']);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('keeps the state of a session asleep while it is resident, and replays a client back from a drop', async () => {
