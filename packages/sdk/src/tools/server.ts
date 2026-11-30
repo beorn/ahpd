@@ -24,6 +24,7 @@
  */
 
 import { timingSafeEqual } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { INVALID_PARAMS } from '../rpc.js';
 import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '../access/resourcerules.js';
 import { toMcpContent } from './mcpcontent.js';
@@ -684,11 +685,19 @@ const within = async (running: Promise<string> | string, ms: number): Promise<st
  *
  * A tool names the input properties that hold a path, and the host resolves
  * each through the disk and holds it to the caller's file rules exactly as a
- * `file:get` request is held. A bounded caller's call to a tool that names none
- * is refused rather than guessed at - reading a path out of an argument nobody
- * declared is the string-prefix mistake the first slice removed - and so is a
- * declared property that is missing, is not a string, or names something that
- * is not a file.
+ * `file:get` request is held. Three answers are the tool's to give, and the
+ * difference between two of them is the whole contract:
+ *
+ * - no `resourceInputs` at all is undeclared, and a bounded caller is refused
+ *   rather than guessed at - reading a path out of an argument nobody declared
+ *   is the string-prefix mistake the first slice removed;
+ * - `resourceInputs: []` is the host's declaration that the tool touches no
+ *   file, and the call is allowed with no resource named;
+ * - a client's tool (`owner` set) cannot be declared by this host and is
+ *   refused whatever it carries.
+ *
+ * A declared property that is missing, is not a string, is relative, names a
+ * non-file scheme, or resolves outside the caller's folders is refused by name.
  */
 const heldToRules = (
   serving: ToolsServing,
@@ -706,14 +715,28 @@ const heldToRules = (
     };
   }
   const rules = reach.selectors.map(selectorText).join(' ');
+  /*
+   * A client's tool is refused whatever it says: the host did not write it and
+   * cannot declare what it touches, so there is nothing to hold to a rule. An
+   * empty list is the opposite - the host's own declaration that the tool
+   * touches no file - and is allowed as such, recorded with no resource.
+   */
+  if (found.owner !== undefined) {
+    return {
+      refused: `${name} is refused: it is a client's tool, and a bounded role reaches only the tools this host declares`,
+      line: `access deny tool=${name} resource=- rule=${rules} reason=client-tool`,
+      resources: [],
+    };
+  }
   const declared = found.resourceInputs;
-  if (declared === undefined || declared.length === 0) {
+  if (declared === undefined) {
     return {
       refused: `${name} is refused: cannot find the resource ${name} touches, so a bounded role is refused`,
       line: `access deny tool=${name} resource=- rule=${rules} reason=no-declared-resource`,
       resources: [],
     };
   }
+  if (declared.length === 0) return { resources: [], allow: `access allow tool=${name} resource=- rule=${rules}` };
   const resources: string[] = [];
   for (const key of declared) {
     const said = input[key];
@@ -742,6 +765,16 @@ const heldToRules = (
       return {
         refused: `${name} is refused: ${path.problem}`,
         line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=not-a-path`,
+        resources: [],
+      };
+    }
+    // A tool resolves a relative path against its own session workspace, and
+    // this check would resolve it against the daemon's - two different files,
+    // one allowed and one opened. A bounded role must name the absolute path.
+    if (!isAbsolute(path.value)) {
+      return {
+        refused: `${name} is refused: ${key} is a relative path; a bounded role must name an absolute one`,
+        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=relative-path`,
         resources: [],
       };
     }

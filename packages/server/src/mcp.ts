@@ -20,7 +20,7 @@
  */
 
 import type { RequestHandler } from '@cofold/remote';
-import { answerTools, bearerChallenge, type BoundTool, type ToolCaller } from '@ahpd/sdk';
+import { answerTools, bearerChallenge, reachOfCaller, type BoundTool, type ToolCaller } from '@ahpd/sdk';
 import { guarded, isUnder, json } from './http.js';
 import { callerOf, type CallerOptions } from './proxy/caller.js';
 import type { Refusal } from './proxy/dialects.js';
@@ -103,7 +103,7 @@ export function mcpHandler(options: McpOptions): RequestHandler {
       // on the wire.
       reach: () => (called.caller.kind === 'root'
         ? { kind: 'unbounded' as const }
-        : called.caller.principal?.fileReach?.() ?? { kind: 'unbounded' as const }),
+        : reachOfCaller(called.caller.principal, options.caller.users !== undefined)),
     };
     if (called.caller.kind === 'root') {
       return answerTools(request, { tools: options.tools({ root: true }), toolsChanged: 'list', ...bound }, { name: 'ahpd', version: options.version });

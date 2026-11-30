@@ -10,7 +10,7 @@ import { parseResourceSelector, resolveSelector } from './resourcerules.js';
 import { covers, membership, scopeFor } from '../usage/scopes.js';
 import type { PolicyLimit } from '../types/policies.js';
 import type {
-  Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, RoleRules, TokenRecord, UserFile, UserRecord, Users,
+  DirectoryPrincipal, Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, RoleRules, TokenRecord, UserFile, UserRecord, Users,
 } from '../types/users.js';
 import { strings } from '../utils/values.js';
 
@@ -535,6 +535,22 @@ export interface FileUserOptions {
  */
 const hashOf = (token: string): string =>
   `sha256:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
+
+/**
+ * What a call reaches, from the person behind it, with the fail-closed answer.
+ *
+ * `unbounded` is a host with no users directory - nobody to bound, as every
+ * gate answers there. Everywhere else the answer is the person's own, and a
+ * person this host cannot name, or one whose principal does not answer, is
+ * refused rather than handed the disk: the rules exist so that silence is
+ * never a declaration (#39713 slice 2).
+ */
+export const reachOfCaller = (person: Principal | undefined, hasUsers: boolean): ResourceRuleAnswer => {
+  if (!hasUsers) return { kind: 'unbounded' };
+  if (person === undefined) return { kind: 'broken', problem: 'this host has a users directory, and nobody it can name owns this call' };
+  if (person.fileReach === undefined) return { kind: 'broken', problem: `user ${person.id} has no answer for what a file call reaches` };
+  return person.fileReach();
+};
 
 export function fileUsers(options: FileUserOptions): Users {
   const told = (message: string): void => { options.onProblem?.(message); };
@@ -1199,13 +1215,14 @@ export function fileUsers(options: FileUserOptions): Users {
    * is refused on the next command rather than the next connection, and a role
    * change is in force at the same point.
    */
+
   const principalOf = (
     record: UserRecord,
     fromIssuer: string[] = [],
     expiresAt?: number,
     minted?: TokenRecord,
     local = false,
-  ): Principal => {
+  ): DirectoryPrincipal => {
     // Said once, as the record is verified, so a role that nothing defines is
     // in the log even though every command resolves the roles again below -
     // and said only here, because a complaint per command is a log nobody

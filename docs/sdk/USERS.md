@@ -248,22 +248,39 @@ caller names). At call time the host resolves each of those through the disk and
 holds it to the caller's rules exactly as a `file:get` request is held, with the
 same refusal naming the rule and the folder.
 
-- A bounded role calling a tool that declares nothing is refused, and so is a
-  declared property that is absent, is not a string, or names a non-`file:` URI.
-  A path guessed out of an argument nobody declared is the string-prefix guess
-  these rules exist to remove, so the answer is a refusal, never a widening.
-- A tool's declaration is published with the tool and carried to the backend, so
-  an agent can read what a call will be held to before making it.
+The three answers a tool can give are different things:
+
+- no `resourceInputs` is **undeclared**, and a bounded role calling that tool is
+  refused. A path guessed out of an argument nobody declared is the string-prefix
+  guess these rules exist to remove, so the answer is a refusal, never a widening.
+- `resourceInputs: []` is the host declaring that the tool **touches no file**.
+  A bounded role may call it, and the allow is logged with no resource named.
+- a client's tool is refused whatever it carries: the host did not write it and
+  cannot declare what it touches, so there is nothing to hold to a rule.
+
+A declared property that is absent, is not a string, is **relative**, names a
+non-`file:` URI, or resolves outside the caller's folders is refused by name. A
+relative path is refused because a tool resolves it against its own session
+workspace while the host would resolve it against the daemon's: the two would be
+different files, one allowed and one opened. A bounded role must name the
+absolute path.
+
 - A refusal, and the allow of a call that runs, are written to the host log as
   one `access deny tool=…` or `access allow tool=…` line naming the tool, the
   resolved path and the rule.
 - An unbounded role - one whose grants name no rule - is unaffected: its calls
   pass as they always have.
 
+The check resolves the path before the tool opens it, so a symlink swapped
+between the check and the open is the same accepted window as a `file:*`
+request's - the rules hold the path that was resolved, not the inode that is
+read. It is a local actor's window, and closing it means handing the rules to the
+file operation itself rather than checking before it.
+
 Because this slice adds no declaration to the host's own tools, a role bounded
-by a rule is refused every one of them - including the ones that touch no file,
-such as `list_sessions`. That is the deliberate fail-closed side of the rule,
-and declaring `resourceInputs` on a tool is what opts it back in.
+by a rule is refused every one of them. That is the deliberate fail-closed side
+of the rule, and declaring `resourceInputs` on a tool - or `[]` where it touches
+no file - is what opts it back in.
 
 A `users:read` or `users:write` written before the split is read as `user:read`
 or `user:write` and nothing more, and the daemon says so once at start for each

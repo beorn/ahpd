@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { toolServers, type ToolsEndpoint, type ToolsServers } from '../src/tools/server.js';
 import { hostTools } from '../src/tools/index.js';
 import { selectorText } from '../src/access/resourcerules.js';
+import { reachOfCaller } from '../src/access/users.js';
 import type { BoundTool } from '../src/types/agent.js';
 import type { ResourceRuleAnswer } from '../src/types/users.js';
 
@@ -204,4 +205,63 @@ it('never allows one of this host\'s own tools to a bounded caller without a dec
     // naming nothing - and an allow only ever names what was declared.
     expect(written.filter((line) => line.startsWith('access allow tool=') && line.includes(` tool=${name} `))).toEqual([]);
   }
+});
+
+it('refuses a relative path even when it would resolve inside the folder from here', async () => {
+  const written: string[] = [];
+  const { servers, endpoint } = serving([tool('peek', true)], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const was = process.cwd();
+  process.chdir(open);
+  try {
+    const said = await call(servers, endpoint, 'peek', { path: 'inside.txt' });
+    expect(said.isError).toBe(true);
+    expect(said.text).toContain('path is a relative path; a bounded role must name an absolute one');
+    expect(written.at(-1)).toContain('reason=relative-path');
+  }
+  finally {
+    process.chdir(was);
+  }
+});
+
+it('allows a tool that declares it touches no file, and says so with no resource', async () => {
+  const written: string[] = [];
+  const quiet: BoundTool = {
+    definition: { name: 'count', description: 'counts', inputSchema: { type: 'object' as const, properties: {} } },
+    resourceInputs: [],
+    run: async () => 'counted',
+  };
+  const { servers, endpoint } = serving([quiet], { ...bounded(written), onDecision: (line) => written.push(line) });
+  expect(await call(servers, endpoint, 'count', {})).toEqual({ text: 'counted', isError: false });
+  expect(written).toEqual([`access allow tool=count resource=- rule=${RULES}`]);
+});
+
+it('refuses a client\'s tool whatever it declares, because only this host can declare', async () => {
+  const written: string[] = [];
+  const theirs: BoundTool = {
+    definition: { name: 'clipboard', description: 'a client tool', inputSchema: { type: 'object' as const, properties: {} } },
+    resourceInputs: [],
+    owner: 'editor',
+    run: async () => 'ran',
+  };
+  const { servers, endpoint } = serving([theirs], { ...bounded(written), onDecision: (line) => written.push(line) });
+  const said = await call(servers, endpoint, 'clipboard', {});
+  expect(said.isError).toBe(true);
+  expect(said.text).toContain('it is a client\'s tool');
+  expect(written).toEqual([`access deny tool=clipboard resource=- rule=${RULES} reason=client-tool`]);
+});
+
+it('answers broken, never unbounded, for a caller the users file cannot speak for', async () => {
+  const directory = { fileReach: () => ({ kind: 'unbounded' as const }) };
+  // No users directory: nobody to bound, as every gate answers.
+  expect(reachOfCaller(undefined, false)).toEqual({ kind: 'unbounded' });
+  expect(reachOfCaller({ id: 'ana', roles: [], can: () => true }, false)).toEqual({ kind: 'unbounded' });
+  // A users directory, and nobody this host can name.
+  expect(reachOfCaller(undefined, true).kind).toBe('broken');
+  // A users directory, and a principal that does not answer.
+  const mute = { id: 'bo', roles: [], can: () => true };
+  const said = reachOfCaller(mute, true);
+  expect(said.kind).toBe('broken');
+  expect('problem' in said && said.problem).toContain('user bo has no answer');
+  // The directory's own principal answers what it holds.
+  expect(reachOfCaller({ id: 'cy', roles: [], can: () => true, ...directory }, true)).toEqual({ kind: 'unbounded' });
 });

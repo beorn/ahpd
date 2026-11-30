@@ -530,6 +530,20 @@ export type ResourceRuleAnswer =
   | { readonly kind: 'broken'; readonly problem: string };
 
 /**
+ * A principal the users file answered: one that can always say what a file call
+ * reaches, whatever roles they hold (#39713 slice 2).
+ *
+ * `Principal` leaves `fileReach` optional for one a provider built by hand.
+ * A directory principal is one this file produced, and this file is where the
+ * rules live, so the answer is never "no idea": a caller that had to guess
+ * would guess unbounded, and this is the type that keeps the guess out.
+ */
+export interface DirectoryPrincipal extends Principal {
+  fileReach(): ResourceRuleAnswer;
+}
+
+
+/**
  * A role this install defines, and the whole of what it confers.
  *
  * A name and the grants, with no title: nothing anywhere shows one, and a
