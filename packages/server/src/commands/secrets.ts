@@ -82,6 +82,11 @@ export const EXIT_NO_VALUE = 78;
 export const EXIT_NO_SHELL = 127;
 /** Nothing was started because this wrapper leads no process group, so a restart could not stop what it starts. */
 export const EXIT_NO_PROGRAM_GROUP = 70;
+/**
+ * The supervisor that started this wrapper is gone, so the program it started was stopped before the answer
+ * (sysexits EX_TEMPFAIL). Nothing it started is left running (#39545).
+ */
+export const EXIT_SUPERVISOR_GONE = 75;
 
 const VARIABLE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 const CHILD_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/u;
@@ -178,6 +183,13 @@ export interface ExecOptions {
    * because an in-process test leads no group and must never stop the runner's.
    */
   readonly ownGroup?: () => { readonly pgid: number; readonly leads: boolean } | undefined;
+  /**
+   * The supervisor this start belongs to, re-read for the life of the run. Production reads `/proc/self/stat`; a test
+   * names its own, because an in-process test has a supervisor that never goes away.
+   */
+  readonly supervisor?: () => number | undefined;
+  /** How often the supervisor is re-read; {@link SUPERVISOR_WATCH_MS}. */
+  readonly watchMs?: number;
 }
 
 const FORWARDED: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP', 'SIGQUIT', 'SIGUSR1', 'SIGUSR2'];
@@ -195,6 +207,16 @@ const STOP_SIGNALS: readonly NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP', 
  * could not retire before it exits — the order a restart needs.
  */
 export const PROGRAM_STOP_GRACE_MS = 5_000;
+/**
+ * How often a pc-managed start re-reads the supervisor that started it (#39545).
+ *
+ * A row restart signals this wrapper, and the group stop answers it. A supervisor that is *killed* — a process-compose
+ * that exits or is torn down — sends nothing, so this wrapper would keep running untracked: its program holds the
+ * queue's runner ref, and the next start of the same row refuses with runner-conflict until a person kills it by pid.
+ * One `getppid` read a second is the cheap equivalent of a parent-death signal: the kernel reparents the wrapper when
+ * its supervisor dies, and that is the change this watches for.
+ */
+export const SUPERVISOR_WATCH_MS = 1_000;
 /** After SIGKILL, how long a member is given to leave before the stop reports it as a survivor. */
 const PROGRAM_STOP_SETTLE_MS = 1_000;
 const PROGRAM_STOP_POLL_MS = 25;
@@ -217,6 +239,22 @@ export function ownProgramGroup(): { readonly pgid: number; readonly leads: bool
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     const pgid = Number(fields[2]);
     return Number.isInteger(pgid) ? { pgid, leads: pgid === process.pid } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The supervisor that started this wrapper, read from `/proc`: the parent pid, which the kernel replaces the moment
+ * that parent is gone (#39545). `undefined` when `/proc` cannot answer, which is "cannot watch" and not a guess.
+ */
+export function supervisorPid(): number | undefined {
+  try {
+    const stat = readFileSync('/proc/self/stat', 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    // Fields after the command name are state, ppid, pgrp, ... — the parent is the first one after the state.
+    const ppid = Number(fields[1]);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : undefined;
   } catch {
     return undefined;
   }
@@ -543,6 +581,11 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
     }
   }
   const group = own?.pgid;
+  // A pc-managed start belongs to the process-compose that started it, and that supervisor going away sends this wrapper
+  // nothing at all: the kernel only reparents it. So the parent is re-read for the life of the run, and when it is no
+  // longer the one that started this start, the program is stopped and the answer says so (#39545).
+  const readSupervisor = options.supervisor ?? supervisorPid;
+  const startedUnder = line.child === undefined ? undefined : readSupervisor();
   return await new Promise<ExecEnd>((resolve) => {
     const child = spawn('/bin/sh', ['-c', line.command], {
       stdio: 'inherit',
@@ -579,10 +622,12 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
     };
     const signals = options.forward ?? FORWARDED;
     for (const signal of signals) process.on(signal, pass);
+    let watching: ReturnType<typeof setInterval> | undefined;
     // Ending a run STOPS what it started before this wrapper exits, so process-compose's next start can never be
     // born beside a live tree from the previous one (#39355). A survivor is said out loud, never left as a silence.
     const done = async (end: ExecEnd): Promise<void> => {
       for (const signal of signals) process.off(signal, pass);
+      if (watching !== undefined) clearInterval(watching);
       const receipt = await stopGroup();
       if (!receipt.stopped) {
         say(`ahpd secrets exec ${line.service}: the program's process group ${String(group)} still has running members after SIGKILL; the next start will mint a child beside them\n`);
@@ -590,6 +635,15 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
       discard();
       resolve(end);
     };
+    if (startedUnder !== undefined) {
+      watching = setInterval(() => {
+        if (readSupervisor() === startedUnder) return;
+        clearInterval(watching);
+        watching = undefined;
+        say(`ahpd secrets exec ${line.service}: supervisor ${String(startedUnder)} is gone, so the program it started is stopped; nothing it started is left running\n`);
+        void done({ code: EXIT_SUPERVISOR_GONE });
+      }, options.watchMs ?? SUPERVISOR_WATCH_MS);
+    }
     child.on('error', (error) => {
       say(`ahpd secrets exec ${line.service}: /bin/sh could not be started: ${error.message}\n`);
       void done({ code: EXIT_NO_SHELL });
