@@ -174,6 +174,10 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   clearBaselineDebt(clientId: string, channel: string): void;
   /** Every wait one client's closed connections began is over, because it is back. */
   waitsOver(clientId: string): void;
+  /** The disconnected steward still holding a resident session, or none. */
+  residencyGrace(uri: string): string | undefined;
+  /** Transfer the hold once the matching authenticated steward resumes its watch. */
+  rebindResidency(uri: string, connection: Connection): void;
   /**
    * The last locale each client sent, by client id.
    *
