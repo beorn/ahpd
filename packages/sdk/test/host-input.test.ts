@@ -7,11 +7,13 @@ import { checker } from '../../../tools/wire.mjs';
 import { fileSessions } from '../src/sessions/sessions.js';
 import { Status } from '../src/sessions/catalog.js';
 import {
-  resetSdk, actions, emit, sdk, sessionQueries, settle, running, peer, hello,
+  resetSdk, actions, emit, sdk, sessionQueries, settle, running, peer, hello, serving,
 } from './support/host.js';
 import type { Bag } from '../src/types/common.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
+import { directory, signIn } from './users-gate-helpers.js';
+import { WORK } from './support/work.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
 
@@ -53,6 +55,59 @@ describe('driving a turn', () => {
     });
     expect(await decision).toMatchObject({ behavior: 'allow' });
     expect(actions(p, uri).map((e) => e.action.type)).toContain('session/inputNeededRemoved');
+  });
+
+
+  /*
+   * A refusal is not this chat's turn end: a person's confirmation stays
+   * asked, the session keeps its InputNeeded status, and the end is said on
+   * the chat like the refusal itself - every subscriber sees it, so the
+   * client that applied the start can put it back (#558).
+   */
+  it('keeps a pending confirmation when another client\'s start is refused', async () => {
+    const host = serving(WORK, [], {
+      users: directory({ o: ['session:write', 'session:read', 'session:create', 'chat:create', 'chat:send'], g: ['session:read'] }),
+      terminalAutoApproveDefaults: 'none',
+    });
+    const p = peer();
+    const client = host.accept(p);
+    await client.handle(hello(['0.9.0'], { initialSubscriptions: ['ahp-root://'] }));
+    await signIn(client, 'o');
+    const uri = 'ahp-session:/live';
+    await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude' } });
+    const opened = await client.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { defaultChat: string } } };
+    const chatUri = opened.snapshot.state.defaultChat;
+    await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } } },
+    });
+    await settle();
+    void sdk.canUseTool?.('Bash', { command: 'ls' });
+    await settle();
+    const held = actions(p, uri);
+    expect(held.filter((e) => e.action.type === 'session/inputNeededSet')).toHaveLength(1);
+
+    // A guest that may read and may not speak: its start is refused on the
+    // chat the person's turn is still asking in.
+    const gp = peer();
+    const guest = host.accept(gp);
+    await guest.handle(hello(['0.9.0'], { clientId: 'probe-guest' }));
+    await signIn(guest, 'g');
+    await guest.handle({ method: 'subscribe', params: { channel: chatUri } });
+    guest.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 'g1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } } },
+    });
+    await settle();
+
+    const told = held.map((e) => e.action.type);
+    expect(told).toContain('session/inputNeededSet');
+    expect(told).not.toContain('session/inputNeededRemoved');
+    const state = await client.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { status: number } } };
+    expect(state.snapshot.state.status & ~Status.IsRead).toBe(24);
+    const guestSaid = gp.notes.filter((n) => n.method === 'action').map((n) => (n.params as Bag).action as Bag);
+    expect(guestSaid.filter((a) => a.type === 'chat/error' && a.turnId === 'g1')).toHaveLength(1);
   });
 
   describe('an approval that can be kept', () => {

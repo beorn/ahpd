@@ -1355,6 +1355,21 @@ export function createHost(options: HostOptions): Host {
     deltas.flush();
     emit(channel, action, origin, requestAudience(channel, action, origin), { reason, by: peer });
     peer.notify('action', { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason });
+    /*
+     * The refusal was said; the turn it started is ended, so no client keeps a
+     * turn that never finishes: a refused start is broadcast as the start it
+     * was, with `rejectionReason` beside it, and nothing else ends it (#558).
+     * Ended on the chat the start named, in the refusal's own words.
+     */
+    if (action.type === 'chat/turnStarted') {
+      const chat = spaceOf(channel) === 'chat' ? channel : (sessions.get(channel)?.defaultChat ?? channel);
+      emit(chat, {
+        type: 'chat/error',
+        turnId: String(action.turnId ?? ''),
+        duration: 0,
+        part: { kind: 'error', error: { errorType: 'rejected', message: reason } },
+      }, undefined);
+    }
   };
   /**
    * Let a watch's watchers go once nobody has listened to them for VS Code's
