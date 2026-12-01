@@ -19,21 +19,24 @@
  * record carries the three answers, so nothing can disagree with the line.
  */
 import type { Principal } from '../types/users.js';
+import { bag } from '../utils/values.js';
 import { spellValue } from './auditline.js';
 
 /** What kind of thing a decision is about. */
 export type ActorKind = 'person' | 'agent-instance' | 'plugin';
 
 /**
- * The verifiers ahpd can name today, as a closed union.
+ * The verifiers ahpd can name, as a closed union.
  *
  * `ahpd-auth` is a credential this host issued or holds; `plugin-binding` is a
- * plugin principal this host bound at load. Both are this host checking its own
- * records. A cross-system verifier - Hightea's member-ask key, hab's identity
- * JWT - is deliberately NOT here: adding one is a type change and a review, not
- * a new string a call site can invent (@cto 96ce1d46).
+ * plugin principal this host bound at load; `member-ask-key` is the Hightea
+ * ask check that plugin runs, which this host reads off the turn's dispatch and
+ * believes only from that plugin's own connection (@cto 719c511b). The first
+ * two are this host checking its own records; the third is a bound plugin's
+ * check, and a verifier not on this list is a type change and a review, never a
+ * new string a call site can invent (@cto 96ce1d46).
  */
-export type ProvenBy = 'ahpd-auth' | 'plugin-binding';
+export type ProvenBy = 'ahpd-auth' | 'plugin-binding' | 'member-ask-key';
 
 /** How one id came to be known, and by whom. */
 export type Provenance =
@@ -154,6 +157,71 @@ export const habFields = (record: ActorRecord): Readonly<Record<string, string>>
   'hab-gen': record.habInstance?.gen === undefined ? 'absent' : String(record.habInstance.gen),
   'hab-proof': proofText(record.provenance.habInstance),
 });
+
+/**
+ * Where a turn's dispatch says whose ask it answers, and who may say it.
+ *
+ * Hightea's pipe verifies every triggering ask's signature before it starts a
+ * turn and writes the one it answered in `action._meta['hh/asker']` on the
+ * `chat/turnStarted` it dispatches (`packages/ahp-host/src/pipe.ts`). This host
+ * cannot repeat that check - the key is Hightea's - so the value is proof only
+ * from that plugin's own connection, bound at load: `proven:member-ask-key:<keyId>`.
+ * From any other connection it is what a caller asserted, `claimed:meta`, and
+ * it decides nothing either way. A wake whose triggers name several askers has
+ * one honest answer - absent - because picking one would be the overstatement
+ * this record exists to stop (@cto 719c511b).
+ */
+export const MEMBER_ASK_META_KEY = 'hh/asker';
+
+/** The plugin whose connection may speak `hh/asker`: the one that runs the check. */
+export const MEMBER_ASK_PLUGIN = 'hightea-host';
+
+/** What one dispatch said about a turn's asker: one member, or why there is none. */
+export interface AskerClaim {
+  readonly member?: Readonly<{ id: string; proof: Provenance }>;
+  /** Said on the line when a value was there and could not be used. */
+  readonly reason?: string;
+}
+
+/** One usable entry of `hh/asker`, either shape. */
+type AskerEntry = Readonly<{ memberId: string; askKeyId: string }>;
+
+const askerEntry = (value: unknown): AskerEntry | undefined => {
+  const row = bag(value);
+  return typeof row.memberId === 'string' && row.memberId !== ''
+    && typeof row.askKeyId === 'string' && row.askKeyId !== ''
+    ? { memberId: row.memberId, askKeyId: row.askKeyId }
+    : undefined;
+};
+
+/**
+ * What one dispatch's `_meta` says about the turn it starts.
+ *
+ * `hh/asker` is one `{memberId, askKeyId}` - the shape the pipe writes - and may
+ * be a `members` list instead, so this side checks the honesty rule rather than
+ * trusting the pipe to have applied it: exactly one distinct member and one key
+ * id, or nothing. `trusted` is whether the dispatching connection is the bound
+ * Hightea plugin; it decides the proof and never the shape, so a malformed
+ * value says why whether or not it came from a connection this host believes.
+ */
+export const askerOf = (meta: unknown, trusted: boolean): AskerClaim => {
+  const value = bag(meta)[MEMBER_ASK_META_KEY];
+  if (value === undefined) return {};
+  const listed = bag(value).members;
+  const entries = Array.isArray(listed) ? listed.map(askerEntry) : [askerEntry(value)];
+  if (entries.some((one) => one === undefined)) return { reason: 'malformed' };
+  const distinct = new Map<string, AskerEntry>();
+  for (const one of entries as AskerEntry[]) distinct.set(`${one.memberId}\n${one.askKeyId}`, one);
+  if (distinct.size > 1) return { reason: 'several' };
+  const only = distinct.values().next().value;
+  if (only === undefined) return { reason: 'malformed' };
+  return {
+    member: {
+      id: only.memberId,
+      proof: trusted ? provenBy('member-ask-key', only.askKeyId) : claimedBy('meta'),
+    },
+  };
+};
 
 /**
  * One turn, as `turn <id> session=… channel=… actor=… …`.

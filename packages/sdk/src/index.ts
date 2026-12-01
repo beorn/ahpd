@@ -139,8 +139,8 @@ export { parseResourceSelector, resolveSelector, resolveTarget, selectorCovers, 
 export type { ResourceSelector, ResourceSelectorRead } from './access/resourcerules.js';
 export { formatAccessLine, parseAccessLine, spellValue } from './access/auditline.js';
 export type { AccessDecision, AccessLineRead, AccessRecord } from './access/auditline.js';
-export { absent, actorFields, actorOf, claimedBy, formatTurnLine, habFields, habInstanceOf, kindOf, proofText, provenBy, weakest } from './access/actor.js';
-export type { ActorKind, ActorRecord, HabInstance, Provenance } from './access/actor.js';
+export { MEMBER_ASK_META_KEY, MEMBER_ASK_PLUGIN, absent, actorFields, actorOf, askerOf, claimedBy, formatTurnLine, habFields, habInstanceOf, kindOf, proofText, provenBy, weakest } from './access/actor.js';
+export type { ActorKind, ActorRecord, AskerClaim, HabInstance, ProvenBy, Provenance } from './access/actor.js';
 export { fileNodes, JOIN_PATH, liveNodes, nodesFileOf } from './nodes.js';
 export type { FileNodeOptions, LiveNodes, LiveOptions, NodeFile, NodeRecord, Nodes } from './nodes.js';
 export { tokenMethods } from './access/tokens.js';
