@@ -151,6 +151,7 @@ async function talking(options: {
   rules?: Record<string, boolean>;
   toolRequestBoundMs?: number;
   toolRequestBounds?: Record<string, number>;
+  toolCallSilenceMs?: number;
 } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-ports-'));
   made.push(path);
@@ -162,6 +163,7 @@ async function talking(options: {
       command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, provider: 'acp',
       ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
       ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
+      ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
     })],
     // Somebody for this window to be, without whom its session has no owner and
     // so no folder it can be told is trusted.
@@ -731,6 +733,44 @@ it('takes a form question off the chat when its tool-request bound expires', asy
   expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/inputCompleted').map((e) => e.action))
     .toEqual([{ type: 'chat/inputCompleted', requestId: 'call-elicit:elicitation', response: 'cancel' }]);
   await until(() => types(p, uri).includes('session/inputNeededRemoved'));
+});
+
+it('waits for a host terminal that outlives the ACP tool silence bound', async () => {
+  const { client, peer: p, chatUri } = await talking({ toolCallSilenceMs: 300 });
+  begin(client, chatUri, 't1', 'sleepy');
+  await endedTurn(p, chatUri, 1);
+  expect(prose(p, chatUri)).toContain('sleepy=done|exit=0');
+  expect(types(p, chatUri)).toContain('chat/turnComplete');
+});
+
+it('lets a streaming turn run with the default limit until a person stops it', { timeout: 15_000 }, async () => {
+  const { client, peer: p, chatUri, log } = await talking();
+  begin(client, chatUri, 't1', 'chatty');
+  await until(() => (prose(p, chatUri).match(/still here/g) ?? []).length >= 2);
+  expect(types(p, chatUri)).not.toContain('chat/turnComplete');
+  client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, action: { type: 'chat/turnCancelled', turnId: 't1', duration: 0 } },
+  });
+  await until(() => readFileSync(log, 'utf8').includes('"method":"session/cancel"'));
+  await until(() => types(p, chatUri).includes('chat/turnCancelled'));
+});
+
+it('answers a withdrawn permission and keeps its skipped reason in a fresh snapshot', async () => {
+  const { client, peer: p, uri, chatUri, log } = await talking();
+  begin(client, chatUri, 't1', 'owedwithdraw');
+  await until(() => types(p, uri).includes('session/inputNeededSet'));
+  writeFileSync(`${log}.go`, '');
+  await endedTurn(p, chatUri, 1);
+
+  expect(prose(p, chatUri)).toContain('owed=cancelled');
+  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/toolCallConfirmed').map((e) => e.action))
+    .toEqual([{ type: 'chat/toolCallConfirmed', turnId: 't1', toolCallId: 'call-owed', approved: false, reason: 'skipped' }]);
+  expect(types(p, uri)).toContain('session/inputNeededRemoved');
+  const late = openedFrom(await client.handle({ method: 'subscribe', params: { channel: chatUri } }));
+  expect(callsIn(late.state)).toContainEqual(expect.objectContaining({
+    toolCallId: 'call-owed', status: 'cancelled', reason: 'skipped',
+  }));
 });
 
 /*

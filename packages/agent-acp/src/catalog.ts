@@ -189,14 +189,15 @@ const FIND_FRESH = 2_000;
 /** The rows a find is reading, and the ones it read last. */
 interface Finds {
   /** The listing in flight, so a find asking now joins it rather than starting one. */
-  running: Promise<Listed[]> | undefined;
+  running: Promise<Listed[] | undefined> | undefined;
   /** When the rows landed, which is what the window above is dated by. */
   at: number;
-  rows: Listed[];
+  rows: Listed[] | undefined;
+  expiry?: NodeJS.Timeout;
 }
 
-/** The rows the last find of a provider read, by the options that read them. */
-const finds = new WeakMap<AcpOptions, Finds>();
+/** The rows a provider's finds read, scoped by record and by optional folder override. */
+const finds = new WeakMap<AcpOptions, Map<string | undefined, Finds>>();
 
 /** One row for a session this process watched, in the contract's spelling. */
 const listedOf = (session: WatchedSession): Listed => ({
@@ -512,6 +513,11 @@ async function deleteThrough(connection: AcpConnection, options: AcpOptions, pro
  * go, so the next find lists the server again.
  */
 const forgotten = (options: AcpOptions, provider: string, id: string): void => {
+  const records = finds.get(options);
+  if (records !== undefined) {
+    for (const held of records.values()) clearTimeout(held.expiry);
+    records.clear();
+  }
   finds.delete(options);
   watched.delete(keyOf(provider, id));
   placeOf.delete(keyOf(provider, id));
@@ -906,31 +912,48 @@ export const machineFor = (provider: string, id: string): SessionMachine | undef
 /**
  * The rows a find reads, shared with the finds asking at the same time.
  *
- * A find is the same listing `catalogueOf` does, and the only thing this adds
- * is that the asks of one client are not one listing each: a find asking while
- * one is out joins it, and a find asking inside `FIND_FRESH` of the last answer
- * is answered from it. A listing that fails answers a find from the watched
- * records, so a find never throws over a server that did not start, and that
- * answer is kept the same way a listing's rows are: the command behind it is
- * not spawned again for that window.
+ * A find joins an in-flight listing of the same scope. The settled rows
+ * answer later finds during the freshness window and are dropped when it ends.
  */
-const rowsForFind = (options: AcpOptions, provider: string): Promise<Listed[]> => {
-  const known = finds.get(options);
+const sharedFind = (
+  options: AcpOptions,
+  folder: string | undefined,
+  read: () => Promise<Listed[] | undefined>,
+): Promise<Listed[] | undefined> => {
+  const records = finds.get(options) ?? new Map<string | undefined, Finds>();
+  finds.set(options, records);
+  const known = records.get(folder);
+  const freshMs = options.findFreshMs ?? FIND_FRESH;
   if (known !== undefined) {
     if (known.running !== undefined) return known.running;
-    if (Date.now() - known.at < (options.findFreshMs ?? FIND_FRESH)) return Promise.resolve(known.rows);
+    if (performance.now() - known.at < freshMs) return Promise.resolve(known.rows);
+    clearTimeout(known.expiry);
   }
-  const held: Finds = { running: undefined, at: 0, rows: [] };
-  const where = locations.get(options);
-  const running = catalogueOf(options, provider, where?.machines, where?.host).catch(() => watchedRows(provider)).then((rows) => {
+  const held: Finds = { running: undefined, at: 0, rows: undefined };
+  const drop = (): void => {
+    if (records.get(folder) === held) records.delete(folder);
+  };
+  const expire = (): void => {
+    if (records.get(folder) !== held) return;
+    const remaining = freshMs - (performance.now() - held.at);
+    if (remaining > 0) {
+      // A timeout over Node's limit would fire after 1 ms.
+      held.expiry = setTimeout(expire, Math.min(Math.ceil(remaining), 2_147_483_647)).unref();
+    }
+    else drop();
+  };
+  const running = read().then((rows) => {
     held.rows = rows;
-    held.at = Date.now();
+    held.at = performance.now();
+    held.running = undefined;
+    expire();
     return rows;
+  }, (error: unknown) => {
+    drop();
+    throw error;
   });
   held.running = running;
-  finds.set(options, held);
-  const settle = (): void => { if (held.running === running) held.running = undefined; };
-  void running.then(settle, settle);
+  records.set(folder, held);
   return running;
 };
 
@@ -949,13 +972,21 @@ const rowsForFind = (options: AcpOptions, provider: string): Promise<Listed[]> =
  * process is watching would answer a title or a time the listing does not have,
  * and the host would tell every client that row changed for a session that did
  * not. A server that does not list at all is answered from the watched records
- * by `catalogueOf` itself, and a listing that failed by `rowsForFind`.
+ * by `catalogueOf` itself. If that listing fails, watched rows still answer
+ * the find and are shared for the same window.
  */
 export async function findListed(options: AcpOptions, provider: string, id: string, folder?: string): Promise<Listed | undefined> {
-  const row = (await rowsForFind(options, provider)).find((one) => one.id === id);
+  const rows = await sharedFind(options, undefined, () => {
+    const where = locations.get(options);
+    return catalogueOf(options, provider, where?.machines, where?.host).catch(() => watchedRows(provider));
+  });
+  const row = rows?.find((one) => one.id === id);
   const own = listedFolder(options);
   if (row !== undefined || own === undefined || folder === undefined || !isAbsolute(folder) || folder === own) return row;
-  return (await listedIn(options, provider, folder))?.find((one) => one.id === id);
+  const due = hostRetry.get(options);
+  if (due !== undefined && Date.now() < due.retryAt) return undefined;
+  if (locations.get(options)?.host === false) return undefined;
+  return (await sharedFind(options, folder, () => listedIn(options, provider, folder)))?.find((one) => one.id === id);
 }
 
 /**
@@ -969,9 +1000,6 @@ export async function findListed(options: AcpOptions, provider: string, id: stri
  * a listing that fails throws, and the host keeps the record without a row.
  */
 const listedIn = async (options: AcpOptions, provider: string, folder: string): Promise<Listed[] | undefined> => {
-  const due = hostRetry.get(options);
-  if (due !== undefined && Date.now() < due.retryAt) return undefined;
-  if (locations.get(options)?.host === false) return undefined;
   const held = listingFor(options);
   try {
     return await listedBy(options, provider, held.connection, undefined, folder);

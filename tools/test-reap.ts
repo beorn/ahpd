@@ -35,6 +35,13 @@ const COMMAND_MS = 60_000;
 const GONE_MS = 5_000;
 
 /**
+ * How long Windows is given to go after its trees are stopped: each pass of
+ * its stop loop starts PowerShell for a CIM listing, and a listing there can
+ * take seconds, so the passes need more than `GONE_MS`.
+ */
+const WINDOWS_GONE_MS = 15_000;
+
+/**
  * This process's environment without the run's name, for the commands the
  * cleanup runs itself: a `ps` or a `docker` carrying the name would be found
  * among the run's processes.
@@ -104,27 +111,43 @@ const onMac = (run: string): { carriers: Carrier[]; group: number } => {
   return { carriers, group };
 };
 
-/** A process on Windows: its pid, its parent's, and when it started, in file time. */
-interface Listed {
+/**
+ * A process on Windows: its pid, its parent's, when it started, in file time,
+ * its image and its command line.
+ */
+export interface Listed {
   pid: number;
   ppid: number;
   started: bigint;
+  name: string;
+  commandLine: string;
 }
 
 /**
- * On Windows: every process with its parent and its start, from CIM, but the
- * PowerShell that lists them, which is a child of this process while it runs.
+ * On Windows: every process with its parent, its start, its image and its
+ * command line, from CIM, but the PowerShell that lists them, which is a child
+ * of this process while it runs.
+ *
+ * One row per process, the fields separated by tabs, so a command line may
+ * hold spaces. A line break in a command line becomes a space, so a row stays
+ * one line.
  */
 const listedOnWindows = (): Listed[] => {
-  const script = "Get-CimInstance -ClassName Win32_Process | Where-Object { $_.CreationDate -and $_.ProcessId -ne $PID } | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.ToFileTimeUtc() }";
+  const script = `Get-CimInstance -ClassName Win32_Process | Where-Object { $_.CreationDate -and $_.ProcessId -ne $PID } | ForEach-Object { "{0}\`t{1}\`t{2}\`t{3}\`t{4}" -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.ToFileTimeUtc(), $_.Name, ($_.CommandLine -replace '\\r?\\n', ' ') }`;
   const listed = command('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
     '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64'),
   ]);
   if (listed.status !== 0) throw new Error(`powershell: ${failure(listed)}`);
   return listed.stdout.split(/\r?\n/u).flatMap((line) => {
-    const row = /^(\d+) (\d+) (\d+)$/u.exec(line.trim());
-    return row === null ? [] : [{ pid: Number(row[1]), ppid: Number(row[2]), started: BigInt(row[3] ?? '0') }];
+    const row = /^(\d+)\t(\d+)\t(\d+)\t([^\t]*)\t(.*)$/u.exec(line);
+    return row === null ? [] : [{
+      pid: Number(row[1]),
+      ppid: Number(row[2]),
+      started: BigInt(row[3] ?? '0'),
+      name: row[4] ?? '',
+      commandLine: row[5] ?? '',
+    }];
   });
 };
 
@@ -138,31 +161,49 @@ const listedOnWindows = (): Listed[] => {
  * the next process. A process whose parent has already exited names no live
  * parent, so it is not found.
  */
-const rootsOnWindows = (spare?: number): number[] => {
+const rootsOnWindows = (spare?: number): Listed[] => {
   const listed = listedOnWindows();
   const started = new Map(listed.map((one) => [one.pid, one.started]));
-  const childrenOf = (pid: number): number[] => listed
-    .filter((one) => one.ppid === pid && one.pid !== pid && one.started >= (started.get(pid) ?? 0n))
-    .map((one) => one.pid);
-  return spare === undefined ? childrenOf(process.pid) : childrenOf(spare).flatMap(childrenOf);
+  const childrenOf = (pid: number): Listed[] => listed
+    .filter((one) => one.ppid === pid && one.pid !== pid && one.started >= (started.get(pid) ?? 0n));
+  return spare === undefined ? childrenOf(process.pid) : childrenOf(spare).flatMap((one) => childrenOf(one.pid));
 };
 
-/** On Windows: stop each tree under this process with `taskkill /T`, until none is left or `GONE_MS` has passed. */
+/** The milliseconds since 1970 of a Windows file time, in 100 ns steps since 1601. */
+const since1970 = (started: bigint): number => Number(started / 10_000n) - 11_644_473_600_000;
+
+/** How long a listed process has run, in whole seconds. */
+const ranFor = (started: bigint): string =>
+  `${String(Math.max(0, Math.floor((Date.now() - since1970(started)) / 1_000)))} s`;
+
+/** A command line cut to 200 characters, counting a character as a code point. */
+const cutLine = (commandLine: string): string => Array.from(commandLine).slice(0, 200).join('');
+
+/**
+ * What is said about a process on Windows that was left running: its image,
+ * how long it has run, and its command line cut to 200 characters.
+ *
+ * It is a function of one listed row, so a test calls it on any platform.
+ */
+export const leftLine = (run: string, one: Listed, refused?: string): string =>
+  `test-reap: process ${String(one.pid)} (${one.name}, ran ${ranFor(one.started)}) of run ${run} was left running: ${refused ?? 'it did not stop'}; command line: ${cutLine(one.commandLine)}`;
+
+/** On Windows: stop each tree under this process with `taskkill /T`, until none is left or `WINDOWS_GONE_MS` has passed. */
 const stopTreeOnWindows = (run: string, { spare, say }: Required<Pick<ReapOptions, 'say'>> & ReapOptions): void => {
-  const end = Date.now() + GONE_MS;
+  const end = Date.now() + WINDOWS_GONE_MS;
   const refused = new Map<number, string>();
   for (;;) {
     const left = rootsOnWindows(spare);
     if (left.length === 0) return;
     if (Date.now() > end) {
-      for (const pid of left) say(`test-reap: process ${String(pid)} of run ${run} was left running: ${refused.get(pid) ?? 'it did not stop'}`);
+      for (const one of left) say(leftLine(run, one, refused.get(one.pid)));
       return;
     }
-    for (const pid of left) {
-      const ran = command('taskkill', ['/T', '/F', '/PID', String(pid)]);
-      if (ran.status !== 0 && alive(pid)) refused.set(pid, failure(ran));
+    for (const one of left) {
+      const ran = command('taskkill', ['/T', '/F', '/PID', String(one.pid)]);
+      if (ran.status !== 0 && alive(one.pid)) refused.set(one.pid, failure(ran));
     }
-    waitGone(left, end);
+    waitGone(left.map((one) => one.pid), end);
   }
 };
 

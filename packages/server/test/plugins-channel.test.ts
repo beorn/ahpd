@@ -1524,6 +1524,29 @@ it('answers the id alone when the plugin is already at the version that fits', a
   await close();
 });
 
+it('leaves the entry a served update finds, because it has nobody to ask', async () => {
+  // The served update names what the new version asks for, and writes none of
+  // it: a request has no terminal to answer, so the entry is as it was.
+  const { runner } = await installedDemo('1.1.0', { ahpd: { entry: './index.mjs', grants: ['probe:read', 'probe:run'] } });
+  const written = JSON.parse(readFileSync(config, 'utf8')) as { plugins: unknown[] };
+  writeFileSync(config, JSON.stringify({
+    ...written,
+    plugins: written.plugins.map((one) => (one === 'demo' ? { source: 'demo', grants: ['probe:read'] } : one)),
+  }));
+  const { host, users, close } = await live({
+    run: runner,
+    sdk: '0.14.1',
+    fetch: registryHolding({ demo: ['1.0.0 >=0.10', '1.1.0 >=0.14'] }),
+  });
+  const jo = await as(host, users, 'jo');
+
+  expect(await jo.call('x-ahpd/plugins/update', { id: 'demo' }))
+    .toMatchObject({ result: { id: 'demo', from: '1.0.0', to: '1.1.0' } });
+  expect((JSON.parse(readFileSync(config, 'utf8')) as { plugins: unknown[] }).plugins)
+    .toContainEqual({ source: 'demo', grants: ['probe:read'] });
+  await close();
+});
+
 it('refuses an update of a plugin nobody configured, or one named by its path', async () => {
   const { runner, calls } = fakeNpm({});
   const { host, users, close } = await live({ run: runner, fetch: registryHolding({}) });

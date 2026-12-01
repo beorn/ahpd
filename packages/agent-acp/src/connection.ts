@@ -163,9 +163,14 @@ export const TOOL_REQUEST_BOUND_MS = 15 * 60_000;
  */
 const windows = process.platform === 'win32';
 const children = new WeakMap<AcpConnection, ChildProcess>();
+const replyHolds = new WeakMap<AcpConnection, (step: string) => () => void>();
 
 /** Internal opening-owner access; not part of the package's connection API. */
 export const childProcessOf = (connection: AcpConnection): ChildProcess | undefined => children.get(connection);
+
+/** Include a client tool answered over MCP in this connection's host work. */
+export const holdClientTool = (connection: AcpConnection, name: string): (() => void) | undefined =>
+  replyHolds.get(connection)?.(`MCP client tool ${name}`);
 
 /**
  * End what a server left running on Windows, once it has exited.
@@ -472,6 +477,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     timer: NodeJS.Timeout | undefined;
     /** #38919: the last-resort clock, which is armed whenever this entry is owed and reset only by progress. */
     lastResort: NodeJS.Timeout | undefined;
+    /** A configured total turn limit stays armed even while the server is active. */
+    turnLimit: NodeJS.Timeout | undefined;
   }>();
   /*
    * #38786: the calls the server is waiting on this client to answer - a
@@ -525,6 +532,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       owed.delete(held);
       if (held.timer !== undefined) clearTimeout(held.timer);
       if (held.lastResort !== undefined) clearTimeout(held.lastResort);
+      if (held.turnLimit !== undefined) clearTimeout(held.turnLimit);
     }
   };
   /**
@@ -603,7 +611,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * client-owed request settling. When it fires the turn ends saying everything that was still open.
    */
   const armLastResort = (held: { step: string; lastResort: NodeJS.Timeout | undefined; fail: (why: Error) => void }): void => {
-    if (lastResortMs <= 0) return;
+    if (startAnswerMs <= 0 || lastResortMs <= 0) return;
     if (held.lastResort !== undefined) clearTimeout(held.lastResort);
     held.lastResort = setTimeout(() => {
       held.lastResort = undefined;
@@ -662,9 +670,12 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     if (open !== undefined) {
       if (namedLastResortOnly !== open) {
         namedLastResortOnly = open;
+        const limited = [...owed].some((held) => held.turnLimit !== undefined);
+        const clocks = limited ? 'the configured total turn limit stays armed' : 'only the last-resort clock runs';
+        const fallback = limited ? '' : `; the turn ends after ${lastResortMs} ms without progress`;
         options.log?.(
-          `${options.command}: only the last-resort clock runs during ${[...owed].map((held) => held.step).join(', ')}: ` +
-            `still open: ${openThings()}; the turn ends after ${lastResortMs} ms without progress`,
+          `${options.command}: ${clocks} during ${[...owed].map((held) => held.step).join(', ')}: ` +
+            `still open: ${openThings()}${fallback}`,
           'warn',
         );
       }
@@ -679,8 +690,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * a turn that has begun to answer and then thinks quietly is working, and is
    * given far longer than one that never started (#38786, @cto 8c171c70).
    */
-  const answered = <T>(step: string, call: Promise<T>, tail = '; nothing ran', afterOutput?: number): Promise<T> => {
-    if (startAnswerMs <= 0) return call;
+  const answered = <T>(step: string, call: Promise<T>, tail = '; nothing ran', afterOutput?: number, turnLimitMs = 0): Promise<T> => {
+    if (startAnswerMs <= 0 && turnLimitMs <= 0) return call;
     let fail!: (why: Error) => void;
     const silent = new Promise<never>((_resolve, no) => { fail = no; });
     const held = {
@@ -691,8 +702,23 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       fail,
       timer: undefined as NodeJS.Timeout | undefined,
       lastResort: undefined as NodeJS.Timeout | undefined,
+      turnLimit: undefined as NodeJS.Timeout | undefined,
     };
     owed.add(held);
+    if (turnLimitMs > 0) {
+      const started = performance.now();
+      const scheduleLimit = (): void => {
+        const elapsed = performance.now() - started;
+        if (elapsed >= turnLimitMs) {
+          fail(new Error(`${options.command}: the turn ran for ${Math.round(elapsed)} ms, past its limit of ${turnLimitMs} ms`));
+          return;
+        }
+        // Node clamps an out-of-range timeout to 1 ms. Schedule long limits in chunks.
+        held.turnLimit = setTimeout(scheduleLimit, Math.min(Math.ceil(turnLimitMs - elapsed), 2_147_483_647));
+        held.turnLimit.unref();
+      };
+      scheduleLimit();
+    }
     quiet();
     // #38919: armed the moment the call is owed, so a turn is never left with no clock at all.
     armLastResort(held);
@@ -700,6 +726,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       owed.delete(held);
       if (held.timer !== undefined) clearTimeout(held.timer);
       if (held.lastResort !== undefined) clearTimeout(held.lastResort);
+      if (held.turnLimit !== undefined) clearTimeout(held.turnLimit);
     });
   };
 
@@ -770,9 +797,21 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     running(context.params.update, context.params.sessionId);
     handlers.update(context.params.sessionId, context.params.update);
   });
-  /*
-   * A person's answer, or the protocol's refusal.
-   */
+  /** While the server is waiting for our answer, pause its silence clocks. */
+  const holdReply = (step: string): (() => void) => {
+    ours += 1;
+    oursSteps.set(step, (oursSteps.get(step) ?? 0) + 1);
+    quiet();
+    return () => {
+      ours -= 1;
+      const left = (oursSteps.get(step) ?? 1) - 1;
+      if (left > 0) oursSteps.set(step, left);
+      else oursSteps.delete(step);
+      quiet();
+      madeProgress();
+    };
+  };
+
   /**
    * One call the server asked of this client, during which its silence does not count (#38786).
    *
@@ -783,8 +822,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * holds the bound's error and nothing waits on the person, so a handler that put a question on the chat takes it off.
    */
   const waitingOnUs = <T>(step: string, answer: (gaveUp: AbortSignal) => T | Promise<T>): Promise<T> => {
-    ours += 1;
-    oursSteps.set(step, (oursSteps.get(step) ?? 0) + 1);
+    const release = holdReply(step);
     /*
      * #39045 (@cto 2026-11-27): this request carries its own bound, armed here - the spot that disarms the server's own
      * clocks - and cleared by its answer. A request nobody answers used to ride the sixty-minute last resort and take
@@ -822,17 +860,11 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       }, startAnswerMs));
     }
     for (const timer of timers) timer.unref();
-    quiet();
     const done = (): void => {
       for (const timer of timers) clearTimeout(timer);
-      ours -= 1;
-      const left = (oursSteps.get(step) ?? 1) - 1;
-      if (left > 0) oursSteps.set(step, left);
-      else oursSteps.delete(step);
-      quiet();
       // #38919: a request this client owed settling is progress for the always-armed clock, whether or not the turn went
       // back to the server's own silence - that answer may well have been the only thing it was waiting on.
-      madeProgress();
+      release();
     };
     // Called at once, as the handler was before: the order it says things in
     // against the server's own updates is part of what a client reads.
@@ -845,7 +877,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     return Promise.race([Promise.resolve(result), expired]).finally(done);
   };
   app.onRequest(methods.client.session.requestPermission, async (context): Promise<RequestPermissionResponse> => {
-    const answer = await waitingOnUs(methods.client.session.requestPermission, (gaveUp) => handlers.permission?.(context.params, gaveUp));
+    const answer = await waitingOnUs(methods.client.session.requestPermission, (gaveUp) =>
+      handlers.permission?.(context.params, AbortSignal.any([context.signal, gaveUp])));
     if (answer === undefined || answer === 'cancelled') return REFUSED;
     return { outcome: { outcome: 'selected', optionId: answer.optionId } };
   });
@@ -1001,7 +1034,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       });
     },
     authenticate: (request: AuthenticateRequest): Promise<AuthenticateResponse> =>
-      heard(() => connection.agent.request(methods.agent.authenticate, request)),
+      answered('authenticate', heard(() => connection.agent.request(methods.agent.authenticate, request)), ''),
     newSession: (request: NewSessionRequest): Promise<NewSessionResponse> =>
       answered('session/new', heard(() => connection.agent.request(methods.agent.session.new, request))),
     loadSession: (request: LoadSessionRequest): Promise<LoadSessionResponse> =>
@@ -1020,11 +1053,11 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     forkSession: (request: ForkSessionRequest): Promise<ForkSessionResponse> =>
       heard(() => connection.agent.request(methods.agent.session.fork, request)),
     listSessions: (request: ListSessionsRequest): Promise<ListSessionsResponse> =>
-      heard(() => connection.agent.request(methods.agent.session.list, request)),
+      answered('session/list', heard(() => connection.agent.request(methods.agent.session.list, request)), ''),
     setSessionMode: (request: SetSessionModeRequest): Promise<SetSessionModeResponse> =>
-      heard(() => connection.agent.request(methods.agent.session.setMode, request)),
+      answered('session/set_mode', heard(() => connection.agent.request(methods.agent.session.setMode, request)), ''),
     setSessionConfigOption: (request: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> =>
-      heard(() => connection.agent.request(methods.agent.session.setConfigOption, request)),
+      answered('session/set_config_option', heard(() => connection.agent.request(methods.agent.session.setConfigOption, request)), ''),
     /*
      * `session/set_model`, which the SDK's agent no longer names.
      *
@@ -1032,13 +1065,14 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
      * the connection is left with, and a server that takes it is a server from
      * before the config options - which is the only kind this is asked of.
      */
-    setModel: (request): Promise<unknown> => heard(() => connection.agent.request('session/set_model', request)),
+    setModel: (request): Promise<unknown> =>
+      answered('session/set_model', heard(() => connection.agent.request('session/set_model', request)), ''),
     // #38786: a prompt is owed its answer as the opening is, and a server gone quiet on one ends the turn by name.
     // A tool the server never said was over belongs to the turn that is ending, not to the next one.
     prompt: (sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse> => answered('session/prompt', heard(() => connection.agent.request(methods.agent.session.prompt, {
       sessionId,
       prompt,
-    })), '; the turn is ended', startAnswerMs * AFTER_OUTPUT_FACTOR).finally(() => { clearTools(); }),
+    })), '; the turn is ended', startAnswerMs * AFTER_OUTPUT_FACTOR, options.turnLimitMs).finally(() => { clearTools(); }),
     cancel: (sessionId: string): Promise<void> =>
       heard(() => connection.agent.notify(methods.agent.session.cancel, { sessionId })),
     closeSession: (sessionId: string): Promise<void> =>
@@ -1074,5 +1108,6 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     },
   };
   children.set(connected, child);
+  replyHolds.set(connected, holdReply);
   return connected;
 }

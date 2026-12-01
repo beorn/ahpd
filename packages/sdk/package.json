@@ -1,6 +1,6 @@
 {
   "name": "@ahpd/sdk",
-  "version": "0.16.0-rc.2",
+  "version": "0.16.0-rc.4",
   "type": "module",
   "os": ["linux", "darwin"],
   "description": "The library behind ahpd. Build your own host with the sessions, chats and clients ahpd serves.",

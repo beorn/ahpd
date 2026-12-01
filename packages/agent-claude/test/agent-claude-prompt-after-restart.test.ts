@@ -126,21 +126,19 @@ it('hands a prompt sent while a new CLI starts to that CLI', async () => {
   const { session } = await open();
   session.changeAgent({ uri: 'claude-internal:/agent/Plan' });
   session.sendMessage('t1', 'plan this');
-  await settle();
+  await vi.waitFor(() => { expect(sdk.queries).toHaveLength(2); }, { timeout: 10_000 });
   // The new CLI reads its input only now, as one does once its initialize is out.
   sdk.readLater();
-  await settle();
 
+  await vi.waitFor(() => { expect(sdk.queries[1]?.got).toEqual(['plan this']); }, { timeout: 10_000 });
   expect(sdk.queries).toHaveLength(2);
-  expect(sdk.queries[1]?.got).toEqual(['plan this']);
 });
 
 it('ends the reader of the CLI it replaced without handing it anything', async () => {
   const { session } = await open();
   session.changeAgent({ uri: 'claude-internal:/agent/Plan' });
   session.sendMessage('t1', 'plan this');
-  await settle();
 
-  expect(sdk.queries[0]?.done).toBe(true);
+  await vi.waitFor(() => { expect(sdk.queries[0]?.done).toBe(true); }, { timeout: 10_000 });
   expect(sdk.queries[0]?.dropped).toEqual([]);
 });

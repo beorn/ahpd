@@ -269,6 +269,16 @@ export interface Wake {
    */
   reach(session: string, chat: string): Promise<{ back: string; held: Answering } | undefined>;
   /**
+   * Whether `session` is a talk with a bot of this wake's, or a Back session
+   * an older daemon started, once the rows a restart left are read.
+   *
+   * The host raises a question and a turn's end for every session of the
+   * daemon, and the bot may read only its own: a session that is nobody's
+   * here is left alone before anything of it is read, as a read of it is
+   * refused.
+   */
+  ours(session: string): Promise<boolean>;
+  /**
    * Add an answer to the Front turn the chat reaches, opening one where none
    * waits. False for a chat that is under no Front.
    */
@@ -618,7 +628,13 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
     return made;
   };
 
+  const ours = async (session: string): Promise<boolean> => {
+    await filled;
+    return started.has(session);
+  };
+
   const reach = async (session: string, chat: string): Promise<{ back: string; held: Answering } | undefined> => {
+    if (!await ours(session)) return undefined;
     let at = chat;
     // A few steps, so a loop in the origins ends.
     for (let step = 0; step < 8; step += 1) {
@@ -654,6 +670,8 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
 
     reach,
 
+    ours,
+
     post: async (session, chat, text) => {
       const found = await reach(session, chat);
       if (found === undefined) return false;
@@ -667,6 +685,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
       // Only words to say: a turn that said nothing opens nothing, and a bot
       // whose option keeps a turn without a post silent says nothing either.
       if (failed === undefined && (text === '' || (absent !== 'post' && absent !== 'postNotice'))) return;
+      if (!await ours(session)) return;
       // The chat is a Back: its origin names a Front. A worker's turn is not.
       const parent = await seams.parentOf?.(session, chat);
       if (parent === undefined || await seams.front?.(session, parent) === undefined) return;

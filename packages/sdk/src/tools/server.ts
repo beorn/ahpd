@@ -159,6 +159,8 @@ export interface ProxyUpstream {
    * answers slowly by design.
    */
   answerBudgetMs?: number;
+  /** Wait for a replacement credential for the named call, with endpoint cancellation. */
+  hold?: (callId: string, refusal: UpstreamRefusal, signal: AbortSignal) => Promise<string | undefined>;
 }
 
 /** What a `ToolsServers` was built from. */
@@ -260,6 +262,23 @@ export const challengeFrom = (status: 401 | 403, challenge: string | null): Upst
     ...(scope === undefined ? {} : { scope }),
     ...(metadataUrl === undefined ? {} : { metadataUrl }),
   };
+};
+
+/** The call id a single tools/call request carries for its backend. */
+const callIdIn = (body: ArrayBuffer | undefined): string | undefined => {
+  if (body === undefined || body.byteLength === 0) return undefined;
+  let request: { method?: unknown; params?: unknown } | null;
+  try {
+    request = JSON.parse(DECODER.decode(body));
+  }
+  catch {
+    return undefined;
+  }
+  if (request?.method !== 'tools/call' || typeof request.params !== 'object' || request.params === null) return undefined;
+  const meta = (request.params as { _meta?: unknown })._meta;
+  if (typeof meta !== 'object' || meta === null) return undefined;
+  const callId = (meta as { callId?: unknown }).callId;
+  return typeof callId === 'string' && callId !== '' ? callId : undefined;
 };
 
 /**
@@ -376,6 +395,10 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     if (expiry !== undefined) clearTimeout(expiry);
     expiry = undefined;
   };
+  const done = (): void => {
+    hold();
+    proxied.inflight.delete(abort);
+  };
   /** The upstream's silence, in one sentence named for it (#39585). */
   const waited = (): string => {
     const name = proxied.name ?? new URL(proxied.url).host;
@@ -389,41 +412,56 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   arm();
   const signal = AbortSignal.any([abort.signal, budget.signal]);
   // The turn can end while the sender is still writing the body.
-  const token = proxied.tokenNow?.();
+  let token = proxied.tokenNow?.();
   const configured = Object.entries(proxied.headers ?? {}).find(([name]) => name.toLowerCase() === 'authorization')?.[1];
-  if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
-  else if (configured !== undefined) headers.set('authorization', configured);
   let answer: Response;
-  try {
-    answer = await fetch(proxied.url, {
-      method: request.method,
-      headers,
-      ...(sent === undefined ? {} : { body: sent }),
-      redirect: 'manual',
-      signal,
-    });
-  }
-  catch {
-    hold();
-    proxied.inflight.delete(abort);
-    if (!abort.signal.aborted && budget.signal.aborted) return silence();
-    return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
-  }
-  if (answer.status >= 300 && answer.status < 400) {
-    hold();
-    proxied.inflight.delete(abort);
-    await answer.body?.cancel();
-    return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
-  }
-  if (answer.status === 401 || answer.status === 403) {
-    const challenge = answer.headers.get('www-authenticate');
-    const scope = paramIn(challenge, 'scope');
-    const metadataUrl = paramIn(challenge, 'resource_metadata');
-    proxied.refused?.({
-      status: answer.status,
-      ...(scope === undefined ? {} : { scope }),
-      ...(metadataUrl === undefined ? {} : { metadataUrl }),
-    });
+  let retried = false;
+  for (;;) {
+    if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
+    else if (configured !== undefined) headers.set('authorization', configured);
+    try {
+      answer = await fetch(proxied.url, {
+        method: request.method,
+        headers,
+        ...(sent === undefined ? {} : { body: sent }),
+        redirect: 'manual',
+        signal,
+      });
+    }
+    catch {
+      done();
+      if (!abort.signal.aborted && budget.signal.aborted) return silence();
+      return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
+    }
+    if (answer.status >= 300 && answer.status < 400) {
+      done();
+      await answer.body?.cancel();
+      return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
+    }
+    if (answer.status !== 401 && answer.status !== 403) break;
+    const challenge = challengeFrom(answer.status, answer.headers.get('www-authenticate'));
+    proxied.refused?.(challenge);
+    const callId = !retried && answer.status === 401 && proxied.hold !== undefined ? callIdIn(sent) : undefined;
+    if (callId !== undefined && proxied.hold !== undefined) {
+      // The backend owns the sign-in wait. Restart the network budget when it ends.
+      hold();
+      let next: string | undefined;
+      try {
+        next = await proxied.hold(callId, challenge, abort.signal);
+      }
+      catch (error) {
+        answer.body?.cancel().catch(() => undefined);
+        done();
+        throw error;
+      }
+      arm();
+      if (next !== undefined && !abort.signal.aborted) {
+        await answer.body?.cancel();
+        token = next;
+        retried = true;
+        continue;
+      }
+    }
     /*
      * A refusal is not an answer to a call (#38864, @cto 2026-11-28): the agent is told, in the tool's own
      * result, that the server needs a sign-in, and the person is the one offered it - through the ACP
@@ -434,8 +472,7 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     // Read under the same bound: a refusal whose own body stalls is still a refusal, and
     // the status alone is enough to say what happened.
     const said = await answer.text().catch(() => '');
-    hold();
-    proxied.inflight.delete(abort);
+    done();
     const refusal = refusedFrame(sent, saidBy(said) ?? `This server needs a sign-in: the request was refused with ${String(answer.status)} before it ran`);
     return refusal === undefined ? new Response(null, { status: 202 }) : json(200, refusal);
   }
@@ -444,7 +481,6 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     const value = answer.headers.get(name);
     if (value !== null) back.set(name, value);
   }
-  const done = (): void => { proxied.inflight.delete(abort); };
   const events = (answer.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
   if (answer.body === null) {
     done();

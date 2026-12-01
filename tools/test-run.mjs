@@ -5,7 +5,7 @@ import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reap, TEST_RUN } from './test-reap.ts';
-import { removeRun, TEST_RUN_DIR } from './test-tmpdir.ts';
+import { ASKPASS_VARS, removeRun, TEST_RUN_DIR } from './test-tmpdir.ts';
 
 /*
  * Every test run: `node tools/test-run.mjs <vitest args>` runs `vitest run`
@@ -39,6 +39,15 @@ const home = join(folder, 'home');
 mkdirSync(home);
 
 /*
+ * The run's environment: this process's, less the askpass variables an ahpd
+ * session's shell carries. A test run may be started from one, and a
+ * shell-authentication case must read none of them - `test-tmpdir.ts` names
+ * them and deletes them again before a worker starts.
+ */
+const env = { ...process.env };
+for (const name of ASKPASS_VARS) delete env[name];
+
+/*
  * Vitest in a process group of its own, so a Ctrl-C at the terminal reaches
  * this process only, which passes it on and is still there when vitest has
  * gone. No input: a process outside the terminal's group that reads it is
@@ -49,7 +58,7 @@ const child = spawn(process.execPath, [VITEST, 'run', ...process.argv.slice(2)],
   stdio: ['ignore', 'inherit', 'inherit'],
   windowsHide: true,
   env: {
-    ...process.env,
+    ...env,
     [TEST_RUN]: run,
     [TEST_RUN_DIR]: folder,
     TMPDIR: folder,
@@ -72,12 +81,14 @@ const ended = () => child.exitCode !== null || child.signalCode !== null;
 
 /*
  * The first `SIGINT` or `SIGTERM` goes to vitest's group, which stops the run
- * as a Ctrl-C at the terminal would. A second one stops the group at once.
+ * as a Ctrl-C at the terminal would. A second one stops the group at once, and
+ * so does the first when vitest has not ended the run ten seconds later.
  */
 let asked = 0;
 const pass = (signal) => {
   asked += 1;
   if (ended() || child.pid === undefined) return;
+  if (asked === 1) setTimeout(() => pass(signal), 10_000).unref();
   if (POSIX) {
     try { process.kill(-child.pid, asked === 1 ? signal : 'SIGKILL'); }
     catch { /* gone already */ }

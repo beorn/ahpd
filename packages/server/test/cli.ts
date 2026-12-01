@@ -384,10 +384,10 @@ export const rpc = (url: string, calls: readonly { method: string; params: unkno
 export const INITIALIZE = { method: 'initialize', params: { clientId: 'restart-test', protocolVersions: ['0.9.0'] } };
 
 /** A foreground daemon sent `signal` once it has announced itself, and the signal it ended on. */
-export const signalled = (signal: NodeJS.Signals): Promise<NodeJS.Signals | null> => new Promise((done) => {
+export const signalled = (signal: NodeJS.Signals, args: readonly string[]): Promise<NodeJS.Signals | null> => new Promise((done) => {
   const child = spawn(
     process.execPath,
-    [MAIN, '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check'],
+    [MAIN, '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check', ...args],
     { cwd: REPO, env: daemonEnv(), stdio: ['pipe', 'pipe', 'pipe'] },
   );
   child.stdin.end();

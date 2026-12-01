@@ -51,9 +51,9 @@ Upstream status is one of:
   commits carried, 0 upstream-equivalent** (`git cherry upstream/main origin/main` is `+` for all
   108), so this pass offers no drop: nothing we carry has reached upstream by patch-id.
 - 100 shas were already named here. The 29 whose change had no row are added below.
-- Of the 16 named shas that are not ancestors of `main`, 9 are hh/integration twins already paired
-  with their main commit on the row itself; the rest are the five #38233 commits, `c6f74e9d0` and
-  `535303cf5`, each already marked awaiting its author's PR.
+- At this census, 16 named shas were outside the measured `main`. Nine were hh/integration twins
+  paired on their rows. The other seven were the five #38233 commits, `c6f74e9d0` and `535303cf5`.
+  `c6f74e9d0` has since landed through `bdfc82e75`.
 - 3 more hh/integration-only fixups had no row and landed in this pass: `7eb7aae9a` with the #38233
   row (PR #22), `173a6ff76` and `c24cccacf` under Rebase repairs and test-only fixups (PR #24).
 - The 29 newly rowed commits split 24 `upstream ask not written` and 5 `not upstreamable` (2 of them
@@ -65,6 +65,9 @@ Upstream status is one of:
   counts that merge's `^1..^2` commits as rowed.
 
 ## Patches
+
+### SDK: changeset reads preserve the checkout index
+- (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
 
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
@@ -113,6 +116,7 @@ Upstream status is one of:
 - `47af0c017` · report the bridge's count of unshown ACP updates in session subscription snapshots · #38163 · upstream ask not written (uses the bridge counter carried by the agent-started turn patch)
 
 ### MCP credential lifetime
+- `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers in Claude and ACP before the first protected tool call · #39198 · carried pending current-upstream fixture proof. Hightea accepts tokenless `initialize` and `tools/list` and gives the client its token before the first message. Prove that a delivered token reaches the first protected call on both backends without provoking a 401. The Hightea delivery scope in `1b3f2981c` is a separate fork change.
 - `52ddd2bba`, `08ee423a2` · targeted revocation drops the backend's copy. The HTTP proxy reads the current credential after the request body arrives · #39554 · upstream ask not written (both changes use the existing MCP credential hooks)
 - `1b3f2981c` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
 
@@ -139,11 +143,11 @@ Upstream status is one of:
 - `39f5cc389` · turning an agent off sleeps each of its sessions (`stopWhenQuiet`; a running turn finishes first), never removes them · no issue · upstream ask not written (`stopWhenQuiet` absent upstream; upstream's disable only writes `mode: disabled`)
 
 ### Host: turn, join and catalogue
-- `3c0500e36` · stamp `turnId` on chatInput requests and fence the post-abort unwind across host, agent-acp, agent-claude and agent-cofold · #35154 · upstream ask not written (`heldAgentTurns`/`agentTurnId` absent upstream)
+- `3c0500e36` · stamp `turnId` on chatInput requests and fence the post-abort unwind across host, agent-acp, agent-claude and agent-cofold · #35154 · upstream behaviour merged in [#393](https://github.com/ahpio/ahpd/pull/393) (`bcec57901`, rewrite `c69d04ffc`). Upstream refuses late requests at their source and omits the wire `turnId`. Hightea matches chat input by session and chat and uses `turnId` for approvals. Drop candidate pending final-tag behaviour proof.
 - `d0e6bf9b5`, `2453628ee`, `e107907ed` · scope nested child sessions by hub and inner id, dispose joined sessions from their durable scope, with the two-host test · #37250 · upstream ask not written (`joinedSessionIds` absent upstream)
 - `780688f0f` · avoid duplicate provider assignments and track fork identity honestly · #34955 · upstream ask not written
 - `adcbeece7` · list each record's own folder so a same-account thread is not credited to another record · no issue filed (context #32996) · upstream ask not written
-- `bdfc82e75` (merge; hh/integration `c6f74e9d0`) · agent-acp marks and reports the turns an agent starts itself; an update outside every turn is counted and warned, never dropped silently · #38159 · posted https://github.com/ahpio/ahpd/pull/462 (2026-11-24, operator D292; beorn fix/updates-outside-a-turn-r6, rebased on upstream 7d927326c)
+- `bdfc82e75` (merge; hh/integration `c6f74e9d0`) · agent-acp marks and reports the turns an agent starts itself; an update outside every turn is counted and warned, never dropped silently · #38159 · [#462](https://github.com/ahpio/ahpd/pull/462) closed unmerged on 2026-11-24. Upstream's `08978b0d4` infers own turns and ends them after 30 seconds of silence by default. Keep the fork patch pending final-tag runs of long silent Codex and Claude turns, with effective timer settings and observed completion recorded for each.
 - `bdfc82e75` (merge; hh/integration `27f6093df`, `c46e0acf0`) · a listed row two harnesses read that no record names is nobody's; the agent its opening caller names claims it, and an open that refuses puts the row back nobody's · #38259 · upstream ask not written (the guess is the catalogue's own fallback, absent upstream only as a behaviour: no ask is prepared yet)
 - `bdfc82e75` (merge; hh/integration `36e74920d`, `f3e4911f1`) · each open tool call carries its own silence bound (900 s by default, per-call timers, the turn ended naming the call, its open age, its silence and the bound) · #38695 (@cto fb984750) · upstream ask not written (the disarm it replaces is fork-only, #38786 `tools.size > 0`, absent upstream; a bound on an unreported open call is plausibly upstreamable and no ask is prepared yet)
 
@@ -151,6 +155,7 @@ Upstream status is one of:
 - `7b995dde4`, `8ff50a503` · a client is closed for the queue behind the frame in flight, not for the frame, so a session snapshot heavier than `clientQueueBytes` no longer turns into a close-and-reconnect loop · #38703 · upstream ask not written (the bound is our own; upstream has no `clientQueueBytes`)
 
 ### acp: a tool call's label is one short line
+- (detached #39705 candidate) · replay upstream #554's blank-title fallback to the tool name and call ID, with the fork's existing one-line, 80-character label bound applied to either fallback.
 - `716fb5714` (merge; hh/integration `1260016ef`) · a tool call's label is one line - the first line of the ACP title, trimmed, capped at 80 characters, and the cap counts characters so it never splits a surrogate pair - so `displayName`, the ready's `invocationMessage` and the completion's `pastTenseMessage` stop repeating one whole command three times in every snapshot that holds the call; `toolInput` and `confirmationTitle` keep every byte · #39004 (@cto 22b90b43) · upstream ask not written (plausibly upstreamable: any client drawing a call row spends the same bytes; no ask is prepared yet)
 
 ### acp: openings, native identity and custody
@@ -177,14 +182,17 @@ Upstream status is one of:
 - `618fbb1e8` · a permission nobody answered inside its tool-request bound leaves the chat when that bound answers the server: the call is said confirmed as `skipped` and the session's entry for it goes, rather than staying drawn as a decision nothing would receive; and a session's own connection keeps the record's `toolRequestBoundMs` and `toolRequestBounds`, which it used to drop for the 15-minute default · #39441 · upstream ask not written (the bound itself is ours, #39045 above; upstream 0.16.0-rc.2 takes a withdrawn form question off the chat, and a form question's expiry comes with that merge)
 - `cfb6e7da6` (on PR #143) · a form question nobody answered inside its tool-request bound leaves the chat when that bound answers the server: the question is completed as `cancel` and the session's entry for it goes, as a question the server withdraws does; the give-up signal is combined with the server's own (`AbortSignal.any`), so neither path is lost · #39441 · upstream ask not written (upstream v0.16.0-rc.2 takes a withdrawn form question off the chat; the bound that expires it is ours, #39045 above)
 - `63213b86b`, `130b99603`, `84b2752b1` · a turn is the chat's running turn only once its prompt began; a server that never answers the handshake, `session/new`, `session/load` or `session/resume` fails its turn by name after `startAnswerMs` of silence (60 s; the clock restarts on every chunk) · #38705 · upstream ask not written (`startAnswerMs`, `promptBegun` absent upstream)
+- (detached #39705 candidate) · authentication, catalogue listing, model, mode and configuration RPCs use the existing fork connection silence bound. Upstream #554 (`2defa8713`) names the same stalled methods at its `openingQuietMs` bound. Replayed here through `startAnswerMs` to preserve existing fork configuration and wait ownership.
+- (detached #39705 candidate) · upstream #554's opt-in `turnLimitMs` measures total prompted-turn time. The fork owns it at its existing connection deadline and retains the separate reset-on-progress inactivity policy. Zero remains the default.
 - `436268cd8`, `ff51a9ad7`, `ab776c51f`, `ddfddb621`, `54efa8483` · bound `session/prompt` too: a prompt the server goes quiet on ends its turn by name and frees the chat; no clock while the server waits on us or runs a tool it reported; ten times the bound once the prompt has begun to answer; a comment names the Gateway deadlines the bounds stay under (@dev/6, PR #73) · #38786 · upstream ask not written (no prompt bound upstream)
 - `a12418e7c` (merge) · a stop whose server never answers the prompt it stopped ends here: `STOP_END_BOUND_MS` (30 s, a named constant - no record setting, @cto 2026-11-27) ends the turn `cancelled` with one warn line naming the session, turn, wait and pid, then lets that server go on the failed-send path so the next turn opens its own · #38889 · upstream ask not written (no stop bound upstream)
 
 ### Host: MCP server tokens and the pass-through
 - `70d20178e`, `b2aa7a345` · a renewed MCP server token applies on arrival, and what a server took is recorded only once the reconnect that carries the token has taken · #38500 · PR pending card: text and tests ready on `upstream/38500-renewal-clean` = `fc8b490fa`, one commit over `upstream/main` `3bbd6d5f6` (was `f0e09da1c`), root `tsc` 29 lines unchanged and the two touched suites 10/10
 - `429ab9a43`, `c09b3c80d` · an expired server token reads as that server's `authRequired` state (`Session.expired`), and stays `auth/required` on the session when the backend will not or cannot say it · #38500 · PR pending card: text and tests ready on `upstream/38500-expiry-state` = `e1a23f511`, stacked on the row above; root `tsc` 29 lines unchanged and the two touched suites 12/12
-- `0dd84de8d`, `83c7da1b4`, `4d12e6f76` · one sdk builder for an MCP server's customization and id, and agent-acp publishes its configured MCP servers as customizations, so a targeted token can name one · #38500 · upstream ask not written (`mcpServerCustomization` absent upstream)
-- `abfb33748`, `46fa719e9`, `41bf02a30` · a pass-through to an upstream MCP server on the tools listener (`openProxy`, `Start.proxyServer`), RFC 9728 `protectedResource` moved to the sdk with the named metadata URL, and agent-acp reaches configured HTTP MCP servers through it so a renewal arrives · #38500 · upstream ask not written (`openProxy` absent upstream)
+- `0dd84de8d`, `83c7da1b4`, `4d12e6f76` · one sdk builder for an MCP server's customization and id, and agent-acp publishes its configured MCP servers as customizations, so a targeted token can name one · #38500 · present upstream at `aae039fab`. Upstream #553 and the fork both keep server identity fixed when extra fields are supplied. Drop decision awaits the final-tag replay.
+- `abfb33748`, `46fa719e9`, `41bf02a30` · a pass-through to an upstream MCP server on the tools listener (`openProxy`, `Start.proxyServer`), RFC 9728 `protectedResource` moved to the sdk with the named metadata URL, and agent-acp reaches configured HTTP MCP servers through it so a renewal arrives · #38500 · these interfaces are present upstream at `aae039fab`. Keep the fork's terminal JSON-RPC refusal and separately tracked Hightea token scope and answer budget.
+- `c52d49dc1` · bound an MCP tool response through the body, including after headers arrive, and return a named JSON-RPC error to the waiting call on silence · #39585 · carried. Upstream #553 bounds receipt of headers and leaves the response body unbounded. The fork also keeps ordinary GET streams open across the tool answer budget.
 
 ### Host: plugin starts, plugin sessions and permission rules
 - `e6dd2d9b5`, `d8b973dfc` · a start that skipped a plugin is written to `plugin-failures.json` beside `daemon.json`, which `ahpd doctor` and `ahpd status` report, with the plugin's credentials cleared from the line · #38645, #38646 · upstream ask not written (`plugin-failures.json` absent upstream)
@@ -344,9 +352,9 @@ merge's `^1..^2` commits):
 - 2 are superseded (`d17130bbf` and the test skip `0f92e1c41` it needs), replaced by #38158's `535303cf5`, which is
   not on `main` yet.
 
-Not counted, because not on `main`: `c6f74e9d0` (#38159; ahpio/ahpd#462 was closed unmerged on 2026-11-24) and
-`535303cf5`. The one PR prepared (#38139) was posted and merged upstream (ahpio/ahpd#463, 2026-11-25), so none is
-waiting.
+This census excluded `c6f74e9d0` and `535303cf5`. `c6f74e9d0` has since landed on the fork's `main` through
+`bdfc82e75`. The one PR prepared (#38139) was posted and merged upstream (ahpio/ahpd#463, 2026-11-25), so none
+was waiting at this census.
 
 Added after this census: the `#39004` tool-call label row above (`716fb5714`, merged 2026-11-27) is
 `upstream ask not written`, so the open-ask count is 90 until the next census re-measures.

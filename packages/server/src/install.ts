@@ -21,10 +21,11 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
+import { HttpError } from '@cofold/remote';
 import { holds, launch, readJsonObject, writeJsonAtomic } from '@ahpd/sdk';
 import type { Grant, PluginSpec } from '@ahpd/sdk';
 import { asSpec } from './config.js';
-import { grantsProblem, hasScheme, isNamed, manifestGrants, sourceOf, pluginIdOf } from './plugins.js';
+import { hasScheme, isNamed, manifestGrants, sourceOf, pluginIdOf } from './plugins.js';
 import { isOffered, newestFitting, type Offered } from './compat.js';
 import { fittingListed, forgetInstalled, installedListing, listedVersions, recordInstalled } from './pluginlist.js';
 import type { Listing, ListedVersion } from './pluginlist.js';
@@ -502,6 +503,22 @@ export const registryPluginsIn = (root: string): string[] =>
     .map(([name]) => name);
 
 /**
+ * The packed sdk a plugin install takes: `<AHPD_SDK_FOLDER>/ahpd-sdk-<sdk>.tgz`,
+ * or `undefined` when the variable is unset or empty, or the sdk's version is
+ * `unknown`, and the registry is asked for it.
+ *
+ * The image sets the variable to the folder that holds the sdk it was built
+ * with, so its plugins install while npm does not serve that version yet: an
+ * image built after a version bump and before its tag. An empty value is a
+ * variable nobody set, as `pluginRoot` reads it.
+ */
+const sdkFile = (sdk: string): string | undefined => {
+  const folder = process.env.AHPD_SDK_FOLDER;
+  if (folder === undefined || folder === '' || sdk === 'unknown') return undefined;
+  return join(folder, `ahpd-sdk-${sdk}.tgz`);
+};
+
+/**
  * The npm arguments that put `@ahpd/sdk` at the version the daemon ships beside
  * the packages being installed, with no peer checked.
  *
@@ -511,8 +528,19 @@ export const registryPluginsIn = (root: string): string[] =>
  * another on the next. Whether a plugin fits is the loader's question, asked
  * of each plugin against the sdk when it loads. `pinned` leaves the sdk
  * unpinned when its version is `unknown`.
+ *
+ * With `AHPD_SDK_FOLDER` set, the sdk is that folder's file, and a file that is
+ * not there stops the call before npm runs: the registry would answer for an
+ * sdk the folder was meant to hold.
  */
-const daemonsSdk = (sdk: string): string[] => ['--legacy-peer-deps', pinned(SDK, sdk)];
+const daemonsSdk = (sdk: string): string[] => {
+  const file = sdkFile(sdk);
+  if (file === undefined) return ['--legacy-peer-deps', pinned(SDK, sdk)];
+  if (!existsSync(file)) {
+    throw new Error(`${SDK} ${sdk} is not at ${file}: AHPD_SDK_FOLDER names the folder that holds the sdk the daemon ships.`);
+  }
+  return ['--legacy-peer-deps', `${SDK}@file:${file}`];
+};
 
 /** What `plugin install` was given and where it looks. */
 export interface InstallOptions {
@@ -538,6 +566,8 @@ export interface InstallOptions {
   grant?: boolean | undefined;
   /** A terminal to ask for consent on; absent on a pipe and served, where nobody is there to answer. */
   confirm?: ((question: string) => Promise<boolean>) | undefined;
+  /** Whether the caller holds a grant it would give; absent at the terminal and for the deployment token, which may give any. */
+  mayGrant?: ((grant: Grant) => boolean) | undefined;
   /**
    * What each manifest asked for, what a role must hold to use it, and whether
    * it was granted, for a caller that answers in JSON.
@@ -767,6 +797,7 @@ export async function installPlugins(names: readonly string[], options: InstallO
   const asked = await refuseNonPlugins(names, options);
   const wanted = asked.map((one) => one.target);
   const root = pluginRoot(options.configDir);
+  const sdkArgs = daemonsSdk(options.sdk);
   // The config dir is made either way: the packages may go elsewhere, but
   // the entry is still written to the daemon's own configuration there.
   mkdirSync(options.configDir, { recursive: true });
@@ -775,7 +806,7 @@ export async function installPlugins(names: readonly string[], options: InstallO
   // a source is named by the dependency it became, not by how it was written.
   const before = new Map(dependenciesIn(root));
   options.say(`Installing ${wanted.join(', ')} with npm.`);
-  const done = await options.run('npm', ['install', '--prefix', root, ...daemonsSdk(options.sdk), '--', ...wanted]);
+  const done = await options.run('npm', ['install', '--prefix', root, ...sdkArgs, '--', ...wanted]);
   if (done.code !== 0) {
     throw npmFailed(`npm could not install ${names.join(', ')}`, done);
   }
@@ -872,7 +903,10 @@ export async function installPlugins(names: readonly string[], options: InstallO
     ? `${options.configFile} already names ${packages.join(', ')}.`
     : `plugins += ${added.join(', ')} in ${options.configFile}.`);
   const granted = consent && missing.size > 0;
-  if (granted) addPluginGrants(options.configFile, missing);
+  if (granted) {
+    refuseUnheld(missing, options.mayGrant);
+    addPluginGrants(options.configFile, missing);
+  }
   /*
    * Said per package, because a batch can hold one that asks for nothing, one
    * that already has it all and one that was just amended.
@@ -889,6 +923,23 @@ export async function installPlugins(names: readonly string[], options: InstallO
   options.report?.({ asked: requests, declaredCallerGrants: callersAsked, consented: consent, granted });
   return packages;
 }
+
+/**
+ * Refuse, with 403, the grants a caller would give that it does not hold.
+ *
+ * A caller gives a plugin only what it holds itself, or `plugin:install` would
+ * hand out every grant a manifest asks for. One grant refused writes none, so
+ * each entry keeps the grants it held before.
+ */
+const refuseUnheld = (requests: ReadonlyMap<string, string[]>, mayGrant: ((grant: Grant) => boolean) | undefined): void => {
+  if (mayGrant === undefined) return;
+  const refused = [...requests]
+    .map(([name, grants]) => [name, grants.filter((one) => !mayGrant(one as Grant))] as const)
+    .filter(([, grants]) => grants.length > 0);
+  if (refused.length === 0) return;
+  const named = refused.map(([name, grants]) => `${grants.join(', ')} for ${name}`).join('; ');
+  throw new HttpError(403, `Nothing was granted: the caller does not hold ${named}, and may give a plugin only the grants it holds.`);
+};
 
 /** The one question an install asks, naming every package and what it wants. */
 const asksOf = (requests: ReadonlyMap<string, string[]>): string =>
@@ -920,6 +971,18 @@ const addPluginGrants = (path: string, requests: ReadonlyMap<string, string[]>):
   writeEntry(path, held);
 };
 
+/** What an update asked its entries for, what they hold unused, and whether it was granted. */
+export interface UpdateReport {
+  /** What each moved manifest asks of its entry that the entry does not hold. */
+  asked: ReadonlyMap<string, string[]>;
+  /** What each moved package's entry holds that its new manifest no longer asks for. */
+  unused: ReadonlyMap<string, string[]>;
+  /** Whether a person said `--grant` or yes, which an entry that already held everything has no other way to show. */
+  consented: boolean;
+  /** Whether the asked grants were written into the entries. */
+  granted: boolean;
+}
+
 /** What `plugin update` was given and where it looks. */
 export interface UpdateOptions {
   /** The configuration directory, which is the plugin root when `AHPD_PLUGIN_ROOT` is unset. */
@@ -934,13 +997,22 @@ export interface UpdateOptions {
   say(line: string): void;
   /** The plugin lists a listed package takes its versions from, in order; absent reads none, and npm decides. */
   marketplaces?: readonly string[] | undefined;
-  /**
-   * The configuration file the `plugins` entries are read from.
-   *
-   * Absent means the daemon's own, `config.json` beside the configuration
-   * directory; a caller that keeps its entries in another file names it.
-   */
+  /** The configuration file the entries are read from and the grants written to; absent is `config.json` in the configuration directory. */
   configFile?: string | undefined;
+  /** Whether a person said `--grant`, which writes every grant the moved manifests ask their entries for. */
+  grant?: boolean | undefined;
+  /** A terminal to ask for consent on; absent on a pipe and served, where nobody is there to answer. */
+  confirm?: ((question: string) => Promise<boolean>) | undefined;
+  /** Whether the caller holds a grant it would give; absent at the terminal and for the deployment token, which may give any. */
+  mayGrant?: ((grant: Grant) => boolean) | undefined;
+  /**
+   * What the moved manifests asked for, what their entries hold unused, and
+   * whether it was granted, for a caller that answers in JSON.
+   *
+   * `asked` is only what an entry lacks: a grant the entry already holds is not
+   * asked for again, as an install does not ask for one either.
+   */
+  report?: ((facts: UpdateReport) => void) | undefined;
 }
 
 /** A package `plugin update` moved, with its version on disk before and after npm; absent is not installed. */
@@ -972,6 +1044,12 @@ export const movedBefore = (error: unknown): Moved[] => {
  * left, or `Nothing to update.` when none did, and answers those packages. The
  * sdk is installed beside them by every call, so a version of it that changed
  * is answered as moved too, though it is no plugin to name.
+ *
+ * Each moved package's entry is read against its new manifest, and the update
+ * says what the new version asks for that the entry does not hold and what the
+ * entry holds that it no longer asks. A grant is never removed; the asked ones
+ * are written only on `--grant` or a yes at a terminal, and a call that asks
+ * nothing writes nothing.
  *
  * Every package is attempted and answered on its own, as VS Code's update of
  * every extension asks each for its compatible version and answers each, one
@@ -1041,6 +1119,7 @@ export async function updatePlugins(names: 'all' | readonly string[], options: U
     options.say('Nothing to update.');
     return [];
   }
+  const sdkArgs = daemonsSdk(options.sdk);
   const from = kept.map((one) => installedVersion(root, packageOf(one.name)));
   const sdkFrom = installedVersion(root, SDK);
   const refused: string[] = [];
@@ -1052,16 +1131,18 @@ export async function updatePlugins(names: 'all' | readonly string[], options: U
   /** Put the version npm moved from back, or take a fresh install out. */
   const putBack = async (name: string, before: string | undefined): Promise<Ran> => before === undefined
     ? options.run('npm', ['uninstall', '--prefix', root, '--legacy-peer-deps', '--', name])
-    : options.run('npm', ['install', '--prefix', root, ...daemonsSdk(options.sdk), `${name}@${before}`]);
+    : options.run('npm', ['install', '--prefix', root, ...sdkArgs, `${name}@${before}`]);
   for (const [at, one] of kept.entries()) {
     options.say(`Updating ${one.target} with npm.`);
-    const done = await options.run('npm', ['install', '--prefix', root, ...daemonsSdk(options.sdk), one.target]);
+    const done = await options.run('npm', ['install', '--prefix', root, ...sdkArgs, one.target]);
     if (done.code === 0) {
       const name = packageOf(one.name);
-      // A call that moved nothing landed the version that was already there -
-      // including no version at all where none was installed - so there is no
-      // new manifest to hold to anything. What a list names is not what npm
-      // installed, so that check below still runs.
+      /*
+       * A call that moved nothing landed the version that was already there -
+       * including no version at all where none was installed - so there is no
+       * new manifest to hold to anything. What a list names is not what npm
+       * installed, so that check below still runs.
+       */
       const to = installedVersion(root, name);
       const stayed = to === from[at];
       /*
@@ -1074,7 +1155,7 @@ export async function updatePlugins(names: 'all' | readonly string[], options: U
        */
       // A manifest that cannot be read is the same answer as one that is not
       // there: the loader would refuse the package, so it does not stay.
-      const asks = stayed ? undefined : ((): string | undefined => {
+      const why = stayed ? undefined : ((): string | undefined => {
         let landed: Record<string, unknown> | undefined;
         try {
           landed = manifestIn(root, name);
@@ -1083,14 +1164,15 @@ export async function updatePlugins(names: 'all' | readonly string[], options: U
           return `its package.json could not be read (${error instanceof Error ? error.message : String(error)}).`;
         }
         if (landed === undefined || !('ahpd' in landed)) return 'it is not an ahpd plugin: its package.json has no "ahpd" field.';
-        return grantsProblem(landed, join(root, 'node_modules', name, 'package.json'));
+        const read = manifestGrants(landed, join(root, 'node_modules', name, 'package.json'));
+        return 'problem' in read ? read.problem : undefined;
       })();
-      if (asks !== undefined) {
+      if (why !== undefined) {
         const back = await putBack(name, from[at]);
         if (back.code !== 0) unput.add(name);
         differed.push(back.code === 0
-          ? `${name}: ${asks} The version it moved from was put back.`
-          : `${name}: ${asks} npm could not put ${name} back as it was.`);
+          ? `${name}: ${why} The version it moved from was put back.`
+          : `${name}: ${why} npm could not put ${name} back as it was.`);
         continue;
       }
       const differs = one.listed === undefined ? undefined : listedMismatch(root, name, one.listed);
@@ -1121,12 +1203,104 @@ export async function updatePlugins(names: 'all' | readonly string[], options: U
     moved.push({ name: SDK, ...(sdkFrom === undefined ? {} : { from: sdkFrom }), ...(sdkTo === undefined ? {} : { to: sdkTo }) });
     options.say(`${SDK}: ${sdkFrom ?? 'not installed'} to ${sdkTo ?? 'not installed'}`);
   }
+  /*
+   * What a moved package's entry holds against what its new manifest asks for.
+   *
+   * The update only reads a manifest it has landed, so a version that asks for
+   * more says so now rather than when a caller is refused, and one that stopped
+   * asking for a grant says the entry still holds it: a grant is a decision a
+   * person made, and an update is not the place to take it away.
+   */
+  const configFile = options.configFile ?? join(options.configDir, 'config.json');
+  const askedGrants = new Map<string, string[]>();
+  const unusedGrants = new Map<string, string[]>();
+  /** Whether any moved package's entry and manifest were read, which is what an answer can report on. */
+  let compared = false;
+  /** A configuration this cannot read is said once: the packages already moved, and refusing now would leave them moved with nothing said about it. */
+  let saidConfig = false;
+  for (const one of moved) {
+    // A package a put-back could not restore failed its check: what is on disk
+    // is no version to ask about or grant.
+    if (one.name === SDK || unput.has(one.name)) continue;
+    let spec: PluginSpec | undefined;
+    try {
+      spec = pluginEntry(configFile, one.name);
+    }
+    catch (error) {
+      if (!saidConfig) {
+        saidConfig = true;
+        options.say(`The packages above moved, and ${configFile} could not be read to compare their grants (${error instanceof Error ? error.message : String(error)}).`);
+      }
+      continue;
+    }
+    if (spec === undefined) continue;
+    const held: readonly string[] = typeof spec === 'object' ? spec.grants ?? [] : [];
+    let landed: Record<string, unknown> | undefined;
+    try {
+      landed = manifestIn(root, one.name);
+    }
+    catch (error) {
+      options.say(`${one.name} moved, and its package.json could not be read to compare its grants (${error instanceof Error ? error.message : String(error)}).`);
+      continue;
+    }
+    // A package a put-back could not restore is still the version the refusal
+    // above answered for, and the loader would refuse it: nothing to keep.
+    if (landed === undefined || !('ahpd' in landed)) continue;
+    const read = manifestGrants(landed, join(root, 'node_modules', one.name, 'package.json'));
+    if ('problem' in read) {
+      options.say(`${one.name} moved, and its manifest's grants are not a list the loader would take (${read.problem}).`);
+      continue;
+    }
+    compared = true;
+    const asks = read.grants ?? [];
+    const missing = asks.filter((grant) => !holds(new Set(held), grant as Grant));
+    if (missing.length > 0) askedGrants.set(one.name, missing);
+    // A held grant still covers something the manifest asks, wildcard and
+    // group alike; one that covers nothing the manifest names is unused.
+    const unused = held.filter((grant) => !asks.some((ask) => holds(new Set([grant as Grant]), ask as Grant)));
+    if (unused.length > 0) unusedGrants.set(one.name, unused);
+  }
+  // What each new version asks for and no longer asks for, said before
+  // anything asks a person for an answer.
+  for (const [name, grants] of askedGrants) options.say(`${name} now asks for ${grants.join(', ')}.`);
+  for (const [name, grants] of unusedGrants) options.say(`${name} no longer asks for ${grants.join(', ')}.`);
+  /*
+   * A manifest never grants itself: the list is shown first, and only
+   * `--grant` or a yes at a terminal writes it into the entry. A pipe, a
+   * payload and a served request have nobody to ask, so they say the command
+   * that would, rather than reading an end or a daemon's keyboard as an answer
+   * nobody gave.
+   */
+  const consent = options.grant === true
+    || (askedGrants.size > 0 && options.confirm !== undefined && await options.confirm(asksOf(askedGrants)));
+  const granted = consent && askedGrants.size > 0;
+  if (granted) {
+    try {
+      refuseUnheld(askedGrants, options.mayGrant);
+    }
+    catch (error) {
+      // The packages already moved, as a refusal below leaves them.
+      throw Object.assign(error as Error, { moved: moved.filter((one) => !unput.has(one.name)) });
+    }
+    addPluginGrants(configFile, askedGrants);
+  }
+  for (const [name, grants] of askedGrants) {
+    if (granted) options.say(`Granted ${name} ${grants.join(', ')} in ${configFile}.`);
+    else options.say(`${name}: nothing was granted (${grants.join(', ')}): re-run with --grant, or add ${grants.join(', ')} to its entry's grants in ${configFile}, to let it act on the host.`);
+  }
+  if (askedGrants.size === 0 && options.grant === true) options.say('No moved manifest asks its entry for a grant, so --grant wrote nothing.');
+  if (compared) options.report?.({ asked: askedGrants, unused: unusedGrants, consented: consent, granted });
+  /*
+   * A refusal does not undo the packages already moved, and they are on disk
+   * and not running. What a caller can import again rides on the error, so a
+   * command can say what moved before it stops. A package a put-back could not
+   * restore is left out: what is on disk there is the version the loader
+   * refuses, and importing it would ask a daemon to run what it just said no to.
+   */
+  const reloadable = moved.filter((one) => !unput.has(one.name));
   // "Nothing to update." is left unsaid when npm refused some, because the
   // refusal that follows says why nothing did.
   if (moved.length === 0 && reason === undefined && differed.length === 0) options.say('Nothing to update.');
-  // A package a put-back could not restore is left out of what a caller may
-  // import again: what is on disk there is the version the loader refuses.
-  const reloadable = moved.filter((one) => !unput.has(one.name));
   if (reason !== undefined) throw Object.assign(npmFailed(`npm could not update ${refused.join(', ')}`, reason), { moved: reloadable });
   if (differed.length > 0) throw Object.assign(new Error(differed.join(' ')), { moved: reloadable });
   return moved;

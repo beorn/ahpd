@@ -53,9 +53,12 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
     const textOf = (content: unknown): string => typeof content === 'string'
       ? content
       : (content as { text?: string }[]).map((block) => block.text ?? '').join('');
+    // Into the array of the case that started this query, so a prompt that
+    // comes after the case has ended is not read by the next one.
+    const read = sdk.read;
     void (async () => {
       for await (const message of given.prompt) {
-        sdk.read.push({ text: textOf(message.message.content), tools: sdk.landed.client?.tools?.length ?? 0 });
+        read.push({ text: textOf(message.message.content), tools: sdk.landed.client?.tools?.length ?? 0 });
       }
     })();
     const wake = async (): Promise<void> => {
@@ -147,7 +150,7 @@ it('sends a turn begun after a client announced its tools once the CLI has them'
   await settle();
   await answerAll();
 
-  expect(sdk.read).toEqual([{ text: 'post it in the room', tools: 1 }]);
+  await vi.waitFor(() => { expect(sdk.read).toEqual([{ text: 'post it in the room', tools: 1 }]); }, { timeout: 10_000 });
 });
 
 it('gives the CLI the last of two announcements, before the turn after them', async () => {
@@ -158,7 +161,7 @@ it('gives the CLI the last of two announcements, before the turn after them', as
   await settle();
   await answerAll();
 
-  expect(sdk.read).toEqual([{ text: 'post it and ask', tools: 2 }]);
+  await vi.waitFor(() => { expect(sdk.read).toEqual([{ text: 'post it and ask', tools: 2 }]); }, { timeout: 10_000 });
 });
 
 /*
@@ -182,7 +185,7 @@ it('keeps a running turn on the tools it started with, and gives the CLI a chang
   await settle();
   await answerAll();
 
-  expect(sdk.read).toEqual([{ text: 'look around', tools: 0 }, { text: 'post it in the room', tools: 1 }]);
+  await vi.waitFor(() => { expect(sdk.read).toEqual([{ text: 'look around', tools: 0 }, { text: 'post it in the room', tools: 1 }]); }, { timeout: 10_000 });
 });
 
 it('sends a turn at once when no tools are on their way', async () => {
@@ -190,5 +193,5 @@ it('sends a turn at once when no tools are on their way', async () => {
   session.sendMessage('t1', 'just answer');
   await settle();
 
-  expect(sdk.read).toEqual([{ text: 'just answer', tools: 0 }]);
+  await vi.waitFor(() => { expect(sdk.read).toEqual([{ text: 'just answer', tools: 0 }]); }, { timeout: 10_000 });
 });

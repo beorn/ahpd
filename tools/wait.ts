@@ -1,13 +1,13 @@
 /*
  * How long a case waits for a condition by the clock before it fails.
  *
- * Most of the case's own budget - 20 s on Windows and 5 s elsewhere, in
- * `vitest.config.ts` - so a slow runner is given the time the case has, and
- * the wait still fails with its own words before vitest times the case out. A
- * fixed 3 s ran out on a busy Windows runner while two attachments were still
- * being written.
+ * Most of the case's own budget - 20 s on every system, in `vitest.config.ts` -
+ * so a slow runner is given the time the case has, and the wait still fails
+ * with its own words before vitest times the case out. A single limit holds on
+ * every system, with no branch per platform. A fixed 3 s ran out on a busy
+ * Windows runner while two attachments were still being written.
  */
-export const WAIT_MS = process.platform === 'win32' ? 15_000 : 4_000;
+export const WAIT_MS = 15_000;
 
 /*
  * The budget of a case that starts scripted CLIs as processes of their own,
@@ -24,6 +24,8 @@ export const PROCESS_CASE_MS = 20_000;
  * under test, set by its file or its block.
  *
  * The import goes through vite's transform, which takes about 2 s for a
- * plugin on an idle machine and more than 5 s at a load near 15.
+ * plugin on an idle machine and more than 5 s at a load near 15. On a Windows
+ * runner the computer plugin's import takes 12 s to 15 s in a passing run and
+ * more than 20 s in a busy one, so Windows has 60 s and the rest 20 s.
  */
-export const IMPORT_CASE_MS = 20_000;
+export const IMPORT_CASE_MS = process.platform === 'win32' ? 60_000 : 20_000;

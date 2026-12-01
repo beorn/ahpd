@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
 import { fittingVersion, installPlugins, isPackageName, launch, packageOf, pinned, removePlugins, run as realRun, updatePlugins } from '../src/install.js';
-import type { Ran, Runner } from '../src/install.js';
+import type { Ran, Runner, UpdateReport } from '../src/install.js';
 import { registry } from '../src/update.js';
 import type { Fetch } from '../src/update.js';
 import { readInstalled, recordInstalled, refreshMarketplace } from '../src/pluginlist.js';
@@ -24,15 +24,19 @@ let root: string;
 let configDir: string;
 let configFile: string;
 let hadRoot: string | undefined;
+let hadSdkFolder: string | undefined;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'ahpd-install-'));
   configDir = join(root, 'ahpd');
   configFile = join(configDir, 'config.json');
   hadRoot = process.env.AHPD_PLUGIN_ROOT;
   delete process.env.AHPD_PLUGIN_ROOT;
+  hadSdkFolder = process.env.AHPD_SDK_FOLDER;
+  delete process.env.AHPD_SDK_FOLDER;
 });
 afterEach(() => {
   if (hadRoot === undefined) delete process.env.AHPD_PLUGIN_ROOT; else process.env.AHPD_PLUGIN_ROOT = hadRoot;
+  if (hadSdkFolder === undefined) delete process.env.AHPD_SDK_FOLDER; else process.env.AHPD_SDK_FOLDER = hadSdkFolder;
   clearFolder(root);
 });
 
@@ -60,7 +64,9 @@ const registryName = /^(?:@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/i
  * An install's own sources land too, as npm leaves them: every registry name
  * after the `--` gets a manifest with an `ahpd` field, because npm really does
  * put one in `node_modules`. An update's argv has no `--`, so its cases land
- * only what `lands` names and a package npm did not move stays where it was.
+ * only what `lands` names and a package npm did not move stays where it was;
+ * what it lands is the package's own `package.json`, so it carries the `ahpd`
+ * field a plugin's does unless the case says otherwise.
  */
 const fake = (
   answers: Record<string, Ran> = {},
@@ -83,13 +89,22 @@ const fake = (
       }
       for (const [name, version] of landed) {
         mkdirSync(join(into, 'node_modules', name), { recursive: true });
-        // A manifest this case names is written as it is; one the fake lands on
-        // its own is a plugin, which is what a registry install leaves behind.
-        const said = options.manifests?.[name];
+        // A source written `name@version` lands that version, as npm does, so a
+        // put-back is a real one.
+        const asked = argv.find((one) => one.startsWith(`${name}@`));
+        // A tag such as `@latest` is what npm is asked for, not the version it
+        // resolves to, so only a version written as one is landed as written.
+        const named = asked === undefined ? undefined : asked.slice(name.length + 1);
+        const exact = named !== undefined && /^\d/u.test(named) ? named : undefined;
+        // A manifest this case names is written as it is, for the version the
+        // case lands; a version written back is the one that was there before,
+        // so it carries the plain `ahpd` field a plugin's did.
+        const written = lands[name] === undefined || exact === undefined || exact === lands[name];
+        const said = written ? options.manifests?.[name] : undefined;
         writeFileSync(join(into, 'node_modules', name, 'package.json'), JSON.stringify({
           name,
-          version,
-          ...(said === undefined ? { ahpd: { entry: './index.js' } } : said),
+          version: exact ?? version,
+          ...(said ?? { ahpd: { entry: './index.js' } }),
         }));
       }
       if (options.added !== undefined) {
@@ -371,6 +386,74 @@ it('installs into the configuration directory and names the packages there', asy
   expect(said.join('\n')).toContain(configDir);
 });
 
+/** A folder that holds the packed sdk at `version`, as the image keeps it, and the file's path. */
+const sdkFolder = (version: string): { folder: string; file: string } => {
+  const folder = join(root, 'opt', 'sdk');
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, `ahpd-sdk-${version}.tgz`);
+  writeFileSync(file, '');
+  return { folder, file };
+};
+
+it('takes the sdk from the folder the image names, and not from the registry', async () => {
+  // An image built after a version bump and before its tag ships an sdk npm
+  // does not serve yet, so its own packed file is the only one there is.
+  const { folder, file } = sdkFolder('0.8.0');
+  process.env.AHPD_SDK_FOLDER = folder;
+  const { runner, calls } = fake();
+  await installPlugins(['@ahpd/agent-cofold'], {
+    configDir, configFile, sdk: '0.8.0', enable: true, run: runner, fetch: aPlugin, say,
+  });
+
+  expect(calls.find((one) => one.argv[0] === 'install')?.argv)
+    .toEqual(['install', '--prefix', configDir, '--legacy-peer-deps', `@ahpd/sdk@file:${file}`, '--', '@ahpd/agent-cofold@0.1.0']);
+});
+
+it('runs no npm when the folder does not hold the daemon\'s sdk, and names the file it looked for', async () => {
+  const { folder } = sdkFolder('0.7.0');
+  process.env.AHPD_SDK_FOLDER = folder;
+  const { runner, calls } = fake();
+  const failed = await installPlugins(['@ahpd/agent-cofold'], {
+    configDir, configFile, sdk: '0.8.0', enable: true, run: runner, fetch: aPlugin, say,
+  }).then(() => undefined, (error: unknown) => String(error));
+
+  expect(failed).toContain(join(folder, 'ahpd-sdk-0.8.0.tgz'));
+  expect(calls.filter((one) => one.argv[0] === 'install')).toEqual([]);
+  expect(existsSync(configFile)).toBe(false);
+});
+
+it('asks the registry for the sdk when the folder variable is empty', async () => {
+  process.env.AHPD_SDK_FOLDER = '';
+  const { runner, calls } = fake();
+  await installPlugins(['@ahpd/agent-cofold'], {
+    configDir, configFile, sdk: '0.8.0', enable: true, run: runner, fetch: aPlugin, say,
+  });
+
+  expect(calls.find((one) => one.argv[0] === 'install')?.argv)
+    .toEqual(['install', '--prefix', configDir, '--legacy-peer-deps', '@ahpd/sdk@0.8.0', '--', '@ahpd/agent-cofold@0.1.0']);
+});
+
+it('updates and puts back with the sdk from the folder the image names', async () => {
+  // The entrypoint's `plugin update all` on a new image is where a volume's
+  // plugins move to the image's sdk, and a put-back is an install too.
+  const { folder, file } = sdkFolder('0.8.0');
+  process.env.AHPD_SDK_FOLDER = folder;
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants', grants: ['probe:read'] }] });
+  const { runner, calls } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: 'probe:read' } } },
+  });
+  await updatePlugins('all', {
+    configDir, sdk: '0.8.0', run: runner, say, fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  }).catch(() => undefined);
+
+  const each = ['install', '--prefix', configDir, '--legacy-peer-deps', `@ahpd/sdk@file:${file}`];
+  expect(calls).toEqual([
+    { program: 'npm', argv: [...each, '@ahpd/probe-grants@0.2.0'] },
+    { program: 'npm', argv: [...each, '@ahpd/probe-grants@0.1.0'] },
+  ]);
+});
+
 it('installs into the plugin root when the variable is set, and still configures the daemon', async () => {
   // Inside the ahpd part the config dir is not writable and every plugin has to
   // be somewhere the part's launcher will point `ahpd plugin install` at.
@@ -623,7 +706,13 @@ const installed = (packages: Record<string, string>, dir: string = configDir): v
   writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ dependencies }, null, 2)}\n`);
   for (const [name, version] of Object.entries(packages)) {
     mkdirSync(join(dir, 'node_modules', name), { recursive: true });
-    writeFileSync(join(dir, 'node_modules', name, 'package.json'), JSON.stringify({ name, version }));
+    // The package.json npm left there, which for a plugin carries its `ahpd`
+    // field; the sdk is not a plugin and has none.
+    writeFileSync(join(dir, 'node_modules', name, 'package.json'), JSON.stringify({
+      name,
+      version,
+      ...(name === '@ahpd/sdk' ? {} : { ahpd: { entry: './index.js' } }),
+    }));
   }
 };
 
@@ -806,6 +895,186 @@ it('runs no npm when every package came from outside the registry, and says ther
   expect(await updatePlugins('all', { configDir, sdk: '0.8.0', run: runner, say, fetch: registryHolding({}) })).toEqual([]);
   expect(calls).toEqual([]);
   expect(said).toEqual(['mine: file:../mine, left as installed', 'Nothing to update.']);
+});
+
+it('puts back the version it moved from when the new manifest holds a list the loader would refuse', async () => {
+  // npm replaces the package before anything can read it, so the check runs on
+  // what landed: a list the loader refuses at the next start would leave a
+  // plugin that worked yesterday broken today, with no way back but a manual
+  // install.
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants', grants: ['probe:read'] }] });
+  said.length = 0;
+  const { runner, calls } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: 'probe:read' } } },
+  });
+  const failed = await updatePlugins('all', {
+    configDir, sdk: '0.8.0', run: runner, say, fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  }).then(() => undefined, (error: unknown) => String(error));
+  expect(failed).toContain('is not a list of grants');
+  expect(calls.some((one) => one.argv[0] === 'install' && one.argv.includes('@ahpd/probe-grants@0.1.0'))).toBe(true);
+  expect(failed).toContain('The version it moved from was put back');
+  // The put-back is a real one: the version on disk is the one that worked,
+  // and nothing says the move it undid.
+  expect(JSON.parse(readFileSync(join(configDir, 'node_modules', '@ahpd/probe-grants', 'package.json'), 'utf8')).version).toBe('0.1.0');
+  expect(said.join('\n')).not.toContain('to 0.2.0');
+});
+
+it('carries what one package moved when another is refused in the same call', async () => {
+  // A refusal ends the command, and the package that moved before it is on disk
+  // and not running: the error names it, so a command can import it again.
+  installed({ '@ahpd/probe-one': '0.1.0', '@ahpd/probe-two': '0.1.0' });
+  said.length = 0;
+  const { runner } = fake({}, { '@ahpd/probe-one': '0.2.0', '@ahpd/probe-two': '0.2.0' }, {
+    manifests: { '@ahpd/probe-two': { ahpd: { entry: './index.js', grants: 'probe:read' } } },
+  });
+  const failed = await updatePlugins('all', {
+    configDir, sdk: '0.8.0', run: runner, say,
+    fetch: registryHolding({ '@ahpd/probe-one': '0.2.0 >=0.8', '@ahpd/probe-two': '0.2.0 >=0.8' }),
+  }).then(() => undefined, (error: unknown) => error as { moved?: { name: string; to?: string }[] });
+  expect(String(failed)).toContain('is not a list of grants');
+  expect(failed?.moved?.map((one) => [one.name, one.to])).toEqual([['@ahpd/probe-one', '0.2.0']]);
+});
+
+it('puts back the version it moved from when the new version is not a plugin at all', async () => {
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants' }] });
+  said.length = 0;
+  const { runner } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, { manifests: { '@ahpd/probe-grants': { bin: {} } } });
+  const failed = await updatePlugins('all', {
+    configDir, sdk: '0.8.0', run: runner, say, fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  }).then(() => undefined, (error: unknown) => String(error));
+  expect(failed).toContain('is not an ahpd plugin');
+  expect(JSON.parse(readFileSync(join(configDir, 'node_modules', '@ahpd/probe-grants', 'package.json'), 'utf8')).version).toBe('0.1.0');
+});
+
+it('checks nothing about a package npm left at the version it was', async () => {
+  // The version on disk is the one that was there, so there is no new manifest
+  // to hold to anything: a list the loader would refuse stays where it is,
+  // because this call is not what put it there.
+  installed({ '@ahpd/probe-grants': '0.2.0' });
+  said.length = 0;
+  const { runner, calls } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: 'probe:read' } } },
+  });
+  await updatePlugins('all', {
+    configDir, sdk: '0.8.0', run: runner, say, fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  });
+  expect(said.join('\n')).not.toContain('is not a list of grants');
+  // Nothing was put back over it: one npm call, which installed the version
+  // that was already there.
+  expect(calls).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(configDir, 'node_modules', '@ahpd/probe-grants', 'package.json'), 'utf8')).ahpd.grants).toBe('probe:read');
+});
+
+it('holds a package npm left where it was to the integrity its list names', async () => {
+  // A call that moved nothing still has to answer for what is on disk: the
+  // record that says this package came from that list is written only when the
+  // list's own value is the one npm installed.
+  installed({ '@ahpd/agent-acp': '0.13.0' });
+  await listed(OURS, [acp([listedVersion('0.13.0')])]);
+  const { runner, calls } = locking({ '@ahpd/agent-acp': { integrity: 'sha512-other' } }, { '@ahpd/agent-acp': '0.13.0' });
+  await expect(updatePlugins('all', {
+    configDir, sdk: '0.15.0', run: runner, fetch: aPlugin, say, marketplaces: [OURS],
+  })).rejects.toThrow(`@ahpd/agent-acp 0.13.0 is not the one ${OURS} lists`);
+  expect(calls.map((one) => one.argv.at(-1))).toEqual(['@ahpd/agent-acp@0.13.0', '@ahpd/agent-acp@0.13.0']);
+});
+
+it('names the grant a new version asks and writes it on --grant', async () => {
+  // A grant the entry already holds is not asked for again; only the one the
+  // new version asks and the entry lacks is said and written.
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants', grants: ['probe:read'] }] });
+  said.length = 0;
+  let reported: UpdateReport | undefined;
+  const { runner } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: ['probe:read', 'probe:run'] } } },
+  });
+  await updatePlugins('all', {
+    configDir, configFile, sdk: '0.8.0', run: runner, say, grant: true,
+    report: (facts) => { reported = facts; },
+    fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  });
+  expect(said).toContain('@ahpd/probe-grants now asks for probe:run.');
+  expect(said).toContain(`Granted @ahpd/probe-grants probe:run in ${configFile}.`);
+  expect(read().plugins).toEqual([{ source: '@ahpd/probe-grants', grants: ['probe:read', 'probe:run'] }]);
+  expect(reported?.asked.get('@ahpd/probe-grants')).toEqual(['probe:run']);
+  expect(reported?.consented).toBe(true);
+  expect(reported?.granted).toBe(true);
+});
+
+it('asks a terminal for the grant a new version asks, and writes it on a yes', async () => {
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants', grants: ['probe:read'] }] });
+  said.length = 0;
+  const questions: string[] = [];
+  const { runner } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: ['probe:read', 'probe:run'] } } },
+  });
+  await updatePlugins('all', {
+    configDir, configFile, sdk: '0.8.0', run: runner, say,
+    confirm: async (question) => { questions.push(question); return true; },
+    fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  });
+  expect(questions).toEqual(['Grant @ahpd/probe-grants: probe:run?']);
+  expect(read().plugins).toEqual([{ source: '@ahpd/probe-grants', grants: ['probe:read', 'probe:run'] }]);
+});
+
+it('writes nothing on a no, and names a grant the new version no longer asks', async () => {
+  // A grant is a decision a person made: an update says the entry holds one
+  // its manifest no longer asks for, and removes none of them.
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants', grants: ['probe:read', 'probe:write'] }] });
+  said.length = 0;
+  let reported: UpdateReport | undefined;
+  const { runner } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: ['probe:read', 'probe:run'] } } },
+  });
+  await updatePlugins('all', {
+    configDir, configFile, sdk: '0.8.0', run: runner, say,
+    confirm: async () => false,
+    report: (facts) => { reported = facts; },
+    fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  });
+  expect(said).toContain('@ahpd/probe-grants now asks for probe:run.');
+  expect(said).toContain('@ahpd/probe-grants no longer asks for probe:write.');
+  expect(said.join('\n')).toContain('nothing was granted (probe:run)');
+  expect(read().plugins).toEqual([{ source: '@ahpd/probe-grants', grants: ['probe:read', 'probe:write'] }]);
+  expect(reported?.unused.get('@ahpd/probe-grants')).toEqual(['probe:write']);
+  expect(reported?.consented).toBe(false);
+  expect(reported?.granted).toBe(false);
+});
+
+it('asks nothing when the entry already holds every grant the new version asks', async () => {
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  write({ plugins: [{ source: '@ahpd/probe-grants', grants: ['probe:*'] }] });
+  said.length = 0;
+  let asked = false;
+  const { runner } = fake({}, { '@ahpd/probe-grants': '0.2.0' }, {
+    manifests: { '@ahpd/probe-grants': { ahpd: { entry: './index.js', grants: ['probe:run'] } } },
+  });
+  await updatePlugins('all', {
+    configDir, configFile, sdk: '0.8.0', run: runner, say,
+    confirm: async () => { asked = true; return true; },
+    fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  });
+  expect(asked).toBe(false);
+  expect(said.join('\n')).not.toContain('now asks for');
+  expect(read().plugins).toEqual([{ source: '@ahpd/probe-grants', grants: ['probe:*'] }]);
+});
+
+it('says once that the configuration could not be read, and keeps what moved', async () => {
+  installed({ '@ahpd/probe-grants': '0.1.0' });
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(configFile, '{ not json');
+  said.length = 0;
+  const { runner } = fake({}, { '@ahpd/probe-grants': '0.2.0' });
+  const moved = await updatePlugins('all', {
+    configDir, configFile, sdk: '0.8.0', run: runner, say,
+    fetch: registryHolding({ '@ahpd/probe-grants': '0.2.0 >=0.8' }),
+  });
+  expect(moved).toEqual([{ name: '@ahpd/probe-grants', from: '0.1.0', to: '0.2.0' }]);
+  expect(said.filter((line) => line.includes('could not be read to compare their grants'))).toHaveLength(1);
 });
 
 it('reports an sdk the update moved while no plugin did', async () => {
@@ -1233,6 +1502,32 @@ it('puts back the version an update moved from when the list refuses the new one
     configDir, sdk: '0.15.0', run: runner, fetch: aPlugin, say, marketplaces: [OURS],
   })).rejects.toThrow(`@ahpd/agent-acp 0.14.0 is not the one ${OURS} lists`);
   expect(calls.map((one) => one.argv.at(-1))).toEqual(['@ahpd/agent-acp@0.14.0', '@ahpd/agent-acp@0.13.0']);
+});
+
+it('grants nothing to a package the list refused and npm could not put back', async () => {
+  // The version npm left asks for a grant, and `--grant` is given: a package
+  // that failed its check is not asked about or granted, put back or not.
+  installed({ '@ahpd/agent-acp': '0.13.0' });
+  write({ plugins: ['@ahpd/agent-acp'] });
+  await listed(OURS, [acp([listedVersion('0.14.0'), listedVersion('0.13.0')])]);
+  const inner = locking({ '@ahpd/agent-acp': { integrity: 'sha512-other' } }, { '@ahpd/agent-acp': '0.14.0' });
+  const runner: Runner = async (program, argv, options) => {
+    if (argv.at(-1) === '@ahpd/agent-acp@0.13.0') return { code: 1, stdout: '', stderr: 'npm ERR! no space left' };
+    const done = await inner.runner(program, argv, options);
+    writeFileSync(join(configDir, 'node_modules', '@ahpd/agent-acp', 'package.json'), JSON.stringify({
+      name: '@ahpd/agent-acp', version: '0.14.0', ahpd: { entry: './index.js', grants: ['terminal:write'] },
+    }));
+    return done;
+  };
+  said.length = 0;
+  let reported: UpdateReport | undefined;
+  await expect(updatePlugins('all', {
+    configDir, configFile, sdk: '0.15.0', run: runner, fetch: aPlugin, say, marketplaces: [OURS], grant: true,
+    report: (facts) => { reported = facts; },
+  })).rejects.toThrow('npm could not put @ahpd/agent-acp back as it was.');
+  expect(read().plugins).toEqual(['@ahpd/agent-acp']);
+  expect(said.join('\n')).not.toContain('terminal:write');
+  expect(reported).toBeUndefined();
 });
 
 it('updates a listed package to the list\'s version, and keeps its marketplace', async () => {

@@ -90,3 +90,21 @@ it.skipIf(!posix)('runs every background git read of changes with GIT_OPTIONAL_L
 
   lockless(log);
 });
+
+it('preserves the Git index when reading changes after a stat-only edit', async () => {
+  const dir = repository();
+  const index = join(dir, '.git', 'index');
+  const before = readFileSync(index);
+  const source = gitChanges();
+
+  await source.refresh?.(dir);
+
+  expect(source.summary(dir)).toEqual({ files: 0, additions: 0, deletions: 0 });
+  expect(readFileSync(index).equals(before)).toBe(true);
+
+  writeFileSync(join(dir, 'tracked.txt'), 'one\ntwo\n');
+  await source.refresh?.(dir);
+
+  expect(source.summary(dir)).toEqual({ files: 1, additions: 1, deletions: 0 });
+  expect(readFileSync(index).equals(before)).toBe(true);
+});

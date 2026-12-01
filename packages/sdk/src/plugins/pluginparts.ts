@@ -32,7 +32,7 @@ import { basename, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { readJsonObject } from '../utils/jsonfile.js';
 import { isRecord, strings } from '../utils/values.js';
 import type { Bag } from '../types/common.js';
-import { mcpServerCustomization } from './mcpserver.js';
+import { mcpServerCustomization } from '../tools/mcpserver.js';
 
 /** One part as it was found: what it is called, and the file it came out of. */
 interface Found {

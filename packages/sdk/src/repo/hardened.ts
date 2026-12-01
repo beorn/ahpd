@@ -32,7 +32,9 @@ export const gitArgv = (dir: string, args: readonly string[]): string[] => {
   // `git -C ''` runs in the current folder: a folder lost on the way here would
   // run git in whatever repository this process was started in.
   if (dir === '') throw new Error(`git ${own.join(' ')} was given no folder to run in`);
-  return [...GIT_HARDENED, '-C', dir, ...own];
+  // Porcelain diff can refresh the index even with GIT_OPTIONAL_LOCKS=0.
+  const diffConfig = subcommand === 'diff' ? ['-c', 'diff.autoRefreshIndex=false'] : [];
+  return [...GIT_HARDENED, '-C', dir, ...diffConfig, ...own];
 };
 
 /** Every `git` this process started through `runGit` that has not closed yet. */

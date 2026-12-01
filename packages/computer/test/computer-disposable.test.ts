@@ -1113,7 +1113,7 @@ it('adopts its own leftover whatever else is still loading', async () => {
   keeping(loaded);
   expect(problems).toEqual([]);
 
-  await until(() => lines.some((one) => one.includes('left-behind')), 400);
+  await until(() => lines.some((one) => one.includes('left-behind')));
   expect(lines.some((one) => one.includes('is held for echo:/one'))).toBe(true);
   expect(lines.some((one) => one.includes('left the disposable machine left-behind alone'))).toBe(false);
 });
@@ -1138,7 +1138,7 @@ it('ignores a leave for a session the machine does not hold', async () => {
     [],
     (line) => { lines.push(line); },
   );
-  await until(() => lines.some((one) => one.includes('left-behind left behind; it goes 1000ms from now')), 400);
+  await until(() => lines.some((one) => one.includes('left-behind left behind; it goes 1000ms from now')));
 
   /*
    * A session this machine never had, which is what a signal from another
@@ -1154,7 +1154,7 @@ it('ignores a leave for a session the machine does not hold', async () => {
   // The removal is a subprocess, so it lands on real time whatever the clock
   // says: waited for rather than slept past, which is what makes this hold
   // when the whole suite is running beside it.
-  await until(() => held(state).machines.length === 0, 400);
+  await until(() => held(state).machines.length === 0);
   expect(held(state).machines.map((one) => one.name)).toEqual([]);
 });
 

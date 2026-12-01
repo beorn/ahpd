@@ -42,6 +42,7 @@ export interface Handlers {
   heardElicitationComplete(notification: CompleteElicitationNotification): void;
   answerElicitation(requestId: string, accepted: boolean, answers: Bag, response?: 'accept' | 'decline' | 'cancel'): boolean;
   settleElicitations(): void;
+  settleHolds(): void;
   readTextFile(request: ReadTextFileRequest): Promise<ReadTextFileResponse>;
   writeTextFile(request: WriteTextFileRequest): Promise<WriteTextFileResponse>;
   createTerminal(request: CreateTerminalRequest): Promise<CreateTerminalResponse>;
@@ -81,7 +82,7 @@ const PERMISSION_KINDS: Readonly<Partial<Record<ToolKind, PermissionKind>>> = {
 };
 
 export function createHandlers(ctx: SessionContext): Handlers {
-  const { emit, provider, start, cwd, seeds, replay, permissions, terminals, elicitations } = ctx;
+  const { emit, provider, start, cwd, replay, permissions, terminals, elicitations } = ctx;
 
   /**
    * One command the server offers, as the skill a client draws.
@@ -753,15 +754,9 @@ export function createHandlers(ctx: SessionContext): Handlers {
     if (held !== undefined) held.entry = entry;
     emit('session', { type: 'session/inputNeededSet', request: entry });
     /*
-     * The question this client gave up on (#39441): its `toolRequestBoundMs`
-     * passed, the server was answered with that bound's error, and nothing
-     * waits on the person any more. Left drawn, it is a decision a person can
-     * still make and nobody receives. So the call is said confirmed as
-     * `skipped`, the protocol's reason for a confirmation the person was never
-     * let give, which moves the chat's call off `pending-confirmation` and the
-     * host takes the session's entry down from that. Not `denied`: nobody
-     * refused it, so the failure the server reports for the call is not a
-     * denial either. Nothing happens if an answer or a stop ended it first.
+     * A withdrawal or request deadline ends the question without a decision.
+     * The chat records it as `skipped` and the host removes the session entry.
+     * A person's answer or a stop may already have settled it.
      */
     signal?.addEventListener('abort', () => {
       if (held === undefined || permissions.get(toolCallId) !== held) return;
@@ -779,7 +774,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
         mapped.asked = false;
         mapped.readied = held.readied;
       }
-      ctx.options.log?.(`${ctx.provider}: took a permission nobody answered in time off the chat: ${toolCallId}`, 'warn');
+      ctx.options.log?.(`${ctx.provider}: removed a cancelled permission from the chat: ${toolCallId}`, 'warn');
       emit('chat', { type: 'chat/toolCallConfirmed', turnId, toolCallId, approved: false, reason: 'skipped' });
       held.settle('cancelled');
     }, { once: true });
@@ -968,6 +963,22 @@ export function createHandlers(ctx: SessionContext): Handlers {
   };
 
   /**
+   * Every held pass-through call nobody will sign in for now, ended with no
+   * token.
+   *
+   * A hold is a request the agent is blocked on, the same as a permission or a
+   * question, so a stopped turn and a closed session end it too. With no token
+   * the pass-through answers the 401 the upstream refused the request with,
+   * which is what the agent would have got had the request not been held. The
+   * answering is the pass-through's; this only ends the wait, and empties the
+   * map the session's status reads as input needed.
+   */
+  const settleHolds = (): void => {
+    for (const waiters of [...ctx.holdWaiters.values()]) for (const wake of [...waiters]) wake(undefined);
+    ctx.holdWaiters.clear();
+  };
+
+  /**
    * Every permission nobody will answer now, settled `cancelled`.
    *
    * The protocol asks a client that stops a turn to answer what its server is
@@ -1068,6 +1079,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
     answerElicitation,
     settlePermissions,
     settleElicitations,
+    settleHolds,
     confirm,
   };
 }

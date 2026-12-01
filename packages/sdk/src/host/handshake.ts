@@ -225,7 +225,9 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
     connection.tokens.delete(key);
     log(`${connection.clientId || 'a client'}'s token for ${held.resource}${held.target === undefined ? '' : ` at ${held.target.customizationId}`} expired`);
     void expiredOnServer(held.resource, held.target).then((taken) => {
-      if (taken) return;
+      // A token renewed while the backend was deciding puts one under this key
+      // again, and its client has answered: nobody is told it ran out.
+      if (taken || connection.tokens.has(key)) return;
       connection.peer.notify('auth/required', {
         // An MCP server's requirement is drawn on its session, and a token
         // aimed at one names that session itself.
@@ -238,15 +240,19 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
   /**
    * Whether a chat of a targeted token's session took its expiry: a backend
    * that answers true draws its server `authRequired` with reason `expired`
-   * itself. A token with no target, a session gone and a chat that throws
-   * take nothing, and a session whose chats take nothing is logged once.
+   * itself. A token with no target and a session gone take nothing, a chat
+   * that throws takes nothing and is logged with its error, and a session
+   * whose chats take nothing is logged once.
    */
   const expiredOnServer = async (resource: string, target: Target | undefined): Promise<boolean> => {
     if (target === undefined) return false;
     const held = sessions.get(target.session);
     if (held === undefined) return false;
     const answers = await Promise.all([...held.chats.values()]
-      .map((chat) => chat.expired?.(resource, target.customizationId).catch(() => false) ?? Promise.resolve(false)));
+      .map((chat) => chat.expired?.(resource, target.customizationId).catch((error: unknown) => {
+        log(`${target.session}'s chat could not take the expired token for ${resource}: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+        return false;
+      }) ?? Promise.resolve(false)));
     if (answers.includes(true)) return true;
     if (!expiryUntaken.has(held)) {
       expiryUntaken.add(held);

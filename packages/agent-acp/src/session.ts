@@ -187,7 +187,7 @@ export function acpSession(
      * question it asked is the same wait by another name.
      */
     status: (): number => statusOf({
-      waiting: ctx.permissions.size > 0 || ctx.elicitations.size > 0,
+      waiting: ctx.permissions.size > 0 || ctx.elicitations.size > 0 || ctx.holdWaiters.size > 0,
       active: ctx.active !== undefined,
       failed: ctx.error !== undefined,
     }),
@@ -201,6 +201,7 @@ export function acpSession(
     proxies: new Map(),
     serverTokens: new Map(),
     managedServerTokens: new Map(),
+    holdWaiters: new Map(),
     resources: new Map(),
     modes: undefined,
     active: undefined,
@@ -246,7 +247,7 @@ export function acpSession(
     elicitations: new Map(),
   } as unknown as SessionContext;
 
-  const { values, turns, seeds, replay, permissions, terminals } = ctx;
+  const { values, turns, replay, permissions, terminals } = ctx;
 
   Object.assign(ctx, createConfig(ctx));
   Object.assign(ctx, createHandlers(ctx));
@@ -429,6 +430,10 @@ export function acpSession(
      * And so are the calls out with clients, for the same reason: a client is
      * asked for one, the agent is blocked on the request it made for that call,
      * and neither is any longer anything this turn will finish.
+     *
+     * A pass-through request held on a server's sign-in is that same wait. No
+     * one will sign in for a turn that has stopped, so the hold ends and the
+     * request is answered the 401 it was refused with.
      */
     abort: () => {
       ctx.pendingTurns.length = 0;
@@ -437,6 +442,7 @@ export function acpSession(
       ctx.cancelRequested = true;
       ctx.settlePermissions();
       ctx.settleElicitations();
+      ctx.settleHolds();
       ctx.calls.release('The turn was stopped');
       const connection = ctx.live;
       if (connection !== undefined && ctx.acpSessionId !== undefined) {
@@ -559,6 +565,8 @@ export function acpSession(
       }
       ctx.serverTokens.set(named, token);
       publishServers(ctx, serverNames(ctx), (one, was) => one === named && was.kind === 'authRequired' ? { kind: 'ready' } : was);
+      // A call held on this server's sign-in goes again with the token it just got.
+      for (const wake of [...(ctx.holdWaiters.get(named) ?? [])]) wake(token);
       return true;
     },
     /*
@@ -614,11 +622,14 @@ export function acpSession(
        *
        * A client's call is the third of those. The agent is blocked on the
        * request it made for one, the client is holding an entry that is about to
-       * be on no channel at all, and neither ends by being left alone.
+       * be on no channel at all, and neither ends by being left alone. A
+       * pass-through request held on a sign-in is the same wait, ended the same
+       * way.
        */
       for (const held of permissions.values()) held.settle('cancelled');
       permissions.clear();
       ctx.settleElicitations();
+      ctx.settleHolds();
       ctx.calls.release('The session was closed');
       for (const held of terminals.values()) held.handle.release();
       terminals.clear();
