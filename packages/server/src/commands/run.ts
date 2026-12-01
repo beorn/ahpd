@@ -891,6 +891,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     version: version(),
     ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
     onProblem: (message) => { stamp(message, 'warn'); },
+    // The same line an admission and a session tool write, so a person's tool
+    // call is in the one audit a session's is (#39713).
+    onDecision: (line) => { stamp(line, 'warn'); },
   });
   /*
    * What one listener serves over HTTP: the model API when it is there, in

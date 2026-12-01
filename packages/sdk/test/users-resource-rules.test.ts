@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { coveringSelector, resolveTarget, selectorText } from '../src/access/resourcerules.js';
-import { fileUsers, resourceReach } from '../src/access/users.js';
+import { fileUsers, reachOfCaller, resourceReach } from '../src/access/users.js';
 import { createHost, ROOT } from '../src/host.js';
 import { NEEDS, TARGETS } from '../src/host/gate.js';
 import { fileResources } from '../src/resources/resources.js';
@@ -172,4 +172,32 @@ it('refuses every file method in NEEDS for a bounded role when the target is out
     expect((answered as { code?: number }).code).toBe(-32009);
   }
   expect(Object.keys(TARGETS).every((method) => method in NEEDS || method === 'measureWorktreeDiskUsage' || method === 'cancelWorktreeDiskUsage')).toBe(true);
+});
+
+/*
+ * The answer a tool's workspace is checked against is the same one a file call
+ * is, and a rule that was written down is honoured even when the role holds no
+ * `file:*` grant of its own: reading it as `unbounded` handed back the whole
+ * disk the rule had taken away (#39713).
+ */
+it('bounds a role that names a folder rule with no file grant, and still widens for a role with a file grant and none', async () => {
+  writeFileSync(usersPath, JSON.stringify({
+    roles: { sessioner: ['session:write', `folder:${open}`] },
+    users: [{ id: 'ana', roles: ['sessioner'] }],
+  }));
+  const users = fileUsers({ path: usersPath });
+  const who = await users.verify(await users.mint('ana'));
+  const reach = reachOfCaller(who, true);
+  expect(reach.kind).toBe('bounded');
+  if (reach.kind !== 'bounded') throw new Error('unreachable');
+  const inside = resolveTarget(join(open, 'inside.txt'));
+  expect(inside.ok).toBe(true);
+  if (inside.ok) expect(coveringSelector(reach.selectors, inside.value)).toBeDefined();
+
+  // The widest role wins, as it does for a single grant: a second role with a
+  // file grant and no rule leaves the person host-wide.
+  await users.addRole('wide', ['file:get']);
+  await users.add('bo', ['sessioner', 'wide']);
+  const bo = await users.verify(await users.mint('bo'));
+  expect(reachOfCaller(bo, true)).toEqual({ kind: 'unbounded' });
 });

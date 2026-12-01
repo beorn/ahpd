@@ -2905,6 +2905,10 @@ export function createTooling(ctx: HostContext): Tooling {
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
         ...(one.deferLoading !== undefined ? { deferLoading: one.deferLoading } : {}),
+        // What the tool touches, carried here as it is for a session's tools:
+        // without it a bounded caller is refused every sessionless tool as
+        // undeclared, which is what `/mcp` did before this (#39713).
+        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
       }];
     });
 

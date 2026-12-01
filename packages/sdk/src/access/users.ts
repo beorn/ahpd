@@ -1195,19 +1195,25 @@ export function fileUsers(options: FileUserOptions): Users {
    */
   const fileReachOf = (roles: readonly string[], file: UserFile): ResourceRuleAnswer => {
     const selectors: ResourceSelector[] = [];
-    let answered = false;
     for (const role of roles) {
       const grants = roleIn(file.roles, role) ?? roleIn(BUILT_IN, role) ?? [];
-      const touched = grants.some((held) => FILE_GRANTS.some((one) => holds(new Set<string>([held]), one)));
-      if (!touched) continue;
-      answered = true;
       const rules = roleIn(file.roleRules, role);
       if (rules?.broken !== undefined) return { kind: 'broken', problem: rules.broken };
-      if (rules === undefined) return { kind: 'unbounded' };
+      if (rules === undefined) {
+        // A role holding a file grant and naming no rule leaves it host-wide,
+        // and the widest role wins, as `rulesFor` reads it.
+        if (grants.some((held) => FILE_GRANTS.some((one) => holds(new Set<string>([held]), one)))) return { kind: 'unbounded' };
+        continue;
+      }
+      /*
+       * A rule bounds this role's reach whether or not the role holds a
+       * `file:*` grant: a tool that names a workspace is checked against the
+       * same answer, and reading a written rule as `unbounded` because no file
+       * grant sat beside it handed back the whole disk the rule took away.
+       */
       selectors.push(...rules.selectors);
     }
-    if (!answered || selectors.length === 0) return { kind: 'unbounded' };
-    return { kind: 'bounded', selectors };
+    return selectors.length === 0 ? { kind: 'unbounded' } : { kind: 'bounded', selectors };
   };
 
   /**
