@@ -906,6 +906,29 @@ it('fails a prompt the server goes quiet on, naming the step', async () => {
   expect(escaped).toEqual([]);
 }, 15_000);
 
+it('keeps a silent prompt waiting when its silence bound is disabled', async () => {
+  const connection = connectAcp({
+    command: process.execPath,
+    args: ['-e', promptServer('')],
+    handlers: { update: () => {} },
+    startAnswerMs: 0,
+  });
+  try {
+    await connection.initialize();
+    await connection.newSession({ cwd: '/', mcpServers: [] } as never);
+    const call = connection.prompt('s', [{ type: 'text', text: 'hello' }]);
+    const outcome = await Promise.race([
+      call.then(() => 'answered', () => 'failed'),
+      new Promise((resolve) => { setTimeout(() => resolve('waiting'), 400); }),
+    ]);
+    expect(outcome).toBe('waiting');
+  }
+  finally {
+    await connection.close();
+  }
+  expect(escaped).toEqual([]);
+}, 15_000);
+
 it('gives a prompt that has begun to answer ten times the bound before it ends it', async () => {
   // One chunk, then quiet for three times the opening bound: a model thinking, not a dead turn.
   const connection = connectAcp({

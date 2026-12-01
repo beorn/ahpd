@@ -43,6 +43,19 @@ beforeEach(() => {
 });
 afterEach(() => { clearFolder(home); });
 
+/*
+ * How long one daemon start may take before it is killed, and how long a case
+ * has for the starts it makes.
+ *
+ * Each start runs the server from source, which a new process transforms
+ * again. On a Windows runner a case of one start took up to 7.4 s in a passing
+ * run and 14.2 s in a busy one, where its second case hit 20 s, so Windows has
+ * 40 s for each start and the rest keep 15 s and a case's 20 s.
+ */
+const START_MS = process.platform === 'win32' ? 40_000 : 15_000;
+/** A case's budget: its starts, and 5 s so a start's kill and its words come before vitest's timeout. */
+const caseMs = (starts: number): number => (process.platform === 'win32' ? starts * START_MS + 5_000 : 20_000);
+
 /** A daemon over stdio, given the plugins the case names, and what it said. */
 const cli = (plugins: PluginSpec[]): Promise<Said> => {
   writeFileSync(config, `${JSON.stringify({ plugins })}\n`);
@@ -61,7 +74,7 @@ const cli = (plugins: PluginSpec[]): Promise<Said> => {
   child.stdout.on('data', (chunk: Buffer) => { stdout += String(chunk); });
   child.stderr.on('data', (chunk: Buffer) => { stderr += String(chunk); });
   return new Promise((done) => {
-    const timer = setTimeout(() => { child.kill(); }, 15000);
+    const timer = setTimeout(() => { child.kill(); }, START_MS);
     child.on('exit', (code) => { clearTimeout(timer); done({ code, stdout, stderr }); });
   });
 };
@@ -78,7 +91,7 @@ it('says where the vault is, and answers a secret a plugin read from the file', 
   // nobody trusts yet.
   expect(said.stderr).toContain(`vault ${vaultFile()}\n`);
   expect(said.stderr).toContain('secret probe from the file');
-}, 20_000);
+}, caseMs(1));
 
 it('says a plugin took the vault over, and hands its secret to the plugins after it', async () => {
   const refused = await cli([BACKEND, READER, VAULT]);
@@ -93,4 +106,4 @@ it('says a plugin took the vault over, and hands its secret to the plugins after
   expect(taken.stderr).toContain(`vault from a plugin\n`);
   expect(taken.stderr).toContain('secret probe from the plugin');
   expect(taken.stderr).not.toContain('from the file');
-}, 20_000);
+}, caseMs(2));

@@ -340,7 +340,7 @@ it('reports a file it cannot use, and says nothing it read out of it', async () 
 
 it('loads as a plugin, advertises push, and serves a registration through the host', async () => {
   const where = dir();
-  const { options, loaded, problems } = await loadPlugins([{ name: SOURCE, options: {} }], {
+  const { options, loaded, problems } = await loadPlugins([{ name: SOURCE, options: {}, grants: ['session:list'] }], {
     base: base(where), configDir: where, cwd: REPO, log: () => {},
   });
   expect(problems).toEqual([]);

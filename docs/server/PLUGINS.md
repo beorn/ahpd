@@ -44,6 +44,7 @@ ahpd restart
 | `ahpd plugin available` | Show what the [plugin lists](#plugin-lists) offer, and which you installed |
 | `ahpd plugin apply` | Load what the configuration now names, after you edited `config.json` by hand |
 | `ahpd plugin reload <name>...` | Import a plugin again, because its code changed. The configuration is not read |
+| `ahpd plugin update <name> --grant` | Update, and write the grants the new version asks for into its entry without asking |
 
 A bare name installs the newest version that fits this daemon. `@ahpd/agent-pi@1.2.0` or a tag goes to npm as written.
 
@@ -69,9 +70,12 @@ ahpd looks for a bare name in the configuration directory only. Use `ahpd plugin
 ```bash
 ahpd plugin update all          # every plugin
 ahpd plugin update @ahpd/agent-pi
+ahpd plugin update @ahpd/agent-pi --grant
 ```
 
 Each plugin moves to its newest version whose `@ahpd/sdk` range admits the sdk this daemon ships, in an npm call of its own, so one npm cannot install stops no other, as VS Code updates each extension and answers each. A plugin with no version that fits is named and left as it is, and a plugin installed from a path, git or a URL is left as it is.
+
+An update reads the manifest of each version it lands. A version that asks for a grant its entry does not hold is named, and so is each grant the entry holds that the new version no longer asks for; an update never removes a grant. At a terminal the update asks to write the new grants, `--grant` writes them without asking, and on a pipe, with `--json` or served it names them and writes none.
 
 ## Options
 

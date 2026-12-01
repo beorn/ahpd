@@ -1,6 +1,6 @@
 {
   "name": "@ahpd/computer",
-  "version": "0.16.0-rc.2",
+  "version": "0.16.0-rc.4",
   "type": "module",
   "os": ["linux", "darwin"],
   "description": "Computers integration. Run ahpd sessions in isolated machines: Docker containers, VMs or ssh boxes.",
@@ -64,7 +64,7 @@
     "test": "cd ../.. && node tools/test-run.mjs packages/computer/test"
   },
   "peerDependencies": {
-    "@ahpd/sdk": ">=0.16.0-rc.2 <0.17.0-0"
+    "@ahpd/sdk": ">=0.16.0-rc.4 <0.17.0-0"
   },
   "dependencies": {
     "@ahpio/sandbox-runtime": "0.0.83",

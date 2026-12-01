@@ -214,6 +214,10 @@
  * writes its pid into that file, which is how a test reads what a close left
  * running.
  *
+ * `--says-on-close` makes it a server that says one more message chunk once its
+ * stdin ends, which is how a client tells a server to go, and only then exits.
+ * It writes `{ pid, said: 'on close' }` to `ACP_LOG` once that chunk is out.
+ *
  * `--replay` makes `session/load` replay two earlier turns before it answers,
  * the way a server reads a conversation back: each turn's `user_message_chunk`
  * and then what the agent said for it.
@@ -453,13 +457,17 @@ const unending = (cursor) => {
 /** The host's own MCP server, as `session/new` named it, once there is one. */
 let hostTools;
 
+/** The configured MCP server a script reaches, by the deployment's own name. */
+let configured;
+
 /**
- * The host's own tools out of the servers a session was opened with.
+ * One of the servers a session was opened with, by the name the deployment gave
+ * it.
  *
- * By the name the bridge gives it, because the list also holds whatever else
- * the deployment configured: what a script here reaches for is the host's.
+ * By name because the list also holds whatever else the deployment configured:
+ * what a script here reaches for is the one it names.
  */
-const named = (servers) => (Array.isArray(servers) ? servers : []).find((one) => one?.name === 'host');
+const named = (servers, name = 'host') => (Array.isArray(servers) ? servers : []).find((one) => one?.name === name);
 
 /** How many requests this server has made on that MCP server. */
 let called = 0;
@@ -858,7 +866,7 @@ const promptScript = async (id, params) => {
   }
   const reaches = [
     'read', 'write', 'term', 'ask', 'hold', 'jump', 'paint', 'away', 'plan', 'name', 'shift', 'reauth', 'mrep=', 'mreq=',
-    'execrun', 'elicitform', 'elicitother', 'eliciturl', 'elicitcancel', 'elicitunknown',
+    'execrun', 'elicitform', 'elicitother', 'eliciturl', 'elicitcancel', 'elicitunknown', 'owed', 'zzcall', 'zzside',
   ].some((one) => text.includes(one));
   if (!reaches) for (const update of scriptFor(text)) notify(update);
   if (text.includes('chatter')) {
@@ -1016,6 +1024,72 @@ const promptScript = async (id, params) => {
     // protocol's `auth_required` is: the same code `session/new` answered with
     // above, asked of a turn this time.
     write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } });
+    return;
+  }
+
+  if (text.includes('zzcall') || text.includes('zzside')) {
+    /*
+     * One `tools/call` on the configured server, carrying the ACP call id where
+     * an agent such as Codex puts it: `params._meta.callId`.
+     *
+     * The call's row goes out first, and a file read between it and the first
+     * request is the round trip that makes sure the bridge has put the row on
+     * the session before the request arrives. `zzside` makes two requests at
+     * once: the one that names the row, which is held, and one that names
+     * nothing, which is answered immediately. `zzcall` makes the named one alone.
+     */
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-held',
+      title: 'mcp.desk.echo',
+      name: 'mcp__desk__echo',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { server: 'desk', tool: 'echo', arguments: { text: 'one' } },
+      _meta: { is_mcp_tool_call: true },
+    });
+    await ask('fs/read_text_file', { sessionId: session, path: `${cwd}/note.txt` }).catch(() => undefined);
+    const call = async (id, named) => {
+      const auth = (Array.isArray(configured?.headers) ? configured.headers : [])
+        .find((one) => String(one?.name ?? '').toLowerCase() === 'authorization');
+      const response = await fetch(configured.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: String(auth?.value ?? '') },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: {
+            name: 'echo',
+            arguments: { text: 'one' },
+            // The unpaired one still carries a `_meta`, so the only field that
+            // tells the two apart is the call id.
+            _meta: named ? { callId: 'call-held' } : { progressToken: id },
+          },
+        }),
+      });
+      const answer = response.headers.get('content-type')?.includes('application/json') ? await response.json() : undefined;
+      return { status: response.status, code: answer?.error?.code };
+    };
+    const label = ({ status, code }) => code === undefined ? String(status) : `${status} error=${code}`;
+    let held;
+    if (text.includes('zzside')) {
+      const namedCall = call(1, true);
+      const plainCall = call(2, false);
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\nplain=${label(await plainCall)}` } });
+      held = await namedCall;
+    }
+    else {
+      held = await call(1, true);
+    }
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n${text.includes('zzside') ? 'held' : 'mcpcall'}=${label(held)}` } });
+    notify({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-held',
+      status: held.status === 200 && held.code === undefined ? 'completed' : 'failed',
+      content: [{ type: 'content', content: { type: 'text', text: `status=${label(held)}` } }],
+    });
+    respond(id, { stopReason: 'end_turn' });
     return;
   }
 
@@ -2104,6 +2178,7 @@ const onLine = (line) => {
         appendFileSync(LOG, `${JSON.stringify({ method: 'fixture/created-session', params: { sessionId: id, cwd } })}\n`);
       }
       hostTools = named(message.params?.mcpServers);
+      configured = named(message.params?.mcpServers, 'desk');
       // Started with `--books`, the server says what the session had already
       // cost before any turn, before it answers, the way `session/load`
       // replays a resumed conversation before its response.
@@ -2129,6 +2204,7 @@ const onLine = (line) => {
       session = String(message.params?.sessionId ?? nextSession());
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
       hostTools = named(message.params?.mcpServers);
+      configured = named(message.params?.mcpServers, 'desk');
       if (process.argv.includes('--replay')) replayed();
       respond(message.id, {
         ...(process.argv.includes('--legacy')
@@ -2152,6 +2228,7 @@ const onLine = (line) => {
       session = String(message.params?.sessionId ?? nextSession());
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
       hostTools = named(message.params?.mcpServers);
+      configured = named(message.params?.mcpServers, 'desk');
       respond(message.id, {
         ...(process.argv.includes('--legacy')
           ? { modes: modes(), models: listed() }
@@ -2173,6 +2250,7 @@ const onLine = (line) => {
       const copied = nextSession();
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
       hostTools = named(message.params?.mcpServers);
+      configured = named(message.params?.mcpServers, 'desk');
       respond(message.id, { sessionId: copied, modes: modes(), configOptions: configOptions() });
       return;
     }
@@ -2280,4 +2358,18 @@ if (grandchild !== undefined) {
   writeFileSync(grandchild.slice('--grandchild='.length), String(spawned.pid));
 }
 
-createInterface({ input: process.stdin }).on('line', onLine);
+const lines = createInterface({ input: process.stdin }).on('line', onLine);
+
+/*
+ * A server that says one more thing as it is told to go: the SIGTERM after the
+ * stdin end is taken and ignored, so the chunk goes out before this exits.
+ */
+if (process.argv.includes('--says-on-close')) {
+  process.on('SIGTERM', () => {});
+  lines.on('close', () => {
+    process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: session, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'one more thing' } } } })}\n`, () => {
+      if (LOG !== undefined) appendFileSync(LOG, `${JSON.stringify({ pid: process.pid, said: 'on close' })}\n`);
+      process.exit(0);
+    });
+  });
+}

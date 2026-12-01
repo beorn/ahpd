@@ -858,6 +858,8 @@ export const apply: Plugin['apply'] = (host, options) => {
       if (event.sender !== undefined || event.reason.kind === 'cancelled') return;
       const failed = event.reason.kind === 'error' || event.reason.kind === 'rejected' ? event.reason.error.message : undefined;
       void (async (): Promise<void> => {
+        // A turn of a session that is no bot's is not read: the host refuses it.
+        if (!await wake.ours(event.session)) return;
         const { channels } = await connection();
         const text = await channels.hold(event.channel, (state) => textOf(state, event.turnId));
         await wake.spoke(event.session, event.channel, text, failed);

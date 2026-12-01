@@ -60,6 +60,12 @@ RUN set -eu; \
     npm install -g --prefix /opt/ahpd $allow \
       /tmp/pack/ahpd-server-*.tgz /tmp/pack/ahpd-sdk-*.tgz
 
+# The packed sdk, kept with its file name, is what a plugin install in the
+# volume takes the sdk from: an image built after a version bump and before
+# its tag ships an sdk that npm does not serve yet. AHPD_SDK_FOLDER names it.
+RUN mkdir -p /opt/ahpd/sdk \
+ && cp /tmp/pack/ahpd-sdk-*.tgz /opt/ahpd/sdk/
+
 # 3. Runtime ----------------------------------------------------------------
 FROM ${NODE_IMAGE} AS runtime
 
@@ -102,7 +108,8 @@ COPY --chmod=0755 docker/entrypoint.sh /opt/ahpd/entrypoint.sh
 
 ENV PATH=/opt/ahpd/bin:/home/ahpd/.npm-global/bin:$PATH \
     NPM_CONFIG_PREFIX=/home/ahpd/.npm-global \
-    AHPD_SERVICE=container
+    AHPD_SERVICE=container \
+    AHPD_SDK_FOLDER=/opt/ahpd/sdk
 
 WORKDIR /work
 VOLUME ["/home/ahpd"]

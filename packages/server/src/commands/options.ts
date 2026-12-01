@@ -796,7 +796,7 @@ export const serverFields = {
   agentOffSessions: {
     type: 'string',
     enum: ['sleep', 'finish'],
-    description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish. Either way a session resumes its conversation when the agent is on again.',
+    description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish, then puts the session to sleep. Either way a queued message waits, and runs when the agent is on again, which wakes the session into its conversation.',
   },
   zshFolder: {
     type: 'string',

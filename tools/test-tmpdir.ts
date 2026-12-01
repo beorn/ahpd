@@ -10,6 +10,22 @@ import { armReap, TEST_RUN } from './test-reap.ts';
 export const TEST_RUN_DIR = 'AHPD_TEST_RUN_DIR';
 
 /**
+ * The askpass variables an ahpd session gives the shell of a chat, from
+ * `envFor` in `packages/sdk/src/host/shellauth.ts`, which `test-run.mjs` also
+ * leaves out of vitest's environment. A run drops them, so a
+ * shell-authentication case reads none of them and passes in an ahpd
+ * session's shell as in any other.
+ */
+export const ASKPASS_VARS = [
+  'SUDO_ASKPASS',
+  'SSH_ASKPASS',
+  'SSH_ASKPASS_REQUIRE',
+  'GIT_ASKPASS',
+  'AHPD_SHELL_AUTH_SOCKET',
+  'AHPD_SHELL_AUTH_TOKEN',
+] as const;
+
+/**
  * Remove a run's folder, and say a folder Windows will not let go of, not
  * throw it. Every test has passed or failed by now, and a file a process still
  * holds open fails the removal with `EBUSY` or `EPERM`; a throw here failed a
@@ -42,6 +58,12 @@ export const removeRun = (run: string): void => {
  * run of its own.
  */
 export default function setup(project?: { config?: { root?: string } }): () => void {
+  /*
+   * An ahpd session's shell carries the askpass variables the host gives it,
+   * and a run started in that shell must see none of them. Deleted before any
+   * worker starts, so the workers inherit an environment without them.
+   */
+  for (const name of ASKPASS_VARS) delete process.env[name];
   const checkout = project?.config?.root;
   // An archive has no checkout metadata. A worktree's .git can be a file.
   // Answered here rather than through tools/git.ts: this file is loaded by the

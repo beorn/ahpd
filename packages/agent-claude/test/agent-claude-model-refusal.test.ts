@@ -52,8 +52,11 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
     // Read by one reader, as the SDK reads a CLI's input: a second `next()` on
     // the same generator queues behind the first, which would make an absent
     // prompt look like a late one.
+    // Into the array of the case that started this query, so a prompt that
+    // comes after the case has ended is not read by the next one.
+    const prompts = sdk.prompts;
     void (async () => {
-      for await (const one of given.prompt) sdk.prompts.push(String(((one as Bag).message as Bag).content));
+      for await (const one of given.prompt) prompts.push(String(((one as Bag).message as Bag).content));
     })();
     return {
       async *[Symbol.asyncIterator]() {
@@ -140,7 +143,7 @@ it('runs a turn on the model it has when the CLI refuses the one it named, and s
   await settle();
   sdk.push(ended());
   await settle();
-  expect(prompts).toEqual(['first']);
+  await vi.waitFor(() => { expect(prompts).toEqual(['first']); }, { timeout: 10_000 });
 
   session.changeModel({ id: 'claude-2.1' });
   session.sendMessage('t2', 'second');
@@ -148,14 +151,14 @@ it('runs a turn on the model it has when the CLI refuses the one it named, and s
   await settle();
 
   // Sent on the model the session has, the refusal logged, and nothing ended in error.
-  expect(prompts).toEqual(['first', 'second']);
+  await vi.waitFor(() => { expect(prompts).toEqual(['first', 'second']); }, { timeout: 10_000 });
   expect(message('t2').model).toEqual({ id: 'opus' });
   expect(chat()).not.toContain('chat/error');
   expect(logged.some((line) => line.includes("The harness would not take model claude-2.1: Model 'claude-2.1' not found"))).toBe(true);
 
   sdk.push(ended());
   await settle();
-  expect(prompts).toEqual(['first', 'second', 'third']);
+  await vi.waitFor(() => { expect(prompts).toEqual(['first', 'second', 'third']); }, { timeout: 10_000 });
   expect(message('t3').model).toEqual({ id: 'opus' });
 });
 
@@ -168,7 +171,7 @@ it('runs on a model the CLI takes, and says which one, as before', async () => {
 
   expect(sdk.asked).toEqual(['opus']);
   expect(message('t1').model).toEqual({ id: 'opus' });
-  expect(prompts).toEqual(['first']);
+  await vi.waitFor(() => { expect(prompts).toEqual(['first']); }, { timeout: 10_000 });
   // The host said the turn's start; the session says nothing of it, and no error.
   expect(chat().filter((one) => one === 'chat/turnStarted' || one === 'chat/error')).toEqual([]);
 });
@@ -194,10 +197,10 @@ it('holds a turn handed behind a turn that is switching models, and sends the pr
   // The switch has gone through and the first turn is running alone. A turn
   // naming no model skips the wait entirely, so this is where it would have
   // overtaken it.
-  expect(prompts).toEqual(['first']);
+  await vi.waitFor(() => { expect(prompts).toEqual(['first']); }, { timeout: 10_000 });
 
   sdk.push(ended());
   await settle(30);
-  expect(prompts).toEqual(['first', 'second']);
+  await vi.waitFor(() => { expect(prompts).toEqual(['first', 'second']); }, { timeout: 10_000 });
   expect(sdk.asked).toEqual(['slow']);
 });

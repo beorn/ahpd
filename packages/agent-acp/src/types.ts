@@ -625,6 +625,16 @@ export interface AcpCall {
    * nobody's tool matches carry none.
    */
   contributor?: string;
+  /**
+   * The customization id of the MCP server whose pass-through request is held
+   * for this call, once one is.
+   *
+   * Set where a `tools/call` the upstream refused names this call in its
+   * `params._meta.callId`; every action about the call from then on carries it
+   * as the protocol's MCP contributor, which is what lets the call be marked
+   * `auth-required`.
+   */
+  mcp?: string;
   /** Whether the person allowed the call, which is what opened it for its client. */
   allowed?: boolean;
   /** Whether a `tools/call` has been found to be for this call. */

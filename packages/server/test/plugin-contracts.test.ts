@@ -72,9 +72,12 @@ describe('every shipped plugin declares its contracts', () => {
     const configDir = mkdtempSync(join(tmpdir(), 'ahpd-contracts-'));
     try {
       const options = OPTIONS[packageName];
+      // The grants its manifest asks for, as `ahpd plugin install --grant` writes them.
+      const grants = (JSON.parse(readFileSync(join(repo, 'packages', packageName, 'package.json'), 'utf8')) as { ahpd?: { grants?: string[] } }).ahpd?.grants;
       const spec: PluginSpec = {
         name: sourcePackage(packageName, mkdtempSync(join(configDir, 'package-'))),
         ...(options === undefined ? {} : { options }),
+        ...(grants === undefined ? {} : { grants }),
       };
       const { loaded, problems } = await loadPlugins([spec], {
         base: base(configDir),

@@ -24,6 +24,8 @@ export const PROCESS_CASE_MS = 20_000;
  * under test, set by its file or its block.
  *
  * The import goes through vite's transform, which takes about 2 s for a
- * plugin on an idle machine and more than 5 s at a load near 15.
+ * plugin on an idle machine and more than 5 s at a load near 15. On a Windows
+ * runner the computer plugin's import takes 12 s to 15 s in a passing run and
+ * more than 20 s in a busy one, so Windows has 60 s and the rest 20 s.
  */
-export const IMPORT_CASE_MS = 20_000;
+export const IMPORT_CASE_MS = process.platform === 'win32' ? 60_000 : 20_000;

@@ -48,8 +48,11 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
     // Read by one reader, as the SDK reads a CLI's input: a second `next()` on
     // the same generator queues behind the first, which would make an absent
     // prompt look like a late one.
+    // Into the array of the case that started this query, so a prompt that
+    // comes after the case has ended is not read by the next one.
+    const said = sdk.said;
     void (async () => {
-      for await (const one of given.prompt) sdk.said.push(((one as Bag).message as Bag).content as string | Bag[]);
+      for await (const one of given.prompt) said.push(((one as Bag).message as Bag).content as string | Bag[]);
     })();
     return {
       async *[Symbol.asyncIterator]() {
@@ -77,6 +80,16 @@ const { createSession } = await import('../src/session.js');
 
 const settle = async (times = 30): Promise<void> => {
   for (let i = 0; i < times; i++) await new Promise((r) => { setTimeout(r, 0); });
+};
+
+/*
+ * Wait until the CLI has read what a case expects. A turn reads its
+ * attachments before its prompt is sent, and on a busy runner that took
+ * longer than `settle`. A check that a prompt has not come yet still settles,
+ * since an absence has nothing to wait for.
+ */
+const heard = async (said: unknown[], expected: unknown[]): Promise<void> => {
+  await vi.waitFor(() => { expect(said).toEqual(expected); }, { timeout: 10_000 });
 };
 
 /** A folder of real files, because a part's bytes are read off disk. */
@@ -166,8 +179,7 @@ async function open(context?: string) {
 it('sends a message with no attachments as the string it always was', async () => {
   const { session, said } = await open();
   session.sendMessage('t1', 'what is this');
-  await settle();
-  expect(said).toEqual(['what is this']);
+  await heard(said, ['what is this']);
 });
 
 it('sends a pasted image as an image, and one too large by path', async () => {
@@ -176,9 +188,7 @@ it('sends a pasted image as an image, and one too large by path', async () => {
     written(smallImage, 'small.png', 'image/png'),
     written(largeImage, 'large.png', 'image/png'),
   ]);
-  await settle();
-
-  expect(said).toEqual([[
+  await heard(said, [[
     textBlock('look'),
     imageBlock(smallImage, 'image/png'),
     references(`${largeImage} ${READ_ONLY}`),
@@ -191,9 +201,7 @@ it('inlines a pasted text up to 64 KiB and names what is larger', async () => {
     written(note, 'note.txt', 'text/plain'),
     written(longText, 'long.txt', 'text/plain'),
   ]);
-  await settle();
-
-  expect(said).toEqual([[
+  await heard(said, [[
     textBlock('read this'),
     textBlock('note.txt (lines 1-2):\n```\none\ntwo\n```'),
     references(`${longText} ${READ_ONLY}`),
@@ -203,8 +211,7 @@ it('inlines a pasted text up to 64 KiB and names what is larger', async () => {
 it('inlines a text of exactly the limit, which is the largest one that fits', async () => {
   const { session, said } = await open();
   session.sendMessage('t1', 'read this', undefined, [written(pasted, 'pasted.txt', 'text/plain')]);
-  await settle();
-  expect(said).toEqual([[
+  await heard(said, [[
     textBlock('read this'),
     textBlock(`pasted.txt (lines 1-1):\n\`\`\`\n${'x'.repeat(TEXT_LIMIT)}\n\`\`\``),
   ]]);
@@ -216,9 +223,7 @@ it('names a PDF and anything of an unknown type, because a document block is not
     written(pdf, 'paper.pdf', 'application/pdf'),
     written(unknown, 'blob.bin', 'application/octet-stream'),
   ]);
-  await settle();
-
-  expect(said).toEqual([[
+  await heard(said, [[
     textBlock('here'),
     references(`${pdf} ${READ_ONLY}`, `${unknown} ${READ_ONLY}`),
   ]]);
@@ -227,18 +232,15 @@ it('names a PDF and anything of an unknown type, because a document block is not
 it('names a file somebody picked, which is one they work in rather than paste', async () => {
   const { session, said } = await open();
   session.sendMessage('t1', 'look at this', undefined, [existing(picked, 'picked.txt', 'text/plain')]);
-  await settle();
   // Small and textual, and still named: only a file this host wrote is the
   // message's own, and a copy of somebody's buffer is not what they attached.
-  expect(said).toEqual([[textBlock('look at this'), references(picked)]]);
+  await heard(said, [[textBlock('look at this'), references(picked)]]);
 });
 
 it('keeps the side chat\'s carried prefix in the first block', async () => {
   const { session, said } = await open('what came before');
   session.sendMessage('t1', 'and now', undefined, [written(smallImage, 'small.png', 'image/png')]);
-  await settle();
-
-  expect(said).toEqual([[
+  await heard(said, [[
     textBlock('what came before\n\nand now'),
     imageBlock(smallImage, 'image/png'),
   ]]);
@@ -247,15 +249,14 @@ it('keeps the side chat\'s carried prefix in the first block', async () => {
 it('sends a turn handed while another runs with its image when its turn comes', async () => {
   const { session, said } = await open();
   session.sendMessage('t1', 'first');
-  await settle();
+  await heard(said, ['first']);
   session.sendMessage('t2', 'second', undefined, [written(smallImage, 'small.png', 'image/png')]);
   await settle();
   // Waiting for the turn in front of it, so nothing of it has reached the CLI yet.
   expect(said).toEqual(['first']);
 
   sdk.push(ended());
-  await settle();
-  expect(said).toEqual([
+  await heard(said, [
     'first',
     [textBlock('second'), imageBlock(smallImage, 'image/png')],
   ]);
@@ -264,22 +265,19 @@ it('sends a turn handed while another runs with its image when its turn comes', 
 it('sends a turn handed while another runs with no attachments as the string it always was', async () => {
   const { session, said } = await open();
   session.sendMessage('t1', 'first');
-  await settle();
+  await heard(said, ['first']);
   session.sendMessage('t2', 'second');
   await settle();
   sdk.push(ended());
-  await settle();
-  expect(said).toEqual(['first', 'second']);
+  await heard(said, ['first', 'second']);
 });
 
 it('sends a steering message with its pasted text into the turn that is running', async () => {
   const { session, said } = await open();
   session.sendMessage('t1', 'first');
-  await settle();
+  await heard(said, ['first']);
   expect(session.sendSteeringMessage?.({ id: 's1', text: 'actually', attachments: [written(note, 'note.txt', 'text/plain')] })).toBe(true);
-  await settle();
-
-  expect(said).toEqual([
+  await heard(said, [
     'first',
     [textBlock('actually'), textBlock('note.txt (lines 1-2):\n```\none\ntwo\n```')],
   ]);

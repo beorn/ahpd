@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { expect, it } from 'vitest';
 import { GIT_VOLUME as MACHINE_GIT_VOLUME } from '../packages/computer/src/gitdir.ts';
 import { TEST_RUN_LABEL } from '../packages/computer/src/testrun.ts';
-import { GIT_VOLUME, reap, TEST_RUN } from './test-reap.ts';
+import { GIT_VOLUME, leftLine, reap, TEST_RUN } from './test-reap.ts';
 
 /*
  * A run's cleanup, on processes and Docker objects it made under a name of
@@ -215,3 +215,22 @@ it.skipIf(process.platform === 'win32')('cleans up after a run stopped by SIGINT
     reap(run, { say: () => {} });
   }
 }, CASE_MS);
+
+/** A Windows file time for `ms` before now, as `Win32_Process.CreationDate` gives one. */
+const fileTime = (ms: number): bigint => BigInt(Date.now() - ms + 11_644_473_600_000) * 10_000n;
+
+/*
+ * The line about a process left on Windows names what the process is, so a
+ * sighting says which one stayed: its image, how long it has run, and its
+ * command line cut to 200 characters. The listing is stubbed, so the words are
+ * checked on every platform.
+ */
+it('names the image, command line and run time of a process left on Windows', () => {
+  const commandLine = 'x'.repeat(250);
+  const line = leftLine('run', { pid: 4321, ppid: 1, started: fileTime(600_000), name: 'node.exe', commandLine });
+  expect(line).toContain('process 4321 (node.exe, ran ');
+  expect(line).toMatch(/ran 6\d\d s/u);
+  expect(line).toContain('was left running: it did not stop');
+  expect(line).toContain(`command line: ${'x'.repeat(200)}`);
+  expect(line).not.toContain('x'.repeat(201));
+});
