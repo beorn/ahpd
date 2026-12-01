@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { toolServers, type ToolsEndpoint, type ToolsServers } from '../src/tools/server.js';
+import { toolServers, type ServingCaller, type ToolsEndpoint, type ToolsServers } from '../src/tools/server.js';
 import { hostTools } from '../src/tools/index.js';
 import { selectorText } from '../src/access/resourcerules.js';
 import { reachOfCaller } from '../src/access/users.js';
@@ -69,19 +69,22 @@ const call = async (
   return { text: said.result.content[0]?.text ?? '', isError: said.result.isError === true };
 };
 
+/** What `alice` reaches: the `open` folder and nothing else. */
+const boundedReach = (): ResourceRuleAnswer => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] });
+
 /** A bounded caller whose rules are the `open` folder, and where decisions are written. */
 const bounded = (written: string[]) => ({
-  reach: (): ResourceRuleAnswer => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] }),
+  caller: (): ServingCaller => ({ who: 'alice', reach: boundedReach() }),
   lines: written,
 });
 
 /** One endpoint over these tools, with these options. */
 const serving = (
   tools: BoundTool[],
-  options: { reach?: () => ResourceRuleAnswer; onDecision?: (line: string) => void; mayRun?: Parameters<ToolsServers['open']>[3] } = {},
+  options: { caller?: () => ServingCaller; onDecision?: (line: string) => void; mayRun?: Parameters<ToolsServers['open']>[3] } = {},
 ): { servers: ToolsServers; endpoint: ToolsEndpoint } => {
   const servers = toolServers({ origin: () => ORIGIN, ...(options.onDecision === undefined ? {} : { onDecision: options.onDecision }) });
-  const endpoint = servers.open(tools, undefined, undefined, options.mayRun, options.reach);
+  const endpoint = servers.open(tools, undefined, undefined, options.mayRun, options.caller);
   if (endpoint === undefined) throw new Error('the endpoint did not open');
   return { servers, endpoint };
 };
@@ -93,7 +96,7 @@ it('refuses a bounded caller a tool that says nothing about what it touches', as
   const said = await call(servers, endpoint, 'peek', { path: join(open, 'inside.txt') });
   expect(said.isError).toBe(true);
   expect(said.text).toContain('cannot find the resource peek touches');
-  expect(written).toEqual([`access deny tool=peek resource=- rule=${RULES} reason=no-declared-resource`]);
+  expect(written).toEqual([`access deny actor=alice tool=peek resource=- rule=${RULES} reason=no-declared-resource`]);
 });
 
 it('runs a declared path inside the folder and writes the allow', async () => {
@@ -103,7 +106,7 @@ it('runs a declared path inside the folder and writes the allow', async () => {
   const said = await call(servers, endpoint, 'peek', { path: inside });
   expect(said.isError).toBe(false);
   expect(said.text).toBe(`read ${inside}`);
-  expect(written).toEqual([`access allow tool=peek resource=${inside} rule=${RULES}`]);
+  expect(written).toEqual([`access allow actor=alice tool=peek resource=${inside} rule=${RULES}`]);
 });
 
 it('refuses a declared file: URI inside the folder, and one outside it', async () => {
@@ -114,7 +117,7 @@ it('refuses a declared file: URI inside the folder, and one outside it', async (
   const outside = await call(servers, endpoint, 'peek', { path: `file://${join(base, 'secret.txt')}` });
   expect(outside.isError).toBe(true);
   expect(outside.text).toContain('is outside');
-  expect(written.at(-1)).toBe(`access deny tool=peek resource=${join(base, 'secret.txt')} rule=${RULES} reason=outside-rule`);
+  expect(written.at(-1)).toBe(`access deny actor=alice tool=peek resource=${join(base, 'secret.txt')} rule=${RULES} reason=outside-rule`);
 });
 
 it('refuses a `..` escape by where it really resolves', async () => {
@@ -127,7 +130,7 @@ it('refuses a `..` escape by where it really resolves', async () => {
 });
 
 it('refuses a symlink that leaves the folder', async () => {
-  const { servers, endpoint } = serving([tool('peek', true)], { reach: () => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] }) });
+  const { servers, endpoint } = serving([tool('peek', true)], { caller: () => ({ who: 'alice', reach: boundedReach() }) });
   const said = await call(servers, endpoint, 'peek', { path: join(open, 'escape.txt') });
   expect(said.isError).toBe(true);
   expect(said.text).toContain('is outside');
@@ -159,20 +162,20 @@ it('refuses a URI that is not a file, and a path that does not resolve', async (
 it('refuses every tool of a role whose rule itself is broken', async () => {
   const written: string[] = [];
   const { servers, endpoint } = serving([tool('peek', true)], {
-    reach: () => ({ kind: 'broken', problem: 'folder:/nowhere does not resolve' }),
+    caller: () => ({ who: 'alice', reach: { kind: 'broken', problem: 'folder:/nowhere does not resolve' } }),
     onDecision: (line) => written.push(line),
   });
   const said = await call(servers, endpoint, 'peek', { path: join(open, 'inside.txt') });
   expect(said.isError).toBe(true);
   expect(said.text).toContain('folder:/nowhere does not resolve');
-  expect(written).toEqual(['access deny tool=peek resource=- rule=- reason=broken-rule']);
+  expect(written).toEqual(['access deny actor=alice tool=peek resource=- rule=- reason=broken-rule']);
 });
 
 it('hands the resolved paths to mayRun as its fourth argument', async () => {
   const inside = join(open, 'inside.txt');
   const asked: unknown[][] = [];
   const { servers, endpoint } = serving([tool('peek', true)], {
-    reach: () => ({ kind: 'bounded', selectors: [{ kind: 'folder', realpath: open }] }),
+    caller: () => ({ who: 'alice', reach: boundedReach() }),
     mayRun: async (_one, _input, _meta, resources) => { asked.push([...(resources ?? [])]); return true; },
   });
   await call(servers, endpoint, 'peek', { path: inside });
@@ -204,7 +207,7 @@ it('never allows one of this host\'s own tools to a bounded caller without a dec
     }
     // Declared tools may still refuse for a missing property, but never for
     // naming nothing - and an allow only ever names what was declared.
-    expect(written.filter((line) => line.startsWith('access allow tool=') && line.includes(` tool=${name} `))).toEqual([]);
+    expect(written.filter((line) => line.startsWith('access allow') && line.includes(` tool=${name} `))).toEqual([]);
   }
 });
 
@@ -233,7 +236,7 @@ it('allows a tool that declares it touches no file, and says so with no resource
   };
   const { servers, endpoint } = serving([quiet], { ...bounded(written), onDecision: (line) => written.push(line) });
   expect(await call(servers, endpoint, 'count', {})).toEqual({ text: 'counted', isError: false });
-  expect(written).toEqual([`access allow tool=count resource=- rule=${RULES}`]);
+  expect(written).toEqual([`access allow actor=alice tool=count resource=- rule=${RULES}`]);
 });
 
 it('refuses a client\'s tool whatever it declares, because only this host can declare', async () => {
@@ -248,7 +251,7 @@ it('refuses a client\'s tool whatever it declares, because only this host can de
   const said = await call(servers, endpoint, 'clipboard', {});
   expect(said.isError).toBe(true);
   expect(said.text).toContain('it is a client\'s tool');
-  expect(written).toEqual([`access deny tool=clipboard resource=- rule=${RULES} reason=client-tool`]);
+  expect(written).toEqual([`access deny actor=alice tool=clipboard resource=- rule=${RULES} reason=client-tool`]);
 });
 
 it('answers broken, never unbounded, for a caller the users file cannot speak for', async () => {
@@ -301,5 +304,5 @@ it('lets a declared path inside the folder through, and records the allow', asyn
     headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ahp_resource', arguments: { uri: inside } } }),
   }));
-  expect(written).toEqual([`access allow tool=ahp_resource resource=${inside} rule=${RULES}`]);
+  expect(written).toEqual([`access allow actor=alice tool=ahp_resource resource=${inside} rule=${RULES}`]);
 });

@@ -107,10 +107,13 @@ export function mcpHandler(options: McpOptions): RequestHandler {
       // A person's tools are held to their file rules exactly as a session's are
       // (#39713 slice 2): the grant on the door is what they may call, and a rule
       // on a role is what a call may touch. Root reaches everything, as it does
-      // on the wire.
-      reach: () => (called.caller.kind === 'root'
-        ? { kind: 'unbounded' as const }
-        : reachOfCaller(called.caller.principal, options.caller.users !== undefined)),
+      // on the wire, and each decision names the caller it was made about.
+      caller: () => (called.caller.kind === 'root'
+        ? { who: 'root', reach: { kind: 'unbounded' as const } }
+        : {
+            who: called.caller.principal?.id ?? 'unknown',
+            reach: reachOfCaller(called.caller.principal, options.caller.users !== undefined),
+          }),
     };
     if (called.caller.kind === 'root') {
       return answerTools(request, { tools: options.tools({ root: true }), toolsChanged: 'list', ...bound }, { name: 'ahpd', version: options.version });
