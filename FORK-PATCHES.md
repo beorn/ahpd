@@ -66,6 +66,9 @@ Upstream status is one of:
 
 ## Patches
 
+### SDK: changeset reads preserve the checkout index
+- (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
+
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
 - `2313e766` · resolve the held command and each argument against the installed trial bundle when both paths have matching managed provenance and relative file paths. Stored records and custom paths keep their original values. · #39837 · not upstreamable: the matcher names hh's Nix trial outputs. Remove when agent records store plugin-root-relative paths and resolve them at spawn (#39840).
