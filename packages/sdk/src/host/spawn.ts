@@ -1419,8 +1419,11 @@ export function createSpawn(ctx: HostContext): Spawn {
         ask?.mayRun,
         // The caller's own file rules, read afresh at each call: a tool that
         // declares a path is held to them exactly as a `file:get` request is
-        // (#39713 slice 2).
-        () => reachOfCaller(ctx.principalFor(kept.owner(idOf(uri))), ctx.options.users !== undefined),
+        // (#39713 slice 2), and the lines that hold them name whose call it was.
+        () => {
+          const who = ctx.principalFor(kept.owner(idOf(uri)));
+          return { who: who?.id ?? 'unknown', reach: reachOfCaller(who, ctx.options.users !== undefined) };
+        },
       );
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];
