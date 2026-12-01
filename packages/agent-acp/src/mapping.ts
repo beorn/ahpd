@@ -167,7 +167,7 @@ const callOf = (turn: AcpTurn, update: ToolCall | ToolCallUpdate): AcpCall => {
   const call: AcpCall = {
     toolCallId: update.toolCallId,
     toolName: tool?.name ?? name,
-    displayName: glossOf(title),
+    displayName: glossOf(title) || glossOf(named ?? '') || glossOf(update.toolCallId),
     readied: false,
     asked: false,
     ...(tool === undefined ? {} : { contributor: tool.owner }),

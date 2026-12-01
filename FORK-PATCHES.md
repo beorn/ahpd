@@ -145,6 +145,7 @@ Upstream status is one of:
 - `7b995dde4`, `8ff50a503` · a client is closed for the queue behind the frame in flight, not for the frame, so a session snapshot heavier than `clientQueueBytes` no longer turns into a close-and-reconnect loop · #38703 · upstream ask not written (the bound is our own; upstream has no `clientQueueBytes`)
 
 ### acp: a tool call's label is one short line
+- (detached #39705 candidate) · replay upstream #554's blank-title fallback to the tool name and call ID, with the fork's existing one-line, 80-character label bound applied to either fallback.
 - `716fb5714` (merge; hh/integration `1260016ef`) · a tool call's label is one line - the first line of the ACP title, trimmed, capped at 80 characters, and the cap counts characters so it never splits a surrogate pair - so `displayName`, the ready's `invocationMessage` and the completion's `pastTenseMessage` stop repeating one whole command three times in every snapshot that holds the call; `toolInput` and `confirmationTitle` keep every byte · #39004 (@cto 22b90b43) · upstream ask not written (plausibly upstreamable: any client drawing a call row spends the same bytes; no ask is prepared yet)
 
 ### acp: openings, native identity and custody
