@@ -40,7 +40,7 @@ The facts were checked at `e380fa397`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - every-system-gives-a-test-20-s](task-01-every-system-gives-a-test-20-s.md) | todo | - |
+| [01 - every-system-gives-a-test-20-s](task-01-every-system-gives-a-test-20-s.md) | implemented | - |
 
 ## Risks and tradeoffs
 
@@ -48,10 +48,10 @@ The facts were checked at `e380fa397`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-every-system-gives-a-test-20-s.md](task-01-every-system-gives-a-test-20-s.md).
+- **Done so far:** task-01, the limits and their comments.
+- **Next action:** none to build; the final checklist waits on the PR's CI jobs.
 - **Open questions:** none.
-- **Watch out for:** comments that say Linux keeps five seconds, in `vitest.config.ts` and `tools/wait.ts`.
+- **Watch out for:** the last checklist item, every CI job passes on the PR, cannot be checked before the PR is opened.
 
 ## Final verification checklist
 

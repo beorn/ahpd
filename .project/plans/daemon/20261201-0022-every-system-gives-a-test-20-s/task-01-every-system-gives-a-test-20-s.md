@@ -1,6 +1,6 @@
 ---
 title: Every system gives a test 20 s
-status: todo
+status: implemented
 depends: []
 layer: "tools"
 refs:
@@ -33,3 +33,6 @@ refs:
 - Every CI job passes on the PR.
 
 ## Resume
+
+- **Done:** both limits and their comments are set; `tools/test-run.test.ts` and `packages/sdk/test/host-tools.test.ts` pass, and so does `pnpm typecheck`.
+- **Left:** the PR's CI jobs.

@@ -26,15 +26,17 @@ export default defineConfig({
     // Shards by how long each file took, so no shard is given all the slow ones.
     sequence: { sequencer: TimedSequencer },
     /*
-     * Twenty seconds on Windows, five elsewhere.
+     * Twenty seconds on every system.
      *
-     * Starting a process on Windows takes several times what it takes on
-     * Linux, and the suite starts thousands - git, shells, fixture servers. The
-     * cases that do so sit near five seconds there, and a different few of
-     * them crossed it on each run of a busy runner. Linux keeps the default,
-     * so a case that grows slow is still caught where it is cheap to see.
+     * Starting a process on a busy runner takes several times what it takes on
+     * an idle one, and the suite starts thousands - git, shells, fixture
+     * servers. A case that starts them can cross five seconds on Windows, and
+     * a stalled Linux runner spent more than four seconds on a single `git
+     * init`, failing a case it did not touch. One limit covers both, with no
+     * branch per platform, so a slow case passes wherever it runs. See
+     * `.project/decisions/a-test-has-twenty-seconds-on-every-system.md`.
      */
-    testTimeout: process.platform === 'win32' ? 20_000 : 5_000,
+    testTimeout: 20_000,
     /*
      * cofold's packages, through this runner rather than node's own loader.
      *
