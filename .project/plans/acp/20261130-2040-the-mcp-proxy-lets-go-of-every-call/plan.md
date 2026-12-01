@@ -44,9 +44,9 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-proxied-call-ends-on-any-end](task-01-a-proxied-call-ends-on-any-end.md) | todo | - |
-| [02 - a-lapsed-sign-in-leaves-the-call](task-02-a-lapsed-sign-in-leaves-the-call.md) | todo | - |
-| [03 - a-server-keeps-the-hosts-identity](task-03-a-server-keeps-the-hosts-identity.md) | todo | - |
+| [01 - a-proxied-call-ends-on-any-end](task-01-a-proxied-call-ends-on-any-end.md) | implemented | - |
+| [02 - a-lapsed-sign-in-leaves-the-call](task-02-a-lapsed-sign-in-leaves-the-call.md) | implemented | - |
+| [03 - a-server-keeps-the-hosts-identity](task-03-a-server-keeps-the-hosts-identity.md) | implemented | - |
 
 ## Risks and tradeoffs
 
@@ -54,12 +54,12 @@ The facts were checked at `1eb903fb9`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-proxied-call-ends-on-any-end.md](task-01-a-proxied-call-ends-on-any-end.md).
+- **Done so far:** tasks 01, 02 and 03 are implemented. A proxied call leaves `inflight` on a clean end, an error and a cancel, and is aborted past `clientToolTimeoutMs`. A held call whose token wait ends with nothing says `chat/toolCallAuthResolved` and loses `auth`. A customization keeps the host's `type`, `id`, `name`, `uri` and `state`.
+- **Next action:** review the three tasks, then merge the branch.
 - **Open questions:** none.
-- **Watch out for:** nothing.
+- **Watch out for:** the timeout bounds the whole proxied call, a long-lived `GET` stream included.
 
 ## Final verification checklist
 
-- [ ] An errored and a cancelled response leave `inflight` empty.
-- [ ] A held call whose token wait ends with nothing shows no sign-in.
+- [x] An errored and a cancelled response leave `inflight` empty.
+- [x] A held call whose token wait ends with nothing shows no sign-in.

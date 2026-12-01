@@ -1,6 +1,6 @@
 ---
 title: A proxied call ends on any end
-status: todo
+status: implemented
 depends: []
 layer: "sdk tools"
 refs:
@@ -31,3 +31,6 @@ A proxied call leaves `proxied.inflight` when its response ends, errors or is ca
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+- Built on 2026-11-30: `done` on flush, cancel and a rejected pipe; a timer of `clientToolTimeoutMs` aborts a call with no answer.
+- `tools-proxy.test.ts` passes through the test queue, 10 cases with 3 new ones.

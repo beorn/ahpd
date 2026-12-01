@@ -1,6 +1,6 @@
 ---
 title: A server keeps the host's identity
-status: todo
+status: implemented
 depends: []
 layer: "sdk tools"
 refs:
@@ -28,3 +28,6 @@ refs:
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+- Built on 2026-11-30: `...extra` is spread first, so `type`, `id`, `name`, `uri` and `state` keep the host's values.
+- `mcp-server-customization.test.ts` passes through the test queue, 12 cases with 1 new one.

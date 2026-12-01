@@ -68,6 +68,23 @@ describe('mcpServerCustomization', () => {
     expect(Object.keys(built)).toEqual(['enablement', 'type', 'id', 'name', 'uri', 'state']);
   });
 
+  it('keeps the host\'s identity when extra also names it', () => {
+    const built = mcpServerCustomization('claude-internal:/mcp/user', 'gh', { kind: 'ready' }, {
+      type: 'other',
+      id: 'other-id',
+      name: 'other',
+      uri: 'file:///other',
+      state: { kind: 'error' },
+    });
+    expect(built).toEqual({
+      type: 'mcpServer',
+      id: 'claude-internal:/mcp/user#mcp=gh',
+      name: 'gh',
+      uri: 'claude-internal:/mcp/user',
+      state: { kind: 'ready' },
+    });
+  });
+
   it('lets an extra field add to the customization and never replace what names it', () => {
     const built = mcpServerCustomization('acp-internal:/mcp/a', 'a', { kind: 'ready' }, { id: 'other', type: 'skill', name: 'b', uri: 'x:', state: { kind: 'stopped' } });
     expect(built).toMatchObject({ type: 'mcpServer', id: 'acp-internal:/mcp/a#mcp=a', name: 'a', uri: 'acp-internal:/mcp/a', state: { kind: 'ready' } });

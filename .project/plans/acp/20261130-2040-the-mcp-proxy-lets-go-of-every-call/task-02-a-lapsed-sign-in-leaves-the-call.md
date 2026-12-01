@@ -1,6 +1,6 @@
 ---
 title: A lapsed sign-in leaves the call
-status: todo
+status: implemented
 depends: []
 layer: "agent-acp"
 refs:
@@ -28,3 +28,6 @@ A held call whose token wait ends with no token says `chat/toolCallAuthResolved`
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+- Built on 2026-11-30: `resolved()` emits `chat/toolCallAuthResolved` and clears `auth` when the wait lapses or the hold fails, while the call's turn still runs.
+- `agent-acp-held-call.test.ts` passes through the test queue, 4 cases; the bound and stop cases assert the resolution and no `auth` on the part.

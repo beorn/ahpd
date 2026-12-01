@@ -256,16 +256,21 @@ const holdCall = async (
       held.status = 'auth-required';
       held.auth = auth;
     }
-    ctx.emit('chat', { type: 'chat/toolCallAuthRequired', turnId: turn.turnId, toolCallId: callId, auth });
-    const token = await waitForToken(ctx, name, ctx.start.clientToolTimeoutMs, signal);
-    if (token === undefined || ctx.mapping !== turn || signal.aborted) return undefined;
-    ctx.emit('chat', { type: 'chat/toolCallAuthResolved', turnId: turn.turnId, toolCallId: callId });
-    if (part !== undefined) {
-      const held = bag(part.toolCall);
-      held.status = 'running';
-      delete held.auth;
+    try {
+      ctx.emit('chat', { type: 'chat/toolCallAuthRequired', turnId: turn.turnId, toolCallId: callId, auth });
+      const token = await waitForToken(ctx, name, ctx.start.clientToolTimeoutMs, signal);
+      return ctx.mapping === turn && !signal.aborted ? token : undefined;
     }
-    return token;
+    finally {
+      if (ctx.mapping === turn) {
+        ctx.emit('chat', { type: 'chat/toolCallAuthResolved', turnId: turn.turnId, toolCallId: callId });
+        if (part !== undefined) {
+          const held = bag(part.toolCall);
+          held.status = 'running';
+          delete held.auth;
+        }
+      }
+    }
   }
   catch (error) {
     ctx.options.log?.(`authenticate for ${name}: could not hold the MCP call: ${messageOf(error)}`, 'warn');
