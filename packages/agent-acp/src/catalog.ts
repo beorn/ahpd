@@ -68,7 +68,7 @@ const locations = new WeakMap<AcpOptions, { machines?: SessionMachine[]; host?: 
 
 /**
  * The records whose host listing failed, with what the server was spawned
- * from and when to spawn it again: one retry policy with two triggers.
+ * from and when to spawn it again: one retry policy for every failure.
  *
  * A record that keeps no session has its listing fail for any reason here: its
  * command may exist only in a machine, so a host listing of one is a failure
@@ -77,7 +77,10 @@ const locations = new WeakMap<AcpOptions, { machines?: SessionMachine[]; host?: 
  * pass, so only a server that died before it answered the handshake waits -
  * its env file gone, its command exiting at once (#37753) - and a read while
  * it waits is answered with the same failure. A server that answered the
- * handshake and then failed its listing is asked again at the next read.
+ * handshake and then failed its listing waits too (#40013): nearly always the
+ * same death, only one the race below saw settle too late to name, and with a
+ * machine scope to answer the read it cost a spawn of a dead server at every
+ * read - ten thousand exits an hour across a dozen backends - for nothing.
  *
  * Asked again at every read, either would spawn and fail a subprocess each
  * time, with a line each. A read before `retryAt` spawns nothing; the wait
@@ -808,16 +811,16 @@ export async function catalogueOf(
       dropListing(options, held);
       const message = error instanceof Error ? error.message : String(error);
       const diedEarly = death !== undefined && death === error;
-      if (machines === undefined || diedEarly) {
-        const failures = due !== undefined ? due.failures + 1 : 1;
-        const waitMs = Math.min(HOST_RETRY_FIRST_MS * 2 ** (failures - 1), HOST_RETRY_MOST_MS);
-        hostRetry.set(options, { inputs, error, failures, retryAt: Date.now() + waitMs });
-        const what = diedEarly ? `server ended before initialize (${message})` : `session/list failed: ${message}`;
-        options.log?.(`${provider}: ${what}; next spawn attempt in ${waitMs / 60_000} min`, 'error');
-      }
-      else {
-        options.log?.(`${provider}: session/list failed: ${message}`, 'error');
-      }
+      /*
+       * One wait for any failed listing on this host (#40013): a machine scope
+       * is a reason the read can be answered without this server, not a reason
+       * to spawn a dead one again at the next read.
+       */
+      const failures = due !== undefined ? due.failures + 1 : 1;
+      const waitMs = Math.min(HOST_RETRY_FIRST_MS * 2 ** (failures - 1), HOST_RETRY_MOST_MS);
+      hostRetry.set(options, { inputs, error, failures, retryAt: Date.now() + waitMs });
+      const what = diedEarly ? `server ended before initialize (${message})` : `session/list failed: ${message}`;
+      options.log?.(`${provider}: ${what}; next spawn attempt in ${waitMs / 60_000} min`, 'error');
       if (machines !== undefined) throw error;
     }
     finally {
