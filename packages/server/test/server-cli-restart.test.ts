@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { alive, announced, BACKEND, cli, config, fakeSystemctl, foreground, freePort, gone, home, INITIALIZE, KEPT, knock, put, recordOf, rpc, signalled, SKIPS, SLOW_STOP, spawned, supervised, systemctlAsked } from './cli.js';
 
+const fixtureAuth = ['--connection-token', 'restart-fixture'] as const;
+
 describe('start, stop and status', () => {
   it('restarts a started daemon over HTTP with the line it was started with', async () => {
     put({ httpApi: true, plugins: [BACKEND] });
@@ -47,7 +49,7 @@ describe('start, stop and status', () => {
 
   it('prints the successor\'s skips when it restarts from the terminal', async () => {
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--plugin', SKIPS,
+      'start', '--port', '0', ...fixtureAuth, '--plugin', BACKEND, '--plugin', SKIPS,
       '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
@@ -73,7 +75,7 @@ describe('start, stop and status', () => {
 
   it('restarts a started daemon from the terminal with the line it was started with', async () => {
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--port', '0', ...fixtureAuth, '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const before = recordOf() as { pid: number; argv?: string[] };
@@ -119,7 +121,7 @@ describe('start, stop and status', () => {
   it('refuses a restart whose line cannot run over the file as it is now, and the daemon runs on', async () => {
     put({ plugins: [BACKEND] });
     const began = await cli([
-      'start', '--config-file', config, '--port', '0', '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--config-file', config, '--port', '0', ...fixtureAuth, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const before = recordOf();
@@ -136,7 +138,7 @@ describe('start, stop and status', () => {
 
   it('refuses a restart whose recorded line this code does not take, and the daemon runs on', async () => {
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--port', '0', ...fixtureAuth, '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const before = recordOf();
@@ -164,13 +166,13 @@ describe('start, stop and status', () => {
   it('restarts on a fixed port at the same URL, and a session made before is listed after', async () => {
     const port = await freePort();
     const began = await cli([
-      'start', '--port', String(port), '--path', home, '--plugin', KEPT, '--automations', 'memory', '--no-update-check',
+      'start', '--port', String(port), ...fixtureAuth, '--path', home, '--plugin', KEPT, '--automations', 'memory', '--no-update-check',
     ]);
     expect(began.code).toBe(0);
     const before = recordOf();
     spawned.push(before.pid);
     expect(before.url).toBe(`ws://127.0.0.1:${String(port)}`);
-    await rpc(`${before.url}/`, [INITIALIZE, { method: 'createSession', params: { channel: 'ahp-session:/kept-1', provider: 'kept' } }]);
+    await rpc(String(before.connectUrl), [INITIALIZE, { method: 'createSession', params: { channel: 'ahp-session:/kept-1', provider: 'kept' } }]);
 
     const again = await cli(['restart']);
     const after = recordOf();
@@ -179,14 +181,14 @@ describe('start, stop and status', () => {
     expect(after.pid).not.toBe(before.pid);
     expect(after.url).toBe(before.url);
 
-    const [, listed] = await rpc(`${after.url}/`, [INITIALIZE, { method: 'listSessions', params: {} }]) as [unknown, { items: { resource: string }[] }];
+    const [, listed] = await rpc(String(after.connectUrl), [INITIALIZE, { method: 'listSessions', params: {} }]) as [unknown, { items: { resource: string }[] }];
     expect(listed.items.map((row) => row.resource)).toContain('ahp-session:/kept-1');
   }, 90000);
 
   it('lets a stop sent while a restart is stopping win, and leaves no daemon running', async () => {
     const release = join(home, 'release');
     const began = await cli([
-      'start', '--port', '0', '--plugin', BACKEND, '--plugin', SLOW_STOP, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      'start', '--port', '0', ...fixtureAuth, '--plugin', BACKEND, '--plugin', SLOW_STOP, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
     ], { env: { AHPD_RELEASE: release } });
     expect(began.code).toBe(0);
     const before = recordOf();
@@ -223,8 +225,8 @@ describe('start, stop and status', () => {
 
   // Windows cannot send SIGHUP or SIGUSR2, so there is no default to leave it to.
   it.skipIf(!posix)('leaves a foreground daemon to the default for either restart signal, which ends it', async () => {
-    expect(await signalled('SIGHUP')).toBe('SIGHUP');
-    expect(await signalled('SIGUSR2')).toBe('SIGUSR2');
+    expect(await signalled('SIGHUP', fixtureAuth)).toBe('SIGHUP');
+    expect(await signalled('SIGUSR2', fixtureAuth)).toBe('SIGUSR2');
   }, 60000);
 
   /*
@@ -237,7 +239,7 @@ describe('start, stop and status', () => {
   // A service manager is systemd or launchd, and Windows has neither: the
   // stand-in `systemctl` is a shell script, and `ahpd service install` refuses there.
   it.skipIf(!posix)('stops a supervised daemon by asking the service manager for it', async () => {
-    const daemon = await supervised();
+    const daemon = await supervised(fixtureAuth);
     // The manager is what stops it: the half of `systemctl stop` that matters
     // here is the signal the real one sends the daemon it holds.
     const stopped = await cli(['stop'], { env: fakeSystemctl(`kill -TERM ${String(daemon.pid)}`) });
@@ -257,7 +259,7 @@ describe('start, stop and status', () => {
    * starts again what leaves, so a stop from inside is a restart.
    */
   it('refuses to stop a container daemon, and sends it no signal', async () => {
-    const daemon = await supervised([], { AHPD_SERVICE: 'container' });
+    const daemon = await supervised(fixtureAuth, { AHPD_SERVICE: 'container' });
     // It writes its own record, naming the container, and no service name:
     // that is a name only a manager holds a daemon beside another under.
     expect(recordOf().service).toBe('container');
@@ -283,7 +285,7 @@ describe('start, stop and status', () => {
    * the container starts writes.
    */
   it.skipIf(!posix)('asks a container daemon to restart, and it exits for the container to start it again', async () => {
-    const daemon = await supervised([], { AHPD_SERVICE: 'container' });
+    const daemon = await supervised(fixtureAuth, { AHPD_SERVICE: 'container' });
     const asked = await cli(['restart']);
     expect({ code: asked.code, stderr: asked.stderr }).toEqual({ code: 0, stderr: '' });
     expect(asked.stdout).toBe(`Asked the container daemon (pid ${String(daemon.pid)}) to restart; the container starts it again when it exits.\n`);
@@ -296,7 +298,7 @@ describe('start, stop and status', () => {
   }, 60000);
 
   it.skipIf(!posix)('asks a container daemon to restart at once with --force', async () => {
-    const daemon = await supervised([], { AHPD_SERVICE: 'container' });
+    const daemon = await supervised(fixtureAuth, { AHPD_SERVICE: 'container' });
     const asked = await cli(['restart', '--force']);
     expect({ code: asked.code, stderr: asked.stderr }).toEqual({ code: 0, stderr: '' });
     expect(await daemon.ended).toBe(75);
@@ -339,7 +341,7 @@ describe('start, stop and status', () => {
    */
   it.skipIf(!posix)('stops a daemon a named service holds by asking for that service', async () => {
     put({ service: { name: 'two' } });
-    const daemon = await supervised(['--config-file', config]);
+    const daemon = await supervised(['--config-file', config, ...fixtureAuth]);
     expect(recordOf().serviceName).toBe('two');
     const stopped = await cli(['stop'], { env: fakeSystemctl(`kill -TERM ${String(daemon.pid)}`) });
     expect({ code: stopped.code, stderr: stopped.stderr }).toEqual({ code: 0, stderr: '' });
