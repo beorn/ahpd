@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, expect, it, vi } from 'vitest';
-import type { Bag, Session } from '@ahpd/sdk';
+import type { Bag, BoundTool, Session } from '@ahpd/sdk';
 
 /*
  * An MCP server's sign-in, as a client's token moves it.
@@ -32,12 +32,15 @@ const sdk = vi.hoisted(() => ({
   pushed: [] as Record<string, unknown>[],
   /** How many times the session read the servers' status. */
   statusReads: 0,
+  /** The options of each CLI built, in order. */
+  built: [] as Record<string, unknown>[],
 }));
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/test/support/warmed.js')).warmed({
   createSdkMcpServer: (given: Record<string, unknown>) => ({ type: 'sdk', name: given.name, tools: given.tools }),
   getSessionMessages: async () => [],
-  query: ({ prompt }: { prompt: AsyncIterable<unknown>; options: Record<string, unknown> }) => {
+  query: ({ prompt, options }: { prompt: AsyncIterable<unknown>; options: Record<string, unknown> }) => {
+    sdk.built.push(options);
     let close = (): void => {};
     const closed = new Promise<void>((resolve) => { close = resolve; });
     return {
@@ -101,6 +104,7 @@ beforeEach(() => {
   sdk.hold = Promise.resolve();
   sdk.pushed = [];
   sdk.statusReads = 0;
+  sdk.built = [];
 });
 
 const settle = async (times = 30): Promise<void> => {
@@ -124,6 +128,26 @@ async function signingIn(): Promise<{ session: Session; sent: Bag[]; logged: str
   await settle();
   return { session, sent, logged };
 }
+
+/** A session under `cliStart: send`, with one remote server that waits for a sign-in, its CLI not started. */
+async function beforeFirstSend(): Promise<Session> {
+  const session = createSession({
+    uri: 'ahp-session:/before-first-send',
+    chatUri: 'ahp-chat:/before-first-send',
+    cwd: mkdtempSync(join(tmpdir(), 'ahpd-mcp-sign-in-')),
+    mcpServers: { docs: { type: 'http', url: 'https://docs.example.com/mcp' } },
+    preset: { cliStart: 'send' },
+    emit: () => {},
+  } as never);
+  await settle();
+  return session;
+}
+
+/** A tool a client offers, which is all `setTools` reads of one. */
+const offeredTool = (name: string): BoundTool => ({
+  owner: 'probe',
+  definition: { name, description: name, inputSchema: { type: 'object', properties: {} } },
+}) as unknown as BoundTool;
 
 /** The `Authorization` header the session last declared for the server. */
 const header = (): unknown => (sdk.declared.at(-1)?.docs?.headers as Bag | undefined)?.Authorization;
@@ -165,6 +189,75 @@ it('renews the token of a server already signed in, when the token names it', as
 /** The server's state as the session last drew it. */
 const stateOf = (session: Session): Bag | undefined => ((session.sessionState().customizations ?? []) as Bag[])
   .find((one) => one.id === SERVER)?.state as Bag | undefined;
+
+it('takes a token aimed at a server that connected without asking, and sends it on its next request', async () => {
+  // The server answers its connect with 200, so it is in neither map that
+  // waits for a sign-in.
+  sdk.mcp = [{ name: 'docs', status: 'connected' }];
+  const { session } = await signingIn();
+  expect(session.awaiting?.()).toEqual([]);
+  expect(stateOf(session)).toEqual({ kind: 'ready' });
+
+  await expect(session.authenticated?.(RESOURCE, 'first', SERVER)).resolves.toBe(true);
+  expect(header()).toBe('Bearer first');
+  expect(sdk.reconnected).toEqual(['docs']);
+  // What the next request of the server is sent with.
+  expect(sdk.declared.at(-1)?.docs?.headers).toEqual({ Authorization: 'Bearer first' });
+  expect(session.awaiting?.()).toEqual([]);
+  await session.close();
+});
+
+it('renews and expires a token a server that never asked took', async () => {
+  sdk.mcp = [{ name: 'docs', status: 'connected' }];
+  const { session } = await signingIn();
+  await expect(session.authenticated?.(RESOURCE, 'first', SERVER)).resolves.toBe(true);
+
+  await expect(session.authenticated?.(RESOURCE, 'renewed', SERVER)).resolves.toBe(true);
+  expect(header()).toBe('Bearer renewed');
+  expect(sdk.reconnected).toEqual(['docs', 'docs']);
+
+  await expect(session.expired?.(RESOURCE, SERVER)).resolves.toBe(true);
+  expect(header()).toBeUndefined();
+  expect(session.awaiting?.()).toEqual([RESOURCE]);
+  expect(stateOf(session)).toMatchObject({ kind: 'authRequired', reason: 'expired', resource: { resource: RESOURCE } });
+
+  await expect(session.authenticated?.(RESOURCE, 'again', SERVER)).resolves.toBe(true);
+  expect(header()).toBe('Bearer again');
+  expect(stateOf(session)).toEqual({ kind: 'ready' });
+  await session.close();
+});
+
+it('keeps a token sent before the CLI starts, and starts its CLI with it', async () => {
+  const session = await beforeFirstSend();
+  expect(sdk.built).toEqual([]);
+  await expect(session.authenticated?.(RESOURCE, 'before', SERVER)).resolves.toBe(true);
+  expect(sdk.reconnected).toEqual([]);
+
+  // A client's tools announced before the first send re-declare the set the
+  // CLI starts with, and the header stays on the server.
+  await expect(session.setTools?.([offeredTool('openFile')])).resolves.toBe(true);
+  session.sendMessage('t1', 'go');
+  await settle();
+
+  expect(sdk.built).toHaveLength(1);
+  const declared = (sdk.built[0]?.mcpServers as Record<string, Bag> | undefined)?.docs;
+  expect((declared?.headers as Bag | undefined)?.Authorization).toBe('Bearer before');
+  await session.close();
+});
+
+it('removes a token that expires before the CLI starts', async () => {
+  const session = await beforeFirstSend();
+  await expect(session.authenticated?.(RESOURCE, 'before', SERVER)).resolves.toBe(true);
+  await expect(session.expired?.(RESOURCE, SERVER)).resolves.toBe(true);
+
+  session.sendMessage('t1', 'go');
+  await settle();
+
+  const declared = (sdk.built[0]?.mcpServers as Record<string, Bag> | undefined)?.docs;
+  expect(declared?.url).toBe('https://docs.example.com/mcp');
+  expect((declared?.headers as Bag | undefined)?.Authorization).toBeUndefined();
+  await session.close();
+});
 
 it('draws an expired token as the server asking again, until a token signs it in', async () => {
   const { session } = await signingIn();

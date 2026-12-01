@@ -208,6 +208,8 @@ const serve = async (servers: ToolsServers): Promise<{
 /** A connected client with one ACP session, watching both its channels. */
 async function talking(given: {
   clientToolTimeoutMs?: number;
+  startAnswerMs?: number;
+  toolCallSilenceMs?: number;
   toolsChanged?: 'notify' | 'list';
   unreportedClientCalls?: 'row' | 'error';
 } = {}) {
@@ -256,6 +258,8 @@ async function talking(given: {
       // These cases are about a client's tools, not the folder, so the agent
       // says it asks about trust on its own and the host does not refuse it.
       honoursTrust: true,
+      ...(given.startAnswerMs === undefined ? {} : { startAnswerMs: given.startAnswerMs }),
+      ...(given.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: given.toolCallSilenceMs }),
       ...(given.toolsChanged === undefined ? {} : { toolsChanged: given.toolsChanged }),
       ...(given.unreportedClientCalls === undefined ? {} : { unreportedClientCalls: given.unreportedClientCalls }),
     })],
@@ -763,6 +767,23 @@ it('opens a row of its own for a request the agent never reported', async () => 
   expect(results(p, chatUri)).toEqual([
     { isError: false, content: [{ type: 'text', text: 'opened /a.txt' }] },
   ]);
+});
+
+it('keeps the turn open while the client answers an MCP tool', async () => {
+  const bound = 250;
+  const { host, client, peer: p, uri, chatUri, arrived } = await talking({
+    startAnswerMs: 500, toolCallSilenceMs: bound, clientToolTimeoutMs: 8000,
+  });
+  const a = await joining(host, uri, chatUri, 'a');
+  begin(client, chatUri, 't1', `${REPORTED} ${REQUESTED}`);
+  await until(() => arrived() === 1 && asked(p, uri).length === 1);
+
+  await new Promise((resolve) => { setTimeout(resolve, bound + 150); });
+  expect(ended(p, chatUri)).toBe(false);
+  await complete(a.client, chatUri, 'call-1', OK('opened /a.txt'));
+  await until(() => ended(p, chatUri));
+  expect(said(p, chatUri)).toEqual(['opened /a.txt']);
+  expect(asked(p, uri)).toEqual([]);
 });
 
 /*

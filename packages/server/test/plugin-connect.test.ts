@@ -38,13 +38,10 @@ const SPEC = './packages/server/test/fixtures/plugin-connect';
 const SESSION = 'ahp-session:/connect';
 /** The plugin's own id, which is what it calls its connection and its log lines. */
 const BY = 'plugin-connect';
-/*
- * What the fixture does on its own connection: start a session of the daemon's
- * backend, read it, and send its first turn. A plugin's connection is held to
- * its entry's grants even on a daemon with no users directory (#38446), so the
- * entry grants it those.
- */
-const GRANTED: PluginSpec = { name: SPEC, grants: ['session:write', 'session:read'] };
+/** What the fixture's manifest asks its entry for, in `ahpd.grants`. */
+const ASKED = ['session:create', 'session:write', 'session:state', 'chat:turns', 'chat:send'];
+/** The fixture's entry with every grant its manifest asks for, as `--grant` writes it. */
+const GRANTED: PluginSpec = { name: SPEC, grants: ASKED };
 
 /** A client that keeps what the host said, so a test can read it back. */
 const peer = (): Peer & { notes: { method: string; params: unknown }[] } => {
@@ -157,7 +154,7 @@ const keeping = (): Usage & { entries: ModelUse[] } => {
  * `extra` is what the daemon would have configured beside the plugin, which is
  * how the gate is switched on and what a turn is charged to.
  */
-async function started(spec: PluginSpec = SPEC, extra: Partial<HostOptions> = {}) {
+async function started(spec: PluginSpec = GRANTED, extra: Partial<HostOptions> = {}) {
   const lines: string[] = [];
   const base: HostOptions = { path: DIR, agents: [echo({ path: DIR, pace: 0 })], ...extra };
   const { options, problems } = await loadPlugins([spec], {
@@ -220,7 +217,7 @@ it('serves a plugin that connects to its own host, and a watching client sees th
 });
 
 it('tells a plugin that connects while apply runs, rather than handing it nothing', async () => {
-  const { lines, problems } = await started({ name: SPEC, options: { when: 'apply' } });
+  const { lines, problems } = await started({ name: SPEC, grants: ASKED, options: { when: 'apply' } });
 
   // Caught by the plugin, so nothing is lost: the plugin is still loaded and
   // the daemon still has it. What it was told names the plugin and says when.
@@ -262,6 +259,19 @@ it('closes every connection a plugin opened when the daemon stops', async () => 
 const refused = (lines: string[], method: string): string =>
   lines.find((line) => line.startsWith(`${BY} refused ${method}:`)) ?? '';
 
+it('grants a plugin nothing its entry does not name, on a host with no users, and says how to grant it', async () => {
+  // A string entry: the manifest asks for every grant, and nobody gave one.
+  const { lines, problems } = await started(SPEC);
+  await until(() => refused(lines, 'createSession') !== '', 'the plugin to be refused a session');
+
+  expect(refused(lines, 'createSession')).toContain(`plugin:${BY} may not session:create here`);
+  expect(lines).not.toContain(`${BY} opened ${SESSION}`);
+  // One line names what the manifest asks and the command that grants it.
+  expect(problems).toEqual([
+    `plugin ${BY}: its manifest asks for ${ASKED.join(', ')}, which its entry does not grant; run ahpd plugin install --grant ${SPEC}, or add them to its entry's grants`,
+  ]);
+});
+
 it('holds a plugin to the grants its entry names over its manifest\'s grants, on a host with no users', async () => {
   // The manifest asks for `session:create`; the entry's own list leaves it out.
   const { lines } = await started({ name: SPEC, grants: ['session:state'] });
@@ -287,7 +297,10 @@ it('lets a plugin holding session:write start a session and refuses it an automa
     { name: SPEC, grants: ['session:write'], options: { act: 'automation' } },
     { users: directory() },
   );
-  expect(problems).toEqual([]);
+  // The grants the manifest asks that the entry left out are said, and only those.
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toContain('which its entry does not grant');
+  expect(problems[0]).not.toContain('session:create');
 
   // The write group covers `session:create`, so the session is opened - and it
   // does not cover `automation:run`, which is the case the two subjects exist

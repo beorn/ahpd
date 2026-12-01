@@ -79,7 +79,10 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
   getSessionMessages: async () => sdk.messages,
   query: (given: { prompt: AsyncGenerator<Bag>; options?: Bag }) => {
     sdk.started.push(given.options ?? {});
-    void (async () => { for await (const one of given.prompt) sdk.handed.push(one); })();
+    // Into the array of the case that started this query, so a prompt that
+    // comes after the case has ended is not read by the next one.
+    const handed = sdk.handed;
+    void (async () => { for await (const one of given.prompt) handed.push(one); })();
     // A closed CLI's stream ends, and the frames that come after are the next CLI's.
     let closed = false;
     return {
@@ -172,8 +175,14 @@ const folded = (): [Record<string, unknown>[], Record<string, unknown>[]] => spl
 const renamed = (frames: Record<string, unknown>[], from: string, to: string): Record<string, unknown>[] =>
   frames.map((frame) => JSON.parse(JSON.stringify(frame).split(from).join(to)) as Record<string, unknown>);
 
-/** The uuid the session handed the CLI its last message under. */
-const lastSent = (): string => String(sdk.handed.at(-1)?.uuid ?? '');
+/**
+ * The uuid the session handed the CLI its steering message under, once the
+ * CLI has read it after the turn's prompt.
+ */
+const lastSent = async (): Promise<string> => {
+  await vi.waitFor(() => { expect(sdk.handed.length).toBeGreaterThanOrEqual(2); }, { timeout: 10_000 });
+  return String(sdk.handed.at(-1)?.uuid ?? '');
+};
 
 /**
  * A turn a client sends, as the host takes it: refused while the chat has an
@@ -257,7 +266,7 @@ async function liveLate(id: string) {
   await settle();
   expect(live.session.sendSteeringMessage?.({ id, text: BETA_TEXT })).toBe(true);
   await settle();
-  const steered = lastSent();
+  const steered = await lastSent();
   sdk.push(...renamed(rest, LATE, steered));
   await settle();
   return { ...live, steered };
@@ -273,7 +282,7 @@ async function liveFolded() {
   await settle();
   expect(live.session.sendSteeringMessage?.({ id: 's-folded', text: BETA2_TEXT })).toBe(true);
   await settle();
-  const steered = lastSent();
+  const steered = await lastSent();
   sdk.push(...renamed(rest, FOLDED, steered));
   await settle();
   return { ...live, steered };
@@ -296,7 +305,7 @@ async function liveStop() {
   await settle();
   expect(live.session.sendSteeringMessage?.({ id: 's-stop', text: BETA_TEXT })).toBe(true);
   await settle();
-  const steered = lastSent();
+  const steered = await lastSent();
   sdk.push(...renamed(queued, SURVIVOR, steered));
   await settle();
   live.session.abort();
@@ -318,7 +327,7 @@ it('answers a steering message the CLI runs after the turn\'s last answer inside
   const { chat, before } = await liveLate(LATE);
 
   // The CLI was handed the steering message under the uuid its frames answer.
-  expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE]); }, { timeout: 10_000 });
   // One turn, begun by the client and ended once, after the answer to the steer.
   expect(chat.filter((one) => one.type === 'chat/turnStarted')).toHaveLength(1);
   const ends = chat.filter((one) => one.type === 'chat/turnComplete' || one.type === 'chat/error');
@@ -341,7 +350,7 @@ it('answers a steering message the CLI runs after the turn\'s last answer inside
  */
 it('hands the CLI a steering message at priority now, and a turn prompt at its default', async () => {
   await liveLate(LATE);
-  expect(sdk.handed.map((one) => [one.uuid, one.priority])).toEqual([[FIRST, undefined], [LATE, 'now']]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => [one.uuid, one.priority])).toEqual([[FIRST, undefined], [LATE, 'now']]); }, { timeout: 10_000 });
 });
 
 /*
@@ -446,14 +455,14 @@ it('lets a steering message the CLI was not handed go with the stop, and sends t
   session.abort();
   await settle();
 
-  expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST]); }, { timeout: 10_000 });
   expect(chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST]);
   // The interrupt's own result, naming the stopped prompt; nothing the stop
   // let go of holds the next turn back.
   sdk.push({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [], user_message_uuids: [FIRST] });
   session.sendMessage(GAMMA, GAMMA_TEXT);
   await settle();
-  expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, GAMMA]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, GAMMA]); }, { timeout: 10_000 });
 });
 
 it('reads a steering message the CLI took in at a tool call back in the turn it steered, and one it ran late as the prompt it wrote', async () => {
@@ -508,7 +517,7 @@ it('opens no turn for a steering message the CLI took in before the stop', async
   await settle();
   expect(session.sendSteeringMessage?.({ id: 's-folded', text: BETA2_TEXT })).toBe(true);
   await settle();
-  const steered = lastSent();
+  const steered = await lastSent();
   sdk.push(...renamed(taken, FOLD_STEER, steered));
   await settle();
   session.abort();
@@ -547,7 +556,7 @@ it('opens no turn for a steering message the CLI holds when its turn fails', asy
   await settle();
   expect(session.sendSteeringMessage?.({ id: 's-limit', text: BETA_TEXT })).toBe(true);
   await settle();
-  const steered = lastSent();
+  const steered = await lastSent();
   sdk.push(...renamed(failed, AFTER_LIMIT, steered));
   await settle();
   sdk.push(...renamed(answered, AFTER_LIMIT, steered));
@@ -561,7 +570,7 @@ it('opens no turn for a steering message the CLI holds when its turn fails', asy
   // The CLI owes nothing once it has answered the message, so a turn sent now goes out.
   expect(hostSends(session, GAMMA, GAMMA_TEXT)).toBe(true);
   await settle();
-  expect(sdk.handed.map((one) => one.uuid)).toEqual([LIMITED, steered, GAMMA]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([LIMITED, steered, GAMMA]); }, { timeout: 10_000 });
 });
 
 /*
@@ -582,7 +591,7 @@ it('opens no turn for a steering message the CLI holds when its turn stops at a 
   await settle();
   expect(session.sendSteeringMessage?.({ id: 's-limit', text: BETA_TEXT })).toBe(true);
   await settle();
-  const steered = lastSent();
+  const steered = await lastSent();
   sdk.push(...renamed(failed, AFTER_LIMIT, steered));
   await settle();
   sdk.push(...renamed(answered, AFTER_LIMIT, steered));
@@ -597,5 +606,5 @@ it('opens no turn for a steering message the CLI holds when its turn stops at a 
   // The CLI owes nothing once it has answered the message, so a turn sent now goes out.
   expect(hostSends(session, GAMMA, GAMMA_TEXT)).toBe(true);
   await settle();
-  expect(sdk.handed.map((one) => one.uuid)).toEqual([LIMITED, steered, GAMMA]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([LIMITED, steered, GAMMA]); }, { timeout: 10_000 });
 });

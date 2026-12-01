@@ -153,7 +153,8 @@ const clock = () => {
   };
 };
 
-type Options = Partial<Pick<HostOptions, 'sleepAfterMinutes' | 'sessionResidencyLimit' | 'terminals' | 'onEvent' | 'agentOffSessions' | 'clientToolCallDisconnectTimeoutMs'>> & {
+type Options = Partial<Pick<HostOptions, 'sleepAfterMinutes' | 'sessionResidencyLimit' | 'terminals' | 'onEvent'
+  | 'agentOffSessions' | 'clientToolCallDisconnectTimeoutMs' | 'disabledAgents'>> & {
   /** Agents served beside `echo`. */
   also?: Agent[];
   rootClientId?: string;
@@ -803,6 +804,17 @@ it('sleeps an archived session whose chat never spoke', async () => {
   expect(awake()).toBe(0);
 });
 
+it('keeps an archived session awake when resumable answers false and its chat has turns', async () => {
+  const knobs: Knobs = { closes: [], resumable: false };
+  const { open, archive, awake } = await serving(knobs);
+  const one = await open('one');
+  await one.leave();
+  await archive(one.channel, 1);
+  await settle();
+  expect(awake()).toBe(1);
+  expect(knobs.closes).toEqual([]);
+});
+
 it('keeps a session whose chat never spoke awake past the timeout', async () => {
   const knobs: Knobs = { closes: [] };
   const { time, draft, awake } = await serving(knobs);
@@ -1034,6 +1046,26 @@ it('puts a session to sleep when its turn ends, not before, when its agent is tu
   expect(awake()).toBe(0);
 });
 
+for (const agentOffSessions of ['sleep', 'finish'] as const) {
+  it(`puts a session whose chat cannot be resumed to sleep when its agent is turned off, and keeps it awake past the timeout, under agentOffSessions ${agentOffSessions}`, async () => {
+    const knobs: Knobs = { closes: [], resumable: false };
+    const { host, time, open, awake } = await serving(knobs, { agentOffSessions });
+    const one = await open('one');
+    await one.leave();
+
+    // Its quiet does not let it go: there is no conversation to resume it by.
+    time.pass(31);
+    await settle();
+    expect(awake()).toBe(1);
+
+    // Its agent turned off does: the chat keeps its turns, and stops.
+    await host.agentTurnedOff('echo');
+    await until(() => knobs.closes.length > 0);
+    expect(knobs.closes).toEqual(['stopping']);
+    expect(awake()).toBe(0);
+  });
+}
+
 it('keeps a session of another agent awake when one agent is turned off, under agentOffSessions finish', async () => {
   const knobs: Knobs = { closes: [] };
   const theirs: Knobs = { closes: [] };
@@ -1046,26 +1078,104 @@ it('keeps a session of another agent awake when one agent is turned off, under a
   expect(theirs.closes).toEqual([]);
 });
 
-it('keeps awake a session a person sends a message to after its agent is turned off, under agentOffSessions finish', async () => {
+/*
+ * Off means off: a person's message during the last turn keeps nothing
+ * awake. A start is refused as any turn on an agent turned off is, and a
+ * queued message stays pending in the chat's state through the sleep, until
+ * the agent is on again and the session wakes.
+ */
+it('puts a session to sleep after its turn though a person sends it a message, under agentOffSessions finish', async () => {
   const knobs: Knobs = { closes: [] };
-  const { host, time, open, awake } = await serving(knobs, { agentOffSessions: 'finish' });
+  const off = new Set<string>();
+  const { host, time, open, awake } = await serving(knobs, { agentOffSessions: 'finish', disabledAgents: () => off });
   const one = await open('one');
   await open('two');
   knobs.status = 8;
+  off.add('echo');
   await host.agentTurnedOff('echo');
   expect(knobs.closes).toEqual([]);
 
-  // A message to `one` wants it to go on, so only `two` sleeps once the turns end.
   await one.say('still here');
+  delete knobs.status;
+  time.pass(0);
+  await until(() => knobs.closes.length === 2);
+  expect(knobs.closes).toEqual(['stopping', 'stopping']);
+  expect(awake()).toBe(0);
+});
+
+/** A host under `finish` whose `echo` is off, with one session whose turn runs, and readers of its chat. */
+async function offDuringATurn(knobs: Knobs) {
+  const off = new Set<string>();
+  const served = await serving(knobs, { agentOffSessions: 'finish', disabledAgents: () => off });
+  const one = await served.open('one');
+  /** The chat's state as a client is served it. */
+  const chat = async (): Promise<Bag> =>
+    ((await served.client.handle({ method: 'subscribe', params: { channel: one.chatUri } })) as { snapshot: { state: Bag } }).snapshot.state;
+  const queued = async (): Promise<unknown[]> => ((await chat()).queuedMessages as Bag[] | undefined ?? []).map((one) => one.id);
+  const said = async (): Promise<unknown[]> => ((await chat()).turns as Bag[]).map((turn) => (turn.message as Bag).text);
+  knobs.status = 8;
+  off.add('echo');
+  await served.host.agentTurnedOff('echo');
+  await one.queue('q', 'after the turn');
+  await settle();
+  return { ...served, off, one, queued, said };
+}
+
+it('keeps a message queued during the last turn pending through the sleep, and runs it once the agent is on, under agentOffSessions finish', async () => {
+  const knobs: Knobs = { closes: [] };
+  const { host, time, awake, off, queued, said } = await offDuringATurn(knobs);
+  expect(await queued()).toEqual(['q']);
   delete knobs.status;
   time.pass(0);
   await until(() => knobs.closes.length > 0);
   await settle();
-  expect(knobs.closes).toEqual(['stopping']);
+  expect(awake()).toBe(0);
+  // Asleep with the message still pending, and no turn run for it.
+  expect(await queued()).toEqual(['q']);
+  expect(await said()).toEqual(['hello']);
+
+  // On again, the session wakes for the message, and it runs.
+  off.delete('echo');
+  await host.agentTurnedOn('echo');
+  for (let i = 0; i < 200 && (await said()).length < 2; i++) await settle(1);
   expect(awake()).toBe(1);
-  // And `one` is the one still awake: a message to it wakes nothing.
-  await one.say('and again');
-  expect(knobs.starts).toBe(2);
+  expect(await said()).toEqual(['hello', 'after the turn']);
+  expect(await queued()).toEqual([]);
+});
+
+it('runs a message queued during the last turn on a session still awake when the agent is turned on again, under agentOffSessions finish', async () => {
+  const knobs: Knobs = { closes: [] };
+  const { host, time, awake, off, queued, said } = await offDuringATurn(knobs);
+  expect(await queued()).toEqual(['q']);
+
+  off.delete('echo');
+  await host.agentTurnedOn('echo');
+  for (let i = 0; i < 200 && (await said()).length < 2; i++) await settle(1);
+  expect(await said()).toEqual(['hello', 'after the turn']);
+  expect(await queued()).toEqual([]);
+  // The sleep the disable asked for is dropped: nothing was woken, and nothing sleeps.
+  delete knobs.status;
+  time.pass(0);
+  await settle();
+  expect(knobs.starts).toBe(1);
+  expect(knobs.closes).toEqual([]);
+  expect(awake()).toBe(1);
+});
+
+it('leaves a session asleep that holds no queued message when its agent is turned on again, under agentOffSessions finish', async () => {
+  const knobs: Knobs = { closes: [] };
+  const off = new Set<string>();
+  const { host, open, awake } = await serving(knobs, { agentOffSessions: 'finish', disabledAgents: () => off });
+  await open('one');
+  off.add('echo');
+  await host.agentTurnedOff('echo');
+  expect(awake()).toBe(0);
+
+  off.delete('echo');
+  await host.agentTurnedOn('echo');
+  await settle();
+  expect(knobs.starts).toBe(1);
+  expect(awake()).toBe(0);
 });
 
 it('never sleeps with sleepAfterMinutes 0 and sessionResidencyLimit 0', async () => {

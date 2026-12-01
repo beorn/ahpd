@@ -211,10 +211,11 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    *
    * The wire's own number rather than a count kept here, because it is what
    * the socket has not handed over yet: a frame the client read is a client
-   * keeping up, whatever this host has sent it. Less the oldest frame still
-   * in the socket, which is the one the client is reading: what counts is
-   * what waits behind it, so a single frame larger than the limit is sent
-   * whole and a client that stops reading after it is closed on the next.
+   * keeping up, whatever this host has sent it. Less the part of the oldest
+   * frame that is not sent yet, which is the part the client has not taken:
+   * what counts is what waits behind the frame it is reading, so a single
+   * frame larger than the limit is sent whole and a client that stops reading
+   * after it is closed on the next.
    *
    * False for a wire that cannot say - the in-process pair - and for a peer
    * nobody bounded: a connection with no queue behind it cannot fall behind.
@@ -224,7 +225,8 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     const held = wire.buffered?.();
     if (held === undefined) return undefined;
     drained(held);
-    const queued = held - (sizes[0] ?? 0);
+    const holding = Math.max(0, (sizes[0] ?? 0) - Math.max(0, sized - held));
+    const queued = Math.max(0, held - holding);
     return queued > bound.limit() ? queued : undefined;
   };
 

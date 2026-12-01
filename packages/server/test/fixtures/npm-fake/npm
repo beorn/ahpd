@@ -6,6 +6,7 @@
 # With FAKE_NPM_LANDS set to "<name> <version>", an install writes that
 # package's package.json under the --prefix directory's node_modules. Set
 # FAKE_NPM_AHPD as well when the landed package is a plugin.
+# An update that asks for an exact version lands that version on rollback.
 # An install of a plugin names its sources after a `--`; for each one the fake
 # writes a package.json with an `ahpd` field and an `index.mjs` exporting the
 # unscoped name, which is what npm really leaves and what the install path
@@ -24,12 +25,21 @@ land_plugin() {
 echo "npm noise"
 if [ "$1" = install ] && [ "$2" = --prefix ]; then
   if [ -n "$FAKE_NPM_LANDS" ]; then
+    name="${FAKE_NPM_LANDS% *}"
+    version="${FAKE_NPM_LANDS#* }"
+    # An update names what it moves as its last argument; a version written
+    # there exactly is the one npm lands, as a put-back does. The sdk is
+    # installed beside it earlier in the same call, so it is not the target.
+    for arg do target="$arg"; done
+    case "$target" in
+      "$name"@[0-9]*) version="${target##*@}" ;;
+    esac
     if [ -n "$FAKE_NPM_AHPD" ]; then
-      land_plugin "$3" "${FAKE_NPM_LANDS% *}" "${FAKE_NPM_LANDS#* }"
+      land_plugin "$3" "$name" "$version"
     else
-      dir="$3/node_modules/${FAKE_NPM_LANDS% *}"
+      dir="$3/node_modules/$name"
       mkdir -p "$dir"
-      printf '{"name":"%s","version":"%s"}\n' "${FAKE_NPM_LANDS% *}" "${FAKE_NPM_LANDS#* }" > "$dir/package.json"
+      printf '{"name":"%s","version":"%s"}\n' "$name" "$version" > "$dir/package.json"
     fi
   else
     source=''

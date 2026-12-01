@@ -14,7 +14,7 @@
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -421,6 +421,33 @@ describe('the install and the restart', () => {
     expect(plain).toContain('restarting the daemon');
     expect(plain?.split('manifest is refused')).toHaveLength(2);
     expect(restarted).toHaveLength(1);
+  });
+
+  it('reads the manifest of a plugin it moves, and puts back a version the loader would refuse', async () => {
+    const configDir = plugins({ '@ahpd/agent-acp': '^1.0.0' }, { '@ahpd/agent-acp': '1.0.0' });
+    const npm = fakeNpm();
+    // npm moves the plugin before anything can read it, so the refusal is of
+    // what landed: the move answers with it, and the version that worked goes
+    // back through the same path a list that refuses a version uses.
+    const run: Runner = async (program, argv, options) => {
+      const done = await npm.runner(program, argv, options);
+      const at = argv.indexOf('--prefix');
+      if (done.code === 0 && at !== -1 && argv[at + 1] === configDir && argv.includes('@ahpd/agent-acp@2.0.0')) {
+        writeFileSync(join(configDir, 'node_modules', '@ahpd/agent-acp', 'package.json'), JSON.stringify({
+          name: '@ahpd/agent-acp', version: '2.0.0', ahpd: { entry: './index.mjs', grants: 'probe:read' },
+        }));
+      }
+      return done;
+    };
+    const fetch = pluginRegistry({ '@ahpd/agent-acp': [['2.0.0', '^99.0.0']] });
+    const answer = await update({ version: LATEST }, { configDir, run, fetch });
+    expect(answer?.data).toMatchObject({
+      pluginsError: expect.stringContaining('is not a list of grants'),
+    });
+    // The plugin is not one that moved, so no client is told it is new code.
+    expect((answer?.data as { plugins: { name: string }[] }).plugins.map((one) => one.name)).not.toContain('@ahpd/agent-acp');
+    // The version on disk is the one that worked, not the one the loader refuses.
+    expect(JSON.parse(readFileSync(join(configDir, 'node_modules', '@ahpd/agent-acp', 'package.json'), 'utf8')).version).toBe('1.0.0');
   });
 
   it('checks and moves the plugins against the sdk the target ships, not its own version', async () => {

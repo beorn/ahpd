@@ -29,6 +29,13 @@ if [ "$#" -eq 0 ] || [ "$1" != 'run' ]; then
   exec ahpd "$@"
 fi
 
+STEP='the old daemon record'
+# No daemon of this container runs yet, so a daemon.json in the volume is the
+# one a container before this one left. Its pid names a process of this
+# container's own, such as this shell, so `ahpd status` would read it as a
+# live daemon and the health check would pass before the daemon starts.
+rm -f "$CONFIG_DIR/daemon.json" || fail "removing $CONFIG_DIR/daemon.json"
+
 STEP='the image version'
 image=$(ahpd --version) || fail 'ahpd --version'
 [ -n "$image" ] || fail 'ahpd --version printed nothing'

@@ -1,5 +1,6 @@
 import { createClientCalls as holder } from '@ahpd/sdk';
 import type { Bag, BoundTool, ClientCalls as Held, RunClientTool } from '@ahpd/sdk';
+import { holdClientTool } from '../connection.js';
 import { HOST_SERVER, ready, started } from '../mapping.js';
 import type { AcpCall, ClientTool } from '../types.js';
 import { bag } from './common.js';
@@ -284,7 +285,14 @@ export function createClientCalls(ctx: SessionContext): ClientCalls {
   const ranByClient: RunClientTool = async (tool, input, meta) => {
     const owner = String(tool.owner ?? '');
     const name = tool.definition.name.slice(owner.length + 2);
-    return await calls.wait(callFor(owner, name, input, meta));
+    const id = callFor(owner, name, input, meta);
+    const release = ctx.live === undefined ? undefined : holdClientTool(ctx.live, name);
+    try {
+      return await calls.wait(id);
+    }
+    finally {
+      release?.();
+    }
   };
 
   /**

@@ -42,7 +42,6 @@ import type { Agent, BoundTool, McpServer, ToolCallFacts } from '../types/agent.
 import type { Chosen, MessageFrom, Session, TurnOptions } from '../types/session.js';
 import type { DiscardedFileEdits } from '../types/changes.js';
 import type { ChatSummary, ToolDefinition } from '@microsoft/agent-host-protocol';
-import type { ToolsEndpoint } from '../tools/server.js';
 import type { Held } from './state.js';
 import type { Move } from './lifecycle.js';
 import type { HostContext } from './context.js';

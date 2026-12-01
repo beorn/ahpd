@@ -167,7 +167,7 @@ const callOf = (turn: AcpTurn, update: ToolCall | ToolCallUpdate): AcpCall => {
   const call: AcpCall = {
     toolCallId: update.toolCallId,
     toolName: tool?.name ?? name,
-    displayName: glossOf(title),
+    displayName: glossOf(title) || glossOf(named ?? '') || glossOf(update.toolCallId),
     readied: false,
     asked: false,
     ...(tool === undefined ? {} : { contributor: tool.owner }),
@@ -199,15 +199,20 @@ const callOf = (turn: AcpTurn, update: ToolCall | ToolCallUpdate): AcpCall => {
 const KINDS: Partial<Record<ToolKind, string>> = { execute: 'terminal', search: 'search', read: 'read' };
 
 /**
- * The contributor an action about a call carries, when a client owns its tool.
+ * The contributor an action about a call carries, when a server or a client
+ * owns its tool.
  *
  * The protocol ignores a client contributor that arrives after the start of the
  * call, so a backend that means one has to say it on the start and on
- * everything after it. Nothing for a call nobody owns, which carries no
- * `contributor` key at all.
+ * everything after it. An MCP contributor may arrive late, which is how a call
+ * the protocol first read as the agent's own becomes the server's when its
+ * pass-through request names it. Nothing for a call nobody owns, which carries
+ * no `contributor` key at all.
  */
 const contributorOf = (call: AcpCall): Bag =>
-  (call.contributor === undefined ? {} : { contributor: { kind: 'client', clientId: call.contributor } });
+  call.mcp !== undefined
+    ? { contributor: { kind: 'mcp', customizationId: call.mcp } }
+    : call.contributor === undefined ? {} : { contributor: { kind: 'client', clientId: call.contributor } };
 
 /**
  * Whether the agent has moved the call off `pending`.

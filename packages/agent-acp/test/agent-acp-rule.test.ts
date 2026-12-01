@@ -91,6 +91,7 @@ const hostTool = (ran: string[]): HostTool => ({
     description: 'List the sessions',
     inputSchema: { type: 'object', properties: {} },
   },
+  resourceInputs: [],
   run: () => {
     ran.push('list_sessions');
     return 'the sessions';
@@ -167,6 +168,7 @@ async function talking(options: { rules?: Record<string, boolean> } = {}) {
   const bound = await serve(servers);
   origin = bound.origin;
   const ran: string[] = [];
+  const people = anyone();
   const host = createHost({
     path,
     agents: [acpAgent({
@@ -178,7 +180,16 @@ async function talking(options: { rules?: Record<string, boolean> } = {}) {
       honoursTrust: true,
     })],
     // Somebody for this window to be, without whom it may not set a host key.
-    users: anyone(),
+    users: {
+      ...people,
+      verify: async (token) => {
+        const person = await people.verify(token);
+        return person === undefined ? undefined : {
+          ...person,
+          fileReach: () => ({ kind: 'bounded', selectors: [] }),
+        };
+      },
+    },
     tools: [hostTool(ran)],
     toolsServers: servers,
     // The operator's rule, the daemon's setting.

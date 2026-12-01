@@ -26,6 +26,7 @@ function fixture() {
   const dispatched: Bag[] = [];
   const started: string[] = [];
   const ctx = {
+    options: {},
     byChat: new Map([['chat-1', { uri: 'session-1', chat: {} }]]),
     sessions: new Map(),
     stateOf: (chat: string) => (chat === 'chat-1' ? state : undefined),

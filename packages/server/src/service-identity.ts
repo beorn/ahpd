@@ -48,4 +48,3 @@ export const residentHabToken = (): string | undefined => {
   }
   return bearer === undefined || bearer === '' ? undefined : bearer;
 };
-

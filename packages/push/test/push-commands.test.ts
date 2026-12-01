@@ -70,7 +70,7 @@ const directory = (tokens: Record<string, Grant[]>): Users => ({
 /** A host with the push plugin and these people. */
 const made = async (tokens: Record<string, Grant[]>) => {
   const where = (loose ??= mkdtempSync(join(tmpdir(), 'ahpd-push-commands-')));
-  const { options, problems } = await loadPlugins([{ name: SOURCE, options: {} }], {
+  const { options, problems } = await loadPlugins([{ name: SOURCE, options: {}, grants: ['session:list'] }], {
     base: {
       path: where,
       agents: [{ ...echo({ path: where, pace: 0 }), provider: 'base', displayName: 'Base' }],

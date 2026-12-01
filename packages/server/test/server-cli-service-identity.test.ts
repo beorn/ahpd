@@ -9,6 +9,11 @@ import { cli, config, home, put } from './cli.js';
 it.each([true, false])('takes service custody before plugin code and refuses record env refs (startup identity: %s)', async (available) => {
   const plugin = join(home, 'identity.mjs');
   const marker = join(home, 'identity.json');
+  const legacyIdentity = join(home, 'fixture-hab-identity.jwt');
+  // Startup reads the identity for audit attribution. The fixture still proves
+  // that neither the file pointer nor the legacy value reaches plugin code.
+  const claims = Buffer.from(JSON.stringify({ sid: 'fixture-session', act: { sub: 'fixture-service' } })).toString('base64url');
+  writeFileSync(legacyIdentity, `h.${claims}.s`, { mode: 0o600 });
   writeFileSync(join(home, 'plugin.json'), JSON.stringify({ id: 'identity', main: './identity.mjs' }));
   writeFileSync(plugin, `
     import { writeFileSync } from 'node:fs';
@@ -39,9 +44,9 @@ it.each([true, false])('takes service custody before plugin code and refuses rec
     }
   `);
   put({ plugins: [{ source: plugin, grants: ['service-env:src_km'] }] });
-  const said = await cli(['--config-file', config, '--no-update-check'], { env: {
+  const said = await cli(['--config-file', config, '--no-update-check', '--connection-token', 'fixture-connection-token'], { env: {
     ...(available ? { AHPD_SERVICE_TOKEN_FILE: '/private/fixture-service-token' } : {}),
-    HAB_ID_TOKEN_FILE: '/private/legacy-must-not-leak',
+    HAB_ID_TOKEN_FILE: legacyIdentity,
     HAB_ID_TOKEN: 'fixture-raw-must-not-leak',
   }, ...(available ? {} : { unset: ['AHPD_SERVICE_TOKEN_FILE'] }) });
   expect(said.code, said.stderr + said.stdout).toBe(0);

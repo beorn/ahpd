@@ -49,6 +49,22 @@ it('names a call by its first line that is not empty', () => {
   expect(glossOf('Read file')).toBe('Read file');
 });
 
+it.each([
+  { id: 'c1', name: 'shell', expected: 'shell' },
+  { id: 'c2', name: undefined, expected: 'c2' },
+  { id: 'c3', name: '\n ', expected: 'c3' },
+  { id: 'c4', name: `${'a'.repeat(78)}\u{1F600}${'b'.repeat(12)}\nignored`, expected: `${'a'.repeat(78)}\u{1F600}…` },
+])('names a blank tool title $id using its name or call id', ({ id, name, expected }) => {
+  const turn: AcpTurn = { turnId: 't1', parts: [], calls: new Map() };
+  const update = {
+    sessionUpdate: 'tool_call', toolCallId: id, title: ' \n ', status: 'in_progress',
+    ...(name === undefined ? {} : { name }),
+  } as SessionUpdate;
+  const opened = mapUpdate(turn, update, 1_000);
+  expect(opened.find((one) => one.type === 'chat/toolCallStart')?.displayName).toBe(expected);
+  expect((turn.parts[0]?.toolCall as Bag).displayName).toBe(expected);
+});
+
 it('cuts a long line at 80 characters with an ellipsis, and keeps one of 80 whole', () => {
   const whole = 'a'.repeat(80);
   expect(glossOf(whole)).toBe(whole);
