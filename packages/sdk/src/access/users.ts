@@ -556,7 +556,28 @@ export const reachOfCaller = (person: Principal | undefined, hasUsers: boolean):
   return person.fileReach();
 };
 
-export function fileUsers(options: FileUserOptions): Users {
+/** A role whose rule does not resolve: what the file spelled, and why it cannot stand. */
+export interface BrokenRule {
+  readonly role: string;
+  /** Every selector the role named, exactly as written, so the announcement names what to fix. */
+  readonly spelled: readonly string[];
+  readonly problem: string;
+}
+
+/**
+ * The file directory, and the rules its roles wrote that cannot stand.
+ *
+ * The rules are on the directory rather than on `Users` because only a file
+ * writes them: a directory built by hand has no selectors to report. A daemon
+ * announces them once at start (#39713), so a role whose file actions are
+ * refused is heard at the door rather than `-32009` on first use.
+ */
+export interface FileUsers extends Users {
+  /** Every role whose rule does not resolve, read from the file as it is now. */
+  brokenRules(): BrokenRule[];
+}
+
+export function fileUsers(options: FileUserOptions): FileUsers {
   const told = (message: string): void => { options.onProblem?.(message); };
   /** The host's own answer to whether a local token only opens the socket. */
   const hostRequiresIssuer = options.requireIssuer === true;
@@ -1792,6 +1813,16 @@ export function fileUsers(options: FileUserOptions): Users {
     roleNames: async () => definedRoles(read().file.roles),
 
     roles: async () => Object.entries(read().file.roles ?? {}).map(([id, grants]) => ({ id, grants: [...grants] })),
+
+    /*
+     * The rules the file wrote that cannot stand, for the daemon's start
+     * announcement (#39713). Read from the file as it is now, as everything
+     * here is, so an operator who fixes one hears the next start say nothing.
+     */
+    brokenRules: () => Object.entries(read().file.roleRules ?? {})
+      .flatMap(([role, rules]) => (rules.broken === undefined
+        ? []
+        : [{ role, spelled: [...rules.spelled], problem: rules.broken }])),
 
     addRole: async (id, grants) => {
       if (!SPELLABLE.test(id)) throw new Error(`${id} cannot name a role: it may not hold a space, a colon or a star`);

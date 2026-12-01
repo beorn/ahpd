@@ -77,8 +77,6 @@ import {
   usageProvider,
   AGENT_RECORD_VARIABLE,
   loggerOf,
-  parseResourceSelector,
-  resolveSelector,
 } from '@ahpd/sdk';
 import { logLine, written } from '../logline.js';
 import { CONTAINER_STOP, CONTROL_ENV, DETACHED_ENV, SERVICE_ENV, claim, forget, recordOf, running, serviceIn, start as startDaemon, sweepTemps } from '../daemon.js';
@@ -289,30 +287,15 @@ const requireUsersFile = (path: string, requiredForNetwork: boolean): void => {
     stop(`${gate}: ${path} holds ${Array.isArray(parsed) ? 'an array' : typeof parsed}, not an object with "roles" and "users"; the directory would read it as nobody.`);
   }
   /*
-   * A role's resource rule is resolved here, and a rule that cannot be resolved
-   * stops the start (#39713, ADR-0037).
-   *
-   * A selector written beside a grant is what bounds `file:get` to a folder.
-   * Reading one that names a path nobody can resolve as "matches nothing"
-   * would leave the role with a file grant and no reach at all, or - worse, if
-   * the role was meant to be bounded - the whole disk when the rule is dropped
-   * quietly. It is named instead, with the folder and the role, the way this
-   * guard names a users file it cannot read.
+   * A role's resource rule that cannot be resolved does NOT stop the start
+   * (#39713, ruled by @cto 2026-12-01): a typo in one rule must not take a host
+   * down, and the role that holds it is fail-closed anyway - the directory
+   * answers `broken` for it, so every file action of that role is refused by
+   * name. What keeps it from being silent is the start announcement, which
+   * names every rule that does not resolve, once, and the directory's own line
+   * in the log. Reading a rule that names nothing as "matches nothing" would be
+   * the widening #39713 exists to end, so the role never gains reach from it.
    */
-  const roles = (parsed as { roles?: unknown }).roles;
-  if (typeof roles === 'object' && roles !== null && !Array.isArray(roles)) {
-    for (const [name, rules] of Object.entries(roles as Record<string, unknown>)) {
-      if (!Array.isArray(rules)) continue;
-      for (const one of rules) {
-        const spelled = parseResourceSelector(one);
-        // Not a selector is a grant, and the directory reports what it cannot read
-        // there; this guard is only about a rule that names a place.
-        if (!spelled.ok) continue;
-        const resolved = resolveSelector(spelled.selector);
-        if (!resolved.ok) stop(`${gate}: role ${name} names ${resolved.problem}. Create it, or write the path it resolves to.`);
-      }
-    }
-  }
 };
 
 /**
@@ -2536,6 +2519,12 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // trust-everyone behaviour but says so once, here, rather than keeping it silently. A host with a users file
     // says nothing: the sign-in line above already says who may connect.
     + (users === undefined ? 'no access policy declared: every local connection has admin reach\n' : '')
+    // A rule that does not resolve keeps its role's file actions refused by
+    // name, and says so here once, so the problem is heard at start rather than
+    // as a `-32009` on the first file call it refuses (#39713).
+    + (users === undefined
+      ? ''
+      : users.brokenRules().map((one) => `role ${one.role}: rule ${one.problem}; its file actions are refused\n`).join(''))
     + (options.advancedTools ? 'advanced tools: offered to every session\n' : '')
     // What the session tools are offered to, and nothing where that is every
     // session: on with no provider list is the default, and a line saying so
