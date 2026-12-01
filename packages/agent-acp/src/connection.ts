@@ -163,9 +163,14 @@ export const TOOL_REQUEST_BOUND_MS = 15 * 60_000;
  */
 const windows = process.platform === 'win32';
 const children = new WeakMap<AcpConnection, ChildProcess>();
+const replyHolds = new WeakMap<AcpConnection, (step: string) => () => void>();
 
 /** Internal opening-owner access; not part of the package's connection API. */
 export const childProcessOf = (connection: AcpConnection): ChildProcess | undefined => children.get(connection);
+
+/** Include a client tool answered over MCP in this connection's host work. */
+export const holdClientTool = (connection: AcpConnection, name: string): (() => void) | undefined =>
+  replyHolds.get(connection)?.(`MCP client tool ${name}`);
 
 /**
  * End what a server left running on Windows, once it has exited.
@@ -792,9 +797,21 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     running(context.params.update, context.params.sessionId);
     handlers.update(context.params.sessionId, context.params.update);
   });
-  /*
-   * A person's answer, or the protocol's refusal.
-   */
+  /** While the server is waiting for our answer, pause its silence clocks. */
+  const holdReply = (step: string): (() => void) => {
+    ours += 1;
+    oursSteps.set(step, (oursSteps.get(step) ?? 0) + 1);
+    quiet();
+    return () => {
+      ours -= 1;
+      const left = (oursSteps.get(step) ?? 1) - 1;
+      if (left > 0) oursSteps.set(step, left);
+      else oursSteps.delete(step);
+      quiet();
+      madeProgress();
+    };
+  };
+
   /**
    * One call the server asked of this client, during which its silence does not count (#38786).
    *
@@ -805,8 +822,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * holds the bound's error and nothing waits on the person, so a handler that put a question on the chat takes it off.
    */
   const waitingOnUs = <T>(step: string, answer: (gaveUp: AbortSignal) => T | Promise<T>): Promise<T> => {
-    ours += 1;
-    oursSteps.set(step, (oursSteps.get(step) ?? 0) + 1);
+    const release = holdReply(step);
     /*
      * #39045 (@cto 2026-11-27): this request carries its own bound, armed here - the spot that disarms the server's own
      * clocks - and cleared by its answer. A request nobody answers used to ride the sixty-minute last resort and take
@@ -844,17 +860,11 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       }, startAnswerMs));
     }
     for (const timer of timers) timer.unref();
-    quiet();
     const done = (): void => {
       for (const timer of timers) clearTimeout(timer);
-      ours -= 1;
-      const left = (oursSteps.get(step) ?? 1) - 1;
-      if (left > 0) oursSteps.set(step, left);
-      else oursSteps.delete(step);
-      quiet();
       // #38919: a request this client owed settling is progress for the always-armed clock, whether or not the turn went
       // back to the server's own silence - that answer may well have been the only thing it was waiting on.
-      madeProgress();
+      release();
     };
     // Called at once, as the handler was before: the order it says things in
     // against the server's own updates is part of what a client reads.
@@ -1097,5 +1107,6 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     },
   };
   children.set(connected, child);
+  replyHolds.set(connected, holdReply);
   return connected;
 }
