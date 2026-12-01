@@ -2532,6 +2532,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     + (users === undefined
       ? ''
       : `sign-in ${advertisedResource()}${issuer === undefined ? '' : ` (issuer ${issuer.id})`}\n`)
+    // #39713 acceptance row 7, from the @cto-signed design (ADR-0037): a host that declares no policy keeps the
+    // trust-everyone behaviour but says so once, here, rather than keeping it silently. A host with a users file
+    // says nothing: the sign-in line above already says who may connect.
+    + (users === undefined ? 'no access policy declared: every local connection has admin reach\n' : '')
     + (options.advancedTools ? 'advanced tools: offered to every session\n' : '')
     // What the session tools are offered to, and nothing where that is every
     // session: on with no provider list is the default, and a line saying so

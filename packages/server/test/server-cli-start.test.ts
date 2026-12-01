@@ -314,4 +314,41 @@ describe('start, stop and status', () => {
     await gone(daemon);
     expect(alive(daemon)).toBe(false);
   }, 40000);
+
+  /*
+   * #39713 acceptance row 7, from the @cto-signed design (ADR-0037): a host that declares no policy keeps today's
+   * trust-everyone behaviour but says so once in its announcement. Silently keeping it is the failure the row names,
+   * and a host that does declare a policy must not gain the line.
+   */
+  it('says once, loudly, that a host with no declared policy trusts every local connection', async () => {
+    const began = await cli([
+      'start', '--port', '0', '--connection-token', 'trust-fixture', '--plugin', BACKEND,
+      '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+    ]);
+    expect(began.code, began.stderr).toBe(0);
+    spawned.push(recordOf().pid);
+
+    // The announcement is the daemon's own, which `start` leaves in its log.
+    const line = 'no access policy declared: every local connection has admin reach';
+    const log = readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8');
+    expect(log.split(line).length - 1, log).toBe(1);
+  }, 40000);
+
+  it('does not say it on a host whose users file declares a policy', async () => {
+    const usersFile = join(home, 'users.json');
+    writeFileSync(usersFile, JSON.stringify({
+      roles: { keeper: ['config:write'] },
+      users: [{ id: 'ada', roles: ['keeper'] }],
+    }));
+    const began = await cli([
+      'start', '--port', '0', `--users=${usersFile}`, '--plugin', BACKEND,
+      '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+    ]);
+    expect(began.code, began.stderr).toBe(0);
+    spawned.push(recordOf().pid);
+
+    const log = readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8');
+    expect(log).not.toContain('no access policy declared');
+    expect(log).toContain('sign-in ');
+  }, 40000);
 });
