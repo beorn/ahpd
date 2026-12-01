@@ -173,7 +173,11 @@ export const habFields = (record: ActorRecord): Readonly<Record<string, string>>
  */
 export const MEMBER_ASK_META_KEY = 'hh/asker';
 
-/** The plugin whose connection may speak `hh/asker`: the one that runs the check. */
+/**
+ * The plugin whose connection may speak `hh/asker`: the one that runs the check.
+ * Bound by name, so this trusts whatever is installed as hightea-host; install
+ * is plugin:write, and that permission is where the trust is granted.
+ */
 export const MEMBER_ASK_PLUGIN = 'hightea-host';
 
 /** What one dispatch said about a turn's asker: one member, or why there is none. */
