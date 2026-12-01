@@ -1010,6 +1010,19 @@ export function createHost(options: HostOptions): Host {
    */
   const askers = new Map<string, AskerClaim>();
   /**
+   * Let go of what a channel held for turns it no longer has.
+   *
+   * An entry is caught before the dispatch is applied, so one can outlive its
+   * channel: a dispatch refused before its start was said keys an entry no
+   * turn line is left to read. Cleared where the channel's state goes, the
+   * same way its input turns are.
+   */
+  const forgetAskers = (channel: string): void => {
+    for (const key of askers.keys()) {
+      if (key.startsWith(`${channel}\n`)) askers.delete(key);
+    }
+  };
+  /**
    * One state action on its way out.
    *
    * With `origin`, a client's own action, said as that client sent it once
@@ -1557,6 +1570,7 @@ export function createHost(options: HostOptions): Host {
       for (const key of ctx.inputTurns.keys()) {
         if (key.startsWith(`${one}\n`)) ctx.inputTurns.delete(key);
       }
+      forgetAskers(one);
       ctx.forgetChatQueue(one);
     }
   };
@@ -1881,6 +1895,7 @@ export function createHost(options: HostOptions): Host {
       for (const key of ctx.inputTurns.keys()) {
         if (key.startsWith(`${channel}\n`)) ctx.inputTurns.delete(key);
       }
+      forgetAskers(channel);
       ctx.forgetChatQueue(channel);
     },
     heldStates: states as ReadonlyMap<string, HeldState>,
