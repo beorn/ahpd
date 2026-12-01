@@ -1,6 +1,7 @@
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerSource } from '../machines/computers.js';
 import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '../access/resourcerules.js';
+import { actorFields, actorOf } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
 import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
 import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason, sessionOwnerKind, sessionOwnership } from './gate.js';
@@ -348,16 +349,38 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
   };
 
   /**
+   * One access line: the decision, the actor's ids and how each is known.
+   *
+   * Every writer here goes through this, so a line cannot say who decided and
+   * omit what ahpd proved about them. The member is `absent` on every line this
+   * host writes today: no method it admits declares a Hightea member, and a
+   * param a method never declared is not read to guess one (#39713, ADR-0037).
+   * The seam that supplies one is the Hightea host's, and it lands with the
+   * slice that passes a proven member down (`actorFields` says both).
+   */
+  const accessLine = (
+    decision: 'allow' | 'deny',
+    who: Principal,
+    fields: Readonly<Record<string, string | undefined>>,
+  ): string => formatAccessLine(decision, { ...actorFields(actorOf(who.id, { principal: who })), ...fields });
+
+  /**
    * What the gate tells one connection about what it has not got.
    *
    * A promise of nothing means the person holds it, and it is thrown out of
    * whatever asked rather than returned, so a caller that does not await is
    * refused exactly as one that does.
    */
-  const denied = (who: Principal, needed: readonly Grant[], excused: ReadonlySet<Grant>): void => {
+  const denied = (
+    method: string,
+    params: Record<string, unknown>,
+    who: Principal,
+    needed: readonly Grant[],
+    excused: ReadonlySet<Grant>,
+  ): void => {
     const missing = needed.find((one) => excused.has(one) !== true && !who.can(one));
     if (missing === undefined) return;
-    ctx.log(formatAccessLine('deny', { actor: who.id, action: missing, resource: '-', rule: '-', reason: 'no-grant' }), 'warn');
+    ctx.log(accessLine('deny', who, { action: missing, resource: '-', rule: '-', reason: 'no-grant' }), 'warn');
     // No `request` key: a role is not something a client can negotiate,
     // and the protocol says that field is omitted when no grant would
     // resolve the denial. Its absence is what tells a client to stop
@@ -400,8 +423,8 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     const answer = who.resourceRules(grant);
     if (answer.kind === 'unbounded') return;
     if (answer.kind === 'broken') {
-      ctx.log(formatAccessLine('deny', {
-        actor: who.id, action: grant, resource: '-', rule: '-', reason: 'rule-does-not-resolve', detail: answer.problem,
+      ctx.log(accessLine('deny', who, {
+        action: grant, resource: '-', rule: '-', reason: 'rule-does-not-resolve', detail: answer.problem,
       }), 'warn');
       throw new RpcError(-32009, `${who.id} may not ${grant}: ${answer.problem}`);
     }
@@ -419,31 +442,31 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
       ? []
       : keys.map((key) => params[key]).filter((one): one is string => typeof one === 'string');
     if (named.length === 0) {
-      ctx.log(formatAccessLine('deny', { actor: who.id, action: grant, resource: '-', rule: rules, reason: 'no-declared-target' }), 'warn');
+      ctx.log(accessLine('deny', who, { action: grant, resource: '-', rule: rules, reason: 'no-declared-target' }), 'warn');
       throw new RpcError(-32009, `${who.id} may not ${grant}: cannot find the resource ${method} touches, so a bounded role is refused`);
     }
     for (const uri of named) {
       if (schemeOf(uri) !== 'file' && schemeOf(uri) !== '') {
-        ctx.log(formatAccessLine('deny', { actor: who.id, action: grant, resource: uri, rule: rules, reason: 'not-a-file-resource' }), 'warn');
+        ctx.log(accessLine('deny', who, { action: grant, resource: uri, rule: rules, reason: 'not-a-file-resource' }), 'warn');
         throw new RpcError(-32009, `${who.id} may not ${grant}: ${uri} is not a file resource a rule can bound`);
       }
       const path = uri.startsWith('file:') ? pathOfFileUri(uri) : { ok: true as const, value: uri };
       if (!path.ok) {
-        ctx.log(formatAccessLine('deny', { actor: who.id, action: grant, resource: uri, rule: rules, reason: 'not-a-path' }), 'warn');
+        ctx.log(accessLine('deny', who, { action: grant, resource: uri, rule: rules, reason: 'not-a-path' }), 'warn');
         throw new RpcError(-32009, `${who.id} may not ${grant}: ${path.problem}`);
       }
       const target = resolveTarget(path.value);
       if (!target.ok) {
-        ctx.log(formatAccessLine('deny', { actor: who.id, action: grant, resource: uri, rule: rules, reason: 'does-not-resolve' }), 'warn');
+        ctx.log(accessLine('deny', who, { action: grant, resource: uri, rule: rules, reason: 'does-not-resolve' }), 'warn');
         throw new RpcError(-32009, `${who.id} may not ${grant}: ${target.problem}`);
       }
       const rule = coveringSelector(answer.selectors, target.value);
       if (rule === undefined) {
-        ctx.log(formatAccessLine('deny', { actor: who.id, action: grant, resource: target.value, rule: rules, reason: 'outside-rule' }), 'warn');
+        ctx.log(accessLine('deny', who, { action: grant, resource: target.value, rule: rules, reason: 'outside-rule' }), 'warn');
         throw new RpcError(-32009, `${who.id} may not ${grant} here: ${target.value} is outside ${rules}`);
       }
       if (AUDITED_ALLOWS.has(method)) {
-        ctx.log(formatAccessLine('allow', { actor: who.id, action: grant, resource: target.value, rule: selectorText(rule) }), 'info');
+        ctx.log(accessLine('allow', who, { action: grant, resource: target.value, rule: selectorText(rule) }), 'info');
       }
     }
   };
@@ -477,7 +500,7 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     // checked, so it is refused rather than waved through: unknown is never
     // open, the same rule an unknown owner follows.
     if (channel === '') {
-      ctx.log(formatAccessLine('deny', { actor: who.id, action: 'session:others', method, reason: 'no-channel' }), 'warn');
+      ctx.log(accessLine('deny', who, { action: 'session:others', method, reason: 'no-channel' }), 'warn');
       throw new RpcError(-32009, `@gate/session-others ${method} names no session, so its owner cannot be checked`);
     }
     // A plugin reading a session of an agent it registered is excused its
@@ -492,10 +515,10 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     if (sessionOwnership(owner, ownerOfPrincipal(who)) !== 'someone else') return;
     const kind = sessionOwnerKind(owner);
     if (who.can('session:others')) {
-      ctx.log(formatAccessLine('allow', { actor: who.id, action: 'session:others', session, 'owner-kind': kind }), 'info');
+      ctx.log(accessLine('allow', who, { action: 'session:others', session, 'owner-kind': kind }), 'info');
       return;
     }
-    ctx.log(formatAccessLine('deny', { actor: who.id, action: 'session:others', session, 'owner-kind': kind, reason: 'not-owner' }), 'warn');
+    ctx.log(accessLine('deny', who, { action: 'session:others', session, 'owner-kind': kind, reason: 'not-owner' }), 'warn');
     throw new RpcError(-32009, `@gate/session-others This session is owned by ${kind}; reading, stating or disposing it needs session:others`);
   };
 
@@ -531,12 +554,12 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
       : excusedBy(method, params, who);
     if (excused instanceof Promise) {
       return excused.then((held) => {
-        denied(who, needed, new Set([...held, ...own]));
+        denied(method, params, who, needed, new Set([...held, ...own]));
         ruleRefused(method, params, who, needed);
         ownerOfSession(method, params, who, needed);
       });
     }
-    denied(who, needed, new Set([...excused, ...own]));
+    denied(method, params, who, needed, new Set([...excused, ...own]));
     ruleRefused(method, params, who, needed);
     ownerOfSession(method, params, who, needed);
   };
