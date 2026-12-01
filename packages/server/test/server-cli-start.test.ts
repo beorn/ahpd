@@ -351,4 +351,29 @@ describe('start, stop and status', () => {
     expect(log).not.toContain('no access policy declared');
     expect(log).toContain('sign-in ');
   }, 40000);
+
+  /*
+   * #39713, ruled by @cto: a role whose rule does not resolve keeps every file
+   * action refused by name, and the start announces the rule once so the
+   * problem is heard at start rather than as a refusal on first use.
+   */
+  it('names a role whose rule does not resolve, once, in the start announcement', async () => {
+    const usersFile = join(home, 'users.json');
+    const gone = join(home, 'gone');
+    writeFileSync(usersFile, JSON.stringify({
+      roles: { keeper: ['file:get', `folder:${gone}`] },
+      users: [{ id: 'ada', roles: ['keeper'] }],
+    }));
+    const began = await cli([
+      'start', '--port', '0', `--users=${usersFile}`, '--plugin', BACKEND,
+      '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+    ]);
+    expect(began.code, began.stderr).toBe(0);
+    spawned.push(recordOf().pid);
+
+    const log = readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8');
+    const line = `role keeper: rule folder:${gone} does not resolve`;
+    expect(log.split(line).length - 1, log).toBe(1);
+    expect(log).toContain('its file actions are refused');
+  }, 40000);
 });

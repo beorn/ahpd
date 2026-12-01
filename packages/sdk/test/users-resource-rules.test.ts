@@ -122,10 +122,15 @@ it('refuses every file action of a role whose rule does not resolve, rather than
     roles: { bounded: ['file:get', `folder:${join(base, 'gone')}`] },
     users: [{ id: 'ana', roles: ['bounded'] }],
   }));
-  const { client } = await signedIn();
+  const { client, users } = await signedIn();
   const refused = await call(client, 'resourceRead', { uri: `file://${join(open, 'inside.txt')}` });
   expect(refused).toMatchObject({ code: -32009 });
   expect(String((refused as { message: string }).message)).toContain('does not resolve');
+  // The rule the file wrote is kept and reported, so the daemon can name it at
+  // start instead of leaving the operator to find it by its first refusal.
+  expect(users.brokenRules()).toEqual([
+    { role: 'bounded', spelled: [`folder:${join(base, 'gone')}`], problem: expect.stringContaining('does not resolve') },
+  ]);
 });
 
 it('leaves a role with no rule host-wide, and says so once', async () => {

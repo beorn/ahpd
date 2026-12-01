@@ -86,20 +86,19 @@ describe('a users file the config declares', () => {
   });
 
   /*
-   * A role's resource rule is read as a place, not as a word (#39713,
-   * ADR-0037). A folder nobody can resolve is refused here, the way a users
-   * file nobody can read is: a typo in a rule would otherwise leave the role
-   * with a file grant and no reach, or - if the rule were dropped quietly -
-   * the whole disk.
+   * A role's resource rule is read as a place, not as a word (#39713). A folder
+   * nobody can resolve does not stop the start - a typo in one rule must not
+   * take a host down (@cto, 2026-12-01) - and it is not silent either: the
+   * directory reports the rule once, and the role holding it reaches no file.
    */
-  it('is refused when a role names a rule that does not resolve', async () => {
+  it('starts, names the rule once, and refuses that role every file action', async () => {
     const gone = join(home, 'not-a-folder');
     writeFileSync(join(home, 'users.json'), JSON.stringify({
       roles: { bounded: ['file:get', `folder:${gone}`] }, users: [],
     }));
     const said = await run('users.json');
-    expect(said.code).toBe(2);
-    expect(said.stderr).toContain('@gate/host-users-missing');
+    expect(said.code).not.toBe(2);
+    expect(said.stderr).not.toContain('@gate/host-users-missing');
     expect(said.stderr).toContain(`role bounded names folder:${gone} does not resolve`);
   });
 
