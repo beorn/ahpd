@@ -51,7 +51,8 @@ import type { Opened } from './types/listen.js';
 import type { Owner } from './types/usage.js';
 import type { StoredWorktree } from './types/sessions.js';
 import type { ChannelSubscriber, PublishOptions } from './types/plugin.js';
-import { actorOf, claimedBy, formatTurnLine } from './access/actor.js';
+import { MEMBER_ASK_PLUGIN, actorOf, askerOf, claimedBy, formatTurnLine } from './access/actor.js';
+import type { AskerClaim } from './access/actor.js';
 import { bag, ownerFilter, ownerOfPrincipal } from './utils/values.js';
 import { reason } from './host/common.js';
 import { clientQueueBytes, replayBytes } from './host/limits.js';
@@ -999,6 +1000,16 @@ export function createHost(options: HostOptions): Host {
    */
   const said = new WeakSet<Origin>();
   /**
+   * What a turn's dispatch said about whose ask it answers, by the turn it
+   * starts (#39713, ADR-0037 §3).
+   *
+   * Caught on the dispatch, where the connection that sent it is still in hand,
+   * because the turn line runs on the action this host sends out - where the
+   * sender is no longer there to be judged. Keyed by the turn, so a turn that
+   * says nothing inherits nothing, and let go of with the turn.
+   */
+  const askers = new Map<string, AskerClaim>();
+  /**
    * One state action on its way out.
    *
    * With `origin`, a client's own action, said as that client sent it once
@@ -1060,20 +1071,26 @@ export function createHost(options: HostOptions): Host {
        * the session's owner as, or the host itself for an automation's. The hab
        * instance is the one this process runs as, claimed from its custody -
        * ahpd holds that token and never verifies its signature, so the line
-       * says claimed rather than proving it. A member is absent until Hightea's
-       * host passes one down; nothing here guesses it.
+       * says claimed rather than proving it. The member is the one whose ask
+       * the turn answers, caught off this turn's dispatch: proven only where
+       * the bound Hightea plugin said so, and absent - with the reason - where
+       * nothing said, or what said it could not be used. Nothing here guesses.
        */
+      const turnId = String(action.turnId ?? '');
       const turnSession = ownerUriOf(sessionFor(channel));
       const turnOwner = kept.owner(idOf(turnSession));
       const turnPrincipal = principalFor(turnOwner);
+      const asker = askers.get(`${channel}\n${turnId}`);
+      askers.delete(`${channel}\n${turnId}`);
       log(formatTurnLine(
         actorOf(turnPrincipal?.id ?? turnOwner ?? 'unknown', {
           ...(turnPrincipal === undefined ? { kind: 'agent-instance' as const } : { principal: turnPrincipal }),
+          ...(asker?.member === undefined ? {} : { member: asker.member }),
           ...(ctx.options.habIdentity === undefined
             ? {}
             : { habInstance: { instance: ctx.options.habIdentity, proof: claimedBy('custody') } }),
         }),
-        { turn: String(action.turnId ?? ''), session: turnSession, channel },
+        { turn: turnId, session: turnSession, channel, 'member-reason': asker?.reason },
       ), 'info');
       const chat = states.get(channel);
       const running = chat?.kind === 'chat' ? chat.state.activeTurn as Record<string, unknown> | undefined : undefined;
@@ -1095,6 +1112,8 @@ export function createHost(options: HostOptions): Host {
       asks.clearTurn(channel, String(action.turnId ?? ''));
       // And a resumed turn is over, its time with it.
       ctx.resumedTurns.delete(`${channel}\n${String(action.turnId ?? '')}`);
+      // An asker a turn never started for is let go with the turn's id.
+      askers.delete(`${channel}\n${String(action.turnId ?? '')}`);
       if (ctx.ownTurns.get(channel) === action.turnId) ctx.ownTurns.delete(channel);
       for (const key of ctx.inputTurns.keys()) {
         if (key.startsWith(`${channel}\n`)) ctx.inputTurns.delete(key);
@@ -2741,6 +2760,18 @@ export function createHost(options: HostOptions): Host {
             clientId: connection.clientId,
             clientSeq: typeof params.clientSeq === 'number' ? params.clientSeq : 0,
           };
+          /*
+           * A turn's asker, caught here because the connection that sent it is
+           * the thing that makes it proof (#39713, ADR-0037 §3): Hightea's own
+           * plugin ran the ask check, and any other connection is asserting.
+           */
+          const action = bag(params.action);
+          if (action.type === 'chat/turnStarted' && typeof action.turnId === 'string') {
+            askers.set(
+              `${String(params.channel ?? '')}\n${action.turnId}`,
+              askerOf(action._meta, connection.principal?.plugin === MEMBER_ASK_PLUGIN),
+            );
+          }
           if (dispatchQueues.has(queuedAs())) {
             behind(params, origin, () => applyDispatch(params, origin));
             return;
