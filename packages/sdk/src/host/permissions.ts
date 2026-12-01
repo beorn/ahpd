@@ -264,6 +264,19 @@ const resolvedPaths = (path: string): string[] | undefined => {
   return real === path ? [path] : [path, real];
 };
 
+/**
+ * The paths a question's call would touch, resolved, for a rule that says ask.
+ *
+ * The same resolution `getAutoApproval` reads: the path as written and the path
+ * it really is, so an access rule written against a realpath matches a call that
+ * spells a symlink (#39713, @cto 3437ad3c). A call that names no path - a shell
+ * command, a URL - touches none.
+ */
+export const involvedPaths = (request: PermissionRequest): readonly string[] => {
+  if (request.path === undefined) return [];
+  return resolvedPaths(request.path) ?? [];
+};
+
 /** Whether a path is a folder or under it, blind to case where the platform's paths are. */
 const inside = (path: string, folder: string, ignoreCase: boolean): boolean => {
   const spelled = (one: string): string => (ignoreCase ? one.toLowerCase() : one);
