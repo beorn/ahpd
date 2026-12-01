@@ -6,7 +6,7 @@ import { same } from '../listen.js';
 import { issuerFrom, jwtIssuer, sameIssuer } from './issuers.js';
 import { checkKeyLimits } from './policies.js';
 import { checkMeta } from './meta.js';
-import { parseResourceSelector, resolveSelector } from './resourcerules.js';
+import { parseResourceSelector, resolveSelector, selectorCovers } from './resourcerules.js';
 import { covers, membership, scopeFor } from '../usage/scopes.js';
 import type { PolicyLimit } from '../types/policies.js';
 import type {
@@ -797,6 +797,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
         if (!Array.isArray(grants)) continue;
         const kept: Grant[] = [];
         const selectors: ResourceSelector[] = [];
+        const asked: ResourceSelector[] = [];
         const spelledSelectors: string[] = [];
         let broken: string | undefined;
         for (const one of strings(grants)) {
@@ -811,7 +812,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
           if (spelled.ok) {
             spelledSelectors.push(one);
             const resolved = resolveSelector(spelled.selector);
-            if (resolved.ok) selectors.push(resolved.value);
+            if (resolved.ok) (spelled.ask ? asked : selectors).push(resolved.value);
             else {
               broken ??= resolved.problem;
               once(`${options.path}: role ${name} names ${resolved.problem}; every file action of that role is refused until it is fixed`);
@@ -837,8 +838,8 @@ export function fileUsers(options: FileUserOptions): FileUsers {
           else once(`${options.path}: role ${name} ${why}`);
         }
         roles[name] = kept;
-        if (selectors.length > 0 || broken !== undefined) {
-          roleRules[name] = { selectors, spelled: spelledSelectors, ...(broken === undefined ? {} : { broken }) };
+        if (selectors.length > 0 || asked.length > 0 || broken !== undefined) {
+          roleRules[name] = { selectors, asked, spelled: spelledSelectors, ...(broken === undefined ? {} : { broken }) };
         }
       }
       // A file that defines roles and bounds none of them says so once: silent
@@ -1431,6 +1432,25 @@ export function fileUsers(options: FileUserOptions): FileUsers {
         const now = (file.users ?? []).find((one) => one.id === record.id);
         if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
         return fileReachOf(now.roles, file);
+      },
+      /*
+       * Whether a role of this person's says an action under a path is a
+       * question (#39713, @cto 3437ad3c).
+       *
+       * Read from the same resolved selectors the gate binds actions to, so a
+       * rule that says ask covers exactly what a `folder:` bound covers. A
+       * role whose rule does not resolve is already refusing every file action;
+       * it answers false here rather than turning that refusal into a question.
+       */
+      asksAbout: (realpath: string): boolean => {
+        const { file } = read();
+        const now = (file.users ?? []).find((one) => one.id === record.id);
+        if (now === undefined) return false;
+        return now.roles.some((role) => {
+          const rules = roleIn(file.roleRules, role);
+          return rules !== undefined && rules.broken === undefined
+            && rules.asked.some((selector) => selectorCovers(selector, realpath));
+        });
       },
     });
   };
