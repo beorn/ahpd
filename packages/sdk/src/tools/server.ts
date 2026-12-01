@@ -27,6 +27,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { INVALID_PARAMS } from '../rpc.js';
 import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '../access/resourcerules.js';
+import { formatAccessLine } from '../access/auditline.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { BoundTool } from '../types/agent.js';
 import type { ResourceRuleAnswer } from '../types/users.js';
@@ -207,14 +208,15 @@ export interface ToolsServers {
    * backend with none to run passes nothing and a `tools/call` for one is
    * refused, which is what it was before. `toolsChanged` is how it wants to
    * hear that the list moved, and leaving it out is `list`. `mayRun` is asked
-   * before a call is run at all, and answers whether it may.
+   * before a call is run at all, and answers whether it may. `caller` is who
+   * the endpoint serves, and is what the access lines name and hold (#39713).
    */
   open(
     tools: BoundTool[],
     runClient?: RunClientTool,
     toolsChanged?: ToolsChanged,
     mayRun?: MayRunTool,
-    reach?: () => ResourceRuleAnswer,
+    caller?: () => ServingCaller,
   ): ToolsEndpoint | undefined;
   /**
    * Open a pass-through to one upstream MCP server, under a path and a token
@@ -542,6 +544,23 @@ const json = (status: number, value: unknown): Response =>
   new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 
 /**
+ * Who one tools endpoint serves, and what a file call of theirs reaches.
+ *
+ * The two are one answer because they are one question asked per call: a rule
+ * bounds an actor, and a line that named the rule without the actor would be a
+ * decision nobody can be asked about afterwards. `who` is the principal's id,
+ * as `admission.ts` writes it on its own lines; `unknown` is a host that has a
+ * users directory and cannot name whose call this is, and it is said rather
+ * than dropped (#39713, ADR-0037).
+ */
+export interface ServingCaller {
+  /** The principal the access lines name. */
+  readonly who: string;
+  /** What a file call of theirs reaches, read afresh at each call. */
+  readonly reach: ResourceRuleAnswer;
+}
+
+/**
  * What one tools answer serves, and how it runs what it serves.
  *
  * The list itself and the three things a call may need: the runner a client's
@@ -560,8 +579,8 @@ export interface ToolsServing {
   mayRun?: MayRunTool | undefined;
   /** The `GET` streams open for this serving, where it holds any. */
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
-  /** What the caller's file rules reach, asked at each call, where the caller is bounded. */
-  reach?: (() => ResourceRuleAnswer) | undefined;
+  /** Who the caller is and what their file rules reach, asked at each call, where the caller is bounded. */
+  caller?: (() => ServingCaller) | undefined;
   /** How long a host tool may run, in milliseconds: unset is ten minutes, zero is no limit. */
   timeoutMs?: number | undefined;
   /** Where a call that ran out is said, once. */
@@ -583,7 +602,7 @@ interface Serving extends ToolsServing {
   runClient: RunClientTool | undefined;
   toolsChanged: ToolsChanged;
   mayRun: MayRunTool | undefined;
-  reach: (() => ResourceRuleAnswer) | undefined;
+  caller: (() => ServingCaller) | undefined;
   streams: Set<ReadableStreamDefaultController<Uint8Array>>;
 }
 
@@ -704,13 +723,18 @@ const heldToRules = (
   found: BoundTool,
   input: Record<string, unknown>,
 ): { refused?: string; line?: string; allow?: string; resources: string[] } => {
-  const reach = serving.reach?.();
-  if (reach === undefined || reach.kind === 'unbounded') return { resources: [] };
+  const caller = serving.caller?.();
+  if (caller === undefined || caller.reach.kind === 'unbounded') return { resources: [] };
+  // The actor on every line, so a decision is a question that can be asked
+  // afterwards; an unreachable principal is written down as unknown rather
+  // than left off the line it decided (#39713).
+  const actor = caller.who;
+  const reach = caller.reach;
   const name = found.definition.name;
   if (reach.kind === 'broken') {
     return {
       refused: `${name} is refused: ${reach.problem}`,
-      line: `access deny tool=${name} resource=- rule=- reason=broken-rule`,
+      line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: '-', reason: 'broken-rule' }),
       resources: [],
     };
   }
@@ -724,7 +748,7 @@ const heldToRules = (
   if (found.owner !== undefined) {
     return {
       refused: `${name} is refused: it is a client's tool, and a bounded role reaches only the tools this host declares`,
-      line: `access deny tool=${name} resource=- rule=${rules} reason=client-tool`,
+      line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: rules, reason: 'client-tool' }),
       resources: [],
     };
   }
@@ -732,18 +756,18 @@ const heldToRules = (
   if (declared === undefined) {
     return {
       refused: `${name} is refused: cannot find the resource ${name} touches, so a bounded role is refused`,
-      line: `access deny tool=${name} resource=- rule=${rules} reason=no-declared-resource`,
+      line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: rules, reason: 'no-declared-resource' }),
       resources: [],
     };
   }
-  if (declared.length === 0) return { resources: [], allow: `access allow tool=${name} resource=- rule=${rules}` };
+  if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { actor, tool: name, resource: '-', rule: rules }) };
   const resources: string[] = [];
   for (const key of declared) {
     const said = input[key];
     if (typeof said !== 'string') {
       return {
         refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,
-        line: `access deny tool=${name} resource=- rule=${rules} reason=no-target-in-${key}`,
+        line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: rules, reason: `no-target-in-${key}` }),
         resources: [],
       };
     }
@@ -755,7 +779,7 @@ const heldToRules = (
     if (scheme !== null && scheme[1] !== 'file' && !/^[A-Za-z]:[\\/]/u.test(said)) {
       return {
         refused: `${name} is refused: ${JSON.stringify(said)} is a ${scheme[1]} URI, not a file this host reads`,
-        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=not-a-file-scheme`,
+        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'not-a-file-scheme' }),
         resources: [],
       };
     }
@@ -764,7 +788,7 @@ const heldToRules = (
     if (!path.ok) {
       return {
         refused: `${name} is refused: ${path.problem}`,
-        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=not-a-path`,
+        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'not-a-path' }),
         resources: [],
       };
     }
@@ -774,7 +798,7 @@ const heldToRules = (
     if (!isAbsolute(path.value)) {
       return {
         refused: `${name} is refused: ${key} is a relative path; a bounded role must name an absolute one`,
-        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=relative-path`,
+        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'relative-path' }),
         resources: [],
       };
     }
@@ -782,20 +806,20 @@ const heldToRules = (
     if (!target.ok) {
       return {
         refused: `${name} is refused: ${target.problem}`,
-        line: `access deny tool=${name} resource=${JSON.stringify(said)} rule=${rules} reason=does-not-resolve`,
+        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'does-not-resolve' }),
         resources: [],
       };
     }
     if (coveringSelector(reach.selectors, target.value) === undefined) {
       return {
         refused: `${name} is refused here: ${target.value} is outside ${rules}`,
-        line: `access deny tool=${name} resource=${target.value} rule=${rules} reason=outside-rule`,
+        line: formatAccessLine('deny', { actor, tool: name, resource: target.value, rule: rules, reason: 'outside-rule' }),
         resources: [],
       };
     }
     resources.push(target.value);
   }
-  return { resources, allow: `access allow tool=${name} resource=${resources.join(',')} rule=${rules}` };
+  return { resources, allow: formatAccessLine('allow', { actor, tool: name, resource: resources.join(','), rule: rules }) };
 };
 
 /** What one message asked for, answered against these tools. */
@@ -943,7 +967,7 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
   const info = { name: options.name ?? 'ahpd', version: options.version ?? '0' };
 
   return {
-    open: (tools, runClient, toolsChanged, mayRun, reach) => {
+    open: (tools, runClient, toolsChanged, mayRun, caller) => {
       const origin = options.origin();
       if (origin === undefined) return undefined;
       const path = `${TOOLS_PREFIX}/${crypto.randomUUID()}`;
@@ -954,7 +978,7 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         runClient,
         toolsChanged: toolsChanged ?? 'list',
         mayRun,
-        reach,
+        caller,
         streams: new Set(),
         timeoutMs: options.timeoutMs,
         onProblem: options.onProblem,
