@@ -592,6 +592,8 @@ const OWNER = /^(?:user|team|project|root|plugin):.+$/;
 const SESSION_REQUEST_FIELDS = Object.keys({
   owner: true, provider: true, workingDirectory: true, trusted: true, userSettings: true,
   config: true, model: true, title: true, instructions: true, tools: true, prompt: true,
+  // Fork: an owned resume names its exact existing URI (FORK-PATCHES "session store, owned creation and reservations", #35139).
+  resume: true,
 } satisfies Record<keyof SessionRequest, true>);
 
 /** The fields a `ChatRequest` has, keyed by the interface as the session list is. */
