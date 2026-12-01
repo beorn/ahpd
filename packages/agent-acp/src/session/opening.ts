@@ -886,7 +886,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(options.log === undefined ? {} : { log: options.log }),
         ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
         ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
-        ...(options.turnLimitMs === undefined ? {} : { turnLimitMs: options.turnLimitMs }),
+        get turnLimitMs() { return options.turnLimitMs ?? 0; },
         ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
         ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
         // A session's own connection keeps the record's bounds too (#39441): left out, every session ran on the default.

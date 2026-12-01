@@ -877,7 +877,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     return Promise.race([Promise.resolve(result), expired]).finally(done);
   };
   app.onRequest(methods.client.session.requestPermission, async (context): Promise<RequestPermissionResponse> => {
-    const answer = await waitingOnUs(methods.client.session.requestPermission, (gaveUp) => handlers.permission?.(context.params, gaveUp));
+    const answer = await waitingOnUs(methods.client.session.requestPermission, (gaveUp) =>
+      handlers.permission?.(context.params, AbortSignal.any([context.signal, gaveUp])));
     if (answer === undefined || answer === 'cancelled') return REFUSED;
     return { outcome: { outcome: 'selected', optionId: answer.optionId } };
   });

@@ -245,6 +245,26 @@ it('bounds a prompted turn by the record limit while it waits for user input', a
   expect(JSON.stringify(actions.find((action) => action.type === 'chat/error'))).toContain('past its limit of 400 ms');
 });
 
+it('applies a new turn limit to the existing native connection', async () => {
+  const engine = await engineOf();
+  const folder = folderOf('live-turn-limit');
+  const log = join(folder, 'requests.jsonl');
+  const record = { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log } };
+  let held: Bag = record;
+  const { session, actions } = await opened(engine, 'acp-live-turn-limit', () => held, folder);
+
+  session.sendMessage('t1', 'first');
+  await until(() => endings(actions).length === 1);
+
+  held = { ...record, turnLimitMs: 400 };
+  session.sendMessage('t2', 'elicitform');
+  await until(() => endings(actions).length === 2);
+
+  expect(endings(actions)).toEqual(['chat/turnComplete', 'chat/error']);
+  expect(JSON.stringify(actions.find((action) => action.type === 'chat/error'))).toContain('past its limit of 400 ms');
+  expect(readFileSync(log, 'utf8').match(/"method":"initialize"/g)).toHaveLength(1);
+});
+
 it('applies an edit at the next turn, spawning another server on the conversation it had', async () => {
   const engine = await engineOf();
   const folder = folderOf('live');

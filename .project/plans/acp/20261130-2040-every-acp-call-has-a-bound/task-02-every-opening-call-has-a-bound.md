@@ -1,6 +1,6 @@
 ---
 title: Every opening call has a bound
-status: todo
+status: implemented
 depends: []
 layer: "agent-acp"
 refs:
@@ -30,3 +30,5 @@ refs:
 - `node tools/test-run.mjs <the suites>` passes.
 
 ## Resume
+
+Built on 2026-11-30. `quietly` lives in `session/quiet.ts`; `authenticate`, every `set*` call of `config.ts`, and the catalogue's `initialize`, `session/load` and `session/list` take it with `openingQuietMs`. The holds also read `ctx.answering`, so a host call does not count as silence on these calls either.

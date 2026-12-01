@@ -1,6 +1,6 @@
 ---
 title: Small ACP fixes
-status: todo
+status: implemented
 depends: []
 layer: "agent-acp"
 refs:
@@ -31,3 +31,5 @@ refs:
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+Built on 2026-11-30. `sharedRead` takes a `drop` told once the read's window passes. `rowsInFolder` drops the folder's entry with it, so a record that listed many folders keeps none of their rows. `keptFolder` reads that back for the case. A blank title falls back to the update's `name` and then the call's id. The fallback is `named`, not `name`, because `name` itself falls back to the blank title. The cases are in `agent-acp-catalog.test.ts` and `agent-acp-tool-title.test.ts`.

@@ -11,7 +11,7 @@ refs:
   - "[code://vitest.config.ts#L28-L37](../../../../vitest.config.ts#L28-L37) - `testTimeout`, 20 s on Windows and 5 s elsewhere"
   - "[code://tools/wait.ts#L1-L10](../../../../tools/wait.ts#L1-L10) - `WAIT_MS`, 15 s on Windows and 4 s elsewhere"
   - "[code://tools/git.ts#L15-L24](../../../../tools/git.ts#L15-L24) - `gitSync` takes `WAIT_MS` as its limit"
-  - git://c4324a28d - the last commit that holds the problem file a-test-git-init-outlives-its-4-s-on-linux.md
+  - git://29d986b0e - the last commit that holds the problem file a-test-git-init-outlives-its-4-s-on-linux.md
 ---
 
 ## Goal

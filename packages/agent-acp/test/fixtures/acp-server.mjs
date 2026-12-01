@@ -4,7 +4,8 @@
  * It is a real subprocess speaking newline-delimited JSON-RPC 2.0 on its
  * stdin and stdout, so the bridge under test spawns a program and completes a
  * genuine handshake rather than talking to a mock. Everything it does is
- * driven by the requests that arrive; it never sleeps on a timer.
+ * driven by the requests that arrive; it starts a timer only where a case asks
+ * for one, as `chatty` does.
  *
  * The prompt text chooses the script, so one server covers every case a turn
  * needs:
@@ -23,6 +24,10 @@
  * - text containing `read` asks the client for a file and says what it got;
  * - text containing `write` asks it to write one and says it did;
  * - text containing `term` opens a terminal, waits for it, reads it, releases it;
+ * - text containing `sleepy` opens a terminal whose command runs for longer
+ *   than a short silence bound, waits for it, and answers once it exited;
+ * - text containing `chatty` writes a chunk every second and never ends its
+ *   turn, until the client cancels it;
  * - text containing `ask` asks for permission on a destructive call and reports
  *   which option came back, the call failing where the answer allowed nothing;
  * - text containing `elicitform` asks the client for a form on a call it is
@@ -830,6 +835,9 @@ const PERMISSION = [
 /** The prompt this server is holding open, waiting for a cancel. */
 let pending = undefined;
 
+/** The timer a `chatty` prompt writes on, which a cancel ends. */
+let chatty = undefined;
+
 /** Whether a `--signin` server has been signed in, and so will open a session. */
 let signedIn = false;
 
@@ -866,7 +874,7 @@ const promptScript = async (id, params) => {
   }
   const reaches = [
     'read', 'write', 'term', 'ask', 'hold', 'jump', 'paint', 'away', 'plan', 'name', 'shift', 'reauth', 'mrep=', 'mreq=',
-    'execrun', 'elicitform', 'elicitother', 'eliciturl', 'elicitcancel', 'elicitunknown', 'owed', 'zzcall', 'zzside',
+    'execrun', 'elicitform', 'elicitother', 'eliciturl', 'elicitcancel', 'elicitunknown', 'owed', 'zzcall', 'zzside', 'sleepy', 'chatty',
   ].some((one) => text.includes(one));
   if (!reaches) for (const update of scriptFor(text)) notify(update);
   if (text.includes('chatter')) {
@@ -1177,6 +1185,41 @@ const promptScript = async (id, params) => {
       sessionId: session, path: `${cwd}/written.txt`, content: 'written by the server',
     });
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'wrote it' } });
+  }
+
+  if (text.includes('sleepy')) {
+    /*
+     * A shell that runs longer than the tool's silence bound, so a host that
+     * counted its own answer as the server's silence would fail the turn
+     * before the command ended.
+     */
+    notify({
+      sessionUpdate: 'tool_call', toolCallId: 'call-sleepy', title: 'Run a slow command',
+      kind: 'execute', status: 'in_progress',
+    });
+    const created = await ask('terminal/create', {
+      sessionId: session, command: process.execPath, args: ['-e', 'setTimeout(() => {}, 2000)'], cwd,
+    });
+    const terminalId = String(created?.terminalId ?? '');
+    const exited = await ask('terminal/wait_for_exit', { sessionId: session, terminalId });
+    await ask('terminal/release', { sessionId: session, terminalId });
+    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-sleepy', status: 'completed' });
+    notify({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: `sleepy=done|exit=${String(exited?.exitCode)}` },
+    });
+  }
+
+  if (text.includes('chatty')) {
+    /*
+     * A server that keeps writing and never ends its turn: only a turn limit
+     * stops it, and a turn with no limit runs until the client cancels.
+     */
+    pending = id;
+    chatty = setInterval(() => {
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'still here ' } });
+    }, 1_000);
+    return;
   }
 
   if (text.includes('term')) {
@@ -1504,6 +1547,26 @@ const promptScript = async (id, params) => {
     });
     respond(id, { stopReason: 'cancelled' });
     return;
+  }
+
+  if (text.includes('owedwithdraw')) {
+    const toolCall = {
+      toolCallId: 'call-owed', title: 'Remove a file', name: 'remove_file',
+      kind: 'delete', status: 'in_progress', rawInput: { path: `${cwd}/gone.txt` },
+    };
+    notify({ sessionUpdate: 'tool_call', ...toolCall });
+    const question = askNamed('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
+    const drawn = setInterval(() => {
+      if (LOG === undefined || !existsSync(`${LOG}.go`)) return;
+      clearInterval(drawn);
+      withdraw(question.id);
+    }, 5);
+    const answer = await question.answered;
+    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-owed', status: 'failed' });
+    notify({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: `owed=${answer?.outcome?.outcome}` },
+    });
   }
 
   if (text.includes('elicitcancel')) {
@@ -2330,6 +2393,10 @@ const onLine = (line) => {
     }
 
     case 'session/cancel':
+      if (chatty !== undefined) {
+        clearInterval(chatty);
+        chatty = undefined;
+      }
       if (pending !== undefined) {
         const id = pending;
         pending = undefined;

@@ -1,6 +1,6 @@
 ---
 title: A turn can have a limit
-status: todo
+status: implemented
 depends: []
 layer: "agent-acp"
 refs:
@@ -33,3 +33,5 @@ A record option `turnLimitMs` fails a turn that runs longer than it, whatever th
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+Built on 2026-11-30. `turnLimitMs` is read with the other bounds, in `LIVE_KEYS` and in `RECORD_FIELDS` (the schema lives in `plugin.ts`, not `package.json`), and described in `README.md`. `promptLook` fails the turn at the limit even while the server keeps writing; the fixture's `chatty` server writes every second.

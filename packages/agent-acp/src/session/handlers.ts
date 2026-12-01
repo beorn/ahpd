@@ -754,15 +754,9 @@ export function createHandlers(ctx: SessionContext): Handlers {
     if (held !== undefined) held.entry = entry;
     emit('session', { type: 'session/inputNeededSet', request: entry });
     /*
-     * The question this client gave up on (#39441): its `toolRequestBoundMs`
-     * passed, the server was answered with that bound's error, and nothing
-     * waits on the person any more. Left drawn, it is a decision a person can
-     * still make and nobody receives. So the call is said confirmed as
-     * `skipped`, the protocol's reason for a confirmation the person was never
-     * let give, which moves the chat's call off `pending-confirmation` and the
-     * host takes the session's entry down from that. Not `denied`: nobody
-     * refused it, so the failure the server reports for the call is not a
-     * denial either. Nothing happens if an answer or a stop ended it first.
+     * A withdrawal or request deadline ends the question without a decision.
+     * The chat records it as `skipped` and the host removes the session entry.
+     * A person's answer or a stop may already have settled it.
      */
     signal?.addEventListener('abort', () => {
       if (held === undefined || permissions.get(toolCallId) !== held) return;
@@ -780,7 +774,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
         mapped.asked = false;
         mapped.readied = held.readied;
       }
-      ctx.options.log?.(`${ctx.provider}: took a permission nobody answered in time off the chat: ${toolCallId}`, 'warn');
+      ctx.options.log?.(`${ctx.provider}: removed a cancelled permission from the chat: ${toolCallId}`, 'warn');
       emit('chat', { type: 'chat/toolCallConfirmed', turnId, toolCallId, approved: false, reason: 'skipped' });
       held.settle('cancelled');
     }, { once: true });

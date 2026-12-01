@@ -56,11 +56,11 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-host-call-holds-the-silence](task-01-a-host-call-holds-the-silence.md) | todo | - |
-| [02 - every-opening-call-has-a-bound](task-02-every-opening-call-has-a-bound.md) | todo | - |
-| [03 - a-turn-can-have-a-limit](task-03-a-turn-can-have-a-limit.md) | todo | - |
-| [04 - a-withdrawn-question-is-skipped](task-04-a-withdrawn-question-is-skipped.md) | todo | - |
-| [05 - small-acp-fixes](task-05-small-acp-fixes.md) | todo | - |
+| [01 - a-host-call-holds-the-silence](task-01-a-host-call-holds-the-silence.md) | implemented | - |
+| [02 - every-opening-call-has-a-bound](task-02-every-opening-call-has-a-bound.md) | implemented | - |
+| [03 - a-turn-can-have-a-limit](task-03-a-turn-can-have-a-limit.md) | implemented | - |
+| [04 - a-withdrawn-question-is-skipped](task-04-a-withdrawn-question-is-skipped.md) | implemented | - |
+| [05 - small-acp-fixes](task-05-small-acp-fixes.md) | implemented | - |
 
 ## Risks and tradeoffs
 
@@ -68,8 +68,8 @@ The facts were checked at `1eb903fb9`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-host-call-holds-the-silence.md](task-01-a-host-call-holds-the-silence.md).
+- **Done so far:** every task is built. 01 holds the silence for a host call. 02 bounds every opening call. 03 gives a turn a limit. 04 skips a withdrawn question. 05 makes the small fixes.
+- **Next action:** none; write `implemented.md` and hand the plan over.
 - **Open questions:** none.
 - **Watch out for:** `toolRequestBoundMs` stays 0 by default; this plan does not change it.
 

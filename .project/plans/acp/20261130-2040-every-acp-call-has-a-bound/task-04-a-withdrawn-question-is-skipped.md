@@ -1,6 +1,6 @@
 ---
 title: A withdrawn question is skipped
-status: todo
+status: implemented
 depends: []
 layer: "agent-acp"
 refs:
@@ -28,3 +28,5 @@ A permission withdrawn by a timeout or by the server is said `skipped`, with no 
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+Built on 2026-11-30. The abort listener says `chat/toolCallConfirmed` with `reason: 'skipped'` and no `_meta`, and the `DECISION_SOURCE` constant is gone. `confirm` now wraps an `answer` that takes the cancelled reason, so a person's refusal stays `denied` in the snapshot and a withdrawn question is `skipped`. The owed suite expects `skipped` for both the expiring and the withdrawn permission. It reads the timed-out call back from a fresh snapshot as cancelled with `skipped`.

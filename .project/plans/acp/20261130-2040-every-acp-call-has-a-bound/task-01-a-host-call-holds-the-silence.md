@@ -1,6 +1,6 @@
 ---
 title: A host call holds the silence
-status: todo
+status: implemented
 depends: []
 layer: "agent-acp"
 refs:
@@ -33,3 +33,5 @@ Such a request is a file call, a terminal call or a client tool call.
 - `node tools/test-run.mjs <the suite>` passes.
 
 ## Resume
+
+Built on 2026-11-30. `ctx.answering` is raised around the file and terminal handlers in `handlers.ts` and around `ranByClient` in `clientcalls.ts`, and both looks read it. The case runs a command longer than `toolQuietMs` through a shell seam in `agent-acp-quiet.test.ts`.
