@@ -226,7 +226,11 @@ Each plan here has every task `implemented`, and closes as `built` on Softov's w
 - The 0.16.0 steps, on his word at each: the notes PR, the bump PR that dates `## 0.16.0`, the dry run, the tag, the release run and the part check.
 - On Softov's word of 2026-12-01, the notes PR #559 joins the release candidates into one 0.16.0 section, and merges when green. Its Security line now says an entry with no `grants` holds none, and Upgrading names `ahpd plugin install --grant`.
 - beorn's #287 comment and #558 are answered on his word: reattach a saved session with `sessionOpens` and `connect()`, and a rejected `chat/turnStarted` is the turn's end, as AHP's reconciliation says.
-- Planned for 0.16.0 on his word: [plugin/20261201-0848-a-request-names-a-field-it-does-not-read](../plans/plugin/20261201-0848-a-request-names-a-field-it-does-not-read/plan.md), 1 task. Build after #559 merges, then the bump PR.
+- The notes PR #559 merged as `eb3d1b00b`, green.
+- [plugin/20261201-0848-a-request-names-a-field-it-does-not-read](../plans/plugin/20261201-0848-a-request-names-a-field-it-does-not-read/plan.md) merged as #561 (`519fdec39`), awaiting his review. `startSession` and `startChat` refuse a field their type does not have.
+- #560 (`dbd7426fd`): CI and Edge skip a push to main that changes only `.project/`. A plan or HANDOFF push starts no run and cancels none.
+- beorn's fork commits on #558 send a `chat/error` after a refused start. ahpd does not take them; Softov replied on #558.
+- Next: the 0.16.0 bump PR, on his word, then the dry run and the tag.
 - On Softov's word of 2026-11-27, the 17 leftover `ahpd-gitfetch-*` and `ahpd-fargit-*` containers and their 51 `ahpd-git-ahpd-gitfetch-*` volumes are removed. The cause is ended by [daemon/20261128-2009-a-test-run-cleans-up](../plans/daemon/20261128-2009-a-test-run-cleans-up/plan.md). Next is the 0.16.0-rc.2 bump, on his word.
 - Planned on 2026-11-26: [a new bot never takes a used folder](../plans/bots/20261126-0335-a-new-bot-never-takes-a-used-folder/plan.md), from the problem a test host made on Softov's `goo`. Merged as #484; the plan stays `active` until Softov's review says built.
 - The bot talk is merged: #321, then #322 for a host with no users. What was fixed and why is in the plans' Resume states and implemented records.
