@@ -27,6 +27,8 @@ import { timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { INVALID_PARAMS } from '../rpc.js';
 import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '../access/resourcerules.js';
+import { actorFields } from '../access/actor.js';
+import type { ActorRecord } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { BoundTool } from '../types/agent.js';
@@ -556,6 +558,12 @@ const json = (status: number, value: unknown): Response =>
 export interface ServingCaller {
   /** The principal the access lines name. */
   readonly who: string;
+  /**
+   * The same actor as a record, with what ahpd proved about the principal and
+   * the Hightea member the caller asserted (#39713). The lines below write the
+   * record's fields; `who` stays the one id every reader already matches on.
+   */
+  readonly actor?: ActorRecord;
   /** What a file call of theirs reaches, read afresh at each call. */
   readonly reach: ResourceRuleAnswer;
 }
@@ -729,12 +737,13 @@ const heldToRules = (
   // afterwards; an unreachable principal is written down as unknown rather
   // than left off the line it decided (#39713).
   const actor = caller.who;
+  const ids = caller.actor === undefined ? { actor } : actorFields(caller.actor);
   const reach = caller.reach;
   const name = found.definition.name;
   if (reach.kind === 'broken') {
     return {
       refused: `${name} is refused: ${reach.problem}`,
-      line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: '-', reason: 'broken-rule' }),
+      line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: '-', reason: 'broken-rule' }),
       resources: [],
     };
   }
@@ -748,7 +757,7 @@ const heldToRules = (
   if (found.owner !== undefined) {
     return {
       refused: `${name} is refused: it is a client's tool, and a bounded role reaches only the tools this host declares`,
-      line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: rules, reason: 'client-tool' }),
+      line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: rules, reason: 'client-tool' }),
       resources: [],
     };
   }
@@ -756,18 +765,18 @@ const heldToRules = (
   if (declared === undefined) {
     return {
       refused: `${name} is refused: cannot find the resource ${name} touches, so a bounded role is refused`,
-      line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: rules, reason: 'no-declared-resource' }),
+      line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: rules, reason: 'no-declared-resource' }),
       resources: [],
     };
   }
-  if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { actor, tool: name, resource: '-', rule: rules }) };
+  if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { ...ids, tool: name, resource: '-', rule: rules }) };
   const resources: string[] = [];
   for (const key of declared) {
     const said = input[key];
     if (typeof said !== 'string') {
       return {
         refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,
-        line: formatAccessLine('deny', { actor, tool: name, resource: '-', rule: rules, reason: `no-target-in-${key}` }),
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: rules, reason: `no-target-in-${key}` }),
         resources: [],
       };
     }
@@ -779,7 +788,7 @@ const heldToRules = (
     if (scheme !== null && scheme[1] !== 'file' && !/^[A-Za-z]:[\\/]/u.test(said)) {
       return {
         refused: `${name} is refused: ${JSON.stringify(said)} is a ${scheme[1]} URI, not a file this host reads`,
-        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'not-a-file-scheme' }),
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'not-a-file-scheme' }),
         resources: [],
       };
     }
@@ -788,7 +797,7 @@ const heldToRules = (
     if (!path.ok) {
       return {
         refused: `${name} is refused: ${path.problem}`,
-        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'not-a-path' }),
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'not-a-path' }),
         resources: [],
       };
     }
@@ -798,7 +807,7 @@ const heldToRules = (
     if (!isAbsolute(path.value)) {
       return {
         refused: `${name} is refused: ${key} is a relative path; a bounded role must name an absolute one`,
-        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'relative-path' }),
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'relative-path' }),
         resources: [],
       };
     }
@@ -806,20 +815,20 @@ const heldToRules = (
     if (!target.ok) {
       return {
         refused: `${name} is refused: ${target.problem}`,
-        line: formatAccessLine('deny', { actor, tool: name, resource: said, rule: rules, reason: 'does-not-resolve' }),
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'does-not-resolve' }),
         resources: [],
       };
     }
     if (coveringSelector(reach.selectors, target.value) === undefined) {
       return {
         refused: `${name} is refused here: ${target.value} is outside ${rules}`,
-        line: formatAccessLine('deny', { actor, tool: name, resource: target.value, rule: rules, reason: 'outside-rule' }),
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: target.value, rule: rules, reason: 'outside-rule' }),
         resources: [],
       };
     }
     resources.push(target.value);
   }
-  return { resources, allow: formatAccessLine('allow', { actor, tool: name, resource: resources.join(','), rule: rules }) };
+  return { resources, allow: formatAccessLine('allow', { ...ids, tool: name, resource: resources.join(','), rule: rules }) };
 };
 
 /** What one message asked for, answered against these tools. */

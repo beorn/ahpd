@@ -17,11 +17,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { ArgumentError, CofoldError, check, type Field, type JsonSchema, type OptionSpec } from '@cofold/commands';
-import { isRecord, scopeOf, secretRef } from '@ahpd/sdk';
+import { habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
 import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv } from '@ahpd/sdk';
 import type { Config, HttpSetting, RoutesSetting } from '../config.js';
 import { asSpec, configDir, configPath, eligibilityProblems, loadConfig, managedPermissionsProblems, shellEnvProblems } from '../config.js';
 import { READY_TIMEOUT_MS } from '../daemon.js';
+import { residentHabToken } from '../service-identity.js';
 import { ICON_LIMIT, ICON_TIMEOUT_MS } from '../icons.js';
 import { DEFAULT_CHECK_HOURS, DEFAULT_MARKETPLACES } from '../pluginlist.js';
 import { sourceOf, pluginIdOf, pluginIdsOf, runPlugins } from '../plugins.js';
@@ -1579,6 +1580,16 @@ const noCwd = input['noCwd'] === true;
   const routes = routesOf(file.routes, source('routes'));
   const modelGateway = proxyConfiguration(given('modelGateway'));
 
+  /*
+   * The hab instance this process runs as, for the one line that names an actor
+   * per turn (#39713). Read from the custody `service-identity.ts` took before
+   * anything else evaluated: unverified, because verification has one home,
+   * hab's daemon (ADR-0020), so the record says claimed. A host not launched by
+   * hab has none and says absent rather than guessing; a malformed token is a
+   * named failure rather than a silent absence.
+   */
+  const habIdentity = habInstanceOf(residentHabToken());
+
   return {
     port: given('port') ?? 9187,
     host: given('host') ?? '127.0.0.1',
@@ -1608,6 +1619,7 @@ const noCwd = input['noCwd'] === true;
     unofferedModel: given('unofferedModel') ?? 'fail',
     workspacelessFolder: given('workspacelessFolder') ?? 'first',
     rootOwner: given('rootOwner') ?? 'host',
+    ...(habIdentity === undefined ? {} : { habIdentity }),
     turnSenders: given('turnSenders') ?? 'said',
     steerReadBack: given('steerReadBack') ?? 'inTurn',
     backendBackgroundWork: given('backendBackgroundWork') ?? 'drop',

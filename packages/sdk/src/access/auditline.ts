@@ -44,7 +44,10 @@ export type AccessLineRead =
   | { readonly ok: false; readonly problem: string };
 
 /** How a value is written: bare, or a JSON string when a space would split it. */
-const spell = (value: string): string => (value === '' || !/[\s"]/u.test(value) ? value : JSON.stringify(value));
+export const spellValue = (value: string): string => (value === '' || !/[\s"]/u.test(value) ? value : JSON.stringify(value));
+
+/** The same spelling, under the name the writers have always used. */
+const spell = spellValue;
 
 /**
  * One access line, as every writer writes it.

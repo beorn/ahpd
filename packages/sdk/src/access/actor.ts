@@ -1,0 +1,205 @@
+/**
+ * One actor, three ids, and how much each id is worth (#39713, ADR-0037 §3).
+ *
+ * A decision is about one actor, but three systems spell that actor: Hightea
+ * names a member (`mem_…`), ahpd names a principal, and hab names the instance
+ * a process runs as (`sid`, `act.sub`, `gen` from the ADR-0020 identity token).
+ * The audit line says all three, and - this is the part a single boolean would
+ * lose - **how each one came to be known**: proven by a named verifier, claimed
+ * by the surface that asserted it, or absent because nobody said.
+ *
+ * Nothing here decides anything and nothing here verifies anything. Proof has
+ * one home per id: hab's daemon for an identity token (ADR-0020), Hightea's
+ * trusted-key check for a member ask, ahpd's own admission for a principal. A
+ * value this process merely holds - the hab custody token it was started with,
+ * a member id a caller put in a parameter - is claimed, and saying otherwise
+ * would be the overstatement the ADR exists to stop (@cto d609fd1f).
+ *
+ * `Actor.proof` in the ADR is derived ({@link weakest}) and never stored: the
+ * record carries the three answers, so nothing can disagree with the line.
+ */
+import type { Principal } from '../types/users.js';
+import { spellValue } from './auditline.js';
+
+/** What kind of thing a decision is about. */
+export type ActorKind = 'person' | 'agent-instance' | 'plugin';
+
+/**
+ * The verifiers ahpd can name today, as a closed union.
+ *
+ * `ahpd-auth` is a credential this host issued or holds; `plugin-binding` is a
+ * plugin principal this host bound at load. Both are this host checking its own
+ * records. A cross-system verifier - Hightea's member-ask key, hab's identity
+ * JWT - is deliberately NOT here: adding one is a type change and a review, not
+ * a new string a call site can invent (@cto 96ce1d46).
+ */
+export type ProvenBy = 'ahpd-auth' | 'plugin-binding';
+
+/** How one id came to be known, and by whom. */
+export type Provenance =
+  /** A verifier this host runs checked it. */
+  | { readonly state: 'proven'; readonly by: ProvenBy; readonly keyId?: string }
+  /** A surface asserted it and this process did not verify it. */
+  | { readonly state: 'claimed'; readonly by: string }
+  /** Nobody said, and the line says so rather than leaving it off. */
+  | { readonly state: 'absent' };
+
+/** What an ADR-0020 identity names: the launch, its actor, and the generation it is. */
+export interface HabInstance {
+  readonly sid: string;
+  readonly actor: string;
+  readonly gen?: number;
+}
+
+/** One actor, as the audit line and the record keep it. */
+export interface ActorRecord {
+  readonly kind: ActorKind;
+  /** The primary id, and the `actor=` value every line already carries. */
+  readonly id: string;
+  readonly memberId?: string;
+  readonly principalId?: string;
+  readonly habInstance?: HabInstance;
+  readonly provenance: Readonly<{ member: Provenance; principal: Provenance; habInstance: Provenance }>;
+}
+
+/** Nobody said: one value per id, so a missing field always means "an older line", never "unknown". */
+export const absent: Provenance = Object.freeze({ state: 'absent' as const });
+
+/** A value a named verifier checked. */
+export const provenBy = (by: ProvenBy, keyId?: string): Provenance =>
+  ({ state: 'proven', by, ...(keyId === undefined ? {} : { keyId }) });
+
+/** A value a surface asserted, which this process did not check. */
+export const claimedBy = (by: string): Provenance => ({ state: 'claimed', by });
+
+/** How one provenance is written on a line: `absent`, `claimed:<surface>`, `proven:<verifier>[:<key>]`. */
+export const proofText = (proof: Provenance): string =>
+  (proof.state === 'absent'
+    ? 'absent'
+    : proof.state === 'claimed'
+      ? `claimed:${proof.by}`
+      : proof.keyId === undefined ? `proven:${proof.by}` : `proven:${proof.by}:${proof.keyId}`);
+
+/** How much one answer is worth, absent < claimed < proven, for the ADR's derived `proof`. */
+const WORTH: Readonly<Record<Provenance['state'], number>> = { absent: 0, claimed: 1, proven: 2 };
+
+/**
+ * The ADR's `Actor.proof`: the weakest of the ids this actor is **named by**.
+ *
+ * Derived on every read rather than stored, because a stored copy is one more
+ * thing that can disagree with the three answers it summarises. An absent id is
+ * not a weaker proof of the same actor - it is an id nobody named, and most
+ * hosts name one or two of the three - so the minimum is taken over the ids
+ * that are there; a record that names none of them is `absent`, which is the
+ * `none` ADR-0037 §3 refuses for every grant except one explicitly public.
+ *
+ * A claimed id counts, and being claimed makes the answer no better than
+ * claimed: an extra name a caller asserted cannot strengthen an actor.
+ */
+export const weakest = (record: ActorRecord): Provenance => {
+  const named = [record.provenance.member, record.provenance.principal, record.provenance.habInstance]
+    .filter((one) => one.state !== 'absent');
+  return named.length === 0 ? absent : named.reduce((low, one) => (WORTH[one.state] < WORTH[low.state] ? one : low));
+};
+
+/** The principal's kind, as ADR-0037 names it: only the `plugin` field says a principal is one. */
+export const kindOf = (principal: Principal | undefined): ActorKind =>
+  (principal?.plugin === undefined ? 'person' : 'plugin');
+
+/**
+ * One actor from what this host knows, with every unknown spelled `absent`.
+ *
+ * `principal` is what ahpd itself admitted, so it is `proven: ahpd-auth` (or
+ * `plugin-binding` for a plugin) whenever there is one. `member` is a caller's
+ * assertion unless the surface that verified it says otherwise. `habInstance`
+ * is the custody token this process was started with, which is claimed: ahpd
+ * holds it and never checks its signature (@cto d609fd1f).
+ */
+export const actorOf = (
+  id: string,
+  known: Readonly<{
+    principal?: Principal;
+    member?: Readonly<{ id: string; proof: Provenance }>;
+    habInstance?: Readonly<{ instance: HabInstance; proof: Provenance }>;
+    kind?: ActorKind;
+  }>,
+): ActorRecord => ({
+  kind: known.kind ?? (id === 'root' ? 'agent-instance' : kindOf(known.principal)),
+  id,
+  ...(known.member === undefined ? {} : { memberId: known.member.id }),
+  ...(known.principal === undefined ? {} : { principalId: known.principal.id }),
+  ...(known.habInstance === undefined ? {} : { habInstance: known.habInstance.instance }),
+  provenance: {
+    member: known.member?.proof ?? absent,
+    principal: known.principal === undefined
+      ? absent
+      : provenBy(known.principal.plugin === undefined ? 'ahpd-auth' : 'plugin-binding'),
+    habInstance: known.habInstance?.proof ?? absent,
+  },
+});
+
+/** The ids every access line carries: who, what ahpd proved about them, and the member they assert. */
+export const actorFields = (record: ActorRecord): Readonly<Record<string, string>> => ({
+  actor: record.id,
+  principal: record.principalId ?? 'absent',
+  'principal-proof': proofText(record.provenance.principal),
+  member: record.memberId ?? 'absent',
+  'member-proof': proofText(record.provenance.member),
+});
+
+/** The hab instance fields, for the one line that names the instance a turn ran as. */
+export const habFields = (record: ActorRecord): Readonly<Record<string, string>> => ({
+  'hab-sid': record.habInstance?.sid ?? 'absent',
+  'hab-actor': record.habInstance?.actor ?? 'absent',
+  'hab-gen': record.habInstance?.gen === undefined ? 'absent' : String(record.habInstance.gen),
+  'hab-proof': proofText(record.provenance.habInstance),
+});
+
+/**
+ * One turn, as `turn <id> session=… channel=… actor=… …`.
+ *
+ * The one line that says all three ids for the actor a turn ran as, written
+ * where the turn starts. It is not an `access` line: a turn start is not a
+ * decision, and `ahpd audit` reads decisions only, so this line neither counts
+ * as unreadable there nor pretends to be one.
+ */
+export const formatTurnLine = (
+  record: ActorRecord,
+  fields: Readonly<Record<string, string | undefined>>,
+): string => {
+  const said = Object.entries({ ...fields, ...actorFields(record), ...habFields(record) })
+    .filter((entry): entry is [string, string] => entry[1] !== undefined && entry[1] !== '')
+    .map(([name, value]) => `${name}=${spellValue(value)}`)
+    .join(' ');
+  return said === '' ? 'turn' : `turn ${said}`;
+};
+
+/**
+ * The hab instance one identity token names, read WITHOUT verifying it.
+ *
+ * Verification has one home, hab's daemon (ADR-0020); this only names what the
+ * token says so a line can carry it, and a token that does not say it fails by
+ * name rather than contributing a silent `undefined`. The reference reader is
+ * `readUnverifiedTokenClaims` in the wire package (`vendor/tribe`, one copy of
+ * the claim-shape rules per `hab-session-env.ts`); this host does not depend on
+ * that package, so the shape is checked here, once, for both ends.
+ */
+export const habInstanceOf = (token: string | undefined): HabInstance | undefined => {
+  if (token === undefined || token === '') return undefined;
+  const payload = token.split('.')[1];
+  if (payload === undefined) throw new Error('the hab identity token is not a three-part JWT');
+  let claims: { readonly sid?: unknown; readonly gen?: unknown; readonly act?: { readonly sub?: unknown } };
+  try {
+    claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as typeof claims;
+  } catch {
+    throw new Error('the hab identity token has no readable JSON claims payload');
+  }
+  const { sid, gen, act } = claims ?? {};
+  if (typeof sid !== 'string' || sid === '' || typeof act?.sub !== 'string' || act.sub === '') {
+    throw new Error('the hab identity token names no sid or no act.sub');
+  }
+  if (gen !== undefined && (typeof gen !== 'number' || !Number.isSafeInteger(gen))) {
+    throw new Error('the hab identity token names a generation that is not a safe integer');
+  }
+  return { sid, actor: act.sub, ...(gen === undefined ? {} : { gen }) };
+};
