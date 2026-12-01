@@ -592,6 +592,9 @@ export function createClientTools(ctx: SessionContext): ClientTools {
    * The declared servers with the two in-process ones carrying `tools`: a
    * client's on the clients' server, the host's own on the host's, and either
    * left out when it carries none.
+   *
+   * Copied from `ctx.mcpServers` as it is at the call, so a header a client's
+   * token set on a server stays on it when the set is re-declared.
    */
   const declaring = (tools: BoundTool[]): Record<string, Bag> => {
     const declared: Record<string, Bag> = { ...ctx.mcpServers };

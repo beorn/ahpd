@@ -597,6 +597,15 @@ export function createServers(ctx: SessionContext): Servers {
     });
   };
 
+  const publishProvisional = (): void => {
+    if (ctx.disposed) return;
+    const was = JSON.stringify(ctx.customizations);
+    ctx.customizations = provisionalCustomizations();
+    if (JSON.stringify(ctx.customizations) !== was) {
+      ctx.emit('session', { type: 'session/customizationsChanged', customizations: ctx.customizations });
+    }
+  };
+
   /** Whether a CLI of this session has answered what it has. */
   let described = false;
 
@@ -691,12 +700,7 @@ export function createServers(ctx: SessionContext): Servers {
       void reloadPlugins();
       return;
     }
-    if (ctx.disposed) return;
-    const was = JSON.stringify(ctx.customizations);
-    ctx.customizations = provisionalCustomizations();
-    if (JSON.stringify(ctx.customizations) !== was) {
-      ctx.emit('session', { type: 'session/customizationsChanged', customizations: ctx.customizations });
-    }
+    publishProvisional();
   });
 
   /**
@@ -832,10 +836,10 @@ export function createServers(ctx: SessionContext): Servers {
      * A token a client signed in with, put where the server will use it.
      *
      * The server the client's target named, or the first that waits for the
-     * resource when it named none. Only a server of that resource takes it,
-     * and a named one takes it alone, even beside another server that waits
-     * for the same resource. A named server takes it whether it waits or a
-     * token signed it in before, which makes the token its renewal.
+     * resource when it named none. An explicit target can accept its first
+     * token before the CLI starts or without an earlier sign-in challenge.
+     * Once the server has a declared, published or signed-in resource, the
+     * token must match it.
      *
      * The whole set is re-declared, not the one server: `setMcpServers`
      * replaces the SDK's dynamic servers with what it is given, so sending one
@@ -846,32 +850,34 @@ export function createServers(ctx: SessionContext): Servers {
       const named = server === undefined
         ? [...wanted.entries()].find(([, published]) => published.resource === resource)?.[0]
         : serverNamed(server);
+      if (named === undefined || isHostInjectedMcpServerName(named)) return false;
       const to = ctx.query;
-      const published = named === undefined ? undefined : wanted.get(named) ?? (server === undefined ? undefined : signedIn.get(named));
-      if (named === undefined || published?.resource !== resource || to === undefined) return false;
+      const published = wanted.get(named) ?? signedIn.get(named);
+      if (published !== undefined && published.resource !== resource) return false;
       // The set the session holds now, its in-process servers among it: the
       // client tools' declarations replace the set the session started with.
       const config = ctx.mcpServers[named];
-      if (config === undefined) return false;
+      if (config === undefined || urlOf(config) === undefined) return false;
       const headers = typeof config.headers === 'object' && config.headers !== null
         ? config.headers as Record<string, string>
         : {};
       ctx.mcpServers[named] = { ...config, headers: { ...headers, Authorization: `Bearer ${token}` } };
-      try {
-        await to.setMcpServers(ctx.mcpServers as never);
-        await to.reconnectMcpServer(named);
-        // A server that connects is no longer one anybody needs to sign
-        // into, and is kept for its renewal. One whose reconnect failed
-        // still waits.
-        wanted.delete(named);
-        lapsed.delete(named);
-        signedIn.set(named, published);
+      if (to !== undefined) {
+        try {
+          await to.setMcpServers(ctx.mcpServers as never);
+          await to.reconnectMcpServer(named);
+        }
+        catch (error) {
+          ctx.options.log?.(`@ahpd/agent-claude: the MCP server ${named} did not reconnect with its token: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+          return false;
+        }
       }
-      catch (error) {
-        ctx.options.log?.(`@ahpd/agent-claude: the MCP server ${named} did not reconnect with its token: ${error instanceof Error ? error.message : String(error)}`, 'warn');
-        return false;
-      }
-      await refreshMcp();
+      // Retain the resource for renewals and expiry, including before launch.
+      wanted.delete(named);
+      lapsed.delete(named);
+      signedIn.set(named, { ...published, resource });
+      if (to === undefined) publishProvisional();
+      else await refreshMcp();
       return true;
     },
 
@@ -889,7 +895,7 @@ export function createServers(ctx: SessionContext): Servers {
       const to = ctx.query;
       const published = named === undefined ? undefined : signedIn.get(named) ?? wanted.get(named);
       const config = named === undefined ? undefined : ctx.mcpServers[named];
-      if (named === undefined || published?.resource !== resource || config === undefined || to === undefined) return false;
+      if (named === undefined || published?.resource !== resource || config === undefined) return false;
       const headers = typeof config.headers === 'object' && config.headers !== null
         ? { ...config.headers as Record<string, string> }
         : {};
@@ -899,6 +905,10 @@ export function createServers(ctx: SessionContext): Servers {
       signedIn.delete(named);
       wanted.set(named, published);
       lapsed.add(named);
+      if (to === undefined) {
+        publishProvisional();
+        return true;
+      }
       try {
         await to.setMcpServers(ctx.mcpServers as never);
       }

@@ -1,6 +1,6 @@
 ---
 title: A token before the CLI starts with it
-status: todo
+status: implemented
 depends: [task-01-a-named-server-takes-its-token.md, task-02-the-session-lists-the-servers-it-starts.md]
 layer: "agent-claude"
 refs:

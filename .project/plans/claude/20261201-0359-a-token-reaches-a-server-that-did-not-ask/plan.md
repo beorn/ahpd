@@ -50,9 +50,9 @@ The facts were checked at `b2ee9de6f`. The brief this plan covers is in the `git
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-named-server-takes-its-token](task-01-a-named-server-takes-its-token.md) | todo | - |
-| [02 - the-session-lists-the-servers-it-starts](task-02-the-session-lists-the-servers-it-starts.md) | todo | - |
-| [03 - a-token-before-the-cli-starts-with-it](task-03-a-token-before-the-cli-starts-with-it.md) | todo | 01, 02 |
+| [01 - a-named-server-takes-its-token](task-01-a-named-server-takes-its-token.md) | implemented | - |
+| [02 - the-session-lists-the-servers-it-starts](task-02-the-session-lists-the-servers-it-starts.md) | implemented | - |
+| [03 - a-token-before-the-cli-starts-with-it](task-03-a-token-before-the-cli-starts-with-it.md) | implemented | 01, 02 |
 
 ## Risks and tradeoffs
 
@@ -60,8 +60,8 @@ The facts were checked at `b2ee9de6f`. The brief this plan covers is in the `git
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-named-server-takes-its-token.md](task-01-a-named-server-takes-its-token.md).
+- **Done so far:** tasks 01, 02 and 03, all implemented.
+- **Next action:** none; the plan is built.
 - **Open questions:** none.
 - **Watch out for:** the client tools re-declare `ctx.mcpServers` in `clienttools.ts`; a header set before must survive that.
 

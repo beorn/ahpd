@@ -178,8 +178,30 @@ it('refuses a target it cannot find in VS Code\'s words, and gives the token to 
   expect(sdk.mcpDeclared).toEqual([]);
 });
 
-it('takes a targeted token whatever resource it names, as VS Code\'s, and hands it to no server not waiting for it', async () => {
-  const { client } = await twoSessions();
+/*
+ * A session declares the servers its CLI starts with before that CLI answers,
+ * so the customization id a client reads is one a target may name from the
+ * session's first moment.
+ */
+it('accepts a target naming a server its session declares before the CLI starts', async () => {
+  const agent = claude({ paths: [DIR], preset: { cliStart: 'send' } });
+  const host = createHost({ path: DIR, agents: [agent], ...machine() });
+  const client = host.accept(peer());
+  await client.handle(hello(['0.9.0']));
+  await client.handle({
+    method: 'createSession',
+    params: { channel: ONE, provider: 'claude', workingDirectories: [uriOf(DIR)] },
+  });
+  // No first send: the session is provisional and its CLI has not started.
+  await expect(client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: DESK, token: 'before', target: at(ONE, serverId('tickets')) },
+  })).resolves.toEqual({});
+  await settle(8);
+});
+
+it('keeps a targeted token off a server whose published resource differs', async () => {
+  const { client, two } = await twoSessions();
   // A resource this host advertises, for the backend itself, and not the one
   // this server waits for.
   await expect(client.handle({
@@ -187,7 +209,9 @@ it('takes a targeted token whatever resource it names, as VS Code\'s, and hands 
     params: { channel: ROOT, resource: ANTHROPIC, token: 'sk-wrong', target: at(TWO, serverId('tickets')) },
   })).resolves.toEqual({});
   await settle(8);
-  expect(sdk.mcpDeclared).toEqual([]);
+  expect(header(two, 'tickets')).toBeUndefined();
+  expect(header(two, 'desk')).toBeUndefined();
+  expect(header(two, 'keys')).toBeUndefined();
 });
 
 it('never starts a session on a token aimed at a server, even one that shares the backend\'s resource', async () => {
