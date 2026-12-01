@@ -56,7 +56,7 @@ const LIVE_KEYS = [
   'authenticate', 'authenticateInMachine', 'hostTools', 'honoursTrust', 'toolsChanged', 'machine', 'variant',
   'cutTurns', 'stderrTail', 'portFailures', 'modesFrom', 'unreportedClientCalls', 'findFreshMs',
   'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'startAnswerMs', 'toolCallSilenceMs',
-  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs',
+  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs', 'turnLimitMs',
 ] as const;
 
 /** What a spawned server is built from, as one string to compare an edit by. */
@@ -886,6 +886,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(options.log === undefined ? {} : { log: options.log }),
         ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
         ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
+        ...(options.turnLimitMs === undefined ? {} : { turnLimitMs: options.turnLimitMs }),
         ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
         ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
         // A session's own connection keeps the record's bounds too (#39441): left out, every session ran on the default.

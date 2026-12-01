@@ -472,6 +472,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     timer: NodeJS.Timeout | undefined;
     /** #38919: the last-resort clock, which is armed whenever this entry is owed and reset only by progress. */
     lastResort: NodeJS.Timeout | undefined;
+    /** A configured total turn limit stays armed even while the server is active. */
+    turnLimit: NodeJS.Timeout | undefined;
   }>();
   /*
    * #38786: the calls the server is waiting on this client to answer - a
@@ -525,6 +527,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       owed.delete(held);
       if (held.timer !== undefined) clearTimeout(held.timer);
       if (held.lastResort !== undefined) clearTimeout(held.lastResort);
+      if (held.turnLimit !== undefined) clearTimeout(held.turnLimit);
     }
   };
   /**
@@ -603,7 +606,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * client-owed request settling. When it fires the turn ends saying everything that was still open.
    */
   const armLastResort = (held: { step: string; lastResort: NodeJS.Timeout | undefined; fail: (why: Error) => void }): void => {
-    if (lastResortMs <= 0) return;
+    if (startAnswerMs <= 0 || lastResortMs <= 0) return;
     if (held.lastResort !== undefined) clearTimeout(held.lastResort);
     held.lastResort = setTimeout(() => {
       held.lastResort = undefined;
@@ -662,9 +665,12 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     if (open !== undefined) {
       if (namedLastResortOnly !== open) {
         namedLastResortOnly = open;
+        const limited = [...owed].some((held) => held.turnLimit !== undefined);
+        const clocks = limited ? 'the configured total turn limit stays armed' : 'only the last-resort clock runs';
+        const fallback = limited ? '' : `; the turn ends after ${lastResortMs} ms without progress`;
         options.log?.(
-          `${options.command}: only the last-resort clock runs during ${[...owed].map((held) => held.step).join(', ')}: ` +
-            `still open: ${openThings()}; the turn ends after ${lastResortMs} ms without progress`,
+          `${options.command}: ${clocks} during ${[...owed].map((held) => held.step).join(', ')}: ` +
+            `still open: ${openThings()}${fallback}`,
           'warn',
         );
       }
@@ -679,8 +685,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * a turn that has begun to answer and then thinks quietly is working, and is
    * given far longer than one that never started (#38786, @cto 8c171c70).
    */
-  const answered = <T>(step: string, call: Promise<T>, tail = '; nothing ran', afterOutput?: number): Promise<T> => {
-    if (startAnswerMs <= 0) return call;
+  const answered = <T>(step: string, call: Promise<T>, tail = '; nothing ran', afterOutput?: number, turnLimitMs = 0): Promise<T> => {
+    if (startAnswerMs <= 0 && turnLimitMs <= 0) return call;
     let fail!: (why: Error) => void;
     const silent = new Promise<never>((_resolve, no) => { fail = no; });
     const held = {
@@ -691,8 +697,23 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       fail,
       timer: undefined as NodeJS.Timeout | undefined,
       lastResort: undefined as NodeJS.Timeout | undefined,
+      turnLimit: undefined as NodeJS.Timeout | undefined,
     };
     owed.add(held);
+    if (turnLimitMs > 0) {
+      const started = performance.now();
+      const scheduleLimit = (): void => {
+        const elapsed = performance.now() - started;
+        if (elapsed >= turnLimitMs) {
+          fail(new Error(`${options.command}: the turn ran for ${Math.round(elapsed)} ms, past its limit of ${turnLimitMs} ms`));
+          return;
+        }
+        // Node clamps an out-of-range timeout to 1 ms. Schedule long limits in chunks.
+        held.turnLimit = setTimeout(scheduleLimit, Math.min(Math.ceil(turnLimitMs - elapsed), 2_147_483_647));
+        held.turnLimit.unref();
+      };
+      scheduleLimit();
+    }
     quiet();
     // #38919: armed the moment the call is owed, so a turn is never left with no clock at all.
     armLastResort(held);
@@ -700,6 +721,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       owed.delete(held);
       if (held.timer !== undefined) clearTimeout(held.timer);
       if (held.lastResort !== undefined) clearTimeout(held.lastResort);
+      if (held.turnLimit !== undefined) clearTimeout(held.turnLimit);
     });
   };
 
@@ -1039,7 +1061,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     prompt: (sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse> => answered('session/prompt', heard(() => connection.agent.request(methods.agent.session.prompt, {
       sessionId,
       prompt,
-    })), '; the turn is ended', startAnswerMs * AFTER_OUTPUT_FACTOR).finally(() => { clearTools(); }),
+    })), '; the turn is ended', startAnswerMs * AFTER_OUTPUT_FACTOR, options.turnLimitMs).finally(() => { clearTools(); }),
     cancel: (sessionId: string): Promise<void> =>
       heard(() => connection.agent.notify(methods.agent.session.cancel, { sessionId })),
     closeSession: (sessionId: string): Promise<void> =>

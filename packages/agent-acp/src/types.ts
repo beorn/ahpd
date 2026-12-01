@@ -288,6 +288,8 @@ export interface AcpOptions {
    * must not be cut short. 0 turns the bound off.
    */
   startAnswerMs?: number;
+  /** Total elapsed milliseconds from a prompted turn's start. Zero disables the limit. */
+  turnLimitMs?: number;
   /**
    * How long one open tool call may stay quiet before its turn is ended by name, in milliseconds; 900 s by default
    * (#38695). A test seam only: the behaviour under test is which call ends the turn and what the reason says, and no
@@ -455,6 +457,8 @@ export interface AcpConnectionOptions {
   exitGraceMs?: number;
   stderrBytes?: number;
   startAnswerMs?: number;
+  /** Total elapsed milliseconds allowed for a prompted turn. Unset or zero means no limit. */
+  turnLimitMs?: number;
   /** How long one open tool call may stay quiet before its turn is ended by name (#38695, 900 s by default). */
   toolCallSilenceMs?: number;
   /** How long a call may make no progress before its turn is ended by name (#38919, 60 min by default). */

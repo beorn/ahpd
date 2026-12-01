@@ -958,6 +958,39 @@ it('keeps a silent prompt waiting when its silence bound is disabled', async () 
   expect(escaped).toEqual([]);
 }, 15_000);
 
+it('ends a continuously streaming prompt at its total limit with silence disabled', async () => {
+  let updates = 0;
+  const connection = connectAcp({
+    command: process.execPath,
+    args: ['-e', promptServer(`
+      let left = 16;
+      const tick = () => {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part' } } } });
+        if (--left === 0) {
+          send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
+          return;
+        }
+        setTimeout(tick, 40);
+      };
+      tick();`)],
+    handlers: { update: () => { updates += 1; } },
+    startAnswerMs: 0,
+    turnLimitMs: 250,
+  });
+  try {
+    await connection.initialize();
+    await connection.newSession({ cwd: '/', mcpServers: [] } as never);
+    await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
+      .rejects.toThrow('past its limit of 250 ms');
+    expect(updates).toBeGreaterThan(1);
+    expect(updates).toBeLessThan(16);
+  }
+  finally {
+    await connection.close();
+  }
+  expect(escaped).toEqual([]);
+});
+
 it('gives a prompt that has begun to answer ten times the bound before it ends it', async () => {
   // One chunk, then quiet for three times the opening bound: a model thinking, not a dead turn.
   const connection = connectAcp({
