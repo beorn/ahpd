@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { coveringSelector, resolveTarget, selectorText } from '../src/access/resourcerules.js';
+import { coveringSelector, parseResourceSelector, resolveTarget, selectorText } from '../src/access/resourcerules.js';
 import { fileUsers, reachOfCaller, resourceReach } from '../src/access/users.js';
 import { createHost, ROOT } from '../src/host.js';
 import { NEEDS, TARGETS } from '../src/host/gate.js';
@@ -70,6 +70,71 @@ it('reads inside the granted folder and refuses outside it by naming the rule an
   expect(refused).toMatchObject({ code: -32009 });
   expect(String((refused as { message: string }).message)).toContain('outside');
   expect(String((refused as { message: string }).message)).toContain(`folder:${open}`);
+});
+
+it('reads ask: before a folder or file selector, and nothing else', () => {
+  expect(parseResourceSelector(`ask:folder:${open}`)).toEqual({ ok: true, selector: { kind: 'folder', realpath: resolve(open) }, ask: true });
+  expect(parseResourceSelector(`ask:file:${join(open, 'inside.txt')}`))
+    .toEqual({ ok: true, selector: { kind: 'file', realpath: resolve(open, 'inside.txt') }, ask: true });
+  expect(parseResourceSelector(`folder:${open}`)).toEqual({ ok: true, selector: { kind: 'folder', realpath: resolve(open) }, ask: false });
+  expect(parseResourceSelector(`ask:ask:folder:${open}`).ok).toBe(false);
+  expect(parseResourceSelector(`ask:gap:${open}`).ok).toBe(false);
+  expect(parseResourceSelector('ask:folder:').ok).toBe(false);
+});
+
+/*
+ * An `ask:` rule is a question and never a bound: the reach is the folder rules
+ * alone, so `resourceReach` keeps meaning what a role may touch, and
+ * `asksAbout` answers "who answers" over the same resolved selectors the gate
+ * enforces - a path that only looks inside, by `..` or a symlink, is not asked
+ * about where it really sits outside (#39713, @cto 3437ad3c).
+ */
+it('keeps the ask rules out of the reach, and answers asksAbout over the same realpaths', async () => {
+  writeFileSync(join(base, 'outside.txt'), 'outside');
+  writeFileSync(usersPath, JSON.stringify({
+    roles: { bounded: ['file:get', 'file:put', `folder:${open}`, `ask:folder:${open}`, `ask:file:${join(base, 'outside.txt')}`] },
+    users: [{ id: 'ana', roles: ['bounded'] }],
+  }));
+  const { client, users } = await signedIn();
+  const who = await users.verify(await users.mint('ana'));
+  expect(who).toBeDefined();
+
+  const reach = resourceReach(who!, 'file:get');
+  expect(reach.kind).toBe('bounded');
+  if (reach.kind !== 'bounded') throw new Error('unreachable');
+  expect(reach.selectors.map(selectorText)).toEqual([`folder:${open}`]);
+
+  const asked = (path: string): boolean => who?.asksAbout?.(realpathSync(path)) === true;
+  expect(asked(join(open, 'inside.txt'))).toBe(true);
+  expect(asked(open)).toBe(true);
+  expect(asked(join(base, 'outside.txt'))).toBe(true);
+  expect(asked(join(base, 'secret.txt'))).toBe(false);
+  // The link looks like it sits in the granted folder; where it really is, no ask rule names it.
+  expect(asked(join(open, 'escape.txt'))).toBe(false);
+
+  // Asking never denies: what the gate allowed before an ask rule was added still reads.
+  expect(await call(client, 'resourceRead', { uri: `file://${join(open, 'inside.txt')}` })).toHaveProperty('result');
+});
+
+/*
+ * A selector that does not resolve is the existing broken-rule refusal, ask or
+ * not: every file action of the role is refused, so no question is raised where
+ * nothing could say what it covers - the refusal must not widen into an ask.
+ */
+it('keeps a role whose ask rule does not resolve refusing every file action, and asks about nothing', async () => {
+  writeFileSync(usersPath, JSON.stringify({
+    roles: { bounded: ['file:get', `folder:${open}`, `ask:folder:${join(base, 'gone')}`] },
+    users: [{ id: 'ana', roles: ['bounded'] }],
+  }));
+  const { client, users } = await signedIn();
+  const refused = await call(client, 'resourceRead', { uri: `file://${join(open, 'inside.txt')}` });
+  expect(refused).toMatchObject({ code: -32009 });
+  expect(String((refused as { message: string }).message)).toContain('does not resolve');
+  expect(users.brokenRules()).toEqual([
+    { role: 'bounded', spelled: [`folder:${open}`, `ask:folder:${join(base, 'gone')}`], problem: expect.stringContaining('does not resolve') },
+  ]);
+  const who = await users.verify(await users.mint('ana'));
+  expect(who?.asksAbout?.(realpathSync(join(open, 'inside.txt')))).toBe(false);
 });
 
 it('refuses a symlink and a .. path for where they really resolve', async () => {

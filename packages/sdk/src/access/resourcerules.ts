@@ -20,15 +20,18 @@ export type { ResourceSelector };
  * prefix it never really sits under.
  */
 export type ResourceSelectorRead =
-  | { readonly ok: true; readonly selector: ResourceSelector }
+  | { readonly ok: true; readonly selector: ResourceSelector; readonly ask: boolean }
   | { readonly ok: false; readonly problem: string };
 
 export type Resolved<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly problem: string };
 
-const SELECTOR = /^(folder|file):(.+)$/u;
+const SELECTOR = /^(ask:)?(folder|file):(.+)$/u;
 
 /**
- * Read one selector as the users file spells it: `<folder|file>:<absolute path>`.
+ * Read one selector as the users file spells it: `<folder|file>:<absolute path>`,
+ * or `ask:` before either to say an action under it must be asked about
+ * (#39713). `ask` is the one bit this reader adds: it still allows, and it says
+ * a person answers rather than the policy.
  *
  * Nothing is resolved here: this says the line is a selector and which kind of
  * thing it names, and `resolveSelector` is what asks the disk. Split so a
@@ -43,11 +46,11 @@ export const parseResourceSelector = (text: unknown): ResourceSelectorRead => {
   if (match === null) {
     return {
       ok: false,
-      problem: `${JSON.stringify(text)} is not a resource selector; write folder:<absolute path> or file:<absolute path>`,
+      problem: `${JSON.stringify(text)} is not a resource selector; write folder:<absolute path>, file:<absolute path>, or ask: before either`,
     };
   }
-  const kind = match[1] as 'folder' | 'file';
-  const path = match[2] as string;
+  const kind = match[2] as 'folder' | 'file';
+  const path = match[3] as string;
   if (!isAbsolute(path)) {
     return {
       ok: false,
@@ -60,7 +63,7 @@ export const parseResourceSelector = (text: unknown): ResourceSelectorRead => {
       problem: `${JSON.stringify(text)} carries ..; a selector is the resolved path, so write what it resolves to`,
     };
   }
-  return { ok: true, selector: { kind, realpath: resolve(path) } };
+  return { ok: true, selector: { kind, realpath: resolve(path) }, ask: match[1] !== undefined };
 };
 
 /**

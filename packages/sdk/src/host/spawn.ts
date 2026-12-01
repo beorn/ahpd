@@ -28,7 +28,7 @@ import { CLOSING, withSenderOn } from './common.js';
 import { commandTurnKey, sessionFlag, startsRead } from './chatactions.js';
 import {
   alwaysAsks, asksForTool, confirmationOptions, getAutoApproval as autoApprovalOf, isDeniedByPermissions, isForbiddenSnapshotWrite, managedDecision,
-  permissionRulesOf,
+  involvedPaths, permissionRulesOf,
 } from './permissions.js';
 import { permissionRuleProblem } from '../access/permissionrules.js';
 import { mcpServerOf } from './permissions.js';
@@ -745,7 +745,19 @@ export function createSpawn(ctx: HostContext): Spawn {
       ctx.boundTools(session, chat, serving?.provider).filter((one) => one.owner === undefined).map((one) => one.definition.name),
       contributor, ctx.stateOf(session)?.customizations);
     const managedSays = checked ? managedDecision(managedSettings, approval, subCommands) : undefined;
-    const managed = signal.managedApprovalRequired === true || managedSays === 'ask' || !eligible;
+    /*
+     * An access rule that says ask outranks every Allow All (#39713, @cto
+     * 3437ad3c): a path the session owner's rules mark `ask:` is a question for
+     * a person, so it is answered here as a managed ask - Allow Once and Skip,
+     * with no grant kept - rather than left to `autoApprovalOf`, which a
+     * global or session Allow All would otherwise answer. Asks a person wrote
+     * themselves in their own `permissions` keep today's behaviour.
+     */
+    const ownerOfTurn = kept.owner(idOf(session));
+    const ownerPrincipal = ownerOfTurn === undefined ? undefined : ctx.principalFor(ownerOfTurn);
+    const policyAsks = ownerPrincipal?.asksAbout !== undefined
+      && involvedPaths(approval.request).some((one) => ownerPrincipal.asksAbout?.(one) === true);
+    const managed = policyAsks || signal.managedApprovalRequired === true || managedSays === 'ask' || !eligible;
     if (managedSays === 'deny' || isForbiddenSnapshotWrite(approval) || isDeniedByPermissions(approval, subCommands)) {
       queueMicrotask(() => { backend()?.confirm(toolCallId, false, undefined, 'host_policy'); });
       return undefined;

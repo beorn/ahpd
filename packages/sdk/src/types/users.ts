@@ -124,6 +124,17 @@ export interface Principal {
    */
   fileReach?(): ResourceRuleAnswer;
   /**
+   * Whether one of their rules says an action on this path must be asked.
+   *
+   * A rule written `ask:folder:<path>` still allows; what it changes is who
+   * answers. An action under it is a question for a person, and no setting - a
+   * session's Allow All included - turns that into an auto-approval (#39713,
+   * @cto 3437ad3c). The target is a realpath, resolved by the caller the way
+   * the gate resolves one, so a folder rule covers what sits under it and
+   * nothing that left it by a symlink or `..`. Absent is "no rule says ask".
+   */
+  asksAbout?(realpath: string): boolean;
+  /**
    * Whether they are still somebody this host knows.
    *
    * The directory re-reads its file on every question, and this is the promise
@@ -504,6 +515,14 @@ export interface RoleRules {
   /** The selectors the role named, each resolved to its realpath. */
   readonly selectors: readonly ResourceSelector[];
   /**
+   * The selectors the role marked `ask:`, each resolved to its realpath.
+   *
+   * Kept apart from `selectors` so the bound and the question stay separable:
+   * `resourceRules()` answers what a grant reaches and `asksAbout()` answers
+   * whether a person must say yes.
+   */
+  readonly asked: readonly ResourceSelector[];
+  /**
    * The selectors exactly as the file wrote them.
    *
    * A write of this directory re-emits a role's array, and the rules are half
@@ -540,6 +559,7 @@ export type ResourceRuleAnswer =
  */
 export interface DirectoryPrincipal extends Principal {
   fileReach(): ResourceRuleAnswer;
+  asksAbout(realpath: string): boolean;
 }
 
 
