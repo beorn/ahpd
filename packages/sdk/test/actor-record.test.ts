@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { actorFields, actorOf, claimedBy, formatTurnLine, habFields, habInstanceOf, proofText, provenBy, absent, weakest } from '../src/access/actor.js';
+import { MEMBER_ASK_META_KEY, MEMBER_ASK_PLUGIN, actorFields, actorOf, askerOf, claimedBy, formatTurnLine, habFields, habInstanceOf, proofText, provenBy, absent, weakest } from '../src/access/actor.js';
+import type { Principal } from '../src/types/users.js';
 import { parseAccessLine } from '../src/access/auditline.js';
 import { resetSdk, running, settle } from './support/host.js';
 
@@ -113,18 +114,29 @@ describe('the turn line', () => {
 describe('a live turn', () => {
   beforeEach(resetSdk);
 
+  /** The principal a plugin's own connection is served as, by name. */
+  const hightea: Principal = { id: `plugin:${MEMBER_ASK_PLUGIN}`, plugin: MEMBER_ASK_PLUGIN, roles: [], can: () => true };
+
   /** A host whose lines are captured, and one turn started on its chat. */
-  const oneTurn = async (over: { habIdentity?: { sid: string; actor: string; gen?: number } } = {}, turnId = 't1') => {
+  const oneTurn = async (
+    over: { habIdentity?: { sid: string; actor: string; gen?: number } } = {},
+    turnId = 't1',
+    sent: { principal?: Principal; asker?: unknown } = {},
+  ) => {
     const lines: { line: string; level: string | undefined }[] = [];
-    const { client, chatUri } = await running({
-      ...over,
-      onEvent: (line, level) => { lines.push({ line, level }); },
-    });
+    const { client, chatUri } = await running(
+      { ...over, onEvent: (line, level) => { lines.push({ line, level }); } },
+      {},
+      sent.principal,
+    );
     const start = (id: string) => client.handle({
       method: 'dispatchAction',
       params: {
         channel: chatUri,
-        action: { type: 'chat/turnStarted', turnId: id, startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } },
+        action: {
+          type: 'chat/turnStarted', turnId: id, startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' },
+          ...(sent.asker === undefined ? {} : { _meta: { [MEMBER_ASK_META_KEY]: sent.asker } }),
+        },
       },
     });
     start(turnId);
@@ -157,5 +169,85 @@ describe('a live turn', () => {
     start(turnId);
     await settle();
     expect(lines.filter((one) => one.line.includes(`turn=${turnId}`))).toHaveLength(1);
+  });
+
+  /*
+   * The member half of row 1 (#39713, @cto 719c511b): a member is proven by
+   * Hightea's ask check, so the line believes `hh/asker` only from the plugin
+   * that runs that check - and refuses to pick when a wake names several.
+   */
+  it('names the asker the bound Hightea plugin proved, with the key it checked', async () => {
+    const { lines } = await oneTurn({}, 't5', { principal: hightea, asker: { memberId: 'mem_ana', askKeyId: 'key-7' } });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]!.line).toContain('member=mem_ana');
+    expect(lines[0]!.line).toContain('member-proof=proven:member-ask-key:key-7');
+  });
+
+  it('the same value from any other connection is claimed, never proven', async () => {
+    const { lines } = await oneTurn({}, 't6', { asker: { memberId: 'mem_ana', askKeyId: 'key-7' } });
+    expect(lines[0]!.line).toContain('member=mem_ana');
+    expect(lines[0]!.line).toContain('member-proof=claimed:meta');
+  });
+
+  it('refuses to pick among two askers, and says a malformed value was unusable', async () => {
+    const several = await oneTurn({}, 't7', {
+      principal: hightea,
+      asker: { members: [{ memberId: 'mem_ana', askKeyId: 'key-7' }, { memberId: 'mem_bo', askKeyId: 'key-8' }] },
+    });
+    expect(several.lines[0]!.line).toContain('member=absent');
+    expect(several.lines[0]!.line).toContain('member-reason=several');
+    const malformed = await oneTurn({}, 't8', { principal: hightea, asker: { memberId: 'mem_ana' } });
+    expect(malformed.lines[0]!.line).toContain('member=absent');
+    expect(malformed.lines[0]!.line).toContain('member-reason=malformed');
+  });
+
+  it('a later turn that says nothing does not inherit the asker before it', async () => {
+    const lines: { line: string }[] = [];
+    const { client, chatUri } = await running({ onEvent: (line) => { lines.push({ line }); } }, {}, hightea);
+    const start = (turnId: string, asker?: unknown) => client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chatUri,
+        action: {
+          type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' },
+          ...(asker === undefined ? {} : { _meta: { [MEMBER_ASK_META_KEY]: asker } }),
+        },
+      },
+    });
+    start('t10', { memberId: 'mem_ana', askKeyId: 'key-7' });
+    await settle();
+    start('t11');
+    await settle();
+    const turnLines = lines.filter((one) => one.line.startsWith('turn '));
+    expect(turnLines.find((one) => one.line.includes('turn=t10'))!.line).toContain('member-proof=proven:member-ask-key:key-7');
+    const later = turnLines.find((one) => one.line.includes('turn=t11'))!.line;
+    expect(later).toContain('member=absent');
+    expect(later).toContain('member-proof=absent');
+    expect(later).not.toContain('member-reason');
+  });
+});
+
+describe('what a dispatch says about its asker', () => {
+  it('is proven only from the bound plugin, and claimed from anyone else', () => {
+    const said = { [MEMBER_ASK_META_KEY]: { memberId: 'mem_ana', askKeyId: 'key-7' } };
+    expect(askerOf(said, true)).toEqual({ member: { id: 'mem_ana', proof: provenBy('member-ask-key', 'key-7') } });
+    expect(askerOf(said, false)).toEqual({ member: { id: 'mem_ana', proof: claimedBy('meta') } });
+    // Nothing said is not the same as something unusable: the line stays quiet.
+    expect(askerOf(undefined, true)).toEqual({});
+    expect(askerOf({}, true)).toEqual({});
+  });
+
+  it('applies the honesty rule itself rather than trusting the sender', () => {
+    const one = { memberId: 'mem_ana', askKeyId: 'key-7' };
+    expect(askerOf({ [MEMBER_ASK_META_KEY]: { members: [one] } }, true))
+      .toEqual({ member: { id: 'mem_ana', proof: provenBy('member-ask-key', 'key-7') } });
+    // The same member under the same key twice is one asker, not two.
+    expect(askerOf({ [MEMBER_ASK_META_KEY]: { members: [one, one] } }, true))
+      .toEqual({ member: { id: 'mem_ana', proof: provenBy('member-ask-key', 'key-7') } });
+    expect(askerOf({ [MEMBER_ASK_META_KEY]: { members: [one, { memberId: 'mem_bo', askKeyId: 'key-8' }] } }, true))
+      .toEqual({ reason: 'several' });
+    expect(askerOf({ [MEMBER_ASK_META_KEY]: { members: [] } }, true)).toEqual({ reason: 'malformed' });
+    expect(askerOf({ [MEMBER_ASK_META_KEY]: 'mem_ana' }, true)).toEqual({ reason: 'malformed' });
+    expect(askerOf({ [MEMBER_ASK_META_KEY]: { memberId: 'mem_ana', askKeyId: '' } }, true)).toEqual({ reason: 'malformed' });
   });
 });
