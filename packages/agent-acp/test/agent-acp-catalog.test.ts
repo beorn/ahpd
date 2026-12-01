@@ -1335,6 +1335,36 @@ describe('the folder a record lists', () => {
     expect(askedFolders(log)).toEqual([a, tree]);
   });
 
+  it('shares concurrent and recent finds only within the same recorded folder', async () => {
+    const { a, b, tree, listed } = store();
+    const { agent, log } = record(listed, 'acp-folder-shared', a, 60_000);
+    const lookup = (id: string, folder: string) => agent.find?.(id, { workingDirectory: folder });
+
+    const first = await Promise.all([lookup('in-tree', tree), lookup('missing', tree)]);
+    expect(first.map((row) => row?.id)).toEqual(['in-tree', undefined]);
+    expect(await lookup('in-tree', tree)).toMatchObject({ id: 'in-tree' });
+    expect(await lookup('in-b', b)).toMatchObject({ id: 'in-b' });
+    expect(askedFolders(log)).toEqual([a, tree, b]);
+
+    await agent.delete?.('in-tree', tree);
+    expect(await lookup('in-tree', tree)).toBeUndefined();
+    expect(askedFolders(log)).toEqual([a, tree, b, a, tree]);
+  });
+
+  it('reads a recorded folder again after the freshness window', async () => {
+    const { a, tree, listed } = store();
+    const freshMs = 250;
+    const { agent, log } = record(listed, 'acp-folder-expired', a, freshMs);
+    const lookup = () => agent.find?.('in-tree', { workingDirectory: tree });
+
+    expect(await lookup()).toMatchObject({ id: 'in-tree' });
+    expect(await lookup()).toMatchObject({ id: 'in-tree' });
+    expect(askedFolders(log).filter((cwd) => cwd === tree)).toHaveLength(1);
+    await new Promise((resolve) => { setTimeout(resolve, freshMs + 20); });
+    expect(await lookup()).toMatchObject({ id: 'in-tree' });
+    expect(askedFolders(log).filter((cwd) => cwd === tree)).toHaveLength(2);
+  });
+
   it('lists every session for a record with no folder or a relative one, and lists no recorded folder', async () => {
     const { tree, listed } = store();
     const none = record(listed, 'acp-folder-none');
