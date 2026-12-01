@@ -67,6 +67,10 @@ Upstream status is one of:
 
 ## Patches
 
+### ACP: explain why an image was sent as a reference
+
+- `not on main: 0c5847c2` ([fork PR #204](https://github.com/beorn/ahpd/pull/204)) · log `IMAGE_UNSUPPORTED` or `OVER_SIZE_CAP` when ACP sends an image as a reference. The warning names the attachment by its ID when supplied, otherwise by its label, and gives the existing size limit when exceeded. · #39931 · upstream ask not written (checked `ahpio/ahpd` main at `d5ce1bc6e`: the fallback reference is present, but ACP logs neither reason)
+
 ### SDK: changeset reads preserve the checkout index
 - (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
 

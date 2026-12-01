@@ -521,7 +521,17 @@ export function createTurn(ctx: SessionContext): Turn {
     attachments: MessageAttachment[] | undefined,
     instructions: string[],
   ): Promise<ContentBlock[]> => {
-    const parts = await partsOf(text, attachments, { images: ctx.promptCapabilities?.image === true });
+    const parts = await partsOf(text, attachments, {
+      images: ctx.promptCapabilities?.image === true,
+      onImageReference: ({ reason, capBytes, attachment }) => {
+        const id = attachment._meta?.['ahpd/attachmentId'];
+        const identity = typeof id === 'string' && id !== ''
+          ? JSON.stringify(id).slice(1, -1)
+          : `label ${JSON.stringify(attachment.label)}, no attachment id`;
+        const limit = capBytes === undefined ? '' : ` (cap ${capBytes} bytes)`;
+        ctx.options.log?.(`image attachment ${identity} sent as reference: ${reason}${limit}`, 'warn');
+      },
+    });
     const blocks: ContentBlock[] = [];
     if (!told && start.instructions !== undefined && start.instructions.length > 0) {
       blocks.push({ type: 'text', text: wrapped(start.instructions) });
