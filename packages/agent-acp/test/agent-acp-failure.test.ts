@@ -800,6 +800,35 @@ it('fails a server that greets and then goes quiet on session/new', async () => 
   expect(escaped).toEqual([]);
 });
 
+it.each([
+  { method: 'authenticate', call: (connection: AcpConnection) => connection.authenticate({ methodId: 'fixture' }) },
+  { method: 'session/list', call: (connection: AcpConnection) => connection.listSessions({}) },
+  { method: 'session/set_mode', call: (connection: AcpConnection) => connection.setSessionMode({ sessionId: 's', modeId: 'fixture' }) },
+  { method: 'session/set_config_option', call: (connection: AcpConnection) => connection.setSessionConfigOption({ sessionId: 's', configId: 'model', value: 'fixture' }) },
+  { method: 'session/set_model', call: (connection: AcpConnection) => connection.setModel({ sessionId: 's', modelId: 'fixture' }) },
+])('names a silent ACP method $method at the existing opening bound', async ({ method, call }) => {
+  const connection = connectAcp({
+    command: process.execPath,
+    args: ['-e', quietServer('')],
+    handlers: { update: () => {} },
+    startAnswerMs: 500,
+  });
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await connection.initialize();
+    const outcome = await Promise.race([
+      call(connection).then(() => 'received a reply', (reason: unknown) => String(reason)),
+      new Promise<string>((resolve) => { guard = setTimeout(() => { resolve('request remains unanswered'); }, 1_500); }),
+    ]);
+    expect(outcome).toContain(`sent nothing for 500 ms during ${method}`);
+  }
+  finally {
+    if (guard !== undefined) clearTimeout(guard);
+    await connection.close();
+  }
+  expect(escaped).toEqual([]);
+}, 4_000);
+
 it('keeps waiting on a server that keeps talking, however long the call takes', async () => {
   // Twelve updates forty milliseconds apart: past the bound in total, never
   // quiet for as long as it. A replay that streams is working, not stuck.

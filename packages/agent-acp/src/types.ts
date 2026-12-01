@@ -275,9 +275,9 @@ export interface AcpOptions {
    */
   stderrBytes?: number;
   /**
-   * How long a spawned server may say nothing while the handshake, or a
-   * `session/new`, `session/load` or `session/resume`, is owed an answer, in
-   * milliseconds; 60000 by default.
+   * How long a spawned server may say nothing while the handshake, an
+   * authentication, a session opening or listing, or a configuration change
+   * is owed an answer, in milliseconds; 60000 by default.
    *
    * A server that greets and then goes quiet is not a slow one: the turn
    * waiting on it has been taken and can never begin, so nothing ends it and

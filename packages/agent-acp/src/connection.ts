@@ -1001,7 +1001,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       });
     },
     authenticate: (request: AuthenticateRequest): Promise<AuthenticateResponse> =>
-      heard(() => connection.agent.request(methods.agent.authenticate, request)),
+      answered('authenticate', heard(() => connection.agent.request(methods.agent.authenticate, request)), ''),
     newSession: (request: NewSessionRequest): Promise<NewSessionResponse> =>
       answered('session/new', heard(() => connection.agent.request(methods.agent.session.new, request))),
     loadSession: (request: LoadSessionRequest): Promise<LoadSessionResponse> =>
@@ -1020,11 +1020,11 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     forkSession: (request: ForkSessionRequest): Promise<ForkSessionResponse> =>
       heard(() => connection.agent.request(methods.agent.session.fork, request)),
     listSessions: (request: ListSessionsRequest): Promise<ListSessionsResponse> =>
-      heard(() => connection.agent.request(methods.agent.session.list, request)),
+      answered('session/list', heard(() => connection.agent.request(methods.agent.session.list, request)), ''),
     setSessionMode: (request: SetSessionModeRequest): Promise<SetSessionModeResponse> =>
-      heard(() => connection.agent.request(methods.agent.session.setMode, request)),
+      answered('session/set_mode', heard(() => connection.agent.request(methods.agent.session.setMode, request)), ''),
     setSessionConfigOption: (request: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> =>
-      heard(() => connection.agent.request(methods.agent.session.setConfigOption, request)),
+      answered('session/set_config_option', heard(() => connection.agent.request(methods.agent.session.setConfigOption, request)), ''),
     /*
      * `session/set_model`, which the SDK's agent no longer names.
      *
@@ -1032,7 +1032,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
      * the connection is left with, and a server that takes it is a server from
      * before the config options - which is the only kind this is asked of.
      */
-    setModel: (request): Promise<unknown> => heard(() => connection.agent.request('session/set_model', request)),
+    setModel: (request): Promise<unknown> =>
+      answered('session/set_model', heard(() => connection.agent.request('session/set_model', request)), ''),
     // #38786: a prompt is owed its answer as the opening is, and a server gone quiet on one ends the turn by name.
     // A tool the server never said was over belongs to the turn that is ending, not to the next one.
     prompt: (sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse> => answered('session/prompt', heard(() => connection.agent.request(methods.agent.session.prompt, {
