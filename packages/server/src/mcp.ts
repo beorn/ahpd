@@ -20,7 +20,7 @@
  */
 
 import type { RequestHandler } from '@cofold/remote';
-import { answerTools, bearerChallenge, reachOfCaller, type BoundTool, type ToolCaller } from '@ahpd/sdk';
+import { actorOf, answerTools, bearerChallenge, reachOfCaller, type BoundTool, type ToolCaller } from '@ahpd/sdk';
 import { guarded, isUnder, json } from './http.js';
 import { callerOf, type CallerOptions } from './proxy/caller.js';
 import type { Refusal } from './proxy/dialects.js';
@@ -109,9 +109,11 @@ export function mcpHandler(options: McpOptions): RequestHandler {
       // on a role is what a call may touch. Root reaches everything, as it does
       // on the wire, and each decision names the caller it was made about.
       caller: () => (called.caller.kind === 'root'
-        ? { who: 'root', reach: { kind: 'unbounded' as const } }
+        ? { who: 'root', actor: actorOf('root', {}), reach: { kind: 'unbounded' as const } }
         : {
             who: called.caller.principal?.id ?? 'unknown',
+            actor: actorOf(called.caller.principal?.id ?? 'unknown',
+              called.caller.principal === undefined ? {} : { principal: called.caller.principal }),
             reach: reachOfCaller(called.caller.principal, options.caller.users !== undefined),
           }),
     };

@@ -9,6 +9,7 @@ import type { ToolsServers } from '../tools/server.js';
 import type { HostHandlers } from './events.js';
 import type { ResourceProvider, ResourceStore } from './resources.js';
 import type { Grant, Principal, Users } from './users.js';
+import type { HabInstance } from '../access/actor.js';
 import type { CommandTerminal, TerminalStore } from './terminals.js';
 import type { Shells } from './shells.js';
 import type { RemovalTimings, WorktreeRemovalStore } from '../host/worktreeremovals.js';
@@ -926,6 +927,16 @@ export interface HostOptions {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostAuthenticationService.ts#L316-L317
    */
   rootOwner?: 'host' | 'none';
+  /**
+   * The hab instance this host runs as, as its custody token names it.
+   *
+   * `sid`, `act.sub` and `gen` from the ADR-0020 identity token the habitat
+   * launched this process with, read without verification: ahpd holds the token
+   * and never checks its signature, so the turn line it writes says **claimed**
+   * and never proven (#39713, ADR-0037 §3). Absent when this host was not
+   * launched by hab, and the line then says so rather than guessing.
+   */
+  habIdentity?: HabInstance;
   /**
    * Whether a turn's sender is said on what clients read.
    *

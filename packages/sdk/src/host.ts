@@ -51,6 +51,7 @@ import type { Opened } from './types/listen.js';
 import type { Owner } from './types/usage.js';
 import type { StoredWorktree } from './types/sessions.js';
 import type { ChannelSubscriber, PublishOptions } from './types/plugin.js';
+import { actorOf, claimedBy, formatTurnLine } from './access/actor.js';
 import { bag, ownerFilter, ownerOfPrincipal } from './utils/values.js';
 import { reason } from './host/common.js';
 import { clientQueueBytes, replayBytes } from './host/limits.js';
@@ -59,6 +60,7 @@ import {
   ROOT, RESTART_NEEDED, isRootChannel, AUTOMATIONS, AUTOMATIONS_ME, spaceOf, servedIn, methodIn, named,
   chatUriFor, subagentChatUri, WORKER_ACTIONS, toolCallOfSubagentChat, isAutomations, automationOwner,
   parseResourceWatchChannelUri, schemeOf, annotationsChannelOf, annotationsChannelsOf, sessionOfAnnotations, SHARED_SCHEME,
+  ownerUriOf,
 } from './host/channels.js';
 import type { Space } from './host/channels.js';
 import { DELTA_WINDOW_MS, merger } from './host/deltas.js';
@@ -1051,6 +1053,28 @@ export function createHost(options: HostOptions): Host {
      * turn a client or this host started is replaced, as the protocol says.
      */
     if (action.type === 'chat/turnStarted') {
+      /*
+       * One actor, named once, for the turn that starts (#39713, ADR-0037 §3).
+       *
+       * Whose turn it is comes from the store: the principal this host admitted
+       * the session's owner as, or the host itself for an automation's. The hab
+       * instance is the one this process runs as, claimed from its custody -
+       * ahpd holds that token and never verifies its signature, so the line
+       * says claimed rather than proving it. A member is absent until Hightea's
+       * host passes one down; nothing here guesses it.
+       */
+      const turnSession = ownerUriOf(sessionFor(channel));
+      const turnOwner = kept.owner(idOf(turnSession));
+      const turnPrincipal = principalFor(turnOwner);
+      log(formatTurnLine(
+        actorOf(turnPrincipal?.id ?? turnOwner ?? 'unknown', {
+          ...(turnPrincipal === undefined ? { kind: 'agent-instance' as const } : { principal: turnPrincipal }),
+          ...(ctx.options.habIdentity === undefined
+            ? {}
+            : { habInstance: { instance: ctx.options.habIdentity, proof: claimedBy('custody') } }),
+        }),
+        { turn: String(action.turnId ?? ''), session: turnSession, channel },
+      ), 'info');
       const chat = states.get(channel);
       const running = chat?.kind === 'chat' ? chat.state.activeTurn as Record<string, unknown> | undefined : undefined;
       if (running !== undefined && running.id !== action.turnId && ctx.ownTurns.get(channel) === running.id) {
