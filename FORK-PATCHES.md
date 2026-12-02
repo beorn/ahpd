@@ -67,6 +67,10 @@ Upstream status is one of:
 
 ## Patches
 
+### ACP: explain why an image was sent as a reference
+
+- `f5643b378` · log `IMAGE_UNSUPPORTED` or `OVER_SIZE_CAP` when ACP sends an image as a reference. The warning names the attachment ID when supplied, otherwise the label, and reports the existing size limit when exceeded. · #39931 · [upstream PR #563 merged](https://github.com/ahpio/ahpd/pull/563) as `ad79ec294`; carry the exact source delta until the fork takes that merge.
+
 ### SDK: changeset reads preserve the checkout index
 - (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
 
