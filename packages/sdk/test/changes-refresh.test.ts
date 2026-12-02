@@ -1372,7 +1372,11 @@ it('says a session row\'s counts are unknown, with why, once its baseline is gon
     params: { channel: await mintedChat(client), action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'hi', origin: { kind: 'user' } } } },
   });
   await waitFor(() => p.notes.some((n) => n.method === 'root/sessionAdded'));
-  await settle(8);
+  // The row its baseline gives - the fresh zero - before the baseline is
+  // collected, not a count of event-loop turns: on a loaded host the baseline
+  // read takes longer than any such count, and its zero then lands after
+  // `from` and reads as the answer (load 133, @cto e0bbe076).
+  await waitFor(() => rowsMoved(p, SESSION).some((one) => one.changes !== undefined));
   const from = rowsMoved(p, SESSION).length;
 
   // What `git gc` does to an object nothing names, once it has aged.
