@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 import TimedSequencer from './tools/shard-sequencer.ts';
 
 /*
@@ -11,6 +11,9 @@ import TimedSequencer from './tools/shard-sequencer.ts';
  * what is written. These three aliases are the same mapping `tsconfig.json`
  * makes with `paths`, so the checker and the runner agree.
  */
+/** The cases that write the checkout's manifests, run alone by `vitest.manifests.config.ts`. */
+export const MANIFEST_PASS = ['scripts/fork-release.test.mjs'];
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -23,6 +26,14 @@ export default defineConfig({
   },
   test: {
     globalSetup: ['./tools/test-tmpdir.ts'],
+    /*
+     * The fork-release cases stamp the checkout's package manifests in place
+     * while they pack (the packer restores them after), so a case running
+     * beside them reads a stamped version - plugin-load saw
+     * "@ahpd/sdk 0.16.0-beorn.0badf00d" and refused its plugin. They run in a
+     * pass of their own, after this one: `vitest.manifests.config.ts`.
+     */
+    exclude: [...configDefaults.exclude, ...MANIFEST_PASS],
     // Shards by how long each file took, so no shard is given all the slow ones.
     sequence: { sequencer: TimedSequencer },
     /*
