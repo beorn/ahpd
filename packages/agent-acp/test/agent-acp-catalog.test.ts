@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { mkdtempSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1423,7 +1423,8 @@ it('stops listing after the pages the record\'s sessionListMaxPages names', asyn
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexAgent.ts#L2521-L2550
  */
 it('lists on a server closed once the read is done, and on one server for the record\'s listingIdleMs', async () => {
-  const { agent, log } = backend();
+  const log = join(scratch(), 'requests.jsonl');
+  const agent = acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, findFreshMs: 0 });
   expect((await agent.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
   expect((await agent.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
   const each = [...new Set(requests(log).map((one) => Number(one.pid)))];
@@ -1431,7 +1432,7 @@ it('lists on a server closed once the read is done, and on one server for the re
   await until(() => each.every((pid) => !running(pid)), CLOSES_MS - 3_000);
 
   const kept = join(scratch(), 'kept.jsonl');
-  const idle = acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: kept }, provider: 'acp', listingIdleMs: 1_000 });
+  const idle = acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: kept }, provider: 'acp', listingIdleMs: 1_000, findFreshMs: 0 });
   await idle.list?.();
   await idle.list?.();
   const one = [...new Set(requests(kept).map((request) => Number(request.pid)))];
@@ -1496,14 +1497,86 @@ it('lists once for every find asking at the same time', async () => {
   expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(1);
 });
 
-it('answers a find of a missing id from the listing it read a moment ago', async () => {
+it('refreshes a cached miss once for all concurrent finds', async () => {
   const { agent, log } = backend();
   expect(await agent.find?.('nobody-1')).toBeUndefined();
-  expect(await agent.find?.('nobody-2')).toBeUndefined();
+  expect(await Promise.all(['nobody-2', 'nobody-3'].map((id) => agent.find?.(id))))
+    .toEqual([undefined, undefined]);
+  expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(2);
+});
 
-  // One id after another is the shape an opening client has, and each of them
-  // is the whole catalogue of that server paged to the end.
-  expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(1);
+it('shares one record’s catalogue across 158 wakes at the observed cadence', async () => {
+  const { agent, log } = backend();
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    for (let wake = 0; wake < 158; wake += 1) {
+      now = wake * 1_430;
+      expect((await agent.list?.())?.some((row) => row.id === 'listed-1')).toBe(true);
+      expect((await agent.find?.('listed-1'))?.id).toBe('listed-1');
+    }
+  }
+  finally {
+    clock.mockRestore();
+  }
+  const listingPids = new Set(requests(log).filter((one) => one.method === 'session/list').map((one) => one.pid));
+  expect(listingPids.size).toBe(8);
+}, WAIT_MS);
+
+it('finds a late external chat on a cached miss and drops its row after deletion', async () => {
+  const { agent, log } = backend(['--remember-sessions'], 'acp-late-catalogue');
+  expect((await agent.find?.('listed-1'))?.id).toBe('listed-1');
+  appendFileSync(log, `${JSON.stringify({
+    method: 'fixture/created-session', params: { sessionId: 'late-chat', cwd: '/tmp/one', title: 'Late chat' },
+  })}\n`);
+
+  expect((await agent.find?.('late-chat'))?.title).toBe('Late chat');
+  expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(2);
+  await agent.delete?.('late-chat', '/tmp/one');
+  expect(await agent.find?.('late-chat')).toBeUndefined();
+  expect((await agent.list?.())?.some((row) => row.id === 'late-chat')).toBe(false);
+});
+
+it('rereads a listing after a create, live close and restore', async () => {
+  const { agent, log } = backend(['--remember-sessions'], 'acp-lifecycle-catalogue');
+  const seen = () => requests(log).filter((one) => one.method === 'session/list').length;
+  await agent.list?.();
+  const { session } = await start(agent, 'catalogue-create');
+  const id = session.agentId();
+  if (id === undefined) throw new Error('Created session did not have a backend id');
+  expect((await agent.list?.())?.some((row) => row.id === id)).toBe(true);
+  expect(seen()).toBe(2);
+  await session.close();
+  await agent.list?.();
+  expect(seen()).toBe(3);
+  await start(agent, 'catalogue-restore', { resume: id });
+  await agent.list?.();
+  expect(seen()).toBe(4);
+});
+
+it('keeps settled rows and held connections within the current adapter build and account', async () => {
+  const log = join(scratch(), 'requests.jsonl');
+  const options: AcpOptions = {
+    command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log },
+    provider: 'acp-authority-catalogue', listingIdleMs: 30_000,
+  };
+  const agent = acpAgent(options);
+  expect((await agent.list?.())?.map((row) => row.id)).toEqual(['listed-1', 'listed-2']);
+  const other = JSON.stringify([{ sessionId: 'other-account', cwd: '/tmp/one' }]);
+  options.env = { ACP_LOG: log, ACP_LISTED: other };
+  expect((await agent.list?.())?.map((row) => row.id)).toEqual(['other-account']);
+  const before = requests(log).filter((one) => one.method === 'session/list').map((one) => one.pid);
+
+  vi.stubEnv('AHPD_PLUGIN_ROOT', scratch());
+  try {
+    expect((await agent.list?.())?.map((row) => row.id)).toEqual(['other-account']);
+  }
+  finally {
+    vi.unstubAllEnvs();
+  }
+  const after = requests(log).filter((one) => one.method === 'session/list').map((one) => one.pid);
+  expect(before).toHaveLength(2);
+  expect(new Set(after).size).toBe(3);
 });
 
 /*

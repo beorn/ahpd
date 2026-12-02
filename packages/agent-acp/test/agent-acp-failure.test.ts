@@ -633,7 +633,7 @@ it('spawns a died-before-handshake host server again only after a doubling wait,
     `await import(${JSON.stringify(FIXTURE)});`,
   ].join('\n'));
   const lines: string[] = [];
-  const options = { command: process.execPath, args: [script], provider: 'acp-dies-early', log: (line: string) => { lines.push(line); } };
+  const options = { command: process.execPath, args: [script], provider: 'acp-dies-early', findFreshMs: 0, log: (line: string) => { lines.push(line); } };
   const agent = acpAgent(options);
   const waits = (): string[] => lines.filter((line) => line.includes('next spawn attempt')).map((line) => line.replace(/.*attempt in /u, ''));
   try {

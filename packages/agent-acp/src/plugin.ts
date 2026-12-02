@@ -173,7 +173,7 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
   findFreshMs: {
     type: 'integer',
     minimum: 0,
-    description: "How long, in milliseconds, the listing a find made answers the finds after it, a failed one included, so a server that did not start is not spawned again for each id; 0 joins only the listing in flight, as VS Code's agents share a listing. Defaults to 2000.",
+    description: "How long, in milliseconds, a catalogue answers later reads of its store and folder. A lookup missing from cached rows refreshes them once. 0 joins only a listing in flight. Defaults to 30000.",
   },
   listingIdleMs: {
     type: 'integer',
