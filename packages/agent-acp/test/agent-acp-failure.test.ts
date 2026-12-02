@@ -30,22 +30,42 @@ const FIXTURE = fileURLToPath(new URL('./fixtures/acp-server.mjs', import.meta.u
 /** A program name no machine has on its PATH. */
 const MISSING = 'ahpd-no-such-acp-server';
 
+/*
+ * The bound the silence, last-resort and turn-limit cases set, and the clock
+ * every hold, guard and tick in them is a multiple of.
+ *
+ * Each of those cases spawns a `node` child as its server, and that bound also
+ * times the child's handshake: at 150 ms a host at a load of 130 spent longer
+ * than the bound booting node and failed the handshake ("sent nothing for 150
+ * ms during the handshake") before the case reached what it tests. Two seconds
+ * is past a loaded boot; the cases that wait it out run concurrently, so the
+ * file pays for the longest of them rather than for their sum.
+ */
+const BOUND = 2_000;
+
 /** What reached the process unheard while a case ran. */
 const escaped: unknown[] = [];
 const heard = (why: unknown): void => { escaped.push(why); };
 
 const started: Session[] = [];
 
-beforeEach(() => {
-  escaped.length = 0;
+/*
+ * Concurrent cases share `escaped`: what reaches the process cannot be told
+ * apart by case. So it is emptied only around a serial case, and a concurrent
+ * group reads one list from its start to its end - an escape in any of its
+ * cases fails every case of it that checks after, never none.
+ */
+beforeEach(({ task }) => {
+  if (task.concurrent !== true) escaped.length = 0;
   process.on('uncaughtException', heard);
   process.on('unhandledRejection', heard);
 });
 
-afterEach(() => {
+afterEach(({ task }) => {
   for (const session of started.splice(0)) session.close();
   process.off('uncaughtException', heard);
   process.off('unhandledRejection', heard);
+  if (task.concurrent !== true) escaped.length = 0;
 });
 
 /** The subprocess's work finishing, up to a point. */
@@ -766,15 +786,15 @@ process.stdin.on('data', (blob) => {
 });
 `;
 
-it('fails a handshake the server never answers, naming the step', async () => {
+it.concurrent('fails a handshake the server never answers, naming the step', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', 'setInterval(() => {}, 1000);'],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
-    await expect(connection.initialize()).rejects.toThrow('sent nothing for 150 ms during the handshake; nothing ran');
+    await expect(connection.initialize()).rejects.toThrow(`sent nothing for ${BOUND} ms during the handshake; nothing ran`);
   }
   finally {
     await connection.close();
@@ -782,17 +802,17 @@ it('fails a handshake the server never answers, naming the step', async () => {
   expect(escaped).toEqual([]);
 });
 
-it('fails a server that greets and then goes quiet on session/new', async () => {
+it.concurrent('fails a server that greets and then goes quiet on session/new', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', quietServer('')],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
     await expect(connection.newSession({ cwd: '/', mcpServers: [] } as never))
-      .rejects.toThrow('sent nothing for 150 ms during session/new; nothing ran');
+      .rejects.toThrow(`sent nothing for ${BOUND} ms during session/new; nothing ran`);
   }
   finally {
     await connection.close();
@@ -800,37 +820,38 @@ it('fails a server that greets and then goes quiet on session/new', async () => 
   expect(escaped).toEqual([]);
 });
 
-it.each([
+it.concurrent.for([
   { method: 'authenticate', call: (connection: AcpConnection) => connection.authenticate({ methodId: 'fixture' }) },
   { method: 'session/list', call: (connection: AcpConnection) => connection.listSessions({}) },
   { method: 'session/set_mode', call: (connection: AcpConnection) => connection.setSessionMode({ sessionId: 's', modeId: 'fixture' }) },
   { method: 'session/set_config_option', call: (connection: AcpConnection) => connection.setSessionConfigOption({ sessionId: 's', configId: 'model', value: 'fixture' }) },
   { method: 'session/set_model', call: (connection: AcpConnection) => connection.setModel({ sessionId: 's', modelId: 'fixture' }) },
-])('names a silent ACP method $method at the existing opening bound', async ({ method, call }) => {
+])('names a silent ACP method $method at the existing opening bound', { timeout: 3 * BOUND + 15_000 }, async ({ method, call }, { expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', quietServer('')],
     handlers: { update: () => {} },
-    startAnswerMs: 500,
+    startAnswerMs: BOUND,
   });
   let guard: ReturnType<typeof setTimeout> | undefined;
   try {
     await connection.initialize();
+    // The guard is three bounds: an unanswered request is one the bound never ended.
     const outcome = await Promise.race([
       call(connection).then(() => 'received a reply', (reason: unknown) => String(reason)),
-      new Promise<string>((resolve) => { guard = setTimeout(() => { resolve('request remains unanswered'); }, 1_500); }),
+      new Promise<string>((resolve) => { guard = setTimeout(() => { resolve('request remains unanswered'); }, 3 * BOUND); }),
     ]);
-    expect(outcome).toContain(`sent nothing for 500 ms during ${method}`);
+    expect(outcome).toContain(`sent nothing for ${BOUND} ms during ${method}`);
   }
   finally {
     if (guard !== undefined) clearTimeout(guard);
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 4_000);
+});
 
-it('keeps waiting on a server that keeps talking, however long the call takes', async () => {
-  // Twelve updates forty milliseconds apart: past the bound in total, never
+it.concurrent('keeps waiting on a server that keeps talking, however long the call takes', async ({ expect }) => {
+  // Twelve updates a quarter of the bound apart: past the bound in total, never
   // quiet for as long as it. A replay that streams is working, not stuck.
   const connection = connectAcp({
     command: process.execPath,
@@ -842,26 +863,26 @@ it('keeps waiting on a server that keeps talking, however long the call takes', 
           send({ jsonrpc: '2.0', id: message.id, result: { sessionId: 's' } });
           return;
         }
-        setTimeout(tick, 40);
+        setTimeout(tick, ${BOUND / 4});
       };
       tick();`)],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
     const began = Date.now();
     const answer = await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     expect(answer.sessionId).toBe('s');
-    expect(Date.now() - began).toBeGreaterThan(150);
+    expect(Date.now() - began).toBeGreaterThan(BOUND);
   }
   finally {
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 3 * BOUND + 15_000);
 
-it('waits for ever where the record turns the silence bound off', async () => {
+it.concurrent('waits for ever where the record turns the silence bound off', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', quietServer('')],
@@ -916,18 +937,18 @@ process.stdin.on('data', (blob) => {
 });
 `;
 
-it('fails a prompt the server goes quiet on, naming the step', async () => {
+it.concurrent('fails a prompt the server goes quiet on, naming the step', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer('')],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
     await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
-      .rejects.toThrow('sent nothing for 150 ms during session/prompt');
+      .rejects.toThrow(`sent nothing for ${BOUND} ms during session/prompt`);
   }
   finally {
     await connection.close();
@@ -935,7 +956,7 @@ it('fails a prompt the server goes quiet on, naming the step', async () => {
   expect(escaped).toEqual([]);
 }, 15_000);
 
-it('keeps a silent prompt waiting when its silence bound is disabled', async () => {
+it.concurrent('keeps a silent prompt waiting when its silence bound is disabled', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer('')],
@@ -958,7 +979,8 @@ it('keeps a silent prompt waiting when its silence bound is disabled', async () 
   expect(escaped).toEqual([]);
 }, 15_000);
 
-it('ends a continuously streaming prompt at its total limit with silence disabled', async () => {
+it.concurrent('ends a continuously streaming prompt at its total limit with silence disabled', async ({ expect }) => {
+  // Sixteen updates 0.16 of the limit apart: never quiet, and well past the limit in all.
   let updates = 0;
   const connection = connectAcp({
     command: process.execPath,
@@ -970,18 +992,18 @@ it('ends a continuously streaming prompt at its total limit with silence disable
           send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
           return;
         }
-        setTimeout(tick, 40);
+        setTimeout(tick, ${(BOUND * 4) / 25});
       };
       tick();`)],
     handlers: { update: () => { updates += 1; } },
     startAnswerMs: 0,
-    turnLimitMs: 250,
+    turnLimitMs: BOUND,
   });
   try {
     await connection.initialize();
     await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
-      .rejects.toThrow('past its limit of 250 ms');
+      .rejects.toThrow(`past its limit of ${BOUND} ms`);
     expect(updates).toBeGreaterThan(1);
     expect(updates).toBeLessThan(16);
   }
@@ -991,15 +1013,15 @@ it('ends a continuously streaming prompt at its total limit with silence disable
   expect(escaped).toEqual([]);
 });
 
-it('gives a prompt that has begun to answer ten times the bound before it ends it', async () => {
+it.concurrent('gives a prompt that has begun to answer ten times the bound before it ends it', async ({ expect }) => {
   // One chunk, then quiet for three times the opening bound: a model thinking, not a dead turn.
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(`
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } } } });
-      setTimeout(() => { send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } }); }, 450);`)],
+      setTimeout(() => { send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } }); }, ${3 * BOUND});`)],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
@@ -1011,31 +1033,32 @@ it('gives a prompt that has begun to answer ten times the bound before it ends i
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 3 * BOUND + 15_000);
 
-it('ends a prompt that went quiet for ten times the bound after it began', async () => {
+it.concurrent('ends a prompt that went quiet for ten times the bound after it began', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(`
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } } } });`)],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
     await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     const began = Date.now();
     await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
-      .rejects.toThrow('sent nothing for 1500 ms during session/prompt; the turn is ended');
-    expect(Date.now() - began).toBeGreaterThanOrEqual(1450);
+      .rejects.toThrow(`sent nothing for ${10 * BOUND} ms during session/prompt; the turn is ended`);
+    expect(Date.now() - began).toBeGreaterThanOrEqual(10 * BOUND - 50);
   }
   finally {
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 10 * BOUND + 15_000);
 
-it('keeps a prompt whose server keeps streaming, however long the turn takes', async () => {
+it.concurrent('keeps a prompt whose server keeps streaming, however long the turn takes', async ({ expect }) => {
+  // Twelve updates a quarter of the bound apart: past the bound in total, never quiet for as long as it.
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(`
@@ -1046,11 +1069,11 @@ it('keeps a prompt whose server keeps streaming, however long the turn takes', a
           send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
           return;
         }
-        setTimeout(tick, 40);
+        setTimeout(tick, ${BOUND / 4});
       };
       tick();`)],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
@@ -1058,16 +1081,16 @@ it('keeps a prompt whose server keeps streaming, however long the turn takes', a
     const began = Date.now();
     const answer = await connection.prompt('s', [{ type: 'text', text: 'hello' }]);
     expect(answer.stopReason).toBe('end_turn');
-    expect(Date.now() - began).toBeGreaterThan(150);
+    expect(Date.now() - began).toBeGreaterThan(BOUND);
   }
   finally {
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 3 * BOUND + 15_000);
 
-it('does not count the time a tool the server is running takes', async () => {
-  // A build of the server's own, quiet for longer than the bound, then over.
+it.concurrent('does not count the time a tool the server is running takes', async ({ expect }) => {
+  // A build of the server's own, quiet for three times the bound, then over.
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(`
@@ -1075,9 +1098,9 @@ it('does not count the time a tool the server is running takes', async () => {
       setTimeout(() => {
         send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'completed' } } });
         send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
-      }, 450);`)],
+      }, ${3 * BOUND});`)],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
@@ -1089,33 +1112,33 @@ it('does not count the time a tool the server is running takes', async () => {
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 3 * BOUND + 15_000);
 
-it('fails a prompt that goes quiet once its tool is over', async () => {
+it.concurrent('fails a prompt that goes quiet once its tool is over', async ({ expect }) => {
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(`
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'b', title: 'build', status: 'in_progress' } } });
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'completed' } } });`)],
     handlers: { update: () => {} },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
     await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     // It had begun to answer, so it is held to the longer bound.
     await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
-      .rejects.toThrow('sent nothing for 1500 ms during session/prompt');
+      .rejects.toThrow(`sent nothing for ${10 * BOUND} ms during session/prompt`);
   }
   finally {
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 10 * BOUND + 15_000);
 
-it('does not count the time a prompt waits on this client', async () => {
+it.concurrent('does not count the time a prompt waits on this client', async ({ expect }) => {
   // The server asks a permission and says nothing until it has the answer,
-  // which a person takes longer than the bound to give.
+  // which a person takes three times the bound to give.
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(
@@ -1124,9 +1147,9 @@ it('does not count the time a prompt waits on this client', async () => {
     )],
     handlers: {
       update: () => {},
-      permission: () => new Promise((resolve) => { setTimeout(() => resolve({ optionId: 'ok' }), 450); }),
+      permission: () => new Promise((resolve) => { setTimeout(() => resolve({ optionId: 'ok' }), 3 * BOUND); }),
     },
-    startAnswerMs: 150,
+    startAnswerMs: BOUND,
   });
   try {
     await connection.initialize();
@@ -1138,7 +1161,7 @@ it('does not count the time a prompt waits on this client', async () => {
     await connection.close();
   }
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 3 * BOUND + 15_000);
 
 /*
  * #38919: the last-resort bound.
@@ -1150,7 +1173,7 @@ it('does not count the time a prompt waits on this client', async () => {
  * progress - a chunk, an update, or a request this client owes settling - restarts it.
  */
 
-it('ends a turn whose only open thing is a tool call no clock is timing', async () => {
+it.concurrent('ends a turn whose only open thing is a tool call no clock is timing', async ({ expect }) => {
   // The call is open, so the turn bound is disarmed; its own 900 s clock is what a last resort backs up.
   const connection = connectAcp({
     command: process.execPath,
@@ -1158,13 +1181,13 @@ it('ends a turn whose only open thing is a tool call no clock is timing', async 
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'tool_call', toolCallId: 'b', title: 'build', status: 'in_progress' } } });`)],
     handlers: { update: () => {} },
     startAnswerMs: 5_000,
-    lastResortMs: 200,
+    lastResortMs: BOUND,
   });
   try {
     await connection.initialize();
     await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
-      .rejects.toThrow(/the turn made no progress for 200 ms during session\/prompt - still open: "build" for \d+ ms; so the turn is ended/);
+      .rejects.toThrow(new RegExp(`the turn made no progress for ${BOUND} ms during session/prompt - still open: "build" for \\d+ ms; so the turn is ended`));
   }
   finally {
     await connection.close();
@@ -1172,7 +1195,7 @@ it('ends a turn whose only open thing is a tool call no clock is timing', async 
   expect(escaped).toEqual([]);
 }, 15_000);
 
-it('ends a turn whose only open thing is a request this client never answered', async () => {
+it.concurrent('ends a turn whose only open thing is a request this client never answered', async ({ expect }) => {
   // A permission nobody decides: this client owes the server, so no clock of the server's own runs.
   let answered!: () => void;
   const decided = new Promise<{ optionId: string }>((resolve) => {
@@ -1185,13 +1208,13 @@ it('ends a turn whose only open thing is a request this client never answered', 
     )],
     handlers: { update: () => {}, permission: () => decided },
     startAnswerMs: 5_000,
-    lastResortMs: 200,
+    lastResortMs: BOUND,
   });
   try {
     await connection.initialize();
     await connection.newSession({ cwd: '/', mcpServers: [] } as never);
     await expect(connection.prompt('s', [{ type: 'text', text: 'hello' }]))
-      .rejects.toThrow(/the turn made no progress for 200 ms during session\/prompt - still open: session\/request_permission; so the turn is ended/);
+      .rejects.toThrow(`the turn made no progress for ${BOUND} ms during session/prompt - still open: session/request_permission; so the turn is ended`);
   }
   finally {
     await connection.close();
@@ -1200,7 +1223,7 @@ it('ends a turn whose only open thing is a request this client never answered', 
   expect(escaped).toEqual([]);
 }, 15_000);
 
-it('names every open thing when the last-resort bound ends a turn', async () => {
+it.concurrent('names every open thing when the last-resort bound ends a turn', async ({ expect }) => {
   const logged: string[] = [];
   const connection = connectAcp({
     command: process.execPath,
@@ -1210,7 +1233,7 @@ it('names every open thing when the last-resort bound ends a turn', async () => 
     handlers: { update: () => {}, permission: () => new Promise(() => {}) },
     log: (line) => { logged.push(line); },
     startAnswerMs: 5_000,
-    lastResortMs: 200,
+    lastResortMs: BOUND,
   });
   try {
     await connection.initialize();
@@ -1223,7 +1246,7 @@ it('names every open thing when the last-resort bound ends a turn', async () => 
     expect(said).toHaveLength(2);
     expect(said[0]).toContain('still open: "build" for');
     expect(said[0]).not.toContain('session/request_permission');
-    expect(said[1]).toMatch(/"build" for \d+ ms, session\/request_permission; the turn ends after 200 ms without progress/);
+    expect(said[1]).toMatch(new RegExp(`"build" for \\d+ ms, session/request_permission; the turn ends after ${BOUND} ms without progress`));
   }
   finally {
     await connection.close();
@@ -1231,21 +1254,21 @@ it('names every open thing when the last-resort bound ends a turn', async () => 
   expect(escaped).toEqual([]);
 }, 15_000);
 
-it('restarts the last-resort bound when a permission is decided at the last minute', async () => {
+it.concurrent('restarts the last-resort bound when a permission is decided at the last minute', async ({ expect }) => {
   // Decided two thirds of the way through the bound, then the server thinks for most of another one: without the
   // answer counting as progress the clock armed at the permission request would end this turn.
   const connection = connectAcp({
     command: process.execPath,
     args: ['-e', promptServer(
       `send({ jsonrpc: '2.0', id: 900, method: 'session/request_permission', params: { sessionId: 's', toolCall: { toolCallId: 't', title: 'edit' }, options: [{ optionId: 'ok', name: 'Allow', kind: 'allow_once' }] } });`,
-      `if (message.id === 900) setTimeout(() => { send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } }); }, 350);`,
+      `if (message.id === 900) setTimeout(() => { send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } }); }, ${Math.round((BOUND * 7) / 12)});`,
     )],
     handlers: {
       update: () => {},
-      permission: () => new Promise((resolve) => { setTimeout(() => resolve({ optionId: 'ok' }), 400); }),
+      permission: () => new Promise((resolve) => { setTimeout(() => resolve({ optionId: 'ok' }), Math.round((BOUND * 2) / 3)); }),
     },
     startAnswerMs: 5_000,
-    lastResortMs: 600,
+    lastResortMs: BOUND,
   });
   try {
     await connection.initialize();
@@ -1278,7 +1301,7 @@ const askedBack = `
         send({ jsonrpc: '2.0', id: prompt.id, result: { stopReason: 'end_turn' } });
       }`;
 
-it('answers an unanswered request with a typed error at its own bound, and the turn goes on', async () => {
+it.concurrent('answers an unanswered request with a typed error at its own bound, and the turn goes on', async ({ expect }) => {
   const said: string[] = [];
   const logged: string[] = [];
   const connection = connectAcp({
@@ -1292,9 +1315,10 @@ it('answers an unanswered request with a typed error at its own bound, and the t
       permission: () => new Promise(() => {}),
     },
     log: (line) => { logged.push(line); },
-    startAnswerMs: 500,
+    // The request's own bound is four times the idle bound, so the idle bound passes first and is said.
+    startAnswerMs: BOUND,
     lastResortMs: 30_000,
-    toolRequestBoundMs: 2_000,
+    toolRequestBoundMs: 4 * BOUND,
   });
   try {
     await connection.initialize();
@@ -1315,9 +1339,9 @@ it('answers an unanswered request with a typed error at its own bound, and the t
   // And no clock ended the turn: the only line naming the outer last resort says what it would do, not that it did.
   expect(logged.filter((line) => /so the turn is ended/.test(line))).toEqual([]);
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 4 * BOUND + 15_000);
 
-it('clears a request answered inside its bound, and says nothing about it', async () => {
+it.concurrent('clears a request answered inside its bound, and says nothing about it', async ({ expect }) => {
   const logged: string[] = [];
   const connection = connectAcp({
     command: process.execPath,
@@ -1346,7 +1370,7 @@ it('clears a request answered inside its bound, and says nothing about it', asyn
   expect(escaped).toEqual([]);
 }, 15_000);
 
-it('uses the per-method bound where the record names one', async () => {
+it.concurrent('uses the per-method bound where the record names one', async ({ expect }) => {
   const said: string[] = [];
   const connection = connectAcp({
     command: process.execPath,
@@ -1360,8 +1384,8 @@ it('uses the per-method bound where the record names one', async () => {
     },
     startAnswerMs: 5_000,
     lastResortMs: 30_000,
-    toolRequestBoundMs: 10_000,
-    toolRequestBounds: { 'session/request_permission': 100 },
+    toolRequestBoundMs: 10 * BOUND,
+    toolRequestBounds: { 'session/request_permission': BOUND },
   });
   const began = Date.now();
   try {
@@ -1373,11 +1397,11 @@ it('uses the per-method bound where the record names one', async () => {
   finally {
     await connection.close();
   }
-  // Well inside the ten seconds the default would have taken: this method's own bound decided it.
-  expect(Date.now() - began).toBeLessThan(3_000);
+  // Well inside the ten bounds the default would have taken: this method's own bound decided it.
+  expect(Date.now() - began).toBeLessThan(5 * BOUND);
   expect(said[0]).toMatch(/^wire:tool request session\/request_permission got no reply in \d+ ms$/);
   expect(escaped).toEqual([]);
-}, 15_000);
+}, 10 * BOUND + 15_000);
 
 // A Node server cannot close its stdout on Windows while it keeps running:
 // libuv's stdout holds a copy of the pipe handle, and fs.closeSync(1) skips

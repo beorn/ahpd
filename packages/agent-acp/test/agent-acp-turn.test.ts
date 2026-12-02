@@ -31,6 +31,17 @@ import type { Peer } from '../../sdk/src/types/rpc.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-server.mjs', import.meta.url));
 
+/*
+ * The silence and call bounds the bound cases at the end of this file set.
+ *
+ * The opening bound also times the handshake of the `node` child each case
+ * starts as its server: at 300 ms a host at a load of 130 spent longer than
+ * the bound booting node and failed the handshake before the case reached
+ * what it tests. Two seconds is past a loaded boot; those cases run
+ * concurrently, so the file pays for the longest of them, not their sum.
+ */
+const BOUND = 2_000;
+
 function peer(): Peer & { notes: { method: string; params: unknown }[] } {
   const notes: { method: string; params: unknown }[] = [];
   return {
@@ -85,7 +96,7 @@ const text = async (source: ChangesetSource, uri: string): Promise<string | unde
   (await source.read?.(uri))?.data;
 
 /** A connected client with one ACP session, watching both its channels. */
-async function talking(options: { changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; log?: (line: string) => void; countStarts?: boolean } = {}) {
+async function talking(options: { changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-'));
   /*
    * #38705: a server that answers the first handshake and never a second.
@@ -95,15 +106,16 @@ async function talking(options: { changes?: ChangesetSource; tools?: HostTool[];
    * never begin, and nothing in the protocol ends such a turn. A file-keyed
    * wrapper is how a test reaches that window without a timer - the first start
    * execs the fixture, and once `armed` exists every start says nothing and
-   * stays alive for two seconds, which is the shape the live seats were stuck
-   * behind: a server the host is waiting on and will never hear from.
+   * stays alive for three bounds - past the silence it is there to show - which
+   * is the shape the live seats were stuck behind: a server the host is waiting
+   * on and will never hear from.
    */
   const armed = join(path, 'armed');
   const wrapper = join(path, 'server.sh');
   /** One line per server start, for a test that has to see a second one. */
   const starts = join(path, 'starts');
   if (options.silentAfterStart === true) {
-    writeFileSync(wrapper, `#!/bin/sh\necho start >> "${starts}"\nif [ -f "${armed}" ]; then exec sleep 2; fi\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`, { mode: 0o755 });
+    writeFileSync(wrapper, `#!/bin/sh\necho start >> "${starts}"\nif [ -f "${armed}" ]; then exec sleep ${(3 * BOUND) / 1000}; fi\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`, { mode: 0o755 });
   }
   if (options.countStarts === true) {
     writeFileSync(wrapper, `#!/bin/sh\necho start >> "${starts}"\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`, { mode: 0o755 });
@@ -163,7 +175,13 @@ async function talking(options: { changes?: ChangesetSource; tools?: HostTool[];
     snapshot: { state: { defaultChat: string } };
   }).snapshot.state.defaultChat;
   await client.handle({ method: 'subscribe', params: { channel: chatUri } });
-  opened.push({ client, uri });
+  /*
+   * A concurrent case hands its own test's `onTestFinished`: the `afterEach`
+   * below empties `opened` whole, which would dispose the sessions of every
+   * case running beside it.
+   */
+  if (options.finished === undefined) opened.push({ client, uri });
+  else options.finished(async () => { await client.handle({ method: 'disposeSession', params: { channel: uri } }); });
   return { host, client, peer: p, uri, chatUri, path, starts };
 }
 
@@ -792,6 +810,15 @@ it('ends a stopped turn here when the server never answers the prompt it stopped
   // the stop did, so the case measures the unanswered prompt rather than a
   // turn ended before it was sent.
   await until(() => types(p, chatUri).includes('chat/delta'));
+  /*
+   * Every start is counted, and the host's own first catalogue pass - started
+   * on a timer as the host is made - spawns servers too: one to list, one to
+   * find this session. On a loaded host the second landed after the count
+   * below and was read as the stop's new server (4, not 3). A client's
+   * `listSessions` joins that pass while it is out and answers once it has
+   * spawned all it will, so the count is taken after it, not after a guess.
+   */
+  await client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } });
   const spawns = (): number => readFileSync(starts, 'utf8').trim().split('\n').length;
   const spawnsBefore = spawns();
 
@@ -1303,13 +1330,14 @@ it('shows a turn as running once its prompt began', async () => {
   expect((await chatNow(client, chatUri)).activeTurn?.id).toBe('t-held');
 });
 
-it('ends a turn whose re-opened server never answers, rather than showing it as running', async () => {
+it.concurrent('ends a turn whose re-opened server never answers, rather than showing it as running', async ({ expect, onTestFinished }) => {
   /*
-   * The bound the turn waits on, three hundred milliseconds: longer than a
-   * fixture's own boot, and the only way to watch a failure a person would
-   * otherwise wait an hour for. Nothing else in the case depends on its length.
+   * The bound the turn waits on, `BOUND`: longer than a fixture's own boot on
+   * a loaded host, and the only way to watch a failure a person would
+   * otherwise wait an hour for. Nothing else in the case depends on its length
+   * but the silent server's life, which outlasts it.
    */
-  const { client, peer: p, chatUri, path } = await talking({ silentAfterStart: true, startAnswerMs: 300 });
+  const { client, peer: p, chatUri, path } = await talking({ silentAfterStart: true, startAnswerMs: BOUND, finished: onTestFinished });
   // The child dies mid-turn, as the live seat's did; that turn ends as its own failure.
   begin(client, chatUri, 't-die', 'die');
   const over = (): boolean => types(p, chatUri)
@@ -1326,57 +1354,57 @@ it('ends a turn whose re-opened server never answers, rather than showing it as 
   const failed = (): Bag | undefined => actions(p, chatUri)
     .map((one) => one.action)
     .find((action) => action.type === 'chat/error' && action.turnId === 't-hang');
-  await until(() => failed() !== undefined);
+  await until(() => failed() !== undefined, BOUND + WAIT_MS);
   // The re-open really happened - more than the one start the session was made with - and the turn it
   // was for ended by its own name rather than being left running. The count is not pinned: a server
   // that never answers is retried, and how many attempts fit in the window is the host's business.
   expect(readFileSync(join(path, 'starts'), 'utf8').trim().split('\n').length).toBeGreaterThan(1);
   const message = String(((failed()?.part as Bag | undefined)?.error as Bag | undefined)?.message ?? '');
-  expect(message).toContain('sent nothing for 300 ms during the handshake');
+  expect(message).toContain(`sent nothing for ${BOUND} ms during the handshake`);
   expect(message).toContain('nothing ran');
   // And a reader is not told a turn runs that nothing will finish.
   expect((await chatNow(client, chatUri)).activeTurn).toBeUndefined();
   // Disarmed before the session is disposed, so the connections the teardown
   // opens are answered by the fixture rather than waiting out the silence.
   unlinkSync(join(path, 'armed'));
-}, 15_000);
+}, BOUND + 20_000);
 
 /*
  * #38786, the trial host's shape: a server that is alive, took the prompt and never says another word on it.
  * Before the bound the turn stayed active forever, every wake handed behind it waited with it, and the stop that
- * would clear it was refused TurnInProgress. Three hundred milliseconds stand for the sixty seconds a live host
- * waits; nothing else in either case depends on the length.
+ * would clear it was refused TurnInProgress. `BOUND` stands for the sixty seconds a live host waits; nothing else in
+ * either case depends on the length.
  */
 const chatSaid = (p: ReturnType<typeof peer>, chatUri: string): string =>
   JSON.stringify(actions(p, chatUri).map((one) => [one.action.type, one.action.turnId]));
 
-it('ends a turn whose live server goes quiet on its prompt by name, and leaves nothing running (#38786)', async () => {
-  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 300 });
+it.concurrent('ends a turn whose live server goes quiet on its prompt by name, and leaves nothing running (#38786)', async ({ expect, onTestFinished }) => {
+  const { client, peer: p, chatUri } = await talking({ startAnswerMs: BOUND, finished: onTestFinished });
   begin(client, chatUri, 't-mute', 'mute');
   const failed = (): Bag | undefined => actions(p, chatUri)
     .map((one) => one.action)
     .find((action) => action.type === 'chat/error' && action.turnId === 't-mute');
-  await until(() => failed() !== undefined)
+  await until(() => failed() !== undefined, BOUND + WAIT_MS)
     .catch((why) => { throw new Error(`${String(why)}; chat said ${chatSaid(p, chatUri)}`); });
   // A terminal event naming the step and the bound, never a turn left silently open.
   const message = String(((failed()?.part as Bag | undefined)?.error as Bag | undefined)?.message ?? '');
-  expect(message).toContain('sent nothing for 300 ms during session/prompt');
+  expect(message).toContain(`sent nothing for ${BOUND} ms during session/prompt`);
   expect(message).toContain('the turn is ended');
   // Nothing is left running that would refuse a stop as TurnInProgress.
   expect((await chatNow(client, chatUri)).activeTurn).toBeUndefined();
-}, 15_000);
+}, BOUND + 20_000);
 
-it('runs a turn handed behind a turn whose live server went quiet, without a restart (#38786)', async () => {
-  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 300 });
+it.concurrent('runs a turn handed behind a turn whose live server went quiet, without a restart (#38786)', async ({ expect, onTestFinished }) => {
+  const { client, peer: p, chatUri } = await talking({ startAnswerMs: BOUND, finished: onTestFinished });
   begin(client, chatUri, 't-mute', 'mute');
   await until(async () => (await chatNow(client, chatUri)).activeTurn?.id === 't-mute');
   // A wake handed while the quiet turn is in front takes its place, and its prompt waits on the server only as
   // long as the bound: then it is prompted and runs to its end.
   begin(client, chatUri, 't-next', 'hello');
-  await until(() => actions(p, chatUri).some((one) => one.action.type === 'chat/turnComplete' && one.action.turnId === 't-next'))
+  await until(() => actions(p, chatUri).some((one) => one.action.type === 'chat/turnComplete' && one.action.turnId === 't-next'), BOUND + WAIT_MS)
     .catch((why) => { throw new Error(`${String(why)}; chat said ${chatSaid(p, chatUri)}`); });
   expect((await chatNow(client, chatUri)).activeTurn).toBeUndefined();
-}, 15_000);
+}, BOUND + 20_000);
 
 
 /*
@@ -1398,34 +1426,34 @@ const errorFor = (p: ReturnType<typeof peer>, chatUri: string, turnId: string): 
 const errored = (p: ReturnType<typeof peer>, chatUri: string, turnId: string): boolean => actions(p, chatUri)
   .some((one) => one.action.type === 'chat/error' && one.action.turnId === turnId);
 
-it('ends a turn whose open call is quiet past the call bound, naming the call, its age and the bound', async () => {
+it.concurrent('ends a turn whose open call is quiet past the call bound, naming the call, its age and the bound', async ({ expect, onTestFinished }) => {
   // The turn's own bound is far away, so only the call's clock can end this.
-  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 5_000, toolCallSilenceMs: 200 });
+  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 5 * BOUND, toolCallSilenceMs: BOUND, finished: onTestFinished });
   // The fixture opens the call and then works in silence, the shape a build takes.
   begin(client, chatUri, 't-quiet', 'quietcall');
-  await until(() => errored(p, chatUri, 't-quiet'));
+  await until(() => errored(p, chatUri, 't-quiet'), BOUND + WAIT_MS);
   const message = errorFor(p, chatUri, 't-quiet');
   expect(message).toContain('"Build the thing"');
   expect(message).toContain('has been open');
   expect(message).toContain('silent for');
-  expect(message).toContain('past its 200 ms bound');
+  expect(message).toContain(`past its ${BOUND} ms bound`);
   expect(message).toContain('so the turn is ended');
   // A reader is not left told a turn runs that nothing will finish.
   expect((await chatNow(client, chatUri)).activeTurn).toBeUndefined();
-}, 15_000);
+}, BOUND + 20_000);
 
-it('leaves an open call alone while it keeps saying it is working', async () => {
+it.concurrent('leaves an open call alone while it keeps saying it is working', async ({ expect, onTestFinished }) => {
   // Three of the call's own bounds pass, each restarted by a progress update.
-  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 5_000, toolCallSilenceMs: 300 });
+  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 5 * BOUND, toolCallSilenceMs: BOUND, finished: onTestFinished });
   begin(client, chatUri, 't-beat', 'quietcallbeat');
-  await new Promise((r) => { setTimeout(r, 900); });
+  await new Promise((r) => { setTimeout(r, 3 * BOUND); });
   // A call streaming progress is working, which is the pause this bound must respect.
   expect(types(p, chatUri)).not.toContain('chat/error');
   expect((await chatNow(client, chatUri)).activeTurn?.id).toBe('t-beat');
-}, 15_000);
+}, 3 * BOUND + 20_000);
 
-it('lets a call that finishes inside its bound end the turn as a complete turn', async () => {
-  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 5_000, toolCallSilenceMs: 2_000 });
+it.concurrent('lets a call that finishes inside its bound end the turn as a complete turn', async ({ expect, onTestFinished }) => {
+  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 5 * BOUND, toolCallSilenceMs: BOUND, finished: onTestFinished });
   begin(client, chatUri, 't-done', 'quietcallfinish');
   await until(() => ended(p, chatUri));
   expect(types(p, chatUri)).toContain('chat/turnComplete');
@@ -1433,11 +1461,12 @@ it('lets a call that finishes inside its bound end the turn as a complete turn',
   expect(prose(p, chatUri)).toContain('built it');
 }, 15_000);
 
-it('keeps the turn\'s own bound for a turn with no open call, even when a call bound is set', async () => {
+it.concurrent('keeps the turn\'s own bound for a turn with no open call, even when a call bound is set', async ({ expect, onTestFinished }) => {
   // `wait` says nothing after the handshake, so no call is open and only the turn's clock can run. A prompt that
-  // has spoken is given ten times its bound (#38786), which is why this one is 3000 ms and not 300.
-  const { client, peer: p, chatUri } = await talking({ startAnswerMs: 300, toolCallSilenceMs: 150 });
+  // has spoken is given ten times its bound (#38786), which is why this one is ten bounds and not one. The call
+  // bound is one: were it to time this turn, the turn would end nine bounds sooner, by the call bound's words.
+  const { client, peer: p, chatUri } = await talking({ startAnswerMs: BOUND, toolCallSilenceMs: BOUND, finished: onTestFinished });
   begin(client, chatUri, 't-none', 'wait');
-  await until(() => errored(p, chatUri, 't-none'));
-  expect(errorFor(p, chatUri, 't-none')).toContain('sent nothing for 3000 ms');
-}, 15_000);
+  await until(() => errored(p, chatUri, 't-none'), 10 * BOUND + WAIT_MS);
+  expect(errorFor(p, chatUri, 't-none')).toContain(`sent nothing for ${10 * BOUND} ms`);
+}, 10 * BOUND + 20_000);
