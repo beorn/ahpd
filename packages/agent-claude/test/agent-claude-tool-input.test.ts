@@ -961,6 +961,17 @@ it('closes a question the SDK cancels', async () => {
   expect(entriesOf(sent, 'session/inputNeededRemoved', 'toolu_ask_cancelled')).toHaveLength(1);
 });
 
+it('refuses a question the SDK raises after the turn is stopped', async () => {
+  const { session, sent } = await live([]);
+  expect((session.chatState() as Bag).activeTurn).toMatchObject({ id: 't1' });
+  await session.abort();
+  const decision = await sdk.canUseTool?.('AskUserQuestion', asked, { toolUseID: 'toolu_late_question' });
+
+  expect(decision).toMatchObject({ behavior: 'deny' });
+  expect(sent.filter((action) => action.type === 'chat/inputRequested')).toEqual([]);
+  expect(entriesOf(sent, 'session/inputNeededSet', 'toolu_late_question')).toEqual([]);
+});
+
 it('takes no entry down for a confirmation, which the host takes down by the chat\'s state, nor at an abort after it', async () => {
   const { sent, session, abort } = await abortable('Bash', { command: 'ls' }, 'toolu_both');
   session.confirm('toolu_both', true);

@@ -199,11 +199,13 @@ it('raises a call\'s confirmation under VS Code\'s id, and takes it down with it
 });
 
 it('raises a question under VS Code\'s id, and takes it down once the question has its response', async () => {
-  const { start, entries } = await opened();
-  start.emit('chat', { type: 'chat/inputRequested', request: { id: 'q1', message: 'Which one?' } });
+  const { start, entries, said } = await opened();
+  const request = { id: 'q1', message: 'Which one?' };
+  start.emit('chat', { type: 'chat/inputRequested', request });
   await settle();
+  expect(said().filter((one) => one.type === 'chat/inputRequested')).toEqual([{ type: 'chat/inputRequested', request }]);
   expect(await entries()).toEqual([
-    { id: `chatInput:${start.chatUri}:q1`, kind: 'chatInput', chat: start.chatUri, request: { id: 'q1', message: 'Which one?' } },
+    { id: `chatInput:${start.chatUri}:q1`, kind: 'chatInput', chat: start.chatUri, request },
   ]);
 
   start.emit('chat', { type: 'chat/inputCompleted', requestId: 'q1', response: 'cancel' });
