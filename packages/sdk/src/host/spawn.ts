@@ -1,3 +1,5 @@
+import { actorOf } from '../access/actor.js';
+import { reachOfCaller } from '../access/users.js';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { chatReducer } from '@microsoft/agent-host-protocol';
@@ -26,7 +28,7 @@ import { CLOSING, withSenderOn } from './common.js';
 import { commandTurnKey, sessionFlag, startsRead } from './chatactions.js';
 import {
   alwaysAsks, asksForTool, confirmationOptions, getAutoApproval as autoApprovalOf, isDeniedByPermissions, isForbiddenSnapshotWrite, managedDecision,
-  permissionRulesOf,
+  involvedPaths, permissionRulesOf,
 } from './permissions.js';
 import { permissionRuleProblem } from '../access/permissionrules.js';
 import { mcpServerOf } from './permissions.js';
@@ -743,7 +745,19 @@ export function createSpawn(ctx: HostContext): Spawn {
       ctx.boundTools(session, chat, serving?.provider).filter((one) => one.owner === undefined).map((one) => one.definition.name),
       contributor, ctx.stateOf(session)?.customizations);
     const managedSays = checked ? managedDecision(managedSettings, approval, subCommands) : undefined;
-    const managed = signal.managedApprovalRequired === true || managedSays === 'ask' || !eligible;
+    /*
+     * An access rule that says ask outranks every Allow All (#39713, @cto
+     * 3437ad3c): a path the session owner's rules mark `ask:` is a question for
+     * a person, so it is answered here as a managed ask - Allow Once and Skip,
+     * with no grant kept - rather than left to `autoApprovalOf`, which a
+     * global or session Allow All would otherwise answer. Asks a person wrote
+     * themselves in their own `permissions` keep today's behaviour.
+     */
+    const ownerOfTurn = kept.owner(idOf(session));
+    const ownerPrincipal = ownerOfTurn === undefined ? undefined : ctx.principalFor(ownerOfTurn);
+    const policyAsks = ownerPrincipal?.asksAbout !== undefined
+      && involvedPaths(approval.request).some((one) => ownerPrincipal.asksAbout?.(one) === true);
+    const managed = policyAsks || signal.managedApprovalRequired === true || managedSays === 'ask' || !eligible;
     if (managedSays === 'deny' || isForbiddenSnapshotWrite(approval) || isDeniedByPermissions(approval, subCommands)) {
       queueMicrotask(() => { backend()?.confirm(toolCallId, false, undefined, 'host_policy'); });
       return undefined;
@@ -1416,6 +1430,18 @@ export function createSpawn(ctx: HostContext): Spawn {
         ask?.runClient,
         ask?.toolsChanged,
         ask?.mayRun,
+        // The caller's own file rules, read afresh at each call: a tool that
+        // declares a path is held to them exactly as a `file:get` request is
+        // (#39713 slice 2), and the lines that hold them name whose call it was.
+        () => {
+          const who = ctx.principalFor(kept.owner(idOf(uri)));
+          const id = who?.id ?? 'unknown';
+          return {
+            who: id,
+            actor: actorOf(id, who === undefined ? {} : { principal: who }),
+            reach: reachOfCaller(who, ctx.options.users !== undefined),
+          };
+        },
       );
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];

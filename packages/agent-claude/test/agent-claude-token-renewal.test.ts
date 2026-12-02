@@ -66,6 +66,7 @@ const settle = async (): Promise<void> => { await new Promise((resolve) => { set
 
 // A port nothing answers on, so the sign-in's metadata is the bare resource.
 const URL = 'http://127.0.0.1:1/mcp';
+const SERVER = 'claude-internal:/mcp/docs#mcp=docs';
 const header = (servers: Record<string, Bag> | undefined): unknown => (servers?.['docs']?.headers as Bag | undefined)?.['Authorization'];
 
 async function signedIn() {
@@ -84,7 +85,7 @@ async function signedIn() {
   await settle();
   // The CLI says the server needs signing in, as a 401 makes it.
   sdk.mcp = [{ name: 'docs', status: 'needs-auth', config: { type: 'http', url: URL } }];
-  await session.startMcpServer?.('claude-internal:/mcp/docs#mcp=docs');
+  await session.startMcpServer?.(SERVER);
   await settle();
   // Only the reconnects a token makes are counted below.
   sdk.reconnected = [];
@@ -101,8 +102,8 @@ it('applies a first token to the server that asked, then a renewal on arrival', 
   // Signed in, the server waits for nothing.
   expect(session.awaiting?.()).toEqual([]);
 
-  // The renewal, while the server still runs on the first token.
-  expect(await session.authenticated?.(URL, 'second')).toBe(true);
+  // Renew that server's token while it still runs on the first one.
+  expect(await session.authenticated?.(URL, 'second', SERVER)).toBe(true);
   expect(header(sdk.declared.at(-1))).toBe('Bearer second');
   expect(sdk.reconnected).toEqual(['docs', 'docs']);
   await session.close();

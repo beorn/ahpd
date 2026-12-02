@@ -9,7 +9,7 @@
  * an MCP client sends.
  */
 
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -260,5 +260,53 @@ describe('/mcp asks who is calling before it reads the call', () => {
     const answered = await ask(door(), 'tools/list', undefined, fay);
     expect(answered.status).toBe(403);
     expect((answered.said.error as { message: string }).message).toContain('mcp:call');
+  });
+});
+
+/*
+ * #39713's audit half reaches this door: an allow and a refusal each write one
+ * line, the same shape a session tool's decision writes, so a person's call is
+ * in the one audit a session's is. Before this, `/mcp` passed no `onDecision`
+ * and a bounded caller's refusal here was written nowhere.
+ */
+describe('a tool decision is written down at this door', () => {
+  it('writes the refusal outside a bounded caller\'s folder, and the allow inside it', async () => {
+    const permitted = join(home, 'permitted');
+    mkdirSync(permitted);
+    writeFileSync(join(permitted, 'note.txt'), 'inside');
+    writeFileSync(join(home, 'secret.txt'), 'outside');
+    writeFileSync(join(home, 'users.json'), JSON.stringify({
+      roles: { bounded: ['mcp:call', 'session:read', 'session:write', 'file:get', `folder:${permitted}`] },
+      users: [{ id: 'bo', roles: ['bounded'] }],
+    }));
+    const directory = fileUsers({ path: join(home, 'users.json') });
+    const bo = await directory.mint('bo');
+    const bounded = createHost({
+      path: home,
+      agents: [{ ...echo({ path: home, pace: 0 }), provider: 'base' }],
+      users: directory,
+      tools: hostTools(),
+    });
+    const written: string[] = [];
+    const handler = mcpHandler({
+      setting: 'all',
+      caller: { token: ROOT_TOKEN, users: directory },
+      tools: (caller) => bounded.sessionlessTools(caller),
+      otherwise: async () => new Response('not /mcp', { status: 418 }),
+      version: '9.9.9',
+      onDecision: (line) => { written.push(line); },
+    });
+
+    // `create_session` is the sessionless tool that names a place a call can
+    // reach: an independent session's workspace.
+    const asking = { relationship: 'independent', prompt: 'x', title: 'y' };
+    await call(handler, 'create_session', { ...asking, workspace: join(home, 'elsewhere') }, bo);
+    await call(handler, 'create_session', { ...asking, workspace: permitted }, bo);
+
+    expect(written.some((one) => one.startsWith('access deny')
+      && one.includes('tool=create_session')
+      && one.includes('reason=outside-rule')), written.join('\n')).toBe(true);
+    expect(written.some((one) => one.startsWith('access allow')
+      && one.includes(`resource=${permitted}`)), written.join('\n')).toBe(true);
   });
 });

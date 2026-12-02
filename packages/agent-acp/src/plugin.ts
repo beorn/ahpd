@@ -173,7 +173,7 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
   findFreshMs: {
     type: 'integer',
     minimum: 0,
-    description: "How long, in milliseconds, the listing a find made answers the finds after it, a failed one included, so a server that did not start is not spawned again for each id; 0 joins only the listing in flight, as VS Code's agents share a listing. Defaults to 2000.",
+    description: "How long, in milliseconds, a catalogue answers later reads of its store and folder. A lookup missing from cached rows refreshes them once. 0 joins only a listing in flight. Defaults to 30000.",
   },
   listingIdleMs: {
     type: 'integer',
@@ -204,6 +204,11 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
     type: 'integer',
     minimum: 0,
     description: 'How long, in milliseconds, a session waits for the server to answer session/close before the connection goes. Defaults to 1000.',
+  },
+  turnLimitMs: {
+    type: 'integer',
+    minimum: 0,
+    description: 'How long, in milliseconds, one prompted turn may run before it fails, whatever the server says meanwhile. Defaults to 0, no limit.',
   },
 };
 
@@ -452,8 +457,9 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
   const unreported = config['unreportedClientCalls'];
   const unreportedClientCalls = unreported === 'row' || unreported === 'error' ? unreported : undefined;
   // The record's bounds, each a whole number at or above its field's minimum.
-  const bounds: Partial<Record<'findFreshMs' | 'listingIdleMs' | 'sessionListMaxPages' | 'exitGraceMs' | 'stderrBytes' | 'killGraceMs' | 'closeGraceMs', number>> =
-    Object.fromEntries((['findFreshMs', 'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'killGraceMs', 'closeGraceMs'] as const)
+  const boundKeys = ['findFreshMs', 'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'killGraceMs', 'closeGraceMs', 'turnLimitMs'] as const;
+  const bounds: Partial<Record<(typeof boundKeys)[number], number>> =
+    Object.fromEntries(boundKeys
       .flatMap((key) => {
         const value = config[key];
         return typeof value === 'number' && Number.isInteger(value) && value >= Number(RECORD_FIELDS[key]?.['minimum'] ?? 0) ? [[key, value]] : [];

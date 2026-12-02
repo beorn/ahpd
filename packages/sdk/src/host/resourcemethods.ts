@@ -1,6 +1,6 @@
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
-import { notServed } from '../resources/resources.js';
+import { FileRootError, notServed } from '../resources/resources.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { need, served } from './common.js';
 import { buildResourceWatchChannelUri, schemeOf } from './channels.js';
@@ -140,6 +140,7 @@ const CONFLICT = -32011;
         return Array.isArray(held.items) ? held.items.filter((one): one is string => typeof one === 'string') : [];
       };
       await store.resolve?.(uri).catch((error: unknown) => {
+        if (error instanceof FileRootError) throw new FileRootError('watch', error.reason);
         if ((error as { code?: unknown }).code === AhpErrorCodes.PermissionDenied) {
           throw new RpcError(AhpErrorCodes.PermissionDenied, `Permission denied: ${uri}`);
         }

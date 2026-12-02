@@ -179,7 +179,6 @@ export const isExactAbsolutePathRule = (rule: string): boolean => {
   return (specifier.startsWith('//') || /^[a-z]:\//i.test(specifier)) && !/[*?[\]{}]/.test(specifier);
 };
 
-/** A rule's tool and specifier: the first `(` and the closing `)` delimit the specifier. */
 /**
  * Why a rule can name no request at all, or nothing where it is read as
  * none: one that does not parse, and a bare name with a wildcard, which is
@@ -199,6 +198,7 @@ export const permissionRuleProblem = (rule: string): string | undefined => {
     : `permission rule ${JSON.stringify(rule)} matches no tool, since a wildcard is read only inside a specifier, as in Shell(npm run *)`;
 };
 
+/** A rule's tool and specifier: the first `(` and the closing `)` delimit the specifier. */
 const parseRule = (rule: string): ParsedRule | undefined => {
   const value = rule.trim();
   const opening = value.indexOf('(');

@@ -1,10 +1,24 @@
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerSource } from '../machines/computers.js';
-import { isRootChannel, methodIn, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason } from './gate.js';
+import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '../access/resourcerules.js';
+import { actorFields, actorOf } from '../access/actor.js';
+import { formatAccessLine } from '../access/auditline.js';
+import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
+import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason, sessionOwnerKind, sessionOwnership } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
+import { ownerOfPrincipal } from '../utils/values.js';
+import { idOf } from '../sessions/catalog.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
+
+/**
+ * The methods that act on one session by name, and so ask who owns it.
+ *
+ * Reading a session or one of its chats, stating it and ending it: the three
+ * acts #39713 row 4 gives the owner. Every other session method is about the
+ * session a command makes or the list of them, which names no one.
+ */
+const SESSION_SCOPED = new Set(['subscribe', 'fetchTurns', 'disposeSession']);
 
 /** What one connection's gate answers for a command. */
 export interface Admission {
@@ -335,15 +349,38 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
   };
 
   /**
+   * One access line: the decision, the actor's ids and how each is known.
+   *
+   * Every writer here goes through this, so a line cannot say who decided and
+   * omit what ahpd proved about them. The member is `absent` on every line this
+   * host writes today: no method it admits declares a Hightea member, and a
+   * param a method never declared is not read to guess one (#39713, ADR-0037).
+   * The seam that supplies one is the Hightea host's, and it lands with the
+   * slice that passes a proven member down (`actorFields` says both).
+   */
+  const accessLine = (
+    decision: 'allow' | 'deny',
+    who: Principal,
+    fields: Readonly<Record<string, string | undefined>>,
+  ): string => formatAccessLine(decision, { ...actorFields(actorOf(who.id, { principal: who })), ...fields });
+
+  /**
    * What the gate tells one connection about what it has not got.
    *
    * A promise of nothing means the person holds it, and it is thrown out of
    * whatever asked rather than returned, so a caller that does not await is
    * refused exactly as one that does.
    */
-  const denied = (who: Principal, needed: readonly Grant[], excused: ReadonlySet<Grant>): void => {
+  const denied = (
+    method: string,
+    params: Record<string, unknown>,
+    who: Principal,
+    needed: readonly Grant[],
+    excused: ReadonlySet<Grant>,
+  ): void => {
     const missing = needed.find((one) => excused.has(one) !== true && !who.can(one));
     if (missing === undefined) return;
+    ctx.log(accessLine('deny', who, { action: missing, resource: '-', rule: '-', reason: 'no-grant' }), 'warn');
     // No `request` key: a role is not something a client can negotiate,
     // and the protocol says that field is omitted when no grant would
     // resolve the denial. Its absence is what tells a client to stop
@@ -361,6 +398,130 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
    * grant is required; everything else is refused or admitted before this
    * returns, so a caller that awaits a `void` has still had its answer.
    */
+  /**
+   * The methods whose *allow* is written down: a write, per ADR-0037.
+   *
+   * A plain read is measured before it is recorded, which is the ADR's own
+   * rule; every refusal is written down either way.
+   */
+  const AUDITED_ALLOWS = new Set([
+    'resourceWrite', 'resourceDelete', 'resourceMkdir', 'resourceMove', 'resourceCopy', 'resourceRequest',
+  ]);
+
+  /**
+   * What a role's rule bounds, refused by name (#39713, ADR-0037).
+   *
+   * The grant says whether the action is theirs and the rule says where it
+   * reaches. A target is resolved through the disk before it is compared, so a
+   * `..` or a symlink that leaves a granted folder is refused for the path it
+   * really names, and both sides of the refusal are written down: every denial,
+   * and the allow of every write.
+   */
+  const ruleRefused = (method: string, params: Record<string, unknown>, who: Principal, needed: readonly Grant[]): void => {
+    const grant = needed.find((one) => one.startsWith('file:'));
+    if (grant === undefined || who.resourceRules === undefined) return;
+    const answer = who.resourceRules(grant);
+    if (answer.kind === 'unbounded') return;
+    if (answer.kind === 'broken') {
+      ctx.log(accessLine('deny', who, {
+        action: grant, resource: '-', rule: '-', reason: 'rule-does-not-resolve', detail: answer.problem,
+      }), 'warn');
+      throw new RpcError(-32009, `${who.id} may not ${grant}: ${answer.problem}`);
+    }
+    const rules = answer.selectors.map(selectorText).join(' ');
+    /*
+     * A bounded role is refused when the method's target cannot be found.
+     *
+     * The keys are read from `TARGETS` and nowhere else, so a method whose
+     * target sits under a key the gate never learned is refused rather than
+     * admitted: a bounded role reaching nothing is the point, and a silent
+     * admission here would be the whole disk back.
+     */
+    const keys = ownIn(TARGETS, method);
+    const named = keys === undefined
+      ? []
+      : keys.map((key) => params[key]).filter((one): one is string => typeof one === 'string');
+    if (named.length === 0) {
+      ctx.log(accessLine('deny', who, { action: grant, resource: '-', rule: rules, reason: 'no-declared-target' }), 'warn');
+      throw new RpcError(-32009, `${who.id} may not ${grant}: cannot find the resource ${method} touches, so a bounded role is refused`);
+    }
+    for (const uri of named) {
+      if (schemeOf(uri) !== 'file' && schemeOf(uri) !== '') {
+        ctx.log(accessLine('deny', who, { action: grant, resource: uri, rule: rules, reason: 'not-a-file-resource' }), 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${uri} is not a file resource a rule can bound`);
+      }
+      const path = uri.startsWith('file:') ? pathOfFileUri(uri) : { ok: true as const, value: uri };
+      if (!path.ok) {
+        ctx.log(accessLine('deny', who, { action: grant, resource: uri, rule: rules, reason: 'not-a-path' }), 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${path.problem}`);
+      }
+      const target = resolveTarget(path.value);
+      if (!target.ok) {
+        ctx.log(accessLine('deny', who, { action: grant, resource: uri, rule: rules, reason: 'does-not-resolve' }), 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant}: ${target.problem}`);
+      }
+      const rule = coveringSelector(answer.selectors, target.value);
+      if (rule === undefined) {
+        ctx.log(accessLine('deny', who, { action: grant, resource: target.value, rule: rules, reason: 'outside-rule' }), 'warn');
+        throw new RpcError(-32009, `${who.id} may not ${grant} here: ${target.value} is outside ${rules}`);
+      }
+      if (AUDITED_ALLOWS.has(method)) {
+        ctx.log(accessLine('allow', who, { action: grant, resource: target.value, rule: selectorText(rule) }), 'info');
+      }
+    }
+  };
+
+  /**
+   * Whether this command acts on a session somebody else owns (#39713 row 4).
+   *
+   * A session records its owner; reading, stating or ending one is that
+   * owner's, and anybody else's needs `session:others`, which no group grants
+   * - only the name itself or `session:*` does. A session owned by the host
+   * itself, an automation's, stays with `session:read` as it always did: it has
+   * no person whose privacy the read would cross.
+   *
+   * A session this host has no owner for is somebody else's, not nobody's: an
+   * unknown owner never becomes an open one, and a record whose person has
+   * since left is still that person's. The refusal says what kind of owner it
+   * is and never who.
+   */
+  const ownerOfSession = (method: string, params: Record<string, unknown>, who: Principal, needed: readonly Grant[]): void => {
+    if (!SESSION_SCOPED.has(method)) return;
+    // A host with no users directory has nobody to name: its sessions record no
+    // owner, and there is no second person whose privacy a read would cross.
+    // The owner rule is a directory rule, exactly like heldToGrants above.
+    if (ctx.options.users === undefined) return;
+    // Only a session's (or a chat's, which lives in one) read is the owner's:
+    // a subscribe to a terminal, a file or a plugin's channel asks about no
+    // session at all, and is gated by that scheme's own grant.
+    if (!needed.some((one) => one.startsWith('session:') || one.startsWith('chat:'))) return;
+    const channel = typeof params.channel === 'string' ? params.channel : '';
+    // A session-scoped command that names no session cannot have its owner
+    // checked, so it is refused rather than waved through: unknown is never
+    // open, the same rule an unknown owner follows.
+    if (channel === '') {
+      ctx.log(accessLine('deny', who, { action: 'session:others', method, reason: 'no-channel' }), 'warn');
+      throw new RpcError(-32009, `@gate/session-others ${method} names no session, so its owner cannot be checked`);
+    }
+    // A plugin reading a session of an agent it registered is excused its
+    // grants there, and the owner rule is the same question: its agent's work
+    // is its own (#39713 row 4 keeps that excuse).
+    if (ownAgentExcused(ctx, who, channel, 'session:read')) return;
+    // An annotations or changeset channel is a view of its session: who owns
+    // it is who owns that session, not whatever the sub-name resolves to on
+    // its own.
+    const session = ownerUriOf(ctx.sessionFor(channel));
+    const owner = ctx.kept.owner(idOf(session));
+    if (sessionOwnership(owner, ownerOfPrincipal(who)) !== 'someone else') return;
+    const kind = sessionOwnerKind(owner);
+    if (who.can('session:others')) {
+      ctx.log(accessLine('allow', who, { action: 'session:others', session, 'owner-kind': kind }), 'info');
+      return;
+    }
+    ctx.log(accessLine('deny', who, { action: 'session:others', session, 'owner-kind': kind, reason: 'not-owner' }), 'warn');
+    throw new RpcError(-32009, `@gate/session-others This session is owned by ${kind}; reading, stating or disposing it needs session:others`);
+  };
+
   const admit = (method: string, params: Record<string, unknown>): void | Promise<void> => {
     if (!heldToGrants(connection, ctx.options.users !== undefined)) return;
     spelled(params, 'channel');
@@ -391,8 +552,16 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     const excused = ownRecord(method, params, who)
       ? new Set<Grant>(['user:get'])
       : excusedBy(method, params, who);
-    if (excused instanceof Promise) return excused.then((held) => { denied(who, needed, new Set([...held, ...own])); });
-    denied(who, needed, new Set([...excused, ...own]));
+    if (excused instanceof Promise) {
+      return excused.then((held) => {
+        denied(method, params, who, needed, new Set([...held, ...own]));
+        ruleRefused(method, params, who, needed);
+        ownerOfSession(method, params, who, needed);
+      });
+    }
+    denied(method, params, who, needed, new Set([...excused, ...own]));
+    ruleRefused(method, params, who, needed);
+    ownerOfSession(method, params, who, needed);
   };
 
   return { admit };

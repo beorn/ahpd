@@ -24,9 +24,15 @@
  */
 
 import { timingSafeEqual } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { INVALID_PARAMS } from '../rpc.js';
+import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '../access/resourcerules.js';
+import { actorFields } from '../access/actor.js';
+import type { ActorRecord } from '../access/actor.js';
+import { formatAccessLine } from '../access/auditline.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { BoundTool } from '../types/agent.js';
+import type { ResourceRuleAnswer } from '../types/users.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS, type ClientCallAnswer } from './clientcalls.js';
 
 /** Where these endpoints are served, on the host's own listener. */
@@ -85,6 +91,8 @@ export type MayRunTool = (
   tool: BoundTool,
   input: Record<string, unknown>,
   meta: Record<string, unknown> | undefined,
+  /** The paths the host resolved from the tool's `resourceInputs`, when it declares any. */
+  resources?: readonly string[],
 ) => Promise<boolean> | boolean;
 
 /** One session's endpoint, as a backend is handed it. */
@@ -151,6 +159,8 @@ export interface ProxyUpstream {
    * answers slowly by design.
    */
   answerBudgetMs?: number;
+  /** Wait for a replacement credential for the named call, with endpoint cancellation. */
+  hold?: (callId: string, refusal: UpstreamRefusal, signal: AbortSignal) => Promise<string | undefined>;
 }
 
 /** What a `ToolsServers` was built from. */
@@ -177,6 +187,13 @@ export interface ToolsServerOptions {
   timeoutMs?: number;
   /** Where a call that ran out is said, once. */
   onProblem?: (message: string) => void;
+  /**
+   * Where a decision about a rule-bounded caller's call is written down.
+   *
+   * One line per refusal and per allow of a call that named paths, on the same
+   * observability path the host's own `access` lines take (#39713, ADR-0037).
+   */
+  onDecision?: (line: string) => void;
 }
 
 /**
@@ -195,13 +212,15 @@ export interface ToolsServers {
    * backend with none to run passes nothing and a `tools/call` for one is
    * refused, which is what it was before. `toolsChanged` is how it wants to
    * hear that the list moved, and leaving it out is `list`. `mayRun` is asked
-   * before a call is run at all, and answers whether it may.
+   * before a call is run at all, and answers whether it may. `caller` is who
+   * the endpoint serves, and is what the access lines name and hold (#39713).
    */
   open(
     tools: BoundTool[],
     runClient?: RunClientTool,
     toolsChanged?: ToolsChanged,
     mayRun?: MayRunTool,
+    caller?: () => ServingCaller,
   ): ToolsEndpoint | undefined;
   /**
    * Open a pass-through to one upstream MCP server, under a path and a token
@@ -243,6 +262,23 @@ export const challengeFrom = (status: 401 | 403, challenge: string | null): Upst
     ...(scope === undefined ? {} : { scope }),
     ...(metadataUrl === undefined ? {} : { metadataUrl }),
   };
+};
+
+/** The call id a single tools/call request carries for its backend. */
+const callIdIn = (body: ArrayBuffer | undefined): string | undefined => {
+  if (body === undefined || body.byteLength === 0) return undefined;
+  let request: { method?: unknown; params?: unknown } | null;
+  try {
+    request = JSON.parse(DECODER.decode(body));
+  }
+  catch {
+    return undefined;
+  }
+  if (request?.method !== 'tools/call' || typeof request.params !== 'object' || request.params === null) return undefined;
+  const meta = (request.params as { _meta?: unknown })._meta;
+  if (typeof meta !== 'object' || meta === null) return undefined;
+  const callId = (meta as { callId?: unknown }).callId;
+  return typeof callId === 'string' && callId !== '' ? callId : undefined;
 };
 
 /**
@@ -359,6 +395,10 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     if (expiry !== undefined) clearTimeout(expiry);
     expiry = undefined;
   };
+  const done = (): void => {
+    hold();
+    proxied.inflight.delete(abort);
+  };
   /** The upstream's silence, in one sentence named for it (#39585). */
   const waited = (): string => {
     const name = proxied.name ?? new URL(proxied.url).host;
@@ -372,41 +412,56 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   arm();
   const signal = AbortSignal.any([abort.signal, budget.signal]);
   // The turn can end while the sender is still writing the body.
-  const token = proxied.tokenNow?.();
+  let token = proxied.tokenNow?.();
   const configured = Object.entries(proxied.headers ?? {}).find(([name]) => name.toLowerCase() === 'authorization')?.[1];
-  if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
-  else if (configured !== undefined) headers.set('authorization', configured);
   let answer: Response;
-  try {
-    answer = await fetch(proxied.url, {
-      method: request.method,
-      headers,
-      ...(sent === undefined ? {} : { body: sent }),
-      redirect: 'manual',
-      signal,
-    });
-  }
-  catch {
-    hold();
-    proxied.inflight.delete(abort);
-    if (!abort.signal.aborted && budget.signal.aborted) return silence();
-    return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
-  }
-  if (answer.status >= 300 && answer.status < 400) {
-    hold();
-    proxied.inflight.delete(abort);
-    await answer.body?.cancel();
-    return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
-  }
-  if (answer.status === 401 || answer.status === 403) {
-    const challenge = answer.headers.get('www-authenticate');
-    const scope = paramIn(challenge, 'scope');
-    const metadataUrl = paramIn(challenge, 'resource_metadata');
-    proxied.refused?.({
-      status: answer.status,
-      ...(scope === undefined ? {} : { scope }),
-      ...(metadataUrl === undefined ? {} : { metadataUrl }),
-    });
+  let retried = false;
+  for (;;) {
+    if (token !== undefined) headers.set('authorization', `Bearer ${token}`);
+    else if (configured !== undefined) headers.set('authorization', configured);
+    try {
+      answer = await fetch(proxied.url, {
+        method: request.method,
+        headers,
+        ...(sent === undefined ? {} : { body: sent }),
+        redirect: 'manual',
+        signal,
+      });
+    }
+    catch {
+      done();
+      if (!abort.signal.aborted && budget.signal.aborted) return silence();
+      return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
+    }
+    if (answer.status >= 300 && answer.status < 400) {
+      done();
+      await answer.body?.cancel();
+      return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
+    }
+    if (answer.status !== 401 && answer.status !== 403) break;
+    const challenge = challengeFrom(answer.status, answer.headers.get('www-authenticate'));
+    proxied.refused?.(challenge);
+    const callId = !retried && answer.status === 401 && proxied.hold !== undefined ? callIdIn(sent) : undefined;
+    if (callId !== undefined && proxied.hold !== undefined) {
+      // The backend owns the sign-in wait. Restart the network budget when it ends.
+      hold();
+      let next: string | undefined;
+      try {
+        next = await proxied.hold(callId, challenge, abort.signal);
+      }
+      catch (error) {
+        answer.body?.cancel().catch(() => undefined);
+        done();
+        throw error;
+      }
+      arm();
+      if (next !== undefined && !abort.signal.aborted) {
+        await answer.body?.cancel();
+        token = next;
+        retried = true;
+        continue;
+      }
+    }
     /*
      * A refusal is not an answer to a call (#38864, @cto 2026-11-28): the agent is told, in the tool's own
      * result, that the server needs a sign-in, and the person is the one offered it - through the ACP
@@ -417,8 +472,7 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     // Read under the same bound: a refusal whose own body stalls is still a refusal, and
     // the status alone is enough to say what happened.
     const said = await answer.text().catch(() => '');
-    hold();
-    proxied.inflight.delete(abort);
+    done();
     const refusal = refusedFrame(sent, saidBy(said) ?? `This server needs a sign-in: the request was refused with ${String(answer.status)} before it ran`);
     return refusal === undefined ? new Response(null, { status: 202 }) : json(200, refusal);
   }
@@ -427,7 +481,6 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     const value = answer.headers.get(name);
     if (value !== null) back.set(name, value);
   }
-  const done = (): void => { proxied.inflight.delete(abort); };
   const events = (answer.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream');
   if (answer.body === null) {
     done();
@@ -529,6 +582,29 @@ const json = (status: number, value: unknown): Response =>
   new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 
 /**
+ * Who one tools endpoint serves, and what a file call of theirs reaches.
+ *
+ * The two are one answer because they are one question asked per call: a rule
+ * bounds an actor, and a line that named the rule without the actor would be a
+ * decision nobody can be asked about afterwards. `who` is the principal's id,
+ * as `admission.ts` writes it on its own lines; `unknown` is a host that has a
+ * users directory and cannot name whose call this is, and it is said rather
+ * than dropped (#39713, ADR-0037).
+ */
+export interface ServingCaller {
+  /** The principal the access lines name. */
+  readonly who: string;
+  /**
+   * The same actor as a record, with what ahpd proved about the principal and
+   * the Hightea member the caller asserted (#39713). The lines below write the
+   * record's fields; `who` stays the one id every reader already matches on.
+   */
+  readonly actor?: ActorRecord;
+  /** What a file call of theirs reaches, read afresh at each call. */
+  readonly reach: ResourceRuleAnswer;
+}
+
+/**
  * What one tools answer serves, and how it runs what it serves.
  *
  * The list itself and the three things a call may need: the runner a client's
@@ -547,10 +623,14 @@ export interface ToolsServing {
   mayRun?: MayRunTool | undefined;
   /** The `GET` streams open for this serving, where it holds any. */
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
+  /** Who the caller is and what their file rules reach, asked at each call, where the caller is bounded. */
+  caller?: (() => ServingCaller) | undefined;
   /** How long a host tool may run, in milliseconds: unset is ten minutes, zero is no limit. */
   timeoutMs?: number | undefined;
   /** Where a call that ran out is said, once. */
   onProblem?: ((message: string) => void) | undefined;
+  /** Where a rule decision is written down, where the caller records them. */
+  onDecision?: ((line: string) => void) | undefined;
 }
 
 /** What `initialize` answers as this server's name and version. */
@@ -566,6 +646,7 @@ interface Serving extends ToolsServing {
   runClient: RunClientTool | undefined;
   toolsChanged: ToolsChanged;
   mayRun: MayRunTool | undefined;
+  caller: (() => ServingCaller) | undefined;
   streams: Set<ReadableStreamDefaultController<Uint8Array>>;
 }
 
@@ -662,6 +743,130 @@ const within = async (running: Promise<string> | string, ms: number): Promise<st
   }
 };
 
+/**
+ * What a rule-bounded caller's tool call may reach (#39713 slice 2, ADR-0037).
+ *
+ * A tool names the input properties that hold a path, and the host resolves
+ * each through the disk and holds it to the caller's file rules exactly as a
+ * `file:get` request is held. Three answers are the tool's to give, and the
+ * difference between two of them is the whole contract:
+ *
+ * - no `resourceInputs` at all is undeclared, and a bounded caller is refused
+ *   rather than guessed at - reading a path out of an argument nobody declared
+ *   is the string-prefix mistake the first slice removed;
+ * - `resourceInputs: []` is the host's declaration that the tool touches no
+ *   file, and the call is allowed with no resource named;
+ * - a client's tool (`owner` set) cannot be declared by this host and is
+ *   refused whatever it carries.
+ *
+ * A declared property that is missing, is not a string, is relative, names a
+ * non-file scheme, or resolves outside the caller's folders is refused by name.
+ */
+const heldToRules = (
+  serving: ToolsServing,
+  found: BoundTool,
+  input: Record<string, unknown>,
+): { refused?: string; line?: string; allow?: string; resources: string[] } => {
+  const caller = serving.caller?.();
+  if (caller === undefined || caller.reach.kind === 'unbounded') return { resources: [] };
+  // The actor on every line, so a decision is a question that can be asked
+  // afterwards; an unreachable principal is written down as unknown rather
+  // than left off the line it decided (#39713).
+  const actor = caller.who;
+  const ids = caller.actor === undefined ? { actor } : actorFields(caller.actor);
+  const reach = caller.reach;
+  const name = found.definition.name;
+  if (reach.kind === 'broken') {
+    return {
+      refused: `${name} is refused: ${reach.problem}`,
+      line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: '-', reason: 'broken-rule' }),
+      resources: [],
+    };
+  }
+  const rules = reach.selectors.map(selectorText).join(' ');
+  /*
+   * A client's tool is refused whatever it says: the host did not write it and
+   * cannot declare what it touches, so there is nothing to hold to a rule. An
+   * empty list is the opposite - the host's own declaration that the tool
+   * touches no file - and is allowed as such, recorded with no resource.
+   */
+  if (found.owner !== undefined) {
+    return {
+      refused: `${name} is refused: it is a client's tool, and a bounded role reaches only the tools this host declares`,
+      line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: rules, reason: 'client-tool' }),
+      resources: [],
+    };
+  }
+  const declared = found.resourceInputs;
+  if (declared === undefined) {
+    return {
+      refused: `${name} is refused: cannot find the resource ${name} touches, so a bounded role is refused`,
+      line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: rules, reason: 'no-declared-resource' }),
+      resources: [],
+    };
+  }
+  if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { ...ids, tool: name, resource: '-', rule: rules }) };
+  const resources: string[] = [];
+  for (const key of declared) {
+    const said = input[key];
+    if (typeof said !== 'string') {
+      return {
+        refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: '-', rule: rules, reason: `no-target-in-${key}` }),
+        resources: [],
+      };
+    }
+    // A URI with a scheme that is not `file:` names something this host does
+    // not read off its own disk, so it is refused by its scheme rather than
+    // guessed at as a path that happens to begin with a colon. A Windows drive
+    // letter is a path and not a scheme.
+    const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/u.exec(said);
+    if (scheme !== null && scheme[1] !== 'file' && !/^[A-Za-z]:[\\/]/u.test(said)) {
+      return {
+        refused: `${name} is refused: ${JSON.stringify(said)} is a ${scheme[1]} URI, not a file this host reads`,
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'not-a-file-scheme' }),
+        resources: [],
+      };
+    }
+    const path = said.startsWith('file:') ? pathOfFileUri(said) : { ok: true as const, value: said };
+
+    if (!path.ok) {
+      return {
+        refused: `${name} is refused: ${path.problem}`,
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'not-a-path' }),
+        resources: [],
+      };
+    }
+    // A tool resolves a relative path against its own session workspace, and
+    // this check would resolve it against the daemon's - two different files,
+    // one allowed and one opened. A bounded role must name the absolute path.
+    if (!isAbsolute(path.value)) {
+      return {
+        refused: `${name} is refused: ${key} is a relative path; a bounded role must name an absolute one`,
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'relative-path' }),
+        resources: [],
+      };
+    }
+    const target = resolveTarget(path.value);
+    if (!target.ok) {
+      return {
+        refused: `${name} is refused: ${target.problem}`,
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: said, rule: rules, reason: 'does-not-resolve' }),
+        resources: [],
+      };
+    }
+    if (coveringSelector(reach.selectors, target.value) === undefined) {
+      return {
+        refused: `${name} is refused here: ${target.value} is outside ${rules}`,
+        line: formatAccessLine('deny', { ...ids, tool: name, resource: target.value, rule: rules, reason: 'outside-rule' }),
+        resources: [],
+      };
+    }
+    resources.push(target.value);
+  }
+  return { resources, allow: formatAccessLine('allow', { ...ids, tool: name, resource: resources.join(','), rule: rules }) };
+};
+
 /** What one message asked for, answered against these tools. */
 const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): Promise<Record<string, unknown>> => {
   const params = (said.params ?? {}) as { name?: unknown; arguments?: unknown; _meta?: unknown };
@@ -675,18 +880,33 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
   if (found === undefined) return failure(said.id, INVALID_PARAMS, `No tool named ${String(params.name)}`);
   const input = (params.arguments ?? {}) as Record<string, unknown>;
   /*
+   * The rules first, because they are the narrowest thing a caller holds.
+   *
+   * A bounded caller's call is refused here when the tool names no path or
+   * names one outside its folders, and the refusal is a failed call rather
+   * than a failed request, as the question below is.
+   */
+  const ruled = heldToRules(serving, found, input);
+  if (ruled.refused !== undefined) {
+    if (ruled.line !== undefined) serving.onDecision?.(ruled.line);
+    return result(said.id, { content: [{ type: 'text', text: ruled.refused }], isError: true });
+  }
+  /*
    * The backend's question, before either branch runs anything.
    *
    * A refusal is a failed call rather than a failed request, like a tool that
    * throws: the model is the one that made the call, so the sentence belongs in
    * the content it reads.
    */
-  if (serving.mayRun !== undefined && !(await serving.mayRun(found, input, params._meta as Record<string, unknown> | undefined))) {
+  if (serving.mayRun !== undefined && !(await serving.mayRun(found, input, params._meta as Record<string, unknown> | undefined, ruled.resources))) {
     return result(said.id, {
       content: [{ type: 'text', text: `${String(params.name)} was declined by a person` }],
       isError: true,
     });
   }
+  // Written only once the call will run: a person declining after the rules
+  // allowed it is a different decision, recorded where it is made.
+  if (ruled.allow !== undefined) serving.onDecision?.(ruled.allow);
   /*
    * A tool that throws is a failed call and not a failed request: the model is
    * the one that has to be told, so the sentence goes in the content with
@@ -792,7 +1012,7 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
   const info = { name: options.name ?? 'ahpd', version: options.version ?? '0' };
 
   return {
-    open: (tools, runClient, toolsChanged, mayRun) => {
+    open: (tools, runClient, toolsChanged, mayRun, caller) => {
       const origin = options.origin();
       if (origin === undefined) return undefined;
       const path = `${TOOLS_PREFIX}/${crypto.randomUUID()}`;
@@ -803,9 +1023,11 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         runClient,
         toolsChanged: toolsChanged ?? 'list',
         mayRun,
+        caller,
         streams: new Set(),
         timeoutMs: options.timeoutMs,
         onProblem: options.onProblem,
+        onDecision: options.onDecision,
       });
       return {
         url: `${origin.replace(/\/$/, '')}${path}`,

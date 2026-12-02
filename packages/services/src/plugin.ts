@@ -140,7 +140,7 @@ export const retiredMethod = (method: string): ServicesMethod => ({
  * configuration block that is fine.
  */
 export function machineOf(configDir: string, options: Record<string, unknown>, who = 'services plugin'): { machine: ComposeMachine; stateFile: string } | string {
-  const { files, socket, tokenFile, changeLog, machine } = options;
+  const { files, socket, tokenFile, changeLog, machine, installedWrappers } = options;
   const absolute = (value: unknown): value is string => typeof value === 'string' && isAbsolute(value);
   if (!Array.isArray(files) || files.length === 0 || !files.every(absolute)) {
     return `${who}: "files" must list process-compose's -f files as absolute paths, in the order process-compose is given them`;
@@ -148,6 +148,9 @@ export function machineOf(configDir: string, options: Record<string, unknown>, w
   if (!absolute(socket)) return `${who}: "socket" must be the absolute path of process-compose's Unix socket (its -u)`;
   if (tokenFile !== undefined && !absolute(tokenFile)) return `${who}: "tokenFile" must be an absolute path (process-compose's --token-file)`;
   if (changeLog !== undefined && !absolute(changeLog)) return `${who}: "changeLog" must be an absolute path`;
+  if (installedWrappers !== undefined && (!Array.isArray(installedWrappers) || !installedWrappers.every(absolute))) {
+    return `${who}: "installedWrappers" must list absolute paths to installed wrapper executables`;
+  }
   if (machine !== undefined && (typeof machine !== 'string' || machine.trim() === '')) return `${who}: "machine" must be a non-empty name`;
   const own = join(configDir, 'services');
   return {
@@ -155,6 +158,7 @@ export function machineOf(configDir: string, options: Record<string, unknown>, w
       name: (machine as string | undefined) ?? hostname(),
       configDir,
       changeLog: (changeLog as string | undefined) ?? join(own, 'changes.jsonl'),
+      ...(installedWrappers === undefined ? {} : { installedWrappers: installedWrappers as string[] }),
       backend: { kind: 'process-compose', files: files as string[], pc: { socket, ...(tokenFile === undefined ? {} : { tokenFile: tokenFile as string }) } },
     },
     stateFile: join(own, 'drift.json'),
@@ -545,7 +549,8 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
         [...held].map(([heldName, one]) => `${heldName}:${one.condition}`).sort().join(' ');
       const was = shape(episodes);
       episodes = next;
-      if (shape(next) !== was) publish();
+      // A local hot-add can leave running status stale until the next drift check. Refresh it before publishing the edge.
+      if (shape(next) !== was) await changed();
     }
     catch (error) {
       host.alert({ level: 'error', text: `the memory check failed: ${(error as Error).message}`, ref: `${DRIFT_REF}memory` });

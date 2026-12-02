@@ -4,22 +4,43 @@
 # caller named. With FAKE_NPM_LOG set it appends a line to that
 # file as it starts and as it ends, so a case can see whether two runs overlapped.
 # With FAKE_NPM_LANDS set to "<name> <version>", an install writes that
-# package's package.json under the --prefix directory's node_modules.
+# package's package.json under the --prefix directory's node_modules. Set
+# FAKE_NPM_AHPD as well when the landed package is a plugin.
+# An update that asks for an exact version lands that version on rollback.
 # An install of a plugin names its sources after a `--`; for each one the fake
 # writes a package.json with an `ahpd` field and an `index.mjs` exporting the
 # unscoped name, which is what npm really leaves and what the install path
 # checks for. With FAKE_NPM_AHPD set to a JSON object, that object is the
-# `ahpd` field instead. An update has no `--` and lands nothing, so a package
-# it did not move stays at the version it had.
+# `ahpd` field instead. Without FAKE_NPM_LANDS, an update has no `--` and lands
+# nothing, so a package it did not move stays at the version it had.
+
+land_plugin() {
+  mkdir -p "$1/node_modules/$2"
+  printf '{"name":"%s","version":"%s","type":"module","main":"./index.mjs","ahpd":%s}\n' "$2" "$3" "${FAKE_NPM_AHPD:-{\"entry\":\"./index.mjs\"\}}" > "$1/node_modules/$2/package.json"
+  printf "export const name = '%s';\nexport const apply = () => {};\n" "${2##*/}" > "$1/node_modules/$2/index.mjs"
+}
 
 [ -n "$FAKE_NPM_LOG" ] && echo "start $*" >> "$FAKE_NPM_LOG"
 [ -n "$FAKE_NPM_SLEEP" ] && sleep "$FAKE_NPM_SLEEP"
 echo "npm noise"
 if [ "$1" = install ] && [ "$2" = --prefix ]; then
   if [ -n "$FAKE_NPM_LANDS" ]; then
-    dir="$3/node_modules/${FAKE_NPM_LANDS% *}"
-    mkdir -p "$dir"
-    printf '{"name":"%s","version":"%s"}\n' "${FAKE_NPM_LANDS% *}" "${FAKE_NPM_LANDS#* }" > "$dir/package.json"
+    name="${FAKE_NPM_LANDS% *}"
+    version="${FAKE_NPM_LANDS#* }"
+    # An update names what it moves as its last argument; a version written
+    # there exactly is the one npm lands, as a put-back does. The sdk is
+    # installed beside it earlier in the same call, so it is not the target.
+    for arg do target="$arg"; done
+    case "$target" in
+      "$name"@[0-9]*) version="${target##*@}" ;;
+    esac
+    if [ -n "$FAKE_NPM_AHPD" ]; then
+      land_plugin "$3" "$name" "$version"
+    else
+      dir="$3/node_modules/$name"
+      mkdir -p "$dir"
+      printf '{"name":"%s","version":"%s"}\n' "$name" "$version" > "$dir/package.json"
+    fi
   else
     source=''
     for arg do
@@ -34,11 +55,7 @@ if [ "$1" = install ] && [ "$2" = --prefix ]; then
     esac
     case "$name" in
       ''|.*|/*|*:*) ;;
-      *)
-        mkdir -p "$3/node_modules/$name"
-        printf '{"name":"%s","version":"%s","type":"module","main":"./index.mjs","ahpd":%s}\n' "$name" "$version" "${FAKE_NPM_AHPD:-{\"entry\":\"./index.mjs\"\}}" > "$3/node_modules/$name/package.json"
-        printf "export const name = '%s';\nexport const apply = () => {};\n" "${name##*/}" > "$3/node_modules/$name/index.mjs"
-        ;;
+      *) land_plugin "$3" "$name" "$version" ;;
     esac
   fi
 fi

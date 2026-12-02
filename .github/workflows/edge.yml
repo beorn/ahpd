@@ -7,6 +7,8 @@ name: Edge
 on:
   push:
     branches: [main]
+    # A push that changes only `.project/` builds the image `edge` already is.
+    paths-ignore: ['.project/**']
 
 # A newer push cancels a build whose image is already out of date. `edge` is the
 # newest main, and a run that lost its place would push an older one over it.

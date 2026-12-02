@@ -16,7 +16,7 @@ import { listServices } from '../src/compose.js';
 import type { DriftAlert } from '../src/drift.js';
 import { GAVE_UP_REF } from '../src/watch.js';
 import {
-  REPLACED_IN, RETIRED, UNREADABLE_REF, apply, callerOf, showDrift,
+  MEMORY_EVERY_MS, REPLACED_IN, RETIRED, UNREADABLE_REF, apply, callerOf, showDrift,
   type ServicesChannelHandle, type ServicesHost, type ServicesMethod,
 } from '../src/plugin.js';
 import { clearFolder } from '../../../tools/holders.ts';
@@ -442,6 +442,45 @@ describe('who and drift', () => {
  * never sees a machine-level alert. Caught by the live proof: the row carried its episode but `alerts: []`.
  */
 describe('the memory episode at the snapshot (#39617)', () => {
+  it('publishes current status when a hot-added service alarms and recovers', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const made = host();
+    const name = 'backup';
+    const ref = `services-drift:memory:${name}`;
+    const running = { name, status: 'Running', pid: 41 };
+    const snapshot = () => made.snapshot().rows.find((row) => row.name === name);
+    const publishedRows = () => made.published.flatMap(({ action }) =>
+      (action.state as ServicesState).rows.filter((row) => row.name === name));
+    apply(made.served, options());
+    try {
+      await until(() => made.snapshot().rows[0]?.state.status === 'Running');
+      // A local write does not invoke the plugin channel's mutation callback.
+      appendFileSync(join(dir, 'local.yaml'), '  backup:\n    command: sleep 60\n    x-hh-memory: {alarm: 64M, kill: 512M}\n    x-hh-owner: "@dev/10"\n');
+      pcProcesses.push({ ...running, mem: 96 * 1024 ** 2 });
+      await vi.advanceTimersByTimeAsync(MEMORY_EVERY_MS);
+      await until(() => publishedRows().some((row) => row.memory?.condition === 'alarm'));
+
+      pcProcesses[pcProcesses.length - 1] = running;
+      await vi.advanceTimersByTimeAsync(MEMORY_EVERY_MS);
+      await until(() => typeof snapshot()?.memory?.unmeasured === 'string');
+      expect(publishedRows().every((row) => row.memory?.condition === 'alarm')).toBe(true);
+      expect(made.cleared).not.toContain(ref);
+
+      pcProcesses[pcProcesses.length - 1] = { ...running, mem: 32 * 1024 ** 2 };
+      await vi.advanceTimersByTimeAsync(MEMORY_EVERY_MS);
+      await until(() => publishedRows().some((row) => row.memory === undefined));
+      expect(publishedRows().map((row) => [row.record?.owner, row.memory?.condition, row.state.status])).toEqual([
+        ['@dev/10', 'alarm', 'Running'],
+        ['@dev/10', undefined, 'Running'],
+      ]);
+      expect(made.alerts.filter((alert) => alert.ref === ref)).toHaveLength(1);
+      expect(made.cleared.filter((cleared) => cleared === ref)).toHaveLength(1);
+    } finally {
+      await made.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('puts the alarm alert on the service row, beside the measured episode, with the declared owner', async () => {
     writeFileSync(join(dir, 'local.yaml'), 'processes:\n  backup:\n    command: sleep 60\n    x-hh-memory: {alarm: 64M, kill: 512M}\n    x-hh-owner: "@dev/10"\n');
     pcProcesses = [{ name: 'backup', status: 'Running', mem: 300 * 1024 ** 2, pid: 41 }];

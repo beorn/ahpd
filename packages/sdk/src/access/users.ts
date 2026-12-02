@@ -6,9 +6,12 @@ import { same } from '../listen.js';
 import { issuerFrom, jwtIssuer, sameIssuer } from './issuers.js';
 import { checkKeyLimits } from './policies.js';
 import { checkMeta } from './meta.js';
+import { parseResourceSelector, resolveSelector, selectorCovers } from './resourcerules.js';
 import { covers, membership, scopeFor } from '../usage/scopes.js';
 import type { PolicyLimit } from '../types/policies.js';
-import type { Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, TokenRecord, UserFile, UserRecord, Users } from '../types/users.js';
+import type {
+  DirectoryPrincipal, Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, RoleRules, TokenRecord, UserFile, UserRecord, Users,
+} from '../types/users.js';
 import { strings } from '../utils/values.js';
 
 /**
@@ -56,7 +59,7 @@ export const issuerVerifyOf = (value: unknown): IssuerVerify | undefined =>
   value === 'userinfo' || value === 'jwt' || value === 'auto' ? value : undefined;
 
 /** A role by name from a table of roles, reading only the table's own keys, so `constructor` names no role. */
-const roleIn = (table: Record<string, Grant[]> | undefined, name: string): Grant[] | undefined =>
+const roleIn = <T>(table: Record<string, T> | undefined, name: string): T | undefined =>
   table !== undefined && Object.hasOwn(table, name) ? table[name] : undefined;
 
 /** The subjects the host itself answers to, beside any plugin's scheme. */
@@ -143,6 +146,10 @@ export const OPERATIONS: Record<string, SubjectOperations> = {
     operations: [
       'list', 'state',
       'create', 'dispose', 'rename', 'configure', 'folders', 'attach', 'mark', 'review', 'changes', 'worktree', 'artifacts', 'trust',
+      // Reading, stating or disposing a session somebody else owns (#39713
+      // row 4). In neither group on purpose: session:read and session:write
+      // are each held by every member, and neither may carry this.
+      'others',
     ],
     groups: {
       read: ['list', 'state'],
@@ -533,7 +540,44 @@ export interface FileUserOptions {
 const hashOf = (token: string): string =>
   `sha256:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
 
-export function fileUsers(options: FileUserOptions): Users {
+/**
+ * What a call reaches, from the person behind it, with the fail-closed answer.
+ *
+ * `unbounded` is a host with no users directory - nobody to bound, as every
+ * gate answers there. Everywhere else the answer is the person's own, and a
+ * person this host cannot name, or one whose principal does not answer, is
+ * refused rather than handed the disk: the rules exist so that silence is
+ * never a declaration (#39713 slice 2).
+ */
+export const reachOfCaller = (person: Principal | undefined, hasUsers: boolean): ResourceRuleAnswer => {
+  if (!hasUsers) return { kind: 'unbounded' };
+  if (person === undefined) return { kind: 'broken', problem: 'this host has a users directory, and nobody it can name owns this call' };
+  if (person.fileReach === undefined) return { kind: 'broken', problem: `user ${person.id} has no answer for what a file call reaches` };
+  return person.fileReach();
+};
+
+/** A role whose rule does not resolve: what the file spelled, and why it cannot stand. */
+export interface BrokenRule {
+  readonly role: string;
+  /** Every selector the role named, exactly as written, so the announcement names what to fix. */
+  readonly spelled: readonly string[];
+  readonly problem: string;
+}
+
+/**
+ * The file directory, and the rules its roles wrote that cannot stand.
+ *
+ * The rules are on the directory rather than on `Users` because only a file
+ * writes them: a directory built by hand has no selectors to report. A daemon
+ * announces them once at start (#39713), so a role whose file actions are
+ * refused is heard at the door rather than `-32009` on first use.
+ */
+export interface FileUsers extends Users {
+  /** Every role whose rule does not resolve, read from the file as it is now. */
+  brokenRules(): BrokenRule[];
+}
+
+export function fileUsers(options: FileUserOptions): FileUsers {
   const told = (message: string): void => { options.onProblem?.(message); };
   /** The host's own answer to whether a local token only opens the socket. */
   const hostRequiresIssuer = options.requireIssuer === true;
@@ -744,10 +788,37 @@ export function fileUsers(options: FileUserOptions): Users {
       // plain object that assignment would set the table's prototype and the
       // role would resolve to nothing.
       const roles: Record<string, Grant[]> = Object.create(null) as Record<string, Grant[]>;
+      // The resource half, by role, in the same array the grants are written in:
+      // `folder:/a/b` beside `file:get` bounds what the role conferred. A role
+      // that names none reaches everything its grants say, which is said once
+      // below rather than read as a silent yes.
+      const roleRules: Record<string, RoleRules> = Object.create(null) as Record<string, RoleRules>;
       for (const [name, grants] of Object.entries(held.roles ?? {})) {
         if (!Array.isArray(grants)) continue;
         const kept: Grant[] = [];
+        const selectors: ResourceSelector[] = [];
+        const asked: ResourceSelector[] = [];
+        const spelledSelectors: string[] = [];
+        let broken: string | undefined;
         for (const one of strings(grants)) {
+          /*
+           * A selector is the resource half of the role, not a grant: it is
+           * resolved here, once, and a rule that does not resolve is kept as
+           * the role's refusal rather than dropped - dropping it would leave
+           * the role's file grants unbounded, which is the widening #39713
+           * exists to end.
+           */
+          const spelled = parseResourceSelector(one);
+          if (spelled.ok) {
+            spelledSelectors.push(one);
+            const resolved = resolveSelector(spelled.selector);
+            if (resolved.ok) (spelled.ask ? asked : selectors).push(resolved.value);
+            else {
+              broken ??= resolved.problem;
+              once(`${options.path}: role ${name} names ${resolved.problem}; every file action of that role is refused until it is fixed`);
+            }
+            continue;
+          }
           /*
            * A grant written before the split, read as the one subject it did
            * name, and said once per role: a role that edited teams through
@@ -767,6 +838,16 @@ export function fileUsers(options: FileUserOptions): Users {
           else once(`${options.path}: role ${name} ${why}`);
         }
         roles[name] = kept;
+        if (selectors.length > 0 || asked.length > 0 || broken !== undefined) {
+          roleRules[name] = { selectors, asked, spelled: spelledSelectors, ...(broken === undefined ? {} : { broken }) };
+        }
+      }
+      // A file that defines roles and bounds none of them says so once: silent
+      // trust is the state #39713 was written to end, and this is the line that
+      // makes a host which names no rule distinguishable from one that declared
+      // reach on purpose.
+      if (Object.keys(roles).length > 0 && Object.keys(roleRules).length === 0) {
+        once(`${options.path}: no folder or file rule is declared on any role, so every file grant reaches the whole disk; write folder:/abs/path or file:/abs/path beside a role's grants to bound it`);
       }
       /*
        * The teams and projects, and what the memberships beside them may name.
@@ -783,6 +864,7 @@ export function fileUsers(options: FileUserOptions): Users {
       return {
         file: {
           roles,
+          ...(Object.keys(roleRules).length === 0 ? {} : { roleRules }),
           ...(teams.length === 0 ? {} : { teams }),
           ...(projects.length === 0 ? {} : { projects }),
           users: (Array.isArray(held.users) ? held.users : [])
@@ -915,10 +997,22 @@ export function fileUsers(options: FileUserOptions): Users {
   /** Replace the file, atomically, refusing to clobber one that will not parse. */
   const write = (file: UserFile): void => {
     if (read().broken) throw new Error(`${options.path} is not a user file; fix it before changing who is in it`);
+    /*
+     * The roles as the file holds them: the grants, and the resource rules
+     * written beside them.
+     *
+     * Re-emitting only the grants would take a role's `folder:` and `file:`
+     * bounds away at the first `user add`, leaving the role host-wide - the
+     * exact widening #39713 exists to end, done by this directory's own write.
+     */
+    const roles: Record<string, string[]> = {};
+    for (const [name, grants] of Object.entries(file.roles ?? {})) {
+      roles[name] = [...grants, ...(file.roleRules?.[name]?.spelled ?? [])];
+    }
     // Owner-only: the file holds hashes rather than secrets, and who may read
     // it is still nobody but the account the daemon runs as.
     writeJsonAtomic(options.path, {
-      roles: file.roles ?? {},
+      roles,
       // The teams and the projects, as they were read: the file is the whole of
       // the state, and dropping either would lose every membership naming one.
       ...(file.teams === undefined ? {} : { teams: file.teams }),
@@ -1077,6 +1171,74 @@ export function fileUsers(options: FileUserOptions): Users {
   };
 
   /**
+   * What one action of these roles reaches, which is the resource half of a
+   * grant (#39713, ADR-0037).
+   *
+   * Asked of the roles that actually hold the grant: a role that names a
+   * `folder:` rule bounds what *it* conferred, and a role holding the same
+   * grant with no rule leaves it host-wide - so the widest answer wins, which
+   * is the honest reading of a role list. A role whose rule cannot stand
+   * refuses the action instead of widening it, because dropping a broken rule
+   * would hand back the whole disk the rule was written to take away.
+   */
+  const rulesFor = (roles: readonly string[], file: UserFile, grant: Grant): ResourceRuleAnswer => {
+    const selectors: ResourceSelector[] = [];
+    let answered = false;
+    for (const role of roles) {
+      const grants = roleIn(file.roles, role) ?? roleIn(BUILT_IN, role) ?? [];
+      if (!holds(new Set<string>(grants), grant)) continue;
+      answered = true;
+      const rules = roleIn(file.roleRules, role);
+      if (rules?.broken !== undefined) return { kind: 'broken', problem: rules.broken };
+      // A role that names no rule for this grant reaches all of it, as before.
+      if (rules === undefined) return { kind: 'unbounded' };
+      selectors.push(...rules.selectors);
+    }
+    if (!answered || selectors.length === 0) return { kind: 'unbounded' };
+    return { kind: 'bounded', selectors };
+  };
+
+  /**
+   * The subject's whole file vocabulary, which is what a file-touching tool is
+   * held to when it declares paths and not an operation.
+   */
+  const FILE_GRANTS: readonly Grant[] = [
+    'file:list', 'file:get', 'file:resolve', 'file:watch', 'file:put',
+    'file:delete', 'file:mkdir', 'file:move', 'file:copy', 'file:request',
+  ];
+
+  /**
+   * What a role list reaches for files, asked once rather than per grant.
+   *
+   * The same walk as `rulesFor`, over every file grant a role holds: a role
+   * that names a `folder:` rule bounds all of them, and a role holding any file
+   * grant with no rule leaves the answer `unbounded` - the widest role wins, as
+   * it does there. A role with no file grant contributes nothing at all.
+   */
+  const fileReachOf = (roles: readonly string[], file: UserFile): ResourceRuleAnswer => {
+    const selectors: ResourceSelector[] = [];
+    for (const role of roles) {
+      const grants = roleIn(file.roles, role) ?? roleIn(BUILT_IN, role) ?? [];
+      const rules = roleIn(file.roleRules, role);
+      if (rules?.broken !== undefined) return { kind: 'broken', problem: rules.broken };
+      if (rules === undefined) {
+        // A role holding a file grant and naming no rule leaves it host-wide,
+        // and the widest role wins, as `rulesFor` reads it.
+        if (grants.some((held) => FILE_GRANTS.some((one) => holds(new Set<string>([held]), one)))) return { kind: 'unbounded' };
+        continue;
+      }
+      /*
+       * A rule bounds this role's reach whether or not the role holds a
+       * `file:*` grant: a tool that names a workspace is checked against the
+       * same answer, and reading a written rule as `unbounded` because no file
+       * grant sat beside it handed back the whole disk the rule took away.
+       */
+      selectors.push(...rules.selectors);
+    }
+    return selectors.length === 0 ? { kind: 'unbounded' } : { kind: 'bounded', selectors };
+  };
+
+  /**
    * The person, answered from the file every time the gate asks.
    *
    * The directory re-reads its file on every question, and this keeps that
@@ -1085,13 +1247,14 @@ export function fileUsers(options: FileUserOptions): Users {
    * is refused on the next command rather than the next connection, and a role
    * change is in force at the same point.
    */
+
   const principalOf = (
     record: UserRecord,
     fromIssuer: string[] = [],
     expiresAt?: number,
     minted?: TokenRecord,
     local = false,
-  ): Principal => {
+  ): DirectoryPrincipal => {
     // Said once, as the record is verified, so a role that nothing defines is
     // in the log even though every command resolves the roles again below -
     // and said only here, because a complaint per command is a log nobody
@@ -1245,6 +1408,49 @@ export function fileUsers(options: FileUserOptions): Users {
         if (live.expires !== undefined && live.expires <= Date.now()) return false;
         const allowed = live.grants === undefined ? person : new Set(live.grants);
         return holds(person, grant) && holds(allowed, grant);
+      },
+      /*
+       * What a role's own selectors bound, re-read with the roles.
+       *
+       * A role that names a `folder:` or `file:` rule beside its grants gives
+       * the file actions a reach (#39713, ADR-0037); one that names none
+       * reaches everything, which is what the start says once rather than a
+       * silent yes. A token minted with its own grants narrows *which* actions
+       * it may take and never what those actions reach, so the person's roles
+       * answer here.
+       */
+      resourceRules: (grant: Grant): ResourceRuleAnswer => {
+        const { file } = read();
+        const now = (file.users ?? []).find((one) => one.id === record.id);
+        if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
+        return rulesFor(now.roles, file, grant);
+      },
+      // The same walk for a caller that knows the call touches files and not
+      // which operation it is: a tool whose declaration names the paths.
+      fileReach: (): ResourceRuleAnswer => {
+        const { file } = read();
+        const now = (file.users ?? []).find((one) => one.id === record.id);
+        if (now === undefined) return { kind: 'broken', problem: `user ${record.id} is no longer in the users file` };
+        return fileReachOf(now.roles, file);
+      },
+      /*
+       * Whether a role of this person's says an action under a path is a
+       * question (#39713, @cto 3437ad3c).
+       *
+       * Read from the same resolved selectors the gate binds actions to, so a
+       * rule that says ask covers exactly what a `folder:` bound covers. A
+       * role whose rule does not resolve is already refusing every file action;
+       * it answers false here rather than turning that refusal into a question.
+       */
+      asksAbout: (realpath: string): boolean => {
+        const { file } = read();
+        const now = (file.users ?? []).find((one) => one.id === record.id);
+        if (now === undefined) return false;
+        return now.roles.some((role) => {
+          const rules = roleIn(file.roleRules, role);
+          return rules !== undefined && rules.broken === undefined
+            && rules.asked.some((selector) => selectorCovers(selector, realpath));
+        });
       },
     });
   };
@@ -1634,6 +1840,16 @@ export function fileUsers(options: FileUserOptions): Users {
 
     roles: async () => Object.entries(read().file.roles ?? {}).map(([id, grants]) => ({ id, grants: [...grants] })),
 
+    /*
+     * The rules the file wrote that cannot stand, for the daemon's start
+     * announcement (#39713). Read from the file as it is now, as everything
+     * here is, so an operator who fixes one hears the next start say nothing.
+     */
+    brokenRules: () => Object.entries(read().file.roleRules ?? {})
+      .flatMap(([role, rules]) => (rules.broken === undefined
+        ? []
+        : [{ role, spelled: [...rules.spelled], problem: rules.broken }])),
+
     addRole: async (id, grants) => {
       if (!SPELLABLE.test(id)) throw new Error(`${id} cannot name a role: it may not hold a space, a colon or a star`);
       /*
@@ -1951,3 +2167,15 @@ export function fileUsers(options: FileUserOptions): Users {
     },
   };
 }
+
+/**
+ * What one principal reaches for one action, asked exactly as the gate asks it.
+ *
+ * A listing derived from the same rules rather than a second implementation:
+ * `bounded` names the folders and files that are reachable, and `unbounded` is
+ * what a role with no rule answers. A test compares this answer with what
+ * enforcement does over a sampled set of paths, so a listing that drifted from
+ * the gate fails rather than reassuring anybody.
+ */
+export const resourceReach = (who: Principal, grant: Grant): ResourceRuleAnswer =>
+  who.resourceRules === undefined ? { kind: 'unbounded' } : who.resourceRules(grant);

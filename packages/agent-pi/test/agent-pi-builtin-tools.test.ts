@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { clearFolder } from '../../../tools/holders.ts';
 import { openPi } from '../src/backend.js';
 import type { BackendOptions, PiBackend } from '../src/backend.js';
 import type { AgentView, Bag, Engine, PluginHost } from '../../sdk/src/types/index.js';
@@ -16,7 +17,7 @@ const backends: PiBackend[] = [];
 
 afterEach(() => {
   for (const backend of backends.splice(0)) backend.dispose();
-  for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of temps.splice(0)) clearFolder(dir);
 });
 
 const tempDir = (): string => {

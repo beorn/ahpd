@@ -3,8 +3,9 @@
 Seeded 2026-11-24 from #38158 (@dev/6, per @cto 193269b5 / b443133f); completed 2026-11-24 by
 @dev/1 from the 70-patch rebase census (#38120).
 
-This list measures the operator's "zero patches" target. One line is one patch carried on
-beorn `main` over `upstream/main` (ahpio/ahpd): commit(s) · what · why (issue) · upstream status.
+This list measures the operator's "zero patches" target. Each carry row names the behavior,
+its commits on beorn `main`, its issue and its upstream status. The replacement rows account for
+behavior we now take from ahpio/ahpd even when our original commits remain in Git history.
 
 Moved from `hh/integration` to `main` on 2026-11-25 by @dev/6 (@cto 882d5e88): `main` is the release line, so the
 list of what we carry lives here. Every row names commits on `main`. A row whose change is still only on
@@ -51,9 +52,9 @@ Upstream status is one of:
   commits carried, 0 upstream-equivalent** (`git cherry upstream/main origin/main` is `+` for all
   108), so this pass offers no drop: nothing we carry has reached upstream by patch-id.
 - 100 shas were already named here. The 29 whose change had no row are added below.
-- Of the 16 named shas that are not ancestors of `main`, 9 are hh/integration twins already paired
-  with their main commit on the row itself; the rest are the five #38233 commits, `c6f74e9d0` and
-  `535303cf5`, each already marked awaiting its author's PR.
+- At this census, 16 named shas were outside the measured `main`. Nine were hh/integration twins
+  paired on their rows. The other seven were the five #38233 commits, `c6f74e9d0` and `535303cf5`.
+  `c6f74e9d0` has since landed through `bdfc82e75`.
 - 3 more hh/integration-only fixups had no row and landed in this pass: `7eb7aae9a` with the #38233
   row (PR #22), `173a6ff76` and `c24cccacf` under Rebase repairs and test-only fixups (PR #24).
 - The 29 newly rowed commits split 24 `upstream ask not written` and 5 `not upstreamable` (2 of them
@@ -66,21 +67,43 @@ Upstream status is one of:
 
 ## Patches
 
+### ACP: explain why an image was sent as a reference
+
+- `f5643b378` · log `IMAGE_UNSUPPORTED` or `OVER_SIZE_CAP` when ACP sends an image as a reference. The warning names the attachment ID when supplied, otherwise the label, and reports the existing size limit when exceeded. · #39931 · [upstream PR #563 merged](https://github.com/ahpio/ahpd/pull/563) as `ad79ec294`; carry the exact source delta until the fork takes that merge.
+
+### SDK: changeset reads preserve the checkout index
+- (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
+
+### ACP: managed seats adopt the current Codex adapter at spawn
+
+- `2313e766` · resolve the held command and each argument against the installed trial bundle when both paths have matching managed provenance and relative file paths. Stored records and custom paths keep their original values. · #39837 · not upstreamable: the matcher names hh's Nix trial outputs. Remove when agent records store plugin-root-relative paths and resolve them at spawn (#39840).
+
+### Host: a replacing Hab steward retains idle residency
+
+- `7bdfe45e` · an authenticated Hab steward client retains the watches of its resident sessions during the existing disconnect grace. Its replacement takes each watch when subscribed, and expiry releases it with the affected session and elapsed gap in the log. · #39851 · fork-only while identified by Hab's managed client ID. Remove when upstream can express and preserve the same residency across an authenticated maintenance reconnect.
+
 ### Listener: a web page this host does not serve cannot open the socket
-- (this branch) · the WebSocket handshake now refuses an `Origin` this host does not answer to, before the token is looked at: 403 `@gate/ws-foreign-origin: this host does not answer a web page at <origin>`. The origins answered are the loopback names at the bound port, the deployment's own `resource` name, and each `--origin`, read per request from the same `apiOrigins` the HTTP API mount uses. A client that sends no `Origin` (every program) is unaffected. Measured before the change on a tokenless host: a page origin opened the socket and answered `resourceRead file:///etc/hostname` and `resourceWrite`; with a token the same page was 401, so the origin gate is the defence that holds when a token leaks. The plain answers (401, 426, and the 403 refusal) no longer send `access-control-allow-origin: *`, so a page served anywhere cannot fingerprint a local host by reading a status · #39719 · upstream ask not written (upstream `main` captures `Origin` and never compares it, and its plain answers send `access-control-allow-origin: *`)
+- `999769418`, `e4e77eedc` · the WebSocket handshake now refuses an `Origin` this host does not answer to, before the token is looked at: 403 `@gate/ws-foreign-origin: this host does not answer a web page at <origin>`. The origins answered are the loopback names at the bound port, the deployment's own `resource` name, and each `--origin`, read per request from the same `apiOrigins` the HTTP API mount uses. A client that sends no `Origin` (every program) is unaffected. Measured before the change on a tokenless host: a page origin opened the socket and answered `resourceRead file:///etc/hostname` and `resourceWrite`; with a token the same page was 401, so the origin gate is the defence that holds when a token leaks. The plain answers (401, 426, and the 403 refusal) no longer send `access-control-allow-origin: *`, so a page served anywhere cannot fingerprint a local host by reading a status · #39719 · upstream ask not written (upstream `main` captures `Origin` and never compares it, and its plain answers send `access-control-allow-origin: *`)
 
 ### Server: a declared users file that is not there stops the start
-- (this branch, `221f1c704`) · a start whose `--users` flag or configured users path does not read as an object stops before the directory is built: `@gate/host-users-missing: <path>` plus the remedy (`{"users": []}` is a valid directory that names nobody). Missing (`ENOENT`), unreadable, empty, non-JSON, array and scalar each refuse; `{"roles":{},"users":[]}` starts · #39719 · not upstreamable (the users file is our join shape, not upstream's)
+- `221f1c704` · a start whose `--users` flag or configured users path does not read as an object stops before the directory is built: `@gate/host-users-missing: <path>` plus the remedy (`{"users": []}` is a valid directory that names nobody). Missing (`ENOENT`), unreadable, empty, non-JSON, array and scalar each refuse; `{"roles":{},"users":[]}` starts · #39719 · not upstreamable (the users file is our join shape, not upstream's)
 
 ### SDK: revoked principals lose live access
-- (this branch) · close a removed principal’s WebSocket with `principal-removed`, release its subscriptions, and recheck the queued principal before dispatching a turn. Shared host turns already running continue. A removed principal’s client-owned relays end with its connection, as on disconnect. Upstream `people-roles-and-grants.md` keeps the socket open · #39634 · upstream ask not written
-- (this branch) · check standing at the hub before queued work or steering reaches its backend on a joined node. The reverse request carries only the nested session and queued item ID. Unconfirmed work stays pending with a visible waiting status and bounded retries. Revoked work is refused by name. · #39712 · upstream ask not written
+- `04aa08292`, `c3b258baf`, `331c13ae0` · close a removed principal’s WebSocket with `principal-removed`, release its subscriptions, and recheck the queued principal before dispatching a turn. Shared host turns already running continue. A removed principal’s client-owned relays end with its connection, as on disconnect. `ahpd users remove` says whether the person's credentials were revoked. Upstream `people-roles-and-grants.md` keeps the socket open · #39634 · upstream ask not written
+- `159ecd2ad`, `fb2e8b6fc`, `0c4810bb4`, `c144eb6de` · check standing at the hub before queued work or steering reaches its backend on a joined node. The reverse request carries only the nested session and queued item ID. Unconfirmed work stays pending with a visible waiting status and bounded retries. Revoked work is refused by name. · #39712 · upstream ask not written
+
+### SDK: one access model — actor, resource, rule, one checkpoint, one audit
+- `7bc3dbe29` (PR #187), `16f258dbe`, `5939fe76f` · a role bounds its file grants with `folder:` and `file:` selectors in the same array; an `ask:` before a selector makes that place a question for a person and outranks Allow All; a rule that does not resolve keeps the host up, refuses that role's file actions by name and says so at start · #39713 · upstream ask not written (open overlap with upstream's brief *File access is full or controlled*, which proposes a `folders` field)
+- `3555afd4e` … `951a7280b` (12 commits, PRs #188–#197) · one actor record with provenance (`actor.ts`: person, agent instance, plugin; proven or claimed, never a boolean), typed resources with a parent chain, `allow|deny` rules carrying a resource selector beside a role's existing grants (`resourceRules` in `access/users.ts` and `types/users.ts`, realpath containment so a symlink or `..` escape is refused by name), one `authorize(actor, action, resource)` checkpoint in `admission.ts` beside `accessLine`, one written audit row per decision shared by writer and reader (`access/auditline.ts`) and read back by `ahpd audit`, `resourceReach` with a test asserting it equals enforcement over a sampled set, and one loud trust-everyone line for a host that declares no policy. 41 files, +2700/−219 · #39713 · upstream ask not written (upstream's `admission.ts` has no resource-scoped checkpoint and no `accessLine`, `types/users.ts` has no `resourceRules`, and `packages/server/src/commands/audit.ts` is absent; the ask is drafted and awaiting the operator's card)
+
+### Release: the pack step lists every package the pin names
+- `a6005e837` · `scripts/pack-fork-release.mjs` packs `@ahpd/agent-claude` too: the list it packed from left that package out, so the `hh-39719-f61a2cfe` tag answered 404 for `ahpd-agent-claude-0.16.0-beorn.f61a2cfe.tgz` while hightea pinned it, and a consumer bumping to the new tag could not install. A test now names agent-claude beside services, the two packages hightea pins that the list once missed · #39829 · not upstreamable (the fork release builder is ours, not upstream’s)
 
 ### Release: the published tarballs run on node 22
-- (this branch) · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
+- `356bd7779` · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
 
 ### Host: a cancelled turn drains the chat's queue
-- (this branch) · a cancelled turn ends as `chat/turnCancelled` with `reason: 'cancelled'` unless a person's stop asked for it (`reason: 'interrupted'`), and the queue drain starts the head after the first and nothing after the second; before, only `chat/turnComplete` drained, so a wake queued behind a cancelled turn waited for a turn nothing would start · #39357 · upstream ask not written (the reference host's queueDrainContribution has no cancel branch either; the ask needs the reason field first)
+- `0b23f7638`, `51feab04a` · a cancelled turn ends as `chat/turnCancelled` with `reason: 'cancelled'` unless a person's stop asked for it (`reason: 'interrupted'`), and the queue drain starts the head after the first and nothing after the second; before, only `chat/turnComplete` drained, so a wake queued behind a cancelled turn waited for a turn nothing would start · #39357 · upstream ask not written (the reference host's queueDrainContribution has no cancel branch either; the ask needs the reason field first)
 
 ### SDK: idle WebSocket client liveness
 - `ac2ff15b4` · keep clients that answer WebSocket Ping connected and give a real heartbeat timeout a close reason · #39178 · upstream ask not written (upstream `2dda46a83` still sends a reverse JSON-RPC ping from the listener)
@@ -89,14 +112,20 @@ Upstream status is one of:
 - `1f79f76`, `fea7def`, `dde2741` · sign a scoped Ask index create or withdrawal for the enrolled Hightea plugin · #39454 · not upstreamable as written (the daemon owns the Hightea alert text and the key on its host so the plugin can request a structured operation without receiving the key)
 
 ### ACP: a record is offered only the MCP servers it names
-- `660c4e2` · an agent record may carry `mcpServers`, the names in the host's catalog that its sessions are offered; absent inherits the whole map, present is exactly those on create, load and resume, and an unknown name fails the session by name · #39079 · upstream ask not written (the field is generic; no ask prepared)
+- `660c4e2` · an agent record may carry `mcpServers`, the names in the host's catalog that its sessions are offered; absent inherits the whole map, present is exactly those on create, load and resume, and an unknown name fails the session by name · #39079 · upstream ask not written (the field is generic; no ask prepared). Upstream `0f9ce0e39` now does the same, with four matching cases; ours still pass at `9686f56a`. Drop candidate on the next rebase once upstream's cases pass on the fork (#40086)
+
+### ACP: a spawned server gets an allowlisted environment
+- `bcdbf7af3`, `891ec1d90` · an ACP server is spawned with a portable allowlist (PATH and HOME, user, temp and terminal variables, `LANG`, `LANGUAGE` and seven named `LC_` variables, proxy and certificate variables) plus its record's own `env`, never the host's whole environment; a pass-list prefix never selects a credential name (`looksLikeCredentialName` in the sdk) · #39633 · upstream ask not written
 
 ### ACP: session status reports unshown updates
 - `47af0c017` · report the bridge's count of unshown ACP updates in session subscription snapshots · #38163 · upstream ask not written (uses the bridge counter carried by the agent-started turn patch)
 
 ### MCP credential lifetime
-- `612b12233`, `3ee02b122` · targeted revocation drops the backend's copy. The HTTP proxy reads the current credential after the request body arrives · #39554 · upstream ask not written (both changes use the existing MCP credential hooks)
-- `16dee5162`, `c9cf761e0` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
+- `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers · #39198 · upstream #557 and upstream ACP both passed the first protected call to the Hightea HTTP fixture at `3f3f4f80`. Keep the declaration for fork Pi and the managed Hightea path: upstream Pi delegates MCP to extensions, and the fleet prepare code declares `requiresClientToken` and `Hightea-Host` together to select delivery-scoped credentials in fork ACP and Pi. The distinct delivery scope is recorded in `1b3f2981c`.
+- `52ddd2bba`, `08ee423a2` · targeted revocation drops the backend's copy. The HTTP proxy reads the current credential after the request body arrives · #39554 · upstream ask not written (both changes use the existing MCP credential hooks)
+- `1b3f2981c` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
+
+- `f22959b41` · a targeted MCP token is also revoked at its backend from the handshake (`host/handshake.ts`) · no issue named in the commit (the #39554 work) · upstream ask not written
 
 ### Host: chat binding and conversation provenance
 - `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · upstream ask not written (generic host ordering bug; no ask prepared)
@@ -112,28 +141,29 @@ Upstream status is one of:
 
 ### Host: prompt settlement, sleep and stop window
 - `eb5b5e402`, `af158c8b1` · durably settle the exact initial prompt (red test plus fix) · #35139 · upstream ask not written (upstream `93b232b89` settles an automation run, not the prompt)
-- `9f1716148`, `8c1632147`, `e1b7097f2`, `c7148ced8` · sleep an archived or never-spoken chat whose session is not resumable, and ask for the sleep on every archive offer. `c7148ced8` restores it on the 0.16-rc2 rebase as a `stop` sleep reason plus the watcher-naming refusal: that rebase dropped `8c1632147`'s hunk AND its three tests silently, so **a rebase must check `packages/sdk/test/session-sleep.test.ts` row `#37426:*`** (#37426, hh #39561) · #37426 · upstream ask not written
+- `9f1716148`, `8c1632147`, `e1b7097f2`, `078786736`, `c7148ced8` · sleep an archived or never-spoken chat whose session is not resumable, and ask for the sleep on every archive offer. `078786736` restores it on the 0.16-rc2 rebase (`c7148ced8` restores its tests) as a `stop` sleep reason plus the watcher-naming refusal: that rebase dropped `8c1632147`'s hunk AND its three tests silently, so **a rebase must check `packages/sdk/test/session-sleep.test.ts` row `#37426:*`** (#37426, hh #39561) · #37426 · upstream ask not written. On 0.16.0 final an `archive` sleep follows upstream #548 too: a never-spoken chat that cannot be resumed sleeps for it, and one with turns stays awake (upstream tests restored, the 0.15-form `#37426` archive test retired; #40063)
 - `e6ed9944d` · name a failed sleep instead of swallowing it · #37577 · upstream ask not written
 - `2dae899b5` · an unlist drops the row and preserves the provider conversation · #37603 · upstream ask not written
 - `0a4e5e621`, `2bd750451` · a row whose recorded agent is not loaded is disposed as `{ kind: 'disposed-orphan', … }`: row and chats forgotten, unlisted mark written under the host's id and the conversation's own, no backend delete · #39031 · upstream ask not written
 - `7e3d57f33` · an unlisted id is answered from its mark in `catalogueRow`, before any backend `find` or listing, so a subscribe to a disposed or unlisted session says -32001 at once · #39031 · upstream ask not written
 - `26303059d` · a throwing close still releases the session folder; restart cases release the old store · #37472 · upstream ask not written
-- `39f5cc389` · turning an agent off sleeps each of its sessions (`stopWhenQuiet`; a running turn finishes first), never removes them · no issue · upstream ask not written (`stopWhenQuiet` absent upstream; upstream's disable only writes `mode: disabled`)
+- `39f5cc389` · turning an agent off sleeps each of its sessions (`stopWhenQuiet`; a running turn finishes first), never removes them · no issue · upstream ask not written (`stopWhenQuiet` absent upstream; upstream's disable writes `mode: disabled`, and since `ac6d69fe6` a session of a turned-off agent is not woken, but its live sessions are not slept)
 
 ### Host: turn, join and catalogue
-- `3c0500e36` · fence the post-abort unwind across host, agent-acp, agent-claude and agent-cofold · #35154 · the source fence is upstream in `c69d04ff` · #38493 removes the fork-only input-request turn stamp
+- `3c0500e36` · fence post-abort input at its source · #35154 · upstream behaviour merged in [#393](https://github.com/ahpio/ahpd/pull/393) (`bcec57901`, rewrite `c69d04ffc`). This rebase drops the fork's wire `turnId` extension for chat questions. Hightea matches chat input by session and chat and retains `turnId` for approvals.
 - `d0e6bf9b5`, `2453628ee`, `e107907ed` · scope nested child sessions by hub and inner id, dispose joined sessions from their durable scope, with the two-host test · #37250 · upstream ask not written (`joinedSessionIds` absent upstream)
 - `780688f0f` · avoid duplicate provider assignments and track fork identity honestly · #34955 · upstream ask not written
-- `adcbeece7` · list each record's own folder so a same-account thread is not credited to another record · no issue filed (context #32996) · upstream ask not written
-- `bdfc82e75` (merge; hh/integration `c6f74e9d0`) · agent-acp marks and reports the turns an agent starts itself; an update outside every turn is counted and warned, never dropped silently · #38159 · posted https://github.com/ahpio/ahpd/pull/462 (2026-11-24, operator D292; beorn fix/updates-outside-a-turn-r6, rebased on upstream 7d927326c)
+- `0c8a77d93` · one catalogue cache shares in-flight reads by record and folder, expires all entries using a monotonic clock, and distinguishes unavailable listings from empty ones · #39705 · upstream ask not written.
+- `bdfc82e75` (merge; hh/integration `c6f74e9d0`) · agent-acp reports the turns an agent starts itself; an update outside every turn is counted and warned · #38159 · [#462](https://github.com/ahpio/ahpd/pull/462) closed unmerged. Keep the marks: the fleet's Claude adapter and patched Codex emit them, and managed-seat idle proof consumes them. Upstream's 30-second own-turn silence clock split the saved 32-second loopback turn. Removal needs proof that the actual producer turns and idle verdicts survive without the marks.
 - `bdfc82e75` (merge; hh/integration `27f6093df`, `c46e0acf0`) · a listed row two harnesses read that no record names is nobody's; the agent its opening caller names claims it, and an open that refuses puts the row back nobody's · #38259 · upstream ask not written (the guess is the catalogue's own fallback, absent upstream only as a behaviour: no ask is prepared yet)
 - `bdfc82e75` (merge; hh/integration `36e74920d`, `f3e4911f1`) · each open tool call carries its own silence bound (900 s by default, per-call timers, the turn ended naming the call, its open age, its silence and the bound) · #38695 (@cto fb984750) · upstream ask not written (the disarm it replaces is fork-only, #38786 `tools.size > 0`, absent upstream; a bound on an unreported open call is plausibly upstreamable and no ask is prepared yet)
 
 ### Host: a slow client is bounded
-- `7b995dde4`, `8ff50a503` · a client is closed for the queue behind the frame in flight, not for the frame, so a session snapshot heavier than `clientQueueBytes` no longer turns into a close-and-reconnect loop · #38703 · upstream ask not written (the bound is our own; upstream has no `clientQueueBytes`)
+- `7b995dde4`, `8ff50a503` · a client is closed for the queue behind the frame in flight, not for the frame, so a session snapshot heavier than `clientQueueBytes` no longer turns into a close-and-reconnect loop · #38703 · upstream ask not written (was our own bound). **Replaced by upstream** `1fed4b68f` (host/106, `clientQueueBytes`): the 0.16 merge kept upstream's `rpc.ts`, these commits' four tests are gone at `9686f56a`, and upstream's "is written to while its queue is under the limit, whatever the frame weighs" covers the heavy-snapshot loop. Whether a frame's already-written part is left out of the count (`8ff50a503`) is not measured. Drop this row on the next rebase (#40086)
 
 ### acp: a tool call's label is one short line
-- `716fb5714` (merge; hh/integration `1260016ef`) · a tool call's label is one line - the first line of the ACP title, trimmed, capped at 80 characters, and the cap counts characters so it never splits a surrogate pair - so `displayName`, the ready's `invocationMessage` and the completion's `pastTenseMessage` stop repeating one whole command three times in every snapshot that holds the call; `toolInput` and `confirmationTitle` keep every byte · #39004 (@cto 22b90b43) · upstream ask not written (plausibly upstreamable: any client drawing a call row spends the same bytes; no ask is prepared yet)
+- (detached #39705 candidate) · replay upstream #554's blank-title fallback to the tool name and call ID, with the fork's existing one-line, 80-character label bound applied to either fallback.
+- `716fb5714` (merge; hh/integration `1260016ef`) · keep the Unicode-safe 80-character cap when a blank title falls back to the tool name or call ID. The ready and completed messages keep the existing `Running` and `Ran` wording. Upstream #512 carries the same cap for the primary title and preserves the full tool input · #39004 (@cto 22b90b43) · upstream ask not written for the remaining differences.
 
 ### acp: openings, native identity and custody
 - `bdfc82e75` (merge; hh/integration `923c7472e`) · a session that declared tools says so when `hostTools` leaves them out · #38864 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
@@ -155,26 +185,32 @@ Upstream status is one of:
 
 ### acp: prompt and opening silence bounds
 - `bdfc82e75` (merge; hh/integration `1690a1487`) · one clock is always armed (`LAST_RESORT_TURN_MS`, 60 min), so a turn whose only open thing is a tool call or a request this client owes cannot wait for ever · #38919 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
-- `0023153d4` (merge; PR #107) · a request this client owes the server carries its own bound (`TOOL_REQUEST_BOUND_MS`, 15 min by default, `toolRequestBounds` per protocol method): armed where the request opens, cleared by its answer, and on expiry that request is answered with a typed error naming the method and the wait so the agent goes on - while the 60-minute last resort above stays the outer clock · #39045 (@cto ruling 2026-11-27) · upstream ask not written (no bound on a request the client owes upstream)
+- `0023153d4` (merge; PR #107) · keep the fork's 15-minute default for requests owed to the server, with the 60-minute outer clock. Upstream #518 has the per-method deadline and typed expiry, with no deadline by default. The permission and form cleanup on expiry are covered by the follow-up rows below · #39045 (@cto ruling 2026-11-27).
 - `618fbb1e8` · a permission nobody answered inside its tool-request bound leaves the chat when that bound answers the server: the call is said confirmed as `skipped` and the session's entry for it goes, rather than staying drawn as a decision nothing would receive; and a session's own connection keeps the record's `toolRequestBoundMs` and `toolRequestBounds`, which it used to drop for the 15-minute default · #39441 · upstream ask not written (the bound itself is ours, #39045 above; upstream 0.16.0-rc.2 takes a withdrawn form question off the chat, and a form question's expiry comes with that merge)
 - `cfb6e7da6` (on PR #143) · a form question nobody answered inside its tool-request bound leaves the chat when that bound answers the server: the question is completed as `cancel` and the session's entry for it goes, as a question the server withdraws does; the give-up signal is combined with the server's own (`AbortSignal.any`), so neither path is lost · #39441 · upstream ask not written (upstream v0.16.0-rc.2 takes a withdrawn form question off the chat; the bound that expires it is ours, #39045 above)
 - `63213b86b`, `130b99603`, `84b2752b1` · a turn is the chat's running turn only once its prompt began; a server that never answers the handshake, `session/new`, `session/load` or `session/resume` fails its turn by name after `startAnswerMs` of silence (60 s; the clock restarts on every chunk) · #38705 · upstream ask not written (`startAnswerMs`, `promptBegun` absent upstream)
+- (detached #39705 candidate) · authentication, catalogue listing, model, mode and configuration RPCs use the existing fork connection silence bound. Upstream #554 (`2defa8713`) names the same stalled methods at its `openingQuietMs` bound. Replayed here through `startAnswerMs` to preserve existing fork configuration and wait ownership.
+- (detached #39705 candidate) · upstream #554's opt-in `turnLimitMs` measures total prompted-turn time. The fork owns it at its existing connection deadline and retains the separate reset-on-progress inactivity policy. Zero remains the default.
 - `436268cd8`, `ff51a9ad7`, `ab776c51f`, `ddfddb621`, `54efa8483` · bound `session/prompt` too: a prompt the server goes quiet on ends its turn by name and frees the chat; no clock while the server waits on us or runs a tool it reported; ten times the bound once the prompt has begun to answer; a comment names the Gateway deadlines the bounds stay under (@dev/6, PR #73) · #38786 · upstream ask not written (no prompt bound upstream)
 - `a12418e7c` (merge) · a stop whose server never answers the prompt it stopped ends here: `STOP_END_BOUND_MS` (30 s, a named constant - no record setting, @cto 2026-11-27) ends the turn `cancelled` with one warn line naming the session, turn, wait and pid, then lets that server go on the failed-send path so the next turn opens its own · #38889 · upstream ask not written (no stop bound upstream)
 
 ### Host: MCP server tokens and the pass-through
 - `70d20178e`, `b2aa7a345` · a renewed MCP server token applies on arrival, and what a server took is recorded only once the reconnect that carries the token has taken · #38500 · PR pending card: text and tests ready on `upstream/38500-renewal-clean` = `fc8b490fa`, one commit over `upstream/main` `3bbd6d5f6` (was `f0e09da1c`), root `tsc` 29 lines unchanged and the two touched suites 10/10
 - `429ab9a43`, `c09b3c80d` · an expired server token reads as that server's `authRequired` state (`Session.expired`), and stays `auth/required` on the session when the backend will not or cannot say it · #38500 · PR pending card: text and tests ready on `upstream/38500-expiry-state` = `e1a23f511`, stacked on the row above; root `tsc` 29 lines unchanged and the two touched suites 12/12
-- `0dd84de8d`, `83c7da1b4`, `4d12e6f76` · one sdk builder for an MCP server's customization and id, and agent-acp publishes its configured MCP servers as customizations, so a targeted token can name one · #38500 · upstream ask not written (`mcpServerCustomization` absent upstream)
-- `abfb33748`, `46fa719e9`, `41bf02a30` · a pass-through to an upstream MCP server on the tools listener (`openProxy`, `Start.proxyServer`), RFC 9728 `protectedResource` moved to the sdk with the named metadata URL, and agent-acp reaches configured HTTP MCP servers through it so a renewal arrives · #38500 · upstream ask not written (`openProxy` absent upstream)
+- `0dd84de8d`, `83c7da1b4`, `4d12e6f76` · one sdk builder for an MCP server's customization and id, and agent-acp publishes its configured MCP servers as customizations, so a targeted token can name one · #38500 · present upstream at `aae039fab`. Upstream #553 and the fork both keep server identity fixed when extra fields are supplied. Drop decision awaits the final-tag replay.
+- `abfb33748`, `46fa719e9`, `41bf02a30` · a pass-through to an upstream MCP server on the tools listener (`openProxy`, `Start.proxyServer`), RFC 9728 `protectedResource` moved to the sdk with the named metadata URL, and agent-acp reaches configured HTTP MCP servers through it so a renewal arrives · #38500 · these interfaces are present upstream at `aae039fab`. Keep the fork's terminal JSON-RPC refusal and separately tracked Hightea token scope and answer budget.
+- `c52d49dc1` · bound an MCP tool response through the body, including after headers arrive, and return a named JSON-RPC error to the waiting call on silence · #39585 · carried. Upstream #553 bounds receipt of headers and leaves the response body unbounded. The fork also keeps ordinary GET streams open across the tool answer budget.
 
 ### Host: plugin starts, plugin sessions and permission rules
-- `e6dd2d9b5`, `d8b973dfc` · a start that skipped a plugin is written to `plugin-failures.json` beside `daemon.json`, which `ahpd doctor` and `ahpd status` report, with the plugin's credentials cleared from the line · #38645, #38646 · upstream ask not written (`plugin-failures.json` absent upstream)
+- `e6dd2d9b5`, `d8b973dfc`, `f12b2c11e` · a start that skipped a plugin is written to `plugin-failures.json` beside `daemon.json`, which `ahpd doctor` and `ahpd status` report, with the plugin's credentials cleared from the line · #38645, #38646 · upstream ask not written (`plugin-failures.json` absent upstream). The 0.16.0-rc.2 merge `a4dd02297` dropped doctor's read of the record, and `f12b2c11e` restores it (#40086)
+- `3939d48c6`, `f62d06fd8`, `5b52f027f` · restore what the 0.16.0-rc.2 replay lost (the plugin line's `withoutMarkedSecrets` and `secretsIn`, the update's own manifest check, the service identity); clear a marked secret at every alert level, not only `error`; keep one URL redaction marker across repeated passes · #38500, #39791 · not upstreamable as written (restores fork rows above)
 - `b4bcefbca` · a plugin session without `close()` is logged once and treated as closed, so dispose and stop no longer break · #38506 · upstream ask not written
 - `86d8dd111` · a permission rule that can match nothing (unparsable, or a bare MCP tool glob) is warned once by name · #38499 · upstream ask not written
 
+### agent-pi: Streamable HTTP MCP and per-turn auth
+- `073976a5a`, `a37e97a74`, `383873685`, `ba60537b5` · agent-pi gets a Streamable HTTP MCP client with per-turn auth; a malformed MCP reply throws; vault header secrets are redacted through one credential-header predicate in `access/vault.ts`; its test fixtures clear through the shared helper · no issue named in the first three commits (`ba60537b5`: #39788) · upstream ask not written
+
 ### Plugins: channel operations
-- `e0dab3d69`, `b30a23839` · a plugin's channel offers operations to `invokeOperation`, then brought in line with the reviewed upstream version · #38502 · posted https://github.com/ahpio/ahpd/pull/474 (upstream carries it as `e47b5f9cd`; ours differs by patch-id until a sync takes upstream's)
 - `682418ef5` · `invokeOperation` tells a channel's `run` who sent the command (`caller: { client, owner }`) · #38277 · upstream ask not written (`OperationCaller` absent upstream)
 
 ### Records: exclusive creation
@@ -187,7 +223,6 @@ Upstream status is one of:
 - `3816350c8` · an agent session's zsh gets the reference's fixups: `VSCODE_AGENT_ZSH_FIXUPS=1` for a session claim on zsh, so the shipped `shellIntegration-rc.zsh` turns off bang history and turns on inline `#` comments, as VS Code's agent host does (`agentHostTerminalManager.ts`, `createTerminal`) · #38983 · upstream ask not written (checked: upstream main `3bbd6d5f6` sets no `VSCODE_AGENT_ZSH_FIXUPS`; its `shell-tools.test.ts` zsh case is red wherever zsh is installed)
 
 ### Test infrastructure
-- `5325323da` · run Vitest in Inhab on the shared host so detached descendants, scratch, and home are removed together on every exit · #39298 · not upstreamable as written: uses the shared host's Inhab
 - `080627f51` · `users-gate-sessions.test.ts` reads an automation run once it has left `pending`: `runAutomation` answers before the run's checks settle it · #38983 · upstream ask not written (upstream's test reads the run at once)
 - `0535e7929`, `bb37b23c8` · detect checkout Git mutations during ahpd tests, and isolate ahpd workspaces from ancestor Git discovery · #37182 · upstream ask not written (tests only; `AHPD_TEST_REPOSITORY` absent upstream)
 
@@ -198,6 +233,7 @@ Upstream status is one of:
 - `326837da6` (PR #22; hh/integration `6dc16d309`, `ef7eb440a`, `50af536bbc`, `25d15c7dec`, `d6e8b735d`, `7eb7aae9a`) · count every write on an agent record and let a write say which revision it read; keep the secrets a saved row shows; let a plugin write a `user:`-owned record only while that owner lists it in `delegates` on the record, keeping the owner, logged after the write lands · #38233 (@cto dea0a98b) · upstream ask not written (host-side owner rule and write count; no upstream issue names either)
 
 ### Services: machine-local switches
+- `efd8c69ec`, `ff4d39553` · the Services driver serializes daemon and local put/remove through the file revision check and Compose reload, and can select a machine-allowed installed Ahpd wrapper for one existing row · #38276 / #39545 · fork-only: the hosted Services control plane owns its machine file.
 - `d82d697ed` (hh/integration `67799d139`) · `@ahpd/services` `machineSwitches(configDir)`: allowRemoteCommands and allowRoomAsks under a `machine` key in config.json that root config does not serve · #38277 (@cto 8033ccb4) · not upstreamable: the services package, now `@hallohuman/hightea-services`; upstream has no services package (ADR-004 amendment 6)
 - `9b7bd1b3f` (hh/integration `1a7e8f52b`), `4027fc96d` (hh/integration `6e6f65762`) · `@ahpd/services` process-compose driver: `listServices`/`putService`/`removeService`/`controlService`/`serviceLogs`; last `-f` file only, sha256 ifVersion, range-splice edits, read-only rules, 0600 change log, reload over the Unix socket · #38277 slice 1 (@cto) · not upstreamable: same services package
 - `178dc5f65` (hh/integration `163563a48`), `540754037` (hh/integration `54e5d3de0`), `54fa98c0c` (hh/integration `5ce94713c`), `acb6a760a` (hh/integration `849057267`), `fccbe345e` (hh/integration `076967b87`) · `@ahpd/services` as a plugin: `x-ahpd/services/{list,put,remove,start,stop,restart,logs}` under the `services` grants (every caller remote: a handler is told no transport), drift alerts `services-drift:<what>` at start and every 5 minutes (names process-compose holds vs the `-f` files, file sha256 vs the hash last written or acknowledged in `services/drift.json`), a person at the machine driving services in-process, acknowledge, backup and create-only restore · #38277 slice 2 (@cto) · not upstreamable: same services package (`540754037`'s six lines of `main.ts` only load it)
@@ -212,6 +248,7 @@ Upstream status is one of:
 - `ad91a9dd8` · `@ahpd/services` record equality: `same()` compares mapping keys in any order (arrays keep theirs), so an edit whose patch named a field before `name` is not refused as "did not read back as the record" · #38899 (@dev/luna6) · not upstreamable: same services package
 - `d5f9e6e7d`, `0686aa13d` (merge `d2cc697a9`, PR #93) · `@ahpd/services` second driver: systemd --user units, as a `systemd-user` arm of `Machine`'s backend union beside `process-compose` (one `Driver` type, no SDK or registry); `put`, `start`/`stop` (`systemctl --user enable`/`disable --now`) and `remove`, other methods refused `NOT_SUPPORTED` by name; the customer install's Linux boot item is written, enabled, disabled and removed through it, so it is the one writer of user units · #38277 row 9 (@cto aaef896c, aed9c6e8) · not upstreamable: same services package
 - `ed91080f3` (merge, PR #163) · `@ahpd/services` carries each service's declared owner (`x-hh-owner`) and its live memory episode in the services snapshot: alarm or kill, the measured RSS and limit, a kill's restart pids, and an `unmeasured` reason with no byte fields when a pass could not read the service; the episode is dropped only by a measured pass below the alarm, and `services-drift:memory:` joins the named channel prefixes · #39617 (@cto 4b173444, f6128707) · not upstreamable: same services package
+- `d171c8712` · the services plugin refreshes Compose status before publishing a memory episode transition so the steward can clear a hot-added service's measured recovery · #39777 · not upstreamable: same services package
 
 ### Deploy: a customer host install and a git deploy driver
 - `250b9a040`, `660c68dbd`, `e67e9ddc6`, `f4e97111d`, `b7f54963b`, `16fe9d2ed`, `1676d7a99`, `777d90ebe` · a customer host install manifest and plan, apply and uninstall from it, a step's exec modes, a resumable record, keep-vs-purge, named refusals for thrown effects, one `activateRelease` that journals the switch, an explicit install root so `$AHPD_HOME` is honoured, npm's own sha512 integrity beside sha256, and root tsc back to its 19-error baseline · #38280 (@dev/5) · not upstreamable: our customer-host install; upstream has no deploy package
@@ -236,10 +273,12 @@ Upstream status is one of:
 - `153edb33c` · `tsconfig.base.json` loads only Node's global types (`types: ["node"]`, plus `es2024.promise`), so the build no longer depends on the folder above the checkout · #38280 · upstream ask not written (neither setting is upstream)
 
 ### Host: plugin grants reach every path
-- `bdfc82e75` (merge; hh/integration `33683afcd`) · a manifest declares caller grants and its own grants, in two lists · #38459 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
-- `bdfc82e75` (merge; hh/integration `c64e54bfb`) · a served install grants only what its caller holds · #38618 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
+- `4b6e73552`, `bace757a9` · the daemon grants file access only under canonical declared session folders and requires an explicit network authentication policy or development mode · #39775 · exported API: SDK `fileResources({ roots })` supports canonical folder grants, an empty list denies file operations, and omitted roots preserve unrestricted SDK behavior · upstream ask not written
+- `bdfc82e75` (merge; hh/integration `33683afcd`) · preserve the fork's authorization and consent behavior for a manifest's `grants` and `callerGrants`. Upstream #522 provides both declaration lists · #38459 · upstream ask not written for the remaining behavior.
+- `bdfc82e75` (merge; hh/integration `c64e54bfb`) · a served install grants only what its caller holds. The existing nominal install tests pass on upstream #522 and the candidate. The fork's caller grant enforcement stays · #38618.
 - `bdfc82e75` (merge; hh/integration `86b6953a3`) · plugin update reads the manifest of the version it lands · #38600 · upstream status not checked: added by the #38983 merge from a checkout with no upstream remote; its author checks it
-- `fe791140b`, `2c18ddc14`, `e838dfb01`, `3a38b2fa6`, `68a74eee8`, `dcc52429c`, `a58415897`, `bdf1b98bb` · every grant refusal logged once at the boundary, `-32009` logged once rather than at four sites, one `heldToGrants` check plus four more paths a plugin skipped its grants with no users directory, a plugin's own connection held to its entry's grants, a refusal line escaping what the caller chose with capped windows, a transcript excerpt left off for `session:read` logged once, and a `host.connect()` connection always carrying `principal.plugin` · #38446 (@cto rulings; PRs #8-#11) · upstream ask not written (host-side grant enforcement)
+- `fe791140b`, `3a38b2fa6`, `68a74eee8`, `dcc52429c`, `a58415897`, `bdf1b98bb` · keep the fork's grant refusal and missing transcript-excerpt diagnostics, escaped and bounded refusal text, and `principal.plugin` on a `host.connect()` connection · #38446 (@cto rulings; PRs #8–#11) · upstream ask not written (host-side grant enforcement).
+- `2c18ddc14`, `e838dfb01` · keep the expanded no-users grant tests and users-read census. Upstream #505 and #517 carry the shared `heldToGrants` predicate and held plugin connection. The fork retains the separate principal, relay and refusal behavior in this section · #38446.
 - `523f50534`, `e42b06de9` · the users-read census runs git through `gitSync` and counts copies of a line, so a fourth identical read is not lost · #38446 · not upstreamable: the census is our own test harness
 - `ff37e12a2` · the plugins contracts table names grants · #38446 prior art (PR #9) · upstream ask not written (a generic docs table)
 
@@ -254,7 +293,7 @@ Upstream status is one of:
 - `6019a9fcf` · trigger the services check from Process Compose state events and keep periodic checks during a stream outage · #38222 · not upstreamable: same Hightea package
 
 ### Our own process docs
-- (this branch) · the fork packer publishes the compiled entry under every consumer condition and restores the development source export in the checkout · #39477 with the Node 22 Hightea repin in #39413 · fork release packaging
+- `0f7cde117` · the fork packer publishes the compiled entry under every consumer condition and restores the development source export in the checkout · #39477 with the Node 22 Hightea repin in #39413 · fork release packaging
 - `c17289eb2`, `4c403b657` · every upstream post gets `/pro` and an independent Fable critique first, and prior art is checked before any ahpd change · #38236 · not upstreamable: our review process
 - `594b14cc8` · this file moves to `main`, since `main` is the release line · #463 · not upstreamable: the fork's own ledger
 - `f79cad01a`, `0cbb6e169` · the first #38436 pass rows 29 unrowed patches, and names where the #38233 row and its fixups landed · #38436 · not upstreamable: the fork's own ledger
@@ -262,6 +301,8 @@ Upstream status is one of:
 - `b16e4361e`, `3ab1bedf2`, `2edac8f53` (hh/integration `51ada35c0`, `c85cf2030`) · the fork release packs with `scripts/pack-fork-release.mjs`: every packed manifest is stamped to `<x.y.z>-<suffix>` before anything is packed (a sibling's `workspace:*` resolves from its manifest, so one-at-a-time stamping shipped deploy naming an unstamped services), every manifest is restored in one `finally` even when a refusal unwinds through it, a peer on a packed sibling is packed as its exact stamped version (a base range excludes the fork's prerelease, and npm then swaps in the registry release), and each tarball's sibling dependencies and peers and the lock's importer entries are read back and refused unless they name the packed version · #38983 (@cto a76b1ed6, fd4b9906; @dev/6 review) · not upstreamable: the fork's own release step
 
 ### Rebase repairs and test-only fixups
+- `8240385ba` · classify the existing queued-relay grant check in the exact SDK users-read census · #39787 · not upstreamable: records the fork's joined-node relay change `159ecd2ad`.
+- `37a0595ae` · include `builtinTools` in the exact agent-pi manifest loader assertion · #39783 · not upstreamable: checks the option declared by the fork's agent-pi manifest change `492047737`.
 - `dae7f13d4` (PR #24; hh/integration `173a6ff76`, `c24cccacf`) · `@bearly/durable-file` from the registry, and each plugin-route daemon with its own `XDG_CONFIG_HOME` so the store's one-writer fence does not refuse the other three · #38185 · upstream ask not written (test-only; the durable-file change is a rebase repair named under Rebase below)
 
 ### Superseded
@@ -303,7 +344,22 @@ are not in the patch count. None is waiting now.
   stderr tail · #38139 (@cto b1d6a0cf, amendment OK 491ba7d9) · posted
   https://github.com/ahpio/ahpd/pull/463 (merged 2026-11-25; `sendBringsUp` is on `upstream/main`)
 
-## What is left on the zero-patch target
+## Upstream replacements verified on the December 1 main rebase
+
+- `e0dab3d69`, `b30a23839` · plugin channel operations use the reviewed registration, dispatch and validation merged upstream in [#476](https://github.com/ahpio/ahpd/pull/476) (`e06dbc28f`), which rebuilt [#474](https://github.com/ahpio/ahpd/pull/474). The rebased candidate passed the channel operation suite. The fork caller identity above remains a separate extension.
+- `0c3dab582` · the host tool run uses the same `within()` timeout helper as upstream [#510](https://github.com/ahpio/ahpd/pull/510). The exact upstream passed an early throw and a rejection after the timeout answer under strict unhandled rejection handling. The fork's upstream HTTP reply and ACP open-tool clocks cover separate waits.
+- `adcbeece7` · upstream [#511](https://github.com/ahpio/ahpd/pull/511) filters the host listing for the record's absolute folder and searches a known session at its recorded folder when needed. The candidate passed both catalogue suites. Cache expiry and unavailable-result handling stay on the separate carry row above.
+- `5325323da` · upstream [#515](https://github.com/ahpio/ahpd/pull/515) and [#521](https://github.com/ahpio/ahpd/pull/521) replace the Inhab launcher. The launcher, reaper and tests match upstream main byte for byte. All 14 launcher and reaper tests passed, including detached grandchildren and signal exits. Docker cleanup remains unverified on this host because the daemon socket denied access.
+- Dropped 2026-12-01: `8d1835282` (a refused turn start ended the turn it named). Upstream settled on #558 that a refused start echo is terminal and the client rolls its own start back; the host-side end let a reader without `chat:send` end another person's running turn by naming its id. Hightea's gateway and plugin roll back on `rejectionReason` (#39961). Test: `users-gate-commands.test.ts` "lets no refused start end a running turn by naming it" (#40066).
+
+The counts describe candidate `00f7bb90` before this ledger update.
+
+<!-- ahpd-census:begin (generated by tools/ahpd-census.ts; edit the rows, never this block) -->
+Measured 2026-12-01T08:57:05.523Z against `9b9a81e4048f3c122d41c22027cdd187ecb2796d`: 487 carried non-merge commits, 0 upstream commits we lack.
+Content presence: 8 present upstream (≥90% of added lines), 29 partial (50–90%), 450 not present (<50%).
+<!-- ahpd-census:end -->
+
+## Historical zero-patch census
 
 Measured 2026-11-26 (@dev/4, #38436) over the 190 commits `main` (`7b49d0cbb`) carries over `upstream/main`
 (`1f3168c22`), counting each commit under its row's upstream status (a row naming a PR merge commit counts that
@@ -321,12 +377,12 @@ merge's `^1..^2` commits):
 - 2 are superseded (`d17130bbf` and the test skip `0f92e1c41` it needs), replaced by #38158's `535303cf5`, which is
   not on `main` yet.
 
-Not counted, because not on `main`: `c6f74e9d0` (#38159; ahpio/ahpd#462 was closed unmerged on 2026-11-24) and
-`535303cf5`. The one PR prepared (#38139) was posted and merged upstream (ahpio/ahpd#463, 2026-11-25), so none is
-waiting.
+This census excluded `c6f74e9d0` and `535303cf5`. `c6f74e9d0` has since landed on the fork's `main` through
+`bdfc82e75`. The one PR prepared (#38139) was posted and merged upstream (ahpio/ahpd#463, 2026-11-25), so none
+was waiting at this census.
 
-Added after this census: the `#39004` tool-call label row above (`716fb5714`, merged 2026-11-27) is
-`upstream ask not written`, so the open-ask count is 90 until the next census re-measures.
+Added after this census: the `#39004` tool-call label change (`716fb5714`, merged 2026-11-27)
+brought the then-measured open-ask count to 90.
 
 The honest shape of the target is therefore: 89 upstream asks, and a decision on the 17 hab-protocol patches, which
 stay ours unless upstream grows hab's protocol. The other 80 fork-only commits are ours by nature.

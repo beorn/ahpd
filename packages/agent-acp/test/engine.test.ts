@@ -161,7 +161,7 @@ it('registers the acp engine, its templates, host-only fields and key variables'
   // spells.
   const fields = Object.keys((engine?.schema.properties ?? {}) as Bag).sort();
   expect(fields).toEqual([
-    'args', 'authenticate', 'base', 'closeGraceMs', 'command', 'cutTurns', 'cwd', 'env', 'exitGraceMs', 'findFreshMs', 'honoursTrust', 'hostTools', 'install', 'killGraceMs', 'listingIdleMs', 'machine', 'mcpServers', 'modes', 'page', 'portFailures', 'sessionIdEnv', 'sessionListMaxPages', 'spawnGuard', 'stderrBytes', 'stderrTail', 'toolsChanged', 'unreportedClientCalls',
+    'args', 'authenticate', 'base', 'closeGraceMs', 'command', 'cutTurns', 'cwd', 'env', 'exitGraceMs', 'findFreshMs', 'honoursTrust', 'hostTools', 'install', 'killGraceMs', 'listingIdleMs', 'machine', 'mcpServers', 'modes', 'page', 'portFailures', 'sessionIdEnv', 'sessionListMaxPages', 'spawnGuard', 'stderrBytes', 'stderrTail', 'toolsChanged', 'turnLimitMs', 'unreportedClientCalls',
   ]);
   for (const owned of ['name', 'description', 'icon', 'model', 'provider']) expect(fields).not.toContain(owned);
 
@@ -226,6 +226,43 @@ it('opens one backend per record, with the record\'s own id, name and server', a
   // backends rather than one with two names.
   expect(existsSync(firstLog)).toBe(true);
   expect(existsSync(secondLog)).toBe(true);
+});
+
+it('bounds a prompted turn by the record limit while it waits for user input', async () => {
+  const engine = await engineOf();
+  const folder = folderOf('turn-limit');
+  const { session, actions } = await opened(engine, 'acp-turn-limit', () => ({
+    command: process.execPath,
+    args: [FIXTURE],
+    turnLimitMs: 400,
+  }), folder);
+
+  session.sendMessage('t1', 'elicitform');
+  await until(() => endings(actions).length > 0);
+
+  expect(actions.some((action) => action.type === 'session/inputNeededSet')).toBe(true);
+  expect(endings(actions)).toEqual(['chat/error']);
+  expect(JSON.stringify(actions.find((action) => action.type === 'chat/error'))).toContain('past its limit of 400 ms');
+});
+
+it('applies a new turn limit to the existing native connection', async () => {
+  const engine = await engineOf();
+  const folder = folderOf('live-turn-limit');
+  const log = join(folder, 'requests.jsonl');
+  const record = { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log } };
+  let held: Bag = record;
+  const { session, actions } = await opened(engine, 'acp-live-turn-limit', () => held, folder);
+
+  session.sendMessage('t1', 'first');
+  await until(() => endings(actions).length === 1);
+
+  held = { ...record, turnLimitMs: 400 };
+  session.sendMessage('t2', 'elicitform');
+  await until(() => endings(actions).length === 2);
+
+  expect(endings(actions)).toEqual(['chat/turnComplete', 'chat/error']);
+  expect(JSON.stringify(actions.find((action) => action.type === 'chat/error'))).toContain('past its limit of 400 ms');
+  expect(readFileSync(log, 'utf8').match(/"method":"initialize"/g)).toHaveLength(1);
 });
 
 it('applies an edit at the next turn, spawning another server on the conversation it had', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "@ahpd/tasks",
-  "version": "0.16.0-rc.2",
+  "version": "0.16.0",
   "type": "module",
   "os": ["linux", "darwin"],
   "description": "Tasks integration. Tasks and plans control the workflow of ahpd agents, allowing them to coordinate actions and track progress through host tools.",
@@ -59,7 +59,7 @@
     "test": "cd ../.. && node tools/test-run.mjs packages/tasks/test"
   },
   "peerDependencies": {
-    "@ahpd/sdk": ">=0.16.0-rc.2 <0.17.0-0"
+    "@ahpd/sdk": ">=0.16.0 <0.17.0-0"
   },
   "devDependencies": {
     "@ahpd/sdk": "workspace:*",

@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mcpServerCustomization, mcpServerIdOf, protectedResource } from '../src/plugins/mcpserver.js';
+import { mcpServerCustomization, mcpServerIdOf, protectedResource } from '../src/tools/mcpserver.js';
 
 /*
  * The two builders this helper replaced, as they stood before the move, so the
@@ -35,8 +35,28 @@ describe('mcpServerIdOf', () => {
 });
 
 describe('mcpServerCustomization', () => {
+  it('builds agent-claude\'s shapes for starting, ready, authRequired and error', () => {
+    const resource = { resource: 'https://desk.example/mcp', authorization_servers: ['https://login.example'] };
+    expect(mcpServerCustomization('claude-internal:/mcp/desk', 'desk', { kind: 'starting' })).toEqual({
+      type: 'mcpServer', id: 'claude-internal:/mcp/desk#mcp=desk', name: 'desk', uri: 'claude-internal:/mcp/desk', state: { kind: 'starting' },
+    });
+    expect(mcpServerCustomization('claude-internal:/mcp/desk', 'desk', { kind: 'ready' }).state).toEqual({ kind: 'ready' });
+    expect(mcpServerCustomization('claude-internal:/mcp/desk', 'desk', {
+      kind: 'authRequired',
+      reason: 'required',
+      resource,
+      requiredScopes: ['desk:read'],
+    }).state).toEqual({ kind: 'authRequired', reason: 'required', resource, requiredScopes: ['desk:read'] });
+    expect(mcpServerCustomization('claude-internal:/mcp/desk', 'desk', {
+      kind: 'error',
+      error: { errorType: 'mcpServerFailed', message: 'The server did not start.' },
+    }).state).toEqual({ kind: 'error', error: { errorType: 'mcpServerFailed', message: 'The server did not start.' } });
+  });
+
   it('builds the mcpServer customization with the extra fields first', () => {
-    const built = mcpServerCustomization('claude-internal:/mcp/user', 'gh', { kind: 'ready' }, { enablement: [{ kind: 'session', enabled: true }] });
+    const built = mcpServerCustomization('claude-internal:/mcp/user', 'gh', { kind: 'ready' }, {
+      enablement: [{ kind: 'session', enabled: true }],
+    });
     expect(built).toEqual({
       type: 'mcpServer',
       id: 'claude-internal:/mcp/user#mcp=gh',
@@ -46,6 +66,23 @@ describe('mcpServerCustomization', () => {
       state: { kind: 'ready' },
     });
     expect(Object.keys(built)).toEqual(['enablement', 'type', 'id', 'name', 'uri', 'state']);
+  });
+
+  it('keeps the host\'s identity when extra also names it', () => {
+    const built = mcpServerCustomization('claude-internal:/mcp/user', 'gh', { kind: 'ready' }, {
+      type: 'other',
+      id: 'other-id',
+      name: 'other',
+      uri: 'file:///other',
+      state: { kind: 'error' },
+    });
+    expect(built).toEqual({
+      type: 'mcpServer',
+      id: 'claude-internal:/mcp/user#mcp=gh',
+      name: 'gh',
+      uri: 'claude-internal:/mcp/user',
+      state: { kind: 'ready' },
+    });
   });
 
   it('lets an extra field add to the customization and never replace what names it', () => {

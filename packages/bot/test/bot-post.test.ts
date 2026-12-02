@@ -158,6 +158,8 @@ async function sitting(record: BotRecord = bot(), absent: MainTurnAbsence = 'pos
   const front = turn();
   /** The Back chats with a turn running, which hold a turn the bot opened. */
   const running = new Set<string>();
+  /** The sessions whose state the wake read, which the host refuses for a session that is no bot's. */
+  const read: string[] = [];
 
   const currentRows = await memoryRecords().collection('backs');
   const wake = botWake({
@@ -178,8 +180,14 @@ async function sitting(record: BotRecord = bot(), absent: MainTurnAbsence = 'pos
       return uri;
     },
     look: async (chat) => ({ chat, ...(running.has(chat) ? { turn: 'r-running' } : {}) }),
-    parentOf: async (_session, chat) => (chat === WORKER ? BACK : [...backs].find(([, back]) => back === chat)?.[0]),
-    front: async (_session, chat) => (chat === FRONT ? front.handle : undefined),
+    parentOf: async (session, chat) => {
+      read.push(session);
+      return chat === WORKER ? BACK : [...backs].find(([, back]) => back === chat)?.[0];
+    },
+    front: async (session, chat) => {
+      read.push(session);
+      return chat === FRONT ? front.handle : undefined;
+    },
     // What the message becomes in the Back is the wake's, and what it carries
     // is not what a post answers: nothing here is refused.
     send: async (_channel, action) => {
@@ -189,7 +197,7 @@ async function sitting(record: BotRecord = bot(), absent: MainTurnAbsence = 'pos
     problem: () => {},
   }, absent);
 
-  return { wake, post: postMessage(wake), sent, front, running };
+  return { wake, post: postMessage(wake), sent, front, running, read };
 }
 
 /**
@@ -572,4 +580,36 @@ it('copies a subagent\'s question asked while no turn waits into a turn the bot 
   await new Promise((done) => { setTimeout(done, 5); });
   expect(toBack).toMatchObject([{ chat: WORKER, action: { type: 'chat/toolCallConfirmed', toolCallId: 'toolu_run', approved: true } }]);
   expect(one.front.endings).toEqual(['ended']);
+});
+
+/*
+ * The host raises a question and a turn's end for every session of the daemon,
+ * and refuses the bot a read of one that is no bot's. Each such event used to
+ * read the session's chats before asking whose it was, and every refusal was a
+ * problem on the daemon's list.
+ */
+it('reads nothing of a session that is no bot\'s, for a question, a post or a turn\'s end', async () => {
+  const one = await sitting();
+  await woken(one);
+  one.read.length = 0;
+  const OTHER = 'ahp-session:/someone-else';
+  const ask = botAsk({
+    main: (chat) => one.wake.main(chat),
+    request: async () => { throw new Error('not read'); },
+    send: async () => undefined,
+    reach: (session, chat) => one.wake.reach(session, chat),
+    settle: (backChat) => one.wake.settle(backChat),
+    problem: (line) => { throw new Error(line); },
+  });
+
+  expect(await one.wake.ours(OTHER)).toBe(false);
+  expect(await one.wake.ours(CHAT)).toBe(true);
+  await ask.asked(OTHER, 'ahp-chat:/theirs', 'toolu_theirs');
+  expect(await one.wake.reach(OTHER, 'ahp-chat:/theirs')).toBeUndefined();
+  await one.wake.spoke(OTHER, 'ahp-chat:/theirs', 'their own words');
+  expect(await one.post.run({ text: 'hello' }, { session: OTHER, chat: 'ahp-chat:/theirs' } as unknown as ToolCall))
+    .not.toBe('Posted to the main chat.');
+
+  expect(one.read).toEqual([]);
+  expect(one.front.spoken).toEqual([]);
 });

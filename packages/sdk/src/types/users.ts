@@ -103,6 +103,38 @@ export interface Principal {
    */
   can(grant: Grant): boolean;
   /**
+   * What that grant reaches, when a rule bounds it.
+   *
+   * `can` says whether an action is theirs at all; this says what it applies
+   * to, which is the half a grant does not carry (#39713, ADR-0037). `unbounded`
+   * is today's answer for every role that names no rule, and it is said out
+   * loud at start rather than read as a silent yes. `broken` is a role whose
+   * rule does not resolve: the action is refused rather than widened. Absent is
+   * the same as `unbounded`, for a principal built by hand.
+   */
+  resourceRules?(grant: Grant): ResourceRuleAnswer;
+  /**
+   * What their file actions reach, as one answer for every grant they hold.
+   *
+   * The union a caller asks for when it knows a call touches files but not
+   * which action it is - a tool whose own declaration names the paths and not
+   * the operation (#39713 slice 2). `unbounded` when any file grant they hold
+   * names no rule, and `broken` when one names a rule that does not resolve.
+   * Absent is the same as `unbounded`, for a principal built by hand.
+   */
+  fileReach?(): ResourceRuleAnswer;
+  /**
+   * Whether one of their rules says an action on this path must be asked.
+   *
+   * A rule written `ask:folder:<path>` still allows; what it changes is who
+   * answers. An action under it is a question for a person, and no setting - a
+   * session's Allow All included - turns that into an auto-approval (#39713,
+   * @cto 3437ad3c). The target is a realpath, resolved by the caller the way
+   * the gate resolves one, so a folder rule covers what sits under it and
+   * nothing that left it by a symlink or `..`. Absent is "no rule says ask".
+   */
+  asksAbout?(realpath: string): boolean;
+  /**
    * Whether they are still somebody this host knows.
    *
    * The directory re-reads its file on every question, and this is the promise
@@ -448,12 +480,88 @@ export interface Issuer {
 export interface UserFile {
   /** A role's grants, overriding a built-in of the same name. */
   roles?: Record<string, Grant[]>;
+  /**
+   * The resource rules a role wrote beside its grants, resolved.
+   *
+   * Not a key of the file: the file spells them in the same array as the
+   * grants, `folder:/a/b` beside `file:get`, and the reader takes them out so
+   * no grant is ever a selector. A role named here reaches only what its
+   * selectors cover; a role named in neither reaches everything it may do.
+   */
+  roleRules?: Record<string, RoleRules>;
   /** The teams this install names, which a membership spells before its colon. */
   teams?: Named[];
   /** The projects this install names, which a membership spells after its colon. */
   projects?: Named[];
   users?: UserRecord[];
 }
+
+/**
+ * The resource half of a grant: what it applies to (#39713, ADR-0037).
+ *
+ * A grant names an action and nothing else, so `file:get` is the whole disk.
+ * A selector written beside the grant, `folder:/a/b`, bounds it. Containment is
+ * by realpath, so a `..` or a symlink that leaves a granted folder is refused
+ * by name rather than matching a prefix it never sat under.
+ */
+export interface ResourceSelector {
+  readonly kind: 'folder' | 'file';
+  /** The resolved absolute path, with no trailing separator but the root's own. */
+  readonly realpath: string;
+}
+
+/** The resource half of one role: what its grants apply to (#39713, ADR-0037). */
+export interface RoleRules {
+  /** The selectors the role named, each resolved to its realpath. */
+  readonly selectors: readonly ResourceSelector[];
+  /**
+   * The selectors the role marked `ask:`, each resolved to its realpath.
+   *
+   * Kept apart from `selectors` so the bound and the question stay separable:
+   * `resourceRules()` answers what a grant reaches and `asksAbout()` answers
+   * whether a person must say yes.
+   */
+  readonly asked: readonly ResourceSelector[];
+  /**
+   * The selectors exactly as the file wrote them.
+   *
+   * A write of this directory re-emits a role's array, and the rules are half
+   * of it: writing only the grants would take the bounds away from a role that
+   * had them, which is the silent widening these rules exist to end. The
+   * written text is kept beside the resolved one so a rule that does not
+   * resolve is still there for its author to fix rather than deleted.
+   */
+  readonly spelled: readonly string[];
+  /**
+   * Why a rule of this role cannot stand, when one cannot.
+   *
+   * A rule naming a folder or file that does not resolve is refused rather
+   * than read as matching nothing, and a role holding one reaches no file at
+   * all: dropping the rule would quietly widen what the role could touch.
+   */
+  readonly broken?: string;
+}
+
+/** What one action of one principal reaches. */
+export type ResourceRuleAnswer =
+  | { readonly kind: 'bounded'; readonly selectors: readonly ResourceSelector[] }
+  | { readonly kind: 'unbounded' }
+  | { readonly kind: 'broken'; readonly problem: string };
+
+/**
+ * A principal the users file answered: one that can always say what a file call
+ * reaches, whatever roles they hold (#39713 slice 2).
+ *
+ * `Principal` leaves `fileReach` optional for one a provider built by hand.
+ * A directory principal is one this file produced, and this file is where the
+ * rules live, so the answer is never "no idea": a caller that had to guess
+ * would guess unbounded, and this is the type that keeps the guess out.
+ */
+export interface DirectoryPrincipal extends Principal {
+  fileReach(): ResourceRuleAnswer;
+  asksAbout(realpath: string): boolean;
+}
+
 
 /**
  * A role this install defines, and the whole of what it confers.

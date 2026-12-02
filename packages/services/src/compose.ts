@@ -28,10 +28,11 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  appendFileSync, closeSync, fstatSync, fsyncSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
+  accessSync, appendFileSync, closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
   writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
+import { tryAcquireFlock } from '@bearly/flock';
 import { isAlias, isMap, isPair, isScalar, parseDocument, visit, type Document, type Node } from 'yaml';
 import { REMOTE_COMMANDS_OFF, machineSwitches } from './switches.js';
 import {
@@ -40,6 +41,7 @@ import {
 } from './record.js';
 import { LayoutError, addEntry, editEntry, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
 import { ROUTES, pcFailure, pcRequest, type PcSocket } from './pc.js';
+import { isWrapperCommand } from './self-command.js';
 import { cutCommand, cutReason } from './watch.js';
 import { previousSlot } from './cron.js';
 import { controlUnit, putUnit, removeUnit, unsupported, type SystemdMachine, type SystemdUserBackend } from './systemd.js';
@@ -60,6 +62,8 @@ export interface Machine {
   readonly configDir: string;
   /** The JSONL change log; created 0600. */
   readonly changeLog: string;
+  /** Installed wrapper executables explicitly selected by the machine's operator. */
+  readonly installedWrappers?: readonly string[];
   readonly backend: ComposeBackend | SystemdUserBackend;
 }
 
@@ -76,7 +80,7 @@ export interface Caller {
 }
 
 export type RefusalCode =
-  | 'INVALID' | 'PLAIN_ENV_VALUE' | 'NOT_FOUND' | 'READ_ONLY' | 'STALE_VERSION' | 'REMOTE_COMMANDS_OFF'
+  | 'INVALID' | 'PLAIN_ENV_VALUE' | 'NOT_FOUND' | 'READ_ONLY' | 'STALE_VERSION' | 'WRITER_BUSY' | 'REMOTE_COMMANDS_OFF'
   | 'SWITCHES_UNREADABLE' | 'UNSUPPORTED_LAYOUT' | 'FILE_UNREADABLE' | 'RELOAD_FAILED' | 'PC_REFUSED'
   | 'CHANGE_LOG_UNWRITABLE' | 'DRIVER_FAILED' | 'NOT_CONFIGURED' | 'EXISTS' | 'CHANGES_REPLACED'
   | 'NOT_SUPPORTED' | 'SYSTEMCTL_REFUSED';
@@ -295,6 +299,8 @@ export interface LogLine {
   readonly after: ServiceRecord | null;
   readonly fileHashBefore: string | null;
   readonly fileHashAfter: string | null;
+  /** A put that selected a different native wrapper executable. */
+  readonly wrapper?: { readonly before: string; readonly after: string };
   /** An acknowledge's files and the hashes it named. */
   readonly files?: Readonly<Record<string, string>>;
   /** A landing restart's identities and pids: #39156 acceptance A records the old and the new pid. */
@@ -341,6 +347,19 @@ function writeAtomic(file: string, text: string, expect: string): boolean {
     try { unlinkSync(temp); } catch { /* already renamed or never made */ }
     throw error;
   }
+}
+
+/** All callers take the same lock through the reload. */
+async function withWriter<T>(machine: ComposeMachine, refuseWrite: (reason: Refusal) => Refusal, write: () => Promise<Answer<T>>): Promise<Answer<T>> {
+  const last = machine.backend.files.at(-1);
+  if (last === undefined) return refuseWrite(refuse('FILE_UNREADABLE', `no process-compose files are configured for ${machine.name}`));
+  let target: string;
+  try { target = realpathSync(last); }
+  catch (error) { return refuseWrite(refuse('FILE_UNREADABLE', `cannot read ${last}: ${(error as Error).message}`)); }
+  const lock = tryAcquireFlock(`${target}.lock`, { noFollow: true, fileMode: 0o600 });
+  if (lock === null) return refuseWrite(refuse('WRITER_BUSY', `${target} is being changed or reloaded by another Services writer; read it again before retrying`));
+  try { return await write(); }
+  finally { lock.release(); }
 }
 
 /** The keys an entry's `environment:` sets, as a mapping or a `KEY=value` list; never their values. */
@@ -491,6 +510,8 @@ export function acknowledgeFiles(
 /** A put's arguments: the record's changed fields, the version it was made against, and optionally that version's text. */
 export interface PutParams {
   readonly service: ServicePatch;
+  /** Select an installed wrapper without editing the neutral service command. */
+  readonly wrapper?: { readonly installed: string };
   /**
    * The file's sha256 as read, or `"absent"` to create only: a restore sends that, so a name the file
    * already has (editable or read-only) is refused EXISTS rather than overwritten, whatever version it is now.
@@ -530,9 +551,11 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
   /** The record the put asked for, once it is known to be one; a refusal logs it too. */
   let intended: ServiceRecord | null = null;
   let hashBefore: string | null = null;
+  let writtenWrapper: LogLine['wrapper'];
   const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
     writeLog(machine.changeLog, {
       principal: caller.principal, op: 'put', name, before: before ?? null, after: intended, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
+      ...(writtenWrapper === undefined ? {} : { wrapper: writtenWrapper }),
       refused: { code: logged.code, message: logged.message },
     });
     return refusal;
@@ -540,71 +563,105 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
   try {
     const unwritable = openLog(machine.changeLog);
     if (unwritable) return unwritable;
-    let state: State;
-    try {
-      state = readState(machine);
-    }
-    catch (error) {
-      if (error instanceof FileError) return done(refuse('FILE_UNREADABLE', error.message));
-      throw error;
-    }
-    hashBefore = state.ifVersion;
-    before = state.services.get(name);
-    const invalid = checkPatch(params?.service);
-    if (invalid) return done(refuse(invalid.code, invalid.message));
-    const reason = state.readOnly.get(name);
-    const createOnly = params.ifVersion === ABSENT;
-    if (createOnly && (before !== undefined || reason !== undefined)) {
-      return done(refuse('EXISTS', `${name} already exists in ${state.readOnlyIn.get(name) ?? state.file}; a restore never overwrites`));
-    }
-    if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
-    if (before === undefined && params.service.command === undefined) return done(refuse('INVALID', `${name} is a new service, so it needs a command`));
-    const after = applyPatch(before, params.service);
-    const conflict = landingConflict(after);
-    if (conflict !== undefined) return done(refuse('INVALID', conflict));
-    intended = after;
-    if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
-    if (caller.remote && newCommand(before, after)) {
-      let allowed: boolean;
+    return await withWriter(machine, done, async () => {
+      let state: State;
       try {
-        allowed = machineSwitches(machine.configDir).allowRemoteCommands;
+        state = readState(machine);
       }
       catch (error) {
-        return done(refuse('SWITCHES_UNREADABLE', (error as Error).message));
+        if (error instanceof FileError) return done(refuse('FILE_UNREADABLE', error.message));
+        throw error;
       }
-      if (!allowed) return done(refuse('REMOTE_COMMANDS_OFF', REMOTE_COMMANDS_OFF));
-    }
-    let text: string;
-    try {
-      const changes = nativeChanges(before, after);
-      text = before === undefined ? addEntry(state.text, state.doc, name, changes) : editEntry(state.text, state.doc, name, changes);
-    }
-    catch (error) {
-      if (error instanceof LayoutError) {
-        return done(refuse('UNSUPPORTED_LAYOUT', `${error.message} in ${state.file}; edit it in ${state.file} on ${machine.name}`));
+      hashBefore = state.ifVersion;
+      before = state.services.get(name);
+      const invalid = checkPatch(params?.service);
+      if (invalid) return done(refuse(invalid.code, invalid.message));
+      const reason = state.readOnly.get(name);
+      const createOnly = params.ifVersion === ABSENT;
+      if (createOnly && (before !== undefined || reason !== undefined)) {
+        return done(refuse('EXISTS', `${name} already exists in ${state.readOnlyIn.get(name) ?? state.file}; a restore never overwrites`));
       }
-      throw error;
-    }
-    if (text === state.text) {
-      writeLog(machine.changeLog, { principal: caller.principal, op: 'put', name, before: before ?? null, after, fileHashBefore: hashBefore, fileHashAfter: hashBefore });
-      return { ok: true, ifVersion: state.ifVersion, file: state.file, service: after, changed: false };
-    }
-    // The edit must read back as exactly the record it was meant to write, or nothing is written.
-    const check = parseDocument(text);
-    const entry = check.errors.length === 0 ? processesOf(check)?.items.find((pair) => isScalar(pair.key) && String(pair.key.value) === name) : undefined;
-    const readBack = entry ? fromNative(name, isMap(entry.value) ? entry.value.toJSON() : entry.value) : 'it is missing after the edit';
-    if (!same(readBack, after)) {
-      return done(failed(new Error(`the edit to ${name} did not read back as the record (${typeof readBack === 'string' ? readBack : JSON.stringify(readBack)}); nothing was written`)));
-    }
-    if (!writeAtomic(state.file, text, state.ifVersion)) {
-      return done(refuse('STALE_VERSION', `${state.file} changed while this put ran; nothing was written; read it again`));
-    }
-    const hashAfter = sha256(text);
-    remember(hashAfter, text);
-    const reloadRefusal = await reload(machine, state.file, hashAfter);
-    if (reloadRefusal) return done(reloadRefusal, hashAfter);
-    writeLog(machine.changeLog, { principal: caller.principal, op: 'put', name, before: before ?? null, after, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
-    return { ok: true, ifVersion: hashAfter, file: state.file, service: after, changed: true };
+      if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
+      if (before === undefined && params.service.command === undefined) return done(refuse('INVALID', `${name} is a new service, so it needs a command`));
+      const after = applyPatch(before, params.service);
+      const conflict = landingConflict(after);
+      if (conflict !== undefined) return done(refuse('INVALID', conflict));
+      intended = after;
+      if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      let wrapperCommand: string | undefined;
+      let wrapper: LogLine['wrapper'];
+      if (params.wrapper !== undefined) {
+        const installed = params.wrapper?.installed;
+        if (typeof installed !== 'string' || !/^\/[\w./+@-]+\/bin\/ahpd$/u.test(installed) || !machine.installedWrappers?.includes(installed)) {
+          return done(refuse('INVALID', 'wrapper.installed must name an installed executable declared for this machine'));
+        }
+        if (before === undefined || Object.keys(params.service).some((key) => key !== 'name')) {
+          return done(refuse('INVALID', 'wrapper selection requires an existing service and a name-only service patch'));
+        }
+        const native = processesOf(state.doc)?.get(name);
+        const command = isMap(native) ? native.get('command') : undefined;
+        if (typeof command !== 'string' || !isWrapperCommand(command)) {
+          return done(refuse('INVALID', `${name} does not use the installed wrapper`));
+        }
+        try {
+          if (!statSync(installed).isFile()) return done(refuse('INVALID', 'wrapper.installed is not a regular file'));
+          accessSync(installed, constants.X_OK);
+        }
+        catch { return done(refuse('INVALID', 'wrapper.installed is not executable')); }
+        const endOfExecutable = command.indexOf(' ');
+        const previous = command.slice(0, endOfExecutable);
+        if (previous !== installed) {
+          wrapperCommand = installed + command.slice(endOfExecutable);
+          wrapper = { before: previous, after: installed };
+        }
+      }
+      if (caller.remote && (newCommand(before, after) || wrapperCommand !== undefined)) {
+        let allowed: boolean;
+        try {
+          allowed = machineSwitches(machine.configDir).allowRemoteCommands;
+        }
+        catch (error) {
+          return done(refuse('SWITCHES_UNREADABLE', (error as Error).message));
+        }
+        if (!allowed) return done(refuse('REMOTE_COMMANDS_OFF', REMOTE_COMMANDS_OFF));
+      }
+      let text: string;
+      try {
+        const changes = nativeChanges(before, after);
+        if (wrapperCommand !== undefined) changes.push([['command'], wrapperCommand]);
+        text = before === undefined ? addEntry(state.text, state.doc, name, changes) : editEntry(state.text, state.doc, name, changes);
+      }
+      catch (error) {
+        if (error instanceof LayoutError) {
+          return done(refuse('UNSUPPORTED_LAYOUT', `${error.message} in ${state.file}; edit it in ${state.file} on ${machine.name}`));
+        }
+        throw error;
+      }
+      if (text === state.text) {
+        writeLog(machine.changeLog, { principal: caller.principal, op: 'put', name, before: before ?? null, after, fileHashBefore: hashBefore, fileHashAfter: hashBefore });
+        return { ok: true, ifVersion: state.ifVersion, file: state.file, service: after, changed: false };
+      }
+      // The edit must read back as exactly the record it was meant to write, or nothing is written.
+      const check = parseDocument(text);
+      const entry = check.errors.length === 0 ? processesOf(check)?.items.find((pair) => isScalar(pair.key) && String(pair.key.value) === name) : undefined;
+      const readBack = entry ? fromNative(name, isMap(entry.value) ? entry.value.toJSON() : entry.value) : 'it is missing after the edit';
+      if (!same(readBack, after)) {
+        return done(failed(new Error(`the edit to ${name} did not read back as the record (${typeof readBack === 'string' ? readBack : JSON.stringify(readBack)}); nothing was written`)));
+      }
+      if (!writeAtomic(state.file, text, state.ifVersion)) {
+        return done(refuse('STALE_VERSION', `${state.file} changed while this put ran; nothing was written; read it again`));
+      }
+      const hashAfter = sha256(text);
+      writtenWrapper = wrapper;
+      remember(hashAfter, text);
+      const reloadRefusal = await reload(machine, state.file, hashAfter);
+      if (reloadRefusal) return done(reloadRefusal, hashAfter);
+      writeLog(machine.changeLog, {
+        principal: caller.principal, op: 'put', name, before: before ?? null, after, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
+        ...(writtenWrapper === undefined ? {} : { wrapper: writtenWrapper }),
+      });
+      return { ok: true, ifVersion: hashAfter, file: state.file, service: after, changed: true };
+    });
   }
   catch (error) {
     const refusal = failed(error);
@@ -629,37 +686,39 @@ export async function removeService(machine: Machine, caller: Caller, params: { 
   try {
     const unwritable = openLog(machine.changeLog);
     if (unwritable) return unwritable;
-    let state: State;
-    try {
-      state = readState(machine);
-    }
-    catch (error) {
-      if (error instanceof FileError) return done(refuse('FILE_UNREADABLE', error.message));
-      throw error;
-    }
-    hashBefore = state.ifVersion;
-    before = state.services.get(name);
-    const reason = state.readOnly.get(name);
-    if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
-    if (before === undefined) return done(refuse('NOT_FOUND', `${name} is not a service in ${state.file}`));
-    if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
-    let text: string;
-    try {
-      text = removeEntry(state.text, state.doc, name);
-    }
-    catch (error) {
-      if (error instanceof LayoutError) return done(refuse('UNSUPPORTED_LAYOUT', `${error.message} in ${state.file}; edit it in ${state.file} on ${machine.name}`));
-      throw error;
-    }
-    if (!writeAtomic(state.file, text, state.ifVersion)) {
-      return done(refuse('STALE_VERSION', `${state.file} changed while this remove ran; nothing was written; read it again`));
-    }
-    const hashAfter = sha256(text);
-    remember(hashAfter, text);
-    const reloadRefusal = await reload(machine, state.file, hashAfter);
-    if (reloadRefusal) return done(reloadRefusal, hashAfter);
-    writeLog(machine.changeLog, { principal: caller.principal, op: 'remove', name, before, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
-    return { ok: true, ifVersion: hashAfter, file: state.file };
+    return await withWriter(machine, done, async () => {
+      let state: State;
+      try {
+        state = readState(machine);
+      }
+      catch (error) {
+        if (error instanceof FileError) return done(refuse('FILE_UNREADABLE', error.message));
+        throw error;
+      }
+      hashBefore = state.ifVersion;
+      before = state.services.get(name);
+      const reason = state.readOnly.get(name);
+      if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
+      if (before === undefined) return done(refuse('NOT_FOUND', `${name} is not a service in ${state.file}`));
+      if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      let text: string;
+      try {
+        text = removeEntry(state.text, state.doc, name);
+      }
+      catch (error) {
+        if (error instanceof LayoutError) return done(refuse('UNSUPPORTED_LAYOUT', `${error.message} in ${state.file}; edit it in ${state.file} on ${machine.name}`));
+        throw error;
+      }
+      if (!writeAtomic(state.file, text, state.ifVersion)) {
+        return done(refuse('STALE_VERSION', `${state.file} changed while this remove ran; nothing was written; read it again`));
+      }
+      const hashAfter = sha256(text);
+      remember(hashAfter, text);
+      const reloadRefusal = await reload(machine, state.file, hashAfter);
+      if (reloadRefusal) return done(reloadRefusal, hashAfter);
+      writeLog(machine.changeLog, { principal: caller.principal, op: 'remove', name, before, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
+      return { ok: true, ifVersion: hashAfter, file: state.file };
+    });
   }
   catch (error) {
     const refusal = failed(error);

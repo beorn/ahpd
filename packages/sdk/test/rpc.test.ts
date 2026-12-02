@@ -180,6 +180,31 @@ describe('a client that is not reading', () => {
     expect(socket.isOpen()).toBe(true);
   });
 
+  it('counts a large frame the client nearly finished against what is behind it', () => {
+    // The client read all but the last byte of the frame, so the megabytes it
+    // has taken are not what it is behind on: the bytes that wait after it are.
+    let held = 0;
+    const socket = wire(() => held);
+    const peer = createPeer(socket, { limit: () => LIMIT });
+    peer.notify('snapshot', { frame: 'x'.repeat(4 * LIMIT) });
+    expect(socket.written).toHaveLength(1);
+    held = 1;
+    const frame = 'x'.repeat(LIMIT);
+    const size = Buffer.byteLength(
+      JSON.stringify({ jsonrpc: '2.0', method: 'action', params: { frame } }),
+      'utf8',
+    );
+    // Still under the limit behind it, so this frame goes out.
+    peer.notify('action', { frame });
+    held += size;
+    expect(socket.written).toHaveLength(2);
+    expect(socket.isOpen()).toBe(true);
+    // The next frame would be past it, and is dropped with the client closed.
+    peer.notify('action', { frame });
+    expect(socket.written).toHaveLength(2);
+    expect(socket.isOpen()).toBe(false);
+  });
+
   it('is closed, with the frame dropped and the queue said, past the limit', () => {
     const said: string[] = [];
     const socket = wire(() => LIMIT + 1);

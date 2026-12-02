@@ -20,8 +20,8 @@ const SIGNED_QUERY_PARAMETER_NAMES = new Set(SIGNED_QUERY_PARAMETERS);
 const SIGNED_PARAMETER = new RegExp(`(^|[^A-Za-z0-9_-])(?:${SIGNED_QUERY_PARAMETERS.join('|')})=[^&#\\s"'<>()]*`, 'gi');
 const SIGNED_PARAMETER_TEST = new RegExp(SIGNED_PARAMETER.source, 'i');
 
-/** An absolute URL that has a query or fragment. */
-const URL_WITH_QUERY = /\b[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>()]+[?#][^\s"'<>()]*/gi;
+/** An absolute URL with a query or fragment, including any earlier redaction marker. */
+const URL_WITH_QUERY = /\b[a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>()]+[?#](?:<redacted>)*[^\s"'<>()]*/gi;
 
 /** The userinfo (`user:password@`) of an absolute URL. */
 const URL_USERINFO = /\b(?<scheme>[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@"'<>()]+@/gi;

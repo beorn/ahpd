@@ -7,9 +7,10 @@
  * the turn's start and on every later action of it until the backend takes
  * it; the queue's head becomes a turn of this host's once a turn ends well or
  * a local command ends, steering first, and never while the latest turn is a
- * failure a client can resume. A stop takes the pending steering out and
- * starts nothing. The pending messages of a chat whose session runs on another
- * host are that host's to drain.
+ * failure a client can resume, nor while the chat's agent is turned off or
+ * paused. A stop takes the pending steering out and starts nothing. The
+ * pending messages of a chat whose session runs on another host are that
+ * host's to drain.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L29-L326
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/AGENTS.md?plain=1#L623-L625
  */
@@ -17,6 +18,7 @@
 import { holdsTheQueue, idOf } from '../sessions/catalog.js';
 import { canCheckStanding, checkPendingStanding, isNestedHub } from '../queued-standing.js';
 import type { StandingFailure } from '../queued-standing.js';
+import { agentRefusal } from './common.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
 import type { Chosen, MessageAttachment, MessageFrom } from '../types/session.js';
@@ -96,6 +98,8 @@ export interface QueueDrain {
   takenUp(chat: string, turnId: string): string | undefined;
   /** A chat's active turn ended with `action`, said already. */
   turnEnded(chat: string, action: Bag): void;
+  /** Start the head of a chat's queue where nothing holds it, for a chat whose agent is on again. */
+  drainQueue(chat: string): void;
   /** Any other action said on a chat. */
   observed(chat: string, action: Bag, origin: Origin | undefined): void;
   /** Let go of what the drain keeps of a chat whose state is let go. */
@@ -246,9 +250,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   /**
    * The head of the queue as a turn of this host's, once the chat runs
    * nothing: steering first, nothing while the backend holds steering it has
-   * not started, and nothing behind a failure a client can resume. The start
-   * is said with the message as the chat holds it and the queued message's
-   * id, and the turn is then admitted and sent as a client's start is.
+   * not started, nothing behind a failure a client can resume, and nothing
+   * on an agent turned off or paused. The start is said with the message as
+   * the chat holds it and the queued message's id, and the turn is then
+   * admitted and sent as a client's start is.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L245-L326
    */
   const tryConsume = (chat: string): void => {
@@ -263,6 +268,11 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     if (holdsTheQueue(Array.isArray(state.turns) ? (state.turns as Bag[]).at(-1) : undefined)) return;
     const head = steering ?? (Array.isArray(state.queuedMessages) ? (state.queuedMessages as Bag[])[0] : undefined);
     if (head === undefined) return;
+    const lead = sessions.get(owner.uri);
+    const provider = lead === undefined ? 'This provider' : ctx.getProviderForChat(lead, chat).provider;
+    // An agent turned off or paused starts nothing: the queue waits in the
+    // chat's state, through a sleep, and runs when the agent is on again.
+    if (agentRefusal(ctx.options.disabledAgents?.(), ctx.options.pausedAgents?.(), provider) !== undefined) return;
     const id = String(head.id ?? '');
     const message = (head.message ?? {}) as Bag;
     const sender = kept.senders.get(id);
@@ -337,8 +347,6 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         ...(by === undefined ? {} : { sender: by }),
       });
     };
-    const lead = sessions.get(owner.uri);
-    const provider = lead === undefined ? 'This provider' : ctx.getProviderForChat(lead, chat).provider;
     const rejected = (why: string): void => {
       ended('rejected', why === REMOVED_TURN ? 'principal-removed' : 'rejected', why);
       if (why === REMOVED_TURN) queueMicrotask(() => { tryConsume(chat); });
@@ -445,6 +453,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       hooks?.withdrawn?.();
     },
     takenUp: (chat, turnId) => chats.get(chat)?.admitted.get(turnId),
+    drainQueue: (chat) => {
+      handSteering(chat);
+      tryConsume(chat);
+    },
     /*
      * A stop takes every pending steering message out, the steering the
      * backend was handed among them, and starts nothing: stopping means stop.

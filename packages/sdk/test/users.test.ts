@@ -233,7 +233,10 @@ it('reads an old users grant as the user subject, and says so once per role', as
   expect(said.some((one) => one.includes('role reader'))).toBe(true);
   await users.list();
   await users.list();
-  expect(said.length).toBe(2);
+  // And once for the file: no role bounds a file grant, so the whole disk is a
+  // grant nobody wrote down (#39713).
+  expect(said.filter((one) => one.includes('no folder or file rule is declared')).length).toBe(1);
+  expect(said.length).toBe(3);
 });
 
 it('gives each scheme its own subject, so a role may see teams and not people', async () => {
@@ -772,7 +775,9 @@ it('keeps every operation in one group or out of both, and no subject a read or 
     // The two groups between them hold every operation once - except one that
     // names itself out of both, which only a grant naming it holds. Nothing is
     // listed twice, and nothing is listed that is not an operation.
-    const loose = subject === 'plugin' ? ['install'] : [];
+    // A session's `others` is the second: neither read nor write may carry it,
+    // because every member holds both and it is what crosses a person's boundary.
+    const loose = subject === 'plugin' ? ['install'] : subject === 'session' ? ['others'] : [];
     expect([...every].sort()).toEqual(operations.filter((op) => !loose.includes(op)).sort());
     expect(operations.filter((op) => !every.includes(op))).toEqual(loose);
     expect(new Set(every).size).toBe(operations.length - loose.length);

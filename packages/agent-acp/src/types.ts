@@ -234,15 +234,11 @@ export interface AcpOptions {
    */
   unreportedClientCalls?: 'row' | 'error';
   /**
-   * How long the listing a find made answers the finds after it, in
-   * milliseconds.
+   * How long a listing answers later reads, in milliseconds.
    *
-   * 2000, the default: a find inside the window is answered from that listing,
-   * a failed one included, so a server that did not start is not spawned again
-   * for each id a client asks about (Softov 2026-10-06: "reuse its result for
-   * the same 2 s window ...; after a failed start, do not respawn for that
-   * window either"); 0 joins only the listing in flight, as VS Code's Codex
-   * shares a listing while it runs and serves no settled one to a later caller.
+   * 30000, the default: a listing serves later reads of the same store and
+   * folder. A cached miss triggers one refresh. 0 joins only the listing in
+   * flight, as VS Code's Codex shares a listing while it runs.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexAgent.ts#L7960-L7963
    */
   findFreshMs?: number;
@@ -275,9 +271,9 @@ export interface AcpOptions {
    */
   stderrBytes?: number;
   /**
-   * How long a spawned server may say nothing while the handshake, or a
-   * `session/new`, `session/load` or `session/resume`, is owed an answer, in
-   * milliseconds; 60000 by default.
+   * How long a spawned server may say nothing while the handshake, an
+   * authentication, a session opening or listing, or a configuration change
+   * is owed an answer, in milliseconds; 60000 by default.
    *
    * A server that greets and then goes quiet is not a slow one: the turn
    * waiting on it has been taken and can never begin, so nothing ends it and
@@ -288,6 +284,8 @@ export interface AcpOptions {
    * must not be cut short. 0 turns the bound off.
    */
   startAnswerMs?: number;
+  /** Total elapsed milliseconds from a prompted turn's start. Zero disables the limit. */
+  turnLimitMs?: number;
   /**
    * How long one open tool call may stay quiet before its turn is ended by name, in milliseconds; 900 s by default
    * (#38695). A test seam only: the behaviour under test is which call ends the turn and what the reason says, and no
@@ -455,6 +453,8 @@ export interface AcpConnectionOptions {
   exitGraceMs?: number;
   stderrBytes?: number;
   startAnswerMs?: number;
+  /** Total elapsed milliseconds allowed for a prompted turn. Unset or zero means no limit. */
+  turnLimitMs?: number;
   /** How long one open tool call may stay quiet before its turn is ended by name (#38695, 900 s by default). */
   toolCallSilenceMs?: number;
   /** How long a call may make no progress before its turn is ended by name (#38919, 60 min by default). */
@@ -625,6 +625,16 @@ export interface AcpCall {
    * nobody's tool matches carry none.
    */
   contributor?: string;
+  /**
+   * The customization id of the MCP server whose pass-through request is held
+   * for this call, once one is.
+   *
+   * Set where a `tools/call` the upstream refused names this call in its
+   * `params._meta.callId`; every action about the call from then on carries it
+   * as the protocol's MCP contributor, which is what lets the call be marked
+   * `auth-required`.
+   */
+  mcp?: string;
   /** Whether the person allowed the call, which is what opened it for its client. */
   allowed?: boolean;
   /** Whether a `tools/call` has been found to be for this call. */

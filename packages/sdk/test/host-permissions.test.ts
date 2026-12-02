@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createHost } from '../src/host.js';
 import { filePersonRules } from '../src/access/personrules.js';
+import { fileUsers } from '../src/access/users.js';
 import { ROOT } from '../src/host/channels.js';
 import { fileResources } from '../src/resources/resources.js';
 import { echo } from '../../../examples/echo/agent.js';
@@ -133,12 +134,27 @@ const asking = (
   };
 };
 
+/**
+ * A users file whose one role holds the grants and selectors given, the person
+ * who holds it, and what that person signs in with. A session's owner is who
+ * signed it in, so what they hold is what the access rules read.
+ */
+const keeper = async (grants: string[]): Promise<{ users: Users; at: { resource: string; token: string } }> => {
+  const path = join(dir, 'users.json');
+  writeFileSync(path, JSON.stringify({ roles: { keeper: grants }, users: [{ id: 'ana', roles: ['keeper'] }] }));
+  const users = fileUsers({ path });
+  const resource = users.resource.resource;
+  if (typeof resource !== 'string') throw new Error('the users resource is unnamed');
+  return { users, at: { resource, token: await users.mint('ana') } };
+};
+
 /** A host serving `agent`, with one client watching the root, the session and its chat. */
-const serving = async (agent: Agent, over: Partial<HostOptions> = {}) => {
+const serving = async (agent: Agent, over: Partial<HostOptions> = {}, as?: { resource: string; token: string }) => {
   const host = createHost({ path: dir, agents: [agent], resources: fileResources(), ...over });
   const p = listening();
   const client = host.accept(p);
   await client.handle({ method: 'initialize', params: { clientId: 'window', protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT] } });
+  if (as !== undefined) await client.handle({ method: 'authenticate', params: { channel: ROOT, resource: as.resource, token: as.token } });
   await client.handle({ method: 'createSession', params: { channel: SESSION, provider: 'echo' } });
   CHAT = ((await client.handle({ method: 'subscribe', params: { channel: SESSION } })) as { snapshot: { state: { defaultChat: string } } }).snapshot.state.defaultChat;
   await client.handle({ method: 'subscribe', params: { channel: CHAT } });
@@ -146,9 +162,9 @@ const serving = async (agent: Agent, over: Partial<HostOptions> = {}) => {
     await client.handle({ method: 'dispatchAction', params: { channel, action } });
     await settle();
   };
-  /** A turn begun, and the question its backend puts in it. */
-  const turn = async (turnId: string): Promise<Bag> => {
-    await dispatch(CHAT, { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind: 'user' } } });
+  /** A turn begun, and the question its backend puts in it, by a person or an automation. */
+  const turn = async (turnId: string, kind = 'user'): Promise<Bag> => {
+    await dispatch(CHAT, { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind } } });
     await until(() => p.heard.some((one) => one.action.type === 'chat/toolCallReady' && one.action.turnId === turnId), 'the question');
     await settle();
     return p.heard.find((one) => one.action.type === 'chat/toolCallReady' && one.action.turnId === turnId)!.action;
@@ -948,6 +964,97 @@ it('answers a question under global Allow All, and asks it under the managed loc
   await closed.dispatch(ROOT, { type: 'root/configChanged', config: { globalAutoApproveEnabled: true } });
   expect((await closed.turn('t1')).options).toEqual(STANDARD);
   await closed.host.close();
+});
+
+/*
+ * An ask a role's access rule makes outranks every Allow All (#39713, @cto
+ * 3437ad3c): `ask:folder:` still allows, and says a person answers, so global
+ * Allow All does not answer it. The same folder held without `ask:` is
+ * auto-approved as today, so the rule is what changed and nothing else.
+ */
+it('asks an unattended write an access rule marks ask, under global Allow All', async () => {
+  const { users: asked, at } = await keeper(['session:read', 'session:write', 'chat:read', 'chat:write', 'file:get', 'file:put', 'config:change', `folder:${dir}`, `ask:folder:${dir}`]);
+  const answers: Answer[] = [];
+  const { host, p, dispatch, turn } = await serving(
+    asking(answers, 'Write', undefined, { permissionKind: 'write', permissionPath: join(dir, 'notes.txt') }),
+    { users: asked }, at);
+  await dispatch(ROOT, { type: 'root/configChanged', config: { globalAutoApproveEnabled: true } });
+  // Allow All is on: the question would be answered by the setting were no access rule asking.
+  expect(p.heard.some((one) => one.action.type === 'root/configChanged' && (one.action.config as Bag | undefined)?.globalAutoApproveEnabled === true)).toBe(true);
+  const ready = await turn('t1', 'automation');
+  expect(ready.options).toEqual(ONCE);
+  expect(ready.confirmed).toBeUndefined();
+  expect(answers).toEqual([]);
+  await host.close();
+
+  const { users: free, at: freeAt } = await keeper(['session:read', 'session:write', 'chat:read', 'chat:write', 'file:get', 'file:put', 'config:change', `folder:${dir}`]);
+  const open = await serving(asking([], 'Write', undefined, { permissionKind: 'write', permissionPath: join(dir, 'notes.txt') }),
+    { users: free }, freeAt);
+  await open.dispatch(ROOT, { type: 'root/configChanged', config: { globalAutoApproveEnabled: true } });
+  expect((await open.turn('t1', 'automation')).confirmed).toBe('not-needed');
+  await open.host.close();
+});
+
+/*
+ * The setting keeps its narrowing half: `unattendedAutoApprove: false` leaves
+ * no unattended call auto-approved, with or without an ask rule, as it does
+ * today (#39713 spec, "the setting's narrowing half").
+ */
+it('asks an unattended write with unattendedAutoApprove off, ask rule or none', async () => {
+  for (const grants of [[`folder:${dir}`, `ask:folder:${dir}`], [`folder:${dir}`]]) {
+    const { users: people, at } = await keeper(['session:read', 'session:write', 'chat:read', 'chat:write', 'file:get', 'file:put', 'config:change', ...grants]);
+    const { host, turn } = await serving(
+      asking([], 'Write', undefined, { permissionKind: 'write', permissionPath: join(dir, 'notes.txt') }),
+      { users: people, unattendedAutoApprove: false }, at);
+    const ready = await turn('t1', 'automation');
+    expect(((ready.options ?? []) as Bag[]).map((one) => one.id)).toEqual(expect.arrayContaining(['allow-once', 'skip']));
+    expect(ready.confirmed).toBeUndefined();
+    await host.close();
+  }
+});
+
+/*
+ * An ask a person wrote themselves, in their own session's `permissions`, keeps
+ * today's meaning: Allow All answers it, as it answers every ask written that
+ * way (#39713, @cto 3437ad3c). Only the access rules outrank Allow All.
+ */
+it('answers under Allow All an ask a person wrote in the session\'s own rules, as today', async () => {
+  const { users: people, at } = await keeper(['session:read', 'session:write', 'chat:read', 'chat:write', 'file:get', 'file:put', 'config:change', `folder:${dir}`]);
+  const { host, p, dispatch, turn } = await serving(
+    asking([], 'Write', undefined, { permissionKind: 'write', permissionPath: join(dir, 'notes.txt') }),
+    { users: people }, at);
+  await dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: [], deny: [], ask: ['Edit(**/*.txt)'] } } });
+  const pushed = p.heard.find((one) => one.action.type === 'session/configChanged')?.action.config as Bag | undefined;
+  expect((pushed?.permissions as Bag | undefined)?.ask).toEqual(['Edit(**/*.txt)']);
+  // The rule names the write: without Allow All the person is asked.
+  expect((await turn('t1', 'automation')).confirmed).toBeUndefined();
+  // The turn ended before the next begins, as a person's answer would end it.
+  await dispatch(CHAT, { type: 'chat/toolCallConfirmed', turnId: 't1', toolCallId: 'call-t1', approved: false, confirmed: 'user-action', selectedOptionId: 'skip' });
+  await until(() => p.heard.some((one) => one.action.type === 'chat/turnComplete' && one.action.turnId === 't1'), 'the first turn');
+  await dispatch(ROOT, { type: 'root/configChanged', config: { globalAutoApproveEnabled: true } });
+  expect(p.heard.some((one) => one.action.type === 'root/configChanged' && (one.action.config as Bag | undefined)?.globalAutoApproveEnabled === true)).toBe(true);
+  const second = await turn('t2', 'automation');
+  expect(second.confirmed).toBe('not-needed');
+  await host.close();
+});
+
+/*
+ * Deny wins over an access rule's ask: a rule that says ask raises a question
+ * only for a call nothing refuses, so the session's deny refuses it before
+ * anybody is asked (#39713: "Deny continues to win over both").
+ */
+it('refuses a write a deny rule names though an access rule marks it ask, and asks about nothing', async () => {
+  const { users: people, at } = await keeper(['session:read', 'session:write', 'chat:read', 'chat:write', 'file:get', 'file:put', `folder:${dir}`, `ask:folder:${dir}`]);
+  const refused: Answer[] = [];
+  const { host, p, dispatch } = await serving(
+    asking(refused, 'Write', undefined, { permissionKind: 'write', permissionPath: join(dir, 'notes.txt') }),
+    { users: people }, at);
+  await dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: [], deny: ['Edit(**/*.txt)'], ask: [] } } });
+  await dispatch(CHAT, { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind: 'automation' } } });
+  await until(() => refused.length > 0, 'the refusal');
+  expect(refused).toEqual([['call-t1', false, undefined]]);
+  expect(p.heard.some((one) => one.action.type === 'chat/toolCallReady')).toBe(false);
+  await host.close();
 });
 
 /*

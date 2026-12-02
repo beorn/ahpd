@@ -1,8 +1,8 @@
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { Agent, ComputerPort, SessionMachine } from '@ahpd/sdk';
 import { acpAgent, watchSession } from '../src/index.js';
 import { clearFolder } from '../../../tools/holders.ts';
@@ -25,7 +25,21 @@ const made: string[] = [];
 
 afterEach(() => {
   for (const path of made.splice(0)) clearFolder(path);
+  vi.restoreAllMocks();
 });
+
+/**
+ * Moves the clock this process reads, so a wait can be waited out without sleeping.
+ *
+ * `Date.now` is the only clock the retry policy reads, and every case restores
+ * it, so a case that waits cannot leak its time into the next one.
+ */
+const later = (ms: number): void => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ms);
+};
+
+/** How many times a command appended to its own file, which is how often it was spawned. */
+const spawnedBy = (file: string): number => (existsSync(file) ? readFileSync(file, 'utf8').length : 0);
 
 /** A fresh directory under the system temp root, kept for cleanup. */
 const scratch = (): string => {
@@ -100,7 +114,7 @@ function machineOnly(): string {
  * provider, and a case that watched a session would otherwise be watched by
  * every later case on the same name.
  */
-function backend(provider: string, args: string[]): { agent: Agent; log: string; lines: string[] } {
+function backend(provider: string, args: string[], findFreshMs?: number): { agent: Agent; log: string; lines: string[] } {
   const log = join(scratch(), 'requests.jsonl');
   const lines: string[] = [];
   return {
@@ -109,6 +123,7 @@ function backend(provider: string, args: string[]): { agent: Agent; log: string;
       args,
       env: { ACP_LOG: log },
       provider,
+      ...(findFreshMs === undefined ? {} : { findFreshMs }),
       log: (line) => { lines.push(line); },
     }),
     log,
@@ -160,6 +175,43 @@ const machineFailing = (id = 'box'): { machine: SessionMachine; asked: string[] 
   };
   return { machine: { id, computers }, asked };
 };
+
+/**
+ * A host command that answers the handshake and then refuses `session/list`,
+ * until `healed` exists, when it runs the fixture instead.
+ *
+ * A refusal after the handshake is the failure a machine scope let through
+ * unwaited: the read was answered, so nothing counted it as a dead server, and
+ * the server was spawned again at every read (#40013). It appends to `counter`
+ * on every start, so a case can see how often it was spawned.
+ */
+function refusesList(counter: string, healed: string): string {
+  const path = join(scratch(), 'refuses-list.mjs');
+  writeFileSync(path, [
+    "import { appendFileSync, existsSync } from 'node:fs';",
+    "import { createInterface } from 'node:readline';",
+    `appendFileSync(${JSON.stringify(counter)}, 'x');`,
+    `if (existsSync(${JSON.stringify(healed)})) await import(${JSON.stringify(FIXTURE)});`,
+    'else {',
+    '  const send = (message) => { process.stdout.write(JSON.stringify(message) + "\\n"); };',
+    '  createInterface({ input: process.stdin }).on("line", (line) => {',
+    '    const message = JSON.parse(line);',
+    '    if (message.method === "initialize") {',
+    '      send({ jsonrpc: "2.0", id: message.id, result: {',
+    '        protocolVersion: 1,',
+    '        agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } },',
+    '        authMethods: [],',
+    '      } });',
+    '      return;',
+    '    }',
+    '    if (message.method === "session/list") {',
+    '      send({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "the store could not be read" } });',
+    '    }',
+    '  });',
+    '}',
+  ].join('\n'));
+  return path;
+}
 
 it('lists in the machine its sessions ran in, and spawns nothing on this host', async () => {
   const starts = hostStarts();
@@ -224,6 +276,55 @@ it('answers the watched rows after a host listing fails, with one line, until th
   expect((await second.agent.list?.(undefined, true))?.map((one) => one.id)).toEqual(['kept']);
   expect(failures(second.lines)).toHaveLength(1);
   expect(starts.seen()).toHaveLength(2);
+});
+
+it('spawns a host server that refuses its listing once per wait, not once per read (#40013)', async () => {
+  const provider = 'acp-refuses-list';
+  watchSession({ provider, id: 'kept-refuses', cwd: '/tmp', additional: [], title: 'Kept' });
+  const dir = scratch();
+  const counter = join(dir, 'spawns');
+  const healed = join(dir, 'healed');
+  const { agent, lines } = backend(provider, [refusesList(counter, healed)]);
+  const { machine } = machineIn(join(dir, 'machine.jsonl'));
+  const waits = (): string[] => lines.filter((line) => line.includes('next spawn attempt in'));
+
+  // Three reads inside one wait: one spawn, one line, and the line names a listing that failed rather than a death before it.
+  for (let reads = 0; reads < 3; reads += 1) await expect(agent.list?.([machine], true)).rejects.toThrow(/the store could not be read/u);
+  expect(spawnedBy(counter)).toBe(1);
+  expect(waits()).toEqual([expect.stringMatching(/^acp-refuses-list: session\/list failed: .*the store could not be read.*; next spawn attempt in 1 min$/u)]);
+});
+
+it('clears the wait when a refused listing answers, and a failure after that waits a minute again (#40013)', async () => {
+  const provider = 'acp-refuses-list-healed';
+  watchSession({ provider, id: 'kept-refuses-healed', cwd: '/tmp', additional: [], title: 'Kept' });
+  const dir = scratch();
+  const counter = join(dir, 'spawns');
+  const healed = join(dir, 'healed');
+  const { agent, lines } = backend(provider, [refusesList(counter, healed)], 0);
+  const { machine } = machineIn(join(dir, 'machine.jsonl'));
+  const waits = (): string[] => lines.filter((line) => line.includes('next spawn attempt in'));
+  try {
+    await expect(agent.list?.([machine], true)).rejects.toThrow(/the store could not be read/u);
+    expect(spawnedBy(counter)).toBe(1);
+    // After the wait, one more try, and the wait doubles.
+    later(60_001);
+    await expect(agent.list?.([machine], true)).rejects.toThrow(/the store could not be read/u);
+    expect(spawnedBy(counter)).toBe(2);
+    expect(waits()[1]).toMatch(/next spawn attempt in 2 min$/u);
+    // Healed: a listing that answers clears the wait.
+    writeFileSync(healed, '');
+    later(120_001);
+    await expect(agent.list?.([machine], true)).resolves.toBeDefined();
+    expect(spawnedBy(counter)).toBe(3);
+    // Broken again: the wait starts at a minute, not at the two it had reached.
+    rmSync(healed);
+    await expect(agent.list?.([machine], true)).rejects.toThrow(/the store could not be read/u);
+    expect(spawnedBy(counter)).toBe(4);
+    expect(waits().at(-1)).toMatch(/next spawn attempt in 1 min$/u);
+  }
+  finally {
+    vi.restoreAllMocks();
+  }
 });
 
 it('does not spawn in a stopped machine, and says so once over two listings', async () => {

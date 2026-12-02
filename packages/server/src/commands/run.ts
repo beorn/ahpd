@@ -265,25 +265,37 @@ export const wholeFiles = (users?: string): string[] => [
  * granting nobody, which is the silent state this refusal ends: the file is
  * named, and so is the change that fixes it (@gate/host-users-missing).
  */
-const requireUsersFile = (path: string): void => {
+const requireUsersFile = (path: string, requiredForNetwork: boolean): void => {
+  const gate = requiredForNetwork ? '@gate/ahpd-network-auth' : '@gate/host-users-missing';
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
   }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? 'unreadable';
-    stop(`@gate/host-users-missing: --users names ${path}, which this host cannot read (${code}). Create it - {"users": []} is a directory that names nobody - or point --users at the file that exists.`);
+    stop(`${gate}: --users names ${path}, which this host cannot read (${code}). Create it or point --users at a readable users file.`
+      + (requiredForNetwork ? '' : ' {"users": []} is a directory that names nobody.'));
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   }
-  catch (error) {
-    stop(`@gate/host-users-missing: ${path} is not a users file (${error instanceof Error ? error.message : String(error)}). An empty or unparsable file names nobody while the host starts anyway; write {"users": []} for a directory that names nobody on purpose.`);
+  catch {
+    stop(`${gate}: ${path} is not a users file (invalid JSON). Write a JSON object with a users list.`);
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    stop(`@gate/host-users-missing: ${path} holds ${Array.isArray(parsed) ? 'an array' : typeof parsed}, not an object with "roles" and "users"; the directory would read it as nobody.`);
+    stop(`${gate}: ${path} holds ${Array.isArray(parsed) ? 'an array' : typeof parsed}, not an object with "roles" and "users"; the directory would read it as nobody.`);
   }
+  /*
+   * A role's resource rule that cannot be resolved does NOT stop the start
+   * (#39713, ruled by @cto 2026-12-01): a typo in one rule must not take a host
+   * down, and the role that holds it is fail-closed anyway - the directory
+   * answers `broken` for it, so every file action of that role is refused by
+   * name. What keeps it from being silent is the start announcement, which
+   * names every rule that does not resolve, once, and the directory's own line
+   * in the log. Reading a rule that names nothing as "matches nothing" would be
+   * the widening #39713 exists to end, so the role never gains reach from it.
+   */
 };
 
 /**
@@ -365,6 +377,8 @@ export const identifyWith = (
  */
 export async function runForeground(options: Options, typed: Readonly<Record<string, unknown>> = {}): Promise<void> {
   const { token, from } = secret(options);
+  const requiresUsers = !options.stdio && !options.open && token === undefined;
+  const resources = fileResources({ roots: options.startFolder === undefined ? options.paths : [] });
   const joined = process.env[JOINED_SESSION_ENV];
   /*
    * The names this deployment hands down to every server it spawns (#39633).
@@ -483,7 +497,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * A path that is not a readable users file stops the start rather than
    * leaving a host that names nobody and says nothing about it.
    */
-  if (options.users !== undefined) requireUsersFile(options.users);
+  if (options.users !== undefined) requireUsersFile(options.users, requiresUsers);
   const users = options.users === undefined
     ? undefined
     : fileUsers({
@@ -501,6 +515,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
       tokensPerPerson: options.tokensPerPerson,
       onProblem: (line) => { stamp(line, 'warn'); },
     });
+  if (requiresUsers && ((await users?.list())?.length ?? 0) === 0) {
+    stop('@gate/ahpd-network-auth: The --users file defines no users. Add an authorized user or configure a connection token before starting a network listener.');
+  }
 
   /*
    * The nodes that may join this host, and the ones that have.
@@ -803,6 +820,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // A host tool's call has the bound a client's has, the server's ten minutes unless the operator said.
     ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
     onProblem: (message) => { stamp(message, 'warn'); },
+    // The same line an admission writes, so a tool refusal is where every
+    // other access decision is (#39713, ADR-0037).
+    onDecision: (line) => { stamp(line, 'warn'); },
   });
   /*
    * The model API, under `/v1` and at the root paths, only while `modelApi` is
@@ -854,6 +874,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     version: version(),
     ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
     onProblem: (message) => { stamp(message, 'warn'); },
+    // The same line an admission and a session tool write, so a person's tool
+    // call is in the one audit a session's is (#39713).
+    onDecision: (line) => { stamp(line, 'warn'); },
   });
   /*
    * What one listener serves over HTTP: the model API when it is there, in
@@ -1464,7 +1487,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * of a file passes its own; one with no shell passes no terminals and says
      * `-32601` when asked for one.
      */
-    resources: fileResources(),
+    resources,
     /*
      * The shells this host opens, with the operator's environment when there
      * is one. A daemon run as a service has an environment of its own, and
@@ -2495,6 +2518,16 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     + (users === undefined
       ? ''
       : `sign-in ${advertisedResource()}${issuer === undefined ? '' : ` (issuer ${issuer.id})`}\n`)
+    // #39713 acceptance row 7, from the @cto-signed design (ADR-0037): a host that declares no policy keeps the
+    // trust-everyone behaviour but says so once, here, rather than keeping it silently. A host with a users file
+    // says nothing: the sign-in line above already says who may connect.
+    + (users === undefined ? 'no access policy declared: every local connection has admin reach\n' : '')
+    // A rule that does not resolve keeps its role's file actions refused by
+    // name, and says so here once, so the problem is heard at start rather than
+    // as a `-32009` on the first file call it refuses (#39713).
+    + (users === undefined
+      ? ''
+      : users.brokenRules().map((one) => `role ${one.role}: rule ${one.problem}; its file actions are refused\n`).join(''))
     + (options.advancedTools ? 'advanced tools: offered to every session\n' : '')
     // What the session tools are offered to, and nothing where that is every
     // session: on with no provider list is the default, and a line saying so

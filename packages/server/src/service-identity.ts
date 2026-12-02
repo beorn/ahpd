@@ -10,6 +10,8 @@ delete process.env['AHPD_SERVICE_TOKEN_FILE'];
 delete process.env['HAB_ID_TOKEN_FILE'];
 delete process.env['HAB_ID_TOKEN'];
 
+import { readFileSync } from 'node:fs';
+
 /** The native host callback; unavailable startup custody is a named failure. */
 export const serviceIdentityEnvironment = (): Readonly<{ HAB_ID_TOKEN_FILE: string }> => {
   if (!file) throw new Error('SERVICE_IDENTITY_UNAVAILABLE: no private service identity FILE pointer at startup');
@@ -28,3 +30,21 @@ export const residentIdentity = (): Readonly<{ HAB_ID_TOKEN?: string; HAB_ID_TOK
     ...(tokenFile === undefined ? {} : { HAB_ID_TOKEN_FILE: tokenFile }),
     ...(file === undefined ? {} : { AHPD_SERVICE_TOKEN_FILE: file }),
   });
+
+/**
+ * The token this process was launched with: the 0600 file first, then the legacy value, as every reader does.
+ *
+ * Exposed to this package only, for the one caller that must NAME the identity rather than hand it on (#39713);
+ * it never reaches the vault, a record, or a child's environment.
+ */
+export const residentHabToken = (): string | undefined => {
+  if (tokenFile !== undefined && tokenFile !== '') {
+    try {
+      const said = readFileSync(tokenFile, 'utf8').trim();
+      if (said !== '') return said;
+    } catch (error) {
+      throw new Error(`HAB_ID_TOKEN_FILE ${tokenFile} cannot be read (${error instanceof Error ? error.message : String(error)}), so the identity this process runs as cannot be named`);
+    }
+  }
+  return bearer === undefined || bearer === '' ? undefined : bearer;
+};

@@ -26,7 +26,7 @@ import { join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** The packages hightea's dependency URLs pin today; `services` is here because hh-38499 left it out of every check. */
-export const PACKED = ['sdk', 'server', 'deploy', 'agent-acp', 'computer', 'services']
+export const PACKED = ['sdk', 'server', 'deploy', 'agent-acp', 'agent-claude', 'computer', 'services']
 
 /**
  * The version a package must carry: its own x.y.z base and the release suffix. An already-suffixed base is replaced,

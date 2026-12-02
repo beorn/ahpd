@@ -1684,18 +1684,20 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
    * character.
    */
   const listed = typeof spec === 'object' && spec !== null ? spec.grants : undefined;
-  /*
-   * An entry that names no grants, on a host with no users directory, gets
-   * what the plugin's manifest says it needs: that host has one person, who
-   * installed the plugin, and the plugin is still held to a list.
-   */
-  const asked = listed === undefined && options.users !== true ? manifest?.grants : undefined;
-  const from = asked === undefined ? `plugins.${name}.grants` : 'ahpd.grants';
   const grants: Grant[] = [];
-  for (const one of Array.isArray(listed) ? listed : asked ?? []) {
+  for (const one of Array.isArray(listed) ? listed : []) {
     const why = grantProblem(one);
     if (why === undefined) grants.push(one as Grant);
-    else problems.push(`plugin ${name}: ${from}: ${why}`);
+    else problems.push(`plugin ${name}: plugins.${name}.grants: ${why}`);
+  }
+  /*
+   * What the manifest asks for that the entry does not grant, said once per
+   * load. A manifest never grants itself, on any host: only a person writes a
+   * grant into the entry, so the line names the command that does.
+   */
+  const unheld = (manifest?.grants ?? []).filter((one) => !holds(new Set(grants), one as Grant));
+  if (unheld.length > 0) {
+    problems.push(`plugin ${name}: its manifest asks for ${unheld.join(', ')}, which its entry does not grant; run ahpd plugin install --grant ${said}, or add them to its entry's grants`);
   }
   const plugin: Plugin = {
     name,

@@ -45,6 +45,7 @@ The facts were checked at ahpd `bae7f6087` and beorn's fork `e26825d9d`.
 | Ctrl-C and SIGTERM reach vitest, and the launcher waits for it before it reaps | git://5325323da | 01 |
 | On Windows the launcher also sets `USERPROFILE` to the run's home, and not `HOMEDRIVE` or `HOMEPATH`, which `homedir()` does not need when `USERPROFILE` is set | (defaulted: a test on Windows sees the run's home) | 01 |
 | The run sets `core.longpaths=true` for git beside `core.autocrlf` | (defaulted: git under the private `HOME` keeps the long paths that CI sets on the Windows runner) | 01 |
+| A run drops the askpass variables an ahpd session's shell carries | Softov, 2026-11-29: "The launcher clears them" | 03 |
 
 ## Tasks
 
@@ -52,6 +53,7 @@ The facts were checked at ahpd `bae7f6087` and beorn's fork `e26825d9d`.
 | --- | --- | --- |
 | [01 - a-launcher-runs-vitest-and-reaps-after-it](task-01-a-launcher-runs-vitest-and-reaps-after-it.md) | done | - |
 | [02 - every-test-script-calls-the-launcher](task-02-every-test-script-calls-the-launcher.md) | done | 01 |
+| [03 - a-run-drops-the-hosts-askpass](task-03-a-run-drops-the-hosts-askpass.md) | implemented | 02 |
 
 ## Risks and tradeoffs
 
@@ -60,8 +62,8 @@ The facts were checked at ahpd `bae7f6087` and beorn's fork `e26825d9d`.
 
 ## Resume state
 
-- **Done so far:** tasks 01 and 02 are built; see [implemented.md](implemented.md).
-- **Next action:** Softov's review, then `check` and `check-windows` on the PR.
+- **Done so far:** tasks 01, 02 and 03 are built; see [implemented.md](implemented.md).
+- **Next action:** Softov's review of task 03, then the final checklist on Windows.
 - **Open questions:** none.
 - **Watch out for:** `check-windows` is the first run of the launcher on Windows.
 

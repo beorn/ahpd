@@ -42,7 +42,6 @@ import type { Agent, BoundTool, McpServer, ToolCallFacts } from '../types/agent.
 import type { Chosen, MessageFrom, Session, TurnOptions } from '../types/session.js';
 import type { DiscardedFileEdits } from '../types/changes.js';
 import type { ChatSummary, ToolDefinition } from '@microsoft/agent-host-protocol';
-import type { ToolsEndpoint } from '../tools/server.js';
 import type { Held } from './state.js';
 import type { Move } from './lifecycle.js';
 import type { HostContext } from './context.js';
@@ -2905,6 +2904,10 @@ export function createTooling(ctx: HostContext): Tooling {
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
         ...(one.deferLoading !== undefined ? { deferLoading: one.deferLoading } : {}),
+        // What the tool touches, carried here as it is for a session's tools:
+        // without it a bounded caller is refused every sessionless tool as
+        // undeclared, which is what `/mcp` did before this (#39713).
+        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
       }];
     });
 
@@ -3085,6 +3088,7 @@ export function createTooling(ctx: HostContext): Tooling {
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
         ...(deferLoading !== undefined ? { deferLoading } : {}),
         ...(one.overridesBuiltInTool !== undefined ? { overridesBuiltInTool: one.overridesBuiltInTool } : {}),
+        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
       };
     }),
   ];

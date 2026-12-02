@@ -21,6 +21,7 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@bearly/flock": "0.2.3",
     "ws": "^8.18.0",
     "yaml": "2.9.0"
   },
@@ -84,6 +85,11 @@
         "changeLog": {
           "type": "string",
           "description": "Absolute path of the JSONL change log. Default: <configDir>/services/changes.jsonl."
+        },
+        "installedWrappers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Absolute installed ahpd wrapper executables that a versioned Services put may select."
         },
         "machine": {
           "type": "string",

@@ -646,7 +646,9 @@ describe('what a session tool asks of the turn it runs in', () => {
    * a turn - and a tool runs in a turn. These two are the least it takes to
    * stand in one: read what is here, and speak in it.
    */
-  const READER: Grant[] = ['session:read', 'chat:send'];
+  // A reader stands in somebody else's session, which is `session:others`
+  // (#39713 row 4): reading a session you do not own is that action.
+  const READER: Grant[] = ['session:read', 'session:others', 'chat:send'];
 
   /** A clock a case moves, so a wake falls due without waiting for one. */
   const clock = () => {

@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 import TimedSequencer from './tools/shard-sequencer.ts';
 
 /*
@@ -11,6 +11,9 @@ import TimedSequencer from './tools/shard-sequencer.ts';
  * what is written. These three aliases are the same mapping `tsconfig.json`
  * makes with `paths`, so the checker and the runner agree.
  */
+/** The cases that write the checkout's manifests, run alone by `vitest.manifests.config.ts`. */
+export const MANIFEST_PASS = ['scripts/fork-release.test.mjs'];
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -23,18 +26,28 @@ export default defineConfig({
   },
   test: {
     globalSetup: ['./tools/test-tmpdir.ts'],
+    /*
+     * The fork-release cases stamp the checkout's package manifests in place
+     * while they pack (the packer restores them after), so a case running
+     * beside them reads a stamped version - plugin-load saw
+     * "@ahpd/sdk 0.16.0-beorn.0badf00d" and refused its plugin. They run in a
+     * pass of their own, after this one: `vitest.manifests.config.ts`.
+     */
+    exclude: [...configDefaults.exclude, ...MANIFEST_PASS],
     // Shards by how long each file took, so no shard is given all the slow ones.
     sequence: { sequencer: TimedSequencer },
     /*
-     * Twenty seconds on Windows, five elsewhere.
+     * Twenty seconds on every system.
      *
-     * Starting a process on Windows takes several times what it takes on
-     * Linux, and the suite starts thousands - git, shells, fixture servers. The
-     * cases that do so sit near five seconds there, and a different few of
-     * them crossed it on each run of a busy runner. Linux keeps the default,
-     * so a case that grows slow is still caught where it is cheap to see.
+     * Starting a process on a busy runner takes several times what it takes on
+     * an idle one, and the suite starts thousands - git, shells, fixture
+     * servers. A case that starts them can cross five seconds on Windows, and
+     * a stalled Linux runner spent more than four seconds on a single `git
+     * init`, failing a case it did not touch. One limit covers both, with no
+     * branch per platform, so a slow case passes wherever it runs. See
+     * `.project/decisions/a-test-has-twenty-seconds-on-every-system.md`.
      */
-    testTimeout: process.platform === 'win32' ? 20_000 : 5_000,
+    testTimeout: 20_000,
     /*
      * cofold's packages, through this runner rather than node's own loader.
      *

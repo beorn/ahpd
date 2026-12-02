@@ -16,16 +16,14 @@ What the connection token, a person's own token, `authenticate` and the deployme
    This is the default and it is unchanged. A plugin's own connection is still
    held to a list: the `grants` its entry names, or else the `needs` its
    manifest declares.
-2. **Several people.** A deployment token for the door, when the port is not
-   loopback, and a token per person. A person's own token names them at the
+2. **Several people.** A deployment token for the door and a token per
+   person. A person's own token names them at the
    door, and a person whose record requires the issuer signs in with
    `authenticate` against that issuer instead.
-3. **No deployment token at all.** `--without-connection-token`, so a person's
-   own token is the only secret and who may reach the port is the network's
-   business. A token nobody recognises is then simply a socket that is nobody:
-   it is admitted, it may read root state, and every command behind the gate
-   answers `-32007`. `--host 0.0.0.0` with no token is this shape whether you
-   meant it or not.
+3. **User authentication without a shared token.** Configure a nonempty
+   `users` directory. A person's own token can name them at the door, and an
+   issuer can require a separate sign-in. Commands behind the identity gate
+   answer `-32007` until the caller signs in.
 
 ## Turning it on
 
@@ -206,6 +204,83 @@ or `*`. A grant naming a subject the host does not decide is left alone, because
 the scheme behind it is the only thing that knows what its operations are. A file
 that is malformed is read as nobody - it fails closed - and it is never written
 over.
+
+### What a grant applies to
+
+A grant names an action and nothing else, so `file:get` on its own is every path
+on the host. A role bounds it by naming the places it applies to in the same
+array, as a **resource rule** (#39713, ADR-0037):
+
+```json
+{
+  "roles": {
+    "dev": ["file:get", "file:put", "folder:/hh/var/@dev8"],
+    "ops": ["file:get", "file:/etc/hosts"]
+  },
+  "users": [{ "id": "ana", "roles": ["dev"] }]
+}
+```
+
+- `folder:<absolute path>` covers that folder and what resolves under it;
+  `file:<absolute path>` covers exactly that file.
+- Containment is by **realpath**, never by string prefix: a path that climbs out
+  with `..`, or a symlink that points outside a granted folder, is refused for
+  where it really resolves, and the refusal names the rule and the folder.
+- A rule naming a folder or file that does not resolve stops the start, the way
+  a users file that cannot be read does. A typo is never read as "matches
+  nothing", and a broken rule is never dropped: dropping it would hand the role
+  the whole disk the rule was there to take away.
+- A role that names no rule reaches everything its grants say, and the host says
+  so once at start - silence is not a declaration.
+- The rules are re-read with the roles on every question, and every write of
+  this directory re-emits them beside the grants, so `user add` cannot widen a
+  role by forgetting one.
+- A refusal is written to the host log as one `access deny` line naming the
+  actor, the action, the path and the rule, and the allow of every write as one
+  `access allow` line. Plain reads are not recorded until their volume is known.
+
+### A tool declares the paths it reads
+
+The rules also hold what an agent calls, not only what it asks over `file:*`.
+A host tool publishes `resourceInputs`: the names of its input properties that
+hold a path or a `file:` URI (`["path"]` for a tool that reads the file its
+caller names). At call time the host resolves each of those through the disk and
+holds it to the caller's rules exactly as a `file:get` request is held, with the
+same refusal naming the rule and the folder.
+
+The three answers a tool can give are different things:
+
+- no `resourceInputs` is **undeclared**, and a bounded role calling that tool is
+  refused. A path guessed out of an argument nobody declared is the string-prefix
+  guess these rules exist to remove, so the answer is a refusal, never a widening.
+- `resourceInputs: []` is the host declaring that the tool **touches no file**.
+  A bounded role may call it, and the allow is logged with no resource named.
+- a client's tool is refused whatever it carries: the host did not write it and
+  cannot declare what it touches, so there is nothing to hold to a rule.
+
+A declared property that is absent, is not a string, is **relative**, names a
+non-`file:` URI, or resolves outside the caller's folders is refused by name. A
+relative path is refused because a tool resolves it against its own session
+workspace while the host would resolve it against the daemon's: the two would be
+different files, one allowed and one opened. A bounded role must name the
+absolute path.
+
+- A refusal, and the allow of a call that runs, are written to the host log as
+  one `access deny tool=…` or `access allow tool=…` line naming the tool, the
+  resolved path and the rule.
+- An unbounded role - one whose grants name no rule - is unaffected: its calls
+  pass as they always have.
+
+The check resolves the path before the tool opens it, so a symlink swapped
+between the check and the open is the same accepted window as a `file:*`
+request's - the rules hold the path that was resolved, not the inode that is
+read. It is a local actor's window, and closing it means handing the rules to the
+file operation itself rather than checking before it.
+
+Because this slice adds no declaration to the host's own tools, a role bounded
+by a rule is refused every one of them. That is the deliberate fail-closed side
+of the rule, and declaring `resourceInputs` on a tool - or `[]` where it touches
+no file - is what opts it back in.
 
 A `users:read` or `users:write` written before the split is read as `user:read`
 or `user:write` and nothing more, and the daemon says so once at start for each

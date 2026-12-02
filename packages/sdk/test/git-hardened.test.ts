@@ -46,7 +46,8 @@ it('spells the flags before the folder, and --ignore-submodules after a subcomma
     '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', 'status', '--ignore-submodules', '--porcelain',
   ]);
   expect(gitArgv('/r', ['-c', 'core.excludesFile=/x', 'diff', '--cached'])).toEqual([
-    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', '-c', 'core.excludesFile=/x', 'diff', '--ignore-submodules', '--cached',
+    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r',
+    '-c', 'diff.autoRefreshIndex=false', '-c', 'core.excludesFile=/x', 'diff', '--ignore-submodules', '--cached',
   ]);
   expect(gitArgv('/r', ['rev-parse', 'HEAD'])).toEqual([
     '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', 'rev-parse', 'HEAD',

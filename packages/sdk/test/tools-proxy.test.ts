@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { toolServers } from '../src/tools/server.js';
 import type { ToolsServers, UpstreamRefusal } from '../src/tools/server.js';
 
@@ -48,6 +48,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   upstream.closeAllConnections();
   await new Promise<void>((resolve) => { upstream.close(() => { resolve(); }); });
 });
@@ -59,6 +60,17 @@ const asked = (url: string, token: string, init: RequestInit = {}): Promise<Resp
   headers: { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'content-type': 'application/json', ...(init.headers as Record<string, string> | undefined) },
   ...(init.method === 'GET' ? {} : { body: init.body ?? JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }),
 }));
+
+/** Capture the upstream signal to see whether endpoint close still owns the call. */
+const fetchSignal = (): (() => AbortSignal | undefined) => {
+  let held: AbortSignal | undefined;
+  const fetch = globalThis.fetch;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    if (init?.signal != null) held = init.signal;
+    return fetch(input, init);
+  });
+  return () => held;
+};
 
 it('sends the token the host holds now, so a renewal applies on the next request with no reconnect', async () => {
   let token = 'first';
@@ -257,6 +269,58 @@ it('answers 404 once closed, and ends a stream that was open', async () => {
   endpoint.close();
   await expect((async () => { for (let part = await reader.read(); !part.done; part = await reader.read()); })()).rejects.toBeDefined();
   expect((await asked(endpoint.url, endpoint.token))?.status).toBe(404);
+});
+
+it('releases a call whose answer body errors', async () => {
+  const signal = fetchSignal();
+  let fail: (() => void) | undefined;
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('event: message\ndata: {}\n\n');
+    fail = () => { response.socket?.destroy(); };
+  };
+  const endpoint = servers.openProxy({ url: at });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { method: 'GET' });
+  const reader = response!.body!.getReader();
+  expect((await reader.read()).done).toBe(false);
+  fail?.();
+  await expect(reader.read()).rejects.toBeDefined();
+  endpoint.close();
+
+  expect(signal()?.aborted).toBe(false);
+});
+
+it('releases a call the caller cancels', async () => {
+  const signal = fetchSignal();
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('event: message\ndata: {}\n\n');
+  };
+  const endpoint = servers.openProxy({ url: at });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { method: 'GET' });
+  const reader = response!.body!.getReader();
+  expect((await reader.read()).done).toBe(false);
+  await reader.cancel();
+  endpoint.close();
+
+  expect(signal()?.aborted).toBe(false);
+});
+
+it('keeps an ordinary GET stream open across the tool answer budget', async () => {
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('data: first\n\n');
+    setTimeout(() => { response.end('data: second\n\n'); }, 150);
+  };
+  const endpoint = servers.openProxy({ url: at, answerBudgetMs: 50 });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { method: 'GET' });
+  expect(await response!.text()).toBe('data: first\n\ndata: second\n\n');
 });
 
 /*

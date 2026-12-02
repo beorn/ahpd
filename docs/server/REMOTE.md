@@ -2,15 +2,15 @@
 
 ## The connection token
 
-Every client presents the token to connect. Set it one of three ways:
+A network listener requires a connection token or a nonempty users directory. Configure a shared token or explicitly opt into development mode:
 
 | Flag | Key | Does |
 | --- | --- | --- |
 | `--connection-token-file <path>` | `connectionTokenFile` | Read the token from the file. Writes a new one, mode 0600, if it is missing |
 | `--connection-token <secret>` | `connectionToken` | Use this token |
-| `--without-connection-token` | `withoutConnectionToken` | Accept any connection |
+| `--without-connection-token` | `withoutConnectionToken` | Allow startup without a connection token for local development |
 
-With none of them, the host accepts loopback only.
+The startup policy applies to loopback. For user authentication without a shared token, configure `--users` with at least one user.
 
 ## Listen on the network
 
@@ -19,7 +19,7 @@ ahpd start --host 0.0.0.0 --connection-token-file ~/.config/ahpd/connection-toke
 ```
 
 ::: danger
-`--host 0.0.0.0` refuses to start without a token. A client with the token can run anything the agents can run on this machine.
+A shared token grants broad host access. Keep it private and use a user directory when clients need distinct permissions.
 :::
 
 | To reach it as | Add |

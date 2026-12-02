@@ -2,14 +2,15 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
 import { highteaTools, machineAsked, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef } from '@ahpd/sdk';
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
-import { heardCapabilities, isNoRollout, watchSession } from '../catalog.js';
+import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
-import { HOST_TOOLS } from '../mapping.js';
+import { callPartOf, HOST_TOOLS, ready } from '../mapping.js';
 import type { AcpConnection, AcpOptions } from '../types.js';
 import { bag, messageOf } from './common.js';
 import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
 import type { HostToolsAnswer, SessionContext } from './context.js';
+import { resolveManagedBundleSpawn } from './managed-bundle.js';
 import type { Bag, LogLevel } from '@ahpd/sdk';
 
 /** Spawning the server, signing in and opening the one session on it. */
@@ -55,7 +56,7 @@ const LIVE_KEYS = [
   'authenticate', 'authenticateInMachine', 'hostTools', 'honoursTrust', 'toolsChanged', 'machine', 'variant',
   'cutTurns', 'stderrTail', 'portFailures', 'modesFrom', 'unreportedClientCalls', 'findFreshMs',
   'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'startAnswerMs', 'toolCallSilenceMs',
-  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs',
+  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs', 'turnLimitMs',
 ] as const;
 
 /** What a spawned server is built from, as one string to compare an edit by. */
@@ -181,6 +182,103 @@ export const signInNeeded = async (
 };
 
 /**
+ * The token for one server that arrives before the bound, or nothing.
+ *
+ * A hold waits on the same token map a client's sign-in writes, so the token
+ * that arrives wakes every call holding on that server. The bound is the
+ * session's own `clientToolTimeoutMs`, the same one a call to a client's tool
+ * has, and zero is no bound. The endpoint's close aborts the wait.
+ */
+const waitForToken = (ctx: SessionContext, name: string, bound: number, signal: AbortSignal): Promise<string | undefined> => {
+  const now = ctx.serverTokens.get(name);
+  if (now !== undefined) return Promise.resolve(now);
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    const waiters = ctx.holdWaiters.get(name) ?? new Set<(token: string | undefined) => void>();
+    ctx.holdWaiters.set(name, waiters);
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (token: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      waiters.delete(wake);
+      if (waiters.size === 0) ctx.holdWaiters.delete(name);
+      if (timer !== undefined) clearTimeout(timer);
+      signal.removeEventListener('abort', aborted);
+      resolve(token);
+    };
+    const wake = (token: string | undefined): void => { finish(token); };
+    const aborted = (): void => { finish(undefined); };
+    waiters.add(wake);
+    if (bound > 0) timer = setTimeout(() => { finish(undefined); }, bound);
+    signal.addEventListener('abort', aborted, { once: true });
+  });
+};
+
+/**
+ * Hold one refused `tools/call` on the ACP call its request names.
+ *
+ * The match is the request's own `params._meta.callId`, and nothing else: an id
+ * no open call of the running turn carries holds nothing. A match says the
+ * call is `auth-required`, with the server's own requirement, and waits for
+ * a token. The pass-through retries with that token or reports the refusal.
+ *
+ * The protocol takes `auth-required` only on an MCP-contributed call, so the
+ * contributor is said first, on a ready, which is the one action allowed to add
+ * it after the call started.
+ */
+const holdCall = async (
+  ctx: SessionContext,
+  name: string,
+  callId: string,
+  signal: AbortSignal,
+  announce: () => Promise<void>,
+): Promise<string | undefined> => {
+  try {
+    const turn = ctx.mapping;
+    const call = turn?.calls.get(callId);
+    if (turn === undefined || call === undefined) return undefined;
+    if (call.status === 'completed' || call.status === 'failed') return undefined;
+    const now = ctx.serverTokens.get(name);
+    if (now !== undefined) return now;
+    await announce();
+    if (ctx.mapping !== turn || signal.aborted) return undefined;
+    const server = ctx.servers.find((one) => String(one.name) === name);
+    if (server === undefined) return undefined;
+    const state = bag(server.state);
+    if (state.kind !== 'authRequired') return undefined;
+    const { kind: _kind, ...auth } = state;
+    call.mcp = String(server.id);
+    ctx.emit('chat', ready(turn, call, call.input));
+    const part = callPartOf(turn, callId);
+    if (part !== undefined) {
+      const held = bag(part.toolCall);
+      held.status = 'auth-required';
+      held.auth = auth;
+    }
+    try {
+      ctx.emit('chat', { type: 'chat/toolCallAuthRequired', turnId: turn.turnId, toolCallId: callId, auth });
+      const token = await waitForToken(ctx, name, ctx.start.clientToolTimeoutMs, signal);
+      return ctx.mapping === turn && !signal.aborted ? token : undefined;
+    }
+    finally {
+      if (ctx.mapping === turn) {
+        ctx.emit('chat', { type: 'chat/toolCallAuthResolved', turnId: turn.turnId, toolCallId: callId });
+        if (part !== undefined) {
+          const held = bag(part.toolCall);
+          held.status = 'running';
+          delete held.auth;
+        }
+      }
+    }
+  }
+  catch (error) {
+    ctx.options.log?.(`authenticate for ${name}: could not hold the MCP call: ${messageOf(error)}`, 'warn');
+    return undefined;
+  }
+};
+
+/**
  * The pass-through one configured HTTP server is reached by, opened the first
  * time and kept: a server that died is reopened with the same URL and token.
  * A 401 or 403 the upstream answers is the one signal ACP will ever give about
@@ -191,6 +289,7 @@ const proxyOf = (ctx: SessionContext, name: string, server: { url: string; heade
   const held = ctx.proxies.get(name);
   if (held !== undefined) return held;
   const managed = highteaTools(ctx.start.mcpServers?.[name]);
+  let announcing: Promise<void> | undefined;
   const opened = ctx.start.proxyServer?.({
     url: server.url,
     name,
@@ -205,8 +304,10 @@ const proxyOf = (ctx: SessionContext, name: string, server: { url: string; heade
     refused: (said) => {
       // The token that was refused is not sent again.
       ctx.serverTokens.delete(name);
-      void signInNeeded(ctx, name, server.url, said.status === 403 && said.scope !== undefined ? 'insufficientScope' : 'required', said);
+      announcing = signInNeeded(ctx, name, server.url, said.status === 403 && said.scope !== undefined ? 'insufficientScope' : 'required', said);
     },
+    ...(managed ? {} : { hold: (callId: string, _said: UpstreamRefusal, signal: AbortSignal) =>
+      holdCall(ctx, name, callId, signal, () => announcing ?? Promise.resolve()) }),
   });
   if (opened !== undefined) ctx.proxies.set(name, opened);
   return opened;
@@ -702,16 +803,23 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         }
         custody = held;
       }
-      // A machine's PATH is the machine's, which this host does not know.
-      ran = {
-        command: moved?.command ?? options.command,
-        path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
-      };
       let connection: AcpConnection;
       let escaped: import('node:child_process').ChildProcess | undefined;
       let setupFailed = false;
       let escapedIdentity: CustodyIdentity | null = null;
       try {
+        const launch = moved === undefined && prefix !== undefined
+          ? resolveManagedBundleSpawn(options, process.env.AHPD_PLUGIN_ROOT, (before, after) => {
+              const line = `${start.uri}: using the current managed trial bundle, replacing ${before} with ${after}`;
+              if (options.log === undefined) process.stderr.write(`${line}\n`);
+              else options.log(line, 'info');
+            })
+          : moved ?? options;
+        // A machine's PATH is the machine's, which this host does not know.
+        ran = {
+          command: launch.command,
+          path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
+        };
         connection = connectAcp({
         spawned: (child) => {
           escaped = child;
@@ -723,10 +831,8 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           child.once('close', () => { if (setupFailed) custody?.end(escapedIdentity); });
         },
         ...(custody?.inheritedFd === undefined ? {} : { extraStdio: [custody.inheritedFd] }),
-        command: moved?.command ?? options.command,
-        ...(moved !== undefined
-          ? { args: moved.args }
-          : options.args === undefined ? {} : { args: options.args }),
+        command: launch.command,
+        ...(launch.args === undefined ? {} : { args: [...launch.args] }),
         /*
          * On this host the agent's own variables go over the preset's, so the
          * commands it runs reach the shell authentication helper. In a machine
@@ -747,7 +853,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
             } })),
         ...(moved?.cwd !== undefined ? { cwd: moved.cwd } : moved === undefined ? { cwd } : {}),
         handlers: {
-          update: ctx.sessionUpdate,
+          update: (sessionId, update) => {
+            if (made === undefined || ctx.live === made) ctx.sessionUpdate(sessionId, update);
+          },
           permission: ctx.requestPermission,
           // A question needs nothing but a chat to put it on, so both of these
           // are always here rather than behind a capability the host might not
@@ -778,6 +886,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(options.log === undefined ? {} : { log: options.log }),
         ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
         ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
+        get turnLimitMs() { return options.turnLimitMs ?? 0; },
         ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
         ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
         // A session's own connection keeps the record's bounds too (#39441): left out, every session ran on the default.
@@ -818,6 +927,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         custody?.end(child);
         if (ctx.successfulOpening?.connection === connection) ctx.successfulOpening = undefined;
         if (ctx.live !== connection) return;
+        ctx.settleHolds();
         ctx.live = undefined;
         ctx.opening = undefined;
         // A turn the server started itself has no prompt to fail with it, so
@@ -1052,6 +1162,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         replay,
         seed: start.seed ?? [],
       });
+      invalidateListing(capabilityOwner);
       /*
        * The record has it now, and this list must not keep it: a server that
        * dies and is reopened replays the whole conversation again, and a list

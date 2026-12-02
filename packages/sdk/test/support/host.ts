@@ -14,6 +14,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Peer } from '../../src/types/rpc.js';
 import type { HostOptions } from '../../src/types/host.js';
+import type { Principal } from '../../src/types/users.js';
 import { SIGNED_IN, sdk, resetSdk, wrote } from './claude-sdk.js';
 import { WORK } from './work.js';
 
@@ -92,11 +93,15 @@ export const startedBySend = (path = WORK): Partial<HostOptions> => ({
  */
 export const OLDER_WINDOW = { clientInfo: { name: 'vscode-editor-window', title: 'VS Code' }, _meta: { 'vscode.ahpSessionUris': true } };
 
-/** A connected client with one session, subscribed to both its channels; `extra` is what the client says at `initialize`. */
-export async function running(over: Partial<HostOptions> = {}, extra: Record<string, unknown> = {}) {
+/**
+ * A connected client with one session, subscribed to both its channels;
+ * `extra` is what the client says at `initialize`, and `principal` is who the
+ * connection is - a plugin's, where a case is about what only a plugin may say.
+ */
+export async function running(over: Partial<HostOptions> = {}, extra: Record<string, unknown> = {}, principal?: Principal) {
   const host = serving(WORK, [], over);
   const p = peer();
-  const client = host.accept(p);
+  const client = host.accept(p, principal);
   // Root included: a catalogue notification goes to the connections watching
   // the root channel and to no others, so a client that never subscribed to
   // it hears nothing - correctly.

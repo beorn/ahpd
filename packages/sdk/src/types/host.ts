@@ -9,6 +9,7 @@ import type { ToolsServers } from '../tools/server.js';
 import type { HostHandlers } from './events.js';
 import type { ResourceProvider, ResourceStore } from './resources.js';
 import type { Grant, Principal, Users } from './users.js';
+import type { HabInstance } from '../access/actor.js';
 import type { CommandTerminal, TerminalStore } from './terminals.js';
 import type { Shells } from './shells.js';
 import type { RemovalTimings, WorktreeRemovalStore } from '../host/worktreeremovals.js';
@@ -330,7 +331,7 @@ export interface HostOptions {
    * The files a client may read, and complete an `@` into.
    *
    * Left out, no `resource*` command is served. `fileResources()` is the one
-   * that ships with this package, and the daemon uses it.
+   * that ships with this package. The daemon passes the declared roots.
    */
   resources?: ResourceStore;
   /**
@@ -927,6 +928,16 @@ export interface HostOptions {
    */
   rootOwner?: 'host' | 'none';
   /**
+   * The hab instance this host runs as, as its custody token names it.
+   *
+   * `sid`, `act.sub` and `gen` from the ADR-0020 identity token the habitat
+   * launched this process with, read without verification: ahpd holds the token
+   * and never checks its signature, so the turn line it writes says **claimed**
+   * and never proven (#39713, ADR-0037 §3). Absent when this host was not
+   * launched by hab, and the line then says so rather than guessing.
+   */
+  habIdentity?: HabInstance;
+  /**
    * Whether a turn's sender is said on what clients read.
    *
    * `said`, the default, puts who sent each turn under `_meta['ahpd.sender']`
@@ -994,8 +1005,9 @@ export interface HostOptions {
    * `sleep`, which is the default, puts each one to sleep at once: a running
    * turn is stopped, and the session stays, as a session asleep stays. `finish`
    * lets a running turn finish, and then puts the session to sleep. A session
-   * with no running turn sleeps at once under either. Either way a session
-   * resumes its conversation when the agent is on again.
+   * with no running turn sleeps at once under either. Either way a message
+   * queued on a session waits, and runs when the agent is on again, which
+   * wakes the session into its conversation.
    */
   agentOffSessions?: 'sleep' | 'finish';
   /**
@@ -1584,6 +1596,21 @@ interface HostToolCommon {
    * harness's tools as they are.
    */
   overridesBuiltInTool?: boolean;
+  /**
+   * What this tool touches, when it touches files (#39713, ADR-0037).
+   *
+   * The names of the tool's own input properties that hold a file path or a
+   * `file:` URI - typically `path`, `source` and `destination`. The host reads
+   * exactly these at call time and holds each to the caller's file rules the
+   * way `file:get` is held, so a bounded caller's tool call reaches only what
+   * its folder rule covers. It is a declaration, not a guess: a bounded caller
+   * is refused a tool that names none, rather than having an argument guessed
+   * at and admitted.
+   *
+   * The published `ToolDefinition` never carries it, as `deferLoading` is
+   * never carried: it is the host's own statement about the tool.
+   */
+  resourceInputs?: readonly string[];
   /**
    * The grant a person needs to see this tool where no session asks.
    *
@@ -2516,13 +2543,17 @@ export interface Host {
    * Under `sleep` each one is put to sleep, its running turn stopped and its
    * row, its chats and its backend's id kept, and one that could not be is
    * logged with why. Under `finish` one with a running turn is put to sleep
-   * once its turns have ended, unless a wake or a person's message comes
-   * first, and any other one at once.
+   * once its turns have ended, unless the agent is turned on first, and any
+   * other one at once. A message queued meanwhile stays pending, and runs
+   * when the agent is turned on.
    */
   agentTurnedOff(agent: Agent | string): Promise<void>;
   /**
-   * Keep awake the sessions on one agent that was just turned on again, where
-   * `agentTurnedOff` under `finish` left them to sleep once their turns end.
+   * Keep awake the sessions on one agent that was just turned on again, from
+   * off or from paused, where `agentTurnedOff` under `finish` left them to
+   * sleep once their turns end, and run the messages queued on its sessions
+   * while it was off or paused: a sleeping session that holds one is woken
+   * for it, and any other stays asleep.
    */
   agentTurnedOn(agent: Agent | string): Promise<void>;
   /**

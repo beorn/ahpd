@@ -6,6 +6,7 @@ refs:
   - "[code://tools/test-run.mjs](../../../../tools/test-run.mjs)"
   - "[code://tools/test-run.test.ts](../../../../tools/test-run.test.ts)"
   - "[code://tools/test-tmpdir.ts](../../../../tools/test-tmpdir.ts)"
+  - "[code://packages/sdk/src/host/shellauth.ts#L508-L521](../../../../packages/sdk/src/host/shellauth.ts#L508-L521) - the variables a host gives a session's shell"
 ---
 
 Every test run now starts from `tools/test-run.mjs`: the root scripts, each package's `pnpm test` and the CI computer shards.
@@ -27,7 +28,11 @@ That holds also when vitest is killed with `SIGKILL`, which runs no teardown.
   It also sets `core.longpaths=true` for git beside `core.autocrlf`, because the run's home has no global config where a machine sets it.
   It deletes `AHPD_TEST_RUN_DIR` before any worker starts, so a vitest that a test starts makes a run of its own.
   `removeRun` is its old folder removal, exported for the launcher.
-- [`code://tools/test-run.test.ts`](../../../../tools/test-run.test.ts) - the launcher's cases.
+- [`code://tools/test-tmpdir.ts`](../../../../tools/test-tmpdir.ts) - names the six askpass variables a host gives a session's shell in `ASKPASS_VARS` and deletes them from `process.env` before any worker starts.
+  They are `SUDO_ASKPASS`, `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`, `GIT_ASKPASS`, `AHPD_SHELL_AUTH_SOCKET` and `AHPD_SHELL_AUTH_TOKEN`.
+- [`code://tools/test-run.mjs`](../../../../tools/test-run.mjs) - imports that list and leaves the same six out of the environment it gives vitest.
+  A run started in an ahpd session's shell then sees none of them.
+- [`code://tools/test-run.test.ts`](../../../../tools/test-run.test.ts) - the launcher's cases, including one that starts the launcher with the six set and checks the fixture's test saw none.
 - `package.json`, the 13 package manifests and `.github/workflows/ci.yml` call the launcher in place of `vitest run`.
 - DEVELOPER.md says what the launcher gives a run.
 
@@ -51,6 +56,11 @@ That holds also when vitest is killed with `SIGKILL`, which runs no teardown.
   `tools/test-run.test.ts` passed 7 of 7 through the launcher.
 - `pnpm typecheck` passes.
   `tools/` is not in `tsconfig.json`, and `tools/test-run.test.ts` and `tools/test-tmpdir.ts` also pass `tsc` with a config that includes them.
+- `tools/test-run.test.ts`, 8 cases: the askpass case starts the launcher with the six variables set and the fixture's test reports none of them.
+  With the launcher's filtering and the setup's deletion taken out, that case fails.
+- Through the test queue with the six variables set in the calling shell, `tools/` passed 392 tests with 2 skipped.
+  The sdk suite passed 5489 with 6 skipped.
+  The shell-authentication cases pass in a shell that carries them.
 
 ## Departures from the plan
 

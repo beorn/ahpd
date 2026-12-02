@@ -20,7 +20,7 @@
  */
 
 import type { RequestHandler } from '@cofold/remote';
-import { answerTools, bearerChallenge, type BoundTool, type ToolCaller } from '@ahpd/sdk';
+import { actorOf, answerTools, bearerChallenge, reachOfCaller, type BoundTool, type ToolCaller } from '@ahpd/sdk';
 import { guarded, isUnder, json } from './http.js';
 import { callerOf, type CallerOptions } from './proxy/caller.js';
 import type { Refusal } from './proxy/dialects.js';
@@ -53,6 +53,12 @@ export interface McpOptions {
   timeoutMs?: number;
   /** Where a call that ran out is said, once. */
   onProblem?: (message: string) => void;
+  /**
+   * Where a rule decision is written down, as the session tool server's
+   * `onDecision` does (#39713): an allow and a refusal each write one line, so
+   * a person's door is in the same audit as a session's.
+   */
+  onDecision?: ((line: string) => void) | undefined;
 }
 
 /**
@@ -94,7 +100,23 @@ export function mcpHandler(options: McpOptions): RequestHandler {
         challenge: bearerChallenge(true),
       });
     }
-    const bound = { timeoutMs: options.timeoutMs, onProblem: options.onProblem };
+    const bound = {
+      timeoutMs: options.timeoutMs,
+      onProblem: options.onProblem,
+      onDecision: options.onDecision,
+      // A person's tools are held to their file rules exactly as a session's are
+      // (#39713 slice 2): the grant on the door is what they may call, and a rule
+      // on a role is what a call may touch. Root reaches everything, as it does
+      // on the wire, and each decision names the caller it was made about.
+      caller: () => (called.caller.kind === 'root'
+        ? { who: 'root', actor: actorOf('root', {}), reach: { kind: 'unbounded' as const } }
+        : {
+            who: called.caller.principal?.id ?? 'unknown',
+            actor: actorOf(called.caller.principal?.id ?? 'unknown',
+              called.caller.principal === undefined ? {} : { principal: called.caller.principal }),
+            reach: reachOfCaller(called.caller.principal, options.caller.users !== undefined),
+          }),
+    };
     if (called.caller.kind === 'root') {
       return answerTools(request, { tools: options.tools({ root: true }), toolsChanged: 'list', ...bound }, { name: 'ahpd', version: options.version });
     }

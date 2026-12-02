@@ -4,6 +4,7 @@ import { computerSource } from '../machines/computers.js';
 import type { Connection } from '../types/host.js';
 import { idOf } from '../sessions/catalog.js';
 import type { Grant, Principal } from '../types/users.js';
+import type { Owner } from '../types/usage.js';
 import { ROOT, AUTOMATIONS, SHARED_SCHEME, annotatedResourceOf, isRootChannel, schemeOf, spaceOf } from './channels.js';
 import type { HostContext } from './context.js';
 import type { ChannelKind } from './channels.js';
@@ -266,6 +267,30 @@ export const ACTION_NEEDS: Record<string, Grant> = {
   'automation/updateRequested': 'automation:update',
   'automation/removed': 'automation:remove',
   'automationRun/cancelRequested': 'automation:cancel',
+};
+
+/**
+ * Where each gated method names the resource it touches (#39713, ADR-0037).
+ *
+ * A rule bounds a *path*, and a method that names its target under a key this
+ * table does not know is a method no rule can bound. So the table is the whole
+ * of where the gate looks, and a file method missing from it is refused for a
+ * bounded principal rather than admitted: an unlisted key is a hole in the
+ * rule, and a hole is the whole disk. A new file method adds its keys here, or
+ * it reaches nobody whose reach is bounded.
+ */
+export const TARGETS: Record<string, readonly string[]> = {
+  resourceList: ['uri'],
+  resourceRead: ['uri'],
+  resourceResolve: ['uri'],
+  createResourceWatch: ['uri'],
+  completions: ['uri'],
+  resourceWrite: ['uri'],
+  resourceDelete: ['uri'],
+  resourceMkdir: ['uri'],
+  resourceMove: ['source', 'destination'],
+  resourceCopy: ['source', 'destination'],
+  resourceRequest: ['uri'],
 };
 
 /**
@@ -570,4 +595,31 @@ export const ownAgentExcused = (
   const session = ctx.sessionFor(channel);
   const provider = ctx.sessions.get(session)?.agent.provider ?? ctx.owners.get(session)?.provider ?? ctx.kept.provider(idOf(session));
   return provider !== undefined && ctx.options.agentStarts?.[provider]?.by === plugin;
+};
+
+/**
+ * Whose a session is, from the owner its record names (#39713 row 4).
+ *
+ * `mine` is the caller's own owner. `host` is the host itself - an automation
+ * or a root connection - which carries no person's privacy and so stays with
+ * `session:read`. Everything else is somebody else's: another person, a
+ * plugin, a team or a project owner, or an owner this host cannot place at
+ * all, which is never read as nobody's.
+ */
+export type SessionOwnership = 'mine' | 'host' | 'someone else';
+
+export const sessionOwnership = (owner: Owner | undefined, mine: Owner): SessionOwnership => {
+  if (owner === undefined) return 'someone else';
+  if (owner === mine) return 'mine';
+  return owner.startsWith('root:') ? 'host' : 'someone else';
+};
+
+/** How a refusal names the owner: what kind it is, never who. */
+export const sessionOwnerKind = (owner: Owner | undefined): string => {
+  if (owner === undefined) return 'nobody this host records';
+  if (owner.startsWith('user:')) return 'another person';
+  if (owner.startsWith('plugin:')) return 'a plugin';
+  if (owner.startsWith('team:')) return 'a team';
+  if (owner.startsWith('project:')) return 'a project';
+  return 'another owner';
 };

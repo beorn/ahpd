@@ -4,9 +4,25 @@ title: What a release needs before its tag
 
 # What a release needs before its tag
 
-`v0.15.0` is tagged on `3bf557618` (#394) on 2026-11-20, and npm serves the 13 packages at `latest: 0.15.0`. ahpw `v0.9.0` is on `latest` beside it. Nothing is left for 0.15.0. Status at 2026-11-20.
+`v0.16.0-rc.2` is tagged on `1e7de111f` (#525) on 2026-11-29, and npm serves the 13 packages at `next: 0.16.0-rc.2`. Status at 2026-11-29.
 
 A pushed `v*` tag runs [release.yml](../../.github/workflows/release.yml) and stages every package. The tag comes last, and only on Softov's word.
+
+## Before 0.16.0
+
+Softov, 2026-11-29: "rc.3 from main, then 0.16.0". P14, P16, P20, the askpass fix and the Windows test fixes merged after rc.2, so the working day is on rc.3.
+
+1. Today's PRs merge on green: #526, #528, #530, with #527, #529 and #531 merged.
+2. The notes: the lines the builders put under `## 0.16.0-rc.2` in `docs/updates/v0_16.md` move to a `## 0.16.0-rc.3` section.
+3. The rc.3 bump, as #525 did for rc.2, with a dry run of `release.yml` on its branch. The tag `v0.16.0-rc.3` on Softov's word, then his approval of the 13 packages, then [the ahpd part check](the-ahpd-part-of-a-release.md).
+4. Softov runs his daemon on `0.16.0-rc.3` for a working day. Pass: he says the day covers the release. Fail: a problem he names, which gets a problem file and a fix before the bump.
+5. The bump to `0.16.0`, as `0414968d7` did for 0.15.0: every package, the sdk peer `>=0.16.0 <0.17.0-0`, the compose file and DOCKER.md on `0.16`, the docs index on `0.16.0`, and a dated `## 0.16.0` section in the notes. The local commit `13ede51a7` in `rel016` is on the older main and is made again. A dry run of `release.yml` passes on its branch.
+6. The tag `v0.16.0`, on Softov's word, then his approval of the 13 packages. Pass: `npm view @ahpd/sdk dist-tags` gives `latest: 0.16.0`.
+7. ahpw moves to the 0.16 sdk in another session.
+
+## Done for 0.16
+
+- **0.16.0-rc.2.** #525 merged on 2026-11-29; dry run 46233549655 passed `parts`, `release` and `image`. Release run 46236471479 passed the same three, and Softov approved the 13 packages. [The ahpd part check](the-ahpd-part-of-a-release.md) passed all three steps on rc.2.
 
 ## Done
 

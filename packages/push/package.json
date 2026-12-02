@@ -1,6 +1,6 @@
 {
   "name": "@ahpd/push",
-  "version": "0.16.0-rc.2",
+  "version": "0.16.0",
   "type": "module",
   "os": ["linux", "darwin"],
   "description": "Push notifications integration. Get a phone or browser notification when an ahpd session needs you, even with the app closed.",
@@ -59,7 +59,7 @@
     "test": "cd ../.. && node tools/test-run.mjs packages/push/test"
   },
   "peerDependencies": {
-    "@ahpd/sdk": ">=0.16.0-rc.2 <0.17.0-0",
+    "@ahpd/sdk": ">=0.16.0 <0.17.0-0",
     "@microsoft/agent-host-protocol": "^1.1.0"
   },
   "devDependencies": {
@@ -72,7 +72,7 @@
     "i18n": "i18n",
     "title": "Push",
     "description": "Send push notifications to your devices when a session needs your attention.",
-    "categories": [],
+    "categories": ["notification"],
     "links": [{ "title": "Repository", "url": "https://github.com/ahpio/ahpd" }],
     "icons": [
       { "src": "./icon.svg", "theme": "light" },

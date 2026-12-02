@@ -160,7 +160,7 @@ afterAll(async () => {
 describe('a route with http off', () => {
   let one: Daemon;
 
-  beforeAll(async () => { one = await daemon({ plugins: [BACKEND, ROUTE] }); }, 40000);
+  beforeAll(async () => { one = await daemon({ plugins: [BACKEND, ROUTE], withoutConnectionToken: true }); }, 40000);
 
   it('answers a form body with no Origin, which the API would refuse', async () => {
     const answer = await hook(one.port, `${PREFIX}/hook`, 'id=x&name=y');
@@ -275,7 +275,9 @@ describe('a route with httpApi on', () => {
 describe('a route on a daemon that names an origin', () => {
   let one: Daemon;
 
-  beforeAll(async () => { one = await daemon({ plugins: [BACKEND, ROUTE], origins: ['http://203.0.113.5:37537'] }); }, 40000);
+  beforeAll(async () => {
+    one = await daemon({ plugins: [BACKEND, ROUTE], origins: ['http://203.0.113.5:37537'], withoutConnectionToken: true });
+  }, 40000);
 
   it('answers the host of that origin, with its port and no other', async () => {
     expect(status(await raw(one.port, 'Host: 203.0.113.5:37537\r\n'))).toBe(200);

@@ -84,4 +84,29 @@ describe('a users file the config declares', () => {
     const said = await run('users.json');
     expect(said.stderr).not.toContain('@gate/host-users-missing');
   });
+
+  /*
+   * A role's resource rule is read as a place, not as a word (#39713). A folder
+   * nobody can resolve does not stop the start - a typo in one rule must not
+   * take a host down (@cto, 2026-12-01) - and it is not silent either: the
+   * directory reports the rule once, and the role holding it reaches no file.
+   */
+  it('starts, names the rule once, and refuses that role every file action', async () => {
+    const gone = join(home, 'not-a-folder');
+    writeFileSync(join(home, 'users.json'), JSON.stringify({
+      roles: { bounded: ['file:get', `folder:${gone}`] }, users: [],
+    }));
+    const said = await run('users.json');
+    expect(said.code).not.toBe(2);
+    expect(said.stderr).not.toContain('@gate/host-users-missing');
+    expect(said.stderr).toContain(`role bounded names folder:${gone} does not resolve`);
+  });
+
+  it('starts when a role names a rule that resolves', async () => {
+    writeFileSync(join(home, 'users.json'), JSON.stringify({
+      roles: { bounded: ['file:get', `folder:${home}`] }, users: [],
+    }));
+    const said = await run('users.json');
+    expect(said.stderr).not.toContain('@gate/host-users-missing');
+  });
 });

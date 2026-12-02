@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { mkdtempSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,11 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
 import { uriOf } from '@ahpd/sdk';
-import type { Agent, Bag, BoundTool, Emit, McpServer, MessageAttachment, Session, Start } from '@ahpd/sdk';
+import type { Agent, Bag, BoundTool, ComputerPort, Emit, McpServer, MessageAttachment, Session, SessionMachine, Start } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { acpAgent, watchedRows, watchSession } from '../src/index.js';
+import * as connectionPort from '../src/connection.js';
 import { mapUpdate } from '../src/mapping.js';
 import { MACHINE_KEYS } from '../src/plugin.js';
 import { toolsReachable } from '../src/session/opening.js';
@@ -1138,6 +1139,46 @@ it('keeps the name a person gave the session, whatever the agent calls it', asyn
   expect(watch.actions.some((one) => one.action.type === 'session/titleChanged')).toBe(false);
 });
 
+it.each(['host', 'machine'])('lists sessions on the %s without forwarding managed session authority', async (where) => {
+  const log = join(scratch(), 'requests.jsonl');
+  const sessionAuthority = {
+    HAB_ACP_PID_PREFIX: join(scratch(), 'managed-session'),
+    HAB_ACP_SESSION_ID: 'managed-fixture',
+    HAB_ACP_SESSION_URI: 'ahp-session:/managed-fixture',
+    HAB_ACP_CHAT_URI: 'ahp-chat:/managed-fixture',
+    HAB_ACP_SPAWN_GUARD: 'fixture-process-guard',
+    HAB_SESSION_LAUNCH_ID: 'catalogue-test-launch',
+    HAB_ID_TOKEN: 'fixture-identity',
+    HAB_ID_TOKEN_FILE: join(scratch(), 'unused-fixture-identity'),
+    AHPD_SERVICE_TOKEN_FILE: join(scratch(), 'unused-fixture-service-identity'),
+    TRIBE_NAME: '@catalogue/fixture',
+    FIXTURE_NATIVE_SESSION_ID: 'fixture-conversation',
+  };
+  const agent = acpAgent({
+    command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log, ...sessionAuthority },
+    provider: 'catalogue-authority', sessionIdEnv: 'FIXTURE_NATIVE_SESSION_ID',
+  });
+  const how = vi.fn<SessionMachine['computers']['how']>(async (_id, spawn) => ({
+    command: spawn.command,
+    args: spawn.args ?? [],
+    env: { ...spawn.env, ...sessionAuthority },
+  }));
+  const connect = vi.spyOn(connectionPort, 'connectAcp');
+  try {
+    const rows = where === 'host'
+      ? await agent.list?.()
+      : await agent.list?.([{ id: 'box', computers: { how } }], false);
+    expect(rows?.map((row) => row.id)).toEqual(['listed-1', 'listed-2']);
+    if (where === 'machine') {
+      expect(how).toHaveBeenCalledExactlyOnceWith('box', { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log } });
+    }
+    expect(connect).toHaveBeenCalledOnce();
+    expect(connect.mock.calls[0]?.[0].env).toEqual({ ACP_LOG: log });
+  } finally {
+    connect.mockRestore();
+  }
+});
+
 it('lists the sessions the server lists, mapping the fields the contract wants', async () => {
   const { agent } = backend();
   const rows = await agent.list?.();
@@ -1216,6 +1257,139 @@ it('lists the sessions of the folder the record runs in, and every session for a
   expect((await relative.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
 });
 
+describe('the folder a record lists', () => {
+  /**
+   * One store shared by every record of a case: three sessions, one in each of
+   * two records' folders and one in a worktree neither record names.
+   */
+  const store = (): { a: string; b: string; tree: string; listed: string } => {
+    const root = scratch();
+    const [a, b, tree] = ['a', 'b', 'tree'].map((name) => {
+      const path = join(root, name);
+      mkdirSync(path);
+      return path;
+    }) as [string, string, string];
+    const listed = JSON.stringify([
+      { sessionId: 'in-a', cwd: a, title: 'A' },
+      { sessionId: 'in-b', cwd: b, title: 'B' },
+      { sessionId: 'in-tree', cwd: tree, title: 'Tree' },
+    ]);
+    return { a, b, tree, listed };
+  };
+
+  /** One record on the shared store, with its own folder and request log, and how long a find's rows answer the finds after it. */
+  const record = (listed: string, provider: string, cwd?: string, findFreshMs?: number): { agent: Agent; log: string } => {
+    const log = join(scratch(), 'requests.jsonl');
+    return {
+      agent: acpAgent({
+        command: process.execPath,
+        args: [FIXTURE],
+        env: { ACP_LOG: log, ACP_LISTED: listed },
+        provider,
+        ...(cwd === undefined ? {} : { cwd }),
+        ...(findFreshMs === undefined ? {} : { findFreshMs }),
+      }),
+      log,
+    };
+  };
+
+  /** The folder each `session/list` asked for, absent where it named none. */
+  const askedFolders = (log: string): unknown[] => requests(log)
+    .filter((one) => one.method === 'session/list')
+    .map((one) => one.params?.cwd);
+
+  /*
+   * Two records on one account, two Codex records on one Codex home, each
+   * list their own folder's threads, so a thread goes to the record it ran
+   * under rather than to whichever listed it first.
+   */
+  it('lists each record\'s own folder on a store two records share', async () => {
+    const { a, b, listed } = store();
+    const first = record(listed, 'acp-folder-a', a);
+    const second = record(listed, 'acp-folder-b', b);
+
+    expect((await first.agent.list?.())?.map((one) => one.id)).toEqual(['in-a']);
+    expect((await second.agent.list?.())?.map((one) => one.id)).toEqual(['in-b']);
+    expect(askedFolders(first.log)).toEqual([a]);
+    expect(askedFolders(second.log)).toEqual([b]);
+  });
+
+  /*
+   * A session the host recorded in a worktree is in neither record's listing,
+   * and is found by listing the folder it was recorded in, on the same server.
+   */
+  it('finds a session recorded in another folder by listing that folder', async () => {
+    const { a, tree, listed } = store();
+    // The last find is answered from the rows the first one read, which is
+    // what this case checks. The listing of `tree` between them starts the
+    // server again, and on a busy Windows runner that took longer than the
+    // 2 s those rows are kept by default.
+    const { agent, log } = record(listed, 'acp-folder-tree', a, 60_000);
+
+    expect(await agent.find?.('in-tree')).toBeUndefined();
+    const found = await agent.find?.('in-tree', { workingDirectory: tree });
+    expect(found).toMatchObject({ id: 'in-tree', title: 'Tree', workingDirectories: [uriOf(tree)] });
+    expect(askedFolders(log)).toEqual([a, tree]);
+    // A session the record's own listing holds lists no other folder.
+    expect((await agent.find?.('in-a', { workingDirectory: tree }))?.id).toBe('in-a');
+    expect(askedFolders(log)).toEqual([a, tree]);
+  });
+
+  it('shares concurrent and recent finds only within the same recorded folder', async () => {
+    const { a, b, tree, listed } = store();
+    const { agent, log } = record(listed, 'acp-folder-shared', a, 60_000);
+    const lookup = (id: string, folder: string) => agent.find?.(id, { workingDirectory: folder });
+
+    const first = await Promise.all([lookup('in-tree', tree), lookup('missing', tree)]);
+    expect(first.map((row) => row?.id)).toEqual(['in-tree', undefined]);
+    expect(await lookup('in-tree', tree)).toMatchObject({ id: 'in-tree' });
+    expect(await lookup('in-b', b)).toMatchObject({ id: 'in-b' });
+    expect(askedFolders(log)).toEqual([a, tree, b]);
+
+    await agent.delete?.('in-tree', tree);
+    expect(await lookup('in-tree', tree)).toBeUndefined();
+    expect(askedFolders(log)).toEqual([a, tree, b, a, tree]);
+  });
+
+  it('reads a recorded folder again after the freshness window', async () => {
+    const { a, tree, listed } = store();
+    const freshMs = 250;
+    const { agent, log } = record(listed, 'acp-folder-expired', a, freshMs);
+    const lookup = () => agent.find?.('in-tree', { workingDirectory: tree });
+
+    expect(await lookup()).toMatchObject({ id: 'in-tree' });
+    expect(await lookup()).toMatchObject({ id: 'in-tree' });
+    expect(askedFolders(log).filter((cwd) => cwd === tree)).toHaveLength(1);
+    await new Promise((resolve) => { setTimeout(resolve, freshMs + 20); });
+    expect(await lookup()).toMatchObject({ id: 'in-tree' });
+    expect(askedFolders(log).filter((cwd) => cwd === tree)).toHaveLength(2);
+  });
+
+  it('lists every session for a record with no folder or a relative one, and lists no recorded folder', async () => {
+    const { tree, listed } = store();
+    const none = record(listed, 'acp-folder-none');
+    const relative = record(listed, 'acp-folder-relative', '.');
+
+    for (const one of [none, relative]) {
+      expect((await one.agent.list?.())?.map((row) => row.id)).toEqual(['in-a', 'in-b', 'in-tree']);
+      expect(await one.agent.find?.('nobody', { workingDirectory: tree })).toBeUndefined();
+      expect(askedFolders(one.log)).toEqual([undefined, undefined]);
+    }
+  });
+
+  it('lists a server in a machine with no folder, whatever folder the record names', async () => {
+    const { a, listed } = store();
+    const { agent } = record(listed, 'acp-folder-machine', a);
+    const machineLog = join(scratch(), 'machine.jsonl');
+    const computers: ComputerPort = {
+      how: async () => ({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: machineLog, ACP_LISTED: listed } }),
+    };
+
+    expect((await agent.list?.([{ id: 'box', computers }], false))?.map((one) => one.id)).toEqual(['in-a', 'in-b', 'in-tree']);
+    expect(askedFolders(machineLog)).toEqual([undefined]);
+  });
+});
+
 /*
  * A server whose cursors never run out, stopped where VS Code's Codex agent
  * stops its own listing: at a cursor handed back before, and after fifty pages.
@@ -1249,7 +1423,8 @@ it('stops listing after the pages the record\'s sessionListMaxPages names', asyn
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexAgent.ts#L2521-L2550
  */
 it('lists on a server closed once the read is done, and on one server for the record\'s listingIdleMs', async () => {
-  const { agent, log } = backend();
+  const log = join(scratch(), 'requests.jsonl');
+  const agent = acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, findFreshMs: 0 });
   expect((await agent.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
   expect((await agent.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
   const each = [...new Set(requests(log).map((one) => Number(one.pid)))];
@@ -1257,7 +1432,7 @@ it('lists on a server closed once the read is done, and on one server for the re
   await until(() => each.every((pid) => !running(pid)), CLOSES_MS - 3_000);
 
   const kept = join(scratch(), 'kept.jsonl');
-  const idle = acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: kept }, provider: 'acp', listingIdleMs: 1_000 });
+  const idle = acpAgent({ command: process.execPath, args: [FIXTURE], env: { ACP_LOG: kept }, provider: 'acp', listingIdleMs: 1_000, findFreshMs: 0 });
   await idle.list?.();
   await idle.list?.();
   const one = [...new Set(requests(kept).map((request) => Number(request.pid)))];
@@ -1322,14 +1497,86 @@ it('lists once for every find asking at the same time', async () => {
   expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(1);
 });
 
-it('answers a find of a missing id from the listing it read a moment ago', async () => {
+it('refreshes a cached miss once for all concurrent finds', async () => {
   const { agent, log } = backend();
   expect(await agent.find?.('nobody-1')).toBeUndefined();
-  expect(await agent.find?.('nobody-2')).toBeUndefined();
+  expect(await Promise.all(['nobody-2', 'nobody-3'].map((id) => agent.find?.(id))))
+    .toEqual([undefined, undefined]);
+  expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(2);
+});
 
-  // One id after another is the shape an opening client has, and each of them
-  // is the whole catalogue of that server paged to the end.
-  expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(1);
+it('shares one record’s catalogue across 158 wakes at the observed cadence', async () => {
+  const { agent, log } = backend();
+  let now = 0;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+  try {
+    for (let wake = 0; wake < 158; wake += 1) {
+      now = wake * 1_430;
+      expect((await agent.list?.())?.some((row) => row.id === 'listed-1')).toBe(true);
+      expect((await agent.find?.('listed-1'))?.id).toBe('listed-1');
+    }
+  }
+  finally {
+    clock.mockRestore();
+  }
+  const listingPids = new Set(requests(log).filter((one) => one.method === 'session/list').map((one) => one.pid));
+  expect(listingPids.size).toBe(8);
+}, WAIT_MS);
+
+it('finds a late external chat on a cached miss and drops its row after deletion', async () => {
+  const { agent, log } = backend(['--remember-sessions'], 'acp-late-catalogue');
+  expect((await agent.find?.('listed-1'))?.id).toBe('listed-1');
+  appendFileSync(log, `${JSON.stringify({
+    method: 'fixture/created-session', params: { sessionId: 'late-chat', cwd: '/tmp/one', title: 'Late chat' },
+  })}\n`);
+
+  expect((await agent.find?.('late-chat'))?.title).toBe('Late chat');
+  expect(requests(log).filter((one) => one.method === 'session/list')).toHaveLength(2);
+  await agent.delete?.('late-chat', '/tmp/one');
+  expect(await agent.find?.('late-chat')).toBeUndefined();
+  expect((await agent.list?.())?.some((row) => row.id === 'late-chat')).toBe(false);
+});
+
+it('rereads a listing after a create, live close and restore', async () => {
+  const { agent, log } = backend(['--remember-sessions'], 'acp-lifecycle-catalogue');
+  const seen = () => requests(log).filter((one) => one.method === 'session/list').length;
+  await agent.list?.();
+  const { session } = await start(agent, 'catalogue-create');
+  const id = session.agentId();
+  if (id === undefined) throw new Error('Created session did not have a backend id');
+  expect((await agent.list?.())?.some((row) => row.id === id)).toBe(true);
+  expect(seen()).toBe(2);
+  await session.close();
+  await agent.list?.();
+  expect(seen()).toBe(3);
+  await start(agent, 'catalogue-restore', { resume: id });
+  await agent.list?.();
+  expect(seen()).toBe(4);
+});
+
+it('keeps settled rows and held connections within the current adapter build and account', async () => {
+  const log = join(scratch(), 'requests.jsonl');
+  const options: AcpOptions = {
+    command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log },
+    provider: 'acp-authority-catalogue', listingIdleMs: 30_000,
+  };
+  const agent = acpAgent(options);
+  expect((await agent.list?.())?.map((row) => row.id)).toEqual(['listed-1', 'listed-2']);
+  const other = JSON.stringify([{ sessionId: 'other-account', cwd: '/tmp/one' }]);
+  options.env = { ACP_LOG: log, ACP_LISTED: other };
+  expect((await agent.list?.())?.map((row) => row.id)).toEqual(['other-account']);
+  const before = requests(log).filter((one) => one.method === 'session/list').map((one) => one.pid);
+
+  vi.stubEnv('AHPD_PLUGIN_ROOT', scratch());
+  try {
+    expect((await agent.list?.())?.map((row) => row.id)).toEqual(['other-account']);
+  }
+  finally {
+    vi.unstubAllEnvs();
+  }
+  const after = requests(log).filter((one) => one.method === 'session/list').map((one) => one.pid);
+  expect(before).toHaveLength(2);
+  expect(new Set(after).size).toBe(3);
 });
 
 /*

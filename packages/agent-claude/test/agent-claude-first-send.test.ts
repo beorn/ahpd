@@ -182,6 +182,22 @@ it("lists the agent's own and its disk scan until its first CLI answers", async 
   await session.close();
 });
 
+it('lists a server its record declares as stopped before its CLI starts, under the id its CLI later gives it', async () => {
+  const { session } = open({ mcpServers: { notes: { type: 'http', url: 'https://notes.example.com/mcp' } } });
+  const id = 'claude-internal:/mcp/notes#mcp=notes';
+  // The scan's server and the record's, neither started.
+  expect(listed(session).filter((one) => one.type === 'mcpServer').map((one) => one.name)).toEqual(['docs', 'notes']);
+  expect(serverOf(session, 'notes')).toMatchObject({ id, uri: 'claude-internal:/mcp/notes', state: { kind: 'stopped' } });
+
+  // The CLI reports the same server, and the row a client was given a target
+  // for keeps its id.
+  sdk.servers = [{ name: 'notes', status: 'connected' }];
+  session.sendMessage('t1', 'hello');
+  await settle();
+  expect(serverOf(session, 'notes')).toMatchObject({ id, state: { kind: 'ready' } });
+  await session.close();
+});
+
 /*
  * A CLI signed in to nothing lists models no turn could run on, and a
  * session offers none of them, as VS Code's Claude agent offers no models

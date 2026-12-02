@@ -17,11 +17,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { ArgumentError, CofoldError, check, type Field, type JsonSchema, type OptionSpec } from '@cofold/commands';
-import { isRecord, scopeOf, secretRef } from '@ahpd/sdk';
+import { habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
 import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv } from '@ahpd/sdk';
 import type { Config, HttpSetting, RoutesSetting } from '../config.js';
 import { asSpec, configDir, configPath, eligibilityProblems, loadConfig, managedPermissionsProblems, shellEnvProblems } from '../config.js';
 import { READY_TIMEOUT_MS } from '../daemon.js';
+import { residentHabToken } from '../service-identity.js';
 import { ICON_LIMIT, ICON_TIMEOUT_MS } from '../icons.js';
 import { DEFAULT_CHECK_HOURS, DEFAULT_MARKETPLACES } from '../pluginlist.js';
 import { sourceOf, pluginIdOf, pluginIdsOf, runPlugins } from '../plugins.js';
@@ -630,7 +631,7 @@ export const serverFields = {
   host: {
     type: 'string',
     title: 'Bind address',
-    description: 'Bind here. Default 127.0.0.1. Pass 0.0.0.0 to accept from other machines, which needs a token.',
+    description: 'Bind here. Default 127.0.0.1. Network listeners require a connection token or users file unless explicit development mode is selected.',
     cli: { value: 'ADDR' },
   },
   stdio: {
@@ -666,7 +667,7 @@ export const serverFields = {
   },
   withoutConnectionToken: {
     type: 'boolean',
-    description: 'Accept any connection. Only when the port is already reachable by nobody else.',
+    description: 'Allow startup without connection authentication for local development. Use only on a private listener.',
   },
   configFile: {
     type: 'string',
@@ -796,7 +797,7 @@ export const serverFields = {
   agentOffSessions: {
     type: 'string',
     enum: ['sleep', 'finish'],
-    description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish. Either way a session resumes its conversation when the agent is on again.',
+    description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish, then puts the session to sleep. Either way a queued message waits, and runs when the agent is on again, which wakes the session into its conversation.',
   },
   zshFolder: {
     type: 'string',
@@ -1579,6 +1580,16 @@ const noCwd = input['noCwd'] === true;
   const routes = routesOf(file.routes, source('routes'));
   const modelGateway = proxyConfiguration(given('modelGateway'));
 
+  /*
+   * The hab instance this process runs as, for the one line that names an actor
+   * per turn (#39713). Read from the custody `service-identity.ts` took before
+   * anything else evaluated: unverified, because verification has one home,
+   * hab's daemon (ADR-0020), so the record says claimed. A host not launched by
+   * hab has none and says absent rather than guessing; a malformed token is a
+   * named failure rather than a silent absence.
+   */
+  const habIdentity = habInstanceOf(residentHabToken());
+
   return {
     port: given('port') ?? 9187,
     host: given('host') ?? '127.0.0.1',
@@ -1608,6 +1619,7 @@ const noCwd = input['noCwd'] === true;
     unofferedModel: given('unofferedModel') ?? 'fail',
     workspacelessFolder: given('workspacelessFolder') ?? 'first',
     rootOwner: given('rootOwner') ?? 'host',
+    ...(habIdentity === undefined ? {} : { habIdentity }),
     turnSenders: given('turnSenders') ?? 'said',
     steerReadBack: given('steerReadBack') ?? 'inTurn',
     backendBackgroundWork: given('backendBackgroundWork') ?? 'drop',
@@ -1716,9 +1728,12 @@ export function secret(options: Options): { token?: string; from: string } {
     writeFileSync(options.tokenFile, `${made}\n`, { mode: 0o600 });
     return { token: made, from: `token: written to ${options.tokenFile}` };
   }
-  // Loopback needs no secret - anything reaching it is already on this
-  // machine. Any other address does, and starting without one there would be
-  // a host on the network that anybody can drive.
+  if (!options.stdio) {
+    // The foreground start validates the directory before binding any listener.
+    if (options.users !== undefined) return { from: 'users: from --users' };
+    stop('@gate/ahpd-network-auth: Network startup requires --connection-token, --connection-token-file, or a nonempty --users file. '
+      + 'For local development, explicitly pass --without-connection-token.');
+  }
   const loopback = options.host === '127.0.0.1' || options.host === '::1' || options.host === 'localhost';
   if (!loopback) {
     stop(`Binding ${options.host} exposes this host beyond this machine.\n`

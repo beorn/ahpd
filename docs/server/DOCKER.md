@@ -11,7 +11,7 @@ The file is fetched from GitHub at a tag, so it runs that tag's image and needs 
 
 ```bash
 mkdir work
-curl -fsSLO https://raw.githubusercontent.com/ahpio/ahpd/v0.16.0-rc.2/docker/compose.yaml
+curl -fsSLO https://raw.githubusercontent.com/ahpio/ahpd/v0.16.0/docker/compose.yaml
 docker compose up -d
 ```
 
@@ -53,7 +53,7 @@ docker run -d --name ahpd --restart unless-stopped \
 The image builds from a tag or a branch without a checkout:
 
 ```bash
-docker build -t ahpd:dev "https://github.com/ahpio/ahpd.git#v0.16.0-rc.2"
+docker build -t ahpd:dev "https://github.com/ahpio/ahpd.git#v0.16.0"
 docker build -t ahpd:dev "https://github.com/ahpio/ahpd.git#main"
 ```
 
@@ -79,6 +79,7 @@ Keep the token in the file and not in `--connection-token`.
 
 The image holds the server and no plugin.
 On every start the entrypoint installs each plugin in `AHPD_PLUGINS` that the volume does not have, then moves them all when the image version changed.
+Each plugin gets `@ahpd/sdk` from the image's own copy in `/opt/ahpd/sdk`, which `AHPD_SDK_FOLDER` names, and not from npm, so an image built from a checkout installs its plugins before its version is released.
 `AHPD_PLUGINS` defaults to `@ahpd/web`, and an empty value starts with no plugin.
 
 ```yaml

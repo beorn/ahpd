@@ -51,6 +51,8 @@ import type { Opened } from './types/listen.js';
 import type { Owner } from './types/usage.js';
 import type { StoredWorktree } from './types/sessions.js';
 import type { ChannelSubscriber, PublishOptions } from './types/plugin.js';
+import { MEMBER_ASK_PLUGIN, actorOf, askerOf, claimedBy, formatTurnLine } from './access/actor.js';
+import type { AskerClaim } from './access/actor.js';
 import { bag, ownerFilter, ownerOfPrincipal } from './utils/values.js';
 import { reason } from './host/common.js';
 import { clientQueueBytes, replayBytes } from './host/limits.js';
@@ -59,6 +61,7 @@ import {
   ROOT, RESTART_NEEDED, isRootChannel, AUTOMATIONS, AUTOMATIONS_ME, spaceOf, servedIn, methodIn, named,
   chatUriFor, subagentChatUri, WORKER_ACTIONS, toolCallOfSubagentChat, isAutomations, automationOwner,
   parseResourceWatchChannelUri, schemeOf, annotationsChannelOf, annotationsChannelsOf, sessionOfAnnotations, SHARED_SCHEME,
+  ownerUriOf,
 } from './host/channels.js';
 import type { Space } from './host/channels.js';
 import { DELTA_WINDOW_MS, merger } from './host/deltas.js';
@@ -997,6 +1000,29 @@ export function createHost(options: HostOptions): Host {
    */
   const said = new WeakSet<Origin>();
   /**
+   * What a turn's dispatch said about whose ask it answers, by the turn it
+   * starts (#39713, ADR-0037 §3).
+   *
+   * Caught on the dispatch, where the connection that sent it is still in hand,
+   * because the turn line runs on the action this host sends out - where the
+   * sender is no longer there to be judged. Keyed by the turn, so a turn that
+   * says nothing inherits nothing, and let go of with the turn.
+   */
+  const askers = new Map<string, AskerClaim>();
+  /**
+   * Let go of what a channel held for turns it no longer has.
+   *
+   * An entry is caught before the dispatch is applied, so one can outlive its
+   * channel: a dispatch refused before its start was said keys an entry no
+   * turn line is left to read. Cleared where the channel's state goes, the
+   * same way its input turns are.
+   */
+  const forgetAskers = (channel: string): void => {
+    for (const key of askers.keys()) {
+      if (key.startsWith(`${channel}\n`)) askers.delete(key);
+    }
+  };
+  /**
    * One state action on its way out.
    *
    * With `origin`, a client's own action, said as that client sent it once
@@ -1051,6 +1077,34 @@ export function createHost(options: HostOptions): Host {
      * turn a client or this host started is replaced, as the protocol says.
      */
     if (action.type === 'chat/turnStarted') {
+      /*
+       * One actor, named once, for the turn that starts (#39713, ADR-0037 §3).
+       *
+       * Whose turn it is comes from the store: the principal this host admitted
+       * the session's owner as, or the host itself for an automation's. The hab
+       * instance is the one this process runs as, claimed from its custody -
+       * ahpd holds that token and never verifies its signature, so the line
+       * says claimed rather than proving it. The member is the one whose ask
+       * the turn answers, caught off this turn's dispatch: proven only where
+       * the bound Hightea plugin said so, and absent - with the reason - where
+       * nothing said, or what said it could not be used. Nothing here guesses.
+       */
+      const turnId = String(action.turnId ?? '');
+      const turnSession = ownerUriOf(sessionFor(channel));
+      const turnOwner = kept.owner(idOf(turnSession));
+      const turnPrincipal = principalFor(turnOwner);
+      const asker = askers.get(`${channel}\n${turnId}`);
+      askers.delete(`${channel}\n${turnId}`);
+      log(formatTurnLine(
+        actorOf(turnPrincipal?.id ?? turnOwner ?? 'unknown', {
+          ...(turnPrincipal === undefined ? { kind: 'agent-instance' as const } : { principal: turnPrincipal }),
+          ...(asker?.member === undefined ? {} : { member: asker.member }),
+          ...(ctx.options.habIdentity === undefined
+            ? {}
+            : { habInstance: { instance: ctx.options.habIdentity, proof: claimedBy('custody') } }),
+        }),
+        { turn: turnId, session: turnSession, channel, 'member-reason': asker?.reason },
+      ), 'info');
       const chat = states.get(channel);
       const running = chat?.kind === 'chat' ? chat.state.activeTurn as Record<string, unknown> | undefined : undefined;
       if (running !== undefined && running.id !== action.turnId && ctx.ownTurns.get(channel) === running.id) {
@@ -1071,6 +1125,8 @@ export function createHost(options: HostOptions): Host {
       asks.clearTurn(channel, String(action.turnId ?? ''));
       // And a resumed turn is over, its time with it.
       ctx.resumedTurns.delete(`${channel}\n${String(action.turnId ?? '')}`);
+      // An asker a turn never started for is let go with the turn's id.
+      askers.delete(`${channel}\n${String(action.turnId ?? '')}`);
       if (ctx.ownTurns.get(channel) === action.turnId) ctx.ownTurns.delete(channel);
     }
     /*
@@ -1149,7 +1205,7 @@ export function createHost(options: HostOptions): Host {
       if (meta === undefined) delete action._meta;
       else action._meta = meta;
     }
-    ctx.stirred(channel, action, origin);
+    ctx.stirred(channel, action);
     if (deltas.push(channel, action, origin)) {
       // A streamed delta is an action of the turn, which hands the chat's pending steering on.
       if (states.get(channel)?.kind === 'chat') ctx.observed(channel, action, origin);
@@ -1343,28 +1399,6 @@ export function createHost(options: HostOptions): Host {
    * A dispatch said already is answered, and what failed of it after is this
    * host's to log.
    */
-  /**
-   * The end of a turn whose start was refused.
-   *
-   * A client applies a start before it sends it, and a refusal reaches every
-   * subscriber as that start with `rejectionReason` beside it: nothing ends
-   * it, so a client draws a turn that never finishes (#39629). The end is
-   * said on the chat the start named, in the refusal's own words, and raised
-   * as any other turn's end is - the same shape `unsent` gives a start this
-   * host will not send.
-   */
-  const endRefusedTurn = (channel: string, action: Record<string, unknown>, reason: string): void => {
-    const chat = spaceOf(channel) === 'chat' ? channel : (sessions.get(channel)?.defaultChat ?? channel);
-    const turnId = String(action.turnId ?? '');
-    const error = { errorType: 'rejected', message: reason };
-    emit(chat, { type: 'chat/error', turnId, duration: 0, part: { kind: 'error', error } }, undefined);
-    ctx.raiseTurnEnd({
-      session: spaceOf(chat) === 'chat' ? sessionFor(chat) : chat,
-      channel: chat,
-      turnId,
-      reason: { kind: 'rejected', error, recoverable: true },
-    });
-  };
   const refuse = (
     peer: Peer,
     channel: string,
@@ -1378,9 +1412,6 @@ export function createHost(options: HostOptions): Host {
     deltas.flush();
     emit(channel, action, origin, requestAudience(channel, action, origin), { reason, by: peer });
     peer.notify('action', { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason });
-    // The refusal was said; the turn it started is ended, so no client keeps a
-    // turn that never finishes.
-    if (action.type === 'chat/turnStarted') endRefusedTurn(channel, action, reason);
   };
   /**
    * Let a watch's watchers go once nobody has listened to them for VS Code's
@@ -1502,6 +1533,7 @@ export function createHost(options: HostOptions): Host {
       if (one !== session && (open.kind !== 'chat' || sessionFor(one) !== session)) continue;
       states.delete(one);
       ctx.cancelledTurns.delete(one);
+      forgetAskers(one);
       ctx.forgetChatQueue(one);
     }
   };
@@ -1615,17 +1647,50 @@ export function createHost(options: HostOptions): Host {
    * is one client under one id, and a socket that drops and a socket that
    * arrives a moment later are the same client to every session it was in.
    */
-  const graces = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
+  interface DisconnectGrace {
+    timer: ReturnType<typeof setTimeout>;
+    releaseClient: boolean;
+    residencySince?: number;
+  }
+  const graces = new Map<string, Map<string, DisconnectGrace>>();
+  const isSteward = (connection: Connection): boolean => connection.root === true
+    && /^hab-ahp-steward-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(connection.clientId);
+
+  const removeGrace = (clientId: string, uri: string, waits: Map<string, DisconnectGrace>): void => {
+    clearTimeout(waits.get(uri)?.timer);
+    waits.delete(uri);
+    if (waits.size === 0) graces.delete(clientId);
+  };
 
   /**
-   * Every wait of one client is over, because the client is back: a
-   * connection of it arrived or subscribed, as the reference host disposes
-   * all of a client's disconnect timeouts when it connects again.
+   * A returning connection settles its presence and tool-call grace. A steward's
+   * residency hold stays until that session is actually watched again.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1412-L1414
    */
   const waitsOver = (clientId: string): void => {
-    for (const timer of graces.get(clientId)?.values() ?? []) clearTimeout(timer);
-    graces.delete(clientId);
+    const waits = graces.get(clientId);
+    if (waits === undefined) return;
+    for (const [uri, grace] of waits) {
+      if (grace.residencySince === undefined) removeGrace(clientId, uri, waits);
+      else grace.releaseClient = false;
+    }
+  };
+
+  const residencyGrace = (uri: string): string | undefined => {
+    for (const [clientId, waits] of graces) {
+      if (waits.get(uri)?.residencySince !== undefined) return clientId;
+    }
+    return undefined;
+  };
+
+  /** A matching steward takes over a hold only after its watch is active. */
+  const rebindResidency = (uri: string, connection: Connection): void => {
+    if (!isSteward(connection)) return;
+    const waits = graces.get(connection.clientId);
+    const grace = waits?.get(uri);
+    if (waits === undefined || grace?.residencySince === undefined) return;
+    if (grace.releaseClient) delete grace.residencySince;
+    else removeGrace(connection.clientId, uri, waits);
   };
 
   /**
@@ -1635,30 +1700,44 @@ export function createHost(options: HostOptions): Host {
    * that is active in a session or owns a call pending there.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1637-L1660
    *
-   * Nothing is kept for a client that holds neither there, which is every
-   * session a connection watched without ever announcing itself in it -
-   * `releaseActiveClientForSession` would take nothing out, so there is nothing to wait for.
+   * The authenticated steward can also keep a resident session it watched until
+   * its replacement establishes a watch or the same timer expires.
    *
    * A later close starts the wait again rather than leaving the first one
    * running: what is being measured is how long this client has been gone, and
    * a second window closing is a client that is still here until it does.
    */
-  const waitsOut = (channel: string, clientId: string): void => {
+  const waitsOut = (channel: string, clientId: string, holdResidency: boolean): void => {
     const uri = sessionOfChannel(channel);
-    if (!presence.get(idOf(uri))?.has(clientId) && !pendingClientToolCalls(uri).some((one) => one.clientId === clientId)) return;
-    const waits = graces.get(clientId) ?? new Map<string, ReturnType<typeof setTimeout>>();
+    const releaseClient = presence.get(idOf(uri))?.has(clientId) === true
+      || pendingClientToolCalls(uri).some((one) => one.clientId === clientId);
+    if (!releaseClient && !holdResidency) return;
+    const waits = graces.get(clientId) ?? new Map<string, DisconnectGrace>();
+    const previous = waits.get(uri);
+    if (previous?.residencySince !== undefined && !holdResidency) {
+      previous.releaseClient = true;
+      return;
+    }
     graces.set(clientId, waits);
-    clearTimeout(waits.get(uri));
-    waits.set(uri, setTimeout(() => {
-      waits.delete(uri);
-      if (waits.size === 0 && graces.get(clientId) === waits) graces.delete(clientId);
-      releaseActiveClientForSession(uri, clientId);
-    }, options.clientToolCallDisconnectTimeoutMs ?? CLIENT_TOOL_CALL_DISCONNECT_TIMEOUT_MS));
+    clearTimeout(previous?.timer);
+    const grace: DisconnectGrace = {
+      releaseClient,
+      ...(holdResidency ? { residencySince: Date.now() } : {}),
+      timer: setTimeout(() => {
+        removeGrace(clientId, uri, waits);
+        if (grace.releaseClient) releaseActiveClientForSession(uri, clientId);
+        if (grace.residencySince !== undefined) {
+          log(`steward ${clientId} released its residency watch for ${uri} after ${Date.now() - grace.residencySince} ms disconnected`);
+          ctx.reconcile();
+        }
+      }, options.clientToolCallDisconnectTimeoutMs ?? CLIENT_TOOL_CALL_DISCONNECT_TIMEOUT_MS),
+    };
+    waits.set(uri, grace);
   };
 
   /** Let every wait go, for a host that is closing and will remove nothing later. */
   const gracesOver = (): void => {
-    for (const waits of graces.values()) for (const timer of waits.values()) clearTimeout(timer);
+    for (const waits of graces.values()) for (const grace of waits.values()) clearTimeout(grace.timer);
     graces.clear();
   };
 
@@ -1738,7 +1817,8 @@ export function createHost(options: HostOptions): Host {
     taken: (resource, change, before, after) => { resourceAnnotations.moved(resource, change, before, after); },
   });
   const ctx = {
-    options, dir, known, lastSeen, baselineDebt, clearBaselineDebt, waitsOver, locales, clientNames, clientVersions, clientInfos, localeOf: (clientId: string) => locales.get(clientId),
+    options, dir, known, lastSeen, baselineDebt, clearBaselineDebt, waitsOver, residencyGrace, rebindResidency,
+    locales, clientNames, clientVersions, clientInfos, localeOf: (clientId: string) => locales.get(clientId),
     catalogsOf: (key: string, provider: string): readonly (Catalogs | undefined)[] => [
       options.sessionConfig !== undefined && Object.hasOwn(options.sessionConfig, key)
         ? options.catalogs?.sessionConfig?.[key]
@@ -1775,6 +1855,7 @@ export function createHost(options: HostOptions): Host {
     closeState: (channel: string) => {
       states.delete(channel);
       ctx.cancelledTurns.delete(channel);
+      forgetAskers(channel);
       ctx.forgetChatQueue(channel);
     },
     heldStates: states as ReadonlyMap<string, HeldState>,
@@ -2348,6 +2429,9 @@ export function createHost(options: HostOptions): Host {
           || [...held.backends.values()].some((backend) => backend.agent.provider === provider);
         if (onIt) ctx.cancelSleepAfterTurn(uri);
       }
+      // And the messages queued on them while it was off run now, a sleeping
+      // session woken for them.
+      await ctx.runQueues(provider);
     },
     connections: () => connections.size,
     localeOf: ctx.localeOf,
@@ -2654,6 +2738,18 @@ export function createHost(options: HostOptions): Host {
             clientId: connection.clientId,
             clientSeq: typeof params.clientSeq === 'number' ? params.clientSeq : 0,
           };
+          /*
+           * A turn's asker, caught here because the connection that sent it is
+           * the thing that makes it proof (#39713, ADR-0037 §3): Hightea's own
+           * plugin ran the ask check, and any other connection is asserting.
+           */
+          const action = bag(params.action);
+          if (action.type === 'chat/turnStarted' && typeof action.turnId === 'string') {
+            askers.set(
+              `${String(params.channel ?? '')}\n${action.turnId}`,
+              askerOf(action._meta, connection.principal?.plugin === MEMBER_ASK_PLUGIN),
+            );
+          }
           if (dispatchQueues.has(queuedAs())) {
             behind(params, origin, () => applyDispatch(params, origin));
             return;
@@ -2864,7 +2960,16 @@ export function createHost(options: HostOptions): Host {
            * out a client's every session.
            */
           const gone = connection.clientId;
-          for (const uri of new Set([...[...presence.keys()].map((id) => ctx.nameOf(id)), ...sessions.keys()])) waitsOut(uri, gone);
+          const stewardWatches = isSteward(connection) ? new Set(was.map(sessionOfChannel)) : undefined;
+          if (stewardWatches !== undefined) {
+            for (const remaining of connections) {
+              if (remaining.clientId !== gone || !isSteward(remaining)) continue;
+              for (const channel of remaining.activeSubscriptions) stewardWatches.delete(sessionOfChannel(channel));
+            }
+          }
+          for (const uri of new Set([...[...presence.keys()].map((id) => ctx.nameOf(id)), ...sessions.keys()])) {
+            waitsOut(uri, gone, sessions.has(uri) && stewardWatches?.has(uri) === true);
+          }
           // A plugin channel forgets the client at once: a client that comes
           // back is asked for its snapshot again.
           for (const channel of was) leftChannel(connection.clientId, channel);
