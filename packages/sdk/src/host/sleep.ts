@@ -244,7 +244,7 @@ export function createSleep(ctx: HostContext): Sleep {
     for (const [chatUri, chat] of held.chats) {
       if (off) continue;
       const unheard = chat.allTurns().length === 0;
-      if (chat.resumable?.() === false && !(stop && unheard)) return `${chatUri} cannot be resumed`;
+      if (chat.resumable?.() === false && !((stop || reason === 'archive') && unheard)) return `${chatUri} cannot be resumed`;
       if (hasActiveTurn(chatUri)) return `${chatUri} is running a turn`;
       if (pending(chatUri)) return `${chatUri} holds a pending message`;
       if (waitingOnPerson(chat)) return `${chatUri} waits on a person`;
