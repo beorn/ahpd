@@ -2,7 +2,7 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
 import { highteaTools, machineAsked, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef } from '@ahpd/sdk';
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
-import { heardCapabilities, isNoRollout, watchSession } from '../catalog.js';
+import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
 import { callPartOf, HOST_TOOLS, ready } from '../mapping.js';
 import type { AcpConnection, AcpOptions } from '../types.js';
@@ -1162,6 +1162,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         replay,
         seed: start.seed ?? [],
       });
+      invalidateListing(capabilityOwner);
       /*
        * The record has it now, and this list must not keep it: a server that
        * dies and is reopened replays the whole conversation again, and a list

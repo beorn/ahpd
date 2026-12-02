@@ -27,6 +27,7 @@ import { isAbsolute, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { ensureWorkspacelessScratchDir, highteaTools, idOf, isUUID, machineAsked, managedTurnOf, statusOf, uriOf } from '@ahpd/sdk';
 import type { Bag, Chosen, Session, Start } from '@ahpd/sdk';
+import { invalidateListing } from './catalog.js';
 import { childProcessOf } from './connection.js';
 import { bag, UNTITLED } from './session/common.js';
 import { createClientCalls } from './session/clientcalls.js';
@@ -659,6 +660,7 @@ export function acpSession(
       // gone rather than on the request having been sent.
       await saying;
       await connection?.close();
+      invalidateListing(shared);
     },
   };
   /*

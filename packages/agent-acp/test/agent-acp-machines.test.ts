@@ -114,7 +114,7 @@ function machineOnly(): string {
  * provider, and a case that watched a session would otherwise be watched by
  * every later case on the same name.
  */
-function backend(provider: string, args: string[]): { agent: Agent; log: string; lines: string[] } {
+function backend(provider: string, args: string[], findFreshMs?: number): { agent: Agent; log: string; lines: string[] } {
   const log = join(scratch(), 'requests.jsonl');
   const lines: string[] = [];
   return {
@@ -123,6 +123,7 @@ function backend(provider: string, args: string[]): { agent: Agent; log: string;
       args,
       env: { ACP_LOG: log },
       provider,
+      ...(findFreshMs === undefined ? {} : { findFreshMs }),
       log: (line) => { lines.push(line); },
     }),
     log,
@@ -299,7 +300,7 @@ it('clears the wait when a refused listing answers, and a failure after that wai
   const dir = scratch();
   const counter = join(dir, 'spawns');
   const healed = join(dir, 'healed');
-  const { agent, lines } = backend(provider, [refusesList(counter, healed)]);
+  const { agent, lines } = backend(provider, [refusesList(counter, healed)], 0);
   const { machine } = machineIn(join(dir, 'machine.jsonl'));
   const waits = (): string[] => lines.filter((line) => line.includes('next spawn attempt in'));
   try {
