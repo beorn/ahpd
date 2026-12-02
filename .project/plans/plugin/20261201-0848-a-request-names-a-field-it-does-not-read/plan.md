@@ -43,7 +43,7 @@ The facts were checked at `3f3f4f80a`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-unknown-field-is-refused](task-01-an-unknown-field-is-refused.md) | todo | - |
+| [01 - an-unknown-field-is-refused](task-01-an-unknown-field-is-refused.md) | implemented | - |
 
 ## Risks and tradeoffs
 
@@ -51,14 +51,14 @@ The facts were checked at `3f3f4f80a`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** task 01.
+- **Done so far:** task 01. `checkSessionRequest` and `checkChatRequest` refuse a key their request type does not have, and the message names the key and the fields the request has. Tests, `PLUGINS.md` and the 0.16.0 notes are updated.
+- **Next action:** none; the plan is implemented, ready for review.
 - **Open questions:** none.
-- **Watch out for:** build after #559 merges, because task 01 adds lines to `docs/updates/v0_16.md`.
+- **Watch out for:** the 0.16.0 notes change lands on top of #559, which is already merged at `eb3d1b00b`.
 
 ## Final verification checklist
 
-- [ ] `startSession` with `resume` is refused, and the message names `resume`.
-- [ ] `startChat` with an unknown field is refused the same way.
-- [ ] Every field each request has still passes.
-- [ ] The 0.16.0 notes and `PLUGINS.md` say it.
+- [x] `startSession` with `resume` is refused, and the message names `resume`.
+- [x] `startChat` with an unknown field is refused the same way.
+- [x] Every field each request has still passes.
+- [x] The 0.16.0 notes and `PLUGINS.md` say it.

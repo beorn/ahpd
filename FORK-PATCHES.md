@@ -67,6 +67,10 @@ Upstream status is one of:
 
 ## Patches
 
+### ACP: explain why an image was sent as a reference
+
+- `f5643b378` · log `IMAGE_UNSUPPORTED` or `OVER_SIZE_CAP` when ACP sends an image as a reference. The warning names the attachment ID when supplied, otherwise the label, and reports the existing size limit when exceeded. · #39931 · [upstream PR #563 merged](https://github.com/ahpio/ahpd/pull/563) as `ad79ec294`; carry the exact source delta until the fork takes that merge.
+
 ### SDK: changeset reads preserve the checkout index
 - (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
 
@@ -100,10 +104,6 @@ Upstream status is one of:
 ### Host: a cancelled turn drains the chat's queue
 - `0b23f7638`, `51feab04a` · a cancelled turn ends as `chat/turnCancelled` with `reason: 'cancelled'` unless a person's stop asked for it (`reason: 'interrupted'`), and the queue drain starts the head after the first and nothing after the second; before, only `chat/turnComplete` drained, so a wake queued behind a cancelled turn waited for a turn nothing would start · #39357 · upstream ask not written (the reference host's queueDrainContribution has no cancel branch either; the ask needs the reason field first)
 
-### Host: a refused turn start ends the turn it started
-
-- `8d1835282` · `refuse()` sends `chat/error` on the chat the start named (the turn's id, `errorType: rejected`, the refusal's own words) and raises the turn end, so a guest's send, an over-budget turn and a no-team turn on a node no longer leave a `chat/turnStarted` with no end (hightea gap G7) · #39629 · upstream ask not written (upstream `refuse()` broadcasts the start with `rejectionReason` and ends nothing; `host.ts`, 25 lines plus a test)
-
 ### SDK: idle WebSocket client liveness
 - `ac2ff15b4` · keep clients that answer WebSocket Ping connected and give a real heartbeat timeout a close reason · #39178 · upstream ask not written (upstream `2dda46a83` still sends a reverse JSON-RPC ping from the listener)
 
@@ -135,7 +135,7 @@ Upstream status is one of:
 
 ### Host: prompt settlement, sleep and stop window
 - `eb5b5e402`, `af158c8b1` · durably settle the exact initial prompt (red test plus fix) · #35139 · upstream ask not written (upstream `93b232b89` settles an automation run, not the prompt)
-- `9f1716148`, `8c1632147`, `e1b7097f2`, `c7148ced8` · sleep an archived or never-spoken chat whose session is not resumable, and ask for the sleep on every archive offer. `c7148ced8` restores it on the 0.16-rc2 rebase as a `stop` sleep reason plus the watcher-naming refusal: that rebase dropped `8c1632147`'s hunk AND its three tests silently, so **a rebase must check `packages/sdk/test/session-sleep.test.ts` row `#37426:*`** (#37426, hh #39561) · #37426 · upstream ask not written
+- `9f1716148`, `8c1632147`, `e1b7097f2`, `c7148ced8` · sleep an archived or never-spoken chat whose session is not resumable, and ask for the sleep on every archive offer. `c7148ced8` restores it on the 0.16-rc2 rebase as a `stop` sleep reason plus the watcher-naming refusal: that rebase dropped `8c1632147`'s hunk AND its three tests silently, so **a rebase must check `packages/sdk/test/session-sleep.test.ts` row `#37426:*`** (#37426, hh #39561) · #37426 · upstream ask not written. On 0.16.0 final an `archive` sleep follows upstream #548 too: a never-spoken chat that cannot be resumed sleeps for it, and one with turns stays awake (upstream tests restored, the 0.15-form `#37426` archive test retired; #40063)
 - `e6ed9944d` · name a failed sleep instead of swallowing it · #37577 · upstream ask not written
 - `2dae899b5` · an unlist drops the row and preserves the provider conversation · #37603 · upstream ask not written
 - `0a4e5e621`, `2bd750451` · a row whose recorded agent is not loaded is disposed as `{ kind: 'disposed-orphan', … }`: row and chats forgotten, unlisted mark written under the host's id and the conversation's own, no backend delete · #39031 · upstream ask not written
@@ -340,6 +340,7 @@ are not in the patch count. None is waiting now.
 - `0c3dab582` · the host tool run uses the same `within()` timeout helper as upstream [#510](https://github.com/ahpio/ahpd/pull/510). The exact upstream passed an early throw and a rejection after the timeout answer under strict unhandled rejection handling. The fork's upstream HTTP reply and ACP open-tool clocks cover separate waits.
 - `adcbeece7` · upstream [#511](https://github.com/ahpio/ahpd/pull/511) filters the host listing for the record's absolute folder and searches a known session at its recorded folder when needed. The candidate passed both catalogue suites. Cache expiry and unavailable-result handling stay on the separate carry row above.
 - `5325323da` · upstream [#515](https://github.com/ahpio/ahpd/pull/515) and [#521](https://github.com/ahpio/ahpd/pull/521) replace the Inhab launcher. The launcher, reaper and tests match upstream main byte for byte. All 14 launcher and reaper tests passed, including detached grandchildren and signal exits. Docker cleanup remains unverified on this host because the daemon socket denied access.
+- Dropped 2026-12-01: `8d1835282` (a refused turn start ended the turn it named). Upstream settled on #558 that a refused start echo is terminal and the client rolls its own start back; the host-side end let a reader without `chat:send` end another person's running turn by naming its id. Hightea's gateway and plugin roll back on `rejectionReason` (#39961). Test: `users-gate-commands.test.ts` "lets no refused start end a running turn by naming it" (#40066).
 
 The counts describe candidate `00f7bb90` before this ledger update.
 

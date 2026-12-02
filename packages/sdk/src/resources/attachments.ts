@@ -107,6 +107,12 @@ export type Part =
 export interface PartOptions {
   /** Whether the model takes an image at all. */
   images: boolean;
+  /** Reports the reason an image is named as a reference. The size cap is included only for an oversized image. */
+  onImageReference?: (event: {
+    reason: 'IMAGE_UNSUPPORTED' | 'OVER_SIZE_CAP';
+    capBytes?: number;
+    attachment: MessageAttachment;
+  }) => void;
 }
 
 /**
@@ -143,7 +149,7 @@ export async function partsOf(
  * image too large or of a kind it will not take, and the two attachments that
  * name something rather than carry it - a chat, and a set of annotations.
  */
-async function partOf(value: unknown, options: PartOptions): Promise<Part | undefined> {
+async function partOf(value: MessageAttachment, options: PartOptions): Promise<Part | undefined> {
   const one = bag(value);
   if (one.type === 'simple') {
     // What the producer wrote for the model, which is the whole of it.
@@ -161,8 +167,14 @@ async function partOf(value: unknown, options: PartOptions): Promise<Part | unde
     // nothing or forever, so each is named and left alone.
     if (found === undefined || !found.isFile()) return undefined;
     const type = typeFor(one, path);
-    if (options.images && IMAGE_TYPES.has(type)) {
-      const bytes = await readUpTo(path, IMAGE_LIMIT);
+    if (IMAGE_TYPES.has(type)) {
+      if (!options.images) {
+        options.onImageReference?.({ reason: 'IMAGE_UNSUPPORTED', attachment: value });
+        return undefined;
+      }
+      const bytes = await readUpTo(path, IMAGE_LIMIT, () => {
+        options.onImageReference?.({ reason: 'OVER_SIZE_CAP', capBytes: IMAGE_LIMIT, attachment: value });
+      });
       return bytes === undefined
         ? undefined
         : { type: 'image', mimeType: type, data: bytes.toString('base64'), source: sourceOf(one) };
@@ -184,8 +196,17 @@ async function partOf(value: unknown, options: PartOptions): Promise<Part | unde
     // Never written: this is a host whose write of it failed, or a backend
     // being handed a message by something that is not a host at all.
     const type = typeof one.contentType === 'string' ? one.contentType : '';
+    const image = IMAGE_TYPES.has(type);
+    if (image && !options.images) {
+      options.onImageReference?.({ reason: 'IMAGE_UNSUPPORTED', attachment: value });
+      return undefined;
+    }
     const bytes = Buffer.from(typeof one.data === 'string' ? one.data : '', 'base64');
-    if (options.images && IMAGE_TYPES.has(type) && bytes.length <= IMAGE_LIMIT) {
+    if (image) {
+      if (bytes.length > IMAGE_LIMIT) {
+        options.onImageReference?.({ reason: 'OVER_SIZE_CAP', capBytes: IMAGE_LIMIT, attachment: value });
+        return undefined;
+      }
       return { type: 'image', mimeType: type, data: bytes.toString('base64'), source: sourceOf(one) };
     }
     if (isTextual(type) && bytes.length <= TEXT_LIMIT) {
@@ -230,13 +251,17 @@ function referenceFor(value: unknown): string {
  * a moment old, and a file still being written is read here up to one byte past
  * what would be sent and named instead - which is the file it is now.
  */
-async function readUpTo(path: string, limit: number): Promise<Buffer | undefined> {
+async function readUpTo(path: string, limit: number, onOverflow?: () => void): Promise<Buffer | undefined> {
   const file = await open(path, 'r').catch(() => undefined);
   if (file === undefined) return undefined;
   try {
     const buffer = Buffer.allocUnsafe(limit + 1);
     const done = await file.read(buffer, 0, limit + 1, 0).catch(() => undefined);
-    if (done === undefined || done.bytesRead > limit) return undefined;
+    if (done === undefined) return undefined;
+    if (done.bytesRead > limit) {
+      onOverflow?.();
+      return undefined;
+    }
     return buffer.subarray(0, done.bytesRead);
   } finally {
     await file.close().catch(() => undefined);

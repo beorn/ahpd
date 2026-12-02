@@ -2,6 +2,7 @@ import { loggerOf } from '../src/log.js';
 import { describe, expect, it } from 'vitest';
 import { createHost } from '../src/host.js';
 import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
+import { checkChatRequest, checkSessionRequest } from '../src/plugins/validate.js';
 import { sdkVersion } from '../src/version.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Agent } from '../src/types/agent.js';
@@ -551,5 +552,45 @@ describe('pluginHost', () => {
     const kind = tunnelKind({ operations: [{ id: 'restart', grant: 'restart' }] });
 
     expect(() => host.registerTunnelKind(kind as never)).toThrow(/alpha.*registerTunnelKind.*restart grant/);
+  });
+});
+
+describe('requests', () => {
+  it('refuses a startSession field the request does not have, naming it and the fields it has', () => {
+    // Fork: `resume` is a session request field here (owned resume, #35139), so the foreign field is `parent`.
+    expect(() => checkSessionRequest({ owner: 'user:soft', parent: 'ahp-session:/x' }, 'bots'))
+      .toThrow(/plugin bots: startSession needs parent to be a field of a session request: owner, provider, workingDirectory, trusted, userSettings, config, model, title, instructions, tools, prompt, resume/);
+  });
+
+  it('refuses a startChat field the request does not have, naming it and the fields it has', () => {
+    expect(() => checkChatRequest({ parent: 'x' }, 'bots'))
+      .toThrow(/plugin bots: startChat needs parent to be a field of a chat request: provider, model, config, title, prompt, origin, interactivity, tools/);
+  });
+
+  it('takes a request that names every field of SessionRequest, and one that names every field of ChatRequest', () => {
+    expect(checkSessionRequest({
+      owner: 'user:soft',
+      provider: 'echo',
+      workingDirectory: '/tmp/validate',
+      trusted: true,
+      userSettings: false,
+      config: { permissionMode: 'plan' },
+      model: { id: 'claude-sonnet-5' },
+      title: 'Motion',
+      instructions: ['Be brief.'],
+      tools: ['post_message'],
+      prompt: 'Say hello',
+    }, 'bots')).toMatchObject({ owner: 'user:soft', title: 'Motion' });
+
+    expect(checkChatRequest({
+      provider: 'echo',
+      model: 'echo-1',
+      config: { voice: 'plain' },
+      title: 'Back',
+      prompt: 'Say hello',
+      origin: { kind: 'user' },
+      interactivity: 'full',
+      tools: ['post_message'],
+    }, 'bots')).toMatchObject({ provider: 'echo', title: 'Back' });
   });
 });

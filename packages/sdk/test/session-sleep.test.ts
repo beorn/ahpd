@@ -873,21 +873,27 @@ it('#37426: a stop that cancels a turn and then archives still sleeps a never-sp
   expect(awake()).toBe(0);
 });
 
-it('#37426: an archive that is not a stop keeps a never-spoken session awake, and says it cannot be resumed', async () => {
+// ahpio/ahpd#548: an archive is asked by a person, so a never-spoken chat that cannot be resumed
+// sleeps for it as a stop does; one with turns stays awake. Upstream's two tests, which the rc.2
+// merge 0780e3021 dropped in favour of the 0.15 form.
+it('sleeps an archived session whose chat never spoke though resumable answers false', async () => {
   const knobs: Knobs = { closes: [], resumable: false };
-  const said: string[] = [];
-  const { client, draft, awake } = await serving(knobs, { onEvent: (line) => { said.push(line); } });
+  const { draft, archive, awake } = await serving(knobs);
   const channel = await draft('quiet');
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel, clientSeq: 1, action: { type: 'session/isArchivedChanged', isArchived: true } },
-  });
+  await archive(channel, 1);
+  await until(() => knobs.closes.length > 0);
+  expect(awake()).toBe(0);
+});
+
+it('keeps an archived session awake when resumable answers false and its chat has turns', async () => {
+  const knobs: Knobs = { closes: [], resumable: false };
+  const { open, archive, awake } = await serving(knobs);
+  const one = await open('one');
+  await one.leave();
+  await archive(one.channel, 1);
   await settle();
-  expect(knobs.closes).toEqual([]);
   expect(awake()).toBe(1);
-  const refused = said.join('\n');
-  expect(refused).toContain(`${channel} did not sleep for its archive: `);
-  expect(refused).toContain('cannot be resumed');
+  expect(knobs.closes).toEqual([]);
 });
 
 it('asks for the sleep again when an archive is offered again, and says why the first was refused', async () => {
