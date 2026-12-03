@@ -1,6 +1,6 @@
 ---
 title: Subscribe accepts flow control
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -38,4 +38,6 @@ A `subscribe` or a `reconnect` that offers `flowControl.receive` on a non-root s
 - `pnpm --filter @ahpd/sdk test`, green.
 
 ## Resume
+
+Negotiation built in `packages/sdk/src/host/windowed.ts` (`acceptFlowControl`), the limits in `packages/sdk/src/host/limits.ts`, and a window kept per connection and per channel, dropped at unsubscribe and at close. `subscribe` and `reconnect` read the offer, answer both frame names, and refuse a non-positive offer. The negotiation cases are in `packages/sdk/test/windowed.test.ts`. The review fix holds each new window until its command's result is written, so `channel/snapshot` never precedes the `subscribe` or `reconnect` result.
 

@@ -1,6 +1,6 @@
 ---
 title: A large message goes in frames
-status: todo
+status: done
 depends: [task-01-subscribe-accepts-flow-control.md]
 layer: "sdk"
 refs:
@@ -41,4 +41,6 @@ A message larger than a frame goes in `channel/frame` pieces, and waits while th
 - `pnpm --filter @ahpd/sdk test` and `pnpm --filter @ahpd/server test`, green.
 
 ## Resume
+
+The scheduler is in `packages/sdk/src/host/windowed.ts`. `deliver` splits a message larger than a frame and holds the rest to the credit. `credit` releases what waits. `broadcast`, `refuse` and the subscribe replay send a windowed channel's messages through its window. `Peer.unbounded` writes them without the queue bound, and `behind` leaves the windowed frames out. Tests in `packages/sdk/test/windowed.test.ts` cover frames, credit, order and the bound. The review fix holds a windowed subscribe's or reconnect's window back until its result is written, so the snapshot and any replayed or live action after it follow the result in order.
 

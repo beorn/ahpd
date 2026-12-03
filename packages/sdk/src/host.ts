@@ -27,7 +27,7 @@ import type {
   SubscribeView, ToolDefinition,
 } from '@microsoft/agent-host-protocol';
 import type { WireTurn } from './types/wire.js';
-import { closeRemovedPeer, INVALID_PARAMS, RpcError, METHOD_NOT_FOUND } from './rpc.js';
+import { closeRemovedPeer, INVALID_PARAMS, RpcError, METHOD_NOT_FOUND, receive } from './rpc.js';
 import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
@@ -46,7 +46,8 @@ import type { Agent, BoundTool, Listed, McpServer } from './types/agent.js';
 import type { ToolsEndpoint } from './tools/server.js';
 import type { Bag } from './types/common.js';
 import type { Session, SubagentChat, SubagentRequest } from './types/session.js';
-import type { Peer } from './types/rpc.js';
+import type { Peer, Request, Defer } from './types/rpc.js';
+import { credit, creditTaken, deliver, takeFrame } from './host/windowed.js';
 import type { Opened } from './types/listen.js';
 import type { Owner } from './types/usage.js';
 import type { StoredWorktree } from './types/sessions.js';
@@ -725,7 +726,11 @@ export function createHost(options: HostOptions): Host {
       const said = per === undefined ? projectNotificationForClient(connection, method, params) : per(connection);
       // Nothing for this connection: a plugin's action it may not see.
       if (said === undefined) continue;
-      connection.peer.notify(method, said);
+      // A windowed channel's message goes through its window, whole or in
+      // pieces as the credit allows; an ordinary channel's goes straight out.
+      const window = ctx.windows.get(connection)?.get(channel);
+      if (window === undefined) connection.peer.notify(method, said);
+      else deliver(window, method, said);
     }
   };
   /**
@@ -1411,7 +1416,13 @@ export function createHost(options: HostOptions): Host {
     if (origin !== undefined) said.add(origin);
     deltas.flush();
     emit(channel, action, origin, requestAudience(channel, action, origin), { reason, by: peer });
-    peer.notify('action', { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason });
+    // The sender is told under its own channel, through its window when the
+    // channel has one.
+    const refusal = { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason };
+    const sender = [...connections].find((connection) => connection.peer === peer);
+    const window = sender === undefined ? undefined : ctx.windows.get(sender)?.get(channel);
+    if (window === undefined) peer.notify('action', refusal);
+    else deliver(window, 'action', refusal);
   };
   /**
    * Let a watch's watchers go once nobody has listened to them for VS Code's
@@ -1825,7 +1836,7 @@ export function createHost(options: HostOptions): Host {
         : options.catalogs?.agents?.[provider],
       HOST_CATALOGS,
     ],
-    replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
+    replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), windows: new Map(), diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
     leadOf, wheres, worktrees, worktreeOf, githubFacts, kept, offered, decided, about, terminals,
     madeFrom, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
     logs, detached, refuse,
@@ -2629,12 +2640,13 @@ export function createHost(options: HostOptions): Host {
       updateUsersWatch();
 
       const conn = {
-        connection, alive: true, containers: new Map(), subscriptions: new Map(), imports: noStagedImports(),
+        connection, alive: true, containers: new Map(), subscriptions: new Map(), windows: new Map(), imports: noStagedImports(),
       } as ConnectionContext;
       // Held beside `connections`, and for the same span: `stop` and `remove`
       // ask across every live connection's relays, and a map there is the one
       // this connection's own methods write.
       ctx.relays.set(connection, conn.containers);
+      ctx.windows.set(connection, conn.windows);
       const { storeFor, methods } = createResourceMethods(ctx, conn);
       conn.storeFor = storeFor;
       const { admit } = createAdmission(ctx, conn);
@@ -2646,7 +2658,7 @@ export function createHost(options: HostOptions): Host {
       const vscode = createVscodeMethods(ctx, conn);
       const { applyDispatch } = createActions(ctx, conn);
 
-      const handlers: Record<string, (params: Record<string, unknown>) => Promise<unknown>> = {
+      const handlers: Record<string, (params: Record<string, unknown>, defer?: Defer) => Promise<unknown>> = {
         ...handshake,
         ...methods,
         ...sessionMethods,
@@ -2691,6 +2703,10 @@ export function createHost(options: HostOptions): Host {
         dispatchQueues.set(client, next);
         void next.then(() => { if (dispatchQueues.get(client) === next) dispatchQueues.delete(client); });
       };
+      // The assembled message a client sent in `channel/frame` pieces is
+      // answered through this connection's own handler; it is assigned once the
+      // handler below exists, which is always before a frame can arrive.
+      let handleRequest: (request: Request, defer?: Defer) => Promise<unknown>;
       /** Notifications: no id, no answer, and that is the whole difference. */
       const notifications: Record<string, (params: Record<string, unknown>) => void> = {
         unsubscribe: (params) => {
@@ -2701,6 +2717,8 @@ export function createHost(options: HostOptions): Host {
           connection.activeSubscriptions.delete(channel);
           // A subscribe of it still being answered loses its place with it.
           conn.subscriptions.delete(channel);
+          // And its window, if it had one: nothing more is sent or joined for it.
+          conn.windows.delete(channel);
           // A channel it has let go of owes it nothing; a later subscribe
           // is answered with its own baseline.
           ctx.clearBaselineDebt(connection.clientId, channel);
@@ -2770,25 +2788,36 @@ export function createHost(options: HostOptions): Host {
          * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/docs/specification/resource-watch-channel.md#L83
          */
         action: (params) => { heard(connection, params); },
-      };
-      return {
-        /*
-         * The keys of the table above, which is the only place they exist: it
-         * is rebuilt per connection, and the suite reads them here to assert
-         * that every one is classified in `GATE`.
+        /**
+         * One piece of a message a client sent in frames on a windowed channel.
+         *
+         * The pieces are joined at the last one, and the joined message is
+         * answered as if it had come whole. A client that sends past the host's
+         * receive window is reset and its pieces dropped.
          */
-        methods: Object.keys(handlers),
-        /*
-         * What becomes of this client when it stays silent after a ping, asked
-         * by the listener at each timeout, so a value pushed while the host
-         * runs applies to the next one. The line is named for the connection,
-         * as the queue limit's is.
-         */
-        silent: {
-          clients: () => ctx.silentClients,
-          log: (line) => { ctx.log(`${connection.clientId || 'a client'}: ${line}`); },
+        'channel/frame': (params) => {
+          const channel = meantBy(String(params.channel ?? ''));
+          const window = conn.windows.get(channel);
+          if (window === undefined) return;
+          const data = typeof params.data === 'string' ? params.data : '';
+          const joined = takeFrame(window, data, params.final === true);
+          if (joined === undefined) return;
+          receive(joined, connection.peer, (request, _peer, defer) => handleRequest(request, defer));
+          // The bytes taken are credited once the message is handled.
+          connection.peer.notify('channel/credit', { channel: window.channel, consumedBytes: creditTaken(window) });
         },
-        async handle(request) {
+        /**
+         * A client's `channel/credit`, which releases the bytes it has taken
+         * and lets the channel's window send what waits.
+         */
+        'channel/credit': (params) => {
+          const channel = meantBy(String(params.channel ?? ''));
+          const window = conn.windows.get(channel);
+          if (window === undefined) return;
+          credit(window, typeof params.consumedBytes === 'number' ? params.consumedBytes : 0);
+        },
+      };
+      const handle = async (request: Request, defer?: Defer): Promise<unknown> => {
           /*
            * A request that throws is a refusal, counted on the connection for
            * its row before it goes on to be answered as an error.
@@ -2812,7 +2841,7 @@ export function createHost(options: HostOptions): Host {
             const served = methodIn(options.methods, request.method);
             const handler = ownIn(handlers, request.method) ?? (served === undefined
               ? undefined
-              : async (params: Record<string, unknown> | undefined) => served.method.handle(params ?? {}, connection.principal, connection.clientId, ownerFor(connection)));
+              : async (params: Record<string, unknown> | undefined, _defer?: Defer) => served.method.handle(params ?? {}, connection.principal, connection.clientId, ownerFor(connection)));
             /*
              * A method this host does not have is said, in the reference host's
              * words: a host that answered an empty success to it would leave the
@@ -2875,7 +2904,7 @@ export function createHost(options: HostOptions): Host {
               && !(fixed === ROOT && isRootChannel(named))) {
               throw new RpcError(INVALID_PARAMS, `${request.method} is answered on ${fixed}, not on ${named}`);
             }
-            const result = await handler(request.params);
+            const result = await handler(request.params, defer);
             if (request.method === 'authenticate') updateUsersWatch();
             return result;
           } catch (error) {
@@ -2896,9 +2925,30 @@ export function createHost(options: HostOptions): Host {
             }
             throw error;
           }
+      };
+      handleRequest = handle;
+      return {
+        /*
+         * The keys of the table above, which is the only place they exist: it
+         * is rebuilt per connection, and the suite reads them here to assert
+         * that every one is classified in `GATE`.
+         */
+        methods: Object.keys(handlers),
+        /*
+         * What becomes of this client when it stays silent after a ping, asked
+         * by the listener at each timeout, so a value pushed while the host
+         * runs applies to the next one. The line is named for the connection,
+         * as the queue limit's is.
+         */
+        silent: {
+          clients: () => ctx.silentClients,
+          log: (line) => { ctx.log(`${connection.clientId || 'a client'}: ${line}`); },
         },
+        handle,
         close() {
           const was = [...connection.activeSubscriptions];
+          // The window dies with the connection, as its subscriptions do.
+          conn.windows.clear();
           // A container is this connection's own process, and a socket that
           // drops takes its relays with it rather than leaving a host running
           // in a container for nobody.
@@ -2924,6 +2974,7 @@ export function createHost(options: HostOptions): Host {
           // The relays above were ended one by one; the view across
           // connections drops this one with the connection itself.
           ctx.relays.delete(connection);
+          ctx.windows.delete(connection);
           // Its disk usage scans stop with it, as VS Code's host cancels them on a disconnect.
           for (const scan of ctx.diskUsage.scans.get(connection)?.values() ?? []) scan.abort();
           ctx.diskUsage.scans.delete(connection);

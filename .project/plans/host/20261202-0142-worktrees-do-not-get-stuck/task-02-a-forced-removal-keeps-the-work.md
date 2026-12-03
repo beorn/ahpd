@@ -1,6 +1,6 @@
 ---
 title: A forced removal keeps the work
-status: todo
+status: done
 depends: [task-01-a-kept-commit-skips-signing-and-hooks.md]
 layer: "sdk repo"
 refs:
@@ -39,3 +39,5 @@ The branch and the index stay as they are, and the log says how to recover the c
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done: `remove` runs `preserveBeforeRemoval` before a forced removal, which writes the tree to `refs/vscode-preserved-worktrees/<uuid>` with `commit-tree` + `update-ref` and retries with the host identity. The cases are in `worktree-removals.test.ts` under `a forced removal keeps the work`, and the docs sentence is in. The missing-`.git` refusal and its message now follow VS Code at `9f04a0193e28`.

@@ -152,8 +152,8 @@ export interface Worktrees {
    */
   fetchBranch?(repository: string, base: string): Promise<'fetched' | 'local'>;
 
-  /** Make one. Answers the path it made, which is where the session runs. */
-  create(worktree: Worktree): Promise<void>;
+  /** Make one. Answers where the session runs, and whether Git LFS files are pointers. */
+  create(worktree: Worktree): Promise<{ gitLfsPointerFiles?: boolean } | void>;
 
   /**
    * Whether anything in it is uncommitted.

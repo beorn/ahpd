@@ -1,6 +1,6 @@
 ---
 title: The host takes frames and gives credit
-status: todo
+status: done
 depends: [task-01-subscribe-accepts-flow-control.md]
 layer: "sdk"
 refs:
@@ -32,4 +32,6 @@ A client's `channel/frame` pieces on a windowed channel are joined within `hostR
 - `pnpm --filter @ahpd/sdk test`, green.
 
 ## Resume
+
+The receiving side is in `packages/sdk/src/host/windowed.ts`. `takeFrame` joins the pieces at the last one, and resets a client past the host's receive window. `creditTaken` answers the bytes taken. `channel/frame` and `channel/credit` are routed in `packages/sdk/src/host.ts`, and the joined message is answered as if it had come whole. Tests in `packages/sdk/test/windowed.test.ts` cover the join, the credit and the reset.
 

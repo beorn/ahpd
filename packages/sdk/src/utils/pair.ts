@@ -19,7 +19,7 @@
  */
 
 import { METHOD_NOT_FOUND, RpcError, createPeer, receive } from '../rpc.js';
-import type { Handler, Peer, Wire } from '../types/rpc.js';
+import type { Defer, Handler, Peer, Request, Wire } from '../types/rpc.js';
 import type { PluginPeer } from '../types/plugin.js';
 
 /**
@@ -32,7 +32,7 @@ import type { PluginPeer } from '../types/plugin.js';
  */
 export interface Served {
   /** One request from the plugin, as the host serves it. */
-  handle: Handler;
+  handle(request: Request, defer?: Defer): Promise<unknown>;
   /** Let the connection go, as the transport does when a socket drops. */
   close(): void;
 }
@@ -118,11 +118,11 @@ export function createPair(closed?: () => void): Pair {
    * plugin. It is here so a pair wired the other way round is refused rather
    * than answered with nothing.
    */
-  const handle: Handler = (request, peer) => {
+  const handle: Handler = (request, _peer, defer) => {
     if (connected === undefined) {
       throw new RpcError(METHOD_NOT_FOUND, `This connection is not served yet, so ${request.method} is not answered`);
     }
-    return connected.handle(request, peer);
+    return connected.handle(request, defer);
   };
 
   const hostWire: Wire = {

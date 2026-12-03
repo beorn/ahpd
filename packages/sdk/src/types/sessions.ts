@@ -95,6 +95,12 @@ export interface StoredWorktree {
   base: string;
   branch?: string;
   commit?: string;
+  /**
+   * The tree was checked out with the LFS filters off, so its Git LFS files
+   * are pointer files rather than their contents. True only where the cut had
+   * to fall back because git-lfs was missing.
+   */
+  gitLfsPointerFiles?: boolean;
 }
 
 /**

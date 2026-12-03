@@ -7,8 +7,11 @@ import { bag, str } from '../utils/values.js';
 import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
+import { acceptFlowControl, createWindow, deliver, hold, release } from './windowed.js';
+import type { FlowControl, Window } from './windowed.js';
 import { BANG } from './common.js';
 import type { Bag } from '../types/common.js';
+import type { Defer } from '../types/rpc.js';
 import type { ConnectionContext, HostContext } from './context.js';
 import type { Held } from './state.js';
 
@@ -23,7 +26,7 @@ import type { Held } from './state.js';
 export interface Handshake {
   initialize: (params: Record<string, unknown>) => Promise<unknown>;
   ping: () => Promise<unknown>;
-  reconnect: (params: Record<string, unknown>) => Promise<unknown>;
+  reconnect: (params: Record<string, unknown>, defer?: Defer) => Promise<unknown>;
   authenticate: (params: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -714,7 +717,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
      * the buffer. Replay is cheap and exact; a snapshot is neither, and
      * is what an hour-long disconnection gets.
      */
-    reconnect: async (params) => {
+    reconnect: async (params, defer) => {
       const clientId = typeof params.clientId === 'string' ? params.clientId : connection.clientId;
       /*
        * A client this host has never met, refused - and refused with this
@@ -840,6 +843,46 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         }
       }
       /*
+       * The windowed subscriptions a reconnect asks to keep, accepted where the
+       * channel was resumed. Each is answered with its accepted limits and a
+       * snapshot recovery: the client replaces its state with a fresh
+       * `channel/snapshot` sent through its window.
+       */
+      const windowed: { meant: string; channel: string; flow: FlowControl; window: Window }[] = [];
+      const windowedMeans = new Set<string>();
+      const offered = (params.windows as { items?: unknown } | undefined)?.items;
+      if (Array.isArray(offered)) {
+        for (const item of offered) {
+          if (typeof item !== 'object' || item === null) continue;
+          const one = item as Record<string, unknown>;
+          const channel = String(one.channel ?? '');
+          const meant = meantBy(channel);
+          if (!resumed.has(meant)) continue;
+          const flow = acceptFlowControl(meant, one);
+          if (flow === undefined) continue;
+          const window = createWindow(meant, flow, connection.peer);
+          hold(window);
+          conn.windows.set(meant, window);
+          windowedMeans.add(meant);
+          windowed.push({ meant, channel: resumed.get(meant) as string, flow, window });
+        }
+      }
+      /*
+       * Each windowed subscription's snapshot is queued, held, before the
+       * connection joins the watch list, so an action said while a later
+       * channel is read cannot overtake it. The windows are released once the
+       * reconnect's result is written, as `subscribe` releases its window.
+       */
+      for (const one of windowed) {
+        const snapshot = await snapshotOf(one.meant, connection);
+        if (snapshot === undefined) continue;
+        projectSnapshot(connection, one.channel, snapshot);
+        ctx.clearBaselineDebt(clientId, one.meant);
+        deliver(one.window, 'channel/snapshot', { channel: one.meant, snapshot });
+      }
+      if (defer === undefined) for (const one of windowed) release(one.window);
+      else defer(() => { for (const one of windowed) release(one.window); });
+      /*
        * Every channel it came back for joins at once, once each is read, so
        * no action reaches it both live and in the replay below, as the
        * reference host activates a reconnect's subscriptions together once
@@ -880,22 +923,33 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           type: 'replay',
           // Each under the held name, the automations catalogue among them.
           actions: replayable.flatMap((held) => {
-            if (held.serverSeq <= since || !resumed.has(held.channel)) return [];
+            if (held.serverSeq <= since || !resumed.has(held.channel) || windowedMeans.has(held.channel)) return [];
             const envelope = projectActionForClient(connection, held);
             return envelope === undefined ? [] : [envelope];
           }),
           missing,
+          ...(windowed.length > 0
+            ? { windows: { items: windowed.map((one) => ({ channel: one.channel, flowControl: one.flow, recovery: 'snapshot' })) } }
+            : {}),
         };
       }
       log(`${clientId} came back at ${since}, ${owes ? 'owed a baseline' : `behind ${oldest}`} - snapshotting`);
       const snapshots = [];
       for (const channel of resumed.values()) {
+        // A windowed subscription's snapshot already went out, held, above.
+        if (windowedMeans.has(meantBy(channel))) continue;
         const snapshot = await snapshotOf(meantBy(channel), connection);
         if (snapshot === undefined) continue;
         ctx.clearBaselineDebt(clientId, projectSnapshot(connection, channel, snapshot));
         snapshots.push(snapshot);
       }
-      return { type: 'snapshot', snapshots };
+      return {
+        type: 'snapshot',
+        snapshots,
+        ...(windowed.length > 0
+          ? { windows: { items: windowed.map((one) => ({ channel: one.channel, flowControl: one.flow, recovery: 'snapshot' })) } }
+          : {}),
+      };
     },
     /**
      * A token for something this host advertised.

@@ -1,6 +1,6 @@
 ---
 title: A missing git-lfs leaves pointer files
-status: todo
+status: done
 depends: []
 layer: "sdk repo, sdk host"
 refs:
@@ -46,3 +46,5 @@ The session starts with pointer files, its chat shows VS Code's notice, and the 
 - Run the sdk suite through the test queue, and `check-windows` on the PR. Both pass.
 
 ## Resume
+
+Done: `create` retries a git-lfs failure and answers `{ gitLfsPointerFiles: true }`. The flag reaches `sendTurn`, which says the notice, and `turnInstructions`, which tells the agent next turn. Tests in `worktree-git-lfs.test.ts`. The git-lfs match, notice text, index refresh and retry now follow VS Code at `9f04a0193e28`.

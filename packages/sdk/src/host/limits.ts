@@ -27,6 +27,12 @@ export const CLIENT_QUEUE_BYTES = 16 * 1024 * 1024;
 /** What the replay buffer may hold, 32 MiB. */
 export const REPLAY_BYTES = 32 * 1024 * 1024;
 
+/** The most credit a state channel's window offers, 1 MiB, VS Code's state channel window. */
+export const WINDOW_BYTES = 1024 * 1024;
+
+/** The most one frame of a state channel may carry, 16 MiB, VS Code's state channel frame. */
+export const FRAME_BYTES = 16 * 1024 * 1024;
+
 /**
  * The least limit either key may be pushed to, 1 MiB.
  *

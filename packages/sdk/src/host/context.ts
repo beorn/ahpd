@@ -135,6 +135,13 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    */
   relays: Map<Connection, Map<string, { name: string; folder?: string; environment?: string; tail: string[] }>>;
   /**
+   * The window of each windowed subscription a live connection holds, by the
+   * connection and then by the host's own channel: what `ConnectionContext.windows`
+   * holds, reached from the broadcast path that reads connections rather than
+   * their contexts.
+   */
+  windows: Map<Connection, Map<string, import('./windowed.js').Window>>;
+  /**
    * The disk usage scans: those in flight by connection and request id, the
    * two slots every connection shares, and the measures kept by session and
    * worktree with the one ask at a time of each worktree.
@@ -720,6 +727,12 @@ export interface ConnectionContext {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2163-L2199
    */
   subscriptions: Map<string, object>;
+  /**
+   * The window of each channel this connection subscribed to with an accepted
+   * `flowControl`, by the host's own channel: the scheduler and the
+   * reassembly, dropped at unsubscribe and at close.
+   */
+  windows: Map<string, import('./windowed.js').Window>;
   /**
    * The dev containers this connection opened, by the client's own name.
    *

@@ -20,6 +20,7 @@ import { mayUseAgent, ownershipOf } from '../agents/usable.js';
 import { multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { freshTurnIds, readCreateSessionImportMeta, takeImport } from './sessionimport.js';
 import { chatIdFor, named, ROOT, schemeOf, spaceOf } from './channels.js';
+import { acceptFlowControl, createWindow, deliver, hold as holdWindow, release } from './windowed.js';
 import { getAgentHostChatId } from '../vscode/chatid.js';
 import { chatUriFormatOf, isShapedChatUri } from '../vscode/chatminting.js';
 import { preambleOf, withPreamble } from './preamble.js';
@@ -32,6 +33,7 @@ import { readSkillArgumentHint } from '../vscode/skillcustomizationmeta.js';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import type { ChatOrigin, ChatSummary, SubscribeView } from '@microsoft/agent-host-protocol';
 import type { Bag } from '../types/common.js';
+import type { Defer } from '../types/rpc.js';
 import type { Agent } from '../types/agent.js';
 import type { Session } from '../types/session.js';
 import type { Claimed, Held, LiveSubagent } from './state.js';
@@ -58,7 +60,7 @@ const walked = new WeakSet<Agent>();
  * exists.
  */
 export interface SessionMethods {
-  subscribe: (params: Record<string, unknown>) => Promise<unknown>;
+  subscribe: (params: Record<string, unknown>, defer?: Defer) => Promise<unknown>;
   fetchTurns: (params: Record<string, unknown>) => Promise<unknown>;
   completions: (params: Record<string, unknown>) => Promise<unknown>;
   listSessions: (params: Record<string, unknown>) => Promise<unknown>;
@@ -754,7 +756,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
      * one and answers it `-32001` naming a channel it is actively serving,
      * which reads like a session that does not exist.
      */
-    subscribe: async (params) => {
+    subscribe: async (params, defer) => {
       const channel = String(params.channel ?? '');
       /*
        * Text still in the window goes out before the snapshot is read.
@@ -796,6 +798,12 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2130-L2199
        */
       const placed = schemeOf(channel) !== 'ahp-otlp' && schemeOf(channel) !== 'ahp-resource-watch';
+      /*
+       * The accepted flow control, for a non-root placed channel that offered
+       * one. Read before the snapshot: a bad offer is refused before anything
+       * is read for the channel, and the answer's shape is decided by it.
+       */
+      const flow = placed ? acceptFlowControl(meant, params) : undefined;
       const watched = connection.activeSubscriptions.has(meant);
       const place = (watched ? conn.subscriptions.get(meant) : undefined) ?? {};
       if (placed) conn.subscriptions.set(meant, place);
@@ -812,6 +820,45 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       }
       if (!kept()) throw overtaken();
       if (placed) conn.subscriptions.set(meant, {});
+      /*
+       * A windowed channel is answered with the accepted limits rather than a
+       * snapshot, and its snapshot is sent on the channel, in pieces where the
+       * credit asks for them. The window takes the place for the life of the
+       * subscription, and everything sent for the channel goes through it.
+       */
+      if (flow !== undefined) {
+        const window = createWindow(meant, flow, connection.peer);
+        holdWindow(window);
+        conn.windows.set(meant, window);
+        connection.activeSubscriptions.add(meant);
+        ctx.clearBaselineDebt(connection.clientId, meant);
+        openedBy(meant, connection.clientId, ownerFor(connection));
+        ctx.touch(meant);
+        ctx.reconcile();
+        if (snapshot !== undefined) {
+          projectSnapshot(connection, channel, snapshot);
+          deliver(window, 'channel/snapshot', { channel: meant, snapshot });
+          // What was dispatched while the snapshot was taken goes after it,
+          // through the window like every other message on the channel.
+          const at = typeof snapshot.fromSeq === 'number' ? snapshot.fromSeq : 0;
+          for (const held of replayable) {
+            if (held.channel === meant && held.serverSeq > at) {
+              const envelope = projectActionForClient(connection, held);
+              if (envelope !== undefined) deliver(window, 'action', envelope);
+            }
+          }
+        }
+        /*
+         * The result answers before any data message for the subscription, so
+         * the window is released only once the result has been written. Where
+         * the handler is called without the wire's hook - a test reading the
+         * result directly - there is no result write to wait for, and the
+         * snapshot goes out now.
+         */
+        if (defer === undefined) release(window);
+        else defer(() => release(window));
+        return { flowControl: flow };
+      }
       // A stateless channel is watched from here on and answered with no
       // snapshot, and nothing of it is held to replay.
       if (snapshot === undefined) {

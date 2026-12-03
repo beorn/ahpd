@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { cpSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
+import { chmodSync, cpSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1921,5 +1921,68 @@ describe('the git directory a machine for an isolated session is handed', () => 
     expect(asked[0]?.folder).toBeDefined();
     expect(asked[0]?.gitDir).toBeUndefined();
     expect(lines.filter((line) => line.includes(join(root, 'elsewhere', '.git')))).toHaveLength(1);
+  });
+});
+
+describe('a kept commit', () => {
+  /** A repository with one commit and a person's identity, the `commit` port run against. */
+  const repo = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-commit-'));
+    made.push(dir);
+    const run = (...args: string[]): void => { gitSync(['-C', dir, ...args]); };
+    run('init', '-q', '-b', 'main');
+    run('config', 'user.email', 'test@example.com');
+    run('config', 'user.name', 'Test');
+    writeFileSync(join(dir, 'tracked.txt'), 'tracked\n');
+    run('add', '-A');
+    run('commit', '-q', '-m', 'first');
+    return dir;
+  };
+
+  it('commits with the person\'s identity where one is configured', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'saved.txt'), 'kept\n');
+    await gitWorktrees().commit!(dir, 'kept work');
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%s']).trim()).toBe('kept work');
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%an <%ae>']).trim()).toBe('Test <test@example.com>');
+  });
+
+  it('commits as ahpd <ahpd@localhost> where git has no identity', async () => {
+    const dir = repo();
+    const run = (...args: string[]): void => { gitSync(['-C', dir, ...args]); };
+    run('config', '--unset', 'user.email');
+    run('config', '--unset', 'user.name');
+    // Git would otherwise make one up from the machine's name.
+    run('config', 'user.useConfigOnly', 'true');
+    writeFileSync(join(dir, 'saved.txt'), 'kept\n');
+    // No identity from the global or system config either, so the first run
+    // fails and the second commits as the host.
+    const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
+    process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    try {
+      await gitWorktrees().commit!(dir, 'kept work');
+    }
+    finally {
+      if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved.global;
+      if (saved.system === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+      else process.env.GIT_CONFIG_NOSYSTEM = saved.system;
+    }
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%an <%ae>']).trim()).toBe('ahpd <ahpd@localhost>');
+  });
+
+  it('commits a repository with signing on and a failing pre-commit hook, running neither', async () => {
+    const dir = repo();
+    const run = (...args: string[]): void => { gitSync(['-C', dir, ...args]); };
+    run('config', 'commit.gpgsign', 'true');
+    // A hook that would stop the commit, and mark that it ran.
+    const hook = join(dir, '.git', 'hooks', 'pre-commit');
+    writeFileSync(hook, '#!/bin/sh\necho ran > ran-by-hook\nexit 1\n');
+    chmodSync(hook, 0o755);
+    writeFileSync(join(dir, 'saved.txt'), 'kept\n');
+    await gitWorktrees().commit!(dir, 'kept work');
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%s']).trim()).toBe('kept work');
+    expect(existsSync(join(dir, 'ran-by-hook'))).toBe(false);
   });
 });

@@ -50,7 +50,7 @@ interface Bound {
  */
 const take = (held: Connected | Raw, peer: Peer, text: string): void => {
   if ('raw' in held) held.raw(text);
-  else receive(text, peer, (request) => held.handle(request));
+  else receive(text, peer, (request, _peer, defer) => held.handle(request, defer));
 };
 
 /** What the host said becomes of a silent client: a raw connection says nothing, and is closed. */

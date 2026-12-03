@@ -71,6 +71,15 @@ export interface Bounding {
 export interface Peer {
   /** Send a complete JSON-RPC message. Dropped if the connection has closed. */
   send(message: Record<string, unknown>): void;
+  /**
+   * Send a complete JSON-RPC message without the queue bound.
+   *
+   * A windowed channel's messages are held to their credit rather than to the
+   * queue, so they are written to the wire without the `behind` check and
+   * without counting against it. Absent on a peer built by a caller that has
+   * no such distinction, which then sends everything through `send`.
+   */
+  unbounded?(message: Record<string, unknown>): void;
   /** Send a server-to-client notification, which carries no id and gets no reply. */
   notify(method: string, params: unknown): void;
   /**
@@ -124,10 +133,24 @@ export interface Peer {
 }
 
 /**
+ * Registers work that runs once the request's response frame has been written.
+ *
+ * The one thing a handler cannot do on its own: it answers a request by
+ * returning, and the frame carrying that answer is written by `receive` after
+ * the return. A handler that has to send nothing until the answer is out -
+ * a windowed subscribe, whose snapshot must follow its result - hands that
+ * work here instead.
+ */
+export type Defer = (after: () => void) => void;
+
+/**
  * Answers one request.
  *
  * The resolved value becomes the JSON-RPC `result`. Throwing an `RpcError`
  * produces that error's code; any other throw becomes an internal error.
  * Returning nothing for a notification is correct - notifications get no reply.
+ *
+ * `defer` is the hook above: work a handler registers through it runs after
+ * the response frame is written, and never before.
  */
-export type Handler = (request: Request, peer: Peer) => Promise<unknown> | unknown;
+export type Handler = (request: Request, peer: Peer, defer: Defer) => Promise<unknown> | unknown;

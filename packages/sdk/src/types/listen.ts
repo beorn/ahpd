@@ -2,14 +2,14 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Readable, Writable } from 'node:stream';
-import type { Peer, Request } from './rpc.js';
+import type { Peer, Request, Defer } from './rpc.js';
 import type { Principal } from './users.js';
 import type { LogLevel } from '../log.js';
 
 /** One accepted client, for as long as its connection lasts. */
 export interface Connected {
-  /** Answer one request from this client. */
-  handle(request: Request): Promise<unknown>;
+  /** Answer one request from this client, with the hook for work after its response is written. */
+  handle(request: Request, defer?: Defer): Promise<unknown>;
   /** Release what the connection held. Called once, when it drops. */
   close(): void;
   /** What becomes of this client when it stays silent after a ping. Left out, it is closed. */

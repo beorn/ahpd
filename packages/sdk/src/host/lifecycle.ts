@@ -368,6 +368,16 @@ export const symlinkFolders = (config: Record<string, unknown>): string[] => {
 export const ARCHIVE_COMMIT_MESSAGE = 'Saving uncommitted changes before archiving session';
 
 /**
+ * The notice a tree with pointer files puts in the chat that started it, as a
+ * `systemNotification` part, in VS Code's words and under its `_meta` kind.
+ */
+const gitLfsNotice = (): Bag => ({
+  kind: 'systemNotification',
+  content: "Git LFS isn't installed or can't be found on the PATH, so files stored with Git LFS are pointer files in this worktree. Changes to those files can't be committed. Install Git LFS, then run `git lfs pull` in the worktree to get their contents.",
+  _meta: { kind: 'worktreeGitLfsUnavailable', severity: 'warning' },
+});
+
+/**
  * A session's scratch folder, `<home>/.copilot/chats/<session id>`, as VS Code
  * names a workspace-less session's, or nothing for a session id that names no
  * folder of its own under the chats folder, so what is made, made again or
@@ -416,6 +426,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
   } = ctx;
 
   const respawning = new Map<string, Held>();
+
+  /** Sessions whose tree was cut with pointer files, owed one notice part in the chat that started it. */
+  const lfsNotices = new Set<string>();
 
   // What a turn naming a model its agent does not offer does, from the host's
   // own option: read here because this is where a turn is sent.
@@ -1884,7 +1897,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         log.warn(`could not fetch ${base} before cutting ${path}: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
-    await port.create({
+    const made = await port.create({
       repository,
       base,
       ...(branch !== undefined ? { branch } : {}),
@@ -1897,12 +1910,15 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // changes the name, and guessing it wrong at removal time either deletes
     // nothing or names somebody else's. The commit it was cut from is
     // remembered for the same reason: the tree moves on, and what it started
-    // from is only knowable while it is still that.
+    // from is only knowable while it is still that. A tree checked out with
+    // the LFS filters off carries the flag, so the host can say its LFS files
+    // are pointer files.
     const commit = await port.commitOf?.(path);
     return {
       repository, path, base,
       ...(branch !== undefined ? { branch } : {}),
       ...(commit !== undefined ? { commit } : {}),
+      ...(made?.gitLfsPointerFiles === true ? { gitLfsPointerFiles: true } : {}),
     };
   };
 
@@ -1923,6 +1939,12 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const port = options.worktrees;
     if (!port || config.isolation !== 'worktree' || where === undefined) return where;
     const made = await cutTree(port, idOf(uri), config, where, before);
+    if (made.gitLfsPointerFiles === true) {
+      // Said in the chat that started it, and told to the agent on its next
+      // turn, once each.
+      lfsNotices.add(uri);
+      ctx.noteGitLfsPointerFiles(uri);
+    }
     worktrees.set(uri, made);
     kept.setWorktree?.(idOf(uri), made);
     log(`made ${made.path} on ${made.branch ?? made.base} for ${uri}`);
@@ -2306,6 +2328,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     queuedAdmission?: { allow(): Promise<boolean>; failed(errorType: string, why: string): void },
   ): Promise<void> | undefined => {
     const since = Date.now();
+    /*
+     * The tree a relaunch just made is behind this turn, so the notice it owes
+     * is said now, once, on the turn that started it. The turn is already
+     * active, so the part joins its response parts before the send.
+     */
+    if (lfsNotices.delete(session.uri)) {
+      dispatch(session.chatUri, { type: 'chat/responsePart', turnId, part: gitLfsNotice() });
+    }
     const ended = (errorType: string, error: unknown): void => {
       // A turn its backend was never sent ends here, and what was held against it with it.
       forgetSender(turnId);

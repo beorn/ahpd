@@ -1,6 +1,6 @@
 ---
 title: The docs say windowed delivery is served
-status: todo
+status: done
 depends: [task-02-a-large-message-goes-in-frames.md, task-03-the-host-takes-frames-and-gives-credit.md]
 layer: "docs"
 refs:
@@ -28,4 +28,6 @@ refs:
 - Every link in the changed files resolves.
 
 ## Resume
+
+`docs/sdk/AHP.md` now says windowed delivery is served on the non-root state channels, with a 1 MiB window and 16 MiB frames. `UPSTREAM.md` says the same beside the still-unserved TCP channel.
 

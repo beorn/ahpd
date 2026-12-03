@@ -1,4 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { gitWorktrees } from '../src/repo/worktrees.js';
+import { gitSync } from '../../../tools/git.ts';
 import { createWorktreeRemovalQueue, memoryWorktreeRemovals } from '../src/host/worktreeremovals.js';
 import type { RemovalOutcome, WorktreeRemoval } from '../src/host/worktreeremovals.js';
 
@@ -90,5 +96,95 @@ describe('the worktree removal queue', () => {
     expect(warned).toHaveLength(1);
     expect(warned[0]).toContain('(attempt 5)');
     made.stop();
+  });
+});
+
+/*
+ * The git port's `remove`, which a forced removal runs with a preserve step
+ * first, so work nobody committed is not lost.
+ */
+
+let removed: string[] = [];
+
+afterEach(async () => {
+  for (const dir of removed.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+/** A repository with one commit and a linked worktree on its own branch. */
+const linkedTree = (): { root: string; repo: string; tree: string } => {
+  const root = mkdtempSync(join(tmpdir(), 'ahpd-remove-'));
+  removed.push(root);
+  const repo = join(root, 'project');
+  mkdirSync(repo);
+  const run = (...args: string[]): void => { gitSync(['-C', repo, ...args]); };
+  run('init', '-q', '-b', 'main');
+  run('config', 'user.email', 'test@example.com');
+  run('config', 'user.name', 'Test');
+  writeFileSync(join(repo, 'tracked.txt'), 'tracked\n');
+  run('add', '-A');
+  run('commit', '-q', '-m', 'first');
+  const tree = join(root, 'tree');
+  gitSync(['-C', repo, 'worktree', 'add', '-q', '-b', 'agents/tree', tree, 'main']);
+  return { root, repo, tree };
+};
+
+/** Every preserved ref, as git names it. */
+const preservedRefs = (repo: string): string[] =>
+  gitSync(['-C', repo, 'for-each-ref', '--format=%(refname)', 'refs/vscode-preserved-worktrees/'])
+    .split('\n').filter((line) => line !== '');
+
+describe('a forced removal keeps the work', () => {
+  it('leaves one ref whose tree holds the dirty file, and moves no branch', async () => {
+    const { repo, tree } = linkedTree();
+    const head = gitSync(['-C', tree, 'rev-parse', 'HEAD']).trim();
+    writeFileSync(join(tree, 'unsaved.txt'), 'kept\n');
+    await gitWorktrees().remove(repo, tree, undefined, [], true);
+    expect(existsSync(tree)).toBe(false);
+    const refs = preservedRefs(repo);
+    expect(refs).toHaveLength(1);
+    expect(gitSync(['-C', repo, 'show', `${refs[0]}:unsaved.txt`])).toBe('kept\n');
+    // The preserve is a commit-tree to a hidden ref, so the session's branch
+    // is where it was: the work is kept beside it, not moved onto it.
+    expect(gitSync(['-C', repo, 'rev-parse', 'agents/tree']).trim()).toBe(head);
+  });
+
+  it('leaves no ref for a clean tree', async () => {
+    const { repo, tree } = linkedTree();
+    await gitWorktrees().remove(repo, tree, undefined, [], true);
+    expect(existsSync(tree)).toBe(false);
+    expect(preservedRefs(repo)).toEqual([]);
+  });
+
+  it('keeps a dirty tree where git has no identity', async () => {
+    const { repo, tree } = linkedTree();
+    const run = (...args: string[]): void => { gitSync(['-C', tree, ...args]); };
+    run('config', '--unset', 'user.email');
+    run('config', '--unset', 'user.name');
+    run('config', 'user.useConfigOnly', 'true');
+    writeFileSync(join(tree, 'unsaved.txt'), 'kept\n');
+    const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
+    process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    try {
+      await gitWorktrees().remove(repo, tree, undefined, [], true);
+    }
+    finally {
+      if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved.global;
+      if (saved.system === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+      else process.env.GIT_CONFIG_NOSYSTEM = saved.system;
+    }
+    const refs = preservedRefs(repo);
+    expect(refs).toHaveLength(1);
+    expect(gitSync(['-C', repo, 'log', '-1', '--format=%an <%ae>', refs[0]!]).trim()).toBe('ahpd <ahpd@localhost>');
+  });
+
+  it('refuses a forced removal whose .git file is gone, and leaves the tree', async () => {
+    const { repo, tree } = linkedTree();
+    writeFileSync(join(tree, 'unsaved.txt'), 'kept\n');
+    rmSync(join(tree, '.git'));
+    await expect(gitWorktrees().remove(repo, tree, undefined, [], true))
+      .rejects.toThrow(`Cannot preserve registered worktree '${tree}': its .git file is missing`);
+    expect(existsSync(tree)).toBe(true);
   });
 });

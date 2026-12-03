@@ -36,7 +36,7 @@ import type { Policies } from './policies.js';
 import type { PayOrder } from '../usage/charge.js';
 import type { RecordStore } from './records.js';
 import type { Vault } from './vault.js';
-import type { Peer, Request } from './rpc.js';
+import type { Peer, Request, Defer } from './rpc.js';
 import type { ManagedSettingsPermissions } from './permissions.js';
 import type { SessionSandboxPolicy } from './sandbox.js';
 import type { Opened, Silent } from './listen.js';
@@ -2427,8 +2427,8 @@ export interface Host {
    * none, and the row says nothing about where it came from.
    */
   accept(peer: Peer, principal?: Principal, root?: boolean, opened?: Opened): {
-    /** Answer one request from this client. */
-    handle(request: Request): Promise<unknown>;
+    /** Answer one request from this client, with the hook for work after its response is written. */
+    handle(request: Request, defer?: Defer): Promise<unknown>;
     /** Drop this client's subscriptions and state. */
     close(): void;
     /** What becomes of this client when it stays silent after a ping, by `silentClients`. */

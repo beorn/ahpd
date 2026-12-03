@@ -3,6 +3,7 @@
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { cp, lstat, mkdir, mkdtemp, readdir, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import type { LogLevel } from '../log.js';
 import type { Worktree, Worktrees } from '../types/worktrees.js';
 import { runGit } from './hardened.js';
@@ -35,6 +36,36 @@ const linksIn = async (path: string, said: string, linked: readonly string[]): P
 const linkType = process.platform === 'win32' ? 'junction' : 'dir';
 
 /**
+ * The identity a kept commit falls back to when the person's own is not there:
+ * this host, fixed rather than read from a config that may not exist.
+ */
+const HOST_IDENTITY = {
+  GIT_AUTHOR_NAME: 'ahpd', GIT_AUTHOR_EMAIL: 'ahpd@localhost',
+  GIT_COMMITTER_NAME: 'ahpd', GIT_COMMITTER_EMAIL: 'ahpd@localhost',
+} as const;
+
+/**
+ * The locale `git worktree add` runs in, so a failure's stderr is git's own
+ * English rather than the person's locale, which a matcher then reads.
+ */
+const C_LOCALE = { LANG: 'C', LC_ALL: 'C' } as const;
+
+/**
+ * The three `-c` settings that turn the Git LFS filter off, so a checkout or
+ * an index refresh runs without the missing `git-lfs` command: an empty
+ * `process` and `smudge`, and `required=false` so git skips a filter it still
+ * cannot run rather than failing.
+ */
+const GIT_LFS_DISABLED_CONFIG = ['-c', 'filter.lfs.process=', '-c', 'filter.lfs.smudge=', '-c', 'filter.lfs.required=false'] as const;
+
+/** Another git process holds `index.lock` only briefly, so an index refresh retries a few times. */
+const INDEX_REFRESH_MAX_ATTEMPTS = 5;
+const INDEX_REFRESH_RETRY_DELAY_MS = 200;
+
+/** A `git` failure: git's own words, with its exit code where it exited with one. */
+type GitFailure = Error & { code?: number };
+
+/**
  * Run git, and answer what it said. Rejects with git's own words.
  *
  * `stdin` is written to the child and closed, for the commands that take
@@ -44,17 +75,142 @@ const linkType = process.platform === 'win32' ? 'junction' : 'dir';
  * an `input` option, which the asynchronous form of `execFile` does not honour
  * - git would sit on an open pipe and never answer.
  */
-const git = (dir: string, args: string[], ms = 60_000, stdin?: string): Promise<string> =>
+const git = (dir: string, args: string[], ms = 60_000, stdin?: string, env?: NodeJS.ProcessEnv): Promise<string> =>
   new Promise((resolve, reject) => {
-    const child = runGit(dir, args, { timeout: ms, maxBuffer: 8 << 20, windowsHide: true }, (error, out, bad) => {
+    const child = runGit(dir, args, {
+      timeout: ms,
+      maxBuffer: 8 << 20,
+      windowsHide: true,
+      ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+    }, (error, out, bad) => {
       if (!error) return resolve(out);
       // git's own message, not node's: "fatal: a branch named x already
       // exists" is something a person can act on and `Command failed` is not.
+      // The whole stderr, so a caller that matches a known failure reads every
+      // line of it rather than a first line only. The exit code rides along,
+      // so an index refresh can read exit 1 as "needs update" rather than a
+      // failure.
       const said = bad.trim() || error.message;
-      reject(new Error(said));
+      const failure = new Error(said) as GitFailure;
+      if (typeof error.code === 'number') failure.code = error.code;
+      reject(failure);
     });
     if (stdin !== undefined) child.stdin?.end(stdin);
   });
+
+/**
+ * Whether one stderr line reports that `git-lfs` is required but can't be run,
+ * as bash, dash (`: not found`) or Windows report a missing filter command, or
+ * as the hooks Git LFS installs report themselves.
+ */
+const isGitLfsMissing = (line: string): boolean =>
+  /\bgit-lfs\b/i.test(line) && /(command not found|: not found|not recognized|no such file|was not found)/i.test(line);
+
+/** Whether git's stderr says git-lfs is missing, read on each line rather than the whole at once. */
+const isGitLfsMissingError = (stderr: string): boolean =>
+  stderr.split(/[\r\n]+/).some(isGitLfsMissing);
+
+/**
+ * The plain message for a known `git worktree add` failure, or nothing for one
+ * the host does not know, in VS Code's words. The known failures are a path
+ * too long, a missing git-lfs, and a lock file left in the way; anything else
+ * is thrown as git's own stderr.
+ */
+export const worktreeAddFailure = (stderr: string): string | undefined => {
+  // "File name too long" on macOS and Linux, "Filename too long" in Git for Windows.
+  if (/\bfile ?name too long\b/i.test(stderr)) {
+    return process.platform === 'win32'
+      ? 'A file path in the worktree is too long for Windows. If the full path is longer than 260 characters, run `git config --global core.longpaths true` to allow long paths in Git. If a file or folder name is longer than 255 characters, shorten it in the repository.'
+      : 'A file path in the worktree is too long for the file system.';
+  }
+  if (isGitLfsMissingError(stderr)) return "The repository uses Git LFS, but Git LFS isn't installed or can't be found on the PATH.";
+  const lockFile = /Unable to create '(?<lockFile>[^']+\.lock)': File exists/.exec(stderr)?.groups?.lockFile;
+  if (lockFile !== undefined) return `Another Git process is using the repository. If no Git process is running, delete the lock file '${lockFile}'.`;
+  return undefined;
+};
+
+/**
+ * Refresh a tree's index, so `git status` reads the pointer files the LFS
+ * retry left rather than a stale stat. Git rehashes files changed in the same
+ * second the index was written ("racily clean") through the filter, so the
+ * refresh waits until the next whole second first, and runs with the LFS
+ * filter off so the missing `git-lfs` is not run again. Exit code 1 ("needs
+ * update") is done, a held `index.lock` is retried five times, 200 ms apart,
+ * and an ordinary `git status` must then read the tree.
+ */
+const refreshIndex = async (path: string): Promise<void> => {
+  await new Promise((resolve) => { setTimeout(resolve, 1000 - (Date.now() % 1000)); });
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await git(path, [...GIT_LFS_DISABLED_CONFIG, 'update-index', '--refresh'], 60_000, undefined, C_LOCALE);
+      break;
+    }
+    catch (error) {
+      if ((error as GitFailure).code === 1) break;
+      if (attempt === INDEX_REFRESH_MAX_ATTEMPTS || !/\bindex\.lock\b/.test((error as Error).message)) throw error;
+      await new Promise((resolve) => { setTimeout(resolve, INDEX_REFRESH_RETRY_DELAY_MS); });
+    }
+  }
+  await git(path, ['status', '--porcelain', '--untracked-files=no'], 60_000, undefined, C_LOCALE);
+};
+
+/** Whether `path` is one of a repository's registered worktrees, as `git worktree list` names it. */
+const isRegisteredWorktree = async (repository: string, path: string): Promise<boolean> => {
+  const said = await git(repository, ['worktree', 'list', '--porcelain'], 10_000);
+  for (const block of said.split(/\n\s*\n/)) {
+    const listed = /^worktree (.+)$/m.exec(block)?.[1]?.trim();
+    if (listed !== undefined && listed !== '' && resolve(listed) === resolve(path)) return true;
+  }
+  return false;
+};
+
+/**
+ * Keep a forced removal's work in a hidden ref, before `git worktree remove
+ * --force` deletes the tree.
+ *
+ * The working tree is written as a tree object of this call's own, as
+ * `checkpoints.ts` writes one: `add -A` fills a temporary index, `write-tree`
+ * turns it into a tree object, and `commit-tree` makes a commit of that tree
+ * with the tree's `HEAD` as its parent. Nothing moves the branch or the
+ * index, and the commit lands under `refs/vscode-preserved-worktrees/`, which
+ * is nobody's branch. A clean tree - one whose tree equals `HEAD^{tree}` - is
+ * no commit at all. A failure here throws, so a forced removal never loses
+ * work silently.
+ */
+const preserveBeforeRemoval = async (
+  repository: string,
+  path: string,
+  log?: (line: string, level?: LogLevel) => void,
+): Promise<void> => {
+  // A tree that is gone, or that git no longer has registered, is not this
+  // step's to save: a removal already half done.
+  if (!await stat(path).then(() => true, () => false)) return;
+  if (!await isRegisteredWorktree(repository, path)) return;
+  // A registered worktree whose `.git` file is gone has work git cannot read,
+  // and a forced removal must not delete it silently.
+  if (!await lstat(join(path, '.git')).then((info) => info.isFile(), () => false)) {
+    throw new Error(`Cannot preserve registered worktree '${path}': its .git file is missing`);
+  }
+  const staging = await mkdtemp(join(tmpdir(), 'ahpd-preserve-'));
+  try {
+    const env = { GIT_INDEX_FILE: join(staging, 'index') };
+    await git(path, ['add', '-A'], 60_000, undefined, env);
+    const tree = (await git(path, ['write-tree'], 60_000, undefined, env)).trim();
+    const head = (await git(path, ['rev-parse', 'HEAD^{tree}'], 60_000).catch(() => '')).trim();
+    if (tree === '' || tree === head) return;
+    const message = `Preserving worktree before removal: ${path}`;
+    // The person's identity first, and this host's where the person has none,
+    // as a kept commit falls back.
+    const commit = (await git(path, ['commit-tree', tree, '-p', 'HEAD', '-m', message], 60_000, undefined, env)
+      .catch(() => git(path, ['commit-tree', tree, '-p', 'HEAD', '-m', message], 60_000, undefined, { ...env, ...HOST_IDENTITY }))).trim();
+    if (commit === '') throw new Error('commit-tree answered no commit');
+    const ref = `refs/vscode-preserved-worktrees/${randomUUID()}`;
+    await git(repository, ['update-ref', ref, commit], 60_000);
+    log?.(`preserved ${path} before its forced removal in ${ref}; recover it with: git branch recovered-worktree ${ref}`, 'warn');
+  } finally {
+    await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+  }
+};
 
 /**
  * Where a repository's worktrees live: `<repo>.worktrees`, beside it.
@@ -252,12 +408,44 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
        * continues `base` rather than starting something. Git refuses a second
        * worktree on a branch already checked out, and that refusal is right.
        */
-      await git(worktree.repository, worktree.branch === undefined
+      const add = (force: boolean): string[] => worktree.branch === undefined
         ? ['worktree', 'add', worktree.path, worktree.base]
         : [
           'worktree', 'add', worktree.track === true ? '--track' : '--no-track',
-          '-b', worktree.branch, worktree.path, worktree.base,
-        ]);
+          force ? '-B' : '-b', worktree.branch, worktree.path, worktree.base,
+        ];
+      let gitLfsPointerFiles = false;
+      try {
+        await git(worktree.repository, add(false), 60_000, undefined, C_LOCALE);
+      }
+      catch (error) {
+        const said = (error as Error).message;
+        if (!isGitLfsMissingError(said)) throw new Error(worktreeAddFailure(said) ?? said);
+        /*
+         * git-lfs is not there, so its files could not be checked out. When
+         * the tree itself is there, only the post-checkout hook failed and
+         * there is nothing to add again; otherwise the add runs once more with
+         * the LFS filters off, which leaves the pointer files in place, and
+         * with `-B` in place of `-b` because the first run may have left the
+         * branch.
+         */
+        if (!await stat(worktree.path).then(() => true, () => false)) {
+          try {
+            await git(worktree.repository, [...GIT_LFS_DISABLED_CONFIG, ...add(true)], 60_000, undefined, C_LOCALE);
+          }
+          catch (retry) {
+            const retried = (retry as Error).message;
+            // A retry that still fails on a missing git-lfs but left the tree
+            // behind goes on with the pointer files; anything else fails the
+            // start with the known failure's words.
+            if (!isGitLfsMissingError(retried) || !await stat(worktree.path).then(() => true, () => false)) {
+              throw new Error(worktreeAddFailure(retried) ?? retried);
+            }
+          }
+        }
+        await refreshIndex(worktree.path);
+        gitLfsPointerFiles = true;
+      }
       const sharing = worktree.symlink ?? [];
       if (sharing.length > 0) {
         /*
@@ -285,6 +473,7 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
         // missing optional file would be worse than one without it.
         await copy(worktree.repository, worktree.path, pattern).catch(() => undefined);
       }
+      return gitLfsPointerFiles ? { gitLfsPointerFiles: true } : undefined;
     },
 
     dirty: async (path, linked = []) => {
@@ -332,11 +521,19 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
         links.push({ entry, target: await readlink(join(path, entry)) });
       }
       for (const { entry } of links) await rm(join(path, entry));
-      // `--force` only for a removal a person confirmed: it takes the tree whatever it holds.
-      await git(repository, ['worktree', 'remove', ...(force ? ['--force'] : []), path]).catch(async (error: unknown) => {
+      try {
+        /*
+         * `--force` only for a removal a person confirmed: it takes the tree
+         * whatever it holds. The work nobody committed is kept first, under a
+         * hidden ref, so the forced removal does not lose it.
+         */
+        if (force) await preserveBeforeRemoval(repository, path, options.log);
+        await git(repository, ['worktree', 'remove', ...(force ? ['--force'] : []), path]);
+      }
+      catch (error) {
         for (const { entry, target } of links) await symlink(target, join(path, entry), linkType).catch(() => undefined);
         throw error;
-      });
+      }
       /*
        * The branch too, and only the one this host made.
        *
@@ -356,7 +553,16 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
       // A clean tree stages nothing, and is no commit at all.
       const staged = await git(path, ['diff', '--cached', '--name-only']);
       if (staged.trim() === '') return;
-      await git(path, ['commit', '--quiet', '-m', message]);
+      /*
+       * The commit that keeps work is this host's, not the person's, so it
+       * skips their signing and their hooks: a passphrase prompt or a failing
+       * `pre-commit` would stop the archive that the commit is in service of.
+       * A first run that fails - the ordinary case is no `user.email` - runs
+       * again as `ahpd <ahpd@localhost>`, and that second failure is the one
+       * the caller's `could not commit` line names.
+       */
+      await git(path, ['commit', '--quiet', '--no-gpg-sign', '--no-verify', '-m', message])
+        .catch(() => git(path, ['commit', '--quiet', '--no-gpg-sign', '--no-verify', '-m', message], 60_000, undefined, HOST_IDENTITY));
     },
 
     head: async (path) => {

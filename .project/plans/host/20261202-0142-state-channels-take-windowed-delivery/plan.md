@@ -1,7 +1,7 @@
 ---
 title: State channels take windowed delivery
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -67,6 +67,7 @@ client channel/frame -> [new] reassembly within hostReceive -> channel/credit ba
 | `reconnect` takes `flowControl` for each subscription, as `subscribe` does | (defaulted: AHP 1.1.0 puts the fields on both) | 01 |
 | The host's own receive limits are 1 MiB and 16 MiB too | (defaulted: VS Code's state channel limits) | 03 |
 | A windowed channel is held to its credit, not to `CLIENT_QUEUE_BYTES` | (defaulted: the credit is the bound the client chose) | 02 |
+| `reconnect` resumes a windowed channel with `recovery: 'snapshot'`, and reads no `lastAppliedServerSeq` | (defaulted: a fresh snapshot is always correct; replay recovery is later work) | 01 |
 
 ## Proposed architecture
 
@@ -79,10 +80,10 @@ client channel/frame -> [new] reassembly within hostReceive -> channel/credit ba
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - Subscribe accepts flow control](task-01-subscribe-accepts-flow-control.md) | todo | - |
-| [02 - A large message goes in frames](task-02-a-large-message-goes-in-frames.md) | todo | 01 |
-| [03 - The host takes frames and gives credit](task-03-the-host-takes-frames-and-gives-credit.md) | todo | 01 |
-| [04 - The docs say windowed delivery](task-04-the-docs-say-windowed-delivery.md) | todo | 02, 03 |
+| [01 - Subscribe accepts flow control](task-01-subscribe-accepts-flow-control.md) | done | - |
+| [02 - A large message goes in frames](task-02-a-large-message-goes-in-frames.md) | done | 01 |
+| [03 - The host takes frames and gives credit](task-03-the-host-takes-frames-and-gives-credit.md) | done | 01 |
+| [04 - The docs say windowed delivery](task-04-the-docs-say-windowed-delivery.md) | done | 02, 03 |
 
 ## Risks and tradeoffs
 
@@ -91,8 +92,8 @@ client channel/frame -> [new] reassembly within hostReceive -> channel/credit ba
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-subscribe-accepts-flow-control.md](task-01-subscribe-accepts-flow-control.md).
+- **Done so far:** all four tasks: the negotiation, the window scheduler, the reassembly and the docs.
+- **Next action:** Softov's review. The reviewer ran the sdk, server, computer, agent-claude and agent-acp suites on 2026-12-02, and all pass. Review fix: a step `receive` runs after a result, when it throws, no longer answers the same id twice.
 - **Open questions:** none.
 - **Watch out for:** [host/20261128-2009-a-large-snapshot-keeps-its-client](../20261128-2009-a-large-snapshot-keeps-its-client/plan.md) and [host/20261130-2040-a-stalled-frame-counts-what-is-left](../20261130-2040-a-stalled-frame-counts-what-is-left/plan.md) are merged, as #508 and #550, but still say `planned`. [the-host-serves-tcp-channels](../20261202-0142-the-host-serves-tcp-channels/plan.md) requires this plan.
 

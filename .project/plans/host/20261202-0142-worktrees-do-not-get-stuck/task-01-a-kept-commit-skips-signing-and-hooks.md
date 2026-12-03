@@ -1,6 +1,6 @@
 ---
 title: A kept commit skips signing and hooks
-status: todo
+status: done
 depends: []
 layer: "sdk repo"
 refs:
@@ -40,3 +40,5 @@ When it fails for the person's identity, it runs again as `ahpd <ahpd@localhost>
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done: `commit` runs `--no-gpg-sign --no-verify`, retries once with `HOST_IDENTITY` in the four `GIT_*` variables, and `git` takes an optional `env`. The three cases are in `worktrees.test.ts` under `a kept commit`, and the docs sentence and 0.17 line are in.

@@ -149,6 +149,13 @@ Do not acknowledge messages with no new task or question. Continue independent w
 </remote_session_origin>`;
 
 /**
+ * What a session whose tree has Git LFS pointer files is told on its next
+ * turn, once: the files are not their contents, and must not be edited or
+ * committed as if they were.
+ */
+const GIT_LFS_POINTER_INSTRUCTION = 'This worktree was checked out without Git LFS, so files tracked by Git LFS are pointer files here, not their contents. Do not edit or commit those files unless the user asks you to.';
+
+/**
  * What a toggle on a client plugin landed on.
  *
  * A plugin and one of its servers are both this host's to switch, and only the
@@ -428,6 +435,11 @@ export interface Tooling {
    * undid, told to the session's agent with its next turn.
    */
   reportDiscarded(session: string, edits: DiscardedFileEdits): void;
+  /**
+   * A session whose tree was cut with Git LFS pointer files, told once on its
+   * next turn.
+   */
+  noteGitLfsPointerFiles(uri: string): void;
   /**
    * A second chat in a running session, on the backend it is asked for.
    *
@@ -3158,12 +3170,23 @@ export function createTooling(ctx: HostContext): Tooling {
     instructions: () => {
       const undone = discardedNotes.get(uri) ?? [];
       discardedNotes.delete(uri);
+      // The pointer-file note waits one turn: the turn that made the tree is
+      // the person's own, and the next one is where the agent works with the
+      // files. `pending` becomes `due`, and `due` is said once.
+      const pointers = gitLfsPointerFiles.get(uri) === 'due';
+      if (gitLfsPointerFiles.get(uri) === 'pending') gitLfsPointerFiles.set(uri, 'due');
+      if (pointers) gitLfsPointerFiles.delete(uri);
       return [
         ...undone,
+        ...(pointers ? [GIT_LFS_POINTER_INSTRUCTION] : []),
         ...(kept.remoteOrigin?.(idOf(uri)) === undefined || !offersSendRemoteMessage(uri) ? [] : [REMOTE_SESSION_ORIGIN_INSTRUCTION]),
       ];
     },
   });
+
+  /** Sessions whose tree was cut with Git LFS pointer files, owed one note on their next turn. */
+  const gitLfsPointerFiles = new Map<string, 'pending' | 'due'>();
+  const noteGitLfsPointerFiles = (uri: string): void => { gitLfsPointerFiles.set(uri, 'pending'); };
 
   /*
    * What a session's clients undid of its agent's edits, kept until the
@@ -3191,7 +3214,7 @@ export function createTooling(ctx: HostContext): Tooling {
     clientTools, clientPluginsOf, toggleClientPlugin, customizationUnder, workingDirectoryOf, withEntries, tellOff, forgetTold, recordCustomizationEnablement, publishSessionCustomizations,
     retool, pluginsSettled, chatMeant, renameChat, renameSession, snapshotDefaultChatTitle, toolContext, sessionlessContext,
     pluginsFor, pluginsMoved, mcpFor, deniedMcpServers,
-    toolsServersGone, boundTools, sessionlessTools, instructions, turnInstructions, reportDiscarded, openChat, chatConfigOf,
+    toolsServersGone, boundTools, sessionlessTools, instructions, turnInstructions, reportDiscarded, noteGitLfsPointerFiles, openChat, chatConfigOf,
     moving, served,
   };
 }

@@ -1,7 +1,7 @@
 ---
 title: Worktrees do not get stuck
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -89,10 +89,10 @@ archive or cleanup -> port.commit -> port.remove [--force -> commit-tree + updat
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-kept-commit-skips-signing-and-hooks](task-01-a-kept-commit-skips-signing-and-hooks.md) | todo | - |
-| [02 - a-forced-removal-keeps-the-work](task-02-a-forced-removal-keeps-the-work.md) | todo | 01 |
-| [03 - a-missing-git-lfs-leaves-pointer-files](task-03-a-missing-git-lfs-leaves-pointer-files.md) | todo | - |
-| [04 - a-known-worktree-failure-says-why](task-04-a-known-worktree-failure-says-why.md) | todo | 03 |
+| [01 - a-kept-commit-skips-signing-and-hooks](task-01-a-kept-commit-skips-signing-and-hooks.md) | done | - |
+| [02 - a-forced-removal-keeps-the-work](task-02-a-forced-removal-keeps-the-work.md) | done | 01 |
+| [03 - a-missing-git-lfs-leaves-pointer-files](task-03-a-missing-git-lfs-leaves-pointer-files.md) | done | - |
+| [04 - a-known-worktree-failure-says-why](task-04-a-known-worktree-failure-says-why.md) | done | 03 |
 
 ## Risks and tradeoffs
 
@@ -102,8 +102,8 @@ archive or cleanup -> port.commit -> port.remove [--force -> commit-tree + updat
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-kept-commit-skips-signing-and-hooks.md](task-01-a-kept-commit-skips-signing-and-hooks.md), after the remote-base plan is built.
+- **Done so far:** [task-01-a-kept-commit-skips-signing-and-hooks.md](task-01-a-kept-commit-skips-signing-and-hooks.md), [task-02-a-forced-removal-keeps-the-work.md](task-02-a-forced-removal-keeps-the-work.md), [task-03-a-missing-git-lfs-leaves-pointer-files.md](task-03-a-missing-git-lfs-leaves-pointer-files.md), [task-04-a-known-worktree-failure-says-why.md](task-04-a-known-worktree-failure-says-why.md).
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass; two computer cases that failed once under load passed alone. The texts and checks follow VS Code at `9f04a0193e28`.
 - **Open questions:** none.
 - **Watch out for:** git keeps the worktree when only LFS's post-checkout hook failed, so the retry runs only when the tree is not there.
 

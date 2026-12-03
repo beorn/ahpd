@@ -15,9 +15,7 @@ refusal says the server's version is `1.1.0` and lists `1.0.0`, `0.10.0` and
 answered `0.9.0`, and an editor newer than this daemon connects rather than
 refusing.
 
-Windowed delivery and the TCP channel, both experimental in 1.1.0, are not
-served. A telemetry channel answers its subscribe with no snapshot, as VS
-Code's host does; 1.1.0 lets a host send an empty state, `{}`, or none.
+Windowed delivery is served on every state channel but the root: sessions, chats, terminals, changesets and the automations catalogue, with a 1 MiB window and 16 MiB frames, VS Code's limits. A client that offers no `flowControl` keeps ordinary delivery. The TCP channel, experimental in 1.1.0, is not served. A telemetry channel answers its subscribe with no snapshot, as VS Code's host does; 1.1.0 lets a host send an empty state, `{}`, or none.
 
 A client's message in `chat/turnStarted` and `chat/pendingMessageSet` may have
 any origin, as 1.1.0 allows; a missing one is taken as a person's. The first

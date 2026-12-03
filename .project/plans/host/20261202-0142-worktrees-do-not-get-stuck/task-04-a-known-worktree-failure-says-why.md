@@ -1,6 +1,6 @@
 ---
 title: A known worktree failure says why
-status: todo
+status: done
 depends: [task-03-a-missing-git-lfs-leaves-pointer-files.md]
 layer: "sdk repo"
 refs:
@@ -36,3 +36,5 @@ A path too long, a missing git-lfs and a left-over lock file each fail with VS C
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done: both `worktree add` runs set `LANG=C LC_ALL=C`, and a failure goes through the exported `worktreeAddFailure`, which answers the three plain messages and nothing for the rest. The matcher cases are in `worktree-add-failures.test.ts`. The three messages now follow VS Code's words at `9f04a0193e28`.

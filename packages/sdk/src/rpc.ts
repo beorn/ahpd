@@ -13,7 +13,7 @@
  * whichever method it arrived at, and the sentence is the same one.
  */
 
-import type { Bounding, Handler, Peer, Request, Wire } from './types/rpc.js';
+import type { Bounding, Defer, Handler, Peer, Request, Wire } from './types/rpc.js';
 
 const removedClose = Symbol('principal removed close');
 type RemovedClose = { [removedClose]?: () => void };
@@ -184,8 +184,10 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    * that reports a total keeps these, because only it is ever read against
    * one.
    */
-  const sizes: number[] = [];
+  const sizes: { size: number; windowed: boolean }[] = [];
   let sized = 0;
+  // The windowed frames still held, which are not counted against the bound.
+  let windowedSized = 0;
 
   /**
    * The frames the socket has handed over, let go of: a frame is gone once
@@ -193,17 +195,23 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    * `held` is what the socket holds now.
    */
   const drained = (held: number): void => {
-    while (sizes.length > 0 && sized - (sizes[0] ?? 0) >= held) sized -= sizes.shift() ?? 0;
+    while (sizes.length > 0 && sized - (sizes[0]?.size ?? 0) >= held) {
+      const gone = sizes.shift();
+      if (gone === undefined) return;
+      sized -= gone.size;
+      if (gone.windowed) windowedSized -= gone.size;
+    }
   };
 
   /** One frame written to the socket, weighed in the bytes it goes out as. */
-  const wrote = (text: string): void => {
+  const wrote = (text: string, windowed = false): void => {
     const held = wire.buffered?.();
     if (held === undefined) return;
     drained(held);
     const size = Buffer.byteLength(text, 'utf8');
-    sizes.push(size);
+    sizes.push({ size, windowed });
     sized += size;
+    if (windowed) windowedSized += size;
   };
 
   /**
@@ -215,7 +223,8 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    * frame that is not sent yet, which is the part the client has not taken:
    * what counts is what waits behind the frame it is reading, so a single
    * frame larger than the limit is sent whole and a client that stops reading
-   * after it is closed on the next.
+   * after it is closed on the next. A windowed channel's frames are held to
+   * their credit rather than to this bound, so they are left out of it.
    *
    * False for a wire that cannot say - the in-process pair - and for a peer
    * nobody bounded: a connection with no queue behind it cannot fall behind.
@@ -225,8 +234,8 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     const held = wire.buffered?.();
     if (held === undefined) return undefined;
     drained(held);
-    const holding = Math.max(0, (sizes[0] ?? 0) - Math.max(0, sized - held));
-    const queued = Math.max(0, held - holding);
+    const holding = Math.max(0, (sizes[0]?.size ?? 0) - Math.max(0, sized - held));
+    const queued = Math.max(0, held - holding - windowedSized);
     return queued > bound.limit() ? queued : undefined;
   };
 
@@ -262,6 +271,14 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     },
     notify: (method, params) => {
       peer.send({ jsonrpc: '2.0', method, params });
+    },
+    // A windowed channel's messages: held to their credit, so they are
+    // written without the queue bound and without counting against it.
+    unbounded: (message) => {
+      if (!wire.isOpen()) return;
+      const text = JSON.stringify(message);
+      wrote(text, true);
+      wire.send(text);
     },
     // The same socket, without this host having anything to say about the
     // frame: it was written by the host on the other end of a relayed one.
@@ -393,9 +410,19 @@ export function receive(raw: string, peer: Peer, handle: Handler): void {
     : {}) as Record<string, unknown>;
 
   void (async () => {
+    const deferred: (() => void)[] = [];
+    const defer: Defer = (after) => { deferred.push(after); };
     try {
-      const result = await handle({ method, params }, peer);
+      const result = await handle({ method, params }, peer, defer);
       if (id !== undefined) peer.send({ jsonrpc: '2.0', id, result: resultFrame(result) });
+      // What the handler held back until its answer was out, in order. The
+      // answer is already written, so a step that throws must not reach the
+      // catch below and answer the same id a second time; the steps after it
+      // still run.
+      for (const after of deferred) {
+        try { after(); }
+        catch { /* the answer stands; nothing is sent for a late step */ }
+      }
     } catch (error) {
       if (id === undefined) return;
       const shaped = rpcShaped(error);
