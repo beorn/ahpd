@@ -1,7 +1,7 @@
 ---
 title: An MCP answer is bound to its last byte
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -54,6 +54,7 @@ agent -> /ahp-mcp/<uuid> -> forward() -> fetch(upstream) -> headers -> body pipe
 | The bound is `clientToolTimeoutMs`, and an `mcpServers` entry may name its own | Softov, 2026-12-01: "Host value, server may override" | 01 |
 | The bound restarts at each event of an event-stream answer | Softov, 2026-12-01: "Restart at each event" | 01 |
 | An event-stream answer has a maximum total time, as a setting; 0 is no maximum and is the default | Softov, 2026-12-01: "a maximum, as a setting. default 0 no maximum" | 01 |
+| The maximum caps only the event-stream answer to a request that carries a body; a `GET` stream keeps no bound | Softov, 2026-12-02: "Cap POST answers only" | 01 |
 | The maximum is a daemon key, and an `mcpServers` entry may name its own, as the bound | (defaulted: the second setting copies the shape of the first) | 01 |
 | The per-server fields are `timeoutMs` and `streamMaxMs`, and the daemon key is `mcpStreamMaxMs` | (defaulted: names beside `clientToolTimeoutMs`) | 01 |
 | A JSON answer is read whole within the bound, then sent | (defaulted: one JSON message is useless in part, and the error must be a JSON-RPC answer) | 01 |
@@ -73,8 +74,8 @@ agent -> /ahp-mcp/<uuid> -> forward() -> fetch(upstream) -> headers -> body pipe
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-proxied-answer-ends-by-its-bound](task-01-a-proxied-answer-ends-by-its-bound.md) | todo | - |
-| [02 - a-proxy-failure-names-its-server](task-02-a-proxy-failure-names-its-server.md) | todo | - |
+| [01 - a-proxied-answer-ends-by-its-bound](task-01-a-proxied-answer-ends-by-its-bound.md) | done | - |
+| [02 - a-proxy-failure-names-its-server](task-02-a-proxy-failure-names-its-server.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -84,8 +85,8 @@ agent -> /ahp-mcp/<uuid> -> forward() -> fetch(upstream) -> headers -> body pipe
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-proxied-answer-ends-by-its-bound.md](task-01-a-proxied-answer-ends-by-its-bound.md).
+- **Done so far:** tasks 01 and 02 are done on 2026-12-02. A proxied answer with a body is bound to its last byte, a JSON answer is held whole, an event stream restarts the bound per event and has a cap, and a `GET` is unbound past its headers. `ProxyUpstream` carries the server's name, and every pass-through failure names the server or its URL host.
+- **Next action:** Softov's review. The reviewer ran the sdk, agent-acp, server and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
 - **Watch out for:** `done()` must still run once, whichever way the answer ends; the cases from `acp/20261130-2040-the-mcp-proxy-lets-go-of-every-call` keep passing.
 

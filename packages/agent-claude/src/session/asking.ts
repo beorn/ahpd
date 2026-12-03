@@ -297,15 +297,21 @@ export function createAsking(ctx: SessionContext): Asking {  /**
        * raised comes down, and one that would be raised is not raised.
        */
       ctx.holdCall(id);
-      const toolInput = getClaudeToolInputString(toolName, input);
+      // A host tool's display words its own question, over Claude's tables, as
+      // VS Code's Claude agent puts a host tool's wording on its question. A
+      // tool without one keeps Claude's tables, and a hidden input still goes
+      // to the tool; only the question leaves it out.
+      // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/claude/claudeCanUseTool.ts#L152-L163
+      const display = ctx.hostToolOf(toolName)?.display?.(input);
+      const toolInput = display?.hideConfirmationInput === true ? undefined : getClaudeToolInputString(toolName, input);
       // Named and titled from Claude's tables, as VS Code's Claude agent puts
       // its confirmation, a client's tool by the name its client announced.
       // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeCanUseTool.ts#L148-L162
       const shownName = ctx.clientToolOf(toolName)?.name ?? toolName;
       const displayName = ctx.displayNameOf(toolName);
-      const invocationMessage = getClaudeInvocationMessage(toolName, displayName, input);
+      const invocationMessage = display?.confirmationMessage ?? getClaudeInvocationMessage(toolName, displayName, input);
       ctx.pastLines.set(id, getClaudePastTenseMessage(toolName, displayName, input, true));
-      const confirmationTitle = getClaudeConfirmationTitle(toolName);
+      const confirmationTitle = display?.confirmationTitle ?? getClaudeConfirmationTitle(toolName);
 
       // The call the assistant message opened, if it arrived first. Which of
       // the two comes first is the CLI's business; either order is one call.

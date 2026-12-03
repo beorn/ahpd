@@ -1,6 +1,6 @@
 ---
 title: pi and cofold ask in the tool's words
-status: todo
+status: done
 depends: [task-01-a-host-tool-carries-its-display.md]
 layer: "agent-pi, agent-cofold"
 refs:
@@ -34,3 +34,8 @@ pi's and cofold's questions about a host tool use the tool's display.
 - Run the agent-pi and agent-cofold suites through the test queue. They pass.
 
 ## Resume
+
+- pi's `askBefore` finds the bound tool in `offering` and reads its `display(input)`. It puts the title and sentence on the ready and the row, dropping the input when hidden.
+- cofold's `approval.requested` does the same through a new `toolOf` option on `TurnMappingOptions`, answered in `turns.ts` from `ctx.offered`. That is a small addition beyond the plan's listed files, because the mapping cannot reach `ctx.offered` on its own.
+- Tests: two cases each in `agent-pi-asking.test.ts` and `agent-cofold-approval.test.ts`.
+- `node tools/test-run.mjs packages/agent-pi/test/agent-pi-asking.test.ts` passes (40 tests); `node tools/test-run.mjs packages/agent-cofold/test/agent-cofold-approval.test.ts` passes (23 tests); `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass.

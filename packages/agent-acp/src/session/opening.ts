@@ -11,7 +11,7 @@ import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
 import type { HostToolsAnswer, SessionContext } from './context.js';
 import { resolveManagedBundleSpawn } from './managed-bundle.js';
-import type { Bag, LogLevel } from '@ahpd/sdk';
+import type { Bag, HttpMcpServer, LogLevel } from '@ahpd/sdk';
 
 /** Spawning the server, signing in and opening the one session on it. */
 export interface Opening {
@@ -278,6 +278,8 @@ const holdCall = async (
   }
 };
 
+type CarriedHttpServer = Pick<HttpMcpServer, 'url' | 'timeoutMs' | 'streamMaxMs'> & { headers?: Record<string, string> };
+
 /**
  * The pass-through one configured HTTP server is reached by, opened the first
  * time and kept: a server that died is reopened with the same URL and token.
@@ -285,7 +287,7 @@ const holdCall = async (
  * a server, so it is said as `authRequired`: `insufficientScope` for a 403
  * that named a scope, `required` otherwise.
  */
-const proxyOf = (ctx: SessionContext, name: string, server: { url: string; headers?: Record<string, string>; answerBudgetMs?: number }): ProxyEndpoint | undefined => {
+const proxyOf = (ctx: SessionContext, name: string, server: CarriedHttpServer): ProxyEndpoint | undefined => {
   const held = ctx.proxies.get(name);
   if (held !== undefined) return held;
   const managed = highteaTools(ctx.start.mcpServers?.[name]);
@@ -294,7 +296,8 @@ const proxyOf = (ctx: SessionContext, name: string, server: { url: string; heade
     url: server.url,
     name,
     ...(server.headers === undefined ? {} : { headers: server.headers }),
-    ...(server.answerBudgetMs === undefined ? {} : { answerBudgetMs: server.answerBudgetMs }),
+    ...(server.timeoutMs === undefined ? {} : { timeoutMs: server.timeoutMs }),
+    ...(server.streamMaxMs === undefined ? {} : { streamMaxMs: server.streamMaxMs }),
     tokenNow: () => {
       if (!managed) return ctx.serverTokens.get(name);
       if (!ctx.promptBegun || ctx.cancelRequested || typeof ctx.active?.id !== 'string') return undefined;
@@ -397,7 +400,7 @@ const serversFor = async (
   machine: string | undefined,
   say: (line: string) => void,
   leftOut: (name: string, why: string) => void = () => {},
-  proxied: (name: string, server: { url: string; headers?: Record<string, string> }) => ProxyEndpoint | undefined = () => undefined,
+  proxied: (name: string, server: CarriedHttpServer) => ProxyEndpoint | undefined = () => undefined,
   toolsAnswer: (answer: HostToolsAnswer) => void = () => {},
   unreached: (name: string) => void = () => {},
   read: ((name: string) => Promise<string>) | undefined = undefined,
@@ -435,7 +438,12 @@ const serversFor = async (
        * host. A machine that cannot reach the daemon gets the server direct,
        * and is told a renewal will not reach it.
        */
-      const through = proxied(name, headers === undefined ? { url: one.url } : { url: one.url, headers });
+      const through = proxied(name, {
+        url: one.url,
+        ...(headers === undefined ? {} : { headers }),
+        ...(one.timeoutMs === undefined ? {} : { timeoutMs: one.timeoutMs }),
+        ...(one.streamMaxMs === undefined ? {} : { streamMaxMs: one.streamMaxMs }),
+      });
       const at = through === undefined ? undefined : await reachedFrom(through.url);
       if (through !== undefined && at === undefined) {
         say(`${name}: computer://${String(machine)} cannot reach the daemon at ${addressOf(through.url)}, so it gets this server direct and a renewed token will not reach it`);

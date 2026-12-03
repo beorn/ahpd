@@ -33,3 +33,5 @@ The backend finds the host tool by the name the server reports for it.
 - Run the agent-acp suite through the test queue. It passes.
 
 ## Resume
+
+- Waits for step 1: a recording of real runs of Claude Code's ACP adapter and Codex on a host tool call. It names the `toolCall.name` and `title` each sends. Nothing built yet.

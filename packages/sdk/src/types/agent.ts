@@ -67,6 +67,15 @@ export interface HttpMcpServer {
    */
   headers?: Record<string, string | SecretRef>;
   requiresClientToken?: boolean;
+  /**
+   * How long one request that carries a body may wait for the answer, and
+   * between two events of a stream, in milliseconds.
+   *
+   * Unset is the host's `clientToolTimeoutMs`; zero is no bound.
+   */
+  timeoutMs?: number;
+  /** The most one event-stream answer may run in total, in milliseconds: zero is no maximum. */
+  streamMaxMs?: number;
 }
 
 /**
@@ -89,6 +98,15 @@ export interface ConfiguredHttpMcpServer {
   type: 'http';
   url: string;
   headers?: Record<string, string | SecretRef>;
+  /**
+   * How long one request that carries a body may wait for the answer, and
+   * between two events of a stream, in milliseconds.
+   *
+   * Unset is the host's `clientToolTimeoutMs`; zero is no bound.
+   */
+  timeoutMs?: number;
+  /** The most one event-stream answer may run in total, in milliseconds: zero is no maximum. */
+  streamMaxMs?: number;
 }
 
 /** One of the host's own MCP servers, as it is configured rather than as a session is handed it. */
@@ -133,6 +151,31 @@ export interface ToolCallFacts {
 }
 
 /**
+ * The wording of the question a person is asked before a host tool runs.
+ *
+ * VS Code's `IServerToolDisplay`, which a host tool answers from the call's
+ * input. Every backend that asks about the tool reads it: `confirmationTitle`
+ * is the card's title, `confirmationMessage` its sentence, and
+ * `hideConfirmationInput` drops the raw input from the card. The other three
+ * are the fields VS Code carries for its own activity, kept here so a tool's
+ * display is one shape whichever backend reads it.
+ */
+export interface ToolDisplay {
+  /** The name a person reads for the tool, when the question's title is not enough. */
+  displayName?: string;
+  /** What the tool is about to do, as a sentence. */
+  invocationMessage?: string;
+  /** What the tool did, once it is done. */
+  pastTenseMessage?: string;
+  /** The title of the question card. */
+  confirmationTitle?: string;
+  /** The sentence the question reads. */
+  confirmationMessage?: string;
+  /** Whether the raw input stays off the question, when the sentence already names it. */
+  hideConfirmationInput?: boolean;
+}
+
+/**
  * A tool the host contributes, with the session it was contributed to
  * already bound.
  *
@@ -165,6 +208,14 @@ export interface BoundTool {
    * backend's own policy in force. A deny list still wins over it.
    */
   confirm?: boolean;
+  /**
+   * The wording of the question asked before this tool runs, carried from the
+   * `HostTool` that contributed it and wrapped so that a throw answers nothing.
+   *
+   * A backend reads it to word its question, instead of its own generic words.
+   * Absent leaves the backend's words as they are.
+   */
+  display?(input: Record<string, unknown>): ToolDisplay | undefined;
   /**
    * The client that runs this one, when it is a client's rather than the host's.
    *

@@ -17,7 +17,7 @@
 
 import { ZERO_USAGE, addUsage } from '@cofold/agents';
 import type { AskQuestion, RunEvent, Usage } from '@cofold/agents';
-import type { Bag, CommandTerminal, PendingConfirmation } from '@ahpd/sdk';
+import type { Bag, BoundTool, CommandTerminal, PendingConfirmation } from '@ahpd/sdk';
 import { bag, str, withToolCallDuration } from '@ahpd/sdk';
 import { contributorOf, describe, intentionOf, pastTenseOf, toolCallPart, toolCompleteAction, toolInputOf, toolMetaOf, toolReadyAction, toolStartAction } from './tools.js';
 
@@ -75,6 +75,13 @@ export interface TurnMappingOptions {
    * host runs itself, which is what keeps the contributor off its actions.
    */
   ownerOf(name: string): string | undefined;
+  /**
+   * The bound tool a call names, off the same definitions the host offered.
+   *
+   * Read so a question about a host tool can use its `display`, the wording a
+   * tool chose for its own question. Undefined for a name the host did not offer.
+   */
+  toolOf?(name: string): BoundTool | undefined;
   /**
    * Whether the client has asked to stop this turn.
    *
@@ -626,6 +633,11 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
           if (options.cancelled()) return only([]);
           const displayName = options.displayNameOf(event.name);
           const prompt = event.prompt ?? `Run ${displayName}?`;
+          // A host tool's display words its own question, over the run's prompt,
+          // and a hidden input still goes to the tool; only the question leaves it out.
+          const display = options.toolOf?.(event.name)?.display?.(bag(event.input));
+          const title = display?.confirmationTitle ?? prompt;
+          const sentence = display?.confirmationMessage ?? prompt;
           const held = open.get(event.callId);
           const owner = held?.contributor ?? options.ownerOf(event.name);
           const shown = held?.shown ?? shownName(event.name, owner);
@@ -646,10 +658,10 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
             : held.part.toolCall as Bag;
           const confirmation = options.confirmationOf?.(event.name, event.input) ?? {};
           call.status = 'pending-confirmation';
-          call.confirmationTitle = prompt;
-          call.invocationMessage = prompt;
+          call.confirmationTitle = title;
+          call.invocationMessage = sentence;
           delete call.confirmed;
-          const written = toolInputOf(event.name, event.input, subject);
+          const written = display?.hideConfirmationInput === true ? undefined : toolInputOf(event.name, event.input, subject);
           if (written !== undefined) call.toolInput = written;
 
           const actions: Bag[] = [];
@@ -662,14 +674,14 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
             actions.push(toolStartAction(turnId, event.callId, shown, displayName, owner, meta, intention));
           } else {
             held.awaited = true;
-            held.invocation = prompt;
+            held.invocation = sentence;
           }
           actions.push({
             type: 'chat/toolCallReady',
             turnId,
             toolCallId: event.callId,
-            invocationMessage: prompt,
-            confirmationTitle: prompt,
+            invocationMessage: sentence,
+            confirmationTitle: title,
             ...contributorOf(owner),
             ...(written !== undefined ? { toolInput: written } : {}),
             ...confirmation,

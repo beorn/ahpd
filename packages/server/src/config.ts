@@ -490,6 +490,13 @@ export interface Config {
    */
   clientToolTimeoutMs?: number;
   /**
+   * The most one event-stream answer through the MCP pass-through may run.
+   *
+   * Unset is no maximum. A server whose answers are long by design names its
+   * own `streamMaxMs` on its `mcpServers` entry.
+   */
+  mcpStreamMaxMs?: number;
+  /**
    * How long a client whose connections have all closed keeps its place in a
    * session, and the tool calls it owes there, as VS Code's
    * `CLIENT_TOOL_CALL_DISCONNECT_TIMEOUT`.

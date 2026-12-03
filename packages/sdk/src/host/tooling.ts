@@ -38,7 +38,7 @@ import type { Grant, Principal } from '../types/users.js';
 import type { Owner } from '../types/usage.js';
 import type { ClientPlugins, SyncedPlugin } from '../types/clientplugins.js';
 import type { Connection, HostOptions, HostTool, SendMessageAnswer, SendMessageRequest, SessionlessToolCall, ToolCall, ToolCaller, TitleStrategy, ToolSession } from '../types/host.js';
-import type { Agent, BoundTool, McpServer, ToolCallFacts } from '../types/agent.js';
+import type { Agent, BoundTool, McpServer, ToolCallFacts, ToolDisplay } from '../types/agent.js';
 import type { Chosen, MessageFrom, Session, TurnOptions } from '../types/session.js';
 import type { DiscardedFileEdits } from '../types/changes.js';
 import type { ChatSummary, ToolDefinition } from '@microsoft/agent-host-protocol';
@@ -2915,6 +2915,14 @@ export function createTooling(ctx: HostContext): Tooling {
         },
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
+        ...(one.display === undefined ? {} : { display: (input: Record<string, unknown>): ToolDisplay | undefined => {
+          try {
+            return one.display?.(input);
+          }
+          catch {
+            return undefined;
+          }
+        } }),
         ...(one.deferLoading !== undefined ? { deferLoading: one.deferLoading } : {}),
         // What the tool touches, carried here as it is for a session's tools:
         // without it a bounded caller is refused every sessionless tool as
@@ -3098,6 +3106,14 @@ export function createTooling(ctx: HostContext): Tooling {
         },
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
+        ...(one.display === undefined ? {} : { display: (input: Record<string, unknown>): ToolDisplay | undefined => {
+          try {
+            return one.display?.(input);
+          }
+          catch {
+            return undefined;
+          }
+        } }),
         ...(deferLoading !== undefined ? { deferLoading } : {}),
         ...(one.overridesBuiltInTool !== undefined ? { overridesBuiltInTool: one.overridesBuiltInTool } : {}),
         ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),

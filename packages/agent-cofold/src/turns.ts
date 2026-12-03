@@ -131,6 +131,7 @@ export const createTurns = (ctx: SessionContext): Turns => {
       return tool?.definition.title ?? (owner !== undefined && name.startsWith(`${owner}__`) ? name.slice(owner.length + 2) : name);
     },
     ownerOf: (name) => ctx.offered.find((one) => one.definition.name === name)?.owner,
+    toolOf: (name) => ctx.offered.find((one) => one.definition.name === name),
     cancelled: () => ctx.cancelRequested,
     // What the host decides a question by.
     confirmationOf: (name, input) => confirmationOf(name, input, ctx.where, shellLanguageOf(options.shell)),

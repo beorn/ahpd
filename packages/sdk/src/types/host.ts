@@ -4,7 +4,7 @@ import type { ServedList } from './lists.js';
 import type { AnnotationsAction, AnnotationsState, ProjectInfo, ToolDefinition, ToolResultContent } from '@microsoft/agent-host-protocol';
 import type { LogLevel } from '../log.js';
 import type { OnWire } from './wire.js';
-import type { Agent, BoundTool, ConfiguredMcpServer, ToolEffects } from './agent.js';
+import type { Agent, BoundTool, ConfiguredMcpServer, ToolDisplay, ToolEffects } from './agent.js';
 import type { ToolsServers } from '../tools/server.js';
 import type { HostHandlers } from './events.js';
 import type { ResourceProvider, ResourceStore } from './resources.js';
@@ -1514,6 +1514,18 @@ interface HostToolCommon {
    * confirm the answer they are waiting on.
    */
   confirm?: boolean;
+  /**
+   * The wording of the question a person is asked before this tool runs,
+   * computed from the call's input, as VS Code's `IServerToolDisplay` words one.
+   *
+   * A backend that asks about the tool reads it in place of its own generic
+   * words: `confirmationTitle` is the card's title, `confirmationMessage` its
+   * sentence, and `hideConfirmationInput` leaves the raw input off the card
+   * when the sentence already names what it holds. Absent leaves the backend's
+   * words as they are, and a display that throws is ignored, so a wording bug
+   * never costs the question.
+   */
+  display?(input: Record<string, unknown>): ToolDisplay | undefined;
   /**
    * Whether this tool does more than a session's ordinary work.
    *

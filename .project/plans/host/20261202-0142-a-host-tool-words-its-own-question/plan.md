@@ -1,7 +1,7 @@
 ---
 title: A host tool words its own question
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -68,10 +68,10 @@ HostTool.display(input) -> BoundTool.display -> backend's ask -> chat/toolCallRe
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-host-tool-carries-its-display](task-01-a-host-tool-carries-its-display.md) | todo | - |
-| [02 - claude-asks-in-the-tools-words](task-02-claude-asks-in-the-tools-words.md) | todo | 01 |
+| [01 - a-host-tool-carries-its-display](task-01-a-host-tool-carries-its-display.md) | done | - |
+| [02 - claude-asks-in-the-tools-words](task-02-claude-asks-in-the-tools-words.md) | done | 01 |
 | [03 - acp-asks-in-the-tools-words](task-03-acp-asks-in-the-tools-words.md) | todo | 01 |
-| [04 - pi-and-cofold-ask-in-the-tools-words](task-04-pi-and-cofold-ask-in-the-tools-words.md) | todo | 01 |
+| [04 - pi-and-cofold-ask-in-the-tools-words](task-04-pi-and-cofold-ask-in-the-tools-words.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -79,8 +79,8 @@ HostTool.display(input) -> BoundTool.display -> backend's ask -> chat/toolCallRe
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-host-tool-carries-its-display.md](task-01-a-host-tool-carries-its-display.md).
+- **Done so far:** task 01, task 02, task 04, 2026-12-02.
+- **Next action:** task 03, after Softov records what Claude Code's ACP adapter and Codex send as `toolCall.name` and `title` on a host tool call. Tasks 01, 02 and 04 went in one PR; the reviewer ran the sdk, agent-claude, agent-pi, agent-cofold, agent-acp and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
 - **Watch out for:** a hidden input still goes to the tool; only the question leaves it out.
 

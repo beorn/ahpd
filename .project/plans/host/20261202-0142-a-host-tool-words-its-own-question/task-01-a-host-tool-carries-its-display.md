@@ -1,6 +1,6 @@
 ---
 title: A host tool carries its display
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -40,3 +40,8 @@ The bound tool a backend gets carries it, wrapped so that a throw answers nothin
 - Run `pnpm typecheck` under the lock, and the sdk suite through the test queue. Both pass.
 
 ## Resume
+
+- Built `ToolDisplay` with VS Code's six fields. Added `display?(input)` to `HostToolCommon` and `BoundTool`, copied wrapped in a `try` at both bind sites, and exported it.
+- Tests in `host-tools.test.ts`: a tool with a display answers its fields. A display that throws answers `undefined`. A tool with none has no `display`. The sessionless copy wraps the same way.
+- `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `node tools/test-run.mjs packages/sdk/test/host-tools.test.ts` passes (111 tests).
+- The three activity fields `displayName`, `invocationMessage` and `pastTenseMessage` are typed optional strings, described from their names. The plan quotes only the three mapped fields.

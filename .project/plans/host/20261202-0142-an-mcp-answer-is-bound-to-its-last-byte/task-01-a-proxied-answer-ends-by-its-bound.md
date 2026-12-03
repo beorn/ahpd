@@ -1,6 +1,6 @@
 ---
 title: A proxied answer ends by its bound
-status: todo
+status: done
 depends: []
 layer: "sdk, server, agent-acp"
 refs:
@@ -52,3 +52,14 @@ A `GET` stream keeps no bound past its headers.
 
 ## Resume
 
+Built on 2026-12-02.
+`ProxyUpstream` takes `timeoutMs` and `streamMaxMs`, and `openProxy` takes the server's values over the host's.
+`forward` keeps the idle bound past the headers of a request with a body, restarts it at each chunk of an event stream, and runs the `streamMaxMs` cap from the first chunk.
+A non-event-stream answer is read whole, and a run-out is answered with the request's own JSON-RPC error.
+An event stream gets one last `data:` event, then closes.
+A `GET` has no idle bound past its headers, but the cap applies to it because step 4 does not exempt it.
+A 401 hold pauses the idle bound, because that wait is on a person; `send` re-arms it for the retry.
+`HttpMcpServer` also carries the two limits, so agent-acp reads them from the server a session is handed.
+`mcpStreamMaxMs` needed `config.ts` and `run.ts` beside the key in `options.ts` to reach `toolServers`.
+`tools-proxy.test.ts` has four new cases, and the three config/schema and token-proxy files pass.
+- Review fix, 2026-12-02, on Softov's answer: `streamMaxMs` caps only the event-stream answer to a request that carries a body; a `GET` stream keeps no bound, and `tools-proxy.test.ts` reads a `GET` stream for three times the cap with no refusal.

@@ -32,7 +32,7 @@ export type {
   Admission, Connected, Door, DoorOptions, NodeDoor, OnConnect, Opened, Raw, Runtime, Listener, Silent, ListenOptions, NodeRequestListener, RequestHandler, RequestsListener, RequestsOptions, StdioOptions, Tap,
 } from './listen.js';
 export type { Account, Offered } from './probe.js';
-export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ConfiguredMcpServer, ConfiguredHttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
+export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, ToolDisplay, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ConfiguredMcpServer, ConfiguredHttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
 export type { ManagedSettingsPermissions, PermissionKind } from './permissions.js';
 export type {
   SandboxConfigValue, SandboxEnabledValue, SandboxFileSystemSetting, SandboxMaskedCredentials, SandboxUserConfiguredPaths,

@@ -1139,6 +1139,70 @@ describe('tools the host contributes', () => {
     expect(await sessionless({ principal: ana })).toBe('crew,ops');
     expect(await sessionless({ root: true })).toBe('');
   });
+
+  it('hands a backend the tool\'s display, and none for one without it or whose display throws', async () => {
+    const display = (input: Record<string, unknown>) => ({
+      displayName: 'Move the folder',
+      invocationMessage: `Move ${String(input.name)}`,
+      pastTenseMessage: 'Moved the folder',
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: `Move ${String(input.name)} to a worktree?`,
+      hideConfirmationInput: true,
+    });
+    const base = echo({ path: WORK, pace: 0 });
+    const seen: Start[] = [];
+    const agent: Agent = {
+      ...base,
+      create: (start: Start) => {
+        seen.push(start);
+        return base.create(start);
+      },
+    };
+    const host = createHost({
+      path: WORK,
+      agents: [agent],
+      ...machine(),
+      tools: [
+        { definition: { name: 'move_folder', description: 'move', inputSchema: { type: 'object' as const, properties: {} } }, display, run: () => 'moved' },
+        { definition: { name: 'throws', description: 'throws', inputSchema: { type: 'object' as const, properties: {} } }, display: () => { throw new Error('boom'); }, run: () => 'threw' },
+        { definition: { name: 'plain', description: 'plain', inputSchema: { type: 'object' as const, properties: {} } }, run: () => 'plain' },
+      ],
+    });
+    const client = host.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/shown', provider: 'echo' } });
+    const bound = (name: string): BoundTool | undefined => (seen.at(0)?.tools ?? []).find((one) => one.definition.name === name);
+    expect(bound('move_folder')?.display?.({ name: 'proj' })).toEqual({
+      displayName: 'Move the folder',
+      invocationMessage: 'Move proj',
+      pastTenseMessage: 'Moved the folder',
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: 'Move proj to a worktree?',
+      hideConfirmationInput: true,
+    });
+    expect(bound('throws')?.display?.({})).toBeUndefined();
+    expect(bound('plain')?.display).toBeUndefined();
+  });
+
+  it('wraps a sessionless tool\'s display the same way', async () => {
+    const host = createHost({
+      path: WORK,
+      agents: [claude({ paths: [WORK] })],
+      ...machine(),
+      tools: [
+        {
+          definition: { name: 'sessionless_move', description: 'move', inputSchema: { type: 'object' as const, properties: {} } },
+          sessionless: true,
+          display: () => ({ confirmationTitle: 'Move the folder?', confirmationMessage: 'Move it to a worktree?', hideConfirmationInput: true }),
+          run: () => 'moved',
+        },
+        { definition: { name: 'sessionless_throws', description: 'throws', inputSchema: { type: 'object' as const, properties: {} } }, sessionless: true, display: () => { throw new Error('boom'); }, run: () => 'threw' },
+      ],
+    });
+    const bound = (name: string): BoundTool | undefined => host.sessionlessTools({ root: true }).find((one) => one.definition.name === name);
+    expect(bound('sessionless_move')?.display?.({})).toEqual({ confirmationTitle: 'Move the folder?', confirmationMessage: 'Move it to a worktree?', hideConfirmationInput: true });
+    expect(bound('sessionless_throws')?.display?.({})).toBeUndefined();
+  });
 });
 
 /*

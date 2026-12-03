@@ -1,6 +1,6 @@
 ---
 title: Claude asks in the tool's words
-status: todo
+status: done
 depends: [task-01-a-host-tool-carries-its-display.md]
 layer: "agent-claude"
 refs:
@@ -33,3 +33,7 @@ Claude's question about a host tool uses the tool's display, as VS Code's Claude
 - Run the agent-claude suite through the test queue. It passes.
 
 ## Resume
+
+- `asking.ts` reads `hostToolOf(toolName)?.display?.(input)` once per question, then uses its `confirmationTitle`, `confirmationMessage` and `hideConfirmationInput`, falling back to Claude's tables.
+- New test `agent-claude-host-tool-question.test.ts`: a tool with a display, one with the hide flag, and one with none.
+- `node tools/test-run.mjs packages/agent-claude/test/agent-claude-host-tool-question.test.ts` passes (3 tests); `pnpm exec tsc -p tsconfig.json --noEmit` passes.

@@ -32,7 +32,7 @@ import {
 } from '@ahpd/sdk';
 import type {
   Bag, BoundTool, Chosen, CommandTerminal, HttpMcpServer, McpHttpClient, MessageAttachment, MessageFrom,
-  PendingConfirmation, PermissionKind, Session, Start, StatusBits, ToolEffects, TurnOptions, UpstreamRefusal,
+  PendingConfirmation, PermissionKind, Session, Start, StatusBits, ToolDisplay, ToolEffects, TurnOptions, UpstreamRefusal,
 } from '@ahpd/sdk';
 import type { AgentSessionEvent, ToolCallEvent, ToolCallEventResult, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { AssistantMessage, ImageContent } from '@earendil-works/pi-ai';
@@ -805,14 +805,18 @@ export function piSession(
       ? {}
       : { contributor: { kind: 'client' as const, clientId: owner } };
     /** Move the row and say where it stands, once. */
-    const ready = (extra: Bag): void => {
-      if (row !== undefined) readyRow(row, displayName, input, extra);
+    const ready = (extra: Bag, shown?: ToolDisplay): void => {
+      if (row !== undefined) {
+        readyRow(row, displayName, input, extra);
+        if (shown?.confirmationMessage !== undefined) row.invocationMessage = shown.confirmationMessage;
+        if (shown?.hideConfirmationInput === true) delete row.toolInput;
+      }
       emit('chat', {
         type: 'chat/toolCallReady',
         turnId,
         toolCallId: id,
-        invocationMessage: describe(displayName, input),
-        toolInput: JSON.stringify(input),
+        invocationMessage: shown?.confirmationMessage ?? describe(displayName, input),
+        ...(shown?.hideConfirmationInput === true ? {} : { toolInput: JSON.stringify(input) }),
         ...contributor,
         ...extra,
         // The whole bag, because an action's `_meta` replaces the call's.
@@ -828,7 +832,10 @@ export function piSession(
      */
     if (decided === 'ask' && (cancelled || active === undefined)) return { block: true, reason: 'The turn was stopped' };
     if (decided === 'ask') {
-      const title = `Run ${displayName}?`;
+      // A host tool's display words its own question, over `Run <name>?`, and a
+      // hidden input still goes to the tool; only the question leaves it out.
+      const shown = offering.find((one) => one.definition.name === event.toolName)?.display?.(input);
+      const title = shown?.confirmationTitle ?? `Run ${displayName}?`;
       /*
        * What the host decides the question by, said beside its ready, as VS
        * Code's agents raise a pending confirmation: the kind by pi's tool, the
@@ -848,7 +855,7 @@ export function piSession(
           : {}),
       };
       return await new Promise<ToolCallEventResult | undefined>((settle) => {
-        ready({ confirmationTitle: title, ...confirmation });
+        ready({ confirmationTitle: title, ...confirmation }, shown);
         const toolCall = row ?? { toolCallId: id, toolName: displayName, displayName };
         const entry: Bag = { id, chat: start.chatUri, kind: 'toolConfirmation', turnId, toolCall };
         pending.set(id, {

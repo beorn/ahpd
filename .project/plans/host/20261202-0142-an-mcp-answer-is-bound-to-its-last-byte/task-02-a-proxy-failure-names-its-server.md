@@ -1,6 +1,6 @@
 ---
 title: A proxy failure names its server
-status: todo
+status: done
 depends: []
 layer: "sdk, agent-acp"
 refs:
@@ -34,4 +34,10 @@ Every failure of the pass-through names the server, or its URL host when it has 
 - The agent-acp suite passes.
 
 ## Resume
+
+Built on 2026-12-02.
+`ProxyUpstream` takes an optional `name`, and `proxyOf` passes the one it already knows.
+`upstreamLabel` answers the name, else the URL host, else the URL as written when it cannot be read.
+Every pass-through failure uses it: unreachable, redirect, a body that stopped, the idle bound and the cap.
+`tools-proxy.test.ts` names one upstream `github` for the timeout case and for the unreachable case, and the no-name case answers with the host.
 

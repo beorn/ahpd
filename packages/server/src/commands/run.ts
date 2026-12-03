@@ -832,6 +832,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     version: version(),
     // A host tool's call has the bound a client's has, the server's ten minutes unless the operator said.
     ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
+    // The most one streamed answer through a pass-through may run; 0, the default, is no maximum.
+    ...(options.mcpStreamMaxMs === undefined ? {} : { streamMaxMs: options.mcpStreamMaxMs }),
     onProblem: (message) => { stamp(message, 'warn'); },
     // The same line an admission writes, so a tool refusal is where every
     // other access decision is (#39713, ADR-0037).
