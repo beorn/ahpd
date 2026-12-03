@@ -1,7 +1,7 @@
 ---
 title: A host with no users file says so
 domain: daemon
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -60,7 +60,7 @@ runForeground -> users undefined -> announcement line -> stdout, and `ahpd statu
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-start-says-it-trusts-everyone](task-01-the-start-says-it-trusts-everyone.md) | todo | - |
+| [01 - the-start-says-it-trusts-everyone](task-01-the-start-says-it-trusts-everyone.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -68,10 +68,10 @@ runForeground -> users undefined -> announcement line -> stdout, and `ahpd statu
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-start-says-it-trusts-everyone.md](task-01-the-start-says-it-trusts-everyone.md).
+- **Done so far:** task 01, the start says it trusts everyone, and `ahpd status` says it again.
+- **Next action:** Softov's review, then `implemented.md` and `status: built`.
 - **Open questions:** none.
-- **Watch out for:** `ahpd status` repeats the announcement; check that it shows the line.
+- **Watch out for:** `ahpd status` reads only the lines `daemon.ts` reads into the record, so the line has a field of its own there, `noAccessPolicy`.
 
 ## Final verification checklist
 

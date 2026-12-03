@@ -224,6 +224,12 @@ export interface BoundTool {
    */
   confirm?: boolean;
   /**
+   * The inputs that hold a path, carried from the `HostTool` that contributed
+   * it. The host holds a call to its session owner's folders by these, and a
+   * path under one of the owner's ask rules makes the call a managed ask.
+   */
+  paths?: readonly string[];
+  /**
    * The wording of the question asked before this tool runs, carried from the
    * `HostTool` that contributed it and wrapped so that a throw answers nothing.
    *

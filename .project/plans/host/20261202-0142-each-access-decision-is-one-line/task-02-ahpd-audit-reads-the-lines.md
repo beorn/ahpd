@@ -1,6 +1,6 @@
 ---
 title: ahpd audit reads the lines
-status: todo
+status: done
 depends: [task-01-an-access-line-names-its-actor.md]
 layer: "server"
 refs:
@@ -32,3 +32,7 @@ refs:
 - `node tools/test-run.mjs packages/server/test/audit.test.ts` passes.
 
 ## Resume
+
+Built. `--resource` takes an absolute path, which covers itself and what is under it by segment, or a value compared as written: the resource selector helpers of beorn's fork are not on main.
+`--decision allow|deny` is added, as the objective names it.
+It reads `daemon.log.1` first, then `daemon.log`.

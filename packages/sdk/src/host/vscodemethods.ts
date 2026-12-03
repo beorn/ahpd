@@ -279,7 +279,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
        * scan is registered, so a cancel that arrives while the path is being
        * resolved still stops it.
        */
-      await mustReach(options, connection)(root);
+      await mustReach(options, connection, log)(root);
       // Two asks of one worktree for a session wait one behind the other, so the second reads what the first kept.
       const run = (): Promise<number | undefined> => measureFor(root, scan.signal, session);
       let bytes: number | undefined;
@@ -1011,7 +1011,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         owner: ctx.kept.owner(idOf(session)),
         principal: connection.principal,
         root: connection.root === true,
-      });
+      }, ctx.log);
       const state = ctx.stateOf(chat);
       const queued = Array.isArray(state?.queuedMessages) ? state.queuedMessages.length : 0;
       requireChatForWorkspace({

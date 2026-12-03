@@ -1,7 +1,7 @@
 ---
 title: A host tool names its path inputs
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -74,8 +74,8 @@ agent calls a host tool -> tooling.ts run -> declared path inputs -> reaches(own
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-host-tool-declares-its-path-inputs](task-01-a-host-tool-declares-its-path-inputs.md) | todo | - |
-| [02 - a-bounded-call-stays-in-its-folders](task-02-a-bounded-call-stays-in-its-folders.md) | todo | 01 |
+| [01 - a-host-tool-declares-its-path-inputs](task-01-a-host-tool-declares-its-path-inputs.md) | done | - |
+| [02 - a-bounded-call-stays-in-its-folders](task-02-a-bounded-call-stays-in-its-folders.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -83,10 +83,10 @@ agent calls a host tool -> tooling.ts run -> declared path inputs -> reaches(own
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-host-tool-declares-its-path-inputs.md](task-01-a-host-tool-declares-its-path-inputs.md).
+- **Done so far:** tasks 01 and 02.
+- **Next action:** Softov's review.
 - **Open questions:** none.
-- **Watch out for:** `ahp_resource` also reads `vscode-agent-client://` URIs, which name no local path.
+- **Watch out for:** `ahp_resource` also reads `vscode-agent-client://` URIs, which name no local path, so a URI of another scheme is skipped. `paths` takes a dotted name for an object input, as `scope.folder` of the plan tools. A relative path is refused only for a caller the host bounds, since `create_session`'s `workspace` also takes a project name and a host that bounds nothing keeps it. The bot's `workspace` at `packages/bot/src/provider.ts` is a field of a bot's record and not of a tool, so it declares nothing. A path under an ask rule is read in `spawn.ts` from the call's `toolInput`, for a tool this host offered.
 
 ## Final verification checklist
 

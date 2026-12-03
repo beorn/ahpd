@@ -13,6 +13,7 @@ import { agentRefusal, CLOSING, noProvider } from './common.js';
 import { defaultAgentFor } from './defaultagent.js';
 import { heldToGrants, refusalReason } from './gate.js';
 import { mustReach } from './reach.js';
+import { accessLine, actorOf, actorOfConnection } from './accesslines.js';
 import {
   newChatScratchFolder, readCreateChatWorkspaceMeta, removeScratchFolder, requireNonScratchChatFolder,
   requireWorkspaceAuthority,
@@ -561,7 +562,10 @@ export function createChatMover(ctx: HostContext): (
       const owner = kept.owner(idOf(to));
       const refusal = await ctx.admitted(connection?.principal ?? (owner === undefined ? undefined : ctx.principalFor(owner)),
         ctx.charged.get(to)?.scope, dest.config, serving.provider, to, owner);
-      if (refusal !== undefined) throw new RpcError(-32009, refusal);
+      if (refusal !== undefined) {
+        accessLine(log, 'deny', actorOfConnection(connection), { action: 'chat:move', resource: to, rule: 'admission', reason: refusal });
+        throw new RpcError(-32009, refusal);
+      }
       if (byChat.get(chatUri)?.uri !== found.uri || sessions.get(found.uri) !== held)
         throw refused('notMovable', `Chat ${chatUri} can't be moved.`);
       if (sessions.get(to) !== dest) throw refused('destinationNotFound', `Session ${to} is not available.`);
@@ -1571,8 +1575,11 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           if (placed?.trusted === true) {
             const plugin = options.agentStarts?.[provider];
             const folder = placed.workingDirectory ?? (Array.isArray(params.workingDirectories) && typeof params.workingDirectories[0] === 'string' ? params.workingDirectories[0] : undefined);
-            if (folder === undefined ? plugin?.can?.('session:trust') !== true : !mayTrust(plugin, folder))
-              throw new RpcError(-32009, refusalReason(`plugin:${plugin?.by ?? 'unknown'}`, 'session:trust'), {});
+            if (folder === undefined ? plugin?.can?.('session:trust') !== true : !mayTrust(plugin, folder)) {
+              const by = `plugin:${plugin?.by ?? 'unknown'}`;
+              accessLine(log, 'deny', actorOf(by, { kind: 'plugin' }), { action: 'session:trust', method: 'createSession', provider, rule: 'grant', grant: 'session:trust', reason: refusalReason(by, 'session:trust') });
+              throw new RpcError(-32009, refusalReason(by, 'session:trust'), {});
+            }
           }
           if (placed?.computer !== undefined) {
             /*
@@ -1583,8 +1590,10 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
              */
             const who = connection.principal;
             if (heldToGrants(connection, options.users !== undefined) && computerSource(placed.computer) !== undefined
-              && who !== undefined && !who.can('computer:write'))
+              && who !== undefined && !who.can('computer:write')) {
+              accessLine(log, 'deny', actorOfConnection(connection), { action: 'computer:write', method: 'createSession', provider, rule: 'grant', grant: 'computer:write', reason: refusalReason(who.id, 'computer:write') });
               throw new RpcError(-32009, refusalReason(who.id, 'computer:write'), {});
+            }
             config.computer = placed.computer;
           }
           /*
@@ -1605,7 +1614,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
            * quietly working somewhere else would answer for a folder it was
            * never given.
            */
-          const reach = mustReach(options, connection);
+          const reach = mustReach(options, connection, log);
           for (const folder of wanted) await reach(folder);
           const asked = placed?.workingDirectory !== undefined ? localPath(placed.workingDirectory) : wanted[0];
           // None named, the daemon's `workspacelessFolder` says where it works.
@@ -1625,7 +1634,10 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
            * session is charged to.
            */
           const refused = await admitted(connection.principal, charged.get(uri)?.scope, config, provider, uri, ownerFor(connection));
-          if (refused !== undefined) throw new RpcError(-32009, refused);
+          if (refused !== undefined) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', resource: uri, rule: 'admission', reason: refused });
+            throw new RpcError(-32009, refused);
+          }
           /*
            * A worktree session runs in the folder the client picked until its
            * first send, which makes the tree and starts the session again in
@@ -1792,7 +1804,10 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           throw new RpcError(INVALID_PARAMS, 'The default chat uses its session\'s agent.');
         if (requested !== held.agent) {
           const refused = await admitted(connection.principal, charged.get(uri)?.scope, held.config, named, uri, kept.owner(idOf(uri)) ?? ownerFor(connection));
-          if (refused !== undefined) throw new RpcError(-32009, refused);
+          if (refused !== undefined) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'chat:agent', resource: uri, rule: 'admission', reason: refused });
+            throw new RpcError(-32009, refused);
+          }
           if (sessions.get(uri) !== held)
             throw new RpcError(AhpErrorCodes.SessionNotFound, `Session not found: ${uri}`);
         }
@@ -1824,7 +1839,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           owner: kept.owner(idOf(uri)),
           principal: connection.principal,
           root: connection.root === true,
-        });
+        }, log);
         const sourceKind = bag(params.source).kind;
         if (params.workingDirectories !== undefined || sourceKind === 'fork' || sourceKind === 'sideChat')
           throw new RpcError(INVALID_PARAMS, 'A chat workspace cannot be combined with working directories, a fork or a side chat.');

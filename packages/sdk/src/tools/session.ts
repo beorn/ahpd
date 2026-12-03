@@ -956,6 +956,7 @@ export const sessionTools = (): HostTool[] => [
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L300-L307
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L2255-L2258
      */
+    paths: ['workspaceFolder'],
     deferLoading: true,
     forSession: ({ startedWorkspaceless }) => (startedWorkspaceless === true ? { deferLoading: false } : undefined),
     run: (input, at) => {
@@ -1058,6 +1059,7 @@ export const sessionTools = (): HostTool[] => [
   },
   {
     definition: CREATE_SESSION,
+    paths: ['workspace'],
     /*
      * The `agent` input is one caller's list, so the definition is shaped for
      * the caller each time it is offered: an agent held by somebody else is

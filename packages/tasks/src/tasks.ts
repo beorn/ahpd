@@ -118,6 +118,7 @@ export function taskTools(store: TaskStore, options: TaskToolsOptions): HostTool
         },
         annotations: { title: 'Add Task', readOnlyHint: false, destructiveHint: false },
       },
+      paths: ['folder'],
       run: async (input, at) => {
         const tool = 'task_add';
         const title = textOf(tool, input, 'title');
@@ -190,6 +191,7 @@ export function taskTools(store: TaskStore, options: TaskToolsOptions): HostTool
         },
         annotations: { title: 'Set Task', readOnlyHint: false, destructiveHint: false },
       },
+      paths: ['folder'],
       run: async (input, at) => {
         const tool = 'task_set';
         const id = textOf(tool, input, 'task');

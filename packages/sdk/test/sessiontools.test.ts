@@ -971,7 +971,8 @@ describe('what a session tool asks of the turn it runs in', () => {
     const before = await chats();
     const scratch = uriOf(join(chatScratchRoot(), 'a-chat-of-its-own'));
     for (const [input, text] of [
-      [{ workspace: 'relative/folder' }, 'must be an absolute file URI with no query or fragment'],
+      // A member's call is held to their folders first, and that check refuses a relative path by its input.
+      [{ workspace: 'relative/folder' }, 'workspace must be an absolute path or a file URI'],
       [{ workspace: `${uriOf(root)}?branch=main` }, 'must be an absolute file URI with no query or fragment'],
       [{ workspace: `${uriOf(root)}#top` }, 'must be an absolute file URI with no query or fragment'],
       [{ workspace: scratch }, "is a chat's own scratch folder"],

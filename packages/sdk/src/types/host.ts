@@ -1615,6 +1615,18 @@ interface HostToolCommon {
    */
   confirm?: boolean;
   /**
+   * The inputs of this tool that hold a path or a `file:` URI.
+   *
+   * What a call is held to: before the tool runs, each one named here must be
+   * a place the session's owner reaches, and a path under one of their ask
+   * rules makes the call a question for a person. A name with a dot reads
+   * into an object input, as `scope.folder` does. An input that is absent or
+   * not a string is skipped, and a URI of another scheme than `file:` names
+   * no local path and is left alone. A tool that takes a path and does not
+   * name it here runs with the host's reach, whatever its caller may reach.
+   */
+  paths?: string[];
+  /**
    * The wording of the question a person is asked before this tool runs,
    * computed from the call's input, as VS Code's `IServerToolDisplay` words one.
    *

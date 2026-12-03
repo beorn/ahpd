@@ -1,4 +1,5 @@
 import { actorOf } from '../access/actor.js';
+import { asksFor } from '../access/resourcerules.js';
 import { reachOfCaller } from '../access/users.js';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -11,11 +12,13 @@ import { bag, isRecord, reason } from '../utils/values.js';
 import { childEnvironment } from '../machines/childenv.js';
 import { computerId, computersFor } from '../machines/computers.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
+import { pathsOfCall } from './toolpaths.js';
 import { deepFreeze, frozenCopy } from '../utils/frozen.js';
 import { joinTags } from '../utils/tags.js';
 import { nestedAgent } from '../sessions/nested.js';
 import type { NestedAsked } from '../sessions/nested.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
+import { accessLine } from './accesslines.js';
 import { meter } from '../usage/meter.js';
 import { rootServersFor } from './rootservers.js';
 import { linkIn } from '../automations/calllinks.js';
@@ -778,8 +781,37 @@ export function createSpawn(ctx: HostContext): Spawn {
     const ownerPrincipal = ownerOfTurn === undefined ? undefined : ctx.principalFor(ownerOfTurn);
     const policyAsks = ownerPrincipal?.asksAbout !== undefined
       && involvedPaths(approval.request).some((one) => ownerPrincipal.asksAbout?.(one) === true);
-    const managed = policyAsks || signal.managedApprovalRequired === true || managedSays === 'ask' || !eligible;
-    if (managedSays === 'deny' || isForbiddenSnapshotWrite(approval) || isDeniedByPermissions(approval, subCommands)) {
+    const ownerAsks = ownerPrincipal?.askRules;
+    /*
+     * A host tool's declared path inputs are paths the call names too: one
+     * under an ask rule makes the call a managed ask, as a read of it would.
+     * The tool is one this host offered, found by name as the operator's
+     * `host/<name>` rule finds it, and its input is the call's own.
+     */
+    const hostedTool = ownerAsks === undefined || toolName === undefined || mcpServerName !== undefined || contributor?.kind === 'client' ? undefined
+      : ctx.boundTools(session, chat, serving?.provider).find((one) => one.owner === undefined && one.paths !== undefined
+        && (toolName === one.definition.name || toolName.endsWith(`__${one.definition.name}`)));
+    const calledWith = ((): Record<string, unknown> => {
+      if (hostedTool === undefined) return {};
+      try {
+        const given = typeof action.toolInput === 'string' ? JSON.parse(action.toolInput) as unknown : action.toolInput;
+        return typeof given === 'object' && given !== null && !Array.isArray(given) ? given as Record<string, unknown> : {};
+      }
+      catch {
+        return {};
+      }
+    })();
+    const pathAsks = checked && (
+      (approval.request.path !== undefined && asksFor(ownerAsks, approval.request.path))
+      || pathsOfCall(hostedTool?.paths, calledWith).some((one) => asksFor(ownerAsks, one.path)));
+    const managed = policyAsks || signal.managedApprovalRequired === true || managedSays === 'ask' || pathAsks || !eligible;
+    const forbidden = isForbiddenSnapshotWrite(approval);
+    if (managedSays === 'deny' || forbidden || isDeniedByPermissions(approval, subCommands)) {
+      // The host answers this call itself, and no person is asked: one refusal, as the session's owner, who the call acts for.
+      accessLine(ctx.log, 'deny', ownerPrincipal === undefined ? actorOf(ownerOfTurn ?? 'nobody') : actorOf(ownerPrincipal.id, { principal: ownerPrincipal }), {
+        action: 'tool', resource: approval.request.path, tool: toolName, kind: approval.request.kind, session, chat,
+        rule: managedSays === 'deny' ? 'managed' : forbidden ? 'snapshot' : 'permissions', reason: 'host_policy',
+      });
       queueMicrotask(() => { backend()?.confirm(toolCallId, false, undefined, 'host_policy'); });
       return undefined;
     }

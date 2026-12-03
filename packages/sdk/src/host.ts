@@ -27,7 +27,7 @@ import type {
   SubscribeView, ToolDefinition,
 } from '@microsoft/agent-host-protocol';
 import type { WireTurn } from './types/wire.js';
-import { INVALID_PARAMS, RpcError, METHOD_NOT_FOUND, receive } from './rpc.js';
+import { INVALID_PARAMS, RpcError, METHOD_NOT_FOUND, ownerRefused, receive } from './rpc.js';
 import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
@@ -54,15 +54,15 @@ import type { StoredWorktree } from './types/sessions.js';
 import type { ChannelSubscriber, PublishOptions } from './types/plugin.js';
 import { MEMBER_ASK_PLUGIN, actorOf, askerOf, claimedBy, formatTurnLine } from './access/actor.js';
 import type { AskerClaim } from './access/actor.js';
+import { accessLine, actorOfConnection } from './host/accesslines.js';
 import { bag, ownerFilter, ownerOfPrincipal } from './utils/values.js';
 import { reason } from './host/common.js';
 import { clientQueueBytes, replayBytes } from './host/limits.js';
 import { annotationsSummaryOf } from './host/annotationssummary.js';
 import {
   ROOT, RESTART_NEEDED, isRootChannel, AUTOMATIONS, AUTOMATIONS_ME, spaceOf, servedIn, methodIn, named,
-  chatUriFor, subagentChatUri, WORKER_ACTIONS, toolCallOfSubagentChat, isAutomations, automationOwner,
+  ownerUriOf, chatUriFor, subagentChatUri, WORKER_ACTIONS, toolCallOfSubagentChat, isAutomations, automationOwner,
   parseResourceWatchChannelUri, schemeOf, annotationsChannelOf, annotationsChannelsOf, sessionOfAnnotations, SHARED_SCHEME,
-  ownerUriOf,
 } from './host/channels.js';
 import type { Space } from './host/channels.js';
 import { DELTA_WINDOW_MS, merger } from './host/deltas.js';
@@ -2913,7 +2913,21 @@ export function createHost(options: HostOptions): Host {
             const served = methodIn(options.methods, request.method);
             const handler = ownIn(handlers, request.method) ?? (served === undefined
               ? undefined
-              : async (params: Record<string, unknown> | undefined, _defer?: Defer) => served.method.handle(params ?? {}, connection.principal, connection.clientId, ownerFor(connection)));
+              : async (params: Record<string, unknown> | undefined, _defer?: Defer) => {
+                try {
+                  return await served.method.handle(params ?? {}, connection.principal, connection.clientId, ownerFor(connection));
+                } catch (error) {
+                  // A grant the served command's own check refuses is one more refusal, said as the gate's are.
+                  if (error instanceof RpcError && error.code === -32009) {
+                    const grant = refusedGrant(error.message);
+                    accessLine(ctx.log, 'deny', actorOfConnection(connection), {
+                      action: 'method', method: request.method, rule: 'grant',
+                      reason: grant === undefined || grant === '-' ? 'method-grant-refused' : `${connection.principal?.id ?? 'the caller'} may not ${grant} here`,
+                    });
+                  }
+                  throw error;
+                }
+              });
             /*
              * A method this host does not have is said, in the reference host's
              * words: a host that answered an empty success to it would leave the
@@ -2996,6 +3010,11 @@ export function createHost(options: HostOptions): Host {
                 needs: refusedGrant(error.message),
                 conn: connection.clientId || '-',
               });
+            }
+            // A record another owner holds, refused by a module with no log of its own: whichever door it came through ends here.
+            const held = ownerRefused(error);
+            if (held !== undefined) {
+              accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: 'record', method: request.method, resource: held.record, rule: 'owner', reason: (error as Error).message });
             }
             throw error;
           }

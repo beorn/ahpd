@@ -18,6 +18,8 @@ import { peopleChannels } from '../src/access/people.js';
 import { servedRecords } from '../src/resources/recordschannel.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Users } from '../src/types/users.js';
+import type { HostOptions } from '../src/types/host.js';
+import { parseAccessLine } from '../src/host/accesslines.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 type Bag = Record<string, any>;
@@ -43,7 +45,7 @@ beforeEach(() => {
 afterEach(() => { clearFolder(home); });
 
 /** A host serving the people channels and commands over the file in `home`. */
-const served = () => {
+const served = (over: Partial<HostOptions> = {}) => {
   const users = fileUsers({ path: usersFile });
   const lists = peopleChannels(users);
   const records = servedRecords('ahpd', lists.channels, lists.methods);
@@ -54,6 +56,7 @@ const served = () => {
     channels: records.channels,
     methods: records.methods,
     users,
+    ...over,
   });
   return { host, users, close: async () => { lists.close(); await host.close(); } };
 };
@@ -221,5 +224,17 @@ it('lets an admin and the root connection write any role and any person', async 
   expect(await users.roles()).toEqual(expect.arrayContaining([{ id: 'power', grants: ['*:*'] }]));
   expect(await users.grantsOfPerson('pe')).toEqual(['*:*']);
   expect(await users.grantsOfPerson('rp')).toEqual(['*:*']);
+  await close();
+});
+
+it('writes one deny line for a person the caller would raise above itself, naming the caller', async () => {
+  const lines: string[] = [];
+  const { host, users, close } = served({ onEvent: (message) => { lines.push(message); } });
+  const mo = await as(host, users, 'mo');
+
+  expect(await mo.call('x-ahpd/users/put', { id: 'mo', record: { roles: ['admin'] } })).toMatchObject({ code: -32009 });
+  const read = lines.flatMap((one) => { const line = parseAccessLine(one); return line?.ok === true && line.record.fields.method === 'x-ahpd/users/put' ? [line.record] : []; });
+  expect(read).toHaveLength(1);
+  expect(read[0]).toMatchObject({ decision: 'deny', fields: { actor: 'mo', principal: 'mo', rule: 'grant', reason: 'mo may not *:* here' } });
   await close();
 });

@@ -1,6 +1,6 @@
 ---
 title: A bounded call stays in its folders
-status: todo
+status: done
 depends: [task-01-a-host-tool-declares-its-path-inputs.md]
 layer: "sdk host"
 refs:
@@ -34,3 +34,5 @@ Before a host tool runs, each declared path input passes the session owner's fol
 - `node tools/test-run.mjs packages/sdk/test/file-access.test.ts` passes.
 
 ## Resume
+
+Done. `host/toolpaths.ts` finds the paths and asks `reach.ts`; `tooling.ts` runs the check before `one.run` for a session and a sessionless caller; `spawn.ts` counts a declared path under an ask rule as a managed ask.

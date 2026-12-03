@@ -1,7 +1,7 @@
 ---
 title: Each access decision is one line
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -70,8 +70,8 @@ ahpd audit -> reads daemon.log -> filters -> rows
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-access-line-names-its-actor](task-01-an-access-line-names-its-actor.md) | todo | - |
-| [02 - ahpd-audit-reads-the-lines](task-02-ahpd-audit-reads-the-lines.md) | todo | 01 |
+| [01 - an-access-line-names-its-actor](task-01-an-access-line-names-its-actor.md) | done | - |
+| [02 - ahpd-audit-reads-the-lines](task-02-ahpd-audit-reads-the-lines.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -79,8 +79,8 @@ ahpd audit -> reads daemon.log -> filters -> rows
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-an-access-line-names-its-actor.md](task-01-an-access-line-names-its-actor.md).
+- **Done so far:** tasks 01 and 02, and the second round: every refusal point task 01 *Resume* lists is covered (served commands, session start and move, automations, lifecycle, workspace, the `spawn.ts` host-policy denial, and the HTTP command scopes). Each access refusal and each allowed write is one line, and `ahpd audit` reads them back. The plan stays `active` until a person checks the final list.
+- **Next action:** check the final list below by hand, and read the points task 01 *Resume* leaves out on purpose.
 - **Open questions:** none.
 - **Watch out for:** the daemon log rotates at start; `ahpd audit` reads the moved file too.
 

@@ -125,7 +125,7 @@ export const actorOf = (
     member?: Readonly<{ id: string; proof: Provenance }>;
     habInstance?: Readonly<{ instance: HabInstance; proof: Provenance }>;
     kind?: ActorKind;
-  }>,
+  }> = {},
 ): ActorRecord => ({
   kind: known.kind ?? (id === 'root' ? 'agent-instance' : kindOf(known.principal)),
   id,

@@ -30,6 +30,7 @@ import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '..
 import { actorFields } from '../access/actor.js';
 import type { ActorRecord } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
+import { valueAt } from '../host/toolpaths.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { LogLevel } from '../log.js';
 import type { BoundTool } from '../types/agent.js';
@@ -906,7 +907,7 @@ const heldToRules = (
   if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { ...ids, tool: name, resource: '-', rule: rules }) };
   const resources: string[] = [];
   for (const key of declared) {
-    const said = input[key];
+    const said = Object.hasOwn(input, key) ? input[key] : valueAt(input, key);
     if (typeof said !== 'string') {
       return {
         refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,

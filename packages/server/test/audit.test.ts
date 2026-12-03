@@ -80,6 +80,14 @@ describe('ahpd audit reads the daemon log', () => {
     expect(said.stdout).not.toContain(ALLOW);
   });
 
+  it('filters by decision and rejects an unknown decision', async () => {
+    writeFileSync(log, `${ALLOW}\n${DENY}\n`);
+    const said = await run(['audit', '--decision', 'deny']);
+    expect(said.code).toBe(0);
+    expect(said.stdout.trim()).toBe(DENY);
+    await expect(run(['audit', '--decision', 'maybe'])).rejects.toThrow('allow or deny');
+  });
+
   it('covers a folder\'s children on segment boundaries, never by string prefix', async () => {
     const project = join(home, 'srv', 'project');
     const sibling = join(home, 'srv', 'project-other');

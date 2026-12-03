@@ -1,3 +1,4 @@
+import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, parse, relative, sep } from 'node:path';
@@ -6,8 +7,11 @@ import { clearFolder } from '../../../tools/holders.ts';
 import { echo } from '../../../examples/echo/agent.js';
 import { fileUsers } from '../src/access/users.js';
 import { createHost, ROOT } from '../src/host.js';
+import { hostTools } from '../src/tools/index.js';
+import { pathsOfCall } from '../src/host/toolpaths.js';
 import { fileResources, uriOf } from '../src/resources/resources.js';
 import { fileSessions } from '../src/sessions/sessions.js';
+import type { Agent, BoundTool, Start } from '../src/types/agent.js';
 import type { HostOptions } from '../src/types/host.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Terminal, TerminalStore } from '../src/types/terminals.js';
@@ -366,4 +370,147 @@ it('refuses a message that attaches a file outside the folders', async () => {
   const refusal = kept.seen.find((one) =>
     one.method === 'action' && typeof (one.params as { rejectionReason?: unknown }).rejectionReason === 'string');
   expect((refusal?.params as { rejectionReason?: string }).rejectionReason).toContain('outside the folders of ana');
+});
+
+/** A session of the signed-in person, and the host tools its agent was handed. */
+const withTools = async (extra: Partial<HostOptions> = {}): Promise<{ client: Client; tool: (name: string) => BoundTool }> => {
+  const base = echo({ path: root, pace: 0 });
+  const seen: Start[] = [];
+  const agent: Agent = { ...base, provider: 'base', displayName: 'Base', create: (start: Start) => { seen.push(start); return base.create(start); } };
+  const client = await signedIn({ agents: [agent], tools: hostTools(), ...extra });
+  await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/tooled', provider: 'base', workingDirectories: [uriOf(root)] } });
+  return {
+    client,
+    tool: (name) => {
+      const found = (seen.at(0)?.tools ?? []).find((one) => one.definition.name === name);
+      if (found === undefined) throw new Error(`${name} was not handed to the session`);
+      return found;
+    },
+  };
+};
+
+/** What running a tool came to: its answer, or the message it refused with. */
+const ran = async (tool: BoundTool, input: Record<string, unknown>): Promise<{ said?: string | undefined; refused?: string }> =>
+  Promise.resolve(tool.run?.(input)).then((said) => ({ said }), (error: Error) => ({ refused: error.message }));
+
+it('refuses ahp_resource outside the folders of the session\'s owner, and reads inside them', async () => {
+  const { tool } = await withTools();
+  const outsideRead = await ran(tool('ahp_resource'), { uri: uriOf(join(outside, 'secret.txt')) });
+  expect(outsideRead.refused).toContain('outside the folders of ana');
+  expect(outsideRead.refused).toContain(join(outside, 'secret.txt'));
+  // A bare path is the same place as its URI.
+  expect((await ran(tool('ahp_resource'), { uri: join(outside, 'secret.txt') })).refused).toContain('outside the folders of ana');
+
+  const inside = await ran(tool('ahp_resource'), { uri: uriOf(join(root, 'a.txt')) });
+  expect(inside.refused ?? '').not.toContain('outside the folders');
+});
+
+it('lets a URI of another scheme past the check, since it names no local path', async () => {
+  const { tool } = await withTools();
+  const answer = await ran(tool('ahp_resource'), { uri: 'vscode-agent-client://plugin/virtual/plugin/notes.md' });
+  expect(answer.refused ?? '').not.toContain('outside the folders');
+  expect(answer.refused ?? '').not.toContain('must be an absolute path');
+});
+
+it('refuses a relative path by the name of its input, and a workspace outside the folders', async () => {
+  const { tool } = await withTools();
+  const relativeOne = await ran(tool('create_session'), { relationship: 'independent', workspace: 'relative', prompt: 'x' });
+  expect(relativeOne.refused).toContain('workspace');
+  expect(relativeOne.refused).toContain('absolute');
+  const elsewhere = await ran(tool('create_session'), { relationship: 'independent', workspace: outside, prompt: 'x' });
+  expect(elsewhere.refused).toContain('outside the folders of ana');
+  const moved = await ran(tool('set_workspace'), { workspaceFolder: outside, isolation: false });
+  expect(moved.refused).toContain('outside the folders of ana');
+});
+
+it('holds a path the comment tools name to the same folders', async () => {
+  const { tool } = await withTools();
+  const listed = await ran(tool('listComments'), { resource: uriOf(join(outside, 'secret.txt')) });
+  expect(listed.refused).toContain('outside the folders of ana');
+});
+
+it('does not bound the tools of a host with fileAccess full or no users file', async () => {
+  const full = await withTools({ fileAccess: 'full' });
+  expect((await ran(full.tool('ahp_resource'), { uri: uriOf(join(outside, 'secret.txt')) })).refused ?? '').not.toContain('outside the folders');
+  expect((await ran(full.tool('create_session'), { relationship: 'independent', workspace: 'relative', prompt: 'x' })).refused ?? '').not.toContain('absolute path');
+});
+
+it('holds a sessionless tool to the caller\'s folders', async () => {
+  const host = hosting({
+    tools: [{
+      definition: { name: 'reads_path', description: 'reads', inputSchema: { type: 'object' as const, properties: { where: { type: 'string' } } } },
+      sessionless: true,
+      paths: ['where', 'nested.folder'],
+      run: () => 'read',
+    }],
+  });
+  const principal = await users.verify(token);
+  const bound = host.sessionlessTools(principal === undefined ? {} : { principal }).find((one) => one.definition.name === 'reads_path');
+  expect(await ran(bound as BoundTool, { where: join(root, 'a.txt') })).toEqual({ said: 'read' });
+  expect((await ran(bound as BoundTool, { where: join(outside, 'secret.txt') })).refused).toContain('outside the folders of ana');
+  expect((await ran(bound as BoundTool, { nested: { folder: outside } })).refused).toContain('outside the folders of ana');
+  expect((await ran(bound as BoundTool, { where: 'a.txt' })).refused).toContain('where');
+  expect(await ran(bound as BoundTool, { where: 3 })).toEqual({ said: 'read' });
+});
+
+it('reads a declared input as a path, dotted into objects, and skips what names none', () => {
+  const file = join(root, 'a.txt');
+  expect(pathsOfCall(['a', 'b.c', 'd', 'e', 'f'], {
+    a: uriOf(file), b: { c: file }, d: 'vscode-agent-client://x/y', e: 4,
+  })).toEqual([{ name: 'a', path: file }, { name: 'b.c', path: file }]);
+  expect(pathsOfCall(undefined, { a: file })).toEqual([]);
+  // One letter before the colon is a drive, so it is a path.
+  expect(pathsOfCall(['a'], { a: 'C:\\x' })).toEqual([{ name: 'a', path: 'C:\\x' }]);
+});
+
+it('holds a restored session\'s tools to its owner\'s folders before the owner connects again', async () => {
+  // ana's session outlives the host that opened it: after a restart, the
+  // session runs for a root connection before ana signs in, and this process
+  // has met nobody, so the owner is read from the users file.
+  mkdirSync(join(base, 'state'));
+  const sessions = () => fileSessions({ dir: join(base, 'state') });
+  const first = hosting({ sessions: sessions(), tools: hostTools() }).accept(peer());
+  await hello(first);
+  await signIn(first);
+  expect(await call(first, 'createSession', {
+    channel: 'ahp-session:/kept', provider: 'base', workingDirectories: [uriOf(root)],
+  })).toHaveProperty('result');
+  // One turn, so the store keeps the session for the next host.
+  const opened = await first.handle({ method: 'subscribe', params: { channel: 'ahp-session:/kept' } }) as { snapshot: { state: { defaultChat: string } } };
+  await first.handle({ method: 'subscribe', params: { channel: opened.snapshot.state.defaultChat } });
+  await call(first, 'dispatchAction', {
+    channel: opened.snapshot.state.defaultChat, clientSeq: 1,
+    action: { type: 'chat/turnStarted', turnId: 't0', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } },
+  });
+  for (const end = Date.now() + WAIT_MS; Date.now() < end;) {
+    const state = await first.handle({ method: 'subscribe', params: { channel: opened.snapshot.state.defaultChat } }) as { snapshot: { state: { turns?: unknown[] } } };
+    if ((state.snapshot.state.turns ?? []).length > 0) break;
+    await new Promise((done) => { setTimeout(done, 20); });
+  }
+  await made.splice(0).at(0)?.close();
+
+  const seen: Start[] = [];
+  const echoing = echo({ path: root, pace: 0 });
+  const agent: Agent = {
+    ...echoing, provider: 'base', displayName: 'Base',
+    create: (start: Start) => { seen.push(start); return echoing.create(start); },
+    // The conversation the backend still holds, as a backend replays it after a restart.
+    transcript: async () => [{
+      id: 't0', startedAt: new Date().toISOString(), message: { text: 'hi', origin: { kind: 'user' as const } },
+      responseParts: [], usage: undefined, state: 'complete' as const,
+    }],
+  };
+  const again = hosting({ sessions: sessions(), tools: hostTools(), agents: [agent] }).accept(peer(), undefined, true);
+  await hello(again);
+  const session = await again.handle({ method: 'subscribe', params: { channel: 'ahp-session:/kept' } }) as { snapshot: { state: { defaultChat: string } } };
+  const chat = session.snapshot.state.defaultChat;
+  await again.handle({ method: 'subscribe', params: { channel: chat } });
+  await call(again, 'dispatchAction', {
+    channel: chat, clientSeq: 1,
+    action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } },
+  });
+  for (const end = Date.now() + WAIT_MS; seen.length === 0 && Date.now() < end;) await new Promise((done) => { setTimeout(done, 20); });
+  const reader = (seen.at(0)?.tools ?? []).find((one) => one.definition.name === 'ahp_resource');
+  expect(reader).toBeDefined();
+  expect((await ran(reader as BoundTool, { uri: uriOf(join(outside, 'secret.txt')) })).refused).toContain('outside the folders of ana');
 });

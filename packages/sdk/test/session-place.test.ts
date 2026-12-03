@@ -14,6 +14,7 @@ import type { Agent, SessionPlace, Start } from '../src/types/agent.js';
 import type { LoaderContext } from '../src/types/plugin.js';
 import type { SessionStore } from '../src/types/sessions.js';
 import type { Grant } from '../src/types/users.js';
+import { parseAccessLine } from '../src/host/accesslines.js';
 
 /*
  * An agent that places the sessions a client creates on it.
@@ -52,13 +53,15 @@ const context = (): LoaderContext => ({
  * backend as `placed`, with `place` as its hook.
  */
 function placing({
-  grants, place, store, folders,
+  grants, place, store, folders, onEvent,
 }: {
   grants: Grant[];
   place?: (settings: Readonly<Record<string, unknown>>) => SessionPlace | undefined;
   store?: SessionStore;
   /** The folders the plugin registers as its own, which its contracts then announce. */
   folders?: string[];
+  /** Where the host's log lines go. */
+  onEvent?: (message: string) => void;
 }) {
   const sessions = store ?? memorySessions();
   const base = echo({ path: DIR, pace: 0 });
@@ -82,7 +85,7 @@ function placing({
   plugin.registerAgent(agent);
   for (const folder of folders ?? []) plugin.registerFolder(folder);
   const { options } = foldHostOptions({ path: DIR, agents: [], sessions, users: directory({ soft: ['session:*'] }) }, [contribution]);
-  return { host: createHost(options), sessions, told: () => told };
+  return { host: createHost(onEvent === undefined ? options : { ...options, onEvent }), sessions, told: () => told };
 }
 
 /** A client signed in as soft, who may make sessions and no machine. */
@@ -203,4 +206,16 @@ it('refuses a folder the manifest does not announce, and a relative one', () => 
 
   const announced = pluginHost('announced', context(), { contracts: { folders: ['its own'] } }).host;
   expect(() => { announced.registerFolder('relative/folder'); }).toThrow(/an absolute path/);
+});
+
+it('writes one deny line for a trusted place from a plugin without session:trust, with the plugin as the actor', async () => {
+  const lines: string[] = [];
+  const { host } = placing({ grants: ['session:create'], place: () => ({ workingDirectory: BOT, trusted: true }), onEvent: (message) => { lines.push(message); } });
+  const client = await open(host);
+
+  expect(await create(client, 'placed:/five')).toMatchObject({ code: -32009 });
+
+  const read = lines.flatMap((one) => { const line = parseAccessLine(one); return line?.ok === true ? [line.record] : []; });
+  expect(read).toHaveLength(1);
+  expect(read[0]).toMatchObject({ decision: 'deny', fields: { actor: 'plugin:bots', action: 'session:trust', rule: 'grant', grant: 'session:trust', method: 'createSession' } });
 });

@@ -19,6 +19,7 @@ import { fileUsers } from '../src/access/users.js';
 import { ROOT } from '../src/host/channels.js';
 import { fileResources } from '../src/resources/resources.js';
 import { echo } from '../../../examples/echo/agent.js';
+import { parseAccessLine } from '../src/host/accesslines.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { Bag } from '../src/types/common.js';
 import type { HostOptions, HostTool } from '../src/types/host.js';
@@ -1266,4 +1267,18 @@ it('checks no managed rule under managedRules handed, hands them on, and honours
   expect((await marked.turn('t1')).options).toEqual(ONCE);
   expect(answers).toEqual([]);
   await marked.host.close();
+});
+
+it('writes one deny line for a call the host refuses outright by its rules, with the tool and no command', async () => {
+  const lines: string[] = [];
+  const denied: (string | undefined)[] = [];
+  const denying = await serving(asking([], 'bash', undefined, {}, [], denied), { onEvent: (message) => { lines.push(message); } });
+  await denying.dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: [], deny: ['bash'] } } });
+  await denying.dispatch(CHAT, { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind: 'user' } } });
+  await until(() => denied.length > 0, 'the refusal');
+  expect(denied).toEqual(['host_policy']);
+  const read = lines.flatMap((one) => { const line = parseAccessLine(one); return line?.ok === true && line.record.fields.reason === 'host_policy' ? [line.record] : []; });
+  expect(read).toHaveLength(1);
+  expect(read[0]).toMatchObject({ decision: 'deny', fields: { action: 'tool', tool: 'bash', rule: 'permissions' } });
+  await denying.host.close();
 });

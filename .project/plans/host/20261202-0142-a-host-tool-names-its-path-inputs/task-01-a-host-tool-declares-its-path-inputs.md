@@ -1,6 +1,6 @@
 ---
 title: A host tool declares its path inputs
-status: todo
+status: done
 depends: []
 layer: "sdk tools"
 refs:
@@ -35,3 +35,5 @@ refs:
 - `node tools/test-run.mjs packages/sdk/test/tool-path-inputs.test.ts` passes.
 
 ## Resume
+
+Done. `paths` is on `HostToolCommon` and `BoundTool`. Declared by `ahp_resource`, `create_session`, `set_workspace`, the six comment tools, the plan tools (`scope.folder`) and `task_add`, `task_set` (`folder`). The bot has no tool with a path input.

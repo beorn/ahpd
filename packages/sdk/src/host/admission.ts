@@ -10,6 +10,7 @@ import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import { idOf } from '../sessions/catalog.js';
 import { parseMcpServerLogsChannel } from './mcplogs.js';
 import { bounded, outsideFolders, reaches } from './reach.js';
+import { accessLine as writeAccessLine, actorOfConnection } from './accesslines.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
@@ -219,6 +220,7 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
        * instead.
        */
       if (UNGATED.has(method)) return undefined;
+      writeAccessLine(ctx.log, 'deny', actorOfConnection(connection), { action: '-', method, reason: 'unclassified-method' });
       throw new RpcError(-32009, `This host has classified ${method} nowhere, so it serves it to nobody`);
     }
     const at = plain.indexOf(':');
@@ -382,14 +384,13 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
    */
   const denied = (
     method: string,
-    params: Record<string, unknown>,
     who: Principal,
     needed: readonly Grant[],
     excused: ReadonlySet<Grant>,
   ): void => {
     const missing = needed.find((one) => excused.has(one) !== true && !who.can(one));
     if (missing === undefined) return;
-    ctx.log(accessLine('deny', who, { action: missing, resource: '-', rule: '-', reason: 'no-grant' }), 'warn');
+    ctx.log(accessLine('deny', who, { action: missing, method, resource: '-', rule: '-', reason: 'no-grant' }), 'warn');
     // No `request` key: a role is not something a client can negotiate,
     // and the protocol says that field is omitted when no grant would
     // resolve the denial. Its absence is what tells a client to stop
@@ -413,10 +414,6 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
    * A plain read is measured before it is recorded, which is the ADR's own
    * rule; every refusal is written down either way.
    */
-  const AUDITED_ALLOWS = new Set([
-    'resourceWrite', 'resourceDelete', 'resourceMkdir', 'resourceMove', 'resourceCopy', 'resourceRequest',
-  ]);
-
   /**
    * What a role's rule bounds, refused by name (#39713, ADR-0037).
    *
@@ -474,7 +471,7 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
         ctx.log(accessLine('deny', who, { action: grant, resource: target.value, rule: rules, reason: 'outside-rule' }), 'warn');
         throw new RpcError(-32009, `${who.id} may not ${grant} here: ${target.value} is outside ${rules}`);
       }
-      if (AUDITED_ALLOWS.has(method)) {
+      if (method === 'resourceRequest') {
         ctx.log(accessLine('allow', who, { action: grant, resource: target.value, rule: selectorText(rule) }), 'info');
       }
     }
@@ -525,10 +522,10 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     if (ownsSession(owner, who)) return;
     const kind = sessionOwnerKind(owner);
     if (who.can('session:others')) {
-      ctx.log(accessLine('allow', who, { action: 'session:others', session, 'owner-kind': kind }), 'info');
+      ctx.log(accessLine('allow', who, { action: 'session:others', method, session, 'owner-kind': kind }), 'info');
       return;
     }
-    ctx.log(accessLine('deny', who, { action: 'session:others', session, 'owner-kind': kind, reason: 'not-owner' }), 'warn');
+    ctx.log(accessLine('deny', who, { action: 'session:others', method, session, 'owner-kind': kind, reason: 'not-owner' }), 'warn');
     throw new RpcError(-32009, sessionOthersRefusal(owner));
   };
 
@@ -577,11 +574,14 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
       const scheme = schemeOf(root);
       if (scheme !== '' && scheme !== 'file') return;
       return allowed(root).then((path) => {
-        if (!reaches(who, path)) throw outsideFolders(path, who);
+        if (!reaches(who, path)) {
+          writeAccessLine(ctx.log, 'deny', actorOfConnection(connection), { action: 'file:watch', resource: path, rule: 'folders', reason: 'outside-folders' });
+          throw outsideFolders(path, who);
+        }
       });
     };
     const check = (held: ReadonlySet<Grant>): void | Promise<void> => {
-      denied(method, params, who, needed, new Set([...held, ...own]));
+      denied(method, who, needed, new Set([...held, ...own]));
       ruleRefused(method, params, who, needed);
       ownerOfSession(method, params, who, needed);
       return fileWatch();

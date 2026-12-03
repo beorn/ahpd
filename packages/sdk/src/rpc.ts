@@ -33,6 +33,22 @@ export const RESUME_METADATA_MISSING = -32014;
 export const INTERNAL_ERROR = -32603;
 
 /**
+ * The refusal of a record another owner holds: `INVALID_PARAMS` and its own words, marked as an access refusal.
+ *
+ * The mark is what lets the host write the access line for it wherever it is caught, since the modules that
+ * throw it have no connection or log of their own. `record` is the id the message names.
+ */
+export const ownerRefusal = (message: string, record: string): RpcError =>
+  new RpcError(INVALID_PARAMS, message, { access: 'deny', rule: 'owner', record });
+
+/** Whether an error is one `ownerRefusal` built, and the record it names. */
+export const ownerRefused = (error: unknown): { record: string } | undefined => {
+  if (!(error instanceof RpcError) || error.code !== INVALID_PARAMS) return undefined;
+  const data = error.data as { access?: unknown; rule?: unknown; record?: unknown } | undefined;
+  return data?.access === 'deny' && data.rule === 'owner' && typeof data.record === 'string' ? { record: data.record } : undefined;
+};
+
+/**
  * An error carrying a JSON-RPC code, and whatever the client needs to act.
  *
  * The fields are declared and assigned rather than written as constructor

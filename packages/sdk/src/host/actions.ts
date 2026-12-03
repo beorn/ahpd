@@ -9,7 +9,8 @@ import { idOf, Status } from '../sessions/catalog.js';
 import { disableConditionsProblem } from '../automations/automations.js';
 import { localPath } from '../resources/fileuri.js';
 import { reason } from '../utils/values.js';
-import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, ownsSession, pushedPermissionsNeed, sessionOthersRefusal, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
+import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, ownsSession, pushedPermissionsNeed, sessionOthersRefusal, sessionOwnerKind, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
 import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, isRootChannel, ownerUriOf, ROOT, schemeOf, spaceOf, toolCallOfSubagentChat, WORKER_ACTIONS } from './channels.js';
 import { chatAction, chatFlag, readAggregate, sessionFlag } from './chatactions.js';
 import { HOSTS_OWN } from './common.js';
@@ -205,6 +206,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
       }
       if (needed !== undefined && !who.can(needed)) {
         refusalsOf(ctx.log).refused({ principal: who.id, method: type, needs: needed, conn: connection.clientId || '-' });
+        accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: needed, method: type, reason: 'no-grant' });
         no(`${who.id} may not ${needed} here`);
         return;
       }
@@ -221,6 +223,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         const session = ownerUriOf(ctx.sessionFor(channel));
         const owner = kept.owner(idOf(session));
         if (!ownsSession(owner, who) && !who.can('session:others')) {
+          accessLine(ctx.log, 'deny', actorOfConnection(connection), {
+            action: 'session:others', method: type, session, 'owner-kind': sessionOwnerKind(owner), reason: 'not-owner',
+          });
           no(sessionOthersRefusal(owner));
           return;
         }

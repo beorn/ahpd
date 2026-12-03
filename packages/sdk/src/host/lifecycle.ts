@@ -31,6 +31,7 @@ import type { MessageChatAttachment } from '@microsoft/agent-host-protocol';
 import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
 import type { Connection } from '../types/host.js';
+import { accessLine, actorOf } from './accesslines.js';
 import type { Agent, SessionMachine } from '../types/agent.js';
 import type { StoredWorktree } from '../types/sessions.js';
 import type { Worktrees } from '../types/worktrees.js';
@@ -876,12 +877,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     if (typeof acting === 'string') {
       if (acting.startsWith('root:') || kept.owner(idOf(uri)) === acting) return;
       log.warn(`${acting} tried to delete ${uri}, which is not theirs`);
+      accessLine(log, 'deny', actorOf(acting), { action: 'session:delete', resource: uri, rule: 'owner', reason: 'not-owner' });
       throw new RpcError(-32009, "Only the session's owner can delete it.");
     }
     const owner = kept.owner(idOf(uri));
     if (ownsSession(owner, acting)) return;
     if (acting.can('session:others') || acting.can('session:*')) return;
     log.warn(`${acting.id} tried to delete ${uri}, which is not theirs`);
+    accessLine(log, 'deny', actorOf(acting.id, { principal: acting }), { action: 'session:delete', resource: uri, rule: 'owner', reason: 'not-owner' });
     throw new RpcError(-32009, "Only the session's owner can delete it.");
   };
 

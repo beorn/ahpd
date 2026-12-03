@@ -5,6 +5,8 @@ import { allowed, uriOf } from '../resources/resources.js';
 import { pathKey } from './common.js';
 import type { Connection, HostOptions } from '../types/host.js';
 import type { Principal } from '../types/users.js';
+import type { Logger } from '../log.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
 
 /**
  * A person's folders, and the parents of them a folder dialog walks through.
@@ -89,8 +91,14 @@ export const outsideFolders = (path: string, who: Principal | undefined): RpcErr
 export const mustReach = (
   options: Pick<HostOptions, 'users' | 'fileAccess'>,
   connection: Pick<Connection, 'root' | 'principal'>,
+  log?: Logger,
+  /** Extra fields for the refusal's line, such as the tool whose input named the path. */
+  said: Readonly<Record<string, string>> = {},
 ): (path: string) => Promise<void> => async (path) => {
   if (!bounded(options, connection)) return;
   const real = await allowed(uriOf(path));
-  if (!reaches(connection.principal, real)) throw outsideFolders(real, connection.principal);
+  if (!reaches(connection.principal, real)) {
+    accessLine(log, 'deny', actorOfConnection(connection), { action: 'folder', resource: real, rule: 'folders', reason: 'outside-folders', ...said });
+    throw outsideFolders(real, connection.principal);
+  }
 };

@@ -9,7 +9,7 @@
 
 import { output } from '@cofold/commands';
 import type { Command, Registry } from '@cofold/commands';
-import { running, statusLine } from '../daemon.js';
+import { NO_ACCESS_POLICY, running, statusLine } from '../daemon.js';
 import { readPluginFailures } from '../pluginfailures.js';
 import { checkingUpdates, updateLine } from '../update.js';
 import { manifest } from '../version.js';
@@ -60,6 +60,9 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
     if (found.automations !== undefined) text += `automations ${found.automations}\n`;
     const skipped = served === undefined ? skippedOnDisk() : found.skipped;
     if (skipped !== undefined) for (const line of skipped) text += `skipped: ${line}\n`;
+    // Read from the record's announcement; a served status describes the process, whose record says the same.
+    const open = 'noAccessPolicy' in found ? found.noAccessPolicy : undefined;
+    if (open !== undefined) text += `${NO_ACCESS_POLICY}: ${open}\n`;
     if (served === undefined) {
       const options = optionsFrom(context.input as Readonly<Record<string, unknown>>);
       if (checkingUpdates(options.updateCheck)) text += updateLine(manifest()) ?? '';
@@ -72,6 +75,7 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
       startedAt: found.startedAt,
       ...(found.automations === undefined ? {} : { automations: found.automations }),
       ...(skipped === undefined || skipped.length === 0 ? {} : { skipped }),
+      ...(open === undefined ? {} : { noAccessPolicy: open }),
       ...(found.service === undefined ? {} : { service: found.service }),
     }, text);
   },

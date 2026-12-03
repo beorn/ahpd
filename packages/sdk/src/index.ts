@@ -127,6 +127,7 @@ export { fileSessions, memorySessions, migrateSessions } from './sessions/sessio
 export type { FileSessionOptions } from './sessions/sessions.js';
 export { fileUsage, usageMethods, usageProvider } from './usage/usage.js';
 export type { FileUsageOptions, UsageAnswers, UsageNamedGroup, UsagePeriods, UsagePool, UsageProvider, UsageProviderOptions } from './usage/usage.js';
+export { accessLine, actorOfConnection } from './host/accesslines.js';
 export { createMinuteMeter } from './usage/minute.js';
 export type { MinuteMeter } from './usage/minute.js';
 export { checkKeyLimits, checkPolicy, filePolicies, memoryPolicies } from './access/policies.js';

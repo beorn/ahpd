@@ -10,7 +10,7 @@
 
 import type { AuthorizeRequest } from '@cofold/commands';
 import { HttpError } from '@cofold/remote';
-import { refusalReason, type Grant, type Principal } from '@ahpd/sdk';
+import { accessLine, actorOf, refusalReason, type Grant, type Logger, type Principal } from '@ahpd/sdk';
 import { isRoot, SIGN_IN } from './authorize.js';
 
 declare module '@cofold/commands' {
@@ -42,6 +42,18 @@ declare module '@cofold/commands' {
 export const deploymentOnly = (id: string, what: string): string =>
   `${id} may not ${what} here; only the deployment token may`;
 
+/** Where a refused command is written as an access line: the daemon's log, once it is running. */
+let refusals: Logger | undefined;
+
+/** Hands the daemon's log to the checks below, so each refusal over HTTP is one line in it. */
+export const writeRefusalsTo = (log: Logger | undefined): void => { refusals = log; };
+
+/** A command refused to `actor`, written as one access line, and the error that says so. */
+export const refusedCommand = (actor: Principal, command: string, grant: string | undefined, reason: string, status = 403): HttpError => {
+  accessLine(refusals, 'deny', actorOf(actor.id, { principal: actor }), { action: 'command', method: command, rule: grant === undefined ? 'deployment-only' : 'grant', grant, reason });
+  return new HttpError(status, reason);
+};
+
 export function checkScopes(request: AuthorizeRequest): void {
   if (request.context.surface === 'cli') return;
   const actor = request.context.request?.actor as Principal | undefined;
@@ -49,7 +61,7 @@ export function checkScopes(request: AuthorizeRequest): void {
   // credential would have been asked for, rather than served as a stranger.
   if (actor === undefined) throw new HttpError(401, SIGN_IN);
   const only = request.command.meta?.deploymentTokenOnly;
-  if (only !== undefined && !isRoot(actor)) throw new HttpError(403, deploymentOnly(actor.id, only));
+  if (only !== undefined && !isRoot(actor)) throw refusedCommand(actor, request.command.id, undefined, deploymentOnly(actor.id, only));
   const missing = request.scopes.find((one) => !actor.can(one as Grant));
-  if (missing !== undefined) throw new HttpError(403, refusalReason(actor.id, missing as Grant));
+  if (missing !== undefined) throw refusedCommand(actor, request.command.id, missing, refusalReason(actor.id, missing as Grant));
 }

@@ -1,13 +1,16 @@
 import { join } from 'node:path';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
-import { allowed, FileRootError, notServed, uriOf, writable } from '../resources/resources.js';
+import { coveringSelector, resolveTarget, selectorText } from '../access/resourcerules.js';
+import { allowed, FileRootError, notServed, pathOf, uriOf, writable } from '../resources/resources.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { need, served } from './common.js';
+import { NEEDS, ownIn } from './gate.js';
 import { buildResourceWatchChannelUri, schemeOf } from './channels.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
 import { TOOL_RESULT_RESOURCE_SCHEME } from '../resources/toolresults.js';
 import { bounded, outsideFolders, reaches, wayDown } from './reach.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
 import type { Entry, WriteMode } from '../types/resources.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
@@ -99,10 +102,27 @@ const CONFLICT = -32011;
    * Everything else resolves the whole path, links and `..` included, before
    * the comparison.
    */
-  const reachable = async (uri: string, mode: 'read' | 'write'): Promise<string> => {
+  const reachable = async (uri: string, mode: 'read' | 'write', method: string): Promise<string> => {
     const path = mode === 'write' ? await writable(uri) : await allowed(uri);
-    if (!reaches(connection.principal, path)) throw outsideFolders(path, connection.principal);
+    if (!reaches(connection.principal, path)) throw refusedOutside(path, method);
     return path;
+  };
+
+  /** The refusal for a path outside the folders, with its line in the log. */
+  const refusedOutside = (path: string, method: string): RpcError => {
+    accessLine(log, 'deny', actorOfConnection(connection), { action: ownIn(NEEDS, method), method, resource: path, rule: 'folders', reason: 'outside-folders' });
+    return outsideFolders(path, connection.principal);
+  };
+
+  /** One line for a write the store accepted, naming any selector that admitted the target. */
+  const mayWrite = (method: string, uri: string): void => {
+    const action = ownIn(NEEDS, method);
+    const isFile = fileUri(uri);
+    const rules = isFile && typeof action === 'string' ? connection.principal?.resourceRules?.(action) : undefined;
+    const resolved = rules?.kind === 'bounded' ? resolveTarget(pathOf(uri)) : undefined;
+    const selected = rules?.kind === 'bounded' && resolved?.ok ? coveringSelector(rules.selectors, resolved.value) : undefined;
+    const rule = selected === undefined ? (limited() && isFile ? 'folders' : 'open') : selectorText(selected);
+    accessLine(log, 'allow', actorOfConnection(connection), { action, method, resource: selected !== undefined && resolved?.ok ? resolved.value : uri, rule });
   };
 
   /**
@@ -117,7 +137,7 @@ const CONFLICT = -32011;
     const path = await allowed(uri);
     if (reaches(connection.principal, path)) return 'all';
     if (wayDown(connection.principal, path)) return 'way-down';
-    throw outsideFolders(path, connection.principal);
+    throw refusedOutside(path, 'resourceList');
   };
 
   /**
@@ -154,7 +174,7 @@ const CONFLICT = -32011;
       const uri = String(params.uri ?? '');
       const file = fileUri(uri);
       const held = limited() && file;
-      const checked = held ? uriOf(await reachable(uri, 'read')) : uri;
+      const checked = held ? uriOf(await reachable(uri, 'read', 'resourceRead')) : uri;
       // The `before` side of an edit is not a file on disk - it is what a
       // file used to be - so the changeset source is asked before the
       // scheme is: it answers only for the URIs it minted, and a scheme a
@@ -213,7 +233,7 @@ const CONFLICT = -32011;
     createResourceWatch: async (params) => {
       const uri = String(params.uri ?? '');
       // A watch is a read, and the folder it names is bounded as one.
-      if (limited() && fileUri(uri)) await reachable(uri, 'read');
+      if (limited() && fileUri(uri)) await reachable(uri, 'read', 'createResourceWatch');
       const store = need(storeFor(uri), 'createResourceWatch');
       need(store.watch, 'createResourceWatch');
       const items = (value: unknown): string[] => {
@@ -255,7 +275,7 @@ const CONFLICT = -32011;
       const uri = String(params.uri ?? '');
       // The final entry is checked as itself, without following it: the store
       // is what refuses to open a link there.
-      if (limited() && fileUri(uri)) await reachable(uri, 'write');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write', 'resourceWrite');
       const encoding = params.encoding === 'base64' ? 'base64' as const : 'utf-8' as const;
       /*
        * Whose the write is, handed on to the store, and who is asking.
@@ -295,6 +315,7 @@ const CONFLICT = -32011;
         ...(params.createOnly === true ? { createOnly: true } : {}),
         ...(typeof params.ifMatch === 'string' ? { ifMatch: params.ifMatch } : {}),
       }, owner, writer === '' ? undefined : writer, connection.principal);
+      mayWrite('resourceWrite', uri);
       void fire({ type: 'resource_write', uri });
       log.debug(`${connection.clientId} wrote ${uri}`);
       wroteThrough(uri);
@@ -304,7 +325,7 @@ const CONFLICT = -32011;
     },
     resourceDelete: async (params) => {
       const uri = String(params.uri ?? '');
-      if (limited() && fileUri(uri)) await reachable(uri, 'write');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write', 'resourceDelete');
       /*
        * Whose the delete is, and who is asking, the pair a write carries.
        *
@@ -317,14 +338,16 @@ const CONFLICT = -32011;
       await served(need(storeFor(uri), 'resourceDelete').delete, 'delete', uri)(
         uri, params.recursive === true, owner, connection.principal,
       );
+      mayWrite('resourceDelete', uri);
       log.debug(`${connection.clientId} deleted ${uri}`);
       wroteThrough(uri);
       return {};
     },
     resourceMkdir: async (params) => {
       const uri = String(params.uri ?? '');
-      if (limited() && fileUri(uri)) await reachable(uri, 'write');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write', 'resourceMkdir');
       await served(need(storeFor(uri), 'resourceMkdir').mkdir, 'mkdir', uri)(uri);
+      mayWrite('resourceMkdir', uri);
       wroteThrough(uri);
       return {};
     },
@@ -340,13 +363,14 @@ const CONFLICT = -32011;
       const source = String(params.source ?? '');
       const destination = String(params.destination ?? '');
       if (limited()) {
-        if (fileUri(source)) await reachable(source, 'read');
-        if (fileUri(destination)) await reachable(destination, 'write');
+        if (fileUri(source)) await reachable(source, 'read', 'resourceMove');
+        if (fileUri(destination)) await reachable(destination, 'write', 'resourceMove');
       }
       const held = storeFor(source);
       await served(need(held, 'resourceMove').move, 'move', source)(
         source, destination, params.failIfExists === true,
       );
+      mayWrite('resourceMove', destination);
       log.debug(`${connection.clientId} moved ${source} to ${destination}`);
       wroteThrough(source);
       wroteThrough(destination);
@@ -356,13 +380,14 @@ const CONFLICT = -32011;
       const source = String(params.source ?? '');
       const destination = String(params.destination ?? '');
       if (limited()) {
-        if (fileUri(source)) await reachable(source, 'read');
-        if (fileUri(destination)) await reachable(destination, 'write');
+        if (fileUri(source)) await reachable(source, 'read', 'resourceCopy');
+        if (fileUri(destination)) await reachable(destination, 'write', 'resourceCopy');
       }
       const held = storeFor(source);
       await served(need(held, 'resourceCopy').copy, 'copy', source)(
         source, destination, params.failIfExists === true,
       );
+      mayWrite('resourceCopy', destination);
       wroteThrough(destination);
       return {};
     },
@@ -643,7 +668,7 @@ const CONFLICT = -32011;
         // and for nothing else outside the folders.
         const path = await allowed(uri);
         if (!reaches(connection.principal, path) && !wayDown(connection.principal, path))
-          throw outsideFolders(path, connection.principal);
+          throw refusedOutside(path, 'resourceResolve');
       }
       return await served(need(storeFor(uri), 'resourceResolve').resolve, 'resolve', uri)(
         uri,

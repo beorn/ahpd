@@ -80,7 +80,7 @@ import {
   loggerOf,
 } from '@ahpd/sdk';
 import { logLine, written } from '../logline.js';
-import { CONTAINER_STOP, CONTROL_ENV, DETACHED_ENV, SERVICE_ENV, claim, forget, recordOf, running, serviceIn, start as startDaemon, sweepTemps } from '../daemon.js';
+import { CONTAINER_STOP, CONTROL_ENV, DETACHED_ENV, NO_ACCESS_POLICY, SERVICE_ENV, claim, forget, recordOf, running, serviceIn, start as startDaemon, sweepTemps } from '../daemon.js';
 import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
@@ -91,6 +91,7 @@ import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
 import { servedRegistry, type ServedFacts } from './served.js';
 import { updateMethod } from './update.js';
+import { writeRefusalsTo } from './scopes.js';
 import { connectorModels, proxyHandler, type ProxyOptions } from '../proxy/listener.js';
 import { modelCatalog } from '../proxy/catalog.js';
 import { hostAdapters } from '../proxy/adapters.js';
@@ -461,6 +462,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   const stamp = (line: string, level: LogLevel = 'info'): void => {
     if (written(level, options.logLevel)) process.stderr.write(`${logLine(line, level, options.logTime, process.stderr)}\n`);
   };
+  writeRefusalsTo(loggerOf(stamp));
   for (const warning of options.warnings) stamp(warning, 'warn');
   /** The keep-awake helper's log, which says each kind of failure once. */
   const keepAwakeLog = oncePerProcess({ warn: (line) => { stamp(line, 'warn'); }, debug: (line) => { stamp(line, 'debug'); } });
@@ -2571,7 +2573,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // #39713 acceptance row 7, from the @cto-signed design (ADR-0037): a host that declares no policy keeps the
     // trust-everyone behaviour but says so once, here, rather than keeping it silently. A host with a users file
     // says nothing: the sign-in line above already says who may connect.
-    + (users === undefined ? 'no access policy declared: every local connection has admin reach\n' : '')
+    + (users === undefined ? `${NO_ACCESS_POLICY}: every local connection has admin reach\n` : '')
     // A rule that does not resolve keeps its role's file actions refused by
     // name, and says so here once, so the problem is heard at start rather than
     // as a `-32009` on the first file call it refuses (#39713).

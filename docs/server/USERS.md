@@ -77,6 +77,26 @@ At a terminal `--user <id>` names whose tokens they are, and `--team <team>` nam
 
 `ahpd token list` shows the id, the label, the team for a team key, the grants, the scope, the meta, the creation date, the expiry and the limits of each token, and never a secret or a hash.
 
+## The access log
+
+Each access decision the host makes is one line in `daemon.log`, with the actor who asked: a refused grant, a path outside a person's folders, a session that is somebody else's, a host tool path outside the folders, and each write that is let through. A refusal is written at `warn`, a write at `info`, so a log level of `warn` keeps the refusals and drops the writes. A line holds ids, paths and the names of rules and grants, never a token, a secret or a file's contents, and a turn's start is one line too, with the actor it runs for.
+
+```
+2026-12-02 10:14:03.221 [warning] access deny actor=ana principal=ana principal-proof=proven:ahpd-auth member=absent member-proof=absent action=file:get method=resourceRead resource=/srv/other/a.txt rule=folders reason=outside-folders
+```
+
+`ahpd audit` reads those lines back from `daemon.log` and the file a start moved aside, oldest first. It reads the file and needs no running daemon.
+
+| Flag | Keeps |
+| --- | --- |
+| `--actor <id>` | Decisions about that actor. `unknown` is a line that names none |
+| `--decision allow\|deny` | Only one way the decision went |
+| `--resource <path or uri>` | An absolute path covers itself and what is under it; any other value matches as written |
+| `--since <span or date>` | Decisions at or after `10m`, `2h`, `1d` or an ISO date |
+| `--limit <n>` | The newest `n` that matched |
+
+`--json` prints one object per line. What `audit` did not show, and the files it read, is said on stderr.
+
 ## Roles
 
 | Role | Can |
@@ -117,6 +137,8 @@ The grant's place in the table of operations, and the refusal a caller reads, ar
 Under `fileAccess: controlled`, the default on a host with a users file, a person reaches nothing but those folders: the `file:` resource commands, the working folders of a session they start, a terminal's `cwd`, a file attached to a message, and a worktree whose disk usage is asked for are all held to them. A path is resolved through links and `..` before it is compared, so a link out is refused and one that lands back inside is served. A parent of an allowed folder lists only the entries on the way down to it, so a window's folder dialog can walk up to the root. A refusal is `-32009` and names the path. [RESOURCES.md](../sdk/RESOURCES.md#what-file-serves) has the commands and the way-down listing.
 
 Root, a plugin's own connection and a host with no users file reach the whole disk. `fileAccess: full` turns the question off for every admitted connection, which is what a host without users always did. The mode is set at start with `--file-access` or the `fileAccess` key, and the start line says which one is in force.
+
+A host with no users file admits every connection that passes its door as root. Its start says so in one line, `no access policy declared: every local connection has admin reach`, and `ahpd status` says it again.
 
 A shell or an agent runs as the daemon's user and reads what that user can. The folders bound the paths a person names to the host, not what a process they started opens.
 

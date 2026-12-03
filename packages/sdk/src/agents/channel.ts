@@ -83,7 +83,7 @@
  * offers in its mode now.
  */
 
-import { INVALID_PARAMS, INTERNAL_ERROR, RpcError } from '../rpc.js';
+import { INVALID_PARAMS, INTERNAL_ERROR, ownerRefusal, RpcError } from '../rpc.js';
 import { connectorRefusal } from '../connectors/fields.js';
 import type { ConnectorOwner } from '../types/connectors.js';
 import type { OwnerVerb } from '../channels/owners.js';
@@ -1114,7 +1114,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     if (found === undefined) {
       throw new RpcError(INVALID_PARAMS, `${field} names ${id}, and this host serves no ${adapter} connector with that id`);
     }
-    throw new RpcError(INVALID_PARAMS, `${field} names ${id}, which belongs to ${found.owner ?? 'nobody'}, so ${owner} may not use it`);
+    throw ownerRefusal(`${field} names ${id}, which belongs to ${found.owner ?? 'nobody'}, so ${owner} may not use it`, id);
   };
 
   /**

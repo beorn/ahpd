@@ -31,6 +31,9 @@ import { AGENT_CLIENT_SCHEME } from './clienturi.js';
 import { agentRefusal, mapAtMost, need, noProvider, pathKey } from './common.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { asksForTool } from './permissions.js';
+import { holdCallToFolders, pathsOfCall } from './toolpaths.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
+import { bounded } from './reach.js';
 import { HOST_ASK } from './asking.js';
 import { unattended } from './shellauth.js';
 import { preambleOf } from './preamble.js';
@@ -2129,6 +2132,21 @@ export function createTooling(ctx: HostContext): Tooling {
    * Read off the chat rather than remembered, because a turn begins and ends
    * without this host being consulted: the backend is what holds the state.
    */
+  /**
+   * Who a session's host tool call acts for, as the reach check reads it.
+   *
+   * The host's own session, a plugin's and one nobody owns are not bounded. A
+   * person's is held to their folders: the principal this process met, or the
+   * one the users file answers for them, since a session can run after a
+   * restart before its owner connects again. An owner neither answers for, such
+   * as a person since removed, reaches no folder: the check fails closed.
+   */
+  const actingFor = async (owner: Owner | undefined): Promise<Pick<Connection, 'root' | 'principal'> | undefined> => {
+    if (owner === undefined || owner.startsWith('root:') || owner.startsWith('plugin:')) return { root: true };
+    const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);
+    return known === undefined ? undefined : { principal: known };
+  };
+
   const activeTurnOf = (chatUri: string): string | undefined => {
     const chat = byChat.get(chatUri)?.chat;
     const active = chat === undefined ? undefined : (chat.chatState() as { activeTurn?: { id?: unknown } }).activeTurn;
@@ -3266,6 +3284,8 @@ export function createTooling(ctx: HostContext): Tooling {
       const asked = one.forSession?.(session);
       const definition = asked?.definition === undefined ? one.definition : { ...one.definition, ...asked.definition };
       const person = callerPerson(caller);
+      const paths = one.paths ?? one.resourceInputs;
+      const resourceInputs = one.resourceInputs ?? one.paths;
       return [{
         /*
          * A frozen copy, as for a session: this one leaves the host with a
@@ -3292,8 +3312,10 @@ export function createTooling(ctx: HostContext): Tooling {
              * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agentHostManagedSettings.ts#L43-L47
              */
             if (options.managedRules !== 'handed' && asksForTool(options.eligibleForAutoApproval, `host/${definition.name}`)) {
+              accessLine(ctx.log, 'deny', actorOfConnection(caller), { action: 'tool', tool: definition.name, rule: 'eligibleForAutoApproval', reason: 'asks-every-time' });
               throw new Error(`${definition.name} asks every time: eligibleForAutoApproval names host/${definition.name}, and /mcp has no session to ask in`);
             }
+            await holdCallToFolders(options, caller, definition.name, paths, input, ctx.log);
             const answer = await one.run(input, sessionlessContext(caller));
             void fire({ type: 'tool_call', tool: definition.name, ok: true, ...(person === undefined ? {} : { person }) });
             return answer;
@@ -3323,7 +3345,7 @@ export function createTooling(ctx: HostContext): Tooling {
         // What the tool touches, carried here as it is for a session's tools:
         // without it a bounded caller is refused every sessionless tool as
         // undeclared, which is what `/mcp` did before this (#39713).
-        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
+        ...(resourceInputs === undefined ? {} : { resourceInputs: [...resourceInputs] }),
       }];
     });
 
@@ -3472,6 +3494,8 @@ export function createTooling(ctx: HostContext): Tooling {
       // Deferred as the session asks, where it asks, as VS Code's
       // `getDefinitionForSession` answers a definition's `deferLoading`.
       const deferLoading = one.forSession?.(toolSession(uri, provider))?.deferLoading ?? one.deferLoading;
+      const paths = one.paths ?? one.resourceInputs;
+      const resourceInputs = one.resourceInputs ?? one.paths;
       return {
         /*
          * A frozen copy: this one leaves the host with the backend, and a
@@ -3484,6 +3508,21 @@ export function createTooling(ctx: HostContext): Tooling {
         // ran. Raising it before would report an attempt as a result.
         run: async (input: Record<string, unknown>, call?: ToolCallFacts): Promise<string> => {
           try {
+            /*
+             * Held to the session owner's folders before it runs: the
+             * agent acts for the person who owns the session, so it reaches
+             * what they reach. A session no person owns, or one owned by
+             * the host itself or a plugin, is not bounded.
+             */
+            if (paths !== undefined) {
+              const owner = kept.owner(idOf(uri));
+              const who = await actingFor(owner);
+              if (who !== undefined) await holdCallToFolders(options, who, definition.name, paths, input, ctx.log);
+              else if (bounded(options, {}) && pathsOfCall(paths, input).length > 0) {
+                accessLine(ctx.log, 'deny', actorOfConnection(undefined), { action: 'folder', tool: definition.name, owner: owner ?? 'nobody', rule: 'folders', reason: 'owner-not-in-users-file' });
+                throw new Error(`${definition.name} acts for ${owner ?? 'nobody'}, whom this host's users file does not name, so it reaches no folder.`);
+              }
+            }
             const answer = await one.run(input, toolContext(uri, chatUri, provider, call));
             void fire({ type: 'tool_call', session: uri, chat: chatUri, tool: definition.name, ok: true });
             return answer;
@@ -3502,6 +3541,7 @@ export function createTooling(ctx: HostContext): Tooling {
         },
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
+        ...(paths === undefined ? {} : { paths: [...paths] }),
         ...(one.display === undefined ? {} : { display: (input: Record<string, unknown>): ToolDisplay | undefined => {
           try {
             return one.display?.(input);
@@ -3512,7 +3552,7 @@ export function createTooling(ctx: HostContext): Tooling {
         } }),
         ...(deferLoading !== undefined ? { deferLoading } : {}),
         ...(one.overridesBuiltInTool !== undefined ? { overridesBuiltInTool: one.overridesBuiltInTool } : {}),
-        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
+        ...(resourceInputs === undefined ? {} : { resourceInputs: [...resourceInputs] }),
       };
     }),
   ];

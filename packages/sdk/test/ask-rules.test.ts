@@ -15,7 +15,8 @@ import { fileUsers } from '../src/access/users.js';
 import { asksFor } from '../src/host/permissions.js';
 import { pathRule } from '../src/access/permissionrules.js';
 import { ROOT } from '../src/host/channels.js';
-import { fileResources } from '../src/resources/resources.js';
+import { fileResources, uriOf } from '../src/resources/resources.js';
+import { hostTools } from '../src/tools/index.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { Bag } from '../src/types/common.js';
@@ -91,7 +92,7 @@ type Answer = [string, boolean, string | undefined];
  * The echo backend, asking a person about one read of `path` in every turn it
  * is sent, and keeping every answer it is handed.
  */
-const asking = (answers: Answer[], path: string, starts: Start[] = []): Agent => {
+const asking = (answers: Answer[], path: string, starts: Start[] = [], hosted?: { tool: string; input: Bag }): Agent => {
   const base = echo({ path: dir, pace: 50 });
   return {
     ...base,
@@ -104,10 +105,14 @@ const asking = (answers: Answer[], path: string, starts: Start[] = []): Agent =>
           session.sendMessage(...args);
           const turnId = args[0];
           const toolCallId = `call-${turnId}`;
-          start.emit('chat', { type: 'chat/toolCallStart', turnId, toolCallId, toolName: 'Read', displayName: 'Read' });
+          start.emit('chat', { type: 'chat/toolCallStart', turnId, toolCallId, toolName: hosted?.tool ?? 'Read', displayName: hosted?.tool ?? 'Read' });
           start.emit('chat', {
-            type: 'chat/toolCallReady', turnId, toolCallId, invocationMessage: 'Read a file', toolInput: path,
-            confirmationTitle: 'Read a file?', permissionKind: 'read', permissionPath: path,
+            type: 'chat/toolCallReady', turnId, toolCallId, invocationMessage: 'Read a file',
+            confirmationTitle: 'Read a file?',
+            // A host tool's call names its path in its input, and no permission path of the backend's.
+            ...(hosted === undefined
+              ? { toolInput: path, permissionKind: 'read', permissionPath: path }
+              : { toolInput: JSON.stringify(hosted.input) }),
           });
         },
         confirm: (toolCallId: string, approved: boolean, optionId?: string) => {
@@ -174,6 +179,31 @@ it('asks under the owner\'s folder rule whatever Allow All and the session\'s au
   await dispatch(ROOT, { type: 'root/configChanged', config: { globalAutoApproveEnabled: true } });
   expect((await turn('t1')).options).toEqual(ONCE);
   expect(answers).toEqual([]);
+  await host.close();
+});
+
+it('asks for a host tool whose declared path input is under the owner\'s folder rule, whatever Allow All says', async () => {
+  const answers: Answer[] = [];
+  const { host, dispatch, turn } = await serving(
+    { users: [{ id: 'ana', roles: ['member'], token: '', ask: [`folder:${vault}`] }] },
+    asking(answers, note, [], { tool: 'ahp_resource', input: { uri: uriOf(note) } }),
+    { tools: hostTools(), fileAccess: 'full' },
+  );
+  await dispatch(SESSION, { type: 'session/configChanged', config: { autoApprove: 'autoApprove' } });
+  await dispatch(ROOT, { type: 'root/configChanged', config: { globalAutoApproveEnabled: true } });
+  expect((await turn('t1')).options).toEqual(ONCE);
+  expect(answers).toEqual([]);
+  await host.close();
+});
+
+it('answers a host tool whose declared path input is outside every ask rule as it does today', async () => {
+  const answers: Answer[] = [];
+  const { host, turn } = await serving(
+    { users: [{ id: 'ana', roles: ['member'], token: '', ask: [`folder:${vault}`] }] },
+    asking(answers, note, [], { tool: 'ahp_resource', input: { uri: uriOf(join(dir, 'home')) } }),
+    { tools: hostTools(), fileAccess: 'full' },
+  );
+  expect((await turn('t1')).options).not.toEqual(ONCE);
   await host.close();
 });
 

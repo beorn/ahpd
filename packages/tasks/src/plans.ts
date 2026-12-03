@@ -104,6 +104,7 @@ export function planTools(store: TaskStore): HostTool[] {
         },
         annotations: { title: 'Create Plan', readOnlyHint: false, destructiveHint: false },
       },
+      paths: ['scope.folder'],
       run: async (input, at) => {
         const tool = 'plan_create';
         const title = textOf(tool, input, 'title');
@@ -203,6 +204,7 @@ export function planTools(store: TaskStore): HostTool[] {
         },
         annotations: { title: 'List Plans', readOnlyHint: true, destructiveHint: false },
       },
+      paths: ['scope.folder'],
       run: async (input) => {
         const tool = 'plan_list';
         const status = input.status;

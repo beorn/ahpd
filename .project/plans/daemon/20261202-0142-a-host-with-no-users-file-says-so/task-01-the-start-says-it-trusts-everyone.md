@@ -1,6 +1,6 @@
 ---
 title: The start says it trusts everyone
-status: todo
+status: done
 depends: []
 layer: "server"
 refs:
@@ -29,3 +29,9 @@ The announcement of a host with no users file has a line saying that every conne
 - `node tools/test-run.mjs packages/server/test/server-cli-start.test.ts` passes.
 
 ## Resume
+
+Built on 2026-12-03 from `origin/main` at `251502f61`.
+The line is `no access policy declared: every local connection has admin reach`, beorn's words from `0e696139c`, written after the `sign-in` line's place in `run.ts` when the host has no users file.
+`daemon.ts` reads it into the record as `noAccessPolicy`, after the exported `NO_ACCESS_POLICY`, and `ahpd status` prints it and gives it in `--json`.
+The line holds no `ws://` and no `sessions in`, which the record reads out of the whole announcement.
+`server-cli-start.test.ts` starts a host with no users file and one with a users file, and checks the start, the log and `status` for each.

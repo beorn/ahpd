@@ -776,7 +776,7 @@ export function createTerminalMethods(ctx: HostContext, conn: ConnectionContext)
        * their first folder where the daemon's home is not one of theirs. `/`
        * is read as no folder here, as it always was, and is not asked about.
        */
-      const reach = mustReach(options, conn.connection);
+      const reach = mustReach(options, conn.connection, ctx.log);
       if (given !== '' && given !== '/') await reach(given);
       const folder = given !== '' && given !== '/' && await stat(given).then((found) => found.isDirectory(), () => false);
       const home = process.env.HOME || process.env.USERPROFILE || process.cwd();

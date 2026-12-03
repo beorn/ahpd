@@ -342,7 +342,7 @@ export const settledMessage = async (
     id: idOf(uri),
     store: ctx.kept,
     connection,
-    reach: mustReach(ctx.options, connection),
+    reach: mustReach(ctx.options, connection, ctx.log),
     ...(ctx.options.attachmentFetchLimitBytes === undefined ? {} : { limit: ctx.options.attachmentFetchLimitBytes }),
     onProblem: (line) => { ctx.log.warn(`${uri}: ${line}`); },
   });
