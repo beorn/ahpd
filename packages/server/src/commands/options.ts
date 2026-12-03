@@ -115,6 +115,8 @@ export interface Options {
   agentOrchestrationLimitsScope: 'sessionTree' | 'session';
   /** What archiving a session does with a working tree that has changes nobody committed. */
   archiveDirtyWorktree: 'keep' | 'commit';
+  /** How a file a command writes during a turn shows before the turn ends. */
+  turnWrites: 'poll' | 'watch';
   /** Which base Branch Changes diffs against when nobody set one. */
   branchChangesBase: 'ref' | 'cut';
   /** What a session on a joined node does when that node's `ahpd join` restarts. */
@@ -815,6 +817,11 @@ export const serverFields = {
     type: 'string',
     enum: ['keep', 'commit'],
     description: 'What archiving a session does with a working tree that has uncommitted changes: keep leaves the tree, commit commits the changes on its branch and removes the tree.',
+  },
+  turnWrites: {
+    type: 'string',
+    enum: ['poll', 'watch'],
+    description: 'How a file a command writes during a turn shows before the turn ends: poll, the default, reads every folder of the session again every 2 s while its turn runs; watch opens a recursive watch on each working tree. Under either, a path under .git/refs/agents causes no read.',
   },
   branchChangesBase: {
     type: 'string',
@@ -1706,6 +1713,7 @@ const noCwd = input['noCwd'] === true;
     backendBackgroundWork: given('backendBackgroundWork') ?? 'drop',
     agentOrchestrationLimitsScope: given('agentOrchestrationLimitsScope') ?? 'sessionTree',
     archiveDirtyWorktree: given('archiveDirtyWorktree') ?? 'keep',
+    turnWrites: given('turnWrites') ?? 'poll',
     branchChangesBase: given('branchChangesBase') ?? 'ref',
     nodeRestart: given('nodeRestart') ?? 'end',
     pullRequestLookup: given('pullRequestLookup') ?? 'url',

@@ -73,6 +73,12 @@ export const PULL_REQUEST_BODY_LIMIT = 1000;
 export const PULL_REQUEST_POLL_MS = 60_000;
 
 /**
+ * How often a folder of a session with a running turn is read again under
+ * `turnWrites: poll`, so a command's files show before its turn ends.
+ */
+const TURN_WRITE_POLL_MS = 2000;
+
+/**
  * The three names the Git state reports for a recorded base ref: the full ref
  * itself, the same base with its remote and no `refs/` prefix, and the branch
  * name with no remote. A local base answers its own name for the last two.
@@ -131,6 +137,9 @@ export function createFacts(ctx: HostContext): Facts {
     options, sessions, owners, connections, worktreeOf, githubFacts, kept, log, getAuthToken, dispatch,
     dirOf, leadOf, changesetAt, changesetOf, catalogueOf, contentMoved, operationsMoved, listedMeta, wheres,
   } = ctx;
+  // How a running turn's writes are seen, from the host's own option: read as
+  // each turn starts, so a live push applies to the next turn.
+  ctx.turnWrites = options.turnWrites ?? 'poll';
 
   /**
    * The keys plugins add to a session's `_meta`.
@@ -1087,12 +1096,140 @@ export function createFacts(ctx: HostContext): Facts {
       for (const one of foldersOf(uri)) startFolderWatch(one.path);
     }
   };
+
+  /**
+   * A folder being read while a turn writes there: the sessions whose turn is
+   * running, and the timer or the watch that reads it.
+   *
+   * One of each per folder, so two sessions working in the same place share a
+   * timer or a watch, and neither closes it while the other's turn runs.
+   */
+  interface TurnReading {
+    sessions: Set<string>;
+    timer?: ReturnType<typeof setInterval> | undefined;
+    /** Whether the read a tick started is still running, which skips the next tick. */
+    reading: boolean;
+    stop?: (() => void) | undefined;
+  }
+  const turnReadings = new Map<string, TurnReading>();
+
+  /** Whether the session's own chat has a turn running, which is the turn a person reads. */
+  const turnRuns = (uri: string): boolean => {
+    const chat = sessions.get(uri)?.defaultChat;
+    const state = chat === undefined ? undefined : ctx.stateOf(chat);
+    return state?.activeTurn !== undefined && state.activeTurn !== null;
+  };
+
+  /** Close the timer or the watch a folder holds, and forget the folder. */
+  const closeTurnReading = (dir: string, held: TurnReading): void => {
+    if (held.timer !== undefined) clearInterval(held.timer);
+    held.timer = undefined;
+    held.stop?.();
+    held.stop = undefined;
+    if (turnReadings.get(dir) === held) turnReadings.delete(dir);
+  };
+
+  /** Drop the sessions whose turn no longer runs, and close the folder when none is left. */
+  const pruneTurnReading = (dir: string, held: TurnReading): void => {
+    for (const uri of [...held.sessions]) {
+      if (!sessions.has(uri) || !turnRuns(uri)) held.sessions.delete(uri);
+    }
+    if (held.sessions.size > 0) return;
+    closeTurnReading(dir, held);
+  };
+
+  /** Read the folder on every tick, and skip a tick while the read before it runs. */
+  const pollTurnWrites = (dir: string, held: TurnReading): void => {
+    if (held.stop !== undefined) {
+      held.stop();
+      held.stop = undefined;
+    }
+    if (held.timer !== undefined) return;
+    held.timer = setInterval(() => {
+      pruneTurnReading(dir, held);
+      if (held.timer === undefined) return;
+      // Two reads of one folder at once add nothing, and `git status` is not free.
+      if (held.reading || !watchedIn(dir)) return;
+      held.reading = true;
+      void refreshWatched(dir).finally(() => {
+        held.reading = false;
+        pruneTurnReading(dir, held);
+      });
+    }, TURN_WRITE_POLL_MS);
+    held.timer.unref?.();
+  };
+
+  /** Read the folder when its working tree changes, which a command's write does. */
+  const watchTurnWrites = (dir: string, held: TurnReading): void => {
+    if (held.timer !== undefined) {
+      clearInterval(held.timer);
+      held.timer = undefined;
+      held.reading = false;
+    }
+    if (held.stop !== undefined) return;
+    const stop = options.changes?.watchTree?.(dir, () => {
+      pruneTurnReading(dir, held);
+      if (held.sessions.size === 0) return;
+      void refreshWatched(dir);
+    });
+    if (stop === undefined) {
+      // A failed watch leaves the turn's end to read the folder again, and the
+      // next turn start or end tries the watch once more.
+      log.warn(`watching ${dir} for a turn's writes failed; its changes show when the turn ends`);
+      return;
+    }
+    held.stop = stop;
+  };
+
+  /** Read `dir` while the session's turn runs, under the mode set now. */
+  const startTurnReading = (dir: string, uri: string): void => {
+    let held = turnReadings.get(dir);
+    if (held === undefined) {
+      held = { sessions: new Set(), reading: false };
+      turnReadings.set(dir, held);
+    }
+    held.sessions.add(uri);
+    if (ctx.turnWrites === 'watch') watchTurnWrites(dir, held);
+    else pollTurnWrites(dir, held);
+  };
+
+  /** Drop the session from every folder, and close the folders no other turn reads. */
+  const stopTurnReading = (uri: string): void => {
+    for (const [dir, held] of [...turnReadings]) {
+      held.sessions.delete(uri);
+      if (held.sessions.size === 0) {
+        closeTurnReading(dir, held);
+        continue;
+      }
+      // A watch that failed is tried again as another turn there ends.
+      if (ctx.turnWrites === 'watch' && held.stop === undefined) watchTurnWrites(dir, held);
+    }
+  };
+
+  /*
+   * The session's own turn starts and ends on the event stream, where every
+   * action a person or a backend does passes. A worker's turn is not the
+   * session's and neither is another chat's, so the default chat's active turn
+   * is what both halves read, after its state has taken the action.
+   */
+  ctx.sessionEvents.turns((turn) => {
+    for (const one of foldersOf(turn.session)) startTurnReading(one.path, turn.session);
+  });
+  ctx.sessionEvents.watch((event) => {
+    if (event.kind !== 'turnCompleted' && event.kind !== 'turnCancelled' && event.kind !== 'turnFailed') return;
+    if (turnRuns(event.session)) return;
+    stopTurnReading(event.session);
+  });
+
   /** The watch on a directory, closed once no client watches a changeset of a session working in it. */
   const stopUnwatched = (dir: string): void => {
     for (const at of [dir, ...dirWatchers.keys()]) {
       if (watchedIn(at) || folderWatched(at)) continue;
       stopWatchingDir(at);
     }
+    // A session that went while its turn ran leaves no end event, so its
+    // folders are pruned here, where a session's going already lands.
+    for (const [at, held] of [...turnReadings]) pruneTurnReading(at, held);
   };
   /**
    * Ask GitHub about the branch a directory is on, answering whether what it

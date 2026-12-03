@@ -8,7 +8,7 @@ import type { HostOptions } from '../src/types/host.js';
 import type { ClientCallAnswer } from '../src/tools/clientcalls.js';
 import type { OnWire } from '../src/types/wire.js';
 import type { Peer } from '../src/types/rpc.js';
-import type { RunClientTool, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServers } from '../src/tools/server.js';
+import type { McpTrafficLine, RunClientTool, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServers } from '../src/tools/server.js';
 import type { ToolResultContent } from '@microsoft/agent-host-protocol';
 
 /*
@@ -97,6 +97,24 @@ describe('a session\'s tools server', () => {
     const { servers, endpoint } = serving();
     const { said } = await call(servers, endpoint, 'tools/call', { name: 'poke', arguments: { what: 'the turnstile' } });
     expect(said.result).toEqual({ content: [{ type: 'text', text: 'poked the turnstile' }] });
+  });
+
+  it('writes each request and answer to its server\'s log, and a failed call as an error', async () => {
+    const lines: McpTrafficLine[] = [];
+    const servers = toolServers({ origin: () => ORIGIN });
+    const opened = servers.open([
+      tool('peek', 'peeked'),
+      { definition: { name: 'broken' }, run: () => { throw new Error('the port was not there'); } },
+    ], undefined, 'list', undefined, undefined, (line) => { lines.push(line); }) as ToolsEndpoint;
+
+    await call(servers, opened, 'tools/call', { name: 'peek', arguments: { what: 'the turnstile' } });
+    await call(servers, opened, 'tools/call', { name: 'broken' });
+
+    expect(lines.map((one) => one.level)).toEqual(['debug', 'trace', 'debug', 'error']);
+    expect(lines[0]?.message).toContain('request tools/call');
+    expect(lines[0]?.message).toContain('the turnstile');
+    expect(lines[1]?.message).toBe('answer tools/call');
+    expect(lines[3]?.message).toBe('answer tools/call: failed');
   });
 
   it('says a tool that threw in the content, which is where a model reads it', async () => {

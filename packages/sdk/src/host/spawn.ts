@@ -49,7 +49,7 @@ import type { Connection } from '../types/host.js';
 import type { Session, SubagentChat, SubagentRequest } from '../types/session.js';
 import type { MessageAttachment } from '@microsoft/agent-host-protocol';
 import type { ResourceStore } from '../types/resources.js';
-import type { MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
+import type { MayRunTool, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
 import { isWorkspaceless } from './lifecycle.js';
 import { AGENT_HOST_WORKSPACELESS_INSTRUCTIONS } from '../vscode/workspacelessinstructions.js';
 import type { Move } from './lifecycle.js';
@@ -1440,6 +1440,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       runClient?: RunClientTool;
       toolsChanged?: ToolsChanged;
       mayRun?: MayRunTool;
+      name?: string;
     }): ToolsEndpoint | undefined => {
       if (bare) return undefined;
       const ruled = options.managedRules !== 'handed' && ask?.mayRun === undefined;
@@ -1451,6 +1452,15 @@ export function createSpawn(ctx: HostContext): Spawn {
           run: () => { throw new Error(`${name} asks every time: eligibleForAutoApproval names host/${name}, and this session's tools server puts no question`); },
         };
       });
+      /*
+       * The server's own log, under the name its customization carries: what
+       * the agent asked and what this host answered. A backend that names no
+       * server has no channel a client could subscribe to, so nothing is kept.
+       */
+      const named = ask?.name;
+      const traffic = named === undefined ? undefined : (line: McpTrafficLine): void => {
+        ctx.mcpLogs.write(uri, named, line.level, line.message);
+      };
       const opened = options.toolsServers?.open(
         held(ctx.boundTools(uri, chatUri, agent.provider)),
         ask?.runClient,
@@ -1468,6 +1478,7 @@ export function createSpawn(ctx: HostContext): Spawn {
             reach: reachOfCaller(who, ctx.options.users !== undefined),
           };
         },
+        traffic,
       );
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];
@@ -1478,12 +1489,22 @@ export function createSpawn(ctx: HostContext): Spawn {
     /** A pass-through to one upstream MCP server, closed with the session as a tools endpoint is. */
     const proxyServer = (upstream: ProxyUpstream): ProxyEndpoint | undefined => {
       if (bare) return undefined;
-      const opened = options.toolsServers?.openProxy(upstream);
+      // The configured server's name is the one its customization carries, so
+      // the log a client subscribes to is the log this traffic is written to.
+      const named = upstream.name;
+      const traffic = named === undefined ? undefined : (line: McpTrafficLine): void => {
+        ctx.mcpLogs.write(uri, named, line.level, line.message);
+      };
+      const opened = options.toolsServers?.openProxy(upstream, traffic);
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];
       open.push(opened);
       ctx.served.set(uri, open);
       return opened;
+    };
+    /** One MCP server's log, under the name its customization carries, for a backend that writes it. */
+    const mcpServerLog = (server: string, line: McpTrafficLine): void => {
+      ctx.mcpLogs.write(uri, server, line.level, line.message);
     };
     /*
      * What this backend is told about the folders it is handed.
@@ -1665,6 +1686,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       ...(plugins.length === 0 ? {} : { plugins }),
       ...(denied.length === 0 ? {} : { deniedMcpServers: denied }),
       ...(options.toolsServers === undefined ? {} : { toolsServer, proxyServer }),
+      mcpServerLog,
       // Resolved here rather than left for the backend to default, so what a
       // call waits is one number the host decided and a deployment set once.
       clientToolTimeoutMs: options.clientToolTimeoutMs ?? DEFAULT_CLIENT_TOOL_TIMEOUT_MS,

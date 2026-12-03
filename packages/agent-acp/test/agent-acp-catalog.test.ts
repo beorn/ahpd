@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
-import { uriOf } from '@ahpd/sdk';
+import { MCP_SERVER_LOGS_META_KEY, mcpServerLogsTemplate, uriOf } from '@ahpd/sdk';
 import type { Agent, Bag, BoundTool, ComputerPort, Emit, McpServer, MessageAttachment, Session, SessionMachine, Start } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { loadPlugins } from '../../server/src/plugins.js';
@@ -662,12 +662,14 @@ describe('the MCP servers a session is opened with', () => {
     await runTurn(session, watch, 't1', 'hi');
 
     // What a targeted token names: the id the host looks a target up by.
-    expect(published(session)).toEqual({
-      files: { type: 'mcpServer', id: 'acp-internal:/mcp/files#mcp=files', name: 'files', uri: 'acp-internal:/mcp/files', state: { kind: 'ready' } },
-      api: { type: 'mcpServer', id: 'acp-internal:/mcp/api#mcp=api', name: 'api', uri: 'acp-internal:/mcp/api', state: { kind: 'ready' } },
-    });
-    // The host's own tools are not a server a client signs in to.
-    expect(Object.keys(published(session))).not.toContain('host');
+    const offered = published(session);
+    expect(Object.keys(offered)).toEqual(['files', 'api', 'host']);
+    for (const name of ['files', 'api', 'host']) {
+      expect(offered[name]).toEqual({
+        type: 'mcpServer', id: `acp-internal:/mcp/${name}#mcp=${name}`, name, uri: `acp-internal:/mcp/${name}`,
+        state: { kind: 'ready' }, _meta: { [MCP_SERVER_LOGS_META_KEY]: mcpServerLogsTemplate(session.uri, name) },
+      });
+    }
     // Collapsed, because a commands update says the whole list again unchanged.
     expect(statesSaid(watch, 'api').filter((kind, at, all) => all[at - 1] !== kind)).toEqual(['starting', 'ready']);
   });

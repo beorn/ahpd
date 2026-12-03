@@ -60,6 +60,22 @@ export interface ContainerConnect {
    */
   sandboxEnabled?: boolean;
   /**
+   * Whether the container must already be running.
+   *
+   * A client reconnecting to a folder it believes is up says `true`, and a host
+   * that honours it refuses a stopped or missing container instead of making or
+   * starting one - which is the reference host's `--expect-existing-container`.
+   * Absent is not `true`.
+   */
+  requireRunning?: boolean;
+  /**
+   * The engine the client believes holds this folder's container.
+   *
+   * The reference client names `docker` or `wslc`; this host runs Docker only,
+   * and a launcher refuses any other name rather than using a different one.
+   */
+  engine?: string;
+  /**
    * Whose the container is, when the connection is somebody's.
    *
    * The client does not send it and is never asked: the host fills it from the
@@ -114,12 +130,25 @@ export interface ContainerEnvironmentConnect {
   persistUserState?: boolean;
   /** Whether the container runs with the sandbox's options, as `ContainerConnect`'s is. */
   sandboxEnabled?: boolean;
+  /** The engine the client believes holds the environment, as `ContainerConnect`'s is. */
+  engine?: string;
   /** Whose the environment is, filled from the connection as `ContainerConnect`'s is. */
   owner?: Owner;
 }
 
 /** The point of a connect a user state report is about. */
 export type ContainerUserStateStage = 'mount' | 'up' | 'link' | 'userCommands';
+
+/**
+ * The point of a connect a failed connect names.
+ *
+ * The reference host keeps one stage per connection and reports it when the
+ * connect throws. `connect` and `timeout` are the reference's own: it waits
+ * for the Agent Host inside to register, which this host does not, so neither
+ * is ever sent here.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts#L51-L56
+ */
+export type ContainerConnectStage = 'readConfig' | 'prepare' | 'mount' | 'up' | 'link' | 'userCommands' | 'agentHostStart';
 
 /**
  * One stage of a connect that keeps the user's state, as the reference reports
@@ -232,6 +261,13 @@ export interface ContainerSink {
    */
   userState?(notice: ContainerUserState): void;
   /**
+   * The stage a connect had reached when it failed.
+   *
+   * Optional, as `userState` is: the host's own sink forwards it as
+   * `vscode/devContainers/connectFailure`, once, before the error goes back.
+   */
+  connectFailure?(stage: ContainerConnectStage): void;
+  /**
    * Whether the running container has the options the command sandbox needs.
    *
    * Optional, as `userState` is: a sink that does not report a connect's facts
@@ -240,6 +276,53 @@ export interface ContainerSink {
   sandboxSupport?(supported: boolean): void;
   /** The relay ended. The reason is absent when it was simply stopped. */
   close(reason?: string): void;
+}
+
+/**
+ * One folder that has a container, as the reference client lists it.
+ *
+ * `folder` is a `file://` URI rather than a path, because that is the shape
+ * the client stores and compares; `engine` is the name of the runtime that
+ * holds it, `docker` here.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts#L64
+ */
+export interface ContainerFolderContainer {
+  /** The folder whose `devcontainer.json` made the container, as a `file://` URI. */
+  folder: string;
+  /** Whether the container is running. */
+  running: boolean;
+  /** The engine that holds the container. */
+  engine: string;
+}
+
+/**
+ * What a client asks about a source's engines: a folder, an environment, or
+ * neither.
+ *
+ * Neither is the question "which engines do you have"; a folder or an
+ * environment also asks which engine already holds a container of its.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts#L67
+ */
+export interface ContainerEngineAsk {
+  /** The folder whose existing container is asked about, as an absolute host path. */
+  workspaceFolder?: string;
+  /** The environment whose existing container is asked about. */
+  environmentId?: string;
+}
+
+/**
+ * The engines a host runs, and the one a named source already uses.
+ *
+ * An engine name is a string rather than a closed set, as the reference
+ * protocol leaves it, so a client ignores one a newer host adds. This host has
+ * one: `docker`.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts#L69
+ */
+export interface ContainerEngines {
+  /** The engines a container can be made in here. */
+  available: string[];
+  /** The engine a folder or environment already has a container in, when it has one. */
+  existing?: string;
 }
 
 /**
@@ -266,6 +349,32 @@ export interface ContainerPort {
    * advertises nothing and is never asked to make one.
    */
   available(): Promise<boolean>;
+  /**
+   * The folders that have a container, and whether it is running.
+   *
+   * `vscode/devContainers/listFolderContainers`: what a client offers as a
+   * folder to reconnect to. A folder appears once, and a running container is
+   * the one it is listed as; a Docker that stalls past the lookup timeout is
+   * an error rather than a short list.
+   *
+   * Optional, because a launcher that keeps no such listing serves no such
+   * method, and a client that asks is refused the way it is for an absent
+   * launcher.
+   */
+  listFolderContainers?(): Promise<ContainerFolderContainer[]>;
+  /**
+   * The engines a container can be made in here, and the one a source has.
+   *
+   * `vscode/devContainers/getEngines`: an ask with neither a folder nor an
+   * environment is the list of engines; one with either also asks which engine
+   * already holds that source's container, so a client keeps using it rather
+   * than offering another.
+   *
+   * Optional, because a launcher that runs no engine of its own serves no such
+   * method, and a client that asks is refused the way it is for an absent
+   * launcher.
+   */
+  engines?(ask: ContainerEngineAsk): Promise<ContainerEngines>;
   /**
    * Make or find the container for a folder, and start a host inside it.
    *

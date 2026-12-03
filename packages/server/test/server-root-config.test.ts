@@ -74,10 +74,10 @@ describe('the daemon keys root config carries', () => {
     expect(optionsFrom({ configFile: config, queueAfterOwnCancel: 'wait' }).queueAfterOwnCancel).toBe('wait');
   });
 
-  it('are the twenty-nine of them, and none of the others', () => {
+  it('are the thirty of them, and none of the others', () => {
     const { schema } = port();
     const properties = (schema() as { properties: Record<string, unknown> }).properties;
-    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
+    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'turnWrites', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
     for (const key of ['stdio', 'configFile', 'connectionToken', 'connectionTokenFile', 'requireIssuer', 'issuer', 'resource', 'users', 'automations', 'sessions']) {
       expect(Object.keys(properties)).not.toContain(key);
     }

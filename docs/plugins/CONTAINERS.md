@@ -106,18 +106,21 @@ The paths are the container's view of the mount, and the Dev Container CLI mount
 
 ## The surface
 
-Eight methods, all in the reference client's own names, and six notifications back. Two of the methods are for [a container from an image](#a-container-from-an-image).
+Ten methods, all in the reference client's own names, and seven notifications back. Two of the methods are for [a container from an image](#a-container-from-an-image).
 A client that does not know `_meta['vscode.devContainers']` ignores all of it, and nothing else on this host changes.
+The folder listing and the engines are said under `_meta['vscode.devContainerFolderContainers']` and `_meta['vscode.devContainerEngines']`, beside it.
 
 | method | | needs |
 | --- | --- | --- |
 | `vscode/devContainers/isDockerAvailable` | whether Docker can be resolved | nothing |
-| `vscode/devContainers/connect` | `{ connectionId, workspaceFolder, name, resume?, persistUserState?, sandboxEnabled? }`, answered with `{ connectionId, address, name, remoteWorkspaceFolder, hostWorkspaceFolder?, sandboxSupported }` | `container:connect` |
+| `vscode/devContainers/listFolderContainers` | the folders whose definition has a container, as `{ folder, running, engine }[]`: `folder` a `file://` URI, one row per folder, the running container first | `container:connect` |
+| `vscode/devContainers/getEngines` | `{ workspaceFolder?, environmentId? }`, answered `{ available: ['docker'], existing? }`: `existing` is `docker` when the named folder or environment already has a container | nothing |
+| `vscode/devContainers/connect` | `{ connectionId, workspaceFolder, name, resume?, persistUserState?, sandboxEnabled?, requireRunning?, engine? }`, answered with `{ connectionId, address, name, remoteWorkspaceFolder, hostWorkspaceFolder?, sandboxSupported }` | `container:connect` |
 | `vscode/devContainers/relaySend` | `{ connectionId, data }`: one frame, written to the host inside | `container:relay` |
 | `vscode/devContainers/disconnect` | `{ connectionId }`: end the relay | `container:disconnect` |
 | `vscode/devContainers/stop` | `{ workspaceFolder }`: end this connection's relay, then stop the container the folder is | `container:stop`, `computer:write` |
 | `vscode/devContainers/remove` | `{ workspaceFolder }`: the same, and the container's record goes with it | `container:remove`, `computer:write` |
-| `vscode/devContainers/connectEnvironment` | `{ connectionId, environmentId, image, name, resume?, persistUserState?, sandboxEnabled? }`, answered as `connect` is | `container:connect` |
+| `vscode/devContainers/connectEnvironment` | `{ connectionId, environmentId, image, name, resume?, persistUserState?, sandboxEnabled?, engine? }`, answered as `connect` is | `container:connect` |
 | `vscode/devContainers/removeEnvironment` | `{ environmentId }`: end every relay to it, then remove its container and its volumes | `container:remove` |
 
 A `workspaceFolder` is an absolute path on this host; on Windows a host URI's path, `/c:/work`, is read as the file it names.
@@ -133,6 +136,9 @@ Before a container is started, stopped or removed, the window asking vouches for
 | `vscode/devContainers/closeConnection` | `{ connectionId }`: the connection is gone; forget it |
 | `vscode/devContainers/userState` | `{ connectionId, stage, outcome, ... }`: one stage of a connect that keeps the user's state on its volume, in VS Code's layout 2. The link stage carries the folder counts (`restoredFolders`, `movedFolders`, `createdFolders`, `existingFolders`, `skippedFolders`), the script's user, capabilities and owners, and, where the container cannot keep its state safely, `outcome: 'skipped'` with VS Code's reason: `missingCapabilities`, `readOnlyRootfs`, `homeInaccessible`, `stateNotRootOwned` or `untrustedState` |
 | `vscode/devContainers/sandboxSupport` | `{ connectionId, supported }`: whether the running container can run the command sandbox |
+| `vscode/devContainers/connectFailure` | `{ connectionId, stage }`: the stage a connect had reached when it failed, sent once before the error goes back, and not for a connection the client ended while it was starting |
+
+`stage` is one of `readConfig`, `prepare`, `mount`, `up`, `link`, `userCommands` or `agentHostStart`, set where this host's connect does that step. `mount` and `link` are set, but a failure there is reported on `userState` and the connect goes on. `connect` and `timeout` are the reference host's own and are never sent: this host waits for no registration.
 
 `connectionId` is the client's own name for the connection and is namespaced per connection: nothing one client can spell reaches another's container, and a socket that drops stops the relays it opened.
 `address` is `devcontainer:<containerId>`, which is a name a client shows and stores rather than something it can dial.
@@ -147,6 +153,8 @@ Their parameters name a workspace folder rather than a `computer://` URI.
 Starting a container is this host's Docker access by proxy.
 
 A stopped container is started again only by a connect that says `resume: true`. Any other is refused with "Dev Container for '<name>' is stopped."
+A connect with `requireRunning: true` reconnects to a container the listing says is running, and refuses a stopped or missing one with "The Dev Container for '<name>' is not running." without making or starting anything; its `up` carries `--expect-existing-container`, so a container that stops between the listing and the `up` is still not started.
+An `engine` other than `docker` is refused with "Dev Containers run on Docker on this host, so '<engine>' cannot be used.", because this host reaches a Docker daemon and no WSLc one.
 With `persistUserState: true`, a second volume keeps `.config/ahpd`, `.claude`, `.pi` and `.config/cofold` when the container is made again. The volume names the person who made it, and no other person's connect uses it.
 With `sandboxEnabled: true`, a new container is made with the options the command sandbox needs. `sandboxSupported` is read from the running container, since one made earlier keeps the options it was made with.
 

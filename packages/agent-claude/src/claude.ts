@@ -845,6 +845,9 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       ...(start.deniedMcpServers && start.deniedMcpServers.length > 0
         ? { deniedMcpServers: start.deniedMcpServers }
         : {}),
+      // The host's seam for one server's log, which this backend writes what
+      // it reads about the CLI's servers to.
+      ...(start.mcpServerLog === undefined ? {} : { mcpServerLog: start.mcpServerLog }),
       // The same answer again, for what the query loads from the folder's own
       // settings - the two halves of one decision, read where each is used.
       ...(start.trusted === undefined ? {} : { trusted: start.trusted }),

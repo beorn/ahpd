@@ -3,10 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { loadPlugins } from '../../server/src/plugins.js';
+import { sdkVersion } from '../../sdk/src/version.js';
+import { fileResources } from '../../sdk/src/resources/resources.js';
+import { fileUsers } from '../../sdk/src/access/users.js';
 import { devContainer, hasDefinition, parseUp, pluginInstallLine, reachOf } from '../src/devcontainer.js';
-import { closeAll, keepingPort } from './support/closing.js';
+import { closeAll, keeping, keepingPort } from './support/closing.js';
 import type { Probe } from '../src/devcontainer.js';
 import { adoptedDevContainer, dockerRuntime } from '../src/runtime.js';
 import type { DockerOptions } from '../src/runtime.js';
@@ -79,11 +83,21 @@ const read = (): { calls: string[][]; commands: string[] } =>
   JSON.parse(readFileSync(state, 'utf8')) as { calls: string[][]; commands: string[] };
 
 /** A sink that keeps everything it was told, in order. */
-function sink(): ContainerSink & { said: string[]; out: string[]; closed: (string | undefined)[] } {
+function sink(): ContainerSink & { said: string[]; out: string[]; closed: (string | undefined)[]; failed: string[] } {
   const said: string[] = [];
   const out: string[] = [];
   const closed: (string | undefined)[] = [];
-  return { said, out, closed, message: (t) => { said.push(t); }, output: (t) => { out.push(t); }, close: (why) => { closed.push(why); } };
+  const failed: string[] = [];
+  return {
+    said,
+    out,
+    closed,
+    failed,
+    message: (t) => { said.push(t); },
+    output: (t) => { out.push(t); },
+    connectFailure: (stage) => { failed.push(stage); },
+    close: (why) => { closed.push(why); },
+  };
 }
 
 /**
@@ -111,6 +125,53 @@ const launcher = (extra: Record<string, unknown> = {}, options: { docker?: strin
   });
   keepingPort(port);
   return port;
+};
+
+const REPO = join(import.meta.dirname, '../../..');
+const SOURCE = './packages/computer/src/index.ts';
+
+/**
+ * The plugin, loaded so its own rule is the one the listing passes through.
+ *
+ * The listing is the launcher's, but which folders a window is offered is the
+ * plugin's question, and `devcontainer.folders` and the users directory are
+ * what it asks. A load starts a listing of its own, which is why the helper
+ * hands the whole options back rather than a port alone: `closeAll` closes it.
+ */
+const loadPlugin = async (devcontainer: Record<string, unknown> = {}, people = false) => {
+  const configDir = join(root, 'config');
+  mkdirSync(configDir, { recursive: true });
+  const { options, problems } = await loadPlugins(
+    [{
+      name: SOURCE,
+      options: {
+        command: process.execPath,
+        args: [DOCKER],
+        env: { DOCKER_FAKE_STATE: dockerState },
+        devcontainer: {
+          command: process.execPath,
+          args: [CLI],
+          env: { DEVCONTAINER_FAKE_STATE: state, DOCKER_FAKE_STATE: dockerState },
+          ...devcontainer,
+        },
+      },
+    }],
+    {
+      base: {
+        path: '/tmp/computer-devcontainer',
+        agents: [],
+        resources: fileResources(),
+        ...(people ? { users: fileUsers({ path: join(configDir, 'users.json') }) } : {}),
+      },
+      configDir,
+      cwd: REPO,
+      log: () => {},
+      version: sdkVersion(),
+    },
+  );
+  expect(problems).toEqual([]);
+  keeping(options);
+  return options;
 };
 
 /** What the scripted Docker recorded, as its own calls and the commands it ran. */
@@ -201,6 +262,236 @@ it('knows a dev container by the CLI\'s own two names', () => {
   // The file at the root of the folder, which is the other name.
   writeFileSync(join(bare, '.devcontainer.json'), '{}');
   expect(hasDefinition(bare)).toBe(true);
+});
+
+/*
+ * The folders a window is offered to reconnect to.
+ *
+ * ahpd's own containers carry its label. A container somebody made with the
+ * CLI carries the CLI's own pair, and both are needed: the folder alone does
+ * not say which configuration file in it made the container. A container with
+ * one and not the other is not offered, and one folder is one row however many
+ * containers stand over it - the running one.
+ */
+it('lists the folders that have a container, ahpd\'s own and hand-made ones', async () => {
+  wrote();
+  const ours = workspace();
+  const handMade = workspace();
+  const half = workspace();
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [
+      { id: 'a1', name: 'ours', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': ours }, state: 'running' },
+      // The same folder, stopped: the running container is the row.
+      { id: 'a2', name: 'ours-old', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': ours }, state: 'exited' },
+      {
+        id: 'h1',
+        name: 'hand',
+        image: 'devcontainer',
+        bare: true,
+        labels: {
+          'devcontainer.local_folder': handMade,
+          'devcontainer.config_file': join(handMade, '.devcontainer', 'devcontainer.json'),
+        },
+        state: 'exited',
+      },
+      // The folder without the configuration file: half of the CLI's pair.
+      { id: 'h2', name: 'half', image: 'devcontainer', bare: true, labels: { 'devcontainer.local_folder': half }, state: 'running' },
+    ],
+    calls: [],
+    commands: [],
+  }));
+
+  expect(await launcher().listFolderContainers?.()).toEqual([
+    { folder: pathToFileURL(ours).href, running: true, engine: 'docker' },
+    { folder: pathToFileURL(handMade).href, running: false, engine: 'docker' },
+  ]);
+});
+
+/*
+ * The listing is read through the same rule as a connect.
+ *
+ * A container somebody made by hand carries the folder it was made from, and
+ * a listing that showed it would offer a reconnect this host then refuses.
+ */
+it('leaves out a folder outside devcontainer.folders from the listing', async () => {
+  wrote();
+  const allowed = workspace();
+  const outside = workspace();
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [
+      { id: 'a1', name: 'allowed', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': allowed }, state: 'running' },
+      { id: 'a2', name: 'outside', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': outside }, state: 'running' },
+    ],
+    calls: [],
+    commands: [],
+  }));
+  const options = await loadPlugin({ folders: [allowed] });
+  expect((await options.containers?.listFolderContainers?.() ?? []).map((one) => one.folder))
+    .toEqual([pathToFileURL(allowed).href]);
+});
+
+/*
+ * A host more than one person uses offers none until its operator names the
+ * folders, as it makes none from them: the same rule, said as an empty list
+ * rather than a row a client would try to open.
+ */
+it('lists no folder on a host with users until the operator names them', async () => {
+  wrote();
+  const folder = workspace();
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [{ id: 'a1', name: 'box', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': folder }, state: 'running' }],
+    calls: [],
+    commands: [],
+  }));
+  const options = await loadPlugin({}, true);
+  expect(await options.containers?.listFolderContainers?.()).toEqual([]);
+});
+
+/*
+ * A reconnect never makes or starts the container it reconnects to.
+ *
+ * `up` starts a stopped container silently, so a window that believed the
+ * folder was up would find it running under its feet. The refusal is VS Code's
+ * own sentence, and neither the CLI nor `docker start` is reached.
+ */
+it('refuses a reconnect to a stopped container, and starts nothing', async () => {
+  wrote();
+  const folder = workspace();
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [{ id: 'a1', name: 'box', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': folder }, state: 'exited' }],
+    calls: [],
+    commands: [],
+  }));
+  await expect(launcher().connect({ ...connect, workspaceFolder: folder, requireRunning: true }, sink()))
+    .rejects.toThrow(`The Dev Container for 'Box' is not running.`);
+  expect(ran().calls.filter((one) => one[0] === 'start')).toEqual([]);
+  expect(read().calls).toEqual([]);
+});
+
+/*
+ * The engines, and the one a source already has a container in.
+ *
+ * There is one engine, and it is said whether or not Docker is installed: a
+ * client asks this to learn what it can offer, and `isDockerAvailable` for
+ * whether the program is there. `existing` is the engine a folder's or an
+ * environment's container is already in, which is what makes a connect resume
+ * rather than make.
+ */
+it('answers Docker as the engine, and names the one a folder\'s container is in', async () => {
+  wrote();
+  const empty = workspace();
+  const held = workspace();
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [{ id: 'a1', name: 'box', image: 'devcontainer', labels: { 'ahpd.devcontainer.folder': held }, state: 'exited' }],
+    calls: [],
+    commands: [],
+  }));
+  const port = launcher();
+  expect(await port.engines?.({})).toEqual({ available: ['docker'] });
+  expect(await port.engines?.({ workspaceFolder: empty })).toEqual({ available: ['docker'] });
+  // A stopped container is still a container the folder has.
+  expect(await port.engines?.({ workspaceFolder: held })).toEqual({ available: ['docker'], existing: 'docker' });
+});
+
+it('names the engine an environment\'s container is in, and none for one without', async () => {
+  wrote();
+  writeFileSync(dockerState, JSON.stringify({
+    volumes: { 'vscode-env-1': { files: [], labels: { 'vscode.agents.environment': 'env-1' } } },
+    machines: [{ id: 'e1', name: 'env-box', image: 'devcontainer', labels: { 'vsc.devcontainer.volume.name': 'vscode-env-1' }, state: 'running' }],
+    calls: [],
+    commands: [],
+  }));
+  const port = launcher();
+  expect(await port.engines?.({ environmentId: 'env-1' })).toEqual({ available: ['docker'], existing: 'docker' });
+  // The volume alone is not a container: it outlives the one that made it.
+  expect(await port.engines?.({ environmentId: 'env-2' })).toEqual({ available: ['docker'] });
+});
+
+it('refuses an engine other than Docker, and runs nothing', async () => {
+  wrote();
+  const folder = workspace();
+  await expect(launcher().connect({ ...connect, workspaceFolder: folder, engine: 'wslc' }, sink()))
+    .rejects.toThrow(`'wslc' cannot be used`);
+  await expect(launcher().connectEnvironment({
+    connectionId: 'a',
+    environmentId: 'env-1',
+    image: 'base',
+    name: 'Box',
+    engine: 'wslc',
+  }, sink())).rejects.toThrow(`'wslc' cannot be used`);
+  expect(read().calls).toEqual([]);
+  expect(ran().calls).toEqual([]);
+});
+
+/*
+ * Where a connect that fails stopped.
+ *
+ * A window shows the user the step that failed, so the notice names the
+ * reference client's stage. The stages ahpd can stop at are the ones its
+ * connect actually runs: `mount` and `link` are set but their failures are
+ * reported through `userState` and do not end the connect, and `connect` and
+ * `timeout` belong to a host that waits for a registration this one does not.
+ */
+it('names the stage a folder connect failed at', async () => {
+  // readConfig: the folder has no definition, and nothing is run.
+  const missing = sink();
+  await expect(launcher().connect({ ...connect, workspaceFolder: mkdtempSync(join(root, 'bare-')) }, missing))
+    .rejects.toThrow(/has no devcontainer.json/);
+  expect(missing.failed).toEqual(['readConfig']);
+
+  // up: the CLI refuses the container it was asked for.
+  wrote({ upFailure: 'the image could not be pulled' });
+  const up = sink();
+  await expect(launcher().connect({ ...connect, workspaceFolder: workspace() }, up))
+    .rejects.toThrow(/invalid result/);
+  expect(up.failed).toEqual(['up']);
+
+  // userCommands: the container is up and its lifecycle commands are not.
+  wrote({ userCommands: { outcome: 'error', message: 'the lifecycle command failed' } });
+  const commands = sink();
+  await expect(launcher().connect({ ...connect, workspaceFolder: workspace(), persistUserState: true }, commands))
+    .rejects.toThrow(/lifecycle commands failed/);
+  expect(commands.failed).toEqual(['userCommands']);
+
+  // agentHostStart: the container exists and the host inside could not be put in it.
+  wrote({ hostPresent: true, passthrough: [process.execPath], failCommands: ['plugin install'], failErr: 'npm ERR! 404 not found' });
+  const host = sink();
+  await expect(launcher().connect({ ...connect, workspaceFolder: workspace() }, host))
+    .rejects.toThrow(/404 not found/);
+  expect(host.failed).toEqual(['agentHostStart']);
+});
+
+it('names the stage an environment connect failed at', async () => {
+  const chosen = 'mcr.microsoft.com/devcontainers/base:ubuntu';
+  const asking = (extra: Record<string, unknown>) => ({ connectionId: 'a', environmentId: 'env-1', image: chosen, name: 'Box', ...extra });
+
+  // prepare: an image this host does not run is refused before anything is made.
+  wrote();
+  const prepared = sink();
+  await expect(launcher().connectEnvironment?.(asking({ image: 'base' }), prepared))
+    .rejects.toThrow(/Unsupported Dev Container environment image/);
+  expect(prepared.failed).toEqual(['prepare']);
+
+  // up: the CLI refuses the container it was asked for.
+  wrote({ upFailure: 'the image could not be pulled' });
+  const up = sink();
+  await expect(launcher().connectEnvironment?.(asking({}), up))
+    .rejects.toThrow(/invalid environment container/);
+  expect(up.failed).toEqual(['up']);
+
+  // userCommands: the container is up and its lifecycle commands are not.
+  wrote({ userCommands: { outcome: 'error', message: 'the lifecycle command failed' } });
+  const commands = sink();
+  await expect(launcher().connectEnvironment?.(asking({ persistUserState: true }), commands))
+    .rejects.toThrow(/lifecycle commands failed/);
+  expect(commands.failed).toEqual(['userCommands']);
+
+  // agentHostStart: the container exists and the host inside could not be put in it.
+  wrote({ hostPresent: true, passthrough: [process.execPath], failCommands: ['plugin install'], failErr: 'npm ERR! 404 not found' });
+  const host = sink();
+  await expect(launcher().connectEnvironment?.(asking({}), host))
+    .rejects.toThrow(/404 not found/);
+  expect(host.failed).toEqual(['agentHostStart']);
 });
 
 it('reads the CLI\'s result from whichever line carries it', () => {

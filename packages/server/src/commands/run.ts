@@ -1691,6 +1691,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     backendBackgroundWork: options.backendBackgroundWork,
     agentOrchestrationLimitsScope: options.agentOrchestrationLimitsScope,
     archiveDirtyWorktree: options.archiveDirtyWorktree,
+    turnWrites: options.turnWrites,
     branchChangesBase: options.branchChangesBase,
     pullRequestLookup: options.pullRequestLookup,
     silentClients: options.silentClients,

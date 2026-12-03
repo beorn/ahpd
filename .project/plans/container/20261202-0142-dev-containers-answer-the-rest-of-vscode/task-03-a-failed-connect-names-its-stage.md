@@ -1,6 +1,6 @@
 ---
 title: A failed connect names its stage
-status: todo
+status: done
 depends: []
 layer: "sdk, computer"
 refs:

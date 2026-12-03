@@ -1,6 +1,6 @@
 ---
 title: A turn can watch its folders
-status: todo
+status: done
 depends: [task-01-a-turn-polls-its-folders.md]
 layer: "sdk sessions, sdk host"
 refs:

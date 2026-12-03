@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
-import { uriOf } from '@ahpd/sdk';
+import { mcpServerLogsTemplate, uriOf } from '@ahpd/sdk';
 import type { Bag } from '@ahpd/sdk';
 import { createHost } from '../../sdk/src/host.js';
 import { toolServers } from '../../sdk/src/tools/server.js';
@@ -163,6 +163,16 @@ it('takes a token aimed at a configured server of an ACP session, by the id the 
     params: { resource: 'https://desk.example/', token: 'desk-token', target: { kind: 'mcpServer', session: uri, customizationId: id } },
   })).resolves.toEqual({});
   expect(serversSaid(p, uri)['desk']).toMatchObject({ id, state: { kind: 'ready' } });
+
+  /*
+   * Each server of the session advertises the channel its own log is written
+   * to, the host's tools server among them: a client opens one of their output
+   * channels and subscribes to it.
+   */
+  const logs = 'vscode.agentHost/mcpServerLogs';
+  const said = serversSaid(p, uri);
+  expect((said['desk']?._meta as Bag)[logs]).toBe(mcpServerLogsTemplate(uri, 'desk'));
+  expect((said['host']?._meta as Bag)[logs]).toBe(mcpServerLogsTemplate(uri, 'host'));
 });
 
 it('still refuses a target that names no server of the session', async () => {

@@ -716,6 +716,12 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // Docker, or no Dev Container CLI, omits it and is never asked -
           // decision `a-dev-container-is-reached-by-docker-exec`.
           ...(containersReady ? { 'vscode.devContainers': true } : {}),
+          // The folders that have a container, so a window offers one to
+          // reconnect to rather than only a folder to make one from.
+          ...(containersReady ? { 'vscode.devContainerFolderContainers': true } : {}),
+          // Which engines a container can be made in, so a client asks before
+          // it offers a source the host cannot make one for.
+          ...(containersReady ? { 'vscode.devContainerEngines': true } : {}),
           // The environments the same launcher makes, which a client reads
           // before it offers New Dev Container: a container made from an image
           // rather than from a folder's `devcontainer.json`.

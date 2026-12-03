@@ -1,7 +1,7 @@
 /** What git says a directory has changed, as a host's `ChangesetSource`. */
 
 import { createHash } from 'node:crypto';
-import { watch, type FSWatcher } from 'node:fs';
+import { statSync, watch, type FSWatcher } from 'node:fs';
 import { lstat, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3217,6 +3217,83 @@ export function gitChanges(): ChangesetSource {
         closed = true;
         stop?.();
       }, { ready });
+    },
+
+    /*
+     * The whole working tree, while a turn runs and the host is told to watch
+     * rather than poll.
+     *
+     * A command an agent runs writes files this host hears nothing about, and
+     * a recursive watch is the other way to read them before the turn ends.
+     * The host's own checkpoints sit under `.git/refs/agents` and change no
+     * file a changeset lists, so an event there is dropped before the debounce
+     * rather than after it.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostFileMonitorService.ts#L22
+     */
+    watchTree: (dir, onChange) => {
+      let closed = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      /*
+       * VS Code's own list of what a working-tree watch leaves out, which
+       * includes the host's checkpoints under `.git/refs/agents`. `.git` and
+       * `.git/refs` themselves are left out too: on Windows a recursive watch
+       * also reports the folder that holds a new entry, so a checkpoint would
+       * otherwise arrive as a change of `.git/refs`, and a real ref's change
+       * still arrives as its own file.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostFileMonitorService.ts#L17-L28
+       */
+      const leftOut = (name: string | null): boolean => {
+        if (name === null) return false;
+        const parts = name.split(/[\\/]/u);
+        const last = parts[parts.length - 1] ?? '';
+        if (last.includes('.watchman-cookie-')) return true;
+        const at = parts.indexOf('.git');
+        if (at < 0) return false;
+        const inner = parts.slice(at + 1);
+        if (inner.length === 0) return true;
+        if (['lfs', 'logs', 'objects', 'subtree-cache'].includes(inner[0] ?? '')) return true;
+        if (inner[0] === 'refs' && (inner.length === 1 || inner[1] === 'agents')) return true;
+        return last.endsWith('.lock') || last === 'FETCH_HEAD' || inner.includes('fsmonitor--daemon');
+      };
+      let watcher: FSWatcher;
+      try {
+        // `fs.watch` reports a missing folder asynchronously on Linux, where a
+        // watch that fails must answer `undefined`, so the folder is read first.
+        if (!statSync(dir).isDirectory()) return undefined;
+        watcher = watch(dir, { recursive: true }, (_event, name) => {
+          if (closed || leftOut(typeof name === 'string' ? name : null)) return;
+          // A command writes many files and the system reports each write more
+          // than once, so a folder is read again once its events go quiet, as
+          // the Git-directory watch coalesces them.
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = undefined;
+            if (!closed) onChange();
+          }, 150);
+        });
+      }
+      catch {
+        // A tree this process may not watch: the host reads it again when the
+        // turn ends, and tries the watch again at the next turn's start or end.
+        return undefined;
+      }
+      /*
+       * A failed watcher takes its handle and the read it queued, as the
+       * Git-directory watch does; an `error` with no listener would end the
+       * process instead.
+       */
+      watcher.on('error', () => {
+        closed = true;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        watcher.close();
+      });
+      return () => {
+        closed = true;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        watcher.close();
+      };
     },
   };
 }

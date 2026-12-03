@@ -363,6 +363,14 @@ export interface Config {
    */
   archiveDirtyWorktree?: 'keep' | 'commit';
   /**
+   * How a file a command writes during a turn shows before the turn ends.
+   *
+   * `poll`, the default, reads every folder of the session again every 2 s
+   * while its turn runs. `watch` opens a recursive watch on each working tree.
+   * Under either, a path under `.git/refs/agents` causes no read.
+   */
+  turnWrites?: 'poll' | 'watch';
+  /**
    * Which base Branch Changes diffs against when nobody set one.
    *
    * `ref`, the default, diffs against the recorded full ref, as VS Code does.

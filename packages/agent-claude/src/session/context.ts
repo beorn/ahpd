@@ -1,5 +1,5 @@
 import type { query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { BackgroundTasks, Bag, MovableCalls, BoundTool, LogLevel, OutputTerminals, Session, SessionOptions, ShellEnv, Start, SubagentChat, SubagentRequest, TerminalOutputs } from '@ahpd/sdk';
+import type { BackgroundTasks, Bag, MovableCalls, BoundTool, LogLevel, McpTrafficLine, OutputTerminals, Session, SessionOptions, ShellEnv, Start, SubagentChat, SubagentRequest, TerminalOutputs } from '@ahpd/sdk';
 import type { AgentLogins } from '../logins.js';
 import type { OfferedModel } from '../models.js';
 import type { Asked, SpawnedProcess } from '../spawn.js';
@@ -230,6 +230,14 @@ export interface ClaudeSessionOptions extends SessionOptions {
    * keeps Claude's notice alone.
    */
   terminalOutputs?: TerminalOutputs;
+  /**
+   * The host's seam for an MCP server's log, carried from `Start`.
+   *
+   * The CLI reports a server's status and error and never its traffic, so
+   * this is what this backend writes to the server's channel. Absent only
+   * where a session is built by hand, and then no server's log is written.
+   */
+  mcpServerLog?: (server: string, line: McpTrafficLine) => void;
 }
 
 /**

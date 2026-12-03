@@ -661,6 +661,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // And what archive does with a dirty tree, read the same way: when a tree is given back.
         const dirtyTree = theirs['archiveDirtyWorktree'];
         if (dirtyTree === 'keep' || dirtyTree === 'commit') ctx.archiveDirtyWorktree = dirtyTree;
+        // And how a running turn's writes are seen, read as each turn starts.
+        const writes = theirs['turnWrites'];
+        if (writes === 'poll' || writes === 'watch') ctx.turnWrites = writes;
         // And which base Branch Changes diffs against when nobody set one, read as each changeset is composed.
         const baseMode = theirs['branchChangesBase'];
         if (baseMode === 'ref' || baseMode === 'cut') ctx.branchChangesBase = baseMode;

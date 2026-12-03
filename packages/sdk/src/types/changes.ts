@@ -586,6 +586,18 @@ export interface ChangesetSource {
    */
   watch?(dir: string, onChange: () => void): ChangesetWatch | undefined;
   /**
+   * Watch a working tree for the files a command writes there.
+   *
+   * Recursive, because a command writes anywhere under the folder, unlike the
+   * Git-directory watch above. `onChange` is called after the source has
+   * debounced its own events, and the returned function stops the watch. A
+   * path under `.git/refs/agents` is left out: those are the host's own
+   * checkpoints, and they change no file a changeset lists. `undefined` is a
+   * watch the source could not open, which leaves the turn's end to read the
+   * folder.
+   */
+  watchTree?(dir: string, onChange: () => void): ChangesetWatch | undefined;
+  /**
    * Mark files reviewed, or clear them.
    *
    * A person's bookkeeping about a diff they are reading, not a change to

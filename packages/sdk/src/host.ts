@@ -110,6 +110,7 @@ import { createAgentMerge } from './host/agentmerge.js';
 import { createQueueDrain } from './host/queuedrain.js';
 import { dropImports, noStagedImports } from './host/sessionimport.js';
 import { createTelemetry } from './host/telemetry.js';
+import { createMcpLogs } from './host/mcplogs.js';
 import { createAuth } from './host/auth.js';
 import { createAdmission } from './host/admission.js';
 import { createHandshake } from './host/handshake.js';
@@ -1902,6 +1903,9 @@ export function createHost(options: HostOptions): Host {
   // goes out through `emit`, which folds into this stream on the way.
   ctx.sessionEvents = createSessionEvents(ctx);
   Object.assign(ctx, createTelemetry(ctx));
+  // Each MCP server's log, which is a channel of its own rather than a second
+  // destination for the host's.
+  ctx.mcpLogs = createMcpLogs(ctx);
   // The content a backend hands this host to keep, in each session's own
   // folder, up to the bound this host was given.
   ctx.toolResults = toolResultResources(

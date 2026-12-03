@@ -4,11 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import type { ContainerConnect, ContainerConnectResult, ContainerEnvironmentConnect, ContainerPort, ContainerSink, ContainerUserState, Owner, PluginSpec } from '@ahpd/sdk';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { ContainerConnect, ContainerConnectResult, ContainerConnectStage, ContainerEngineAsk, ContainerEngines, ContainerEnvironmentConnect, ContainerFolderContainer, ContainerPort, ContainerSink, ContainerUserState, Owner, PluginSpec } from '@ahpd/sdk';
 import { byName } from './byname.js';
 import { isSandboxSupported, prepareSandboxOverride, type SandboxOverride } from './containersandbox.js';
-import { authorizeEnvironmentRemoval, prepareEnvironment, removeEnvironment, type PreparedEnvironment } from './environments.js';
+import { authorizeEnvironmentRemoval, ENVIRONMENT_LABEL, ENVIRONMENT_VOLUME_NAME_LABEL, prepareEnvironment, removeEnvironment, type PreparedEnvironment } from './environments.js';
 import {
   buildLinkCommand,
   ensureStateVolume,
@@ -259,6 +259,27 @@ const METADATA = 'devcontainer.metadata';
  * nothing else.
  */
 export const LOCAL_FOLDER = 'devcontainer.local_folder';
+
+/**
+ * The label the CLI puts beside `LOCAL_FOLDER` on every container it makes.
+ *
+ * The folder alone does not say which file in it made the container: a folder
+ * with two configurations has two containers, and the pair is what the
+ * reference client lists as one of them. A container carrying one and not the
+ * other is not one to offer.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/devContainerAgentHostService.ts#L1410
+ */
+export const CONFIG_FILE = 'devcontainer.config_file';
+
+/**
+ * How long the folder listing waits for Docker.
+ *
+ * The reference host cancels a listing that has not answered by its own
+ * lookup timeout, so a stalled daemon is an error rather than a window that
+ * waits forever. This is that timeout's default.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/devContainerAgentHostService.ts#L1404-L1408
+ */
+const LOOKUP_TIMEOUT_MS = 10_000;
 
 /** The shell flags each `userEnvProbe` mode runs its shell with. */
 const PROBES: Record<string, string> = {
@@ -1373,6 +1394,144 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
     };
   };
 
+  /**
+   * One Docker call, refused when it has not answered by `LOOKUP_TIMEOUT_MS`.
+   *
+   * The child is not killed: a `ps` that has already printed its answer is
+   * about to exit, and a daemon that is really gone is the command's own
+   * error rather than this timer's. What the timer buys is the window: a
+   * listing that would hang answers an error in the reference host's time.
+   */
+  const withinTimeout = async <T>(work: Promise<T>): Promise<T> => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => { reject(new Error(`Listing the folder containers timed out after ${String(LOOKUP_TIMEOUT_MS)} ms`)); },
+            LOOKUP_TIMEOUT_MS,
+          );
+          timer.unref?.();
+        }),
+      ]);
+    }
+    finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  /**
+   * The folders that have a container, ahpd's own and hand-made ones.
+   *
+   * This host's containers carry `DEVCONTAINER_FOLDER`, the CLI's carry
+   * `LOCAL_FOLDER` beside `CONFIG_FILE`, and the two queries are intersected
+   * by Docker rather than parsed out of a listing: a label value may hold a
+   * comma, which a `--format` listing joins labels with and cannot tell from
+   * the pair after it. What the ids name is read with `inspect`, whose labels
+   * are a map.
+   *
+   * A container removed between the two calls still leaves the others in
+   * `inspect`'s output, as Docker prints them and exits non-zero; only an
+   * answer with no records at all is an error.
+   */
+  const listedFolders = async (): Promise<ContainerFolderContainer[]> => {
+    const filtered = (labels: readonly string[]): string[] => labels.flatMap((one) => ['--filter', `label=${one}`]);
+    const [ours, theirs] = await Promise.all([
+      runCli(docker, ['ps', '--all', '--quiet', ...filtered([DEVCONTAINER_FOLDER])]),
+      runCli(docker, ['ps', '--all', '--quiet', ...filtered([LOCAL_FOLDER, CONFIG_FILE])]),
+    ]);
+    for (const [what, one] of [['ahpd', ours], ['the Dev Container CLI', theirs]] as const) {
+      if (one.code !== 0) {
+        throw new Error(`Cannot list ${what} containers (exit ${String(one.code)}): ${one.stderr.trim()}`);
+      }
+    }
+    const ids = [...new Set([ours.stdout, theirs.stdout].flatMap((text) => text.split(/\s+/).filter((one) => one !== '')))];
+    if (ids.length === 0) return [];
+    const found = await runCli(docker, ['inspect', '--format', '{{json .}}', ...ids]);
+    if (found.stdout.trim() === '' && found.code !== 0) {
+      throw new Error(`Cannot inspect containers (exit ${String(found.code)}): ${found.stderr.trim()}`);
+    }
+    const byFolder = new Map<string, ContainerFolderContainer>();
+    for (const line of found.stdout.split('\n')) {
+      if (line.trim() === '') continue;
+      let read: unknown;
+      try { read = JSON.parse(line); }
+      catch { continue; }
+      const record = typeof read === 'object' && read !== null ? read as Record<string, unknown> : {};
+      const labels = labelsOf(record);
+      const own = labels[DEVCONTAINER_FOLDER];
+      const local = labels[LOCAL_FOLDER];
+      const config = labels[CONFIG_FILE];
+      const folder = typeof own === 'string' && own !== ''
+        ? own
+        : typeof local === 'string' && local !== '' && typeof config === 'string' && config !== ''
+          ? local
+          : undefined;
+      if (folder === undefined) continue;
+      const state = held(record, 'State');
+      const running = state.Running === true || state.Status === 'running';
+      const listed = byFolder.get(folder);
+      // One item per folder, and a running container is the one it is: a
+      // stopped container over the same definition must not hide a live one.
+      if (listed === undefined || (running && !listed.running)) {
+        byFolder.set(folder, { folder: pathToFileURL(folder).href, running, engine: 'docker' });
+      }
+    }
+    return [...byFolder.values()];
+  };
+
+  /**
+   * The engines, and the one a named source already has a container in.
+   *
+   * There is one engine here, so `available` is Docker whether or not it is
+   * installed: this is the list of engines a container can be made in, and a
+   * client reads `isDockerAvailable` for whether the program is there. A
+   * folder is found by the same listing the client reconnects from; an
+   * environment is a volume labelled with its id, and its container carries
+   * the volume's name - the volume outlives the container, so the volume
+   * alone is not an existing container.
+   */
+  const enginesOf = async (ask: ContainerEngineAsk): Promise<ContainerEngines> => {
+    let existing: string | undefined;
+    if (ask.workspaceFolder !== undefined) {
+      const found = await listedFolders();
+      if (found.some((item) => sameHostPath(fileURLToPath(item.folder), ask.workspaceFolder as string))) {
+        existing = 'docker';
+      }
+    }
+    else if (ask.environmentId !== undefined) {
+      const volumes = await runCli(docker, ['volume', 'ls', '--quiet', '--filter', `label=${ENVIRONMENT_LABEL}=${ask.environmentId}`]);
+      if (volumes.code !== 0) {
+        throw new Error(`Cannot list Docker volumes (exit ${String(volumes.code)}): ${volumes.stderr.trim()}`);
+      }
+      for (const volume of volumes.stdout.split(/\s+/).filter((one) => one !== '')) {
+        const containers = await runCli(docker, ['ps', '--all', '--quiet', '--filter', `label=${ENVIRONMENT_VOLUME_NAME_LABEL}=${volume}`]);
+        if (containers.code !== 0) {
+          throw new Error(`Cannot list Docker containers (exit ${String(containers.code)}): ${containers.stderr.trim()}`);
+        }
+        if (containers.stdout.trim() !== '') {
+          existing = 'docker';
+          break;
+        }
+      }
+    }
+    return { available: ['docker'], ...(existing === undefined ? {} : { existing }) };
+  };
+
+  /**
+   * The refusal of an engine this host does not run.
+   *
+   * The reference client names `docker` or `wslc`; this host reaches a Docker
+   * daemon and no WSLc one, so a connect for another engine is told which name
+   * could not be used rather than quietly given Docker.
+   */
+  const dockerOnly = (engine: string | undefined): void => {
+    if (engine !== undefined && engine !== 'docker') {
+      throw new Error(`Dev Containers run on Docker on this host, so '${engine}' cannot be used.`);
+    }
+  };
+
   return {
     docker: async () => there(docker.command, [...docker.args, '--version']),
 
@@ -1394,7 +1553,23 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
       return (await there(docker.command, [...docker.args, '--version'])) && (await there(command, [...base, '--version']));
     },
 
+    listFolderContainers: async () => await withinTimeout(listedFolders()),
+
+    engines: async (ask: ContainerEngineAsk) => await withinTimeout(enginesOf(ask)),
+
     connect: async (one: ContainerConnect, sink: ContainerSink): Promise<ContainerConnectResult> => {
+      dockerOnly(one.engine);
+      /*
+       * The stage a failure names, kept as this call's own: the reference host
+       * keeps one per connection, and a connect here is one call. Nothing has
+       * run at the first refusal, and the reference is still in `readConfig`
+       * at its own early ones.
+       */
+      let stage: ContainerConnectStage = 'readConfig';
+      const failed = (at: ContainerConnectStage, message: string): Error => {
+        sink.connectFailure?.(at);
+        return new Error(message);
+      };
       /*
        * Asked before anything is built, because `devcontainer up` is a minute
        * and this failure is knowable at the start: a host with no backend
@@ -1402,10 +1577,28 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
        * closed rather than as a list nobody filled in.
        */
       if (plugins.length === 0) {
-        throw new Error('The host inside the container would have no backend and would not start. Name at least one under the computer plugin\'s devcontainer.plugins - "@ahpd/agent-cofold" runs this way and no other');
+        throw failed('readConfig', 'The host inside the container would have no backend and would not start. Name at least one under the computer plugin\'s devcontainer.plugins - "@ahpd/agent-cofold" runs this way and no other');
       }
       if (!hasDefinition(one.workspaceFolder)) {
-        throw new Error(`${one.workspaceFolder} has no devcontainer.json or .devcontainer/devcontainer.json, so there is no dev container to make`);
+        throw failed('readConfig', `${one.workspaceFolder} has no devcontainer.json or .devcontainer/devcontainer.json, so there is no dev container to make`);
+      }
+      /*
+       * A reconnect to a container the client believes is running.
+       *
+       * Asked before the computer is looked up and before `up`, because both
+       * can start a stopped container: `up` starts one silently, and `docker
+       * start` is the whole of what brings an adopted one up. The listing is
+       * this launcher's own, so a container made by hand is answered too, and
+       * a folder with none is refused in the reference host's words.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/devContainerAgentHostService.ts#L423-L425
+       */
+      if (one.requireRunning === true) {
+        const found = await withinTimeout(listedFolders());
+        const runs = found.some((item) => item.running
+          && sameHostPath(fileURLToPath(item.folder), one.workspaceFolder));
+        if (!runs) {
+          throw failed('readConfig', `The Dev Container for '${one.name}' is not running.`);
+        }
       }
       /*
        * The computer that folder already is, when there is one.
@@ -1426,7 +1619,7 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
        * running under its feet.
        */
       if (known !== undefined && !known.running && one.resume !== true) {
-        throw new Error(`Dev Container for '${one.name}' is stopped.`);
+        throw failed('readConfig', `Dev Container for '${one.name}' is stopped.`);
       }
       let made: { containerId: string; remoteWorkspaceFolder: string };
       /*
@@ -1473,6 +1666,7 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
         // given the existing-folder protection; an adopted one only when the
         // listing said it was running before it was started here.
         const existing = adopts ? known?.running === true : reachesKnown ? true : undefined;
+        stage = 'mount';
         userStateMount = await folderUserState(one, sink, existing);
         keepExistingFolders = userStateMount.keepExistingFolders;
       }
@@ -1482,10 +1676,11 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
         // refusal is refused here rather than carried on into an exec: nothing
         // below works in a container that is not running, and `docker start`
         // says why in its own words.
+        stage = 'up';
         const started = await runCli(docker, ['start', older.id]);
         if (started.code !== 0) {
           const said = started.stderr.trim() || started.stdout.trim();
-          throw new Error(`The container the Dev Container CLI made for ${one.workspaceFolder} could not be started: ${said === '' ? `exit ${String(started.code)}` : said}`);
+          throw failed('up', `The container the Dev Container CLI made for ${one.workspaceFolder} could not be started: ${said === '' ? `exit ${String(started.code)}` : said}`);
         }
         options.onAdopted?.(one, older.id);
         machine = older.id;
@@ -1516,22 +1711,42 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
         let sandboxArgs: readonly string[] = [];
         let sandboxEnvironment: Record<string, string> = {};
         if (one.sandboxEnabled === true) {
-          const configuration = await readConfiguration((argv) => run([...base, ...argv], sink), one.workspaceFolder);
-          const override = await prepareSandboxOverride(configuration, one.workspaceFolder, where());
-          sandboxOverrides.set(one.connectionId, override);
-          sandboxArgs = override.args;
-          sandboxEnvironment = override.environment;
+          // Reading the configuration and writing the override are still the
+          // reference's `readConfig`: `up` has not started yet.
+          stage = 'readConfig';
+          try {
+            const configuration = await readConfiguration((argv) => run([...base, ...argv], sink), one.workspaceFolder);
+            const override = await prepareSandboxOverride(configuration, one.workspaceFolder, where());
+            sandboxOverrides.set(one.connectionId, override);
+            sandboxArgs = override.args;
+            sandboxEnvironment = override.environment;
+          }
+          catch (error) {
+            sink.connectFailure?.('readConfig');
+            throw error;
+          }
         }
-        const up = await run(
-          [
-            ...base, 'up', '--log-level', 'debug', '--workspace-folder', one.workspaceFolder, ...idLabels(label, one.workspaceFolder),
-            ...sandboxArgs,
-            ...userStateMount.args,
-            ...(persistUserState ? ['--skip-post-create'] : []),
-          ],
-          sink,
-          sandboxEnvironment,
-        );
+        stage = 'up';
+        let up: { code: number; stdout: string; stderr: string };
+        try {
+          up = await run(
+            [
+              ...base, 'up', '--log-level', 'debug', '--workspace-folder', one.workspaceFolder, ...idLabels(label, one.workspaceFolder),
+              ...sandboxArgs,
+              ...userStateMount.args,
+              ...(persistUserState ? ['--skip-post-create'] : []),
+              // The listing above said one runs, and this keeps `up` to that
+              // container rather than making or starting one on a race.
+              ...(one.requireRunning === true ? ['--expect-existing-container'] : []),
+            ],
+            sink,
+            sandboxEnvironment,
+          );
+        }
+        catch (error) {
+          sink.connectFailure?.('up');
+          throw error;
+        }
         const fresh = parseUp(up.stdout);
         // A result is taken with the CLI's exit 0 beside it, and anything else
         // is refused in VS Code's words with what the CLI said, its result
@@ -1547,7 +1762,7 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
             });
           }
           await discardSandbox(one.connectionId);
-          throw new Error(`Dev Container CLI returned an invalid result: ${masked(up.stdout.trim() || up.stderr.trim())}`);
+          throw failed('up', `Dev Container CLI returned an invalid result: ${masked(up.stdout.trim() || up.stderr.trim())}`);
         }
         if (persistUserState) sink.userState?.({ stage: 'up', outcome: 'succeeded' });
         made = fresh;
@@ -1566,12 +1781,18 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
         if (persistUserState && (adopts || reachesKnown)) {
           sink.userState?.({ stage: 'up', outcome: 'succeeded' });
         }
+        stage = 'link';
         await linkUserState(sink, machine, made.containerId, persistUserState, keepExistingFolders);
-        if (persistUserState) await runUserCommands(sink, made.containerId);
+        if (persistUserState) {
+          stage = 'userCommands';
+          await runUserCommands(sink, made.containerId);
+        }
+        stage = 'agentHostStart';
         const supported = await inspectSandbox(sink, made.containerId);
         return { ...await startHost(one.connectionId, sink, made, machine, one.workspaceFolder), sandboxSupported: supported };
       }
       catch (error) {
+        sink.connectFailure?.(stage);
         await discardSandbox(one.connectionId);
         throw error;
       }
@@ -1587,6 +1808,7 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
      * same way a folder's is.
      */
     connectEnvironment: async (one: ContainerEnvironmentConnect, sink: ContainerSink): Promise<EnvironmentConnectResult> => {
+      dockerOnly(one.engine);
       if (plugins.length === 0) {
         throw new Error('The host inside the container would have no backend and would not start. Name at least one under the computer plugin\'s devcontainer.plugins - "@ahpd/agent-cofold" runs this way and no other');
       }
@@ -1601,6 +1823,7 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
        * rest rather than left behind in a container that is about to go.
        */
       liveEnvironments.set(one.connectionId, one.environmentId);
+      let stage: ContainerConnectStage = 'prepare';
       let prepared: PreparedEnvironment;
       try {
         prepared = await prepareEnvironment(
@@ -1618,14 +1841,17 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
             docker: (argv) => runCli(docker, argv),
             devcontainer: (argv) => run([...base, ...argv], sink),
             userState: (notice) => { sink.userState?.(notice); },
+            stage: (next) => { stage = next; },
           },
         );
       }
       catch (error) {
+        sink.connectFailure?.(stage);
         liveEnvironments.delete(one.connectionId);
         throw error;
       }
       try {
+        stage = 'agentHostStart';
         const supported = await inspectSandbox(sink, prepared.containerId);
         return {
           ...await startHost(one.connectionId, sink, prepared),
@@ -1635,6 +1861,7 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
         };
       }
       catch (error) {
+        sink.connectFailure?.(stage);
         liveEnvironments.delete(one.connectionId);
         throw error;
       }

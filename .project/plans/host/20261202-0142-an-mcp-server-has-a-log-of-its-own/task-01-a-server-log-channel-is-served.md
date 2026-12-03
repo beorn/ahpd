@@ -1,6 +1,6 @@
 ---
 title: A server log channel is served
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -33,4 +33,9 @@ The host serves `ahp-otlp://mcp-logs/<session>/<server>/{level}`, and a record w
 - The host's log channel receives nothing from `write`.
 
 ## Resume
+
+- **Done so far:** `packages/sdk/src/host/mcplogs.ts` builds and parses VS Code's `ahp-otlp://mcp-logs/<session>/<server>/{level}`, with both segments in base64url, and writes a record only to the connections subscribed to that server's channel at a level the record reaches. The record is the `ExportLogsServiceRequest` shape `telemetry.ts` now shares. `withMcpServerLogs` puts the template on a customization's `_meta` under `vscode.agentHost/mcpServerLogs`. A parsed channel is stateless in a snapshot, and a subscriber must hold the session's read and own it.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** a subscribe to a server's log needs `file:watch` too, as every `ahp-otlp` channel does in `channelRead`.
 

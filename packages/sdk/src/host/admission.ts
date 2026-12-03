@@ -7,6 +7,7 @@ import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, sche
 import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, ownsSession, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import { idOf } from '../sessions/catalog.js';
+import { parseMcpServerLogsChannel } from './mcplogs.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
@@ -100,6 +101,13 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
         const scheme = schemeOf(root);
         return [(scheme === '' || scheme === 'file' ? 'file:watch' : `${scheme}:watch`) as Grant];
       }
+      /*
+       * A server's own log reads the session it names, because a record can
+       * hold that session's traffic and arguments: subscribed to without that
+       * read, the channel would hand one person's server log to another.
+       */
+      const logs = parseMcpServerLogsChannel(channel);
+      if (logs !== undefined) return [readOf(logs.session)];
       /*
        * What the channel is spelt as and what it resolves to, both: the
        * snapshot is taken of the resolved channel, so the root under another
@@ -505,11 +513,12 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     // A plugin reading a session of an agent it registered is excused its
     // grants there, and the owner rule is the same question: its agent's work
     // is its own (#39713 row 4 keeps that excuse).
-    if (ownAgentExcused(ctx, who, channel, 'session:read')) return;
+    const sessionChannel = parseMcpServerLogsChannel(channel)?.session ?? channel;
+    if (ownAgentExcused(ctx, who, sessionChannel, 'session:read')) return;
     // An annotations or changeset channel is a view of its session: who owns
     // it is who owns that session, not whatever the sub-name resolves to on
     // its own.
-    const session = ownerUriOf(ctx.sessionFor(channel));
+    const session = ownerUriOf(ctx.sessionFor(sessionChannel));
     const owner = ctx.kept.owner(idOf(session));
     if (ownsSession(owner, who)) return;
     const kind = sessionOwnerKind(owner);
@@ -547,7 +556,8 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
      * session of an agent it registered, as a bot's plugin reads its talks.
      */
     const channel = typeof params.channel === 'string' ? params.channel : '';
-    const own = needed.filter((one) => ownAgentExcused(ctx, who, channel, one));
+    const grantChannel = method === 'subscribe' ? parseMcpServerLogsChannel(channel)?.session ?? channel : channel;
+    const own = needed.filter((one) => ownAgentExcused(ctx, who, grantChannel, one));
     const excused = ownRecord(method, params, who)
       ? new Set<Grant>(['user:get'])
       : excusedBy(method, params, who);

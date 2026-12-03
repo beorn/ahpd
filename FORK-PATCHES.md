@@ -134,6 +134,7 @@ Upstream status is one of:
 - `1b3f2981c` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
 
 - `f22959b41` · a targeted MCP token is also revoked at its backend from the handshake (`host/handshake.ts`) · #39554 · [upstream PR #571](https://github.com/ahpio/ahpd/pull/571) calls the same expiry hook in the background. The fork still waits for that call before acknowledging revocation. The merged test checks one backend call and no extra sign-in notification.
+- [Upstream PR #631](https://github.com/ahpio/ahpd/pull/631) adds per-server MCP logs. The fork keeps the existing caller rules on host endpoints and the named refusals for batched calls, and checks log subscriptions against the encoded session's grants and owner.
 
 ### Host: chat binding and conversation provenance
 - `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · upstream ask not written (generic host ordering bug; no ask prepared)

@@ -3,7 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { toolServers } from '../src/tools/server.js';
-import type { ToolsServers, UpstreamRefusal } from '../src/tools/server.js';
+import type { McpTrafficLine, ToolsServers, UpstreamRefusal } from '../src/tools/server.js';
 
 /*
  * The pass-through a backend is handed in place of an upstream MCP server
@@ -577,4 +577,67 @@ it('ends an event stream that never goes quiet at the cap', async () => {
   expect(took).toBeLessThan(2_000);
   expect(all).toContain('ran past its 300 ms stream maximum');
   expect(all).toContain('"id":1');
+});
+
+it('writes one request and one answer to the server\'s log, and no header', async () => {
+  const lines: McpTrafficLine[] = [];
+  const endpoint = servers.openProxy({
+    url: at,
+    tokenNow: () => 'upstream-secret',
+    headers: { authorization: 'Bearer configured-secret' },
+  }, (line) => { lines.push(line); });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, {
+    headers: { 'mcp-session-id': 'header-secret' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'peek', arguments: { what: 'the turnstile' } },
+    }),
+  });
+  expect(response?.status).toBe(200);
+
+  // The request the agent made, and the one answer the upstream gave.
+  expect(lines.map((one) => one.level)).toEqual(['debug', 'trace']);
+  expect(lines[0]?.message).toContain('request tools/call');
+  expect(lines[0]?.message).toContain('the turnstile');
+  expect(lines[1]?.message).toBe('answer 200');
+
+  // A header may carry the token that reaches the upstream, so no line holds one.
+  for (const one of lines) {
+    expect(one.message).not.toContain('upstream-secret');
+    expect(one.message).not.toContain('configured-secret');
+    expect(one.message).not.toContain('header-secret');
+  }
+});
+
+it('writes an answer the upstream failed with as an error, with its status', async () => {
+  const lines: McpTrafficLine[] = [];
+  answer = (_request, response) => {
+    response.writeHead(500, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'upstream broke' } }));
+  };
+  const endpoint = servers.openProxy({ url: at }, (line) => { lines.push(line); });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  expect((await asked(endpoint.url, endpoint.token))?.status).toBe(500);
+  expect(lines.map((one) => one.level)).toEqual(['debug', 'error']);
+  expect(lines[1]?.message).toBe('answer 500');
+});
+
+it('writes an upstream that could not be reached as an error', async () => {
+  const lines: McpTrafficLine[] = [];
+  const closed = createServer();
+  await new Promise<void>((resolve) => { closed.listen(0, '127.0.0.1', resolve); });
+  const port = (closed.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => { closed.close(() => { resolve(); }); });
+
+  const endpoint = servers.openProxy({ url: `http://127.0.0.1:${port}/mcp` }, (line) => { lines.push(line); });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  expect((await asked(endpoint.url, endpoint.token))?.status).toBe(502);
+  expect(lines.map((one) => one.level)).toEqual(['debug', 'error']);
+  expect(lines[1]?.message).toContain('could not be reached');
 });

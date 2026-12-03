@@ -1,7 +1,7 @@
 ---
 title: An MCP server has a log of its own
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -69,9 +69,9 @@ client subscribes -> proxied traffic, or the CLI server's status and errors -> o
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-server-log-channel-is-served](task-01-a-server-log-channel-is-served.md) | todo | - |
-| [02 - proxied-traffic-reaches-the-log](task-02-proxied-traffic-reaches-the-log.md) | todo | 01 |
-| [03 - a-cli-server-logs-its-status](task-03-a-cli-server-logs-its-status.md) | todo | 01 |
+| [01 - a-server-log-channel-is-served](task-01-a-server-log-channel-is-served.md) | done | - |
+| [02 - proxied-traffic-reaches-the-log](task-02-proxied-traffic-reaches-the-log.md) | done | 01 |
+| [03 - a-cli-server-logs-its-status](task-03-a-cli-server-logs-its-status.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -81,10 +81,10 @@ client subscribes -> proxied traffic, or the CLI server's status and errors -> o
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-a-server-log-channel-is-served.md](task-01-a-server-log-channel-is-served.md), after the MCP proxy plan merges.
+- **Done so far:** planned 2026-12-02 from the brief. Task 01 is done: the channel is served, and a record reaches only its server's subscribers. Task 02 is done: the ACP pass-through and the host's tools server write their traffic to their own channels, and both advertise them. Task 03 is done: the Claude CLI's servers advertise the channel, and it holds their status changes and errors, with a first record that says their traffic is not logged.
+- **Next action:** none: every task is done. The plan stays `active`; the reviewer closes it.
 - **Open questions:** none.
-- **Watch out for:** a server name with `/` must survive the URI; that is why the segments are base64url.
+- **Watch out for:** a server name with `/` must survive the URI; that is why the segments are base64url. The Claude CLI's records are written from `refreshMcp` and `describe`, and no other read.
 
 ## Final verification checklist
 

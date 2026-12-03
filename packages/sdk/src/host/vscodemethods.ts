@@ -27,7 +27,7 @@ import {
 } from './timing.js';
 import type { LogFile } from '../sessions/debuglogs.js';
 import type { Bag } from '../types/common.js';
-import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerConnect, type ContainerConnectResult, type ContainerEnvironmentConnect, type ContainerSink, type ContainerUserState } from '../types/containers.js';
+import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerConnect, type ContainerConnectResult, type ContainerConnectStage, type ContainerEnvironmentConnect, type ContainerSink, type ContainerUserState } from '../types/containers.js';
 import type { Owner } from '../types/usage.js';
 import type { ConnectionContext, DetachedWorktree, HostContext } from './context.js';
 
@@ -182,6 +182,8 @@ export interface VscodeMethods {
   'vscode/reportAgentHostFirstResponse': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/reportChatUserInteraction': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/isDockerAvailable': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/devContainers/listFolderContainers': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/devContainers/getEngines': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/connect': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/connectEnvironment': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/removeEnvironment': (params: Record<string, unknown>) => Promise<unknown>;
@@ -457,6 +459,8 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     const resume = resumeOf(params);
     const persistUserState = optionOf(params, 'persistUserState');
     const sandboxEnabled = optionOf(params, 'sandboxEnabled');
+    const requireRunning = optionOf(params, 'requireRunning');
+    const engine = typeof params.engine === 'string' ? params.engine : undefined;
     if (!isAbsolute(folder) || folder.includes('\0') || name.trim() === '' || name.includes('\0')) {
       throw new RpcError(INVALID_PARAMS, 'workspaceFolder must be an absolute host path and name must be non-empty');
     }
@@ -467,6 +471,8 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       ...(resume === undefined ? {} : { resume }),
       ...(persistUserState === undefined ? {} : { persistUserState }),
       ...(sandboxEnabled === undefined ? {} : { sandboxEnabled }),
+      ...(requireRunning === undefined ? {} : { requireRunning }),
+      ...(engine === undefined ? {} : { engine }),
     };
   };
 
@@ -487,6 +493,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     const resume = resumeOf(params);
     const persistUserState = optionOf(params, 'persistUserState');
     const sandboxEnabled = optionOf(params, 'sandboxEnabled');
+    const engine = typeof params.engine === 'string' ? params.engine : undefined;
     if (
       !isDevContainerEnvironmentId(environmentId)
       || !DEV_CONTAINER_ENVIRONMENT_IMAGES.includes(image)
@@ -503,6 +510,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       ...(resume === undefined ? {} : { resume }),
       ...(persistUserState === undefined ? {} : { persistUserState }),
       ...(sandboxEnabled === undefined ? {} : { sandboxEnabled }),
+      ...(engine === undefined ? {} : { engine }),
     };
   };
 
@@ -732,6 +740,16 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       },
       userState: (notice: ContainerUserState) => {
         connection.peer.notify('vscode/devContainers/userState', { connectionId: one.connectionId, ...notice });
+      },
+      /*
+       * The stage a failed connect stopped at, unless the client ended the
+       * connection while it was starting: that client is not waiting for an
+       * answer, and its connection is no longer in the map the notice is
+       * about.
+       */
+      connectFailure: (stage: ContainerConnectStage) => {
+        if (!conn.containers.has(one.connectionId)) return;
+        connection.peer.notify('vscode/devContainers/connectFailure', { connectionId: one.connectionId, stage });
       },
       sandboxSupport: (supported: boolean) => {
         connection.peer.notify('vscode/devContainers/sandboxSupport', { connectionId: one.connectionId, supported });
@@ -1527,7 +1545,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     /*
      * The dev container surface, name for name.
      *
-     * The reference client asks these four, and it reads the capability key
+     * The reference client asks these, and it reads the capability key
      * on `initialize` before it offers the flow at all, so the names and
      * the shapes are another program's on purpose. What crosses here is a
      * nested host's own frames: this host carries them and does not read
@@ -1536,6 +1554,46 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
      */
     'vscode/devContainers/isDockerAvailable': async () =>
       need(options.containers, 'vscode/devContainers/isDockerAvailable').docker(),
+    /*
+     * The folders a client offers as somewhere to reconnect to.
+     *
+     * A launcher that keeps no listing is refused as an absent one is, rather
+     * than answered an empty list: an empty answer would say the host looked
+     * and found nothing, which is a different fact from a host that cannot
+     * look at all.
+     */
+    'vscode/devContainers/listFolderContainers': async () => {
+      const port = need(options.containers, 'vscode/devContainers/listFolderContainers');
+      const list = port.listFolderContainers;
+      if (list === undefined) {
+        throw new RpcError(METHOD_NOT_FOUND, 'Method not found: vscode/devContainers/listFolderContainers');
+      }
+      return await list.call(port);
+    },
+    /*
+     * The engines a container can be made in, and the one a source has.
+     *
+     * The question is ungated and read-only, as `isDockerAvailable` is, and a
+     * launcher that runs no engine of its own is refused as an absent one is.
+     */
+    'vscode/devContainers/getEngines': async (params) => {
+      const port = need(options.containers, 'vscode/devContainers/getEngines');
+      const engines = port.engines;
+      if (engines === undefined) {
+        throw new RpcError(METHOD_NOT_FOUND, 'Method not found: vscode/devContainers/getEngines');
+      }
+      const workspaceFolder = typeof params.workspaceFolder === 'string'
+        ? normalizeDevContainerWorkspaceFolder(params.workspaceFolder, process.platform)
+        : undefined;
+      const environmentId = typeof params.environmentId === 'string' ? params.environmentId : '';
+      if (environmentId !== '' && !isDevContainerEnvironmentId(environmentId)) {
+        throw new RpcError(INVALID_PARAMS, 'environmentId must be a valid identifier');
+      }
+      return await engines.call(port, {
+        ...(workspaceFolder === undefined ? {} : { workspaceFolder }),
+        ...(environmentId === '' ? {} : { environmentId }),
+      });
+    },
     'vscode/devContainers/connect': async (params) => {
       const launcher = need(options.containers, 'vscode/devContainers/connect');
       const one = containerAsk(params);

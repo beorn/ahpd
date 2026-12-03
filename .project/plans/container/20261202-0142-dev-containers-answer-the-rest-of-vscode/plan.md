@@ -1,7 +1,7 @@
 ---
 title: Dev Containers answer the rest of VS Code
 domain: container
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -85,10 +85,10 @@ window -> connect {requireRunning, engine} -> launcher -> [new] stage kept per c
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - Folder containers are listed](task-01-folder-containers-are-listed.md) | todo | container/20261201-2129 |
-| [02 - The engines are said](task-02-the-engines-are-said.md) | todo | - |
-| [03 - A failed connect names its stage](task-03-a-failed-connect-names-its-stage.md) | todo | - |
-| [04 - The handoff is checked by hand](task-04-the-handoff-is-checked-by-hand.md) | todo | 01, 02, 03 |
+| [01 - Folder containers are listed](task-01-folder-containers-are-listed.md) | done | container/20261201-2129 |
+| [02 - The engines are said](task-02-the-engines-are-said.md) | done | - |
+| [03 - A failed connect names its stage](task-03-a-failed-connect-names-its-stage.md) | done | - |
+| [04 - The handoff is checked by hand](task-04-the-handoff-is-checked-by-hand.md) | done | 01, 02, 03 |
 
 ## Risks and tradeoffs
 
@@ -96,8 +96,8 @@ window -> connect {requireRunning, engine} -> launcher -> [new] stage kept per c
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-02-the-engines-are-said.md](task-02-the-engines-are-said.md) and [task-03-a-failed-connect-names-its-stage.md](task-03-a-failed-connect-names-its-stage.md); task 01 waits for [container/20261201-2129](../20261201-2129-a-fake-cli-waits-out-a-pending-lock/plan.md).
+- **Done so far:** [task-01-folder-containers-are-listed.md](task-01-folder-containers-are-listed.md), [task-02-the-engines-are-said.md](task-02-the-engines-are-said.md), [task-03-a-failed-connect-names-its-stage.md](task-03-a-failed-connect-names-its-stage.md) and [task-04-the-handoff-is-checked-by-hand.md](task-04-the-handoff-is-checked-by-hand.md).
+- **Next action:** Softov runs [the pending check](../../../pending/devcontainer-1-148-checks.md) against a 1.148 window; its result is recorded here, and the plan stays `active` until then.
 - **Open questions:** none.
 - **Watch out for:** [a-dev-container-environment-is-a-computer](../20261202-0142-a-dev-container-environment-is-a-computer/plan.md) and [a-dev-containers-user-state-is-layout-2](../20261202-0142-a-dev-containers-user-state-is-layout-2/plan.md) edit the same launcher. The hand check needs a window that reaches ahpd as a Tunnel or SSH entry, as [container/02](../02-vscode-offers-our-dev-container/plan.md) task 01 does.
 

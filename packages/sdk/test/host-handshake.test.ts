@@ -7,6 +7,7 @@ import {
   settle, running,
 } from './support/host.js';
 import type { Start } from '../src/types/agent.js';
+import type { ContainerPort } from '../src/types/containers.js';
 import type { Emit } from '../src/types/session.js';
 import { WORK, WORK_URI } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
@@ -231,6 +232,31 @@ describe('the handshake', () => {
     // that session's default chat.
     // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts#L158-L163
     expect(result._meta['vscode.ahpChatUris']).toBe(true);
+  });
+
+  it('says the folder containers are listed only where a container can be made', async () => {
+    const port: ContainerPort = {
+      docker: async () => true,
+      available: async () => true,
+      listFolderContainers: async () => [],
+      connect: async () => { throw new Error('no connect in this test'); },
+      send: () => {},
+      disconnect: () => {},
+    };
+    const host = createHost({ path: WORK, agents: [claude({ paths: [WORK] })], ...machine(), containers: port });
+    const result = await host.accept(peer()).handle(hello(['0.9.0'])) as { _meta: Record<string, unknown> };
+    expect(result._meta['vscode.devContainers']).toBe(true);
+    // The listing key is the one a window reads before it offers a folder to
+    // reconnect to, so it is said beside the flow's own.
+    expect(result._meta['vscode.devContainerFolderContainers']).toBe(true);
+    // The engines key is read before a source is offered, for the same reason.
+    expect(result._meta['vscode.devContainerEngines']).toBe(true);
+
+    // A host with no launcher says neither, and is never asked for a listing.
+    const without = await open().handle(hello(['0.9.0'])) as { _meta: Record<string, unknown> };
+    expect(without._meta['vscode.devContainers']).toBeUndefined();
+    expect(without._meta['vscode.devContainerFolderContainers']).toBeUndefined();
+    expect(without._meta['vscode.devContainerEngines']).toBeUndefined();
   });
 
   it('still connects when a channel it was asked for is gone', async () => {

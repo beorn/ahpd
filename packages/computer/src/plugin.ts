@@ -2618,6 +2618,24 @@ export const apply: Plugin['apply'] = (host, options) => {
     host.registerContainers({
       ...launcher,
       /*
+       * The folders a window may reconnect to, through the same rule every
+       * other route uses.
+       *
+       * A container somebody made by hand carries the folder it was made from,
+       * so a listing that skipped `folderFor` would offer a folder this host
+       * would refuse to reconnect to. The answer comes back as one item per
+       * folder with a `file://` URI, so the rule is asked about the path.
+       */
+      listFolderContainers: async () => {
+        const listed = await launcher.listFolderContainers?.() ?? [];
+        return listed.filter((one) => {
+          let folder: string;
+          try { folder = fileURLToPath(one.folder); }
+          catch { return false; }
+          return typeof folderFor(folder) === 'string';
+        });
+      },
+      /*
        * The container a connection brought up, as a machine of this host.
        *
        * A relay container is a computer like any other: the host fills the

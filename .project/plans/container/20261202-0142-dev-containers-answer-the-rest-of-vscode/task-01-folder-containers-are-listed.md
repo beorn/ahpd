@@ -1,6 +1,6 @@
 ---
 title: Folder containers are listed, and a reconnect never makes one
-status: todo
+status: done
 depends: []
 layer: "sdk, computer"
 refs:

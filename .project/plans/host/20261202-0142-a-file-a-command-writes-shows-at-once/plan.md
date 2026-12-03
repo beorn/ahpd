@@ -1,7 +1,7 @@
 ---
 title: A file a command writes shows at once
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -66,8 +66,8 @@ turn ends -> poll stops (or the watch closes) -> the turn-end read as today
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-turn-polls-its-folders](task-01-a-turn-polls-its-folders.md) | todo | - |
-| [02 - a-turn-can-watch-its-folders](task-02-a-turn-can-watch-its-folders.md) | todo | 01 |
+| [01 - a-turn-polls-its-folders](task-01-a-turn-polls-its-folders.md) | done | - |
+| [02 - a-turn-can-watch-its-folders](task-02-a-turn-can-watch-its-folders.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -76,8 +76,8 @@ turn ends -> poll stops (or the watch closes) -> the turn-end read as today
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-turn-polls-its-folders.md](task-01-a-turn-polls-its-folders.md).
+- **Done so far:** tasks 01 and 02 are done.
+- **Next action:** none; the plan waits for its review. The plan stays `active` until it is built.
 - **Open questions:** none.
 - **Watch out for:** `snapshots.ts` explains why there is no recursive watcher; `watch` is the opt-in exception, and the comment there says so after task 02.
 

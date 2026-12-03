@@ -151,6 +151,9 @@ export const NEEDS: Record<string, Grant> = {
   // by proxy, so it is a grant of its own rather than the machine scheme's
   // operations: the params name a workspace folder, not a `computer://` URI.
   'vscode/devContainers/connect': 'container:connect',
+  // The listing is what a window offers as a folder to reconnect to, and a
+  // reconnect is a connect: reading it takes the same grant.
+  'vscode/devContainers/listFolderContainers': 'container:connect',
   'vscode/devContainers/connectEnvironment': 'container:connect',
   'vscode/devContainers/removeEnvironment': 'container:remove',
   'vscode/devContainers/disconnect': 'container:disconnect',
@@ -316,6 +319,10 @@ export const UNGATED = new Set([
   // a connection that has not signed in, and the one this repository ships
   // does.
   'vscode/devContainers/isDockerAvailable',
+  // Which engines this host runs, and which one holds a source's container: a
+  // read-only answer asked before a client offers a form, as the question
+  // above is.
+  'vscode/devContainers/getEngines',
   /*
    * Notifications, which cannot be refused *here*: the notification path
    * returns before this boundary, because a frame with no id has nowhere to

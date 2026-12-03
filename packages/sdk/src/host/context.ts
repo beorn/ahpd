@@ -22,6 +22,7 @@ import type { ChatRecord } from './chatrecord.js';
 import type { Routing } from './routing.js';
 import type { Changesets } from './changesets.js';
 import type { Facts } from './facts.js';
+import type { McpLogs } from './mcplogs.js';
 import type { Telemetry } from './telemetry.js';
 import type { Auth } from './auth.js';
 import type { Owners } from './owners.js';
@@ -116,6 +117,8 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   first: Agent | undefined;
   /** Every connection the host is serving right now. */
   connections: Set<Connection>;
+  /** Each MCP server's own log, written for the connections subscribed to it. */
+  mcpLogs: McpLogs;
   /**
    * Tell the client registry's watchers that a connection joined or left.
    *
@@ -461,6 +464,13 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * takes hold while the daemon runs, read when a tree is given back.
    */
   archiveDirtyWorktree: 'keep' | 'commit';
+  /**
+   * How a running turn's writes are seen before the turn ends: `poll` reads
+   * every folder of the session every 2 s, `watch` watches each working tree
+   * recursively. A daemon key that takes hold while the daemon runs, read as
+   * each turn starts.
+   */
+  turnWrites: 'poll' | 'watch';
   /**
    * The base Branch Changes diffs against when nobody set one: the recorded
    * full `ref`, or the `cut` commit the tree was cut from, as ahpd did before

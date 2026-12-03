@@ -1,6 +1,6 @@
 ---
 title: A CLI server logs its status
-status: todo
+status: done
 depends:
   - task-01-a-server-log-channel-is-served.md
 layer: "agent-claude, sdk"
@@ -35,4 +35,9 @@ A server the Claude CLI runs advertises the channel, and its log holds each stat
 - The first record says that traffic is not logged.
 
 ## Resume
+
+- **Done so far:** `Start.mcpServerLog(server, line)` is the seam a backend writes a server's log with, implemented in `spawn.ts` over `ctx.mcpLogs`. The Claude backend carries it into the session, and `servers.ts` writes a server's first record at info, "traffic is not logged for this server yet: the Claude CLI runs it", a later status change at info, and a status change that carries an error at error. Each read is compared with the last by server, so a read that changed nothing writes nothing. Every MCP server customization the session lists carries the channel template, the disk scan's included, through `withLogs` and `withMcpServerLogs`.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** the reads that are compared are `refreshMcp` and `describe`; `reconcileMcpServerEnablement`'s read writes nothing. `customizations.ts` needed no change because the template is put on where the session's list is built, and the probe's list stays bare. `spawn.ts`, `claude.ts` and `context.ts` are changed though *Files* does not list them, and the test is a new file, `packages/agent-claude/test/agent-claude-mcp-logs.test.ts`.
 

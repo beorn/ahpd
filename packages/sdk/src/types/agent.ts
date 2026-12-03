@@ -12,7 +12,7 @@ import type { Principal } from './users.js';
 import type { Owner } from './usage.js';
 import type { CommandTerminal, StartTerminals, OutputTerminals, TerminalOutputs } from './terminals.js';
 import type { BackgroundTasks, MovableCalls } from './background.js';
-import type { MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
+import type { MayRunTool, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
 import type { ComputerPort } from './computers.js';
 import type { MachineNeed } from './machine.js';
 import type { ShellEnv } from '../machines/shellenv.js';
@@ -542,6 +542,15 @@ export interface Start {
    */
   mcpServers?: Record<string, McpServer>;
   /**
+   * Write one record to an MCP server's log, by the name a person gave it.
+   *
+   * The record reaches the connections subscribed to that server's channel,
+   * and nothing else. A backend that learns something about a server it runs
+   * writes it here; absent on a host that keeps no server logs, and then a
+   * backend writes none.
+   */
+  mcpServerLog?(server: string, line: McpTrafficLine): void;
+  /**
    * The client plugins this session runs with, by the directory each was copied to.
    *
    * A plugin a client announced lives on the client's machine, and a backend
@@ -662,11 +671,16 @@ export interface Start {
    * to the next `tools/list` - and leaving it out is `list`. `mayRun` is asked
    * before a call is run, which is how a backend that is not in the path of a
    * call still puts a question to a person.
+   *
+   * `name` is what this server is called as one of the session's MCP servers:
+   * it is the name the server's log channel carries, and traffic is recorded
+   * only where a name is given.
    */
   toolsServer?(options?: {
     runClient?: RunClientTool;
     toolsChanged?: ToolsChanged;
     mayRun?: MayRunTool;
+    name?: string;
   }): ToolsEndpoint | undefined;
   /**
    * Open a pass-through on the host's listener to one upstream MCP server,

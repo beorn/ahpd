@@ -1,6 +1,6 @@
 ---
 title: A turn polls its folders
-status: todo
+status: done
 depends: []
 layer: "sdk host, server"
 refs:

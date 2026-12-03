@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerUserState, type Owner } from '@ahpd/sdk';
+import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerConnectStage, type ContainerUserState, type Owner } from '@ahpd/sdk';
 import { sandboxRunArgs } from './sandbox.js';
 import { testRunFlags } from './testrun.js';
 import {
@@ -85,6 +85,8 @@ export interface EnvironmentCommands {
   devcontainer: EnvironmentCommand;
   /** What each user state stage is told, when the caller reports them. */
   userState?: (notice: ContainerUserState) => void;
+  /** The stage preparation has reached, for the connect failure that names it. */
+  stage?: (stage: ContainerConnectStage) => void;
 }
 
 /** What preparation is asked for, beside the client's connection. */
@@ -375,6 +377,7 @@ export const prepareEnvironment = async (
   cacheDirectory: string,
   commands: EnvironmentCommands,
 ): Promise<PreparedEnvironment> => {
+  commands.stage?.('prepare');
   if (!isDevContainerEnvironmentId(source.environmentId)) {
     throw new Error(`Invalid Dev Container environment identifier: ${source.environmentId}`);
   }
@@ -430,6 +433,7 @@ export const prepareEnvironment = async (
    * `/workspaces`.
    */
   if (persistUserState) {
+    commands.stage?.('mount');
     let reason = 'config';
     try {
       const target = stateMountTarget({ workspaceMount: `type=volume,source=${volumeName},target=${ENVIRONMENT_VOLUME_TARGET}` });
@@ -470,6 +474,7 @@ export const prepareEnvironment = async (
       ? { runArgs: [...(source.sandboxEnabled === true ? sandboxRunArgs : []), ...testRunFlags()] }
       : {}),
   }), { mode: 0o600 });
+  commands.stage?.('up');
   const up = await commands.devcontainer([
     'up', '--log-level', 'debug',
     '--override-config', configPath,
@@ -494,13 +499,17 @@ export const prepareEnvironment = async (
   if (!valid) {
     throw new Error('The Dev Container CLI returned an invalid environment container.');
   }
+  // Steps after `up` are preparation again, as the reference host says.
+  commands.stage?.('prepare');
   const ownership = `chown "$(id -u ${quote(remoteUser)}):$(id -g ${quote(remoteUser)})" ${quote(ENVIRONMENT_VOLUME_TARGET)} ${quote(workspace)}`;
   checked(
     await commands.docker(['exec', '--user', 'root', '-w', '/', containerId, '/bin/sh', '-c', ownership]),
     'chown',
   );
+  commands.stage?.('link');
   await linkEnvironmentState(containerId, remoteUser, persistUserState, keepExistingFolders, source.owner, commands);
   if (persistUserState) {
+    commands.stage?.('userCommands');
     const ran = await commands.devcontainer(['run-user-commands', '--log-level', 'debug', '--container-id', containerId]);
     const succeeded = ran.code === 0 && stageSucceeded(ran.stdout);
     commands.userState?.(succeeded

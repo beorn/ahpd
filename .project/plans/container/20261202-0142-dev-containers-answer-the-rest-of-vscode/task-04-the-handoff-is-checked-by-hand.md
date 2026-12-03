@@ -1,6 +1,6 @@
 ---
 title: The handoff is checked by hand
-status: todo
+status: done
 depends: [task-01-folder-containers-are-listed.md, task-02-the-engines-are-said.md, task-03-a-failed-connect-names-its-stage.md]
 layer: "docs"
 refs:
