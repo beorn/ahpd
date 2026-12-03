@@ -47,7 +47,7 @@ import {
   resolved as resolvedRecord,
   secretFields,
 } from '../channels/owners.js';
-import { INVALID_PARAMS, RpcError } from '../rpc.js';
+import { INVALID_PARAMS, ownerRefusal, RpcError } from '../rpc.js';
 import { recordsChannel, type RecordsChannel } from '../resources/recordschannel.js';
 import { reason } from '../utils/values.js';
 import { connectorRefusal, withConnectorChoices } from '../connectors/fields.js';
@@ -255,7 +255,7 @@ export function tunnelsChannel(options: TunnelsChannelOptions): TunnelsChannel {
     if (found === undefined) {
       throw new RpcError(INVALID_PARAMS, `${field} names ${id}, and this host serves no ${adapter} connector with that id`);
     }
-    throw new RpcError(INVALID_PARAMS, `${field} names ${id}, which belongs to ${found.owner ?? 'nobody'}, so a tunnel may not use it`);
+    throw ownerRefusal(`${field} names ${id}, which belongs to ${found.owner ?? 'nobody'}, so a tunnel may not use it`, id);
   };
 
   /**

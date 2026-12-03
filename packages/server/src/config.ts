@@ -6,7 +6,7 @@ import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolveConfig, type ResolvedConfig } from '@cofold/config';
-import { isManagedDomainBoundaryRule, isShellName, issuerKind, looksLikeCredentialName, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv } from '@ahpd/sdk';
+import { isManagedDomainBoundaryRule, knownAgents, isShellName, issuerKind, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv, type StandingCheck } from '@ahpd/sdk';
 import type { ProxySetting } from './proxy/providers.js';
 
 /**
@@ -133,6 +133,14 @@ export interface Config {
   host?: string;
   /** The directories whose sessions this host serves. */
   paths?: string[];
+  /**
+   * How much of the disk each admitted connection reaches.
+   *
+   * `full` is the whole disk for every person. `controlled`, the default,
+   * bounds a person to the folders their records name and the daemon's
+   * `paths`; root, a plugin and a host with no users file keep the whole disk.
+   */
+  fileAccess?: 'full' | 'controlled';
   /**
    * The folder every session worktree is made under, as `<root>/<repo>/<name>`.
    *
@@ -363,6 +371,22 @@ export interface Config {
    */
   archiveDirtyWorktree?: 'keep' | 'commit';
   /**
+   * How a file a command writes during a turn shows before the turn ends.
+   *
+   * `poll`, the default, reads every folder of the session again every 2 s
+   * while its turn runs. `watch` opens a recursive watch on each working tree.
+   * Under either, a path under `.git/refs/agents` causes no read.
+   */
+  turnWrites?: 'poll' | 'watch';
+  /**
+   * Which base Branch Changes diffs against when nobody set one.
+   *
+   * `ref`, the default, diffs against the recorded full ref, as VS Code does.
+   * `cut` diffs against the commit the tree was cut from, which is what ahpd
+   * did before a base could be picked.
+   */
+  branchChangesBase?: 'ref' | 'cut';
+  /**
    * What a session on a joined node does when that node's `ahpd join` restarts.
    *
    * `end`, the default, ends the session with a sentence naming the node, and
@@ -370,6 +394,13 @@ export interface Config {
    * opens it again on the socket the node dials when it comes back.
    */
   nodeRestart?: 'end' | 'reconnect';
+  /**
+   * The times a node asks the hub to confirm the sender of relayed work.
+   *
+   * An absent one asks at 0 ms, 250 ms and 1 s, each waiting up to 2 s, and
+   * drains a message the hub did not confirm again after 30 s and 120 s.
+   */
+  standingCheck?: StandingCheck;
   /**
    * How the pass that archives and deletes merged sessions learns the state of
    * a pull request.
@@ -394,6 +425,31 @@ export interface Config {
    * is on again, which wakes the session into its conversation.
    */
   agentOffSessions?: 'sleep' | 'finish';
+  /**
+   * Whether a side chat's first prompt carries the text of the selection it
+   * was made with.
+   *
+   * `send`, the default, adds it under a "Selected text:" line. `omit` leaves
+   * it out.
+   */
+  sideChatSelection?: 'send' | 'omit';
+  /**
+   * What a backend's own cancel does to the chat's queue.
+   *
+   * `wait` keeps the queue pending. `start` advances the queue after a backend
+   * cancel. When unset, the backend must stamp the cancel as `cancelled`.
+   * A person or host stop keeps the queue pending.
+   */
+  queueAfterOwnCancel?: 'wait' | 'start';
+  /**
+   * What disposing a session whose recorded agent this host is not serving
+   * does.
+   *
+   * `dispose` removes the row and its host resources while keeping the
+   * conversation in the agent's own store. `refuse` gives VS Code's
+   * `No agent for session` response. The fork defaults to `dispose`.
+   */
+  orphanSessions?: 'refuse' | 'dispose';
   /**
    * How the folder shell integration points zsh at is taken when it is there
    * already: `<tmp>/<user>-ahpd-zsh`, a name known in advance in a folder
@@ -490,6 +546,13 @@ export interface Config {
    */
   clientToolTimeoutMs?: number;
   /**
+   * The most one event-stream answer through the MCP pass-through may run.
+   *
+   * Unset is no maximum. A server whose answers are long by design names its
+   * own `streamMaxMs` on its `mcpServers` entry.
+   */
+  mcpStreamMaxMs?: number;
+  /**
    * How long a client whose connections have all closed keeps its place in a
    * session, and the tool calls it owes there, as VS Code's
    * `CLIENT_TOOL_CALL_DISCONNECT_TIMEOUT`.
@@ -508,6 +571,12 @@ export interface Config {
    * and this is the operator's decision for the whole daemon.
    */
   shellEnv?: ShellEnv;
+  /**
+   * What is added to, and removed from, the names an agent program inherits:
+   * `NAME`, `NAME*` and `!NAME`. File only, like `shellEnv`, because it is the
+   * operator's decision for the whole daemon.
+   */
+  childEnvPass?: string[];
   /**
    * The rules a session's shell commands are matched against when the window
    * that started it pushed none.
@@ -737,31 +806,6 @@ export const childEnvPassOf = (text: string | undefined): string[] => {
     out.push(entry);
   }
   return out;
-};
-
-/**
- * What is wrong with a child-environment pass list, one line each, or nothing.
- *
- * A name that is not a shell variable name, or a prefix that is not one, is
- * refused because nothing on the other side could read it. A name that looks
- * like a credential is refused by name under `@gate/child-env-pass-credential`:
- * a credential a server needs travels through a vault entry or the record's own
- * reference, so that the one program that needs it holds it, and inheriting it
- * is exactly what the allowlist exists to stop (#39633).
- */
-export const childEnvPassProblems = (list: readonly string[]): string[] => {
-  const problems: string[] = [];
-  for (const entry of list) {
-    const name = entry.endsWith('*') ? entry.slice(0, -1) : entry;
-    if (name === '' || !isShellName(name)) {
-      problems.push(`${CHILD_ENV_PASS_VARIABLE}: ${entry} is not a variable name or a name prefix ending in *`);
-      continue;
-    }
-    if (looksLikeCredentialName(name)) {
-      problems.push(`@gate/child-env-pass-credential: ${CHILD_ENV_PASS_VARIABLE}: ${entry} looks like a credential, and a credential travels through a vault entry or a record's own reference, never by inheritance`);
-    }
-  }
-  return problems;
 };
 
 /**
@@ -1300,4 +1344,35 @@ export const urlHost = (host: string): string => (isIPv6(host) ? `[${host}]` : h
 export const personalUrl = (secret: string, host: string, port: number, machine: string): string => {
   const wildcard = host === '' || host === '0.0.0.0' || host === '::';
   return `ws://${wildcard ? machine : urlHost(host)}:${port}/?tkn=${encodeURIComponent(secret)}`;
+};
+
+/**
+ * The agent records whose key the base no longer carries, one line each.
+ *
+ * A record that relied on a key in the daemon's own environment signed in
+ * through it; the base holds it back now. The key variables are the secret ones
+ * of the shipped row the record is (by its id or its `base`), or
+ * `ANTHROPIC_API_KEY` for a Claude record. A record that names the variable in
+ * its own `env` is not told: it already carries it. Names only, never a value.
+ */
+export const childEnvWarnings = (
+  records: readonly { id: string; engine?: unknown; config?: unknown }[],
+  daemon: Readonly<Record<string, string | undefined>>,
+  base: Readonly<Record<string, string>>,
+): string[] => {
+  const lines: string[] = [];
+  for (const record of records) {
+    const config = typeof record.config === 'object' && record.config !== null ? record.config as Record<string, unknown> : {};
+    const own = typeof config['env'] === 'object' && config['env'] !== null ? config['env'] as Record<string, unknown> : {};
+    const baseRow = typeof config['base'] === 'string' ? config['base'] : undefined;
+    const row = knownAgents[record.id] ?? (baseRow === undefined ? undefined : knownAgents[baseRow]);
+    const names = row !== undefined
+      ? row.variables.filter((one) => one.secret).map((one) => one.name)
+      : record.engine === 'claude' ? ['ANTHROPIC_API_KEY'] : [];
+    for (const name of names) {
+      if (daemon[name] === undefined || base[name] !== undefined || Object.hasOwn(own, name)) continue;
+      lines.push(`agent ${record.id}: ${name} is set on the daemon but no longer reaches this agent; put { "fromEnv": "${name}" } under the record's env`);
+    }
+  }
+  return lines;
 };

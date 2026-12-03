@@ -2,7 +2,6 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { rm } from 'node:fs/promises';
 import { afterEach, describe, expect, it } from 'vitest';
 import { memoryAutomations } from '../src/automations/automations.js';
 import { gitChanges } from '../src/sessions/changes.js';
@@ -10,6 +9,7 @@ import { createHost } from '../src/host.js';
 import { uriOf } from '../src/resources/fileuri.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * The URIs a changeset mints, sent back the way a client sends them.
@@ -22,7 +22,7 @@ let made: string[] = [];
 // Awaited, with retries: on Windows a folder stays held until what the test
 // opened there is let go, which happens on the event loop.
 afterEach(async () => {
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
 });
 
@@ -550,6 +550,8 @@ describe('the changesets a session offers, in the order a client sees them', () 
     expect(source.scopes(dir, 'ahp-session:/s').map((one) => one.id)).toEqual([
       'uncommitted',
       'session',
+      // The Working Set follows Session Changes, as VS Code lists the two.
+      'working-set',
       'turn/{turnId}',
       'compare/{originalTurnId}/{modifiedTurnId}',
     ]);

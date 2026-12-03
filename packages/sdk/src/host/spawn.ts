@@ -1,21 +1,24 @@
 import { actorOf } from '../access/actor.js';
+import { asksFor } from '../access/resourcerules.js';
 import { reachOfCaller } from '../access/users.js';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import type { ChatAction, ChatState } from '@microsoft/agent-host-protocol';
 import { CommandAutoApprover, DEFAULT_TERMINAL_AUTO_APPROVE_RULES, splitCommand } from '../access/commandautoapprover.js';
-import { looksLikeCredentialName } from '../access/vault.js';
 import type { CommandSplit, CommandSplitter, SensitiveEditLocation, TerminalAutoApprovePatterns, TerminalAutoApproveRules } from '../access/commandautoapprover.js';
 import { RpcError, INTERNAL_ERROR } from '../rpc.js';
 import { bag, isRecord, reason } from '../utils/values.js';
+import { childEnvironment } from '../machines/childenv.js';
 import { computerId, computersFor } from '../machines/computers.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
+import { pathsOfCall } from './toolpaths.js';
 import { deepFreeze, frozenCopy } from '../utils/frozen.js';
 import { joinTags } from '../utils/tags.js';
 import { nestedAgent } from '../sessions/nested.js';
 import type { NestedAsked } from '../sessions/nested.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
+import { accessLine } from './accesslines.js';
 import { meter } from '../usage/meter.js';
 import { rootServersFor } from './rootservers.js';
 import { linkIn } from '../automations/calllinks.js';
@@ -23,7 +26,7 @@ import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../tools/clientcalls.js';
 import { asSentAttachment } from './chatattachment.js';
 import { chatUriFor, toolCallOfSubagentChat } from './channels.js';
 import { buildSubagentChatUri, chatUriFormatOf, subagentChatUri } from '../vscode/chatminting.js';
-import { findMcpChildId } from '../vscode/mcpcustomizations.js';
+import { findMcpChildId, getMcpServerCustomizations } from '../vscode/mcpcustomizations.js';
 import { CLOSING, withSenderOn } from './common.js';
 import { commandTurnKey, sessionFlag, startsRead } from './chatactions.js';
 import {
@@ -49,7 +52,7 @@ import type { Connection } from '../types/host.js';
 import type { Session, SubagentChat, SubagentRequest } from '../types/session.js';
 import type { MessageAttachment } from '@microsoft/agent-host-protocol';
 import type { ResourceStore } from '../types/resources.js';
-import type { MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
+import type { MayRunTool, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
 import { isWorkspaceless } from './lifecycle.js';
 import { AGENT_HOST_WORKSPACELESS_INSTRUCTIONS } from '../vscode/workspacelessinstructions.js';
 import type { Move } from './lifecycle.js';
@@ -150,7 +153,7 @@ export interface Spawn {
     additional?: string[],
     sender?: Connection,
     askedInstructions?: string[],
-    own?: { agent: Agent; config: Record<string, unknown> },
+    own?: { agent: Agent; config: Record<string, unknown>; workingDirectory?: string; additional?: string[] },
     freshConversation?: boolean,
   ): Promise<Session>;
   /**
@@ -164,43 +167,31 @@ export interface Spawn {
   completePlan(chat: string, turn: string): void;
 }
 
-/**
- * The names a deployment passes down to every server it spawns, read from this
- * host's own environment (#39633).
- *
- * An entry is an exact name, or a prefix followed by `*`, so a deployment names
- * a family once (`HAB_*`) instead of each member and every member it grows. A
- * name the list does not select is not passed: a server gets the portable set
- * and whatever its record names, and the rest stays with this host, where a
- * tool call cannot print it.
- */
-export const passedEnvironment = (
-  list: readonly string[] | undefined,
-  parent: Readonly<Record<string, string | undefined>>,
-): Record<string, string> => {
-  if (list === undefined || list.length === 0) return {};
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(parent)) {
-    if (value === undefined) continue;
-    const selected = list.some((entry) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry));
-    if (!selected) continue;
-    /*
-     * A prefix selects the names it matches, and a name it matches can be a
-     * credential: `HAB_*` reaches `HAB_GH_TOKEN` and `A*` reaches
-     * `ANTHROPIC_API_KEY`. The check is here, where the value crosses, and not
-     * only on the entries, so a name a deployment never meant to hand over is
-     * skipped and then named by the withheld log (#39633).
-     */
-    if (looksLikeCredentialName(name)) continue;
-    env[name] = value;
-  }
-  return env;
-};
-
 /** The operator's policy with the auto-approval restriction a session holds, which is its owner's own on a host with users. */
 const restrictedAt = (policy: SchemaPolicy, restricted: boolean): SchemaPolicy => {
   const { autoApprovePolicyRestricted: _host, ...rest } = policy;
   return restricted ? { ...rest, autoApprovePolicyRestricted: true } : rest;
+};
+
+/**
+ * The managed `Read` and `Write` rules one ask entry names, in VS Code's
+ * managed grammar: a `folder:` entry the path and everything under it, a
+ * `file:` entry the path alone. The path is already absolute, so it is
+ * anchored at the root with `//`.
+ */
+const managedAskRulesOf = (rules: readonly string[] | undefined): string[] => {
+  if (rules === undefined) return [];
+  const made: string[] = [];
+  for (const rule of rules) {
+    const at = rule.indexOf(':');
+    if (at <= 0) continue;
+    const kind = rule.slice(0, at);
+    const path = rule.slice(at + 1);
+    const anchored = path.startsWith('/') ? `//${path.slice(1)}` : path;
+    if (kind === 'folder') made.push(`Read(${anchored}/**)`, `Write(${anchored}/**)`);
+    else if (kind === 'file') made.push(`Read(${anchored})`, `Write(${anchored})`);
+  }
+  return made;
 };
 
 /**
@@ -209,6 +200,26 @@ const restrictedAt = (policy: SchemaPolicy, restricted: boolean): SchemaPolicy =
  */
 const clearsRead = (type: unknown): boolean =>
   type === 'chat/turnStarted' || type === 'chat/turnResume' || type === 'chat/inputRequested';
+
+/** A server's name as the Claude SDK writes it on a tool: each character outside `[a-zA-Z0-9_-]` written `_`. */
+const writtenMcpServerName = (name: string): string => name.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+/**
+ * A tool's own name on its MCP server, from the name a backend calls it and
+ * the session's servers: the name less `mcp__<server>__`, where the server is
+ * written as the Claude SDK writes it, when exactly one server of the session
+ * matches; else the name less what follows its last `__`, or the name itself,
+ * as a backend whose tools carry no such prefix reads it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts#L1361-L1373
+ */
+export const mcpToolNameOf = (toolName: string, customizations: unknown): string => {
+  const servers = getMcpServerCustomizations(Array.isArray(customizations) ? customizations as Bag[] : []);
+  const matches = servers
+    .map((one) => (typeof one.name === 'string' ? writtenMcpServerName(one.name) : ''))
+    .filter((written) => written !== '' && toolName.startsWith(`mcp__${written}__`));
+  if (matches.length === 1) return toolName.slice(`mcp__${matches[0]}__`.length);
+  return toolName.includes('__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+};
 
 /**
  * The host's store, as one session's backend is handed it.
@@ -249,7 +260,7 @@ function heldResources(store: ResourceStore): ResourceStore {
 export function createSpawn(ctx: HostContext): Spawn {
   const {
     options, sessions, byChat, subagents, owners, kept, names, births, moves, about,
-    dispatch, log, described, links, restoredSessions,
+    dispatch, log, described, links, restoredSessions, pendingCheck,
     sessionHolding, dirOf, operationsMoved, refreshWatched, refreshFacts,
     fire, charged, senders, senderOf, sentBy, forgetSender, keysOf, forgetKeys, enteredIn, inMachine, bringBackOf,
     contributedDefaults, runningSchema, chatSummary, subagentSummary, markSummaryDirty, refreshSessionChangesSummary, setAgentModels,
@@ -637,6 +648,19 @@ export function createSpawn(ctx: HostContext): Spawn {
     return options.unattendedAutoApprove !== false;
   };
 
+  /** A kept approval re-read against the rules and Allow All as they stand now. */
+  const refreshApproval = (asked: ToolApproval, session: string): ToolApproval => {
+    const owning = sessions.get(session);
+    const ownSettings = personSettingsOf(session);
+    const setting = (key: string): unknown => (Object.hasOwn(ownSettings, key) ? ownSettings[key] : ctx.rootConfig[key]);
+    return {
+      ...asked,
+      rules: permissionRulesOf(owning?.config.permissions, personRulesOf(session), ctx.rootConfig.permissions),
+      globalAutoApprove: ctx.rootConfig.globalAutoApproveEnabled === true,
+      sessionAutoApprove: setting('autoApprovePolicyRestricted') !== true && owning?.config.autoApprove === 'autoApprove',
+    };
+  };
+
   const toolReady = (session: string, chat: string, given: Bag, backend: () => Session | undefined): Bag | undefined => {
     if (given.type !== 'chat/toolCallReady') return given;
     // The question's host-only fields, read here and sent to no client.
@@ -685,12 +709,12 @@ export function createSpawn(ctx: HostContext): Spawn {
     /*
      * The MCP server the call's tool belongs to and the tool's own name on
      * it, which an `Mcp(<server>/<tool>)` rule reads. An MCP client names a
-     * server's tool `mcp__<server>__<tool>`, so the tool is what ends the name
-     * after its last `__`.
+     * server's tool `mcp__<server>__<tool>`, so the tool is the name less that
+     * prefix, its own `__` kept.
      */
     const mcpServerName = mcpServerOf(contributor, ctx.stateOf(session)?.customizations);
     const mcpToolName = mcpServerName === undefined || toolName === undefined ? undefined
-      : toolName.includes('__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+      : mcpToolNameOf(toolName, ctx.stateOf(session)?.customizations);
     const approval: ToolApproval = {
       request: {
         kind: signal.permissionKind,
@@ -757,13 +781,43 @@ export function createSpawn(ctx: HostContext): Spawn {
     const ownerPrincipal = ownerOfTurn === undefined ? undefined : ctx.principalFor(ownerOfTurn);
     const policyAsks = ownerPrincipal?.asksAbout !== undefined
       && involvedPaths(approval.request).some((one) => ownerPrincipal.asksAbout?.(one) === true);
-    const managed = policyAsks || signal.managedApprovalRequired === true || managedSays === 'ask' || !eligible;
-    if (managedSays === 'deny' || isForbiddenSnapshotWrite(approval) || isDeniedByPermissions(approval, subCommands)) {
+    const ownerAsks = ownerPrincipal?.askRules;
+    /*
+     * A host tool's declared path inputs are paths the call names too: one
+     * under an ask rule makes the call a managed ask, as a read of it would.
+     * The tool is one this host offered, found by name as the operator's
+     * `host/<name>` rule finds it, and its input is the call's own.
+     */
+    const hostedTool = ownerAsks === undefined || toolName === undefined || mcpServerName !== undefined || contributor?.kind === 'client' ? undefined
+      : ctx.boundTools(session, chat, serving?.provider).find((one) => one.owner === undefined && one.paths !== undefined
+        && (toolName === one.definition.name || toolName.endsWith(`__${one.definition.name}`)));
+    const calledWith = ((): Record<string, unknown> => {
+      if (hostedTool === undefined) return {};
+      try {
+        const given = typeof action.toolInput === 'string' ? JSON.parse(action.toolInput) as unknown : action.toolInput;
+        return typeof given === 'object' && given !== null && !Array.isArray(given) ? given as Record<string, unknown> : {};
+      }
+      catch {
+        return {};
+      }
+    })();
+    const pathAsks = checked && (
+      (approval.request.path !== undefined && asksFor(ownerAsks, approval.request.path))
+      || pathsOfCall(hostedTool?.paths, calledWith).some((one) => asksFor(ownerAsks, one.path)));
+    const managed = policyAsks || signal.managedApprovalRequired === true || managedSays === 'ask' || pathAsks || !eligible;
+    const forbidden = isForbiddenSnapshotWrite(approval);
+    if (managedSays === 'deny' || forbidden || isDeniedByPermissions(approval, subCommands)) {
+      // The host answers this call itself, and no person is asked: one refusal, as the session's owner, who the call acts for.
+      accessLine(ctx.log, 'deny', ownerPrincipal === undefined ? actorOf(ownerOfTurn ?? 'nobody') : actorOf(ownerPrincipal.id, { principal: ownerPrincipal }), {
+        action: 'tool', resource: approval.request.path, tool: toolName, kind: approval.request.kind, session, chat,
+        rule: managedSays === 'deny' ? 'managed' : forbidden ? 'snapshot' : 'permissions', reason: 'host_policy',
+      });
       queueMicrotask(() => { backend()?.confirm(toolCallId, false, undefined, 'host_policy'); });
       return undefined;
     }
     const asked = { ...approval, ...(managed ? { managedApprovalRequired: true } : {}) };
-    const approved = managed || !approvesFor(session, turn, String(action.turnId ?? turn?.id ?? '')) ? undefined : autoApprovalOf(asked);
+    const personApproves = approvesFor(session, turn, String(action.turnId ?? turn?.id ?? ''));
+    const approved = managed || !personApproves ? undefined : autoApprovalOf(asked);
     // A client's tool keeps its question, which the client that runs it answers, marked approved by the setting.
     const marked = approved !== undefined && contributor?.kind === 'client'
       ? { ...(call?._meta as Bag | undefined), ...(action._meta as Bag | undefined), autoApproveBySetting: true }
@@ -771,6 +825,18 @@ export function createSpawn(ctx: HostContext): Spawn {
     if (approved === undefined || contributor?.kind === 'client') {
       const { options: offered, meta } = confirmationOptions(asked, Array.isArray(action.options) ? action.options as Bag[] : undefined, marked);
       const { _meta: _given, ...rest } = action;
+      // Keep the question, so a grant, Allow All or a config change that now
+      // allows it answers it without a person; it leaves once it is answered.
+      pendingCheck.keep({
+        toolCallId,
+        session,
+        chat,
+        asked,
+        ready: action,
+        answerable: !managed && personApproves && contributor?.kind !== 'client',
+        confirm: (id, ok, optionId, source) => backend()?.confirm(id, ok, optionId, source) ?? false,
+        refresh: () => refreshApproval(asked, session),
+      });
       return { ...rest, options: offered, ...(meta === undefined ? {} : { _meta: meta }) };
     }
     queueMicrotask(() => { backend()?.confirm(toolCallId, true, undefined, 'host_policy'); });
@@ -909,43 +975,71 @@ export function createSpawn(ctx: HostContext): Spawn {
         else dispatch(parentChat, link);
       }
     }
-    const held = ref;
-    return {
-      uri,
-      turnId: held.turnId,
-      emit: (action: Bag) => sendSubagent(uri, action),
-      end: (state: 'complete' | 'error' | 'cancelled', why?: string) => {
-        const held = subagents.get(uri);
-        if (held === undefined || endedWorkers.has(uri)) return;
-        endedWorkers.add(uri);
-        const duration = Math.max(0, Date.now() - held.openedAt);
-        const turnId = held.turnId;
-        if (state === 'complete') sendSubagent(uri, { type: 'chat/turnComplete', turnId, duration });
-        else if (state === 'cancelled') sendSubagent(uri, { type: 'chat/turnCancelled', turnId, duration });
-        else {
-          // VS Code's error type for a failed subagent, with the failure's own
-          // words, or VS Code's where it has none.
-          // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L2983-L2998
-          sendSubagent(uri, {
-            type: 'chat/error',
-            turnId,
-            duration,
-            part: { kind: 'error', error: { errorType: 'subagentFailed', message: why ?? 'Subagent failed.' } },
-          });
-        }
-        // Something new to read in the worker's chat, which a turn's end says
-        // unread, whatever its bit, as the reference host's markUnread says
-        // every chat's. A worker's chat is a tool's, so its end leaves the
-        // session's bit as it is.
-        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/markUnread/markUnreadContribution.ts#L27-L49
-        // https://github.com/microsoft/vscode/blob/1306698e328e5e531f5e632301d30020aa994eff/src/vs/platform/agentHost/common/state/sessionState.ts#L2063-L2070
-        if (sessions.has(held.session)) {
-          kept.setChatFlags(idOf(held.session), uri, kept.chatFlags(idOf(held.session), uri) & ~Status.IsRead);
-          dispatch(uri, { type: 'chat/isReadChanged', isRead: false });
-        }
-      },
-    };
+    return workerTurn(uri, ref.turnId);
   };
+
+  /**
+   * The chat a backend writes one turn of a worker through.
+   *
+   * Each turn has its own: `end` closes the turn it was handed for and no
+   * other, so a backend still holding a turn that ended cannot end the turn
+   * that runs now.
+   */
+  const workerTurn = (uri: string, turnId: string): SubagentChat => ({
+    uri,
+    turnId,
+    emit: (action: Bag) => sendSubagent(uri, action),
+    /*
+     * The worker's next run, as a turn of the same chat.
+     *
+     * The record takes the new turn, so the row, its duration and `end` follow
+     * it, and the chat is no longer one whose turn has ended.
+     */
+    next: (prompt: string): SubagentChat => {
+      const held = subagents.get(uri);
+      if (held === undefined) return workerTurn(uri, turnId);
+      if (!endedWorkers.has(uri)) return workerTurn(uri, held.turnId);
+      endedWorkers.delete(uri);
+      held.turnId = `turn-${crypto.randomUUID()}`;
+      held.openedAt = Date.now();
+      sendSubagent(uri, {
+        type: 'chat/turnStarted',
+        turnId: held.turnId,
+        startedAt: new Date().toISOString(),
+        message: { text: prompt, origin: { kind: 'tool' } },
+      });
+      return workerTurn(uri, held.turnId);
+    },
+    end: (state: 'complete' | 'error' | 'cancelled', why?: string) => {
+      const held = subagents.get(uri);
+      if (held === undefined || endedWorkers.has(uri) || held.turnId !== turnId) return;
+      endedWorkers.add(uri);
+      const duration = Math.max(0, Date.now() - held.openedAt);
+      if (state === 'complete') sendSubagent(uri, { type: 'chat/turnComplete', turnId, duration });
+      else if (state === 'cancelled') sendSubagent(uri, { type: 'chat/turnCancelled', turnId, duration });
+      else {
+        // VS Code's error type for a failed subagent, with the failure's own
+        // words, or VS Code's where it has none.
+        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L2983-L2998
+        sendSubagent(uri, {
+          type: 'chat/error',
+          turnId,
+          duration,
+          part: { kind: 'error', error: { errorType: 'subagentFailed', message: why ?? 'Subagent failed.' } },
+        });
+      }
+      // Something new to read in the worker's chat, which a turn's end says
+      // unread, whatever its bit, as the reference host's markUnread says
+      // every chat's. A worker's chat is a tool's, so its end leaves the
+      // session's bit as it is.
+      // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/markUnread/markUnreadContribution.ts#L27-L49
+      // https://github.com/microsoft/vscode/blob/1306698e328e5e531f5e632301d30020aa994eff/src/vs/platform/agentHost/common/state/sessionState.ts#L2063-L2070
+      if (sessions.has(held.session)) {
+        kept.setChatFlags(idOf(held.session), uri, kept.chatFlags(idOf(held.session), uri) & ~Status.IsRead);
+        dispatch(uri, { type: 'chat/isReadChanged', isRead: false });
+      }
+    },
+  });
 
   /**
    * A default or worker chat of a session held as `<provider>:/<id>`, built
@@ -1221,7 +1315,7 @@ export function createSpawn(ctx: HostContext): Spawn {
     additional?: string[],
     sender?: Connection,
     askedInstructions?: string[],
-    own?: { agent: Agent; config: Record<string, unknown> },
+    own?: { agent: Agent; config: Record<string, unknown>; workingDirectory?: string; additional?: string[] },
     freshConversation?: boolean,
   ): Promise<Session> => {
     /*
@@ -1251,23 +1345,18 @@ export function createSpawn(ctx: HostContext): Spawn {
     const machine = computerId(config.computer);
     const offHost = machine !== undefined && options.computers?.remote?.(machine) === true;
     /*
-     * The shell authentication variables this chat's agent process is given.
+     * The shell authentication and client forwarding variables this chat's
+     * agent process is given.
      *
-     * Only a chat on this host: the helper reaches a socket here, and a
-     * process in a machine cannot. A host inside a machine gives its own when
-     * its own setting is on.
+     * Only a chat on this host: the helper and the forwarded sockets are this
+     * host's, and a process in a machine cannot reach them. A host inside a
+     * machine gives its own when its own settings are on.
      */
-    const helperEnv = machine === undefined ? ctx.shellAuth.envFor(chatUri) : {};
-    /*
-     * The deployment's own pointers, as its pass list names them (#39633).
-     *
-     * A spawn hands a server a portable set of names and nothing else, so the
-     * names this deployment keeps its configuration, state, socket and
-     * toolchain under travel only because it named them here. The chat's
-     * helper variables go over the top: they are this host's per-chat secret
-     * and are not a deployment-wide pointer.
-     */
-    const servedEnv: Record<string, string> = { ...passedEnvironment(options.childEnvPass, process.env), ...helperEnv };
+    // The base an agent program is spawned from, built once for this session.
+    const childBase = childEnvironment(process.env, options.childEnvPass);
+    const helperEnv = machine === undefined
+      ? { ...ctx.shellAuth.envFor(chatUri, childBase.env), ...ctx.forwarding.envFor(chatUri, childBase.env) }
+      : {};
     /*
      * A machine whose port can hand over a socket, which is a node that dialled
      * this host: the host inside it is reached over that socket instead of a
@@ -1414,6 +1503,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       runClient?: RunClientTool;
       toolsChanged?: ToolsChanged;
       mayRun?: MayRunTool;
+      name?: string;
     }): ToolsEndpoint | undefined => {
       if (bare) return undefined;
       const ruled = options.managedRules !== 'handed' && ask?.mayRun === undefined;
@@ -1425,6 +1515,15 @@ export function createSpawn(ctx: HostContext): Spawn {
           run: () => { throw new Error(`${name} asks every time: eligibleForAutoApproval names host/${name}, and this session's tools server puts no question`); },
         };
       });
+      /*
+       * The server's own log, under the name its customization carries: what
+       * the agent asked and what this host answered. A backend that names no
+       * server has no channel a client could subscribe to, so nothing is kept.
+       */
+      const named = ask?.name;
+      const traffic = named === undefined ? undefined : (line: McpTrafficLine): void => {
+        ctx.mcpLogs.write(uri, named, line.level, line.message);
+      };
       const opened = options.toolsServers?.open(
         held(ctx.boundTools(uri, chatUri, agent.provider)),
         ask?.runClient,
@@ -1442,6 +1541,7 @@ export function createSpawn(ctx: HostContext): Spawn {
             reach: reachOfCaller(who, ctx.options.users !== undefined),
           };
         },
+        traffic,
       );
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];
@@ -1452,12 +1552,22 @@ export function createSpawn(ctx: HostContext): Spawn {
     /** A pass-through to one upstream MCP server, closed with the session as a tools endpoint is. */
     const proxyServer = (upstream: ProxyUpstream): ProxyEndpoint | undefined => {
       if (bare) return undefined;
-      const opened = options.toolsServers?.openProxy(upstream);
+      // The configured server's name is the one its customization carries, so
+      // the log a client subscribes to is the log this traffic is written to.
+      const named = upstream.name;
+      const traffic = named === undefined ? undefined : (line: McpTrafficLine): void => {
+        ctx.mcpLogs.write(uri, named, line.level, line.message);
+      };
+      const opened = options.toolsServers?.openProxy(upstream, traffic);
       if (opened === undefined) return undefined;
       const open = ctx.served.get(uri) ?? [];
       open.push(opened);
       ctx.served.set(uri, open);
       return opened;
+    };
+    /** One MCP server's log, under the name its customization carries, for a backend that writes it. */
+    const mcpServerLog = (server: string, line: McpTrafficLine): void => {
+      ctx.mcpLogs.write(uri, server, line.level, line.message);
     };
     /*
      * What this backend is told about the folders it is handed.
@@ -1546,6 +1656,21 @@ export function createSpawn(ctx: HostContext): Spawn {
     // Whose work the session is, as the store keeps it.
     const ownerOfSession = kept.owner(idOf(uri));
     const conversation = freshConversation ?? ctx.heldChats(idOf(uri)).find((one) => one.uri === chatUri)?.sessionConversation;
+    /*
+     * The operator's policy as it stands at the start: managed settings, and
+     * the auto-approval restriction a window forwarded, the owner's own where
+     * they keep one. The owner's ask rules join the managed `ask` rules after
+     * the operator's, so a runtime that enforces them asks for a read or a
+     * write there that it would otherwise allow by itself.
+     */
+    const startPolicy = (() => {
+      const policy = restrictedAt(ctx.schemaPolicy(), approvalSetting(options, ctx.rootConfig, ownerOfSession, 'autoApprovePolicyRestricted') === true);
+      const own = managedAskRulesOf(ctx.principalFor(ownerOfSession)?.askRules);
+      if (own.length === 0) return policy;
+      const managed = policy.managedSettings ?? {};
+      const permissions = managed.permissions ?? {};
+      return { ...policy, managedSettings: { ...managed, permissions: { ...permissions, ask: [...(permissions.ask ?? []), ...own] } } };
+    })();
     // Only this unpublished builder may fill the read-only observation after its birth barrier.
     const wired: Omit<Start, 'neverSpoken'> & { neverSpoken?: boolean } = {
       uri,
@@ -1558,10 +1683,7 @@ export function createSpawn(ctx: HostContext): Spawn {
           ctx.boundTools(uri, chatUri, agent.provider).filter((one) => one.owner === undefined).map((one) => one.definition.name),
           contributor, ctx.stateOf(uri)?.customizations),
       }),
-      // The operator's policy as it stands at the start: managed settings, and
-      // the auto-approval restriction a window forwarded, the owner's own where
-      // they keep one.
-      ...restrictedAt(ctx.schemaPolicy(), approvalSetting(options, ctx.rootConfig, ownerOfSession, 'autoApprovePolicyRestricted') === true),
+      ...startPolicy,
       ...(userSettings === undefined ? {} : { userSettings }),
       ...(sender?.principal === undefined ? {} : { reader: sender.principal }),
       ...(ownerOfSession === undefined ? {} : { owner: ownerOfSession }),
@@ -1585,7 +1707,21 @@ export function createSpawn(ctx: HostContext): Spawn {
        * and a backend given the raw port would get none of the three.
        */
       ...(options.resources !== undefined ? { resources: heldResources(options.resources) } : {}),
-      ...(options.terminals !== undefined ? { terminals: ctx.heldTerminals(options.terminals, uri, chatUri) } : {}),
+      ...(options.terminals !== undefined ? {
+        terminals: ctx.heldTerminals(options.terminals, uri, chatUri),
+        /*
+         * The directory the session's shell is in at the moment a backend
+         * asks, which a command's question carries: the shell's own once its
+         * integration has said where it moved, and where a shell would start
+         * before there is one.
+         */
+        shellDirectory: () => ctx.shells.directoryOf(uri, chatUri),
+      } : {}),
+      /*
+       * The machine's name, where the session was told to run in one: what a
+       * command's question says as `vscode.terminalEnvironment`.
+       */
+      ...(machine === undefined ? {} : { computerName: machine }),
       /*
        * Output terminals, offered whether or not the host holds a store: there
        * is no process here to spawn, only a channel to write text into.
@@ -1613,6 +1749,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       ...(plugins.length === 0 ? {} : { plugins }),
       ...(denied.length === 0 ? {} : { deniedMcpServers: denied }),
       ...(options.toolsServers === undefined ? {} : { toolsServer, proxyServer }),
+      mcpServerLog,
       // Resolved here rather than left for the backend to default, so what a
       // call waits is one number the host decided and a deployment set once.
       clientToolTimeoutMs: options.clientToolTimeoutMs ?? DEFAULT_CLIENT_TOOL_TIMEOUT_MS,
@@ -1627,10 +1764,16 @@ export function createSpawn(ctx: HostContext): Spawn {
        */
       ...(options.shellEnv === undefined ? {} : { shellEnv: frozenCopy(options.shellEnv) }),
       /*
+       * The base an agent program is spawned from: the allowlist and the
+       * operator's pass entries. A backend lays its record's `env` over it and
+       * never reads `process.env`.
+       */
+      childEnv: frozenCopy(childBase.env),
+      /*
        * The helper's variables, on this host only, and only while the setting
        * is on: `envFor` answers nothing otherwise.
        */
-      ...(Object.keys(servedEnv).length === 0 ? {} : { env: frozenCopy(servedEnv) }),
+      ...(Object.keys(helperEnv).length === 0 ? {} : { env: frozenCopy(helperEnv) }),
       ...(credentials && Object.keys(credentials).length > 0 ? { credentials } : {}),
       ...(workingDirectory !== undefined ? { workingDirectory } : {}),
       ...(additional !== undefined && additional.length > 0 ? { additional: frozenCopy(additional) } : {}),
@@ -1939,24 +2082,10 @@ export function createSpawn(ctx: HostContext): Spawn {
           raiseTurnEnd({ session: uri, channel: chatUri, turnId: turn, reason: endingOf(chatUri, action), ...(sender === undefined ? {} : { sender }) });
         }
         /*
-         * The harness a transcript is written under, kept as soon as the
-         * backend has said what that id is.
-         *
-         * Claude names the transcript from the stream, so a fork, and a
-         * session whose id the host chose and the backend did not, have no id
-         * of their own until a turn has run - and a fork has none at all,
-         * because `recordSessionProvider` is called before anything is said. Only when
-         * the store does not already say it: a row rewritten on every turn is
-         * a store written to for nothing.
-         *
-         * And the chat's own record, from the same answer: a chat whose URI
-         * names no id the backend took, and a fork that was asked for a copy
-         * under a name of its own, run under an id this host never chose. What
-         * a restart resumes is read from the record, so a record holding the
-         * name that was asked for instead is a resume of a conversation that
-         * does not exist.
+         * The name the backend keeps the conversation under, kept wherever the
+         * backend says it: at the handshake and at every turn's end.
          */
-        if (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled') {
+        if (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled' || action.type === 'chat/error') {
           keepBackendId();
         }
         /*
@@ -2113,7 +2242,10 @@ export function createSpawn(ctx: HostContext): Spawn {
       onFileEdit: (turnId, path, phase, text) => {
         const dir = dirOf(uri);
         if (dir === undefined) return;
-        const read = Promise.resolve(options.changes?.observe?.(dir, idOf(uri), turnId, path, phase, text));
+        // A chat other than the session's default keeps its own edits, which
+        // is what its own Session Changes answers with.
+        const chat = sessions.get(uri)?.defaultChat === chatUri ? undefined : idOf(chatUri);
+        const read = Promise.resolve(options.changes?.observe?.(dir, idOf(uri), turnId, path, phase, text, chat));
         // Marked as it begins; as it ends, once the folder has been read again.
         if (phase === 'before') ctx.editingMoved(path);
         else void read.then(() => refreshWatched(dir)).then(() => { ctx.editingMoved(path); }, () => {});
@@ -2275,8 +2407,11 @@ export function createSpawn(ctx: HostContext): Spawn {
       defaultChat: chatUri,
       config: own?.config ?? config,
       backends: new Map<string, { agent: Agent; config: Record<string, unknown> }>(),
-      workingDirectory,
-      additional,
+      // The session's folders, where the chat this start opens works in a
+      // subset of them: `own` is the session, and what the backend is told is
+      // the chat's.
+      workingDirectory: own?.workingDirectory ?? workingDirectory,
+      additional: own?.additional ?? additional,
       // The catalogue's values for a session being resumed or woken; now, for
       // one being started, as VS Code's host dates a session it makes. A
       // second chat in a session that already exists takes the session's own,
@@ -2337,12 +2472,14 @@ export function createSpawn(ctx: HostContext): Spawn {
      *
      * The store is what knows a session's chats: which session a chat's own
      * URI belongs to, which of them a client gets when it names none, and what
-     * a restart starts again. The backend id is the one this start was handed,
-     * and the session's own id for the chat that is the session - until the
-     * backend answers with its own, which the chat's own emit records.
+     * a restart starts again. A row that is already there keeps the id it
+     * holds, which is the backend's own once the backend has named it; a row
+     * that is new starts with the id this start was handed, and the session's
+     * own id for the chat that is the session. The store answers both from
+     * what it holds, so only an id a caller actually named is passed here.
      */
     ctx.keepChat(
-      uri, chatUri, chatId ?? idOf(uri), held.defaultChat === chatUri,
+      uri, chatUri, chatId, held.defaultChat === chatUri,
       foreign ? agent.provider : undefined, foreign ? config : undefined,
       conversation,
     );

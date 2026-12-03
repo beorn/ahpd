@@ -68,7 +68,7 @@ The shipped rows are `codex`, `gemini`, `copilot`, `opencode`, `kilo`, `goose`, 
 | `args` | the row's | The arguments to give it, replacing the row's own. **Host records only** |
 | `install` | the row's | How to install this agent, by system, as the vendor's own docs give it. **Host records only** |
 | `page` | the row's | The vendor's install page, for a system the install lines do not cover |
-| `env` | none | Environment variables merged over the daemon's own for the child, by variable name. A value written `{ "$secret": "host:<name>" }` is read from the vault |
+| `env` | none | Environment variables merged over the base the host gives an agent, by variable name: an allowlist of the daemon's names plus its `childEnvPass`, not its whole environment. A key the daemon holds reaches the server only as `{ "fromEnv": "NAME" }` here. A value written `{ "$secret": "host:<name>" }` is read from the vault |
 | `cwd` | the session's working directory, else a scratch folder of the session's own | The directory the server runs in. **Host records only** |
 | `authenticate` | the row's | `{ "methodId": "<id>" }`, the sign-in to send after the handshake, for a server that refuses a session until one has happened |
 | `honoursTrust` | the row's, else `false` | Whether this agent asks before it loads a project's own settings and hooks. Absent, a session in a folder the host did not vouch for is refused, because ACP carries no trust field |
@@ -111,7 +111,7 @@ A record whose `command` is missing, whose `base` names no shipped row, or whose
 
 Each shipped row that names a part brings a `machine`. It holds the CLI's part and a state directory at `/ahpd/<id>`, seeded from the agent's own host files and never its login file. It also holds the variables that point the CLI there. So a record made from one runs from its part on any glibc image, and signs in with the key a person adds in `machine.env`. A vault-filled key reaches only this agent's commands in the machine. `cline` and `omp` came with a row, a command and arguments but no part, so their templates carry no `machine`. See [ACP agents in a machine](https://github.com/ahpio/ahpd/blob/main/docs/plugins/COMPUTERS.md#acp-agents-in-a-machine).
 
-A row whose sign-in depends on a variable sends it only when the daemon's own environment or the record's `env` has the variable, and for a session placed in a machine also when the record's `machine.env` sets it.
+A row whose sign-in depends on a variable sends it only when the record's `env` has the variable (a key in the daemon's environment needs `{ "fromEnv": "NAME" }` there), and for a session placed in a machine also when the record's `machine.env` sets it.
 
 `ahpd vault set host:<name>` keeps the credential a record's `env` reads with `{ "$secret": "host:<name>" }`, from standard input. See [PLUGINS.md](https://github.com/ahpio/ahpd/blob/main/docs/plugins/PLUGINS.md#naming-a-secret-instead-of-holding-one) for a `$secret`.
 

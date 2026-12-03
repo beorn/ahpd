@@ -94,6 +94,8 @@ const definitions = [
 export const agentMergeTools = (): HostTool[] => definitions.map((definition): HostTool => ({
   definition,
   deferLoading: true,
+  // Artifact integrations pause Agent Merge, as VS Code's `isAgentMergeEnabled` does.
+  isEnabledForSession: ({ rootConfig }) => rootConfig?.artifactIntegrations !== true,
   run: async (input: Record<string, unknown>, at: ToolCall): Promise<string> => {
     const accessor = accessorAt(at);
     switch (definition.name) {

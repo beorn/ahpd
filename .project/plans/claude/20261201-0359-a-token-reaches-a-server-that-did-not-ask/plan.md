@@ -1,7 +1,7 @@
 ---
 title: A token reaches a server that did not ask
 domain: claude
-status: planned
+status: active
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -50,9 +50,9 @@ The facts were checked at `b2ee9de6f`. The brief this plan covers is in the `git
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-named-server-takes-its-token](task-01-a-named-server-takes-its-token.md) | implemented | - |
-| [02 - the-session-lists-the-servers-it-starts](task-02-the-session-lists-the-servers-it-starts.md) | implemented | - |
-| [03 - a-token-before-the-cli-starts-with-it](task-03-a-token-before-the-cli-starts-with-it.md) | implemented | 01, 02 |
+| [01 - a-named-server-takes-its-token](task-01-a-named-server-takes-its-token.md) | done | - |
+| [02 - the-session-lists-the-servers-it-starts](task-02-the-session-lists-the-servers-it-starts.md) | done | - |
+| [03 - a-token-before-the-cli-starts-with-it](task-03-a-token-before-the-cli-starts-with-it.md) | done | 01, 02 |
 
 ## Risks and tradeoffs
 

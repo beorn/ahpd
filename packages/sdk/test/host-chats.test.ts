@@ -18,6 +18,7 @@ import { chatUriFor } from '../src/host/channels.js';
 import { undeclaredIn } from './support/wire.js';
 import { startedNow } from './support/started.js';
 import type { Agent, Bag, HostOptions, Session, Start } from '@ahpd/sdk';
+import type { Grant, Users } from '../src/types/users.js';
 import { WORK } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
 
@@ -170,6 +171,90 @@ describe('two people on one chat', () => {
     expect(answer?.rejectionReason).toBeUndefined();
     // The other person on the chat hears it too, under the sender's origin.
     expect(drafts(two).map((e) => e.origin?.clientSeq)).toEqual([1, 2]);
+  });
+});
+
+/*
+ * A start the host refuses is its own end.
+ *
+ * The refused action goes to every subscriber with `rejectionReason`, which is
+ * what tells the client that sent it to put its own state back and the others
+ * not to take it at all. Nothing else follows: a `chat/error` is state, and its
+ * `turnId` is the refused client's to choose, so a subscriber without
+ * `chat:send` could end a turn that is running with one.
+ */
+describe('a refused start', () => {
+  const RECORD = { resource: 'ahpd://users', resource_name: 'ahpd users', authorization_servers: ['https://example.test'], required: false };
+  /** A directory with nothing in it: who each client is comes from the principal it is accepted with. */
+  const directory = (): Users => ({
+    resource: RECORD,
+    verify: async () => undefined,
+    list: async () => [],
+    grantsOfRoles: async () => [],
+    grantsOfPerson: async () => undefined,
+    add: async () => {},
+    roles: async () => [],
+    addRole: async () => {},
+    removeRole: async () => false,
+    teams: async () => [],
+    projects: async () => [],
+    addTeam: async () => {},
+    addProject: async () => {},
+    removeTeam: async () => false,
+    removeProject: async () => false,
+    remove: async () => false,
+    mint: async () => '',
+  });
+  const holding = (host: ReturnType<typeof createHost>, id: string, granted: readonly Grant[]) => {
+    const p = peer();
+    const client = host.accept(p, { id, roles: ['r'], can: (one) => granted.includes(one) });
+    return { client, p };
+  };
+
+  it('reaches every subscriber with its reason, and no `chat/error` follows', async () => {
+    const host = createHost({
+      path: WORK,
+      agents: [echo({ path: WORK, pace: 0 })],
+      ...machine(),
+      users: directory(),
+    });
+    // The guest is the first client: `session:others` lets it watch a chat
+    // that is not theirs, and no `chat:send` means it cannot speak in it.
+    const guest = holding(host, 'g', ['chat:turns', 'session:others']);
+    await guest.client.handle(hello(['0.9.0'], { clientId: 'g' }));
+
+    // The owner makes the chat both of them watch. `session:write` is what a
+    // host agent takes to be started on.
+    const owner = holding(host, 'o', ['session:create', 'session:write', 'session:state', 'chat:turns']);
+    await owner.client.handle(hello(['0.9.0'], { clientId: 'o' }));
+    await owner.client.handle({ method: 'createSession', params: { channel: 'ahp-session:/one', provider: 'echo' } });
+    const chatUri = await defaultChatOf(owner.client, 'ahp-session:/one');
+    await owner.client.handle({ method: 'subscribe', params: { channel: chatUri } });
+    await guest.client.handle({ method: 'subscribe', params: { channel: chatUri } });
+
+    guest.client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chatUri,
+        action: { type: 'chat/turnStarted', turnId: 'g1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hello' } },
+      },
+    });
+    await settle();
+
+    // Both clients of the chat, and not only the one that sent it.
+    for (const p of [owner.p, guest.p]) {
+      const starts = actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted');
+      expect(starts).toHaveLength(1);
+      expect(starts[0]?.rejectionReason).toBe('g may not chat:send here');
+      // Its end is the refusal itself: a `chat/error` would be state.
+      expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/error')).toEqual([]);
+    }
+
+    // And the host kept no turn of it.
+    const opened = await owner.client.handle({ method: 'subscribe', params: { channel: chatUri } }) as {
+      snapshot: { state: { activeTurn?: unknown } };
+    };
+    expect(opened.snapshot.state.activeTurn).toBeUndefined();
   });
 });
 
@@ -731,6 +816,188 @@ describe('a chat made out of another', () => {
     }).snapshot.state;
     expect(state.turns).toEqual([]);
     expect(state.origin?.kind).not.toBe('fork');
+  });
+
+  /*
+   * A side chat may be asked to start without the text of the turn it was
+   * made from: the selection and the plugins' preamble are its own, and the
+   * source turn is what the person chose not to carry.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/sideChat/sideChatContribution.ts#L42-L56
+   */
+  it('starts a flagged side chat without the source turn\'s text, and keeps the preamble', async () => {
+    const { client, uri, chatUri } = await running({ chatPreambles: [async () => 'You are Motion.'] });
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'the weather' } } },
+    });
+    await settle();
+
+    expect(await client.handle({
+      method: 'createChat',
+      params: {
+        channel: uri, chat: 'ahp-chat:/side',
+        source: { kind: 'sideChat', chat: chatUri, turnId: 't1' },
+        _meta: { 'vscode.sideChatWithoutContext': true },
+        initialMessage: { text: 'and tomorrow?', origin: { kind: 'user' } },
+      },
+    })).toBeNull();
+    await settle();
+
+    const prompt = sdk.said.at(-1) ?? '';
+    expect(prompt).toContain('You are Motion.');
+    expect(prompt).not.toContain('the weather');
+    expect(prompt).toContain('and tomorrow?');
+  });
+
+  it('refuses a side-chat context flag that is not a boolean', async () => {
+    const { client, uri, chatUri } = await running();
+    await expect(client.handle({
+      method: 'createChat',
+      params: {
+        channel: uri, chat: 'ahp-chat:/side',
+        source: { kind: 'sideChat', chat: chatUri, turnId: 't1' },
+        _meta: { 'vscode.sideChatWithoutContext': 'yes' },
+      },
+    })).rejects.toMatchObject({ code: -32602, message: 'Invalid createChat side-chat context metadata' });
+  });
+
+  it('refuses a side-chat context flag on a chat made with no source', async () => {
+    const { client, uri } = await running();
+    await expect(client.handle({
+      method: 'createChat',
+      params: { channel: uri, chat: 'ahp-chat:/plain', _meta: { 'vscode.sideChatWithoutContext': true } },
+    })).rejects.toMatchObject({ code: -32602, message: 'Invalid createChat side-chat context metadata' });
+  });
+
+  it('keeps the choice to leave the source context out in the chat\'s record', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ahpd-side-context-'));
+    try {
+      const dir = join(root, 'sessions');
+      const { client, uri, chatUri } = await running({ sessions: fileSessions({ dir }) });
+      await oneTurn(client, chatUri);
+      await client.handle({
+        method: 'createChat',
+        params: {
+          channel: uri, chat: 'ahp-chat:/side',
+          source: { kind: 'sideChat', chat: chatUri, turnId: 't1' },
+          _meta: { 'vscode.sideChatWithoutContext': true },
+        },
+      });
+      await settle();
+      // The store writes on the tick after the change, so the read is of a
+      // folder that holds all of it rather than of a race.
+      await new Promise((tick) => { setTimeout(tick, 5); });
+      // A store read back from the folder, as a restart reads it.
+      const record = fileSessions({ dir }).chats(idOf(uri)).find((one) => one.uri === 'ahp-chat:/side');
+      expect(record?.withoutSourceContext).toBe(true);
+    }
+    finally {
+      clearFolder(root);
+    }
+  });
+
+  /*
+   * The selection a person made is carried into the side chat's first prompt
+   * under its own line, as VS Code's host joins it.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/sideChat/sideChatContext.ts#L82-L111
+   */
+  it('sends a side chat the selection it was made with, under send', async () => {
+    const { client, uri, chatUri } = await running();
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'the source turn' } } },
+    });
+    await settle();
+    await emit({ type: 'result', session_id: 'sdk-1', subtype: 'success', is_error: false, duration_ms: 1 });
+
+    await client.handle({
+      method: 'createChat',
+      params: {
+        channel: uri, chat: 'ahp-chat:/side',
+        source: { kind: 'sideChat', chat: chatUri, turnId: 't1', selection: { text: 'the selected part' } },
+        initialMessage: { text: 'and tomorrow?', origin: { kind: 'user' } },
+      },
+    });
+    await settle();
+
+    const prompt = sdk.said.at(-1) ?? '';
+    expect(prompt).toContain('the source turn');
+    expect(prompt).toContain('Selected text:\n\nthe selected part');
+    expect(prompt).toContain('and tomorrow?');
+    // The selection comes before the source, as VS Code's injectSideChatContext orders them.
+    expect(prompt.indexOf('Selected text:')).toBeLessThan(prompt.indexOf('the source turn'));
+  });
+
+  it('sends a flagged side chat only the preamble and the selection, under send', async () => {
+    const { client, uri, chatUri } = await running({ chatPreambles: [async () => 'You are Motion.'] });
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'the source turn' } } },
+    });
+    await settle();
+    await emit({ type: 'result', session_id: 'sdk-1', subtype: 'success', is_error: false, duration_ms: 1 });
+
+    await client.handle({
+      method: 'createChat',
+      params: {
+        channel: uri, chat: 'ahp-chat:/side',
+        source: { kind: 'sideChat', chat: chatUri, turnId: 't1', selection: { text: 'the selected part' } },
+        _meta: { 'vscode.sideChatWithoutContext': true },
+        initialMessage: { text: 'and tomorrow?', origin: { kind: 'user' } },
+      },
+    });
+    await settle();
+
+    const prompt = sdk.said.at(-1) ?? '';
+    expect(prompt).toContain('You are Motion.');
+    expect(prompt).toContain('Selected text:\n\nthe selected part');
+    expect(prompt).not.toContain('the source turn');
+    expect(prompt).toContain('and tomorrow?');
+  });
+
+  it('leaves the selection out of a side chat under omit', async () => {
+    const { client, uri, chatUri } = await running({ sideChatSelection: 'omit' });
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'the source turn' } } },
+    });
+    await settle();
+    await emit({ type: 'result', session_id: 'sdk-1', subtype: 'success', is_error: false, duration_ms: 1 });
+
+    await client.handle({
+      method: 'createChat',
+      params: {
+        channel: uri, chat: 'ahp-chat:/side',
+        source: { kind: 'sideChat', chat: chatUri, turnId: 't1', selection: { text: 'the selected part' } },
+        initialMessage: { text: 'and tomorrow?', origin: { kind: 'user' } },
+      },
+    });
+    await settle();
+
+    const prompt = sdk.said.at(-1) ?? '';
+    expect(prompt).toContain('the source turn');
+    expect(prompt).not.toContain('Selected text:');
+    expect(prompt).not.toContain('the selected part');
+    expect(prompt).toContain('and tomorrow?');
+  });
+
+  it('adds no Selected text line for an empty selection', async () => {
+    const { client, uri, chatUri } = await running();
+    await oneTurn(client, chatUri);
+
+    await client.handle({
+      method: 'createChat',
+      params: {
+        channel: uri, chat: 'ahp-chat:/side',
+        source: { kind: 'sideChat', chat: chatUri, turnId: 't1', selection: { text: '' } },
+        initialMessage: { text: 'and tomorrow?', origin: { kind: 'user' } },
+      },
+    });
+    await settle();
+
+    const prompt = sdk.said.at(-1) ?? '';
+    expect(prompt).not.toContain('Selected text:');
+    expect(prompt).toContain('and tomorrow?');
   });
 });
 

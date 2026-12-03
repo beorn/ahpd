@@ -8,11 +8,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach } from 'vitest';
 import { WebSocket } from 'ws';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 export const REPO = join(import.meta.dirname, '../../..');
 export const MAIN = 'packages/server/src/main.ts';
@@ -105,7 +105,7 @@ afterEach(async () => {
    * the removal answers with ENOTEMPTY.
    */
   for (const pid of pids) await gone(pid);
-  await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await clearFolderSoon(home);
 });
 
 /**
@@ -302,6 +302,15 @@ export interface Supervised {
 }
 
 /**
+ * Whether a line already names a credential, which is one a start needs only
+ * once: a second one is refused as a contradiction.
+ */
+const credentialed = (args: readonly string[]): boolean =>
+  args.some((one) => one === '--stdio' || one === '--users' || one === '--without-connection-token'
+    || one === '--connection-token' || one.startsWith('--connection-token=')
+    || one === '--connection-token-file' || one.startsWith('--connection-token-file='));
+
+/**
  * A daemon as a service manager starts one: in the foreground, with the
  * variable such a manager sets, and up until the case ends it.
  *
@@ -315,7 +324,8 @@ export interface Supervised {
 export const supervised = async (args: readonly string[] = [], env: Record<string, string> = {}): Promise<Supervised> => {
   const child = spawn(
     process.execPath,
-    [MAIN, '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check', ...args],
+    [MAIN, '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+      ...(credentialed(args) ? [] : ['--without-connection-token']), ...args],
     { cwd: REPO, env: daemonEnv({ AHPD_SERVICE: 'systemd', ...env }), stdio: ['pipe', 'pipe', 'pipe'] },
   );
   child.stdin.end();

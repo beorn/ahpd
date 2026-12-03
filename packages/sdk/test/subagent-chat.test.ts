@@ -2,7 +2,7 @@ import { WAIT_MS } from '../../../tools/wait.ts';
 import { expect, it } from 'vitest';
 import type { Agent, Listed, Start } from '../src/types/agent.js';
 import type { Bag } from '../src/types/common.js';
-import type { Session } from '../src/types/session.js';
+import type { Session, SubagentChat } from '../src/types/session.js';
 import type { Peer } from '../src/types/rpc.js';
 import { chatUriFormatOf, subagentChatUri } from '../src/vscode/chatminting.js';
 import { undeclaredIn } from './support/wire.js';
@@ -58,6 +58,9 @@ const gated = (): void => {
   };
   release = { part, end };
 };
+
+/** The worker the `late` fake opened and ended, for a case that runs it again. */
+let lastWorker: SubagentChat | undefined;
 
 const settle = async (times = 8): Promise<void> => {
   for (let i = 0; i < times; i++) await new Promise((r) => { setTimeout(r, 0); });
@@ -161,6 +164,7 @@ function spawning(late = false): Agent {
             finish();
             const worker = start.subagent?.('toolu_task', { title: 'Explore', prompt: 'list the files' });
             worker?.end('complete');
+            lastWorker = worker;
             return;
           }
           const worker = start.subagent?.('toolu_task', {
@@ -1225,4 +1229,38 @@ it('hands the host\'s own approval of such a worker\'s call to that chat\'s back
   void ask;
 
   expect(told.filter((one) => one.id === 'toolu_bash')).toEqual([{ what: 'confirm', id: 'toolu_bash', value: true, option: undefined }]);
+});
+
+/*
+ * A worker run again after its turn ended - Claude's `SendMessage` to an agent
+ * that finished - is the next turn of the same chat, as the harness keeps the
+ * worker's conversation in one transcript.
+ */
+it('opens the next turn of a worker chat whose turn ended, and ends only that turn', async () => {
+  const { ask, worker } = await running(true);
+  const first = lastWorker as SubagentChat;
+  expect(first.next).toBeDefined();
+
+  const second = first.next?.('more') as SubagentChat;
+  expect(second.uri).toBe(worker);
+  expect(second.turnId).not.toBe(first.turnId);
+  // Asked again while that turn is open, it is the same turn.
+  expect(first.next?.('again').turnId).toBe(second.turnId);
+  // The first turn's handle ends nothing now.
+  first.end('cancelled');
+  second.emit({ type: 'chat/responsePart', turnId: second.turnId, part: { id: 'w2', kind: 'markdown', content: 'more work' } });
+  await settle();
+
+  const open = await ask('subscribe', { channel: worker }) as { snapshot: { state: Bag } };
+  expect((open.snapshot.state.turns as Bag[]).map((one) => (one.message as Bag).text)).toEqual(['list the files']);
+  expect(open.snapshot.state.activeTurn).toMatchObject({ id: second.turnId, message: { text: 'more', origin: { kind: 'tool' } } });
+
+  second.end('complete');
+  await settle();
+  const ended = await ask('subscribe', { channel: worker }) as { snapshot: { state: Bag } };
+  const turns = ended.snapshot.state.turns as Bag[];
+  expect(turns.map((one) => [(one.message as Bag).text, one.state])).toEqual([['list the files', 'complete'], ['more', 'complete']]);
+  expect(ended.snapshot.state.activeTurn ?? undefined).toBeUndefined();
+  expect((turns[1]?.responseParts as Bag[]).some((one) => one.id === 'w2')).toBe(true);
+  expect(undeclaredIn(wire)).toEqual([]);
 });

@@ -2,9 +2,11 @@ import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { Status, idOf } from '../sessions/catalog.js';
 import { windowOf } from '../sessions/paging.js';
 import { RpcError } from '../rpc.js';
+import { uriOf } from '../resources/fileuri.js';
 import { runState } from './automations.js';
 import { ROOT, isRootChannel, isAutomations, automationOwner, queryOf, sessionOfAnnotations, chatUriFor, servedIn, schemeOf, spaceOf, toolCallOfSubagentChat } from './channels.js';
 import { NO_PROVIDER } from './catalogue.js';
+import { parseMcpServerLogsChannel } from './mcplogs.js';
 import { ownerFilter } from '../utils/values.js';
 import { filterChatConfigValues } from './chatconfig.js';
 import { annotationsSummaryOf } from './annotationssummary.js';
@@ -52,7 +54,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
     about, leadOf,
     LOGS, TRACES, METRICS,
     nameOf, sessionOfChat, sessionChannel, sessionFor, resolveChatOwner,
-    changesetAt, operationsOf, shown, changesetsOf,
+    changesetAt, operationsOf, shown, changesetsOf, mergedStateOf,
     readFacts, startWatchingDir, describes,
     mergedConfig, sessionSchema, storedConfig, contributedDefaults,
     unavailableProvider, getChatOrigin, chatCatalogOf, movable, restoredSubagentSummary, activityOf,
@@ -406,7 +408,8 @@ export function createSnapshots(ctx: HostContext): Snapshots {
      * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/docs/specification/telemetry-channel.md#L43
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2143-L2150
      */
-    if (channel === LOGS || channel.startsWith(`${LOGS}/`) || channel === TRACES || channel === METRICS) {
+    if (channel === LOGS || channel.startsWith(`${LOGS}/`) || channel === TRACES || channel === METRICS
+      || parseMcpServerLogsChannel(channel) !== undefined) {
       return undefined;
     }
     if (isAutomations(channel)) {
@@ -513,10 +516,13 @@ export function createSnapshots(ctx: HostContext): Snapshots {
        * All of it was invisible until the next turn finished, so a client that
        * opened a changeset in between was shown a working tree that had moved.
        *
-       * Deliberately not a watcher for this. `fs.watch` recursive costs an
-       * inotify handle per directory, and a host told to serve a home
-       * directory would spend thousands of them before answering anything. A
-       * client that wants to be *told* asks for `createResourceWatch` on a
+       * Deliberately not a watcher for this by default. `fs.watch` recursive
+       * costs an inotify handle per directory, and a host told to serve a home
+       * directory would spend thousands of them before answering anything. The
+       * one exception is `turnWrites: watch`, where a running turn opens a
+       * recursive watch on its own folders to see a command's writes before
+       * the turn ends; the default, `poll`, reads them again every 2 s instead.
+       * A client that wants to be *told* asks for `createResourceWatch` on a
        * path it names, which is what the protocol has for it; this is only
        * about the host's own cache being true at the moment it is read.
        *
@@ -529,7 +535,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
       // Somebody reads this directory's changesets now, so the source watches
       // what only git writes: staging, committing and checking out elsewhere.
       startWatchingDir(at.dir);
-      const state = await options.changes?.state(at.dir, idOf(at.owner), at.scope, at.base);
+      const state = await mergedStateOf(channel, at);
       if (!state) throw new RpcError(-32001, `No changeset at ${channel}`);
       /*
        * The verbs, alongside the files. Omitted when there are none, which
@@ -683,6 +689,9 @@ export function createSnapshots(ctx: HostContext): Snapshots {
      * code a client takes as final.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L14103-L14108
      */
+    // A conversation this host disposed with no agent to delete it: the mark
+    // keeps it out before any backend is asked to read it.
+    if (kept.marked?.(id)) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     if (unavailableProvider(id) !== undefined) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     const turns = await restoreSession(id);
     // The chat's session read again, once `restoreSession` has named the row.
@@ -760,6 +769,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
           status: Status.Idle | kept.chatFlags(id, channel),
           modifiedAt: stamp,
           turns: ctx.withSender(owning, ctx.stampedCalls(owning, channel, (own ?? []) as unknown as Bag[])),
+          ...(opened.workingDirectories === undefined ? {} : { workingDirectories: opened.workingDirectories.map(uriOf) }),
           ...(kept.chatDraft?.(id, channel) !== undefined ? { draft: kept.chatDraft?.(id, channel) } : {}),
           config,
         },
@@ -811,6 +821,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
           modifiedAt: stamp,
           origin: getChatOrigin(),
           turns: ctx.withSender(owning, ctx.stampedCalls(owning, channel, linkedTurns(owning, turns, workers))),
+          ...(opened?.workingDirectories === undefined ? {} : { workingDirectories: opened.workingDirectories.map(uriOf) }),
           // Kept in the session's record. A client that typed into this row
           // and came back finds what it typed, which is what a draft is for.
           ...(kept.chatDraft?.(id, channel) !== undefined ? { draft: kept.chatDraft?.(id, channel) } : {}),

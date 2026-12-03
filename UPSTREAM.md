@@ -37,10 +37,10 @@ Each item waits for a published 1.1.0 package or for local types, as per-chat co
 - [ ] **`send_message` sends, replaces or cancels**: `operation: send | replace | cancel`, `delivery: queue | steer`, and `messageId` with `expectedRevision` for a pending message; `get_session_context` returns the caller's pending messages, `assistantTruncated` and `responseTurnId` for a shortened reply, pages of a reply by `responseTurnId` and `responseOffset`, and a chat's `harness`. `host/20261110-0813-the-session-tools-follow-vscode` task 01 and `host/20261111-0609-the-session-context-tells-each-call` task 01.
 - [ ] **`move_session`** (`519383afb54e`, `741752a9eb8a`). The same plan, task 04.
 - [ ] **A chat's move of itself waits for its turn to end.** VS Code's `move_session` calls `scheduleChatMove` and answers "This chat will be … when this turn ends" (`node/shared/sessionMoveTools.ts` at `171e90619`, L256-L264 and L423). ahpd's task 04 refuses it, because the calling chat has an active turn, so a call without `session` is always refused, although the copied description says "make it your final tool call". The `set_workspace` move already waits for `chat/turnComplete` in `packages/sdk/src/host/spawn.ts`. VS Code's `maxMovedSessions: 50` and `topLevelChatOnly` are not enforced either.
-- [ ] **`isolate_session`**, on upstream before this range. `host/20261110-0813-an-agent-isolates-its-chat`.
+- [x] **`isolate_session`**, on upstream before this range. Built in `host/20261110-0813-an-agent-isolates-its-chat`; it takes VS Code's `folders` input in `host/20261202-0142-isolate-session-takes-its-folders`.
 - [x] **`archive_chat`** (`5be653c66d6b`). Built in `host/20261111-0609-a-row-lists-chats-and-one-chat-archives`. `packages/sdk/src/tools/session.ts`.
-- [ ] **`send_message` and session creation are limited per session, not per process** (`a339c3c55590`). `packages/sdk/src/host/limits.ts`.
-- [ ] **Session tools carry `deferLoading: true`**, so a backend with tool search loads them on demand. `packages/sdk/src/tools/session.ts`.
+- [x] **`send_message` and session creation are limited per session, not per process** (`a339c3c55590`). `packages/sdk/src/host/limits.ts`. Built in `host/20261202-0142-a-session-tool-at-its-limit-asks` tasks 01 and 02.
+- [x] **Session tools carry `deferLoading: true`**, so a backend with tool search loads them on demand. `packages/sdk/src/tools/session.ts`. Built in `host/20261202-0142-a-session-tool-at-its-limit-asks` task 03.
 - [ ] **A delegated `create_session` inherits the calling client's customizations and tool snapshot** when it keeps the same provider (`71b040015306`): the client that started the source turn is chosen, several untracked clients fail closed, and client-executed tools wait until the new session is attached. A cross-provider session stays isolated. `packages/sdk/src/tools/session.ts`.
 - [x] **Agent Merge and comment tools.** Built in `host/20261110-0813-agent-merge-repairs-a-pull-request` (#279) and `host/20261110-0813-an-agent-reads-and-writes-comments` (#278); the merge itself is `host/20261110-0813-agent-merge-merges-a-pull-request` (#280). All three were read against VS Code main `171e90619` (2026-10-27); what Agent Merge changed after it is in *Agent Merge*.
 
@@ -82,16 +82,17 @@ ahpd serves 22 of the 42 `vscode/*` methods in `common/agentHostExtensionProtoco
 
 ### Changesets
 
-- [ ] **A Working Set changeset, `working-set`, with `accept-changes` and `discard-changes`**, for the window's Keep and Undo (`3ea41c41c1bf`, `74481a315e40`, `6b27fdc47eb5`). ahpd's operation ids are `commit`, `discard`, `stage`, `unstage`, `revert`, `prepare-pull-request`, `create-pr` and `checkout` (`packages/sdk/src/sessions/changes.ts`); upstream's are `merge`, `checkout`, `commit`, `sync`, `discard-changes` and `accept-changes`. Map the names where the act is the same.
+- [x] **A Working Set changeset, `working-set`, with `accept-changes` and `discard-changes`**, for the window's Keep and Undo (`3ea41c41c1bf`, `74481a315e40`, `6b27fdc47eb5`). ahpd's operation ids are `commit`, `discard`, `discard-changes`, `accept-changes`, `stage`, `unstage`, `revert`, `prepare-pull-request`, `create-pr` and `checkout` (`packages/sdk/src/sessions/changes.ts`); upstream's are `merge`, `checkout`, `commit`, `sync`, `discard-changes` and `accept-changes`. `discard-changes` on Uncommitted is `discard`'s act, and `discard` and `revert` stay advertised until ahpapp moves, because ahpapp checks for `revert` before it shows its button (`useSession.ts:588`, ahpapp `edd4e3a`).
 
 ### Root config
 
 `platformRootSchema` adds `artifactIntegrations`, `computerUseEnabled`, `githubArtifactMarkReadyIgnoredChecks` and `terminalIgnoreDefaultAutoApproveRules`, and drops `sessionSyncEnabled` and `terminalAutoApproveRules`.
 
-- [ ] **Drop the keys upstream no longer declares**: `sessionSyncEnabled`, `terminalAutoApproveRules`, `sessionCatalogEnabled` and `claudeMultiRootEnabled` are still in `packages/sdk/src/vscoderootconfig.ts`. A pushed value is still kept, as any key is.
+- [x] **Declare the keys upstream adds**: `computerUseEnabled`, `githubArtifactMarkReadyIgnoredChecks`, `gitCoalesceReads`, `modelRouter.enabled`, `modelRouter.decisionModel`, `prewarmSessions` and `mcpSamplingAllowedServers`, as `platformRootSchema` declares them at `9f04a0193e28`. The three `http.*` settings sync with `Ambient` scope, which a remote host never gets, so no window pushes them.
+- [x] **Drop the keys upstream no longer declares**: `sessionSyncEnabled`, `sessionCatalogEnabled`, `copilotMultiRootEnabled`, `claudeMultiRootEnabled` and `codexMultiRootEnabled` are gone from `packages/sdk/src/vscoderootconfig.ts`. A pushed value is still kept, as any key is. `terminalAutoApproveRules` stays declared and read, on Softov's word (2026-12-01: "Keep declaring and reading").
 - [ ] **Declare `terminalIgnoreDefaultAutoApproveRules`**: when on, the default terminal rules stop applying and explicit permissions stay. `packages/sdk/src/vscoderootconfig.ts`, `packages/sdk/src/access/commandautoapprover.ts`.
 - [ ] **Title generation keys.** 1.145.2 declares `titleGeneration` (`utility`, `activeAgent`, `agentReview`, or `deferred`) and still declares `activeAgentTitleGeneration` and `deferredTitleGeneration` as legacy keys. `packages/sdk/test/root-config.test.ts` says VS Code 1.140 dropped the last two, which is not true at 1.145.2 or at `6b68d3fe7dd`. No fix for now (Softov, 2026-11-10); the facts are in [the brief](.project/briefs/the-root-config-declares-title-generation.md).
-- Not declared, and Copilot's or the window's: `byokModelsEnabled`, `byokUtilityModelDefault`, `utilitySmallModel`, `computerUseEnabled`, `mcpSamplingAllowedServers`, `prewarmSessions`, `ahpJsonlLoggingEnabled`. The session schema is unchanged.
+- Not declared, and Copilot's or the window's: `byokModelsEnabled`, `byokUtilityModelDefault`, `utilitySmallModel`, `ahpJsonlLoggingEnabled`. The session schema is unchanged.
 
 ### The window
 
@@ -125,7 +126,7 @@ VS Code `7baac39ec3c` (the `1.141.1` tag) to the `1.143.1` tag `e646868227c` (20
 - [x] **Per-chat config.** `ChatState.config`, the `chat/configChanged` action with its `replace` flag, and `chatMutable` on a session config property. Upstream marks `permissions`, `sandboxEnabled`, `autoApprove` and `mode` chat-mutable (`common/agentHostSchema.ts`). AHP `dbbd1217`, upstream `e941aa12741`. Waits for the published 1.1.0 package. `packages/sdk/src/host/actions.ts`, `packages/sdk/src/host/chatactions.ts`. Built on the 1.0.0 package with local shapes: a property says `chatMutable`, a client's `chat/configChanged` sets that chat's own values, and a session's value reaches the chats that set none (`7f7a74ffe`, `20e812035`). That last half is Softov's choice, see Pass 8.
 - [x] **Steering and queued messages share `queuedMessages`**, told apart by `PendingMessage.kind`; `steeringMessage` still mirrors the latest steering for older clients. Upstream `0b4e0632b1f` (`common/agentSessionMessage.ts` `getPendingSteeringMessages`). ahpd holds one steering slot and hands it to `session.steer` (`packages/sdk/src/host/chatactions.ts`). A 1.143 window reads both shapes. Built in `host/117`: agent-claude keeps a list of steering messages.
 - [x] **`SessionModelInfo.vendor`**, optional. `packages/sdk/src/host/catalogue.ts`. Built in `host/117`: the host passes it through, and a changed vendor is a changed list.
-- Windowed delivery (`subscribe.flowControl`, `channel/frame`, `channel/credit`, `channel/snapshot`) and the TCP channel (`createTcpConnection`, `tcp/*`) are experimental, and the window uses neither.
+- Windowed delivery (`subscribe.flowControl`, `channel/frame`, `channel/credit`, `channel/snapshot`) and the TCP channel (`createTcpConnection`, `tcp/*`) are experimental; the window used neither at this pass. Windowed delivery is now served on non-root state channels, with a 1 MiB window and 16 MiB frames; the TCP channel is served too, by `createTcpConnection` under `tcp:connect`, with the bytes both ways on a windowed `ahp-tcp:` channel, a destination on the serving host's network and three root limits (`docs/sdk/AHP.md`).
 
 ### Background shells
 
@@ -166,7 +167,7 @@ Window-only (`sessions.chat.compareAgents.enabled`, `src/vs/sessions/SESSION_COM
 - [x] **New sessions use the protocol's `ahp-session:` scheme** (`bd64649be19`, 2026-10-05). The provider is on `SessionSummary.provider`, not in the URI, and a session made before this keeps its `<provider>:/<id>` name. `packages/sdk/src/host/sessionmethods.ts`, `packages/sdk/src/host/catalogue.ts`, `packages/sdk/src/host/spawn.ts`, `packages/sdk/src/sessions/sessions.ts`, `packages/sdk/src/sessions/nested.ts`, `packages/sdk/src/plugins/plugins.ts`. Built in `host/126` tasks 01 to 05.
 - [ ] **Named and prompted forks** (`80aa091c84c`). `packages/sdk/src/host/chatactions.ts`.
 - [ ] **Multi-root is on by default** (`1044782bfd8`), which makes Pass 5's multi-folder `create_session` boxes matter more.
-- [ ] **Root key `sessionCatalogEnabled` is removed** (`85e195f2594`). `packages/sdk/src/vscoderootconfig.ts`. Still declared at `packages/sdk/src/vscoderootconfig.ts`; Pass 8 carries it with the other stale keys.
+- [x] **Root key `sessionCatalogEnabled` is removed** (`85e195f2594`). `packages/sdk/src/vscoderootconfig.ts`. Done in Pass 8: the key is no longer declared, and a pushed value is still kept.
 - MCP sampling (`ec010535075`), title review settings (`58afa23a1cb`), on-device models, the sandbox CA trust `_meta` and the per-session sandbox toggle are Copilot's or the window's.
 
 ## Pass 6 - 2026-10-14, VS Code 1.141.1
@@ -220,7 +221,7 @@ Not possible here, as Pass 4 found: discovery and adoption read the Copilot CLI 
 - [x] **Background shell output is kept and readable after the turn.** Upstream `57b4202903e`. `packages/agent-claude/src/session.ts`. Done: the output terminal outlives its row (`packages/agent-claude/src/session/workers.ts` `outputs`).
 - [x] **Read-only config values survive a config push.** Upstream `b9573ffde95`. `packages/sdk/src/host/actions.ts`. Done: a push that changes a read-only property is refused (`packages/sdk/src/host/actions.ts`).
 - [ ] **The commit action takes only uncommitted changes.** Upstream `880f8d903e7`. `packages/sdk/src/sessions/changes.ts`.
-- [ ] **A nested session's Session Changes defaults to its own chat.** Upstream `88ff9e3b9f5`. `packages/sdk/src/sessions/changes.ts`.
+- [x] **A nested session's Session Changes defaults to its own chat.** Upstream `88ff9e3b9f5`. `packages/sdk/src/sessions/changes.ts`. Done: a peer chat advertises its own Session Changes, scoped to the edits tracked in that chat (`packages/sdk/src/host/changesets.ts`, `packages/sdk/src/sessions/changes.ts`).
 
 ### Not host
 

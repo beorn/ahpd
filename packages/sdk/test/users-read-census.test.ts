@@ -32,6 +32,7 @@ const ALLOWED: readonly Entry[] = [
   ['host.ts', 'const directory = options.users !== undefined;', 'grant', 'fed to seesConfig/seesAccount, which ask heldToGrants'],
   ['host.ts', '? options.users?.watch?.(() => {', 'identity', 'watches the directory file for sign-in changes'],
   ['host/actions.ts', 'if (heldToGrants(connection, options.users !== undefined)) {', 'grant', 'the action gate, through heldToGrants'],
+  ['host/actions.ts', "if (options.users !== undefined && !onRoot && channelKind(channel) === 'session'", 'grant', 'the session-owner rule for an action, a directory rule'],
   ['host/actions.ts', 'const pusher = options.users !== undefined && connection.root !== true && action.replace !== true ? connection.principal?.id : undefined;', 'identity', 'whose approval keys a pushed config carries'],
   ['host/admission.ts', 'if (!heldToGrants(connection, ctx.options.users !== undefined)) return;', 'grant', 'the command gate, through heldToGrants'],
   ['host/admission.ts', 'if (ctx.options.users === undefined) return;', 'grant', 'the session-owner rule is a directory rule; with no directory there is no second person, as heldToGrants above (#39713 row 4)'],
@@ -49,6 +50,12 @@ const ALLOWED: readonly Entry[] = [
   ['host/chatactions.ts', "if (allowsAll && heldToGrants(connection, ctx.options.users !== undefined) && connection.principal?.can('session:configure') !== true) {", 'grant', 'Allow All, through heldToGrants'],
   ['host/chatactions.ts', 'if (ctx.options.users === undefined || folder === undefined || person === undefined) break;', 'identity', "where a person's rules are kept"],
   ['host/chatactions.ts', 'const writesHost = !heldToGrants(connection, ctx.options.users !== undefined)', 'grant', "writing the host's rules, through heldToGrants"],
+  ['host/forwarding.ts', 'if (ctx.options.users === undefined) return true;', 'grant', "whose clients serve a session's forwarding, an owner rule; with no directory there is no second person"],
+  ['host/forwarding.ts', 'if (ctx.options.users === undefined) return true;', 'grant', "whether a chat's owner has a client to forward from, an owner rule"],
+  ['host/forwarding.ts', 'if (ctx.options.users === undefined) return true;', 'grant', 'whether a client owns a live session, an owner rule'],
+  ['host/forwarding.ts', 'if (ctx.options.users === undefined) {', 'grant', 'which client serves a request, an owner rule; with no directory the newest offering one'],
+  ['host/reach.ts', "): boolean => options.users !== undefined && options.fileAccess !== 'full'", 'grant', "whether a connection's file access is held to its person's folders; a plugin's own connection is exempted by name, as heldToGrants exempts it"],
+  ['host/handshake.ts', 'if (!heldToGrants(connection, options.users !== undefined)) return true;', 'grant', 'whether initialize may turn multipleChatProviders on, through heldToGrants'],
   ['host/handshake.ts', 'if (options.users !== undefined && connection.root !== true && connection.principal !== undefined', 'identity', 'who holds a client id on resume'],
   ['host/handshake.ts', 'if (options.users !== undefined && connection.principal !== undefined && holder === undefined && ownId(clientId)) {', 'identity', 'who holds a client id on resume'],
   ['host/handshake.ts', 'const signedOut = target === undefined && options.users !== undefined && resource === authenticationResource()', 'identity', 'sign-out'],
@@ -63,6 +70,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/relay.ts', 'if (ctx.options.users === undefined || one.root === true) return true;', 'identity', 'claimsId: who holds a client id (806f0ee5)'],
   ['host/root.ts', '(options.users !== undefined && connection !== undefined && connection.root !== true ? connection.principal?.id : undefined);', 'identity', 'the person a connection is'],
   ['host/root.ts', 'const directory = options.users !== undefined;', 'grant', 'fed to seesConfig/seesAccount, which ask heldToGrants'],
+  ['host/routing.ts', 'if (ctx.options.users !== undefined', 'grant', 'session list visibility follows recorded ownership'],
   ['host/defaultagent.ts', 'mayUseAgentFor(acting, ownershipOf(ctx.options.agentOwners?.(), provider), { hasDirectory: ctx.options.users !== undefined });', 'grant', 'which agent the owner an automation acts for may use, as its default (upstream ab62733); asked of that owner, not a connection'],
   ['host/sessionmethods.ts', 'hasDirectory: options.users !== undefined,', 'grant', 'mayUseAgent, including the default agent a create that names none runs on (upstream ab62733); with no directory every agent is the host’s', 3],
   ['host/sessionmethods.ts', 'if (heldToGrants(connection, options.users !== undefined) && computerSource(placed.computer) !== undefined', 'grant', 'placing a session on a computer, through heldToGrants'],
@@ -73,6 +81,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/tooling.ts', 'if (options.users === undefined) return undefined;', 'identity', "the person a chat's turn acts for"],
   ['host/tooling.ts', 'const hasDirectory = options.users !== undefined;', 'grant', 'mayUseAgent; with no directory every agent is the host’s'],
   ['host/tooling.ts', 'if (!heldToGrants(caller, options.users !== undefined)) return true;', 'grant', 'callerMay: a tool caller, not a connection (806f0ee5), through heldToGrants'],
+  ['host/tooling.ts', "const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);", 'identity', "who a session's host tool call acts for, when this process has not met the session's owner since a restart"],
 ];
 
 const key = (file: string, line: string): string => `${file}\u0000${line}`;

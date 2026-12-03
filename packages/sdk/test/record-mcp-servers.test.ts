@@ -216,9 +216,36 @@ describe('a host server header that names a vault secret', () => {
   });
 });
 
+describe('a host stdio server env that names a vault secret', () => {
+  const named: ConfiguredMcpServer = { type: 'stdio', command: 'mcp-files', env: { TOKEN: { $secret: 'host:files-token' }, KEPT: 'plain' } };
+
+  it('reaches the backend as the value the vault holds for the owner', async () => {
+    const { agent, starts } = recording();
+    const { client, ready, lines } = serving(memorySessions(), agent, { mcpServers: { files: named }, vault: vaultOf({ 'host:files-token': 'sekrit-value' }) });
+    await ready;
+    await client.handle({ method: 'createSession', params: { channel: SESSION, provider: 'rec' } });
+    expect(starts.at(-1)?.mcpServers).toEqual({
+      files: { type: 'stdio', command: 'mcp-files', env: { TOKEN: 'sekrit-value', KEPT: 'plain' } },
+    });
+    expect(lines.some((line) => line.includes('sekrit-value'))).toBe(false);
+  });
+
+  it('fails the session when the secret is another person\'s, naming the server and the variable', async () => {
+    const { agent, starts } = recording();
+    const { client, ready } = serving(memorySessions(), agent, {
+      mcpServers: { files: { type: 'stdio', command: 'mcp-files', env: { TOKEN: { $secret: 'user:ana/token' } } } },
+      vault: vaultOf({ 'user:ana/token': 'of-ana' }),
+    });
+    await ready;
+    await expect(client.handle({ method: 'createSession', params: { channel: SESSION, provider: 'rec' } }))
+      .rejects.toThrow('mcpServers.files env TOKEN names user:ana/token: it is not a secret this session may read');
+    expect(starts).toEqual([]);
+  });
+});
+
 describe('the mcpServers field of an agent record', () => {
   /** An agents channel over a store in memory, with one engine over the echo backend. */
-  const channel = async () => {
+  const channel = async (onProblem?: (message: string) => void) => {
     const collection = await memoryRecords().collection('agents', { format: 'json' });
     const engine: ServedEngine = {
       name: 'plain',
@@ -235,6 +262,7 @@ describe('the mcpServers field of an agent record', () => {
       check: () => {},
       refold: async (agents) => new Set(agents.map((one) => one.provider)),
       endSessionsOf: async () => {},
+      ...(onProblem === undefined ? {} : { onProblem }),
     });
     const put = (params: Record<string, unknown>) => lists.methods['x-ahpd/agents/put']?.handle(params, undefined, 'test');
     return { collection, lists, put };
@@ -266,5 +294,27 @@ describe('the mcpServers field of an agent record', () => {
     await collection.put({ id: 'hand', engine: 'plain', owner: 'host', name: 'Hand', mcpServers: 'issues', config: {} });
     await lists.agents();
     expect(lists.mcpServersOf('hand')).toEqual([]);
+  });
+
+  it('offers no server for a list that holds a value that is not a name', async () => {
+    const { collection, lists } = await channel();
+    await collection.put({ id: 'mixed', engine: 'plain', owner: 'host', name: 'Mixed', mcpServers: ['github', 3], config: {} });
+    await collection.put({ id: 'blank', engine: 'plain', owner: 'host', name: 'Blank', mcpServers: ['github', ''], config: {} });
+    await collection.put({ id: 'one', engine: 'plain', owner: 'host', name: 'One', mcpServers: ['github'], config: {} });
+    await lists.agents();
+    expect(lists.mcpServersOf('mixed')).toEqual([]);
+    expect(lists.mcpServersOf('blank')).toEqual([]);
+    expect(lists.mcpServersOf('one')).toEqual(['github']);
+  });
+
+  it('says once, naming the record, that its value is not a list of names', async () => {
+    const lines: string[] = [];
+    const { collection, lists } = await channel((message) => { lines.push(message); });
+    await collection.put({ id: 'mixed', engine: 'plain', owner: 'host', name: 'Mixed', mcpServers: ['github', 3], config: {} });
+    await lists.agents();
+    await lists.agents();
+    const said = lines.filter((line) => line.includes('mixed') && line.includes('mcpServers'));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain('not a list of names');
   });
 });

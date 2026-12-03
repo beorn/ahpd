@@ -1,7 +1,7 @@
 ---
 title: An MCP sign-in follows its token
 domain: claude
-status: planned
+status: active
 priority: high
 created: 2026-11-28
 revalidated: 2026-11-28

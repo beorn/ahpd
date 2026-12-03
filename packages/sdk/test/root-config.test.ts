@@ -33,7 +33,10 @@ const RESOURCE = 'ahpd://users';
  * and which of the three a key came from is what the cases below read.
  */
 const PUSHED_BY_VSCODE = Object.keys(vscodeRootProperties);
-const HOST_OWN = ['defaultShell', 'defaultAgent', 'workspaceTrust', 'ahpd.restartNeeded', 'changeWords', 'clientQueueBytes', 'replayBytes'];
+const HOST_OWN = [
+  'defaultShell', 'defaultAgent', 'workspaceTrust', 'ahpd.restartNeeded', 'changeWords', 'clientQueueBytes', 'replayBytes',
+  'tcpConnectionsPerClient', 'tcpConnectionsPerHost', 'tcpConnectionsPerPerson',
+];
 const DAEMON_OWN = ['daemonPort', 'advancedTools', 'apiKey'];
 
 /** A directory that knows one admin and one member, by the token each presents. */
@@ -217,21 +220,22 @@ it('declares every key VS Code pushes, as VS Code declares it', async () => {
    * `common/automationConfig.ts`.
    *
    * `workspaceTrust` is one of the 44 and is declared by host/66 p1 instead,
-   * which its own case reads. The two whose default is a constant of another
+   * which its own case reads. The keys whose default is a constant of another
    * file are checked below, because copying them is copying a value.
+   * `terminalAutoApproveRules` is here although VS Code dropped it at 1.148:
+   * ahpd keeps it for ahpw and for a window older than 1.148.
    */
   const PUSHED = [
     'http.proxy', 'http.proxyKerberosServicePrincipal', 'http.noProxy',
     'disableRepoInfoTelemetry', 'telemetryLevel', 'editTelemetryEnabled',
-    'sessionSyncEnabled', 'codexAgentEnabled', 'terminalAutoApproveEnabled',
+    'codexAgentEnabled', 'terminalAutoApproveEnabled',
     'globalAutoApproveEnabled', 'autoApprovePolicyRestricted', 'workspaceTrust',
     'autoReplyEnabled', 'systemProxyEnabled', 'githubMcpServerEnabled',
     'mcpToolRoutingEnabled', 'mcpConnectorsEnabled', 'markdownPlanRichLinksEnabled',
     'workspaceSnapshotEnabled', 'agentOrchestrationLimits', 'artifactTools',
     'canvasesEnabled', 'autoAttachPullRequests', 'overlapProviderPreparation',
-    'sessionCatalogEnabled', 'showExternalSessions',
+    'showExternalSessions',
     'autoArchiveMergedSessionsAfterDays', 'autoDeleteArchivedMergedSessionsAfterDays',
-    'copilotMultiRootEnabled', 'claudeMultiRootEnabled', 'codexMultiRootEnabled',
     'editAutoApprovePatterns', 'terminalAutoApproveRules',
     'agentMerge.enabled', 'agentMerge.addressReviews', 'agentMerge.fixCI',
     'agentMerge.resolveConflicts', 'agentMerge.mergePullRequest', 'agentMerge.mergeMethod',
@@ -240,6 +244,9 @@ it('declares every key VS Code pushes, as VS Code declares it', async () => {
     'keepAwakeWhileWorking', 'sessionModelOptions', 'chatResources', 'hooksEnabled', 'mcpSkillsEnabled',
     'mcpSkillsServerApprovals', 'extensionPermissionApprovals', 'mcpGalleryServiceUrl', 'browserUseEnabled',
     'assistedApprovalInstructions',
+    // VS Code main at `9f04a0193e28`.
+    'computerUseEnabled', 'mcpSamplingAllowedServers', 'githubArtifactMarkReadyIgnoredChecks',
+    'gitCoalesceReads', 'modelRouter.enabled', 'modelRouter.decisionModel', 'prewarmSessions',
   ];
   // The keys that are missing, rather than a boolean: one left out says which.
   expect(PUSHED.filter((key) => !(key in config.schema.properties))).toEqual([]);
@@ -254,6 +261,28 @@ it('declares every key VS Code pushes, as VS Code declares it', async () => {
     description: 'Most restrictive telemetry level requested by connected clients.',
     enum: ['all', 'error', 'crash', 'off'],
     default: 'all',
+  });
+  // `MODEL_ROUTER_DEFAULT_DECISION_MODEL`, `modelRouterConfig.ts:13`, as a literal.
+  expect(config.schema.properties['modelRouter.decisionModel']).toEqual({
+    type: 'string',
+    title: 'Model Router Decision Model',
+    description: "The id of the decision model that picks a model router's route for each turn. Empty uses the default decision model.",
+    default: 'gpt-6-luna-decisions',
+  });
+  // VS Code's own array properties, item title included.
+  expect(config.schema.properties.mcpSamplingAllowedServers).toEqual({
+    type: 'array',
+    title: 'MCP Sampling Allowed Servers',
+    description: 'MCP server identities whose sampling requests are automatically approved in all sessions on this agent host. Approvals include known configuration and source identity, or the exact server name when no other identity is available. Remove an entry to require confirmation again. This does not approve its tool calls.',
+    items: { type: 'string', title: 'MCP Server Identity' },
+    default: [],
+  });
+  expect(config.schema.properties.githubArtifactMarkReadyIgnoredChecks).toEqual({
+    type: 'array',
+    title: 'Checks Excluded from Automatic Mark Ready',
+    description: 'Check-name patterns that do not need to pass before a pull request artifact is automatically marked ready.',
+    items: { type: 'string', title: 'Check Name Pattern' },
+    default: [],
   });
   expect(config.schema.properties['agentMerge.mergeMethod']).toEqual({
     type: 'string',
@@ -918,6 +947,35 @@ it('keeps the keys VS Code dropped as pushed, and declares none of them', async 
   expect(held.schema.properties).not.toHaveProperty('artifactToolsCompactPrompts');
   expect(held.schema.properties).not.toHaveProperty('deferredTitleGeneration');
   expect(held.schema.properties).not.toHaveProperty('activeAgentTitleGeneration');
+});
+
+/*
+ * The five keys VS Code dropped by `9f04a0193e28`: session sync, the session
+ * catalog and the three providers' multi-root switches. None is declared, so
+ * no client draws a control for one, and each is kept as pushed.
+ */
+it('keeps the five keys VS Code dropped at 9f04 as pushed, and declares none of them', async () => {
+  const { signedIn, rootOf, heardOnRoot } = served(false);
+  const admin = await signedIn('admin', 'admin');
+  const pushed = {
+    sessionSyncEnabled: true,
+    sessionCatalogEnabled: false,
+    copilotMultiRootEnabled: true,
+    claudeMultiRootEnabled: true,
+    codexMultiRootEnabled: true,
+  };
+  await admin.client.handle({
+    method: 'dispatchAction',
+    params: { channel: ROOT, action: { type: 'root/configChanged', config: pushed } },
+  });
+  await settle();
+  expect(heardOnRoot(admin.heard)).toEqual([
+    expect.objectContaining({ action: { type: 'root/configChanged', config: pushed } }),
+  ]);
+  const held = (await rootOf(admin.client)).config as { schema: { properties: Record<string, unknown> }; values: Record<string, unknown> };
+  expect(held.values).toEqual(pushed);
+  for (const key of Object.keys(pushed)) expect(held.schema.properties).not.toHaveProperty(key);
+  expect(held.values.claudeMultiRootEnabled).toBe(true);
 });
 
 it('keeps every key a push that replaces the lot carries', async () => {

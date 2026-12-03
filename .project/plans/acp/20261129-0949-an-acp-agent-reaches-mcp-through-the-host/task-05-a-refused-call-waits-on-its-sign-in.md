@@ -1,6 +1,6 @@
 ---
 title: A refused call waits on its sign-in
-status: implemented
+status: done
 depends: [task-01-a-held-request-is-matched-to-its-call.md, task-04-an-acp-agent-uses-the-pass-through.md]
 layer: "sdk, agent-acp"
 refs:

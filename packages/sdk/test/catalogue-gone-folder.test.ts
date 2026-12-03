@@ -1,7 +1,6 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,6 +11,7 @@ import { memorySessions } from '../src/sessions/sessions.js';
 import type { Agent, Listed } from '@ahpd/sdk';
 import type { SessionStore } from '../src/types/sessions.js';
 import { WORK } from './support/work.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A session whose folder has gone.
@@ -126,7 +126,7 @@ describe('a folder that has gone', () => {
       expect(opened.snapshot.state.workingDirectories).toEqual([uriOf(folder)]);
     }
     // Awaited, with retries: on Windows the host can hold the folder a moment longer.
-    finally { await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+    finally { await clearFolderSoon(root); }
   });
 
   it('keeps a URI that names another machine', async () => {
@@ -171,6 +171,6 @@ describe('a folder that has gone', () => {
         .toEqual([uriOf(folder)]);
     }
     // Awaited, with retries: on Windows the host can hold the folder a moment longer.
-    finally { await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
+    finally { await clearFolderSoon(root); }
   });
 });

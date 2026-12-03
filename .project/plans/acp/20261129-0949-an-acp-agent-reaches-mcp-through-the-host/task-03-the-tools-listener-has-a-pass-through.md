@@ -1,6 +1,6 @@
 ---
 title: The tools listener has a pass-through
-status: implemented
+status: done
 depends: [task-02-the-mcp-server-pieces-live-in-the-sdk.md]
 layer: "sdk"
 refs:

@@ -97,8 +97,10 @@ export interface AcpOptions {
   command: string;
   /** The arguments to give it. */
   args?: string[];
-  /** Environment variables merged over `process.env` for the child. */
+  /** Environment variables merged over the base for the child; the record's own, which win. */
   env?: Record<string, string>;
+  /** The base the child's environment starts from, which a session takes from `Start.childEnv` and a read from the plugin host. */
+  childEnv?: () => Readonly<Record<string, string>>;
   /** The directory the server runs in; the session's working directory when absent. */
   cwd?: string;
   /** The AHP provider id. Default `acp`. */
@@ -444,6 +446,8 @@ export interface AcpConnectionOptions {
   spawned?(child: import('node:child_process').ChildProcess): void;
   args?: string[];
   env?: Record<string, string>;
+  /** What the child's environment starts from, under `env`; the default list of names when absent. */
+  base?: Readonly<Record<string, string>>;
   cwd?: string;
   handlers: AcpHandlers;
   /** Where each line the server writes on stderr goes. */

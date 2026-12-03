@@ -19,6 +19,7 @@ import { fileUsers } from '../src/access/users.js';
 import { ROOT } from '../src/host/channels.js';
 import { fileResources } from '../src/resources/resources.js';
 import { echo } from '../../../examples/echo/agent.js';
+import { parseAccessLine } from '../src/host/accesslines.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { Bag } from '../src/types/common.js';
 import type { HostOptions, HostTool } from '../src/types/host.js';
@@ -174,8 +175,8 @@ const serving = async (agent: Agent, over: Partial<HostOptions> = {}, as?: { res
 
 /** VS Code's options, in its words. */
 const STANDARD = [
-  { id: 'allow-session', label: 'Allow in this Session', kind: 'approve', group: 1 },
   { id: 'allow-once', label: 'Allow Once', kind: 'approve' },
+  { id: 'allow-session', label: 'Allow in this Session', kind: 'approve', group: 1 },
   { id: 'skip', label: 'Skip', kind: 'deny', group: 2 },
 ];
 
@@ -870,6 +871,37 @@ it('offers a fetch\'s host in the session and always, and keeps an Always Allow 
 });
 
 /*
+ * A fetch's grant and its label use the URL's host, port included, so a grant
+ * for `http://localhost:3000/x` is `WebFetch(http://localhost:3000)` and
+ * matches that port alone.
+ */
+it('offers a fetch\'s host with its port in the grant and its label', async () => {
+  const answers: Answer[] = [];
+  const { host, turn } = await serving(asking(answers, 'WebFetch', undefined, { permissionKind: 'url', permissionUrl: 'http://localhost:3000/x' }));
+  expect((await turn('t1')).options).toEqual([
+    { id: 'allow-once', label: 'Allow Once', kind: 'approve' },
+    { id: 'allow-session-rules:["WebFetch(http://localhost:3000)"]', label: 'Allow Fetching http://localhost:3000 in this Session', kind: 'approve', group: 1 },
+    { id: 'allow-always-rules:["WebFetch(http://localhost:3000)"]', label: 'Always Allow Fetching http://localhost:3000', kind: 'approve', group: 1 },
+    { id: 'skip', label: 'Skip', kind: 'deny', group: 2 },
+  ]);
+  await host.close();
+});
+
+it('answers a fetch the port grant names, and not one of the default port alone', async () => {
+  const answers: Answer[] = [];
+  const named = await serving(asking(answers, 'WebFetch', undefined, { permissionKind: 'url', permissionUrl: 'http://localhost:3000/y' }));
+  await named.dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: ['WebFetch(http://localhost:3000)'], deny: [] } } });
+  expect((await named.turn('t1')).confirmed).toBe('not-needed');
+  await named.host.close();
+
+  const other: Answer[] = [];
+  const bare = await serving(asking(other, 'WebFetch', undefined, { permissionKind: 'url', permissionUrl: 'http://localhost/y' }));
+  await bare.dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: ['WebFetch(http://localhost:3000)'], deny: [] } } });
+  expect((await bare.turn('t1')).confirmed).toBeUndefined();
+  await bare.host.close();
+});
+
+/*
  * A `WebFetch` rule is read by VS Code's URL approval, which normalizes a URL
  * for trust before it matches: a GitHub path is read without its case.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/permissionRules.ts#L242-L251
@@ -1235,4 +1267,18 @@ it('checks no managed rule under managedRules handed, hands them on, and honours
   expect((await marked.turn('t1')).options).toEqual(ONCE);
   expect(answers).toEqual([]);
   await marked.host.close();
+});
+
+it('writes one deny line for a call the host refuses outright by its rules, with the tool and no command', async () => {
+  const lines: string[] = [];
+  const denied: (string | undefined)[] = [];
+  const denying = await serving(asking([], 'bash', undefined, {}, [], denied), { onEvent: (message) => { lines.push(message); } });
+  await denying.dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: [], deny: ['bash'] } } });
+  await denying.dispatch(CHAT, { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind: 'user' } } });
+  await until(() => denied.length > 0, 'the refusal');
+  expect(denied).toEqual(['host_policy']);
+  const read = lines.flatMap((one) => { const line = parseAccessLine(one); return line?.ok === true && line.record.fields.reason === 'host_policy' ? [line.record] : []; });
+  expect(read).toHaveLength(1);
+  expect(read[0]).toMatchObject({ decision: 'deny', fields: { action: 'tool', tool: 'bash', rule: 'permissions' } });
+  await denying.host.close();
 });

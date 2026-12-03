@@ -114,6 +114,8 @@ const people = (directory: Users): Records => ({
         ...line('Primary', 'The membership their work naming no scope of its own is charged to. Empty removes it.'),
         nullable: true,
       },
+      folders: lines('Folders', 'The absolute paths this record names, which bound what a person reaches under controlled file access.'),
+      ask: lines('Ask rules', 'Each folder:<path> or file:<path> makes a tool call there ask a person, Allow Once and Skip alone.'),
     },
   },
   ids: async () => (await directory.list()).map((one) => one.id),
@@ -137,6 +139,8 @@ const people = (directory: Users): Records => ({
     const was = (await directory.list()).find((one) => one.id === id);
     const roles = listOf(body, 'roles', 'person');
     const memberships = listOf(body, 'memberships', 'person');
+    const folders = listOf(body, 'folders', 'person');
+    const ask = listOf(body, 'ask', 'person');
     // `null` is how an issuer, a roles-from and a primary are taken away, and
     // how leaving a team is not.
     const issuer = body['issuer'] === null ? null : textOf(body, 'issuer');
@@ -155,6 +159,8 @@ const people = (directory: Users): Records => ({
       ...(rolesFrom === undefined ? {} : { rolesFrom }),
       ...(memberships === undefined ? {} : { memberships }),
       ...(primary === undefined ? {} : { primary }),
+      ...(folders === undefined ? {} : { folders }),
+      ...(ask === undefined ? {} : { ask }),
     }).catch(said);
   },
   drop: async (id) => directory.remove(id),
@@ -169,8 +175,8 @@ const people = (directory: Users): Records => ({
  */
 const named = (directory: Users, what: 'team' | 'project'): Records => {
   const rows = (): Promise<Named[]> => (what === 'team' ? directory.teams() : directory.projects());
-  const name = (id: string, title?: string): Promise<void> =>
-    (what === 'team' ? directory.addTeam(id, title) : directory.addProject(id, title));
+  const name = (id: string, title?: string, options?: { folders?: string[]; ask?: string[] }): Promise<void> =>
+    (what === 'team' ? directory.addTeam(id, title, options) : directory.addProject(id, title, options));
   const unname = (id: string): Promise<boolean> =>
     (what === 'team' ? directory.removeTeam(id) : directory.removeProject(id));
   return {
@@ -182,6 +188,8 @@ const named = (directory: Users, what: 'team' | 'project'): Records => {
         // The id is the URI, so a body naming one is a body saying two things
         // and one of them is the address.
         title: line('Title', 'What a client shows instead of the id.'),
+        folders: lines('Folders', 'The absolute paths this record names, which bound what a person reaches under controlled file access.'),
+        ask: lines('Ask rules', 'Each folder:<path> or file:<path> makes a tool call there ask a person, Allow Once and Skip alone.'),
       },
     },
     ids: async () => (await rows()).map((one) => one.id),
@@ -191,7 +199,14 @@ const named = (directory: Users, what: 'team' | 'project'): Records => {
     },
     // Naming one that is already there sets its title and moves nothing, which
     // is what this directory has always done and what an edit has to be.
-    put: async (id, body) => { await name(id, textOf(body, 'title')).catch(said); },
+    put: async (id, body) => {
+      const folders = listOf(body, 'folders', what);
+      const ask = listOf(body, 'ask', what);
+      await name(id, textOf(body, 'title'), {
+        ...(folders === undefined ? {} : { folders }),
+        ...(ask === undefined ? {} : { ask }),
+      }).catch(said);
+    },
     drop: async (id) => unname(id).catch(said),
   };
 };
@@ -218,13 +233,20 @@ const roles = (directory: Users): Records => ({
     type: 'object',
     properties: {
       grants: lines('Grants', 'What this role allows, one subject:operation each. read and write cover a group of operations, and * covers all of them.'),
+      folders: lines('Folders', 'The absolute paths this role names, which bound what a person reaches under controlled file access.'),
+      ask: lines('Ask rules', 'Each folder:<path> or file:<path> makes a tool call there ask a person, Allow Once and Skip alone.'),
     },
     required: ['grants'],
   },
   ids: async () => (await directory.roles()).map((one) => one.id),
   find: async (id) => {
     const held = (await directory.roles()).find((one) => one.id === id);
-    return held === undefined ? undefined : { id: held.id, grants: [...held.grants] };
+    return held === undefined ? undefined : {
+      id: held.id,
+      grants: [...held.grants],
+      ...(held.folders === undefined ? {} : { folders: [...held.folders] }),
+      ...(held.ask === undefined ? {} : { ask: [...held.ask] }),
+    };
   },
   /*
    * A role is bounded by the grants a write would give it and by the ones it
@@ -239,6 +261,8 @@ const roles = (directory: Users): Records => ({
   },
   put: async (id, body) => {
     const grants = listOf(body, 'grants', 'role');
+    const folders = listOf(body, 'folders', 'role');
+    const ask = listOf(body, 'ask', 'role');
     /*
      * The one body here that must name something.
      *
@@ -258,7 +282,10 @@ const roles = (directory: Users): Records => ({
       const why = grantProblem(one);
       if (why !== undefined) throw new RpcError(INVALID_PARAMS, why);
     }
-    await directory.addRole(id, grants as Grant[]).catch(said);
+    await directory.addRole(id, grants as Grant[], {
+      ...(folders === undefined ? {} : { folders }),
+      ...(ask === undefined ? {} : { ask }),
+    }).catch(said);
   },
   drop: async (id) => directory.removeRole(id).catch(said),
 });

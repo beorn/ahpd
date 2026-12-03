@@ -9,15 +9,16 @@ import { idOf, Status } from '../sessions/catalog.js';
 import { disableConditionsProblem } from '../automations/automations.js';
 import { localPath } from '../resources/fileuri.js';
 import { reason } from '../utils/values.js';
-import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, pushedPermissionsNeed, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
-import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, isRootChannel, ROOT, schemeOf, spaceOf, toolCallOfSubagentChat, WORKER_ACTIONS } from './channels.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
+import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, ownsSession, pushedPermissionsNeed, sessionOthersRefusal, sessionOwnerKind, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
+import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, isRootChannel, ownerUriOf, ROOT, schemeOf, spaceOf, toolCallOfSubagentChat, WORKER_ACTIONS } from './channels.js';
 import { chatAction, chatFlag, readAggregate, sessionFlag } from './chatactions.js';
 import { HOSTS_OWN } from './common.js';
 import { AUTO_ARCHIVE_KEY, AUTO_DELETE_KEY } from './sessionlifecycle.js';
 import { accountKey, RESTART_KEY } from './root.js';
 import { claimOf } from './terminals.js';
 import { writerOf } from './resourceannotations.js';
-import { SANDBOX_ROOT_KEY } from '../types/sandbox.js';
+import { SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
 import { KEEP_AWAKE_KEY } from './keepawake.js';
 import type { HeldCopies, TemplatePlugin } from '../types/clientplugins.js';
 import type { Bag } from '../types/common.js';
@@ -205,23 +206,40 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
       }
       if (needed !== undefined && !who.can(needed)) {
         refusalsOf(ctx.log).refused({ principal: who.id, method: type, needs: needed, conn: connection.clientId || '-' });
+        accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: needed, method: type, reason: 'no-grant' });
         no(`${who.id} may not ${needed} here`);
         return;
       }
+      /*
+       * An action sent into a session the caller does not own is the owner's
+       * business too: reading, changing or ending somebody else's session needs
+       * `session:others`, whatever the action's own grant admits. The session
+       * is read off the channel the action names, as `admit` reads it for a
+       * subscribe; a plugin's own agent and the host's own `root:` sessions are
+       * exempt.
+       */
+      if (options.users !== undefined && !onRoot && channelKind(channel) === 'session'
+        && !ownAgentExcused(ctx, who, channel, 'session:read')) {
+        const session = ownerUriOf(ctx.sessionFor(channel));
+        const owner = kept.owner(idOf(session));
+        if (!ownsSession(owner, who) && !who.can('session:others')) {
+          accessLine(ctx.log, 'deny', actorOfConnection(connection), {
+            action: 'session:others', method: type, session, 'owner-kind': sessionOwnerKind(owner), reason: 'not-owner',
+          });
+          no(sessionOthersRefusal(owner));
+          return;
+        }
+      }
     }
     /*
-     * A type the protocol does not let a client send, a type it does not know
-     * included, and the two chat folder actions no host serves, refused in the
-     * reference host's words before anything reads them.
+     * A type the protocol does not let a client send, and a type it does not
+     * know included, refused in the reference host's words before anything
+     * reads them.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2811-L2815
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L139-L142
      */
     if (ownIn(dispatchable, type) !== true) {
       no(`Server-only action: ${type}`);
-      return;
-    }
-    if (type === 'chat/workingDirectorySet' || type === 'chat/workingDirectoryRemoved') {
-      no(`Unsupported action: ${type}`);
       return;
     }
     /*
@@ -486,13 +504,20 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
           for (const key of Object.keys(rootConfig)) delete rootConfig[key];
         }
         into(rootConfig, ours);
+        // Turning the limits off ends every question they asked: a call
+        // waiting on one goes ahead, as it would where they were never on.
+        if (ours['agentOrchestrationLimits'] === 'off') ctx.orchestrationLimitsOff();
         // The shell authentication setting moved: a socket that was open is
         // closed, and one that was closed opens, before anything new starts.
         if (Object.hasOwn(config, 'shellAuthentication') || action.replace === true) void ctx.shellAuth.update();
+        // The same for the sockets a client's Git credentials and agents come through.
+        if (Object.hasOwn(config, 'clientForwarding') || action.replace === true) void ctx.forwarding.update();
         // The external sessions mode moved: what it shows is said again, as
         // VS Code reconciles its listing on a change of mode.
         // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L1560-L1571
         if (rootConfig.showExternalSessions !== showing) void ctx.reconcileExternalSessions();
+        // The root key `artifactIntegrations` moved: Agent Merge pauses, or the folders left on resume.
+        if (Object.hasOwn(config, 'artifactIntegrations') || action.replace === true) ctx.agentMerge.rootConfigChanged();
         // A merged sessions key moved: the pass runs now, with the new days.
         if (Object.prototype.hasOwnProperty.call(config, AUTO_ARCHIVE_KEY) || Object.prototype.hasOwnProperty.call(config, AUTO_DELETE_KEY)) ctx.scheduleSessionLifecycle();
         log.debug(`root config: ${Object.entries(echoConfig).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(', ') || '(nothing)'}`);
@@ -523,7 +548,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // The root sandbox settings moved: every session's floor published
         // and every chat's sandbox applied again, as VS Code's host does on a
         // root change.
-        if (Object.hasOwn(config, SANDBOX_ROOT_KEY) || action.replace === true) ctx.sandbox.rootChanged();
+        if (Object.hasOwn(config, SANDBOX_ROOT_KEY) || Object.hasOwn(config, SANDBOX_PROFILE_KEY) || action.replace === true) ctx.sandbox.rootChanged();
         // The keep-awake mode moved: the hold follows it at once.
         if (Object.hasOwn(config, KEEP_AWAKE_KEY) || action.replace === true) ctx.keepAwake.update();
       };
@@ -645,6 +670,12 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // And what archive does with a dirty tree, read the same way: when a tree is given back.
         const dirtyTree = theirs['archiveDirtyWorktree'];
         if (dirtyTree === 'keep' || dirtyTree === 'commit') ctx.archiveDirtyWorktree = dirtyTree;
+        // And how a running turn's writes are seen, read as each turn starts.
+        const writes = theirs['turnWrites'];
+        if (writes === 'poll' || writes === 'watch') ctx.turnWrites = writes;
+        // And which base Branch Changes diffs against when nobody set one, read as each changeset is composed.
+        const baseMode = theirs['branchChangesBase'];
+        if (baseMode === 'ref' || baseMode === 'cut') ctx.branchChangesBase = baseMode;
         // And how the merged sessions pass looks a pull request up, read at its next pass.
         const lookup = theirs['pullRequestLookup'];
         if (lookup === 'url' || lookup === 'branch') ctx.pullRequestLookup = lookup;
@@ -654,6 +685,15 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // And what an agent turned off does to its sessions, read at the next one.
         const off = theirs['agentOffSessions'];
         if (off === 'sleep' || off === 'finish') ctx.agentOffSessions = off;
+        // And whether a side chat carries its selection, read as the next one is made.
+        const picked = theirs['sideChatSelection'];
+        if (picked === 'send' || picked === 'omit') ctx.sideChatSelection = picked;
+        // And what a dispose does with a row whose agent is not loaded, read at the next one.
+        const orphan = theirs['orphanSessions'];
+        if (orphan === 'refuse' || orphan === 'dispose') ctx.orphanSessions = orphan;
+        // And what a backend's own cancel does with the queue, read at the next turn's end.
+        const ownCancel = theirs['queueAfterOwnCancel'];
+        if (ownCancel === 'wait' || ownCancel === 'start') ctx.queueAfterOwnCancel = ownCancel;
       });
     }
     /*

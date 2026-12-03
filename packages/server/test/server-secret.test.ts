@@ -109,5 +109,6 @@ describe('network startup policy', () => {
 
   it('does not require network authentication for stdio', () => {
     expect(secret(optionsFrom({ configFile, stdio: true })).token).toBeUndefined();
+    expect(secret(optionsFrom({ configFile, stdio: true, host: '0.0.0.0' })).from).toBe('no token: stdio');
   });
 });

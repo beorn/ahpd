@@ -152,6 +152,7 @@ const host = (over: { computers?: ComputerPort; sessions?: Map<string, unknown>;
     // No setting in these cases: a shell is opened with the environment it
     // would have had before there was a helper.
     shellAuth: { envFor: () => ({}) },
+    forwarding: { envFor: () => ({}) },
     dirOfFile: () => undefined,
     refreshWatched: async () => {},
     keepExited: (chat: string, key: string, session: string) => { kept.push({ chat, key, session }); },

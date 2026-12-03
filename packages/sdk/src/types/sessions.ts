@@ -75,6 +75,14 @@ export interface AutomationOrigin {
   kind: 'automation';
   automation: string;
   run: string;
+  /**
+   * The run was a scheduled chat, as VS Code says it on the origin.
+   *
+   * The protocol's automation origin has no `_meta`, so VS Code carries this
+   * extra member instead.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts#L141-L157
+   */
+  purpose?: 'scheduledChat';
 }
 
 /**
@@ -95,6 +103,30 @@ export interface StoredWorktree {
   base: string;
   branch?: string;
   commit?: string;
+  /**
+   * The base Branch Changes compares against, as a full ref such as
+   * `refs/heads/main` or `refs/remotes/origin/main`.
+   *
+   * The short name is `base` above, kept as the client sent it because
+   * `cutTree` and `fetchBranch` read it; this is the second record, resolved
+   * from that name, and it is what a diff is made against exactly. Absent on a
+   * record written before it was kept, which compares against the base's short
+   * name as it did before.
+   */
+  baseRef?: string;
+  /**
+   * The tree was checked out with the LFS filters off, so its Git LFS files
+   * are pointer files rather than their contents. True only where the cut had
+   * to fall back because git-lfs was missing.
+   */
+  gitLfsPointerFiles?: boolean;
+  /**
+   * The chat whose move made the tree, where one chat's move made it rather
+   * than the session's own start. The session's summary lists these as its
+   * `vscode.isolatedChatWorktrees`, and a chat moved to another session takes
+   * its trees' records with it.
+   */
+  chat?: string;
 }
 
 /**
@@ -179,10 +211,29 @@ export interface StoredChat {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/AGENTS.md#L340-L341
    */
   configValues?: Record<string, unknown>;
+  /**
+   * The folders this chat works in, where it does not work in all the session's.
+   *
+   * Local paths, the first the one its agent runs in. A chat's folders are a
+   * subset of its session's, never a set of its own, and it keeps at least one.
+   * Absent where the chat inherits the session's folders, which is every chat
+   * that never changed them: a list that is present is the chat's own, and an
+   * empty one is never written.
+   */
+  workingDirectories?: string[];
   /** The title it was given, or nothing where it was never named. */
   title?: string;
   /** What it was made from, as `session/chatAdded` carried it. */
   origin?: Record<string, unknown>;
+  /**
+   * Whether this side chat was asked to leave the source turn's text out of
+   * its first prompt.
+   *
+   * The choice is a client's, sent on `createChat`, and it is kept here so a
+   * record read after a restart says what the chat was made with. Absent
+   * where the choice was not made or was `false`.
+   */
+  withoutSourceContext?: true;
   /** How a person may use it, where its maker said: `read-only` or `hidden`. Absent is `full`. */
   interactivity?: 'full' | 'read-only' | 'hidden';
   /** The opt-in host tools its maker asked for this chat alone, beside the session's. */
@@ -470,6 +521,33 @@ export interface SessionStore {
   /** Record it, or forget it with `undefined`. */
   setWorktree?(id: string, value: StoredWorktree | undefined): void;
   /**
+   * The base ref a person set for the session, or for one of its chats, as a
+   * full ref. Nothing for a session whose base was never set.
+   *
+   * Keyed by session and by chat: a chat the changeset belongs to has its own
+   * base, which wins over the session's for that chat's Branch Changes. Kept
+   * beside the worktree record, because it outlives the process that cut the
+   * tree, and a restart reads it back with the session.
+   *
+   * Optional: a store without it forgets every set base when the host stops.
+   */
+  baseRef?(id: string, chat?: string): string | undefined;
+  /** Record it for the session, or for `chat` where one is named, or forget it with `undefined`. */
+  setBaseRef?(id: string, chat: string | undefined, ref: string | undefined): void;
+  /**
+   * The contents a person kept of the agent's edits, by path from the
+   * session's folder, for a folder that is not a repository.
+   *
+   * A repository keeps these in a tree under the session's own ref, where the
+   * checkpoints are. A folder with no git has no ref to write, so the keep
+   * goes on the session's record instead, and goes when the session does.
+   *
+   * Optional: a store without it loses a keep made in a folder with no git.
+   */
+  keeps?(id: string): Record<string, string> | undefined;
+  /** Record them, or forget them with `undefined`. */
+  setKeeps?(id: string, value: Record<string, string> | undefined): void;
+  /**
    * The other worktrees the session keeps: each tree it worked in before a
    * move took it to another folder, kept on disk as the session's, and
    * archived, put back and removed with it, as VS Code's host keeps a moved
@@ -512,6 +590,18 @@ export interface SessionStore {
   autoArchivedAt?(id: string): string | undefined;
   /** Record it, or forget it with `undefined`. */
   setAutoArchivedAt?(id: string, value: string | undefined): void;
+  /**
+   * When this session, or one of its chats, was last archived or restored,
+   * as an ISO time.
+   *
+   * No `chat` names the session's own time; a chat's is kept under its URI.
+   * It is the time the archive or restore moved the row to, kept so a session
+   * that is asleep or listed after a restart answers the same time. Optional:
+   * a store without it forgets every such time when the host stops.
+   */
+  archivedAt?(id: string, chat?: string): string | undefined;
+  /** Record it for the session, or for `chat` where one is named, or forget it with `undefined`. */
+  setArchivedAt?(id: string, chat: string | undefined, value: string | undefined): void;
   /**
    * The session this one was made by, as a window recorded it, or nothing.
    *
@@ -738,6 +828,24 @@ export interface SessionStore {
    * ago.
    */
   forget(id: string): void;
+  /**
+   * Mark conversation ids as disposed here, so no listing offers them again.
+   *
+   * A row disposed as an orphan has no agent to delete its conversation: the
+   * transcript stays in the store that agent keeps, and a loaded agent that
+   * lists the same id would offer it again as a session this host never made.
+   * The mark is what keeps the row gone. Every id the conversation is known
+   * by is marked: the session's own, its default chat's backend id, and each
+   * chat's.
+   *
+   * Optional: a store that keeps nothing has nowhere to hold a mark, and a
+   * disposed row may be listed again.
+   */
+  mark?(ids: readonly string[]): void;
+  /** Whether this id was marked disposed. */
+  marked?(id: string): boolean;
+  /** Clear the mark, when a session is made on that id again. */
+  unmark?(id: string): void;
   /**
    * Forget every session `gone` says is gone, and keep the rest.
    *

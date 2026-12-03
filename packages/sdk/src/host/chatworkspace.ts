@@ -6,6 +6,8 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { localPath } from '../resources/fileuri.js';
 import { ownerOfPrincipal } from '../utils/values.js';
 import type { Principal } from '../types/users.js';
+import type { Logger } from '../log.js';
+import { accessLine, actorOf } from './accesslines.js';
 
 /**
  * A workspace a client asks a chat to work in.
@@ -99,9 +101,13 @@ export const newChatScratchFolder = async (): Promise<string> => {
   return folder;
 };
 
-/** A scratch folder made for a chat, removed where its move did not complete. */
-export const removeChatScratchFolder = async (folder: string): Promise<void> => {
-  await rm(folder, { recursive: true, force: true });
+/**
+ * A scratch folder, a session's or a chat's, removed with Node's retries
+ * where another process holds a file in it for a moment.
+ * https://nodejs.org/api/fs.html#fspromisesrmpath-options
+ */
+export const removeScratchFolder = async (folder: string): Promise<void> => {
+  await rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 };
 
 /**
@@ -192,9 +198,10 @@ export interface WorkspaceCaller {
  * refuses another person: the session's owner may make it, and so may a role
  * holding the whole of `session:*`.
  */
-export const requireWorkspaceAuthority = (caller: WorkspaceCaller): void => {
+export const requireWorkspaceAuthority = (caller: WorkspaceCaller, log?: Logger): void => {
   if (caller.principal === undefined || caller.root) return;
   if (caller.owner === ownerOfPrincipal(caller.principal)) return;
   if (caller.principal.can('session:*')) return;
+  accessLine(log, 'deny', actorOf(caller.principal.id, { principal: caller.principal }), { action: 'chat:workspace', rule: 'owner', reason: 'not-owner' });
   throw new RpcError(-32009, "Only the session's owner can give its chats a workspace.");
 };

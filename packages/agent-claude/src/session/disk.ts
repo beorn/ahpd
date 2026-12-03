@@ -33,6 +33,8 @@ export interface DiskFile {
   description?: string;
   /** A rule's `paths`, the files it applies to. */
   globs?: string[];
+  /** An agent's frontmatter, whole, for the model and `_meta` VS Code's window reads off it. */
+  fields?: Record<string, unknown>;
 }
 
 /** Where each scope is read from. */
@@ -103,8 +105,18 @@ const flat = (value: unknown): string | string[] | undefined => {
   return value.filter((one) => typeof one === 'string' || typeof one === 'number' || typeof one === 'boolean').map(String);
 };
 
+/** The flat fields a parsed frontmatter holds, with a nested map dropped: what a customization's own fields are read from. */
+const flattened = (parsed: Record<string, unknown>): Record<string, string | string[]> => {
+  const out: Record<string, string | string[]> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    const read = flat(value);
+    if (read !== undefined) out[key] = read;
+  }
+  return out;
+};
+
 /**
- * The frontmatter of a file, as flat keys with a value or a list of values.
+ * The frontmatter of a file as the mapping it parsed, or nothing when the file cannot be read.
  *
  * Only a regular file is read, and only its first `most` bytes, 64 KiB unless
  * the record says otherwise: a path here can be a link a person made, and a
@@ -118,7 +130,7 @@ const flat = (value: unknown): string | string[] | undefined => {
  * one read with no parser to read it with are an empty record.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/base/common/yaml.ts#L33-L46
  */
-export function frontmatterOf(path: string, parseYaml?: ParseYaml, most = FILE_MOST): Record<string, string | string[]> | undefined {
+function frontmatterMapOf(path: string, parseYaml: ParseYaml | undefined, most: number): Record<string, unknown> | undefined {
   let text: string;
   try {
     if (!statSync(path).isFile()) return undefined;
@@ -139,12 +151,20 @@ export function frontmatterOf(path: string, parseYaml?: ParseYaml, most = FILE_M
   try { parsed = parseYaml(rest.slice(0, closed.index)); }
   catch { return {}; }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {};
-  const out: Record<string, string | string[]> = {};
-  for (const [key, value] of Object.entries(parsed)) {
-    const read = flat(value);
-    if (read !== undefined) out[key] = read;
-  }
-  return out;
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * The frontmatter of a file, as flat keys with a value or a list of values.
+ *
+ * The mapping is read by `frontmatterMapOf`, and each of its fields is kept
+ * where it is a scalar or a list of scalars. A nested map is dropped here and
+ * kept whole by the agent reader, which needs the keys a flat field cannot
+ * carry.
+ */
+export function frontmatterOf(path: string, parseYaml?: ParseYaml, most = FILE_MOST): Record<string, string | string[]> | undefined {
+  const parsed = frontmatterMapOf(path, parseYaml, most);
+  return parsed === undefined ? undefined : flattened(parsed);
 }
 
 const text = (value: string | string[] | undefined): string | undefined =>
@@ -210,12 +230,22 @@ function markdownIn(dir: string, kind: 'skill' | 'agent', scope: DiskScope, pars
   for (const file of namesIn(dir)) {
     if (!file.toLowerCase().endsWith('.md')) continue;
     const path = join(dir, file);
-    const front = frontmatterOf(path, parseYaml, most);
-    if (front === undefined) continue;
+    const parsed = frontmatterMapOf(path, parseYaml, most);
+    if (parsed === undefined) continue;
+    const front = flattened(parsed);
     const own = file.slice(0, -3);
     const description = text(front.description);
     // An agent is run by the name its frontmatter gives; a command by its file's.
-    out.push({ kind, name: kind === 'agent' ? (text(front.name) ?? own) : own, scope, path, ...(description !== undefined ? { description } : {}) });
+    // An agent's whole frontmatter is kept as well, because VS Code's window
+    // reads a model list and a `vscode:` block that no flat field carries.
+    out.push({
+      kind,
+      name: kind === 'agent' ? (text(front.name) ?? own) : own,
+      scope,
+      path,
+      ...(description !== undefined ? { description } : {}),
+      ...(kind === 'agent' ? { fields: parsed } : {}),
+    });
   }
   return out;
 }

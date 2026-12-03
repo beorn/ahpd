@@ -1220,7 +1220,7 @@ it('drops only the unreadable variable and logs it, where the profile says drop'
   expect(how?.env?.ANTHROPIC_API_KEY).toBeUndefined();
   const said = again.lines.filter((one) => one.includes('anthropicKey'));
   expect(said).toHaveLength(1);
-  expect(said[0]).toContain('ada is reached without ANTHROPIC_API_KEY: machine need anthropicKey names user:ada/token');
+  expect(said[0]).toContain('ada is reached without ANTHROPIC_API_KEY (machine need anthropicKey names user:ada/token');
   expect(again.lines.join('\n')).not.toContain('other-token');
 });
 

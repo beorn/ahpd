@@ -3,7 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { toolServers } from '../src/tools/server.js';
-import type { ToolsServers, UpstreamRefusal } from '../src/tools/server.js';
+import type { McpTrafficLine, ToolsServers, UpstreamRefusal } from '../src/tools/server.js';
 
 /*
  * The pass-through a backend is handed in place of an upstream MCP server
@@ -61,7 +61,21 @@ const asked = (url: string, token: string, init: RequestInit = {}): Promise<Resp
   ...(init.method === 'GET' ? {} : { body: init.body ?? JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) }),
 }));
 
-/** Capture the upstream signal to see whether endpoint close still owns the call. */
+/** Read a body as text, to its end. */
+const textOf = async (body: ReadableStream<Uint8Array>): Promise<string> => {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let all = '';
+  for (let part = await reader.read(); !part.done; part = await reader.read()) all += decoder.decode(part.value);
+  return all;
+};
+
+/**
+ * The signal the proxy hands the upstream `fetch`.
+ *
+ * Closing an endpoint aborts the calls still in flight, so a call that ended
+ * leaves its own signal un-aborted even after the endpoint closes.
+ */
 const fetchSignal = (): (() => AbortSignal | undefined) => {
   let held: AbortSignal | undefined;
   const fetch = globalThis.fetch;
@@ -310,6 +324,45 @@ it('releases a call the caller cancels', async () => {
   expect(signal()?.aborted).toBe(false);
 });
 
+it('aborts a GET whose headers time out, naming the upstream host', async () => {
+  const signal = fetchSignal();
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 50 });
+  answer = () => undefined;
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const from = Date.now();
+  const response = await asked(endpoint.url, endpoint.token, { method: 'GET' });
+  const took = Date.now() - from;
+
+  expect(took).toBeGreaterThanOrEqual(40);
+  expect(took).toBeLessThan(2_000);
+  expect(response?.status).toBe(502);
+  expect(await response?.json()).toEqual({
+    jsonrpc: '2.0',
+    id: null,
+    // With no configured name, the upstream's URL host names it.
+    error: { code: -32001, message: `${new URL(at).host} could not be reached` },
+  });
+  expect(signal()?.aborted).toBe(true);
+});
+
+it('names an unreachable GET upstream by its configured name', async () => {
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 50 });
+  answer = () => undefined;
+  const endpoint = servers.openProxy({ url: at, name: 'github', tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { method: 'GET' });
+
+  expect(response?.status).toBe(502);
+  expect(await response?.json()).toEqual({
+    jsonrpc: '2.0',
+    id: null,
+    error: { code: -32001, message: 'github could not be reached' },
+  });
+});
+
 it('keeps an ordinary GET stream open across the tool answer budget', async () => {
   answer = (_request, response) => {
     response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -415,4 +468,176 @@ it('names an upstream that has no name by its host, without repeating a sentence
   expect(message).toContain(`${new URL(at).host} tools upstream did not answer in 0.25 s`);
   expect(message).toContain(`(server ${new URL(at).host}, request`);
   expect(message).not.toContain('upstream did not answer in 0.25 s (server The upstream');
+});
+
+it('answers a JSON body that stalls after its headers with the request\'s own error', async () => {
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 50 });
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    // The first half of one message, and then silence.
+    response.write('{"jsonrpc":"2.0","id":1,');
+  };
+  const endpoint = servers.openProxy({ url: at, name: 'github', tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token);
+  const said = await response?.json() as { id: unknown; error: { code: number; message: string } };
+
+  // A whole answer is held, so the stall is answered where it happened, by name.
+  expect(response?.status).toBe(200);
+  expect(said.id).toBe(1);
+  expect(said.error.code).toBe(-32001);
+  expect(said.error.message).toContain('github tools upstream did not answer in 0.05 s');
+});
+
+it('does not end an event stream that keeps arriving past the bound', async () => {
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 100 });
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    let n = 0;
+    const beat = setInterval(() => {
+      n += 1;
+      response.write(`event: message\ndata: {"n":${n}}\n\n`);
+    }, 50);
+    response.on('close', () => { clearInterval(beat); });
+    setTimeout(() => { clearInterval(beat); response.end(); }, 280);
+  };
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { headers: { accept: 'text/event-stream' } });
+  const all = await textOf(response!.body!);
+
+  // The fourth event arrives at about 200 ms, past a bound of 100 ms that did not restart.
+  expect(all).toContain('"n":4');
+  expect(all).not.toContain('-32001');
+});
+
+it('ends a stream that goes quiet with one error event for the request', async () => {
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 50 });
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    response.write('event: message\ndata: {"n":1}\n\n');
+  };
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { headers: { accept: 'text/event-stream' } });
+  const all = await textOf(response!.body!);
+
+  expect(all).toContain('"n":1');
+  expect(all).toContain('"id":1');
+  expect(all).toContain('did not answer');
+  // The headers came already, so the refusal is one last event.
+  expect(all.split('-32001')).toHaveLength(2);
+});
+
+it('leaves a GET stream open past the cap, which only a call is held to', async () => {
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 0, streamMaxMs: 200 });
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const beat = setInterval(() => { response.write('event: message\ndata: {"tick":1}\n\n'); }, 50);
+    response.on('close', () => { clearInterval(beat); });
+  };
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, { method: 'GET', headers: { accept: 'text/event-stream' } });
+  const reader = response!.body!.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  const until = Date.now() + 600;
+  // Three times the cap, and the stream still brings events and no refusal.
+  while (Date.now() < until) {
+    const part = await reader.read();
+    if (part.done) break;
+    text += decoder.decode(part.value);
+  }
+  await reader.cancel();
+  expect(text).toContain('"tick":1');
+  expect(text).not.toContain('stream maximum');
+});
+
+it('ends an event stream that never goes quiet at the cap', async () => {
+  servers = toolServers({ origin: () => 'http://127.0.0.1:4242', timeoutMs: 0, streamMaxMs: 300 });
+  answer = (_request, response) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const beat = setInterval(() => { response.write('event: message\ndata: {"tick":1}\n\n'); }, 50);
+    response.on('close', () => { clearInterval(beat); });
+  };
+  const endpoint = servers.openProxy({ url: at, tokenNow: () => 't' });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const from = Date.now();
+  const response = await asked(endpoint.url, endpoint.token, { headers: { accept: 'text/event-stream' } });
+  const all = await textOf(response!.body!);
+  const took = Date.now() - from;
+
+  expect(took).toBeGreaterThanOrEqual(250);
+  expect(took).toBeLessThan(2_000);
+  expect(all).toContain('ran past its 300 ms stream maximum');
+  expect(all).toContain('"id":1');
+});
+
+it('writes one request and one answer to the server\'s log, and no header', async () => {
+  const lines: McpTrafficLine[] = [];
+  const endpoint = servers.openProxy({
+    url: at,
+    tokenNow: () => 'upstream-secret',
+    headers: { authorization: 'Bearer configured-secret' },
+  }, (line) => { lines.push(line); });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  const response = await asked(endpoint.url, endpoint.token, {
+    headers: { 'mcp-session-id': 'header-secret' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'peek', arguments: { what: 'the turnstile' } },
+    }),
+  });
+  expect(response?.status).toBe(200);
+
+  // The request the agent made, and the one answer the upstream gave.
+  expect(lines.map((one) => one.level)).toEqual(['debug', 'trace']);
+  expect(lines[0]?.message).toContain('request tools/call');
+  expect(lines[0]?.message).toContain('the turnstile');
+  expect(lines[1]?.message).toBe('answer 200');
+
+  // A header may carry the token that reaches the upstream, so no line holds one.
+  for (const one of lines) {
+    expect(one.message).not.toContain('upstream-secret');
+    expect(one.message).not.toContain('configured-secret');
+    expect(one.message).not.toContain('header-secret');
+  }
+});
+
+it('writes an answer the upstream failed with as an error, with its status', async () => {
+  const lines: McpTrafficLine[] = [];
+  answer = (_request, response) => {
+    response.writeHead(500, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'upstream broke' } }));
+  };
+  const endpoint = servers.openProxy({ url: at }, (line) => { lines.push(line); });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  expect((await asked(endpoint.url, endpoint.token))?.status).toBe(500);
+  expect(lines.map((one) => one.level)).toEqual(['debug', 'error']);
+  expect(lines[1]?.message).toBe('answer 500');
+});
+
+it('writes an upstream that could not be reached as an error', async () => {
+  const lines: McpTrafficLine[] = [];
+  const closed = createServer();
+  await new Promise<void>((resolve) => { closed.listen(0, '127.0.0.1', resolve); });
+  const port = (closed.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => { closed.close(() => { resolve(); }); });
+
+  const endpoint = servers.openProxy({ url: `http://127.0.0.1:${port}/mcp` }, (line) => { lines.push(line); });
+  if (endpoint === undefined) throw new Error('no endpoint');
+
+  expect((await asked(endpoint.url, endpoint.token))?.status).toBe(502);
+  expect(lines.map((one) => one.level)).toEqual(['debug', 'error']);
+  expect(lines[1]?.message).toContain('could not be reached');
 });

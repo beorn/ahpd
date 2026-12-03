@@ -1,7 +1,7 @@
 ---
 title: An ACP agent reaches MCP through the host
 domain: acp
-status: planned
+status: active
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -72,11 +72,11 @@ The facts were checked at ahpd `db7da5e35` and beorn's fork `e26825d9d`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-held-request-is-matched-to-its-call](task-01-a-held-request-is-matched-to-its-call.md) | implemented | - |
-| [02 - the-mcp-server-pieces-live-in-the-sdk](task-02-the-mcp-server-pieces-live-in-the-sdk.md) | implemented | - |
-| [03 - the-tools-listener-has-a-pass-through](task-03-the-tools-listener-has-a-pass-through.md) | implemented | 02 |
-| [04 - an-acp-agent-uses-the-pass-through](task-04-an-acp-agent-uses-the-pass-through.md) | implemented | 03 |
-| [05 - a-refused-call-waits-on-its-sign-in](task-05-a-refused-call-waits-on-its-sign-in.md) | implemented | 01, 04 |
+| [01 - a-held-request-is-matched-to-its-call](task-01-a-held-request-is-matched-to-its-call.md) | done | - |
+| [02 - the-mcp-server-pieces-live-in-the-sdk](task-02-the-mcp-server-pieces-live-in-the-sdk.md) | done | - |
+| [03 - the-tools-listener-has-a-pass-through](task-03-the-tools-listener-has-a-pass-through.md) | done | 02 |
+| [04 - an-acp-agent-uses-the-pass-through](task-04-an-acp-agent-uses-the-pass-through.md) | done | 03 |
+| [05 - a-refused-call-waits-on-its-sign-in](task-05-a-refused-call-waits-on-its-sign-in.md) | done | 01, 04 |
 
 ## Risks and tradeoffs
 

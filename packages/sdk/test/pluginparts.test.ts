@@ -60,6 +60,29 @@ it('lists every kind of part, in the order a client reads them', () => {
   gone(dir);
 });
 
+it('lists a commands file as a prompt after the agents and the skills, and skips a dotfile', () => {
+  const dir = place({
+    '.claude-plugin/plugin.json': '{}',
+    'agents/zeta.md': '',
+    'skills/triage/SKILL.md': '',
+    'commands/review.md': '---\ndescription: Review the diff\n---\n',
+    'commands/.hidden.md': '',
+    'rules/style.mdc': '',
+    'hooks/hooks.json': HOOKS,
+  });
+
+  // A command is a prompt, named by its file without the suffix and described
+  // by its frontmatter, and a name starting with a dot is no command.
+  expect(partsOf(dir, uriOf(dir))).toEqual([
+    { type: 'agent', id: at(dir, 'agents/zeta.md'), uri: at(dir, 'agents/zeta.md'), name: 'zeta' },
+    { type: 'skill', id: at(dir, 'skills/triage/SKILL.md'), uri: at(dir, 'skills/triage/SKILL.md'), name: 'triage' },
+    { type: 'prompt', id: at(dir, 'commands/review.md'), uri: at(dir, 'commands/review.md'), name: 'review', description: 'Review the diff' },
+    { type: 'rule', id: at(dir, 'rules/style.mdc'), uri: at(dir, 'rules/style.mdc'), name: 'style' },
+    { type: 'hook', id: at(dir, 'hooks/hooks.json'), uri: at(dir, 'hooks/hooks.json'), name: 'hooks.json' },
+  ]);
+  gone(dir);
+});
+
 it('reads a rule\'s frontmatter onto its part, and keeps the body beside it', () => {
   const dir = place({
     '.claude-plugin/plugin.json': '{}',
@@ -220,6 +243,41 @@ it('names a part by a URI, escaping what a folder is really called', () => {
       id: `${uriOf(dir)}/skills/two%20words/SKILL.md`,
       uri: `${uriOf(dir)}/skills/two%20words/SKILL.md`,
       name: 'two words',
+    },
+  ]);
+  gone(dir);
+});
+
+it('gives an agent its first model, the whole list and the vscode block off its file', () => {
+  const dir = place({
+    '.claude-plugin/plugin.json': '{}',
+    'agents/reviewer.md': [
+      '---',
+      'name: reviewer',
+      'model: [a, b]',
+      'argument-hint: Describe the change',
+      'vscode:',
+      '  welcome-message: What should I review?',
+      '  assisted-approval-instructions: Allow reads only.',
+      '---',
+    ].join('\n'),
+  });
+
+  // The model is the protocol's own field, and the rest is VS Code's `_meta`,
+  // as its parser reads an agent file's frontmatter and its `vscode:` map.
+  expect(partsOf(dir, uriOf(dir))).toEqual([
+    {
+      type: 'agent',
+      id: at(dir, 'agents/reviewer.md'),
+      uri: at(dir, 'agents/reviewer.md'),
+      name: 'reviewer',
+      model: 'a',
+      _meta: {
+        'vscode.models': ['a', 'b'],
+        'vscode.argumentHint': 'Describe the change',
+        'vscode.welcomeMessage': 'What should I review?',
+        'vscode.assistedApprovalInstructions': 'Allow reads only.',
+      },
     },
   ]);
   gone(dir);

@@ -32,13 +32,13 @@ export const ALLOW_ALL_SESSION_OPTION_ID = 'allow-all-session';
 
 /**
  * The options a question offers where its backend offers none, in VS Code's
- * words: an approval kept for the session and the tool, first; one for this
- * call alone; and the refusal.
- * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/sessionPermissions.ts#L67-L76
+ * words: Allow Once, first; an approval kept for the session and the tool;
+ * and the refusal.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/sessionPermissions.ts#L74-L83
  */
 export const CONFIRMATION_OPTIONS: readonly Bag[] = [
-  { id: ALLOW_SESSION_OPTION_ID, label: 'Allow in this Session', kind: 'approve', group: 1 },
   ALLOW_ONCE_OPTION,
+  { id: ALLOW_SESSION_OPTION_ID, label: 'Allow in this Session', kind: 'approve', group: 1 },
   SKIP_OPTION,
 ];
 
@@ -284,6 +284,8 @@ const inside = (path: string, folder: string, ignoreCase: boolean): boolean => {
   const parent = spelled(normalize(folder));
   return at === parent || at.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 };
+
+export { asksFor } from '../access/resourcerules.js';
 
 /** The request's own name for a shell rule's language. */
 const shellOf = (approval: ToolApproval): 'bash' | 'powershell' => approval.request.shellLanguage ?? 'bash';
@@ -673,8 +675,8 @@ const scopedConfirmationOptions = (approval: ToolApproval): Bag[] | undefined =>
   else if (request.kind === 'url' && request.url !== undefined) {
     try {
       const url = new URL(request.url);
-      if (url.hostname !== '') {
-        const pattern = url.protocol === 'https:' ? url.hostname : `${url.protocol}//${url.hostname}`;
+      if (url.host !== '') {
+        const pattern = url.protocol === 'https:' ? url.host : `${url.protocol}//${url.host}`;
         offers.push({ session: `Allow Fetching ${pattern} in this Session`, always: `Always Allow Fetching ${pattern}`, rules: [webFetchRule(pattern)] });
       }
     }

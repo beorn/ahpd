@@ -4,7 +4,7 @@ import {
 import type { Agent as CofoldAgent, ModelAdapter, PermissionMode, Tool } from '@cofold/agents';
 import { resolveWithin } from '@cofold/tools';
 import { workspaceSlug } from '@cofold/store-file';
-import { createClientCalls, str } from '@ahpd/sdk';
+import { childEnvironment, createClientCalls, str } from '@ahpd/sdk';
 import type { Bag, BoundTool, ClientCallAnswer, Offered, Session } from '@ahpd/sdk';
 import { join } from 'node:path';
 import { DEFAULT_TOOLS, capabilitiesOf } from './capabilities.js';
@@ -394,7 +394,10 @@ export const createTurnAgent = (
         : options.tools ?? DEFAULT_TOOLS, {
         workspace: where,
         ...(memoryDir === undefined ? {} : { memoryDir }),
-        ...(start.env === undefined ? {} : { env: start.env }),
+        // The host's base, or the same allowlist read here where a host gave
+        // none, as pi's shell falls back: never the daemon's whole environment,
+        // and never no PATH at all.
+        env: { ...(start.childEnv ?? childEnvironment(process.env).env), ...start.env },
         ...(options.shell === undefined ? {} : { shell: options.shell }),
       }, taken),
       /*

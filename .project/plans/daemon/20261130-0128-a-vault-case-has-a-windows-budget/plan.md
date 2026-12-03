@@ -1,7 +1,7 @@
 ---
 title: A vault case has a Windows budget
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -40,7 +40,7 @@ The facts were checked at `7fe4ca211`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-start-has-40-s-on-windows](task-01-a-start-has-40-s-on-windows.md) | implemented | - |
+| [01 - a-start-has-40-s-on-windows](task-01-a-start-has-40-s-on-windows.md) | done | - |
 
 ## Risks and tradeoffs
 

@@ -1,17 +1,19 @@
 import { isDeepStrictEqual } from 'node:util';
 import { SESSION_META_WORKSPACELESS_KEY, idOf, Status } from '../sessions/catalog.js';
-import { localPath } from '../resources/fileuri.js';
+import { localPath, uriOf } from '../resources/fileuri.js';
 import { readMultiRoot } from '../sessions/remotesession.js';
 import { filesOf, needsAsyncRewrite, snapshot } from './attachments.js';
 import { chatUriFor, isRootChannel, RELAYED, ROOT, spaceOf, WORKER_ACTIONS } from './channels.js';
-import { HOSTS_OWN, HOSTS_TAKEN } from './common.js';
+import { AGENT_MERGE_SESSION_KEYS, HOSTS_OWN, HOSTS_TAKEN } from './common.js';
 import { ALLOW_ALL_SESSION_OPTION_ID, grantOf, withGrant } from './permissions.js';
 import { approvalSetting, filePersonRules, personOf } from '../access/personrules.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import { readAgentPermissionResponseMeta } from '../vscode/agentpermissionresponsemeta.js';
 import { filterChatConfigValues, validateChatConfigWrite } from './chatconfig.js';
 import { heldToGrants } from './gate.js';
+import { mustReach } from './reach.js';
 import { isNestedHub, pendingId } from '../queued-standing.js';
+import type { QueuedSource } from '../queued-standing.js';
 import type { ConfigSchema } from './chatconfig.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
@@ -19,6 +21,57 @@ import type { Session } from '../types/session.js';
 import type { ClientCallAnswer } from '../tools/clientcalls.js';
 import type { Origin } from './state.js';
 import type { ConnectionContext, HostContext } from './context.js';
+
+/**
+ * The `modifiedAt` of a session or chat just archived or restored: now, and
+ * never before `current`, as VS Code's host keeps it. An archive counts as an
+ * update, so a list ordered by it puts the newest archive first.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostStateManager.ts#L136-L143
+ */
+function archivedModifiedAt(current: string, now: Date): string {
+  const at = Date.parse(current);
+  return new Date(Number.isFinite(at) ? Math.max(now.getTime(), at) : now.getTime()).toISOString();
+}
+
+/**
+ * The latest time a session is known by: its live or listed row's, and the
+ * time its last archive or restore moved it to.
+ */
+function sessionModifiedTime(ctx: HostContext, uri: string): string {
+  const id = idOf(uri);
+  const held = ctx.sessions.get(uri);
+  return latestTime([
+    held?.modifiedAt,
+    ...(held === undefined ? [] : [...held.chats.values()].map((chat) => chat.modifiedAt())),
+    ctx.moves.get(uri),
+    ctx.kept.archivedAt?.(id),
+  ]);
+}
+
+/** The latest time a chat is known by, its own last archive or restore included. */
+function chatModifiedTime(ctx: HostContext, session: string, chat: string): string {
+  const id = idOf(session);
+  return latestTime([
+    ctx.stateOf(chat) === undefined ? undefined : String(ctx.stateOf(chat)?.modifiedAt ?? ''),
+    ctx.sessions.get(session)?.chats.get(chat)?.modifiedAt(),
+    ctx.kept.archivedAt?.(id, chat),
+  ]);
+}
+
+/** The latest of some ISO times, as an ISO time, or the empty string where none parses. */
+function latestTime(times: (string | undefined)[]): string {
+  let latest = -Infinity;
+  let answer = '';
+  for (const time of times) {
+    if (time === undefined) continue;
+    const at = Date.parse(time);
+    if (Number.isFinite(at) && at > latest) {
+      latest = at;
+      answer = time;
+    }
+  }
+  return answer;
+}
 
 /**
  * Set or clear one of a session's own two bits, and say so.
@@ -70,6 +123,18 @@ export function sessionFlag(
   }
   ctx.kept.setFlags(idOf(uri), after);
   ctx.keepName(idOf(uri));
+  /*
+   * An archive or a restore counts as an update of the session, so its row
+   * moves to now - and never back, where the time it had is still ahead, as
+   * VS Code's host keeps it. Kept in the store beside the bit, because a
+   * session that sleeps for its archive or is listed by a host started after
+   * a restart has to answer it too.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostStateManager.ts#L136-L143
+   */
+  if (bit === Status.IsArchived) {
+    const now = ctx.options.now?.() ?? new Date();
+    ctx.kept.setArchivedAt?.(idOf(uri), undefined, archivedModifiedAt(sessionModifiedTime(ctx, uri), now));
+  }
   // Every client watching, and the catalogue: a flag one client sets is a flag
   // the others have to see, which is what having a host for this buys over
   // each client keeping its own.
@@ -145,6 +210,18 @@ export function chatFlag(
   const before = chatBits(ctx, session, chat);
   const after = on ? before | bit : before & ~bit;
   if (after === before) return false;
+  /*
+   * An archive or a restore counts as an update of the chat, as it does of a
+   * session: the chat's row moves to now, and never back where its time is
+   * still ahead. Kept beside the bit, because no chat action carries the new
+   * time and the catalogue reads it from here.
+   */
+  let modifiedAt: string | undefined;
+  if (bit === Status.IsArchived) {
+    const now = ctx.options.now?.() ?? new Date();
+    modifiedAt = archivedModifiedAt(chatModifiedTime(ctx, session, chat), now);
+    ctx.kept.setArchivedAt?.(idOf(session), chat, modifiedAt);
+  }
   ctx.kept.setChatFlags(idOf(session), chat, after);
   ctx.dispatch(chat, action ?? (bit === Status.IsRead
     ? { type: 'chat/isReadChanged', isRead: on }
@@ -152,11 +229,15 @@ export function chatFlag(
   /*
    * A running chat's row follows its state as every action on it moves it. A
    * chat of a session nothing is running has no backend to follow, so its row
-   * is said here: idle, with its bits, or what its held state says.
+   * is said here: idle, with its bits, or what its held state says. An archive
+   * says its new time either way, since the state's own time did not move.
    */
   if (ctx.sessionHolding(chat) === undefined) {
     const status = Number(ctx.stateOf(chat)?.status ?? (Status.Idle | after));
-    ctx.dispatch(session, { type: 'session/chatUpdated', chat, changes: { status } });
+    ctx.dispatch(session, { type: 'session/chatUpdated', chat, changes: { status, ...(modifiedAt === undefined ? {} : { modifiedAt }) } });
+    ctx.markSummaryDirty(session);
+  } else if (modifiedAt !== undefined) {
+    ctx.dispatch(session, { type: 'session/chatUpdated', chat, changes: { modifiedAt } });
     ctx.markSummaryDirty(session);
   }
   return true;
@@ -261,6 +342,7 @@ export const settledMessage = async (
     id: idOf(uri),
     store: ctx.kept,
     connection,
+    reach: mustReach(ctx.options, connection, ctx.log),
     ...(ctx.options.attachmentFetchLimitBytes === undefined ? {} : { limit: ctx.options.attachmentFetchLimitBytes }),
     onProblem: (line) => { ctx.log.warn(`${uri}: ${line}`); },
   });
@@ -291,7 +373,7 @@ export function chatAction(
   const {
     admitted, beginOrRun, beginTurn, beside, byChat, charge, charged, getProviderForChat, chatConfig,
     contributedDefaults, decided,
-    described, dispatch, fire, kept, known, leadOf, lifeOf, lives, log, messageAttachments,
+    described, dispatch, fire, forgetWorkingDirectories, kept, known, leadOf, lifeOf, lives, log, messageAttachments,
     messageFrom, modelIn, names, ownerFor, owners, restoreSession, pluginsMoved, principalFor, propertyOf, putIn, renameChat,
     renameSession, restart, relaunchChat, restarting, rootConfig, served, sessionFor, sessionMachines, sessions, spawn, starting,
     statusOf, subagents, markSummaryDirty, value, unavailableProvider, wake, hold,
@@ -559,10 +641,18 @@ export function chatAction(
   if (relaying?.relay !== undefined) {
     const kind = byChat.has(channel) ? 'chat' : 'session';
     if (type !== 'chat/turnStarted') {
-      const source = pendingId(action) === undefined || isNestedHub(connection) ? undefined
+      /*
+       * Who a relayed pending message came from, kept by the hub so its node
+       * can ask whether they still stand. The hub itself (`host`) is work that
+       * stands as long as it does; a person is kept as they are now. A message
+       * from another hub's nested client has no source here, because the person
+       * is on the far side of a hop this host cannot read.
+       */
+      const queuedSource: QueuedSource | undefined = pendingId(action) === undefined || isNestedHub(connection)
+        ? undefined
         : connection.root === true ? 'host'
           : connection.principal ?? (heldToGrants(connection, ctx.options.users !== undefined) ? undefined : 'host');
-      relaying.relay(kind, action, origin, source);
+      relaying.relay(kind, action, origin, queuedSource);
       return;
     }
     if ((kept.flags(idOf(relaying.uri)) & Status.IsArchived) !== 0) {
@@ -1200,15 +1290,18 @@ export function chatAction(
       break;
     }
     /*
-     * A folder a window adds to the session's set or takes from it, on VS
-     * Code's conditions and in its words: an editor window, on the session's
-     * channel, a session that is ready, was made from a multi-root workspace,
-     * is neither workspace-less nor isolated in a worktree and has its default
-     * chat alone, on a backend that works in more than one folder; the first
-     * folder
-     * stays, and so does a folder a chat is scoped to. The set and the removal
-     * are the protocol's reducers', and an action that changes nothing goes to
-     * every client of the session.
+     * A folder a client adds to the session's set or takes from it.
+     *
+     * An editor window is taken on VS Code's conditions and in its words: on
+     * the session's channel, a session that is ready, was made from a
+     * multi-root workspace, is neither workspace-less nor isolated in a
+     * worktree and has its default chat alone. Every other client gets the
+     * Agents window's rule: any session with a workspace, which a
+     * workspace-less one is not, whatever its chats and its isolation. A
+     * worktree's primary folder stays pinned for every client, on a backend
+     * that works in more than one folder, as does a folder a chat is scoped to.
+     * The set and the removal are the protocol's reducers', and an action that
+     * changes nothing goes to every client of the session.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13634-L13650
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L12669-L12703
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/state/sessionWorkingDirectories.ts#L67-L89
@@ -1226,10 +1319,7 @@ export function chatAction(
         no(`${channel} is not a session this host is running`);
         break;
       }
-      if (ctx.clientNames.get(connection.clientId) !== 'vscode-editor-window') {
-        no('Session working-directory actions require an Editor Window client.');
-        break;
-      }
+      const editorWindow = ctx.clientNames.get(connection.clientId) === 'vscode-editor-window';
       const uri = session.uri;
       if (channel !== uri) {
         no('Session working-directory actions require a session channel.');
@@ -1245,8 +1335,9 @@ export function chatAction(
       const chats = (Array.isArray(state.chats) ? state.chats : []) as Bag[];
       const values = (typeof state.config === 'object' && state.config !== null ? (state.config as Bag).values : undefined) as Bag | undefined;
       const meta = (typeof state._meta === 'object' && state._meta !== null ? state._meta : {}) as Bag;
-      if (readMultiRoot(state) === undefined || meta[SESSION_META_WORKSPACELESS_KEY] === true || values?.isolation === 'worktree'
-        || chats.length !== 1 || state.defaultChat !== chats[0]?.resource) {
+      if (meta[SESSION_META_WORKSPACELESS_KEY] === true
+        || (editorWindow && (readMultiRoot(state) === undefined || values?.isolation === 'worktree'
+          || chats.length !== 1 || state.defaultChat !== chats[0]?.resource))) {
         no(`Session does not support dynamic working-directory changes: ${uri}`);
         break;
       }
@@ -1304,6 +1395,109 @@ export function chatAction(
           no(error instanceof Error ? error.message : String(error));
         }
       })();
+      break;
+    }
+    /*
+     * A folder a client adds to one chat's set or takes from it.
+     *
+     * The chat's set is the subset of its session's folders the chat's agent
+     * has tool access to: an addition has to be a folder the session has, a
+     * chat never loses its primary folder - the one its agent runs in - and it
+     * keeps at least one. A chat that inherits the session's set takes the
+     * whole of it as its own before the change applies, which is what pins it:
+     * from then on it is a subset of its own and does not follow the session.
+     * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/state.ts#L88-L105
+     *
+     * The set and the removal are the protocol's reducers'. The chat's record
+     * keeps the new set, `session/chatUpdated` says it on the session, and the
+     * backend is started again in it, resumed, at the chat's next turn
+     * boundary, as the session's folder change is.
+     */
+    case 'chat/workingDirectorySet':
+    case 'chat/workingDirectoryRemoved': {
+      if (spaceOf(channel) !== 'chat') {
+        no('Chat working-directory actions require a chat channel.');
+        break;
+      }
+      const owner = sessions.get(sessionFor(channel));
+      if (owner === undefined) {
+        no(`${channel} is not a chat this host is running`);
+        break;
+      }
+      /*
+       * A chat `moveChatWorkspace` is giving a workspace to is between
+       * folders, and the move is what sets its list: a change here would be
+       * overwritten by the move's own.
+       */
+      if (ctx.chatWorkspaceMoves.has(channel)) {
+        no('The chat is being given a workspace.');
+        break;
+      }
+      const uri = session.uri;
+      const state = ctx.stateOf(uri);
+      const folders = (Array.isArray(state?.workingDirectories) ? state.workingDirectories : [])
+        .filter((entry): entry is string => typeof entry === 'string')
+        .map(localPath);
+      if (state === undefined || state.lifecycle !== 'ready' || folders.length === 0) {
+        no(`Session is not ready for working-directory changes: ${uri}`);
+        break;
+      }
+      const provider = getProviderForChat(owner, channel);
+      if (provider.multipleDirectories !== true) {
+        no(`Provider does not support dynamic working-directory changes: ${provider.provider}`);
+        break;
+      }
+      const named = String(action.directory ?? '');
+      if (!URL.canParse(named) || new URL(named).protocol !== 'file:') {
+        no(`Working directory must be a file URI: ${named}`);
+        break;
+      }
+      const one = localPath(named);
+      const chatState = ctx.stateOf(channel);
+      const own = (Array.isArray(chatState?.workingDirectories) ? chatState.workingDirectories : [])
+        .filter((entry): entry is string => typeof entry === 'string')
+        .map(localPath);
+      // Inherited where the chat's state names no set of its own.
+      const was = own.length > 0 ? own : folders;
+      // In VS Code's words, which name the chat
+      // (https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L13590-L13603).
+      if (type === 'chat/workingDirectorySet' && !folders.includes(one)) {
+        no(`Cannot add ${named} to chat ${channel}: it is not a folder of the session.`);
+        break;
+      }
+      // The first folder is the one the chat's agent runs in, so it stays; a
+      // chat's only folder is its first, which is why no other check is needed.
+      if (type === 'chat/workingDirectoryRemoved' && was.indexOf(one) === 0) {
+        no(`Cannot remove the primary folder of chat ${channel}.`);
+        break;
+      }
+      const next = type === 'chat/workingDirectorySet'
+        ? (was.includes(one) ? was : [...was, one])
+        : was.filter((other) => other !== one);
+      if (isDeepStrictEqual(next, was)) {
+        dispatch(channel, action, origin);
+        break;
+      }
+      /*
+       * Pinned before the action is reduced: a chat whose state named no set
+       * would have its first folder made the whole of one, and the action that
+       * followed would drop the folders it inherits.
+       */
+      if (chatState !== undefined && !Array.isArray(chatState.workingDirectories)) {
+        chatState.workingDirectories = was.map(uriOf);
+      }
+      ctx.setChatWorkingDirectories(uri, channel, next);
+      beside.set(channel, next.slice(1));
+      dispatch(channel, action, origin);
+      dispatch(uri, {
+        type: 'session/chatUpdated',
+        chat: channel,
+        changes: { workingDirectories: next.map(uriOf) },
+      });
+      ctx.chatRelaunches.set(channel, {
+        credentials: conn.tokensFor(provider.provider),
+        directory: next[0],
+      });
       break;
     }
     /*
@@ -1431,6 +1625,14 @@ export function chatAction(
         for (const [key, value] of Object.entries(config)) {
           if (value === made.source) config[key] = made.machine;
         }
+      }
+      /*
+       * A window writes only the folders it changed, so what it sent is laid
+       * over the folders the session holds, entry by entry, under the keys
+       * this host derives from each folder it names.
+       */
+      if (Object.hasOwn(config, 'agentMerge.folders')) {
+        config['agentMerge.folders'] = ctx.agentMerge.mergeClientFolders(session.uri, config['agentMerge.folders']);
       }
       /*
        * What each key held before this action, read before anything
@@ -1589,7 +1791,7 @@ export function chatAction(
        */
       const asked = Object.entries(config)
         .filter(([key]) => {
-          if (HOSTS_OWN.includes(key) || Object.hasOwn(HOSTS_TAKEN, key)) return false;
+          if (HOSTS_OWN.includes(key) || Object.hasOwn(HOSTS_TAKEN, key) || AGENT_MERGE_SESSION_KEYS.includes(key)) return false;
           const property = propertyOf(owning?.agent, key);
           return property === undefined || property.sessionMutable === true;
         });
@@ -1640,6 +1842,8 @@ export function chatAction(
          * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentConfigurationService.ts#L479-L503
          */
         ctx.sandbox.configChanged(uri, taken, origin);
+        // Agent Merge's folders moved: a folder turned on starts its watch, one turned off stops it.
+        if (AGENT_MERGE_SESSION_KEYS.some((key) => Object.hasOwn(taken, key))) ctx.agentMerge.sync(uri);
       };
       /*
        * The keys the schema does not declare, which are the backend's to
@@ -2303,6 +2507,7 @@ export function chatAction(
         typeof action.selectedOptionId === 'string' ? action.selectedOptionId : undefined,
         source === 'host_policy' ? undefined : source,
       );
+      ctx.pendingCheck.drop(toolCallId);
       /*
        * An approval that picked a grant keeps it, as VS Code's host keeps one:
        * a scoped grant's rules, or for "Allow in this Session" the tool's
@@ -2328,6 +2533,7 @@ export function chatAction(
         decided.set(session.uri, { ...decided.get(session.uri), autoApprove: 'autoApprove' });
         dispatch(session.uri, { type: 'session/configChanged', config: { autoApprove: 'autoApprove' } });
         for (const chat of owning.chats.values()) void Promise.resolve(chat.setConfig?.('autoApprove', 'autoApprove'));
+        ctx.pendingCheck.run();
         break;
       }
       const grant = call === undefined || call.status !== 'running' ? undefined
@@ -2340,6 +2546,7 @@ export function chatAction(
         const folder = ctx.options.personPermissionsDir;
         if (ctx.options.users === undefined || folder === undefined || person === undefined) break;
         filePersonRules(folder).grant(person, grant.rules);
+        ctx.pendingCheck.run();
         break;
       }
       /*
@@ -2358,6 +2565,7 @@ export function chatAction(
         // a change of its own makes.
         // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentConfigurationService.ts#L1275-L1282
         ctx.persistRootConfig();
+        ctx.pendingCheck.run();
         break;
       }
       const permissions = withGrant(owning.config.permissions, grant.rules);
@@ -2367,6 +2575,7 @@ export function chatAction(
       decided.set(session.uri, { ...decided.get(session.uri), permissions });
       dispatch(session.uri, { type: 'session/configChanged', config: { permissions } });
       for (const chat of owning.chats.values()) void Promise.resolve(chat.setConfig?.('permissions', permissions));
+      ctx.pendingCheck.run();
       break;
     }
     case 'chat/inputCompleted': {
@@ -2477,6 +2686,9 @@ export function chatAction(
      */
     case 'chat/truncated': {
       const turnId = typeof action.turnId === 'string' ? action.turnId : undefined;
+      // A truncation may have taken the folder list from the agent's history,
+      // so the next turn says it again.
+      forgetWorkingDirectories(session.chatUri);
       // The backend's turns with this host's local turns in their places, as
       // the reference reads a chat's turns, a local one among them.
       const all = ctx.liveTurnsOf(session.uri, session.chatUri, session.allTurns() as Bag[]);

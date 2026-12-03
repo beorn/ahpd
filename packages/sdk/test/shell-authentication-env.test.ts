@@ -131,6 +131,8 @@ const host = async (over: { enables?: boolean; computer?: boolean } = {}): Promi
     parentOf: async () => ({ pid: 1, name: 'sudo' }),
   });
   ctx.shellAuth = auth;
+  // Client forwarding is off here, so it adds no variables.
+  ctx.forwarding = { envFor: () => ({}) } as unknown as typeof ctx.forwarding;
   await auth.update();
   ctx.shells = createShells(ctx);
   opened.push({ auth, folder });
@@ -228,6 +230,20 @@ describe('the helper\'s variables in a session\'s shells', () => {
     const env = made.pty.started.at(-1)?.env ?? {};
     expect(env[SHELL_AUTH_SOCKET]).toBeUndefined();
     expect(env[SHELL_AUTH_TOKEN]).toBeUndefined();
+  });
+
+  it('sets its own askpass when the child\'s base has none, whatever the process holds', async () => {
+    const made = await host();
+    const had = process.env.GIT_ASKPASS;
+    process.env.GIT_ASKPASS = '/home/example/my-git-askpass';
+    try {
+      expect(made.auth.envFor(CHAT, {}).GIT_ASKPASS).toBe(join(made.folder, WRAPPER));
+      expect(made.auth.envFor(CHAT, { GIT_ASKPASS: '/mine' }).GIT_ASKPASS).toBeUndefined();
+    }
+    finally {
+      if (had === undefined) delete process.env.GIT_ASKPASS;
+      else process.env.GIT_ASKPASS = had;
+    }
   });
 
   it('keeps a helper the process\'s own environment already names', async () => {

@@ -84,21 +84,21 @@ operation called `read` or `write`, and the two words in that position mean the
 group every time - decision
 A grant names a subject and one of its operations, and read and write are groups of those operations.
 
-Every operation is in one of the two groups, with one exception: `plugin:install` is in neither. Installing, removing or writing a plugin runs code with the daemon's permissions, so a role must name that grant rather than receive it with `plugin:write`; only a grant naming `plugin:install`, `plugin:*` or `*:*` holds it.
+Every operation is in one of the two groups, with a few exceptions the table names as in neither: `plugin:install`, `client:drop` and `session:others`. Installing, removing or writing a plugin runs code with the daemon's permissions, so a role must name that grant rather than receive it with `plugin:write`; only a grant naming `plugin:install`, `plugin:*` or `*:*` holds it.
 
 The host advertises every subject a grant may name in `_meta['ahpd.grants']` on
 the handshake and on the root state, so a client reads the operations from the
-wire rather than from this page. That map holds the nineteen the host decides and,
+wire rather than from this page. That map holds the twenty the host decides and,
 beside them, every scheme this host serves - `user`, `team`, `project`, `role`,
 `policy`, `usage` and any plugin's - each under its own name, with the
 operations its provider implements and the groups those fall into. A client
 drawing a role editor reads that one key and has every subject there is.
 
-The subjects the host decides are these nineteen:
+The subjects the host decides are these twenty:
 
 | Subject | Read group | Write group | What they cover |
 | --- | --- | --- | --- |
-| `session` | `list`, `state` | `create`, `dispose`, `rename`, `configure`, `folders`, `attach`, `mark`, `review`, `changes`, `worktree`, `artifacts`, `trust` | Agent sessions: seeing them, starting them and changing them. `session:trust` lets a plugin ask for a folder that is not its own to be trusted |
+| `session` | `list`, `state` | `create`, `dispose`, `rename`, `configure`, `folders`, `attach`, `mark`, `review`, `changes`, `worktree`, `artifacts`, `trust` | Agent sessions: seeing them, starting them and changing them. `session:others` reads, changes or ends a session somebody else owns and is in neither group, so `session:read` and `session:write` do not hold it; `session:trust` lets a plugin ask for a folder that is not its own to be trusted |
 | `chat` | `turns` | `create`, `fork`, `dispose`, `move`, `send`, `cancel`, `answer`, `tool`, `draft`, `folders`, `mark`, `truncate` | The conversations inside a session. A `session:` grant covers them too |
 | `terminal` | `output` | `create`, `dispose`, `input`, `resize`, `claim`, `rename`, `clear` | Shells on this machine |
 | `automation` | `list` | `create`, `update`, `remove`, `run`, `cancel` | Agent runs that start on a schedule or a trigger |
@@ -112,6 +112,7 @@ The subjects the host decides are these nineteen:
 | `agent` | `list`, `all` | `put`, `remove`, `host` | The engines plugins register, and the agents made from records of them. `list` reads the caller's own agents, their teams' and the host's; `all` reads every agent and lets a remove take any of them, whoever owns it; `host` lets a put or a remove change an agent owned by `host` |
 | `diagnostics` | `logs`, `network`, `fetch` | - | Logs and network details for troubleshooting |
 | `container` | - | `connect`, `disconnect`, `relay`, `stop`, `remove` | Connecting to dev containers, and stopping or removing one |
+| `tcp` | - | `connect` | Outbound TCP connections from this host's network. `tcp:connect` is what `createTcpConnection` asks; it opens a socket to any host and port this machine can reach, so it reaches anything on the host's network, a cloud metadata service included, and nothing narrows the destination |
 | `node` | `list` | `add`, `remove` | The hosts that joined this one. `node:read` lists them; `node:write` adds a node and mints its token, which is shown once, and takes one away, which refuses its token and drops its connection |
 | `gateway` | `models` | `call` | The model gateway under `/v1` ([GATEWAY.md](../server/GATEWAY.md)). `gateway:call` calls a model, which spends this host's provider keys; `gateway:models` lists the model names |
 | `mcp` | - | `call` | Running the host's tools from a person's MCP client at `/mcp` ([MCP.md](../server/MCP.md)). `mcp:call` is what the door asks; each tool checks its own grants again |
@@ -180,21 +181,37 @@ refusal tells you what to add - the `-32009` message is
 try it once and read the answer.
 
 Define your own in the same file; a file role overrides a built-in of the same
-name. A role of operations sits beside one of groups, and the two mix:
+name. A role of operations sits beside one of groups, and the two mix. A role is
+a record of `id`, `grants`, and, when it bounds or asks, `folders` and `ask`; a
+team, a project and a person take the same two lists, so every record has one
+shape:
 
 ```json
 {
-  "roles": {
-    "viewer": ["*:read"],
-    "editor": ["file:read", "file:put", "session:write"],
-    "senders": ["session:read", "chat:send", "file:get"]
-  },
+  "roles": [
+    { "id": "viewer", "grants": ["*:read"] },
+    { "id": "editor", "grants": ["file:read", "file:put", "session:write"], "folders": ["/srv/app"], "ask": ["folder:/srv/app"] },
+    { "id": "senders", "grants": ["session:read", "chat:send", "file:get"] }
+  ],
+  "teams": [{ "id": "backend", "ask": ["folder:/srv/backend"] }],
+  "projects": [{ "id": "ahpd", "ask": ["folder:/srv/ahpd"] }],
   "users": [
-    { "id": "ana", "roles": ["admin"], "token": "sha256:…" },
+    { "id": "ana", "roles": ["admin"], "token": "sha256:…", "ask": ["folder:/srv/ana"] },
     { "id": "sam", "roles": ["viewer"], "token": "sha256:…" }
   ]
 }
 ```
+
+An older file writes `roles` as a map of grants, the shape this page used to
+show. The directory reads both forms, and the next command that writes the file
+turns the map into a list.
+
+The `ask` list holds rules of one shape: `folder:<path>` for a folder and
+everything under it, and `file:<path>` for one file, each with an absolute path.
+A rule of another shape is reported once and dropped. A person's rules are the
+union of their roles', their teams', their projects' and their own record's,
+read on every question; a `Principal` answers them as `askRules`. What a rule
+does is [server/USERS.md](../server/USERS.md#ask-rules-on-a-folder-or-a-file).
 
 A role name that is neither built in nor defined in the file is refused when the
 person is added, so a typo is a refusal rather than a person who may do nothing.
@@ -297,6 +314,10 @@ normal (guest) session:read automation:read sign-in http://127.0.0.1:9310
 sam (member) file:read file:write session:read session:write terminal:read terminal:write gateway:read gateway:write trusted
 ```
 
+## Whose session it is
+
+The SDK decides who owns a session with `ownsSession(owner, principal)`, exported from the sdk and called by the bot plugin's `mayRead` for its owner half: own is the session's `user:<id>`, a `team:` or `project:` the principal belongs to, or any `root:` session. A command or an action on a session the caller does not own is refused with `-32009` and `@gate/session-others This session is owned by another person; reading, changing or ending it needs session:others`, naming the owner's kind and never the owner. What the grant allows, and what the listing hides, are [server/USERS.md](../server/USERS.md#whose-session-it-is).
+
 ## People as resources
 
 What a scheme is, and which operation of it each resource method asks for, is [RESOURCES.md](RESOURCES.md). This is what these four schemes carry.
@@ -308,10 +329,10 @@ computers.
 
 | Scheme | A record is | A body carries |
 | --- | --- | --- |
-| `user://<id>` | One person's record | `roles`, `issuer`, `rolesFrom`, `memberships`, `primary` |
-| `team://<id>` | A team and its title | `title` |
-| `project://<id>` | A project and its title | `title` |
-| `role://<id>` | A role's grants, which are the whole of it | `grants` |
+| `user://<id>` | One person's record | `roles`, `issuer`, `rolesFrom`, `memberships`, `primary`, `folders`, `ask` |
+| `team://<id>` | A team and its title | `title`, `folders`, `ask` |
+| `project://<id>` | A project and its title | `title`, `folders`, `ask` |
+| `role://<id>` | A role's grants, beside its folders and ask rules | `grants`, `folders`, `ask` |
 
 The root lists what the file holds, a read answers the record as JSON, and a
 write to `<scheme>://<id>` makes it or edits it; `write` covers the removal as

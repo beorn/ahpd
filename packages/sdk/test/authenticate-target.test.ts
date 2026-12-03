@@ -45,7 +45,7 @@ vi.mock('../../agent-claude/src/mcp.js', () => ({
 const backend = vi.hoisted(() => ({
   withoutExpiry: false,
   expirySaysFalse: false,
-  expired: undefined as (() => Promise<boolean>) | undefined,
+  expired: undefined as ((resource: string, server: string) => Promise<boolean>) | undefined,
 }));
 vi.mock('../../agent-claude/src/session/servers.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../../agent-claude/src/session/servers.js')>();
@@ -268,6 +268,44 @@ const stateOf = async (client: Awaited<ReturnType<typeof twoSessions>>['client']
   }).snapshot.state;
   return snapshot.customizations.find((one) => one.id === serverId(name))?.state;
 };
+
+it('tells the backend of a targeted revoke, and sends its client no auth/required', async () => {
+  const expired = vi.fn<NonNullable<typeof backend.expired>>().mockResolvedValue(true);
+  backend.expired = expired;
+  const { client, wire } = await twoSessions();
+  await client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: DESK, token: 'tickets-token', target: at(TWO, serverId('tickets')) },
+  });
+  await settle(8);
+  await expect(client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: DESK, token: '', target: at(TWO, serverId('tickets')) },
+  })).resolves.toEqual({});
+  await settle(8);
+  // The target's own server, in the session the target names.
+  expect(expired.mock.calls).toEqual([[DESK, serverId('tickets')]]);
+  // The client that revoked already knows, so nothing is told.
+  expect(expiredNotes(wire)).toEqual([]);
+});
+
+it('tells no backend of an untargeted revoke, and sends no auth/required', async () => {
+  const expired = vi.fn<NonNullable<typeof backend.expired>>().mockResolvedValue(true);
+  backend.expired = expired;
+  const { client, wire } = await twoSessions();
+  await client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: DESK, token: 'both' },
+  });
+  await settle(8);
+  await expect(client.handle({
+    method: 'authenticate',
+    params: { channel: ROOT, resource: DESK, token: '' },
+  })).resolves.toEqual({});
+  await settle(8);
+  expect(expired).not.toHaveBeenCalled();
+  expect(expiredNotes(wire)).toEqual([]);
+});
 
 /*
  * A targeted token running out is the server's own state, as the spec has it:

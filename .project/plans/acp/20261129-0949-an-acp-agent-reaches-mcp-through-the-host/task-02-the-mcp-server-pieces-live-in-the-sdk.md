@@ -1,6 +1,6 @@
 ---
 title: The MCP server pieces live in the sdk
-status: implemented
+status: done
 depends: []
 layer: "sdk, agent-claude"
 refs:

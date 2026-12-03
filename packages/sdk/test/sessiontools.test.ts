@@ -1,5 +1,5 @@
 import { loggerOf } from '../src/log.js';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { localPath, uriOf } from '../src/resources/fileuri.js';
 import { Status, idOf } from '../src/sessions/catalog.js';
 import { ROOT, createHost } from '../src/host.js';
 import { fileSessions } from '../src/sessions/sessions.js';
+import { chatScratchRoot } from '../src/host/chatworkspace.js';
 import { hostTools } from '../src/tools/index.js';
 import {
   filterSessions, openLink, serializeContext, serializeSession, sessionMeant, sessionTools, statusWords,
@@ -91,6 +92,23 @@ describe('the names a tool has for a session', () => {
     // A link finds its session by the id it carries, whatever agent it names.
     expect(sessionMeant('agent-host-session://codex/s1', rows)?.session.resource).toBe('ahp-session:/s1');
     expect(sessionMeant('ahp-session:/nobody', rows)).toBeUndefined();
+  });
+});
+
+describe('the session tools a backend is offered', () => {
+  /*
+   * Every one is deferred, as VS Code's are: a backend with tool search loads
+   * it on demand rather than carrying the whole list on every turn.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L293-L371
+   */
+  it('are all deferred, so a backend with tool search loads them on demand', () => {
+    const tools = sessionTools();
+    expect(tools.map((one) => one.definition.name)).toEqual([
+      'list_sessions', 'list_agents', 'list_models', 'get_current_session', 'set_workspace', 'isolate_session',
+      'create_session', 'create_chat', 'rename_chat', 'archive_chat', 'send_message', 'get_session_context',
+      'delete_session', 'move_session',
+    ]);
+    for (const tool of tools) expect(tool.deferLoading, tool.definition.name).toBe(true);
   });
 });
 
@@ -263,7 +281,9 @@ describe('the filters list_sessions takes', () => {
   ): Promise<{ sessions: { session: string }[]; truncated?: boolean }> => {
     const list = sessionTools().find((one) => one.definition.name === 'list_sessions');
     if (list?.run === undefined) throw new Error('no list_sessions');
-    const at = { sessions: async () => over } as unknown as ToolCall;
+    // A caller that may open every row: these cases test the filters and the
+    // limit, not the owner cut.
+    const at = { sessions: async () => over, mayOpen: () => true } as unknown as ToolCall;
     return JSON.parse(await list.run(args, at) as string);
   };
 
@@ -500,14 +520,19 @@ describe('the set itself', () => {
   });
 
   /*
-   * VS Code's `isolate_session`: no input at all, deferred, for the session's
-   * own chats alone, and offered only where the agent keeps a folder per chat.
-   * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts
+   * VS Code's `isolate_session`: a required `folders` list, deferred, for the
+   * session's own chats alone, and offered only where the agent keeps a
+   * folder per chat.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts
    */
   it('offers isolate_session only to an agent that keeps a folder per chat', () => {
     const isolate = sessionTools().find((one) => one.definition.name === 'isolate_session');
-    expect(isolate?.definition.inputSchema).toEqual({ type: 'object', properties: {} });
-    expect(isolate?.definition.description).toContain('Requires a chat working in one local Git folder.');
+    expect(isolate?.definition.inputSchema).toMatchObject({
+      type: 'object',
+      properties: { folders: { type: 'array', items: { type: 'string' }, minItems: 1 } },
+      required: ['folders'],
+    });
+    expect(isolate?.definition.description).toContain('Pass only the folders you are about to change');
     expect(isolate?.deferLoading).toBe(true);
     expect(isolate?.topLevelChatOnly).toBe(true);
     expect(isolate?.isEnabledForSession?.({ titleStrategy: 'deferred', multipleDirectories: true })).toBe(true);
@@ -515,11 +540,22 @@ describe('the set itself', () => {
     expect(isolate?.isEnabledForSession?.({ titleStrategy: 'deferred' })).toBe(false);
   });
 
-  /*
-   * The refusals, in VS Code's words where it has them: no turn, an argument,
-   * a chat this host does not hold - a worker chat - and a folder it cannot
-   * cut a tree from.
-   */
+  it('asks for isolate_session in VS Code\'s words, with no raw input', () => {
+    const isolate = sessionTools().find((one) => one.definition.name === 'isolate_session');
+    const one = '/tmp/ahpd-isolate/one';
+    const two = '/tmp/ahpd-isolate/two';
+    const shown = isolate?.display?.({ folders: [one] });
+    expect(shown).toMatchObject({
+      displayName: 'Move to a New Worktree',
+      confirmationTitle: 'Move to a New Worktree?',
+      hideConfirmationInput: true,
+    });
+    expect(shown?.confirmationMessage).toContain(one);
+    const both = isolate?.display?.({ folders: [one, two] });
+    expect(both?.confirmationTitle).toBe('Move Folders to New Worktrees?');
+    expect(both?.confirmationMessage).toContain(`${one}, ${two}`);
+  });
+
   it('lets a subagent send_message to the chat it runs under, and refuses the chat a call is made in', async () => {
     const send = sessionTools().find((one) => one.definition.name === 'send_message');
     if (send?.run === undefined) throw new Error('no send_message');
@@ -541,33 +577,52 @@ describe('the set itself', () => {
     expect(sent).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses isolate_session with no turn, with an argument, or from a chat it cannot move', async () => {
+  /*
+   * The refusals, in VS Code's words where it has them: no turn, no `folders`
+   * or a malformed list, a path the chat has not, and a path already in a
+   * worktree. Each names the folders the chat can pass.
+   */
+  it('refuses isolate_session with no turn, no folders, or a folder it cannot move', async () => {
     const isolate = sessionTools().find((one) => one.definition.name === 'isolate_session');
     if (isolate?.run === undefined) throw new Error('no isolate_session');
     const moved = vi.fn();
-    const folder = localPath(uriOf('/tmp'));
+    const one = '/tmp/ahpd-isolate/one';
+    const two = '/tmp/ahpd-isolate/two';
+    const tree = '/tmp/ahpd-isolate/tree';
+    const elsewhere = '/tmp/ahpd-isolate/elsewhere';
     const at = (over: Partial<ToolCall>): ToolCall => ({
       session: 'ahp-session:/one', chat: 'ahp-chat:/one', turn: () => 't1',
       may: () => true, refusal: () => 'refused', teams: () => [],
-      workingDirectories: () => [uriOf('/tmp')], isolation: async () => 'worktree',
+      workingDirectories: () => [uriOf(one), uriOf(two), uriOf(tree)],
+      isolatableFolders: async () => ({ folders: [one, two], primary: one }),
       setWorkspace: moved,
       ...over,
     } as unknown as ToolCall);
-    await expect(isolate.run({}, at({ turn: () => undefined })))
-      .rejects.toThrow('Changing a chat\'s workspace with this tool requires an active turn.');
-    await expect(isolate.run({ workspaceFolder: '/tmp' }, at({})))
-      .rejects.toThrow('isolate_session takes no arguments.');
-    // A chat a call spawned is not one of the session's, so it has no folder.
-    await expect(isolate.run({}, at({ workingDirectories: () => [] })))
-      .rejects.toThrow('isolate_session: it needs a chat working in one local Git folder.');
-    // A folder this host cuts no tree from.
-    await expect(isolate.run({}, at({ isolation: async () => 'folder' })))
-      .rejects.toThrow(`this host cannot cut a Git worktree from ${uriOf('/tmp')}`);
+    const passable = `Folders you can pass: ${JSON.stringify(one)}, ${JSON.stringify(two)}.`;
+    await expect(isolate.run({ folders: [one] }, at({ turn: () => undefined })))
+      .rejects.toThrow('Moving folders to worktrees with this tool requires an active turn.');
+    // No `folders`, an extra property, and a folder twice are malformed calls.
+    await expect(isolate.run({}, at({}))).rejects.toThrow(passable);
+    await expect(isolate.run({ folders: [one], workspaceFolder: one }, at({}))).rejects.toThrow(passable);
+    await expect(isolate.run({ folders: [one, one] }, at({}))).rejects.toThrow(passable);
+    await expect(isolate.run({ folders: ['relative/path'] }, at({}))).rejects.toThrow(passable);
+    // A folder the chat does not work in, and one already in a worktree.
+    await expect(isolate.run({ folders: [elsewhere] }, at({})))
+      .rejects.toThrow(`Not a folder you can pass: ${JSON.stringify(elsewhere)}. ${passable}`);
+    await expect(isolate.run({ folders: [tree] }, at({})))
+      .rejects.toThrow(`Not a folder you can pass: ${JSON.stringify(tree)}. ${passable}`);
+    await expect(isolate.run({ folders: [one] }, at({ isolatableFolders: async () => ({ folders: [] }) })))
+      .rejects.toThrow('This chat has no folder to move into a worktree.');
     expect(moved).not.toHaveBeenCalled();
-    // And a call it may make keeps the move for the chat it came from.
-    const said = await isolate.run({}, at({}));
-    expect(said).toContain('Moving this chat to a new worktree is scheduled.');
-    expect(moved).toHaveBeenCalledWith(folder, true);
+    // The chat's folder moves the chat; the other folder does not.
+    expect(await isolate.run({ folders: [one] }, at({}))).toContain('Moving this chat to a new worktree is scheduled.');
+    expect(moved).toHaveBeenLastCalledWith(one, true, []);
+    expect(await isolate.run({ folders: [one, two] }, at({})))
+      .toContain(`Moving this chat to a new worktree of ${JSON.stringify(one)}, and ${JSON.stringify(two)} into worktrees of their own, is scheduled.`);
+    expect(moved).toHaveBeenLastCalledWith(one, true, [two]);
+    expect(await isolate.run({ folders: [two] }, at({})))
+      .toContain(`Moving ${JSON.stringify(two)} into worktrees of their own is scheduled.`);
+    expect(moved).toHaveBeenLastCalledWith(one, false, [two]);
   });
 
   /*
@@ -644,11 +699,10 @@ describe('what a session tool asks of the turn it runs in', () => {
    * The second is not decoration. The built-in guest role holds `session:read`
    * alone, and a chat's write group is its session's, so a guest can never send
    * a turn - and a tool runs in a turn. These two are the least it takes to
-   * stand in one: read what is here, and speak in it.
+   * stand in one: read what is here, and speak in it. A reader stands in
+   * somebody else's session, which is `session:others`.
    */
-  // A reader stands in somebody else's session, which is `session:others`
-  // (#39713 row 4): reading a session you do not own is that action.
-  const READER: Grant[] = ['session:read', 'session:others', 'chat:send'];
+  const READER: Grant[] = ['session:read', 'chat:send', 'session:others'];
 
   /** A clock a case moves, so a wake falls due without waiting for one. */
   const clock = () => {
@@ -836,16 +890,120 @@ describe('what a session tool asks of the turn it runs in', () => {
     await settle(8);
 
     // The child's turn is the member's, so the child may do what the member
-    // may: it reads the host, and it writes a chat of its own session.
+    // may: it reads the host, and it writes a chat of its own session. The
+    // other person's session is not theirs to read either, so the listing holds
+    // the two the member owns and not `theirs`.
     const child = builtCount('host') - 1;
-    const rows = JSON.parse(said(await call('list_sessions', {}, child))) as { sessions: unknown[] };
-    expect(rows.sessions).toHaveLength(3);
+    const rows = JSON.parse(said(await call('list_sessions', {}, child))) as { sessions: { session: string }[] };
+    const named = rows.sessions.map((one) => one.session);
+    expect(named).toHaveLength(2);
+    expect(named).toContain(lead.held);
+    expect(named).not.toContain(theirs.held);
     expect(said(await call('create_session', { relationship: 'currentSession', title: 'Grandchild', prompt: 'go' }, child)))
       .toMatch(/^Chat created in the current session/);
     // And not a thing more: a session the member does not own is not theirs to
     // delete, and the child is refused it exactly as the member is.
     expect(said(await call('delete_session', { session: theirs.held }, child)))
       .toBe("Only the session's owner can delete it.");
+  });
+
+  it('gives a chat of the current session a folder of its own, which the session lists', async () => {
+    const { host } = hosting({ member: MEMBER });
+    const { client, p } = await signing(host, 'member');
+    const uri = 'ahp-session:/lead';
+    await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude', workingDirectories: [uriOf(root)] } });
+    const chat = (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { defaultChat: string } };
+    }).snapshot.state.defaultChat;
+    await watching_(client, chat);
+    await saying(client, chat, 't1', 'hi');
+
+    const folder = join(root, 'a-chat-folder');
+    mkdirSync(folder, { recursive: true });
+    // The window that sent the turn vouches for a folder the session did not have.
+    const asked: string[] = [];
+    p.request = async (method) => {
+      asked.push(method);
+      return method === 'vscode/requestWorkspaceTrust' ? { trusted: true } : {};
+    };
+    const made = said(await call('create_session', {
+      relationship: 'currentSession', title: 'Nested', prompt: 'work', workspace: uriOf(folder),
+    }, 0));
+    expect(made).toMatch(/^Chat created in the current session/);
+    expect(asked).toContain('vscode/requestWorkspaceTrust');
+    await settle(8);
+
+    // The new chat's first turn is the newest CLI, and it runs in the folder.
+    expect(sessionQueries().at(-1)?.options.cwd).toBe(folder);
+    // The folder joined the session, so a client listing it reads it there.
+    const rows = JSON.parse(said(await call('list_sessions', {}, 0))) as {
+      sessions: { session: string; workingDirectories?: string[] }[];
+    };
+    expect(rows.sessions.find((one) => one.session === uri)?.workingDirectories).toContain(uriOf(folder));
+  });
+
+  it('gives a chat of a workspace-less quick chat a folder too', async () => {
+    const { host } = hosting({ member: MEMBER });
+    const { client, p } = await signing(host, 'member');
+    const lead = await opening(client, 'quick');
+    await saying(client, lead.chat, 't1', 'hi');
+
+    const folder = join(root, 'quick-chat-folder');
+    mkdirSync(folder, { recursive: true });
+    p.request = async (method) => method === 'vscode/requestWorkspaceTrust' ? { trusted: true } : {};
+    expect(said(await call('create_session', {
+      relationship: 'currentSession', title: 'Nested', prompt: 'work', workspace: uriOf(folder),
+    }, 0))).toMatch(/^Chat created in the current session/);
+    await settle(8);
+    expect(sessionQueries().at(-1)?.options.cwd).toBe(folder);
+  });
+
+  it('refuses a workspace that is not a plain folder, and keeps the session as it was', async () => {
+    const { host } = hosting({ member: MEMBER });
+    const { client } = await signing(host, 'member');
+    const lead = await opening(client, 'lead');
+    await saying(client, lead.chat, 't1', 'hi');
+
+    const chats = async (): Promise<string[]> => {
+      const current = JSON.parse(said(await call('get_current_session', {}, 0))) as { chats?: { openLink: string }[] };
+      return (current.chats ?? []).map((one) => one.openLink);
+    };
+    const before = await chats();
+    const scratch = uriOf(join(chatScratchRoot(), 'a-chat-of-its-own'));
+    for (const [input, text] of [
+      // A relative workspace may be a project name, so the tool's own check answers it.
+      [{ workspace: 'relative/folder' }, 'must be an absolute file URI with no query or fragment'],
+      [{ workspace: `${uriOf(root)}?branch=main` }, 'must be an absolute file URI with no query or fragment'],
+      [{ workspace: `${uriOf(root)}#top` }, 'must be an absolute file URI with no query or fragment'],
+      [{ workspace: scratch }, "is a chat's own scratch folder"],
+    ] as [Record<string, unknown>, string][]) {
+      const refused = await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', ...input }, 0);
+      expect(said(refused), JSON.stringify(input)).toContain(text);
+      expect(refused.isError, JSON.stringify(input)).toBe(true);
+    }
+    expect(await chats()).toEqual(before);
+  });
+
+  it('refuses a workspace with currentSession where the agent keeps one folder', async () => {
+    const { host } = hosting({ member: MEMBER }, {
+      agents: [{ ...claude({ paths: [root] }), multipleDirectories: false }],
+    });
+    const { client } = await signing(host, 'member');
+    const lead = await opening(client, 'lead');
+    await saying(client, lead.chat, 't1', 'hi');
+
+    const folder = join(root, 'one-folder-agent');
+    mkdirSync(folder, { recursive: true });
+    const refused = await call('create_session', {
+      relationship: 'currentSession', title: 'x', prompt: 'y', workspace: uriOf(folder),
+    }, 0);
+    expect(said(refused)).toContain('workspace is only valid when relationship is "independent"');
+    expect(refused.isError).toBe(true);
+
+    // A worktree stays refused with the current session, whatever the agent.
+    const tree = await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', worktree: true }, 0);
+    expect(said(tree)).toContain('worktree is only valid when relationship is "independent"');
+    expect(tree.isError).toBe(true);
   });
 
   it('lets a turn nobody sent read, and refuses it every write', async () => {
@@ -1088,6 +1246,12 @@ describe("VS Code's limits on spawning and messaging", () => {
     + ' Retry after \\d+ seconds, or turn off agent orchestration limits in settings\\.$',
   );
 
+  /** VS Code's refusal for a tree whose person answered "Don't Allow". */
+  const notAllowed = (action: string, max: number): RegExp => new RegExp(
+    `^Refusing to ${action}: this session tree reached its limit of ${max} in 60 minutes`
+    + ' and the user did not allow more\\. Do not retry unless the user asks you to\\.$',
+  );
+
   /*
    * The reference host's create carries the session, chat and turn it was
    * made from on the new session's summary, under `agentHost/createdBySession`,
@@ -1322,6 +1486,90 @@ describe("VS Code's limits on spawning and messaging", () => {
     }
     expect(said(await telling(from.at, to.held, 'one more')))
       .toMatch(outOfRoom('send more messages', 5));
+  });
+
+  /*
+   * A place is taken before a call acts and spent once it has, so two calls
+   * racing at the last one cannot both act. The call that finds the place
+   * taken waits for it to end while its own turn runs, and the call that finds
+   * the place spent asks the person, whose "Don't Allow" is its refusal.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sessionActionLimiter.ts#L46-L90
+   */
+  it('lets one of two calls racing at the last place act, and refuses the other once it commits', async () => {
+    const { client, p } = await topped({ orchestrationLimits: { messages: 1 } });
+    const from = await started(client, 'from');
+    const to = await started(client, 'to');
+    // A turn in the calling chat is what lets the second call wait: a call
+    // with no turn of its own has nothing to come back to.
+    const chat = await mintedChat(client, from.held);
+    await turning(client, chat);
+
+    const first = telling(from.at, to.held, 'one');
+    const second = telling(from.at, to.held, 'two');
+    expect(answered(await first).action).toMatch(/^(started|queued)$/);
+    // The place is spent, so the call behind it asks rather than waits.
+    await settle(8);
+    const request = p.notes
+      .filter((note) => note.method === 'action')
+      .map((note) => note.params as { channel: string; action: { type?: string; request?: { id?: string } } })
+      .find((one) => one.channel === chat && one.action.type === 'chat/inputRequested');
+    expect(request?.action.request?.id).toBeTruthy();
+    await client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chat,
+        action: {
+          type: 'chat/inputCompleted',
+          requestId: request?.action.request?.id,
+          response: 'accept',
+          answers: { limit: { state: 'submitted', value: { kind: 'selected', value: "Don't Allow" } } },
+        },
+      },
+    });
+    await settle(8);
+
+    const refused = await second;
+    expect(said(refused)).toMatch(notAllowed('send more messages', 1));
+    expect(refused.isError).toBe(true);
+  });
+
+  it('gives a failed call\'s place back, so the call waiting on it acts', async () => {
+    const client = await top({ orchestrationLimits: { messages: 1 } });
+    const from = await started(client, 'from');
+    const to = await started(client, 'to');
+    await turning(client, await mintedChat(client, from.held));
+
+    // The link names a chat the target does not run, so the send fails after
+    // it took the only place. A place kept by a failure would refuse the
+    // message behind it for an hour.
+    const missed = telling(from.at, openLink(to.held, 'claude', 'nope'), 'nowhere');
+    const one = telling(from.at, to.held, 'one');
+    expect(said(await missed)).toContain('is not a session this host is running');
+    expect(answered(await one).action).toMatch(/^(started|queued)$/);
+  });
+
+  /*
+   * A call with no turn of its own cannot wait for a running call to end, so
+   * it is refused as it was before there were places to wait on - and the
+   * place held by the call in progress counts as used.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/orchestrationLimitGate.ts#L48-L114
+   */
+  it('counts the calls in progress in its refusal', async () => {
+    const client = await top({ orchestrationLimits: { messages: 1 } });
+    const from = await started(client, 'from');
+    const to = await started(client, 'to');
+    // No turn runs here, so nothing is coming back for the second call.
+    const first = telling(from.at, to.held, 'one');
+    const second = telling(from.at, to.held, 'two');
+
+    const refused = await second;
+    expect(said(refused)).toMatch(new RegExp(
+      '^Refusing to send more messages: this session tree already used 1 of 1 allowed in the last 60 minutes\\.'
+      + ' The limit applies to each session tree separately and frees up as older actions leave that window\\.'
+      + ' Retry after \\d+ seconds, or turn off agent orchestration limits in settings\\.$',
+    ));
+    expect(refused.isError).toBe(true);
+    expect(answered(await first).action).toMatch(/^(started|queued)$/);
   });
 
   it('counts messages sent to any session against the sender, not the target', async () => {

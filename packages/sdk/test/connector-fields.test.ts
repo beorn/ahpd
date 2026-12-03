@@ -6,7 +6,9 @@ import {
   withConnectorChoices,
 } from '../src/connectors/fields.js';
 import { enginesChannel } from '../src/agents/engines.js';
-import { invokeOperation } from '../src/kinds/operations.js';
+import { invokeOperation, OPERATION_COMMAND } from '../src/kinds/operations.js';
+import { parseAccessLine } from '../src/host/accesslines.js';
+import { call, directory, hello, host, signIn } from './users-gate-helpers.js';
 import { memoryRecords } from '../src/resources/records.js';
 import { tunnelsChannel } from '../src/tunnels/channel.js';
 import type { ServedEngine } from '../src/types/agents.js';
@@ -228,4 +230,26 @@ it('sends an engine\'s schema with its connector choices, marked to ask', async 
   expect(row).toContain('"ref":"connector:devtunnel"');
   expect(row).toContain('"enum":["host-tunnel","spare-tunnel"]');
   expect(row).not.toContain('ana-tunnel');
+});
+
+it('writes one deny line for a tunnel naming another person\'s connector, and still answers invalid params in the same words', async () => {
+  const collection = await memoryRecords().collection('tunnels', { format: 'json' });
+  const channel = tunnelsChannel({ collection, kinds: () => ({ dev: tunnelKind() }), vault: () => undefined, check: () => {}, connectors: () => SERVED });
+  const command = invokeOperation({ channels: () => ({ 'x-ahpd-tunnels://': channel.operations }), check: () => {} });
+  const lines: string[] = [];
+  const made = host({
+    users: directory({ cy: ['operation:invoke', 'tunnel:put', 'tunnel:read'] }),
+    methods: { [OPERATION_COMMAND]: { by: 'ahpd', name: OPERATION_COMMAND, method: command } },
+    onEvent: (message) => { lines.push(message); },
+  });
+  const client = made.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} });
+  await hello(client);
+  await signIn(client, 'cy');
+
+  const refused = await call(client, OPERATION_COMMAND, { channel: 'x-ahpd-tunnels://', operationId: 'dev/create', input: { connector: 'ana-tunnel', port: 80 } });
+  expect(refused).toMatchObject({ code: -32602, message: 'connector names ana-tunnel, which belongs to user:ana, so a tunnel may not use it' });
+
+  const read = lines.flatMap((one) => { const line = parseAccessLine(one); return line?.ok === true ? [line.record] : []; });
+  expect(read).toHaveLength(1);
+  expect(read[0]).toMatchObject({ decision: 'deny', fields: { actor: 'cy', action: 'record', method: OPERATION_COMMAND, resource: 'ana-tunnel', rule: 'owner' } });
 });

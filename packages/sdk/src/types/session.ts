@@ -95,6 +95,18 @@ export interface SubagentChat {
    * `why` is the failure's own sentence and is only read for `error`.
    */
   end(state: 'complete' | 'error' | 'cancelled', why?: string): void;
+  /**
+   * Open the chat's next turn, with `prompt` as the worker's message, and
+   * hand back the chat for that turn.
+   *
+   * A harness can run the same worker again once its turn ended - Claude's
+   * `SendMessage` to an agent that finished - and the worker's conversation is
+   * still the one chat, as the harness keeps it, so each run is a turn of it.
+   * Asked while a turn is open, it opens nothing and answers that turn.
+   *
+   * Optional. A host without it gives a worker one turn.
+   */
+  next?(prompt: string): SubagentChat;
 }
 
 /**
@@ -589,8 +601,9 @@ export interface Session {
    * A turn's start is admitted here first, its policy and its machine, and
    * carried once this host admits it. With no `origin` the action is this
    * host's own, said here already and carried as it is: a message it queues
-   * for the chat, which the host there runs. `queuedSource` is kept here for
-   * the check the host there asks for before a queued turn begins.
+   * for the chat, which the host there runs. `queuedSource` is the person, or
+   * the host itself, a relayed pending message came from; the hub keeps it for
+   * the check the host there makes before the message starts.
    */
   relay?(channel: 'session' | 'chat', action: Bag, origin?: ActionOrigin, queuedSource?: QueuedSource): void;
 

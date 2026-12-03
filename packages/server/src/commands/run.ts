@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-session.js';
 import { canonicalFromCli, check, createRegistry, optionTable, optionsOf, tokenize } from '@cofold/commands';
 import type { Command, JsonSchema, Registry } from '@cofold/commands';
+import { childEnvironment, childEnvPassProblems } from '@ahpd/sdk';
 import type { Agent, Alert, LogLevel, AutomationStore, AutomationsOptions, ClientCounts, ClientRegistry, CommandSplitter, Connected, Contribution, DoorOptions, HostEventOf, HostHandlers, HostOptions, Loaded, Opened, Peer, PluginContext, Principal, Raw, RequestHandler, Route, ServedAdapter, ServedEngine, ServedTunnelKind, OperationChannel, SessionStore, Tap, TunnelsChannel, Usage, Users, Vault } from '@ahpd/sdk';
 import { sweep } from '@ahpd/deploy';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
@@ -79,23 +80,24 @@ import {
   loggerOf,
 } from '@ahpd/sdk';
 import { logLine, written } from '../logline.js';
-import { CONTAINER_STOP, CONTROL_ENV, DETACHED_ENV, SERVICE_ENV, claim, forget, recordOf, running, serviceIn, start as startDaemon, sweepTemps } from '../daemon.js';
+import { CONTAINER_STOP, CONTROL_ENV, DETACHED_ENV, NO_ACCESS_POLICY, SERVICE_ENV, claim, forget, recordOf, running, serviceIn, start as startDaemon, sweepTemps } from '../daemon.js';
 import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { CHILD_ENV_PASS_VARIABLE, agentPluginsDir, automationsDir, automationsPath, automationStatePath, childEnvPassOf, childEnvPassProblems, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, agentPluginsDir, automationsDir, automationsPath, automationStatePath, childEnvPassOf, childEnvWarnings, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
 import { servedRegistry, type ServedFacts } from './served.js';
 import { updateMethod } from './update.js';
+import { writeRefusalsTo } from './scopes.js';
 import { connectorModels, proxyHandler, type ProxyOptions } from '../proxy/listener.js';
 import { modelCatalog } from '../proxy/catalog.js';
 import { hostAdapters } from '../proxy/adapters.js';
 import { loadPlugins, pluginSet, type LoadOptions, type PluginSet } from '../plugins.js';
-import { applyPlugins, eventFailed, type Applied } from '../applyplugins.js';
 import { pluginFailuresOf, writePluginFailures } from '../pluginfailures.js';
+import { applyPlugins, eventFailed, type Applied } from '../applyplugins.js';
 import { channelOperations } from '../channeloperations.js';
 import { pluginsChannel } from '../pluginschannel.js';
 import { fileRecords } from '../records.js';
@@ -133,6 +135,17 @@ type Place = 'daemon' | 'api' | 'model';
 const notFound = async (): Promise<Response> => new Response(null, { status: 404 });
 
 /**
+ * The origins of the windows this host's own desktop clients run under, on
+ * every deployment.
+ *
+ * VS Code's desktop window, and ahp-desk on each scheme it uses. These are not
+ * names this daemon answers to - two of their schemes are not `http` - so they
+ * are origins alone, never authorities. They are admitted so a client pointed
+ * at whatever host it was can reach its socket.
+ */
+const clientOrigins = ['vscode-file://vscode-app', 'ahpw://localhost', 'http://ahpw.localhost'] as const;
+
+/**
  * The names the API answers to.
  *
  * The loopback names at the bound port are always the daemon's own, because a
@@ -144,13 +157,14 @@ const notFound = async (): Promise<Response> => new Response(null, { status: 404
  * names, so its hostname is one of them too, alone, at the bound port, and with
  * the port the resource names when it names one. Each of `extra`,
  * the origins a deployment named, adds exactly its origin and its host, which
- * are what a browser that reached it there sends.
+ * are what a browser that reached it there sends. The host's own clients are
+ * admitted whatever the bind, from `clientOrigins`.
  */
 export function apiOrigins(host: string, resource: string | undefined, port: number, extra: readonly string[] = []): ApiOrigins {
   const names = ['127.0.0.1', 'localhost', '[::1]'];
   if (host !== '0.0.0.0' && host !== '::') names.push(urlHost(host));
   const authorities = names.map((one) => `${one}:${port}`);
-  const origins = names.map((one) => `http://${one}:${port}`);
+  const origins = [...names.map((one) => `http://${one}:${port}`), ...clientOrigins];
   if (resource !== undefined) {
     const at = new URL(resource);
     authorities.push(at.hostname, `${at.hostname}:${port}`, ...(at.port === '' ? [] : [at.host]));
@@ -390,9 +404,12 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * program that will not start. A credential is refused by name: it belongs in
    * a vault entry or a record's own reference, not in an inheritance list.
    */
-  const childEnvPass = childEnvPassOf(process.env[CHILD_ENV_PASS_VARIABLE]);
-  const childEnvPassBad = childEnvPassProblems(childEnvPass);
-  if (childEnvPassBad.length > 0) stop(childEnvPassBad.join('\n'));
+  const deploymentChildEnvPass = childEnvPassOf(process.env[CHILD_ENV_PASS_VARIABLE]);
+  const childEnvPassBad = childEnvPassProblems(deploymentChildEnvPass);
+  if (childEnvPassBad.length > 0) {
+    stop(childEnvPassBad.map((problem) => `${CHILD_ENV_PASS_VARIABLE}: ${problem}`).join('\n'));
+  }
+  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass];
   delete process.env[JOINED_SESSION_ENV];
   if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
     stop('A joined session needs a persistent stdio host');
@@ -445,6 +462,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   const stamp = (line: string, level: LogLevel = 'info'): void => {
     if (written(level, options.logLevel)) process.stderr.write(`${logLine(line, level, options.logTime, process.stderr)}\n`);
   };
+  writeRefusalsTo(loggerOf(stamp));
   for (const warning of options.warnings) stamp(warning, 'warn');
   /** The keep-awake helper's log, which says each kind of failure once. */
   const keepAwakeLog = oncePerProcess({ warn: (line) => { stamp(line, 'warn'); }, debug: (line) => { stamp(line, 'debug'); } });
@@ -502,6 +520,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     ? undefined
     : fileUsers({
       path: options.users,
+      // The folders this host serves, joined with each record's own when a
+      // principal is asked what it reaches.
+      paths: options.paths,
       // The directory fills `authorization_servers` itself, because the file is
       // where a record's own issuer is written and the directory is what reads
       // it. A record that names none uses the host's name, passed below.
@@ -715,16 +736,17 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   let restart = async (_argv: string[], _force: boolean): Promise<RestartOutcome> => conflict('It is still starting; restart it once it has.');
   // A restart asked for while a turn runs, held until the turns end.
   const parked = parking(() => turning(), (step) => { setTimeout(step, 0); });
+  // The live load's skipped plugins, as a served `status` names them beside the
+  // record a local one reads. Read per request; the load that fills the rows it
+  // reads runs after the listener is bound, so it is replaced there.
+  let skippedNow = (): string[] => [];
   const facts: ServedFacts = {
     options,
     configFile: options.configFile ?? configPath(),
     ...(users === undefined ? {} : { users }),
     ...(nodes === undefined ? {} : { nodes }),
     running: () => {
-      // What the running fold could not load, as a local record's `skipped`
-      // holds it: a served status that omitted it would say a host is whole
-      // when one of its plugins is not.
-      const skipped = pluginFailuresOf(alerts).map((failure) => failure.line);
+      const skipped = skippedNow();
       return {
         pid: process.pid,
         url: `ws://${urlHost(boundHost)}:${boundPort}`,
@@ -777,6 +799,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * URL is only known once its kind reports one.
    */
   let tunnelLists: TunnelsChannel | undefined;
+  const browserOriginsAt = (host: string, port: number): ApiOrigins => {
+    const base = apiOrigins(host, options.resource, port, options.origins);
+    if (!options.tunnelHosts) return base;
+    const urls = tunnelLists?.urls() ?? [];
+    return {
+      authorities: [...base.authorities, ...announcedNames(urls)],
+      origins: [...base.origins, ...urls.flatMap((url) => {
+        try { return [new URL(url).origin]; }
+        catch { return []; }
+      })],
+    };
+  };
   const api = options.httpApi === undefined ? undefined : apiHandler({
     registry: servedRegistry(facts),
     ...(token === undefined ? {} : { token }),
@@ -790,18 +824,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * carry, but the administration surface stays on the names the deployment
      * chose unless it says otherwise.
      */
-    origins: () => {
-      const base = apiOrigins(apiHost, options.resource, apiBoundPort, options.origins);
-      if (!options.tunnelHosts) return base;
-      const urls = tunnelLists?.urls() ?? [];
-      return {
-        authorities: [...base.authorities, ...announcedNames(urls)],
-        origins: [...base.origins, ...urls.flatMap((url) => {
-          try { return [new URL(url).origin]; }
-          catch { return []; }
-        })],
-      };
-    },
+    origins: () => browserOriginsAt(apiHost, apiBoundPort),
   });
   /*
    * The host's own tools as an MCP server, one endpoint per session.
@@ -819,6 +842,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     version: version(),
     // A host tool's call has the bound a client's has, the server's ten minutes unless the operator said.
     ...(options.clientToolTimeoutMs === undefined ? {} : { timeoutMs: options.clientToolTimeoutMs }),
+    // The most one streamed answer through a pass-through may run; 0, the default, is no maximum.
+    ...(options.mcpStreamMaxMs === undefined ? {} : { streamMaxMs: options.mcpStreamMaxMs }),
     onProblem: (message) => { stamp(message, 'warn'); },
     // The same line an admission writes, so a tool refusal is where every
     // other access decision is (#39713, ADR-0037).
@@ -1021,6 +1046,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   let loaded: Loaded[] = [];
   let alerts: Record<string, Alert[]> = {};
+  // The closure reads the rows as they are, so the load below and each reload
+  // reach a served status without anything being rebuilt.
+  skippedNow = () => pluginFailuresOf(alerts, loaded.map((one) => one.name)).map((one) => `${one.plugin}: ${one.line}`);
   /*
    * The host's restart mark, once there is a host: the channel is built before
    * `createHost`, and a command that writes calls this through the closure.
@@ -1424,6 +1452,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     configDir: configDir(),
     hostId: hostId(),
     ...(users === undefined ? {} : { hasUsers: true }),
+    childEnv: () => childEnvironment(process.env, childEnvPass).env,
     log: loggerOf(stamp),
     say: stamp,
     parseYaml: (text: string) => parseYaml(text),
@@ -1432,12 +1461,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
 
   const base: HostOptions = {
     path: options.paths[0] as string,
-    /*
-     * The names this deployment passes down to a spawned server, read once at
-     * the start (#39633). Absent when the deployment names none, which is the
-     * portable set alone.
-     */
-    ...(childEnvPass.length === 0 ? {} : { childEnvPass }),
+    // How much of the disk an admitted connection reaches, as the operator set.
+    fileAccess: options.fileAccess,
     /*
      * The machine's name, which is what a root connection's work is charged to.
      *
@@ -1496,6 +1521,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     terminals: shellTerminals({
       ...terminalBinding,
       ...(options.shellEnv === undefined ? {} : { shellEnv: options.shellEnv }),
+      // The base a shell starts from: the allowlist and the operator's pass entries.
+      childEnv: childEnvironment(process.env, childEnvPass).env,
       /*
        * VS Code's scripts, beside the pseudoterminal they need: a shell under
        * pipes has no prompt to mark, and the store asks the port only for one
@@ -1523,7 +1550,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * wants, and the daemon sets it from `worktreesRoot` or --worktrees-root.
      */
     ...(options.worktreesRoot === undefined ? {} : { worktreesRoot: options.worktreesRoot }),
-    github: githubPullRequests(),
+    github: githubPullRequests({ parseYaml }),
     /*
      * The directory built above, handed to the host as its `users` port.
      *
@@ -1671,11 +1698,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     backendBackgroundWork: options.backendBackgroundWork,
     agentOrchestrationLimitsScope: options.agentOrchestrationLimitsScope,
     archiveDirtyWorktree: options.archiveDirtyWorktree,
+    turnWrites: options.turnWrites,
+    branchChangesBase: options.branchChangesBase,
     pullRequestLookup: options.pullRequestLookup,
     silentClients: options.silentClients,
     agentOffSessions: options.agentOffSessions,
+    sideChatSelection: options.sideChatSelection,
+    ...(options.queueAfterOwnCancel === undefined ? {} : { queueAfterOwnCancel: options.queueAfterOwnCancel }),
+    orphanSessions: options.orphanSessions,
     // What a session on a joined node does when that node's join restarts.
     nodeRestart: options.nodeRestart,
+    // The times a node asks the hub whether a relayed sender still stands, left to the host's own defaults when absent.
+    ...(options.standingCheck === undefined ? {} : { standingCheck: options.standingCheck }),
     /*
      * How long a session's client calls may wait, when this deployment said.
      *
@@ -1694,6 +1728,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * `Start`, so an agent's own shell gets it too.
      */
     ...(options.shellEnv === undefined ? {} : { shellEnv: options.shellEnv }),
+    // What an agent program inherits beyond the default names; the host builds the base from it.
+    ...(childEnvPass.length === 0 ? {} : { childEnvPass }),
     /*
      * The rules a session's commands are matched against when its window
      * pushed none.
@@ -1751,6 +1787,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      */
     rootConfigStore: fileRootConfigStore({
       file: rootConfigPath(),
+      ...(options.clientForwarding ? { held: { clientForwarding: true } } : {}),
       onProblem: (message) => { stamp(message, 'warn'); },
     }),
     // The comments on files outside any session, kept between restarts beside the root config.
@@ -2078,10 +2115,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // listing, the adapters and the routes without anything being rebuilt.
     loaded = answer.loaded;
     alerts = answer.alerts;
-    // What this fold could not load, beside the configuration: a reload that
-    // fixes a plugin removes the record, and one that breaks one writes it.
-    const unfixable = writePluginFailures(configDir(), answer.alerts);
-    if (unfixable !== undefined) stamp(unfixable);
     adapters = withHostAdapters(now.adapters);
     tunnelKinds = now.tunnelKinds ?? {};
     pluginTypes = pluginTriggerTypes(now.pluginTriggers);
@@ -2096,6 +2129,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // at start does, and it can only be handed the host once the host exists.
     for (const one of now.pluginConnects ?? []) one.host = host;
     for (const line of answer.problems) stamp(line);
+    // The record always describes the load now running: a plugin this reload
+    // skipped is kept there, and one that skipped none takes the file away.
+    const failure = writePluginFailures(configDir(), answer.alerts, answer.loaded.map((one) => one.name));
+    if (failure !== undefined) stamp(failure);
     await pluginLists.refresh();
     await adapterLists.refresh();
     await engineLists.refresh();
@@ -2113,11 +2150,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // The channel built above starts answering manifests from here.
   loaded = didLoad;
   alerts = didAlert;
-  // The start's own record of what did not load, so a host run by a service
-  // manager - which has no announcement anybody reads - still says so to
-  // `ahpd doctor` and to a supervisor that pages on it.
-  const unwritten = writePluginFailures(configDir(), didAlert);
-  if (unwritten !== undefined) stamp(unwritten);
   liveRoutes = registered;
   liveEvents = folded.events;
   // And the two channels start answering adapters, which is what a stored
@@ -2132,6 +2164,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // store's, and these are what the plugins brought.
   pluginTypes = pluginTriggerTypes(folded.pluginTriggers);
   for (const problem of problems) stamp(problem);
+  // What this start skipped is kept beside the configuration, after the lines
+  // that say it in the log; a start that skipped none leaves no record.
+  const keptFailure = writePluginFailures(configDir(), alerts, loaded.map((one) => one.name));
+  if (keptFailure !== undefined) stamp(keptFailure);
 
   /*
    * The ports a plugin may have replaced, taken from this fold before the
@@ -2363,6 +2399,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   await agentLists.openAll();
   /*
+   * A record that signed in with a key the daemon holds is told here: the base
+   * an agent starts from no longer carries it, and the record has to name it.
+   */
+  for (const line of childEnvWarnings(await agentRecords.list(), process.env, childEnvironment(process.env, childEnvPass).env)) stamp(line);
+  /*
    * Every stored connector of an adapter a plugin registered, opened before
    * the listener answers: a call that arrives in the first turn after the
    * socket is bound finds the connector that answers it already open. One of
@@ -2413,10 +2454,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
         host: options.host,
         ...door,
         tap,
-        // #39719: the pages this host answers are the ones the API mount answers: the loopback names at the bound
-        // port, the deployment's own name, and each `--origin`. Read per request, because the port is known only
-        // once the listener has bound.
-        origins: () => apiOrigins(options.host, options.resource, boundPort, options.origins).origins,
+        // Read the shared browser policy at the WebSocket port on each handshake.
+        origins: (port) => browserOriginsAt(options.host, port).origins,
         // The plain requests beside the upgrade.
         ...plainRequests(daemonRequest),
       },
@@ -2465,6 +2504,19 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
 
   stamp('start: checks');
   await startingChecks();
+
+  /*
+   * How many folders each person reaches, for the file-access line.
+   *
+   * Read through the directory, so the counts are the same union the host
+   * enforces. `full` names no one below, since the whole disk is not a count.
+   */
+  const folderCounts = users === undefined
+    ? []
+    : await Promise.all((await users.list()).map(async (one) => {
+      const principal = await users.principalOf?.(one.id);
+      return { id: one.id, count: principal?.folders?.length ?? 0 };
+    }));
 
   /*
    * Where this host says what it is.
@@ -2521,13 +2573,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // #39713 acceptance row 7, from the @cto-signed design (ADR-0037): a host that declares no policy keeps the
     // trust-everyone behaviour but says so once, here, rather than keeping it silently. A host with a users file
     // says nothing: the sign-in line above already says who may connect.
-    + (users === undefined ? 'no access policy declared: every local connection has admin reach\n' : '')
+    + (users === undefined ? `${NO_ACCESS_POLICY}: every local connection has admin reach\n` : '')
     // A rule that does not resolve keeps its role's file actions refused by
     // name, and says so here once, so the problem is heard at start rather than
     // as a `-32009` on the first file call it refuses (#39713).
     + (users === undefined
       ? ''
       : users.brokenRules().map((one) => `role ${one.role}: rule ${one.problem}; its file actions are refused\n`).join(''))
+    // How much of the disk a person reaches, and, under `controlled`, how many
+    // folders each person's records and the paths resolve to.
+    + (users === undefined
+      ? ''
+      : `file access: ${options.fileAccess}${options.fileAccess === 'full' || folderCounts.length === 0 ? '' : ` (${folderCounts.map((one) => `${one.id} ${one.count} folder${one.count === 1 ? '' : 's'}`).join(', ')})`}\n`)
     + (options.advancedTools ? 'advanced tools: offered to every session\n' : '')
     // What the session tools are offered to, and nothing where that is every
     // session: on with no provider list is the default, and a line saying so

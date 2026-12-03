@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { createHost } from '../src/host.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { echo, machine } from './support/host.js';
-import { directory, hello, peer, signIn } from './users-gate-helpers.js';
+import { directory, hello, peer, signIn, watching } from './users-gate-helpers.js';
 import { WORK } from './support/work.js';
 import { uriOf } from '../src/resources/fileuri.js';
 import type { Agent, Start } from '../src/types/agent.js';
@@ -97,6 +97,48 @@ it('says it serves chats of other agents to a client of 1.1.0, while the setting
   expect(await initialized(host, '1.1.0')).not.toHaveProperty('multipleChatProviders');
   await rootSet(client, true);
   expect((await initialized(host, '1.1.0')).multipleChatProviders).toEqual({});
+});
+
+it('turns the gate on when a window asks for it in initialize, and says so on the root', async () => {
+  const seen = watching();
+  const host = createHost({ path: WORK, agents: [echo({ path: WORK, pace: 0 }), other([])], ...machine(), sessions: memorySessions() });
+  const watcher = host.accept(seen);
+  await watcher.handle({ method: 'initialize', params: { clientId: 'watcher', protocolVersions: ['1.1.0'], initialSubscriptions: ['ahp-root://'] } });
+  await rootSet(watcher, false);
+  const answer = await host.accept(peer()).handle({
+    method: 'initialize',
+    params: { clientId: 'flagging', protocolVersions: ['1.1.0'], _meta: { 'vscode.multipleChatProviders': true } },
+  }) as Record<string, unknown>;
+  expect(answer.multipleChatProviders).toEqual({});
+  // The window that set the gate off hears it set back on, as any root change is said.
+  const moves = seen.seen
+    .filter((one) => one.method === 'action' && one.params.channel === 'ahp-root://')
+    .map((one) => one.params.action as Record<string, unknown>)
+    .filter((action) => action.type === 'root/configChanged' && (action.config as Record<string, unknown>)?.[KEY] !== undefined)
+    .map((action) => (action.config as Record<string, unknown>)[KEY]);
+  expect(moves).toEqual([false, true]);
+});
+
+it('leaves the gate off for a member who may not change the root config, and on for one who may', async () => {
+  const host = createHost({
+    path: WORK, agents: [echo({ path: WORK, pace: 0 }), other([])], ...machine(), sessions: memorySessions(),
+    users: directory({ member: ['session:read'] }),
+  });
+  const setter = host.accept(peer(), undefined, true);
+  await setter.handle({ method: 'initialize', params: { clientId: 'host', protocolVersions: ['1.1.0'], initialSubscriptions: ['ahp-root://'] } });
+  await rootSet(setter, false);
+  const member = host.accept(peer(), { id: 'bo', roles: ['member'], can: (grant) => grant === 'session:read' });
+  const off = await member.handle({
+    method: 'initialize',
+    params: { clientId: 'member', protocolVersions: ['1.1.0'], _meta: { 'vscode.multipleChatProviders': true } },
+  }) as Record<string, unknown>;
+  expect(off).not.toHaveProperty('multipleChatProviders');
+  const admin = host.accept(peer(), { id: 'ana', roles: ['admin'], can: () => true });
+  const on = await admin.handle({
+    method: 'initialize',
+    params: { clientId: 'admin', protocolVersions: ['1.1.0'], _meta: { 'vscode.multipleChatProviders': true } },
+  }) as Record<string, unknown>;
+  expect(on.multipleChatProviders).toEqual({});
 });
 
 it('makes the chat on the agent it asks for, and says so on its state and its rows', async () => {

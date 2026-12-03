@@ -43,12 +43,12 @@ it('builtinTools: false constructs pi with only custom tools and zero built-ins 
     trustProject: false,
     builtinTools: false,
     env: { HIGHTEA_TEST_TOKEN: 'dummy' },
-    tools: [customTool('hightea_thread_read'), customTool('hightea_thread_post')],
+    tools: [customTool('hightea_thread_read'), customTool('hightea_thread_post'), customTool('read')],
   });
   backends.push(backend);
 
-  expect(backend.activeTools?.()).toEqual(['hightea_thread_read', 'hightea_thread_post']);
-  for (const builtin of ['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls']) {
+  expect(backend.activeTools?.()).toEqual(['hightea_thread_read', 'hightea_thread_post', 'read']);
+  for (const builtin of ['bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls']) {
     expect(backend.activeTools?.()).not.toContain(builtin);
   }
 });

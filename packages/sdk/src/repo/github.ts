@@ -1,8 +1,9 @@
 /** Pull requests, asked of GitHub. */
 
 import { execFile } from 'node:child_process';
+import { pullRequestCheckState } from '../types/github.js';
 import type {
-  NewPullRequest, PullRequest, PullRequestCheck, PullRequestChecks, PullRequestComment, PullRequestCore, PullRequestDetail,
+  NewPullRequest, PullRequest, PullRequestCheck, PullRequestChecks, PullRequestCheckSuite, PullRequestComment, PullRequestCore, PullRequestDetail,
   PullRequestFeedbackComment, PullRequestJob, PullRequestJobLog, PullRequestJobStep, PullRequestMergeability, PullRequestMergeMethod,
   PullRequestMergeResult, PullRequestReview, PullRequestReviewThread, PullRequestThreadReply, PullRequests,
 } from '../types/github.js';
@@ -19,6 +20,15 @@ const RESOURCE = {
 /** At most this many for one branch: the row draws one and lists the rest. */
 const MOST = 10;
 
+/** How long a base branch's required contexts are kept, as VS Code keeps them. */
+const REQUIRED_CONTEXTS_LIFETIME = 5 * 60_000;
+
+/** The most pages one list read follows before it gives up. */
+const MAXIMUM_PAGES = 100;
+
+/** The most workflow runs whose parsed jobs are kept: past this, the oldest is dropped. */
+const MOST_WORKFLOW_JOBS = 200;
+
 /**
  * `readAgentMergeCI`'s cap on one job log, in characters, and what the tool
  * says a bigger log is: a bounded prefix and the word that it was cut.
@@ -28,6 +38,38 @@ const LOG_LIMIT = 48_000;
 
 /** GitHub's two ways for the repair reads: REST, and the one query GraphQL. */
 const API = 'https://api.github.com';
+
+/**
+ * A refusal GitHub answered with an `X-GitHub-SSO` header, carrying the page
+ * that authorizes the token for the organization's single sign-on.
+ */
+export class GitHubSsoRefusal extends Error {
+  readonly organization: string;
+  readonly ssoPage: string;
+
+  constructor(organization: string, ssoPage: string) {
+    super(`GitHub requires single sign-on for ${organization}: authorize the token at ${ssoPage}`);
+    this.name = 'GitHubSsoRefusal';
+    this.organization = organization;
+    this.ssoPage = ssoPage;
+  }
+}
+
+/** The repository owner a `repos/...` path names. */
+const ownerOf = (path: string): string => path.split('/')[1] ?? '';
+
+/** The page an `X-GitHub-SSO` header value names, from its `url=` part, or nothing. */
+const ssoPageOf = (value: string | null | undefined): string | undefined =>
+  value === null || value === undefined ? undefined : /url=([^;\s]+)/.exec(value)?.[1];
+
+/** The `X-GitHub-SSO` header value in a block of headers, or nothing. */
+const ssoHeaderOf = (head: string): string | undefined => {
+  for (const line of head.split(/\r?\n/)) {
+    const found = /^x-github-sso:\s*(.+)$/i.exec(line);
+    if (found !== null) return found[1];
+  }
+  return undefined;
+};
 
 /**
  * The review threads, reviews and conversation comments of one pull request,
@@ -60,9 +102,97 @@ const ghAbsent = (error: unknown): boolean => (error as NodeJS.ErrnoException | 
 /** How a failed `gh` call says GitHub has nothing at the path. */
 const ghNothing = (error: unknown): boolean => /HTTP 404|Not Found \(HTTP 404\)/.test(String((error as Error | undefined)?.message ?? ''));
 
+/** One job of a GitHub Actions workflow, as far as its checks' names and needs go. */
+interface WorkflowJob {
+  /** The job's key under `jobs:`. */
+  id: string;
+  /** The job's `name:`, which may contain `${{ }}` expressions, or its key. */
+  name: string;
+  /** The keys of the jobs it lists in `needs:`. */
+  needs: string[];
+  /** Whether it calls a reusable workflow, whose jobs report as `<name> / <job>`. */
+  reusable: boolean;
+  /** Whether it runs a matrix, whose jobs may report as `<name> (<values>)`. */
+  matrix: boolean;
+}
+
+/**
+ * The jobs of a workflow file, or nothing when it has none that can be read.
+ *
+ * The YAML is parsed by the reader the host handed in, so this package keeps
+ * no YAML dependency of its own.
+ */
+const workflowJobsIn = (parsed: unknown): Map<string, WorkflowJob> | undefined => {
+  if (!isRecord(parsed) || !isRecord(parsed.jobs)) return undefined;
+  const jobs = new Map<string, WorkflowJob>();
+  for (const [id, value] of Object.entries(parsed.jobs)) {
+    if (!isRecord(value)) continue;
+    const name = textOf(value.name) || id;
+    const needs = typeof value.needs === 'string'
+      ? [value.needs]
+      : arrayOf(value.needs).filter((one): one is string => typeof one === 'string');
+    const strategy = isRecord(value.strategy) ? value.strategy : undefined;
+    jobs.set(id, {
+      id,
+      name,
+      needs,
+      reusable: value.uses !== undefined,
+      matrix: strategy !== undefined && strategy.matrix !== undefined,
+    });
+  }
+  return jobs;
+};
+
+/** A `${{ }}` expression in a job's name, which matches anything. */
+const EXPRESSION = /\$\{\{.*?\}\}/;
+const hasExpression = (name: string): boolean => EXPRESSION.test(name);
+const isOnlyExpression = (name: string): boolean => name.split(EXPRESSION).every((part) => part.trim() === '');
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The check names a job reports. A matrix job may append its values, and a reusable workflow's jobs report under the caller's name. */
+const jobCheckName = (job: WorkflowJob): RegExp => {
+  const parts = job.name.split(EXPRESSION);
+  const name = parts.map(escapeRegExp).join('.*');
+  const matrix = job.matrix || parts.length > 1 ? '(?: \\(.*\\))?' : '';
+  return new RegExp(`^${name}${matrix}${job.reusable ? ' / .+' : ''}$`);
+};
+
+/** The jobs that report a check of the given name, a literal name winning over one with expressions. */
+const reportingJobs = (jobs: { job: WorkflowJob; pattern: RegExp }[], name: string): WorkflowJob[] => {
+  const reporting = jobs.filter(({ pattern }) => pattern.test(name)).map(({ job }) => job);
+  const literal = reporting.filter((job) => !hasExpression(job.name));
+  return literal.length > 0 ? literal : reporting;
+};
+
+/** Every job a set of jobs waits for, directly or through other jobs. */
+const transitiveNeeds = (jobs: Map<string, WorkflowJob>, roots: string[]): Set<string> => {
+  const result = new Set<string>();
+  const pending = [...roots];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    for (const need of jobs.get(next)?.needs ?? []) {
+      if (!result.has(need)) {
+        result.add(need);
+        pending.push(need);
+      }
+    }
+  }
+  return result;
+};
+
 /** A job log, cut to the cap and saying whether it was. */
 const capped = (text: string): PullRequestJobLog =>
   text.length > LOG_LIMIT ? { text: text.slice(0, LOG_LIMIT), truncated: true } : { text, truncated: false };
+
+/**
+ * What `githubPullRequests` reads with.
+ *
+ * `parseYaml` reads a workflow file, which is how the `needs:` of a required
+ * check are found. It is handed in because this package keeps no YAML
+ * dependency: the daemon passes the reader it has.
+ */
+export interface GithubPullRequestsOptions {
+  parseYaml?: (text: string) => unknown;
+}
 
 /**
  * The pull requests of a branch, as a host's `PullRequests`.
@@ -80,7 +210,12 @@ const capped = (text: string): PullRequestJobLog =>
  * createHost({ path, agents, directories: gitBranches(), github: githubPullRequests() });
  * ```
  */
-export function githubPullRequests(): PullRequests {
+export function githubPullRequests(options: GithubPullRequestsOptions = {}): PullRequests {
+  const parseYaml = options.parseYaml;
+  /** The required contexts of each base branch read, kept the way VS Code keeps them. */
+  const requiredContexts = new Map<string, { contexts: string[]; observedAt: number }>();
+  /** The jobs of each workflow run read, by repository, head and run, since a file at a commit cannot change. */
+  const workflowJobs = new Map<string, Map<string, WorkflowJob> | undefined>();
   /** GitHub's own word for a state, as the row's. */
   const stateOf = (state: unknown, merged: boolean): PullRequest['state'] => {
     if (merged) return 'merged';
@@ -295,7 +430,11 @@ export function githubPullRequests(): PullRequests {
       signal: AbortSignal.timeout(30_000),
     });
     if (answer.status === 404) return undefined;
-    if (!answer.ok) throw new Error(`GitHub answered ${answer.status} for ${path}`);
+    if (!answer.ok) {
+      const sso = ssoPageOf(answer.headers?.get?.('x-github-sso'));
+      if (sso !== undefined) throw new GitHubSsoRefusal(ownerOf(path), sso);
+      throw new Error(`GitHub answered ${answer.status} for ${path}`);
+    }
     const body = await answer.text();
     return body.trim() === '' ? undefined : JSON.parse(body);
   };
@@ -315,6 +454,31 @@ export function githubPullRequests(): PullRequests {
     });
 
   /**
+   * `gh api -i`, answering the body with the `X-GitHub-SSO` header a refusal
+   * may carry. `-i` makes `gh` print the status line and headers on a refused
+   * request too, which a plain `gh api` swallows. A failure without that
+   * header keeps `gh`'s own words and exit kind.
+   */
+  const ghApiRead = (path: string, cwd: string): Promise<{ body: string; sso: string | undefined }> =>
+    new Promise((answer, refuse) => {
+      execFile('gh', ['api', '-i', path], { cwd, timeout: 60_000, maxBuffer: 8 << 20, windowsHide: true }, (error, out, bad) => {
+        const printed = out.toString();
+        const carriage = printed.indexOf('\r\n\r\n');
+        const split = carriage >= 0 ? carriage : printed.indexOf('\n\n');
+        const head = split >= 0 ? printed.slice(0, split) : printed;
+        const sso = ssoPageOf(ssoHeaderOf(head));
+        if (error !== null && sso === undefined) {
+          const failure = new Error(bad.toString().trim() || error.message) as NodeJS.ErrnoException;
+          failure.code = (error as NodeJS.ErrnoException).code;
+          refuse(failure);
+          return;
+        }
+        const body = split >= 0 ? printed.slice(split + (carriage >= 0 ? 4 : 2)) : '';
+        answer({ body, sso });
+      });
+    });
+
+  /**
    * One GitHub read, by the token when there is one and by `gh` when there is
    * not.
    *
@@ -325,12 +489,126 @@ export function githubPullRequests(): PullRequests {
   const read = async (path: string, token: string | undefined, cwd: string): Promise<unknown | undefined> => {
     if (token !== undefined) return readByApi(path, token);
     try {
-      const out = await ghApi(['api', path], cwd);
-      return out.trim() === '' ? undefined : JSON.parse(out);
+      const { body, sso } = await ghApiRead(path, cwd);
+      if (sso !== undefined) throw new GitHubSsoRefusal(ownerOf(path), sso);
+      return body.trim() === '' ? undefined : JSON.parse(body);
+    }
+    catch (error) {
+      if (error instanceof GitHubSsoRefusal) throw error;
+      if (ghAbsent(error) || ghNothing(error)) return undefined;
+      throw error;
+    }
+  };
+
+  /** The next page a `Link` header names, when it names one. */
+  const nextLink = (link: string | null | undefined): string | undefined => /<([^>]+)>\s*;\s*rel="next"/.exec(link ?? '')?.[1];
+
+  /**
+   * Every page of one GitHub list read, or nothing when it could not be asked.
+   *
+   * The token route follows `Link`, and `gh` slurps every page into one
+   * answer. A 404 and a machine with neither a token nor `gh` answer nothing.
+   */
+  const readAllPages = async (
+    path: string,
+    items: string,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<unknown[] | undefined> => {
+    if (token !== undefined) {
+      const found: unknown[] = [];
+      let url: string | undefined = `${API}/${path}`;
+      for (let page = 0; url !== undefined; page++) {
+        if (page >= MAXIMUM_PAGES) throw new Error(`GitHub would not stop paging ${path}`);
+        const answer = await fetch(url, {
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+          },
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (answer.status === 404) return undefined;
+        if (!answer.ok) throw new Error(`GitHub answered ${answer.status} for ${path}`);
+        const body: unknown = await answer.json();
+        if (Array.isArray(body)) found.push(...body);
+        else if (isRecord(body)) found.push(...arrayOf(body[items]));
+        url = nextLink(answer.headers?.get?.('link'));
+      }
+      return found;
+    }
+    try {
+      const out = await ghApi(['api', '--paginate', '--slurp', path], cwd);
+      const pages: unknown = out.trim() === '' ? [] : JSON.parse(out);
+      return arrayOf(pages).flatMap((page) => Array.isArray(page) ? page : isRecord(page) ? arrayOf(page[items]) : []);
     }
     catch (error) {
       if (ghAbsent(error) || ghNothing(error)) return undefined;
       throw error;
+    }
+  };
+
+  /**
+   * The required contexts of one base branch: what its protection and its
+   * rulesets name, including contexts that have not reported.
+   *
+   * Kept five minutes, as VS Code keeps them. The branch name stays exactly as
+   * the pull request gave it, since GitHub names a branch case-sensitively. A
+   * failed read answers the last value read, or says it could not be read.
+   */
+  const requiredContextsOf = async (
+    page: { owner: string; repo: string },
+    baseRef: string,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<string[] | undefined> => {
+    const key = `${page.owner}/${page.repo}@${baseRef}`;
+    const held = requiredContexts.get(key);
+    if (held !== undefined && Date.now() - held.observedAt < REQUIRED_CONTEXTS_LIFETIME) return held.contexts;
+    try {
+      const contexts = new Set<string>();
+      const branch = await read(`repos/${page.owner}/${page.repo}/branches/${encodeURIComponent(baseRef)}`, token, cwd);
+      if (isRecord(branch)) {
+        const protection = isRecord(branch.protection) ? branch.protection : undefined;
+        const required = protection !== undefined && isRecord(protection.required_status_checks) ? protection.required_status_checks : undefined;
+        if (required !== undefined && required.enforcement_level !== 'off') {
+          for (const context of arrayOf(required.contexts)) if (typeof context === 'string') contexts.add(context);
+          for (const check of arrayOf(required.checks)) if (isRecord(check) && typeof check.context === 'string') contexts.add(check.context);
+        }
+      }
+      const rules = await read(`repos/${page.owner}/${page.repo}/rules/branches/${encodeURIComponent(baseRef)}?per_page=100`, token, cwd);
+      for (const rule of arrayOf(rules)) {
+        if (!isRecord(rule) || rule.type !== 'required_status_checks' || !isRecord(rule.parameters)) continue;
+        for (const check of arrayOf(rule.parameters.required_status_checks)) {
+          if (isRecord(check) && typeof check.context === 'string') contexts.add(check.context);
+        }
+      }
+      const answer = [...contexts];
+      requiredContexts.set(key, { contexts: answer, observedAt: Date.now() });
+      return answer;
+    }
+    catch (error) {
+      if (held !== undefined) return held.contexts;
+      throw error;
+    }
+  };
+
+  /** The text of one file at a commit, when GitHub answered it as base64. */
+  const fileTextAt = async (
+    page: { owner: string; repo: string },
+    path: string,
+    sha: string,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<string | undefined> => {
+    const file = await read(`repos/${page.owner}/${page.repo}/contents/${path}?ref=${encodeURIComponent(sha)}`, token, cwd).catch(() => undefined);
+    if (!isRecord(file) || typeof file.content !== 'string' || file.encoding !== 'base64') return undefined;
+    try {
+      const binary = atob(file.content.replace(/\s/g, ''));
+      return new TextDecoder().decode(Uint8Array.from(binary, (one) => one.charCodeAt(0)));
+    }
+    catch {
+      return undefined;
     }
   };
 
@@ -472,24 +750,26 @@ export function githubPullRequests(): PullRequests {
     return { threads, reviews, comments };
   };
 
-  /** Every check on one head, and whether the required ones could be told apart. */
+  /** Every check on one head, the contexts the base requires, and what they wait for. */
   const checksIn = async (page: { owner: string; repo: string; number: string }, core: PullRequestCore, token: string | undefined, cwd: string): Promise<PullRequestChecks> => {
-    const runs = await read(`repos/${page.owner}/${page.repo}/commits/${core.headSha}/check-runs?per_page=100`, token, cwd);
-    const statuses = await read(`repos/${page.owner}/${page.repo}/commits/${core.headSha}/status`, token, cwd);
-    const required = new Set<string>();
+    const head = `repos/${page.owner}/${page.repo}/commits/${core.headSha}`;
+    // Every page of check runs, so a head with more than a hundred reports all
+    // of them; the status contexts are one short list.
+    const [runs, statuses] = await Promise.all([
+      readAllPages(`${head}/check-runs?per_page=100`, 'check_runs', token, cwd),
+      read(`${head}/status`, token, cwd),
+    ]);
     let requirednessComplete = true;
+    let required: string[] = [];
     try {
-      const protection = await read(`repos/${page.owner}/${page.repo}/branches/${encodeURIComponent(core.baseRef)}/protection/required_status_checks`, token, cwd);
-      if (isRecord(protection)) {
-        for (const context of arrayOf(protection.contexts)) if (typeof context === 'string') required.add(context);
-        for (const check of arrayOf(protection.checks)) if (isRecord(check) && typeof check.context === 'string') required.add(check.context);
-      }
+      required = await requiredContextsOf(page, core.baseRef, token, cwd) ?? [];
     }
     catch {
       requirednessComplete = false;
     }
+    const requiredSet = new Set(required);
     const checks: PullRequestCheck[] = [];
-    for (const one of arrayOf(isRecord(runs) ? runs.check_runs : undefined)) {
+    for (const one of runs ?? []) {
       if (!isRecord(one)) continue;
       const id = one.id === undefined ? undefined : String(one.id);
       const name = textOf(one.name);
@@ -503,7 +783,7 @@ export function githubPullRequests(): PullRequests {
         type: 'checkRun',
         ...(status !== undefined ? { status } : {}),
         ...(conclusion !== undefined ? { conclusion } : {}),
-        ...(requirednessComplete ? { required: required.has(name) } : {}),
+        ...(requirednessComplete ? { required: requiredSet.has(name) } : {}),
         ...(detailsUrl !== undefined ? { detailsUrl } : {}),
       });
     }
@@ -518,11 +798,127 @@ export function githubPullRequests(): PullRequests {
         name,
         type: 'statusContext',
         ...(status !== undefined ? { status: status.toUpperCase() } : {}),
-        ...(requirednessComplete ? { required: required.has(name) } : {}),
+        ...(requirednessComplete ? { required: requiredSet.has(name) } : {}),
         ...(target !== undefined ? { detailsUrl: target } : {}),
       });
     }
-    return { checks, requirednessComplete };
+    // The suites that have reported a check run are already in the list; the
+    // rest tell the classifier that something is still expected.
+    let expectedSuitesComplete = false;
+    let expectedSuites: PullRequestCheckSuite[] = [];
+    try {
+      const suites = await readAllPages(`${head}/check-suites?per_page=100`, 'check_suites', token, cwd);
+      if (suites !== undefined) {
+        expectedSuitesComplete = true;
+        expectedSuites = suites.flatMap((one): PullRequestCheckSuite[] => {
+          if (!isRecord(one) || one.id === undefined) return [];
+          const app = isRecord(one.app) ? one.app : undefined;
+          const status = textOf(one.status);
+          const conclusion = textOf(one.conclusion);
+          const reported = typeof one.latest_check_runs_count === 'number' ? one.latest_check_runs_count : 0;
+          return [{
+            id: String(one.id),
+            name: textOf(app?.name) ?? textOf(app?.slug) ?? 'unknown',
+            ...(status !== undefined ? { status } : {}),
+            ...(conclusion !== undefined ? { conclusion } : {}),
+            checkRunsReported: reported > 0,
+          }];
+        });
+      }
+    }
+    catch {
+      expectedSuitesComplete = false;
+    }
+    // While a required check has not finished, the jobs its workflow lists in
+    // `needs:` count too, so a failed one surfaces before the gate reports.
+    const annotated = await annotateRequiredDependencies(checks, required, requirednessComplete, page, core.headSha, token, cwd);
+    return {
+      checks: annotated,
+      requirednessComplete,
+      ...(requirednessComplete ? { requiredContexts: required } : {}),
+      expectedSuites,
+      expectedSuitesComplete,
+    };
+  };
+
+  /**
+   * Marks each check a required check waits for through its workflow's
+   * `needs:`, directly or through other jobs.
+   *
+   * Only required checks that have not finished need it: once one has
+   * finished, its own result decides, since an aggregate gate may tolerate
+   * the failure of a job it needs. Nothing is read without a YAML reader.
+   */
+  const annotateRequiredDependencies = async (
+    checks: PullRequestCheck[],
+    required: string[],
+    requirednessComplete: boolean,
+    page: { owner: string; repo: string },
+    headSha: string,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<PullRequestCheck[]> => {
+    if (parseYaml === undefined || !requirednessComplete) return checks;
+    const unfinished = required.filter((name) => {
+      const own = checks.filter((check) => check.name === name && check.required !== false);
+      return own.length === 0 || own.some((check) => pullRequestCheckState(check) === 'pending');
+    });
+    if (unfinished.length === 0) return checks;
+    // The checks of one workflow run, so a job's dependencies are looked up in
+    // the workflow that reported them.
+    const runChecks = new Map<string, PullRequestCheck[]>();
+    for (const check of checks) {
+      const runId = /\/runs\/(\d+)/.exec(check.detailsUrl ?? '')?.[1];
+      if (check.type !== 'checkRun' || runId === undefined) continue;
+      const group = runChecks.get(runId);
+      if (group === undefined) runChecks.set(runId, [check]);
+      else group.push(check);
+    }
+    const workflowJobsOf = async (runId: string): Promise<Map<string, WorkflowJob> | undefined> => {
+      const key = `${page.owner}/${page.repo}@${headSha}#${runId}`;
+      if (workflowJobs.has(key)) return workflowJobs.get(key);
+      const run = await read(`repos/${page.owner}/${page.repo}/actions/runs/${runId}`, token, cwd).catch(() => undefined);
+      const path = isRecord(run) ? textOf(run.path) : undefined;
+      const text = path === undefined ? undefined : await fileTextAt(page, path, headSha, token, cwd);
+      const jobs = text === undefined ? undefined : workflowJobsIn(parseYaml(text));
+      workflowJobs.set(key, jobs);
+      if (workflowJobs.size > MOST_WORKFLOW_JOBS) {
+        const oldest = workflowJobs.keys().next().value;
+        if (oldest !== undefined) workflowJobs.delete(oldest);
+      }
+      return jobs;
+    };
+    const requiredBy = new Map<PullRequestCheck, Set<string>>();
+    for (const name of unfinished) {
+      const groups = [...runChecks.entries()].filter(([, group]) => group.some((check) => check.name === name));
+      const runs: { checks: PullRequestCheck[]; jobs: { job: WorkflowJob; pattern: RegExp }[]; definitions: Map<string, WorkflowJob> }[] = [];
+      for (const [runId, group] of groups) {
+        const definitions = await workflowJobsOf(runId);
+        if (definitions === undefined) continue;
+        runs.push({ checks: group, jobs: [...definitions.values()].map((job) => ({ job, pattern: jobCheckName(job) })), definitions });
+      }
+      // A job named literally in any workflow is the required check's. A name
+      // that is only an expression could be anything, so it never is.
+      const literal = runs.some((run) => run.jobs.some(({ job, pattern }) => !hasExpression(job.name) && pattern.test(name)));
+      for (const run of runs) {
+        const gates = run.jobs
+          .filter(({ job, pattern }) => (literal ? !hasExpression(job.name) : !isOnlyExpression(job.name)) && pattern.test(name))
+          .map(({ job }) => job.id);
+        const dependencies = transitiveNeeds(run.definitions, gates);
+        if (dependencies.size === 0) continue;
+        for (const check of run.checks) {
+          if (check.name === name) continue;
+          if (!reportingJobs(run.jobs, check.name).some((job) => dependencies.has(job.id))) continue;
+          const set = requiredBy.get(check) ?? new Set<string>();
+          set.add(name);
+          requiredBy.set(check, set);
+        }
+      }
+    }
+    return checks.map((check) => {
+      const set = requiredBy.get(check);
+      return set === undefined ? check : { ...check, requiredBy: [...set].sort() };
+    });
   };
 
   const jobsIn = (raw: unknown): PullRequestJob[] => arrayOf(isRecord(raw) ? raw.jobs : undefined).flatMap((one) => {

@@ -578,6 +578,14 @@ describe('teams, projects and memberships', () => {
     expect(offered('user.primary')).toContain('--unset');
   });
 
+  it('says a removal revokes the credential and closes live connections', async () => {
+    await cli('user.add', { id: 'ada' });
+    expect(await plain('user.rm', { id: 'ada' }))
+      .toBe('Removed ada. Their credentials are revoked and their live connections are closed.\n');
+    expect(held().users).toEqual([]);
+    await expect(cli('user.rm', { id: 'ada' })).rejects.toThrow('No user called ada.');
+  });
+
   it('says what each person may charge their work to, and takes it away', async () => {
     await cli('team.add', { id: 'backend' });
     await cli('project.add', { id: 'controllr' });

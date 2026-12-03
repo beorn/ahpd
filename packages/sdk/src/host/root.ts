@@ -7,7 +7,10 @@ import { REMOTE_SESSIONS_META } from '../sessions/remotesession.js';
 import { sdkVersion } from '../version.js';
 import { accepts } from '../utils/configvalues.js';
 import { clientOwnedApprovalRootConfigKeys, vscodeRootProperties } from '../vscoderootconfig.js';
-import { CLIENT_QUEUE_BYTES, MINIMUM_LIMIT_BYTES, REPLAY_BYTES } from './limits.js';
+import {
+  CLIENT_QUEUE_BYTES, MINIMUM_LIMIT_BYTES, REPLAY_BYTES,
+  TCP_CONNECTIONS_PER_CLIENT, TCP_CONNECTIONS_PER_HOST, TCP_CONNECTIONS_PER_PERSON,
+} from './limits.js';
 import { ROOT } from './channels.js';
 import type { Connection, HostOptions } from '../types/host.js';
 import { agentRefusal } from './common.js';
@@ -415,7 +418,8 @@ export function createRoot(ctx: HostContext): Root {
    * where the catalogue lists; and this host's own `changeWords`, which says
    * where a commit message and a pull request's words come from, with
    * `clientQueueBytes` and `replayBytes` beside it, which bound what this host
-   * holds for a client that is not reading (`limits.ts`). The rest are
+   * holds for a client that is not reading, and the three `tcpConnectionsPer*`
+   * keys, which bound the sockets it holds (`limits.ts`). The rest are
    * declared, which is what a client draws its controls from.
    */
   const ROOT_CONFIG_SCHEMA = {
@@ -560,6 +564,38 @@ export function createRoot(ctx: HostContext): Root {
         title: 'Replay Bytes',
         description: `The most the replay buffer holds, in bytes, before it drops its oldest envelopes. At least ${MINIMUM_LIMIT_BYTES}; 0 sets no limit, the thousand envelopes alone, as VS Code's host replays.`,
         default: REPLAY_BYTES,
+      },
+      /*
+       * Three counts of TCP connections, read at each create.
+       *
+       * A connection to a destination on this host's network is a socket and a
+       * file descriptor, and a client asks for one with no ceiling of its own,
+       * so this host bounds what it holds as VS Code's host does: 256 on one
+       * AHP connection, 512 across the host, and 256 for one person across
+       * their connections. A connection with no person counts against the
+       * first two only, since there is nobody to hold the third against.
+       *
+       * The least is 1 rather than a byte figure, and 0 sets no limit, as the
+       * two limits above. A `number` with its least value in the description,
+       * for the reason `clientQueueBytes` above is.
+       */
+      tcpConnectionsPerClient: {
+        type: 'number',
+        title: 'TCP Connections Per Client',
+        description: 'The most TCP connections one AHP connection may hold open at once. At least 1; 0 sets no limit.',
+        default: TCP_CONNECTIONS_PER_CLIENT,
+      },
+      tcpConnectionsPerHost: {
+        type: 'number',
+        title: 'TCP Connections Per Host',
+        description: 'The most TCP connections this host may hold open across every connection. At least 1; 0 sets no limit.',
+        default: TCP_CONNECTIONS_PER_HOST,
+      },
+      tcpConnectionsPerPerson: {
+        type: 'number',
+        title: 'TCP Connections Per Person',
+        description: 'The most TCP connections one person may hold open across their connections. At least 1; 0 sets no limit.',
+        default: TCP_CONNECTIONS_PER_PERSON,
       },
     },
   };

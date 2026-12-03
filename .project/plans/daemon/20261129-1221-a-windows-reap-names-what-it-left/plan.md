@@ -1,7 +1,7 @@
 ---
 title: A Windows reap names what it left
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -44,7 +44,7 @@ The facts were checked at `c9ff811e0`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-windows-reap-names-what-it-left](task-01-a-windows-reap-names-what-it-left.md) | implemented | - |
+| [01 - a-windows-reap-names-what-it-left](task-01-a-windows-reap-names-what-it-left.md) | done | - |
 
 ## Risks and tradeoffs
 

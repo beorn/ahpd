@@ -217,6 +217,21 @@ describe('a client that is not reading', () => {
     ]);
   });
 
+  it('says it once when the line goes to the client it is about, as a client watching the host log gets it', () => {
+    const said: string[] = [];
+    const socket = wire(() => LIMIT + 1);
+    // The host's log line is sent to every client watching the log, the
+    // closed one too.
+    const peer = createPeer(socket, {
+      limit: () => LIMIT,
+      log: (line) => { said.push(line); peer.notify('otlp/exportLogs', { line }); },
+    });
+    peer.notify('action', {});
+    expect(socket.written).toEqual([]);
+    expect(socket.isOpen()).toBe(false);
+    expect(said).toHaveLength(1);
+  });
+
   it('is read at each send, so a limit pushed while the host runs applies to the next frame', () => {
     let limit = 2 * LIMIT;
     // At the first limit and past the second by more than the frame in

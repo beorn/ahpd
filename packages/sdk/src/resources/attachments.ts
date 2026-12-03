@@ -131,6 +131,14 @@ export async function partsOf(
   const parts: Part[] = [{ type: 'text', text }];
   const references: string[] = [];
   for (const one of attachments ?? []) {
+    /*
+     * A skill resource is the completion's link to the skill's file, not an
+     * attachment: the composer's text already runs the skill by `/name`. It
+     * gets no part and no line in the reference block, as VS Code's prompts
+     * skip one.
+     */
+    const held = bag(one);
+    if (held.type === 'resource' && held.displayKind === 'skill') continue;
     const part = await partOf(one, options);
     if (part === undefined) references.push(referenceFor(one));
     else parts.push(part);

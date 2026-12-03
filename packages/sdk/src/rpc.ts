@@ -13,19 +13,7 @@
  * whichever method it arrived at, and the sentence is the same one.
  */
 
-import type { Bounding, Handler, Peer, Request, Wire } from './types/rpc.js';
-
-const removedClose = Symbol('principal removed close');
-type RemovedClose = { [removedClose]?: () => void };
-
-/** Carry a native WebSocket close reason without changing the public Wire or Peer. */
-export const withRemovedClose = (wire: Wire, close: () => void): Wire => Object.assign(wire, { [removedClose]: close });
-
-export const closeRemovedPeer = (peer: Peer & RemovedClose): void => {
-  const close = peer[removedClose];
-  if (close === undefined) peer.close();
-  else close();
-};
+import type { Bounding, Defer, Handler, Peer, Request, Wire } from './types/rpc.js';
 
 export const PARSE_ERROR = -32700;
 export const INVALID_REQUEST = -32600;
@@ -43,6 +31,22 @@ export const INVALID_PARAMS = -32602;
 export const OWNED_CREATION_NOT_FOUND = -32013;
 export const RESUME_METADATA_MISSING = -32014;
 export const INTERNAL_ERROR = -32603;
+
+/**
+ * The refusal of a record another owner holds: `INVALID_PARAMS` and its own words, marked as an access refusal.
+ *
+ * The mark is what lets the host write the access line for it wherever it is caught, since the modules that
+ * throw it have no connection or log of their own. `record` is the id the message names.
+ */
+export const ownerRefusal = (message: string, record: string): RpcError =>
+  new RpcError(INVALID_PARAMS, message, { access: 'deny', rule: 'owner', record });
+
+/** Whether an error is one `ownerRefusal` built, and the record it names. */
+export const ownerRefused = (error: unknown): { record: string } | undefined => {
+  if (!(error instanceof RpcError) || error.code !== INVALID_PARAMS) return undefined;
+  const data = error.data as { access?: unknown; rule?: unknown; record?: unknown } | undefined;
+  return data?.access === 'deny' && data.rule === 'owner' && typeof data.record === 'string' ? { record: data.record } : undefined;
+};
 
 /**
  * An error carrying a JSON-RPC code, and whatever the client needs to act.
@@ -184,8 +188,10 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    * that reports a total keeps these, because only it is ever read against
    * one.
    */
-  const sizes: number[] = [];
+  const sizes: { size: number; windowed: boolean }[] = [];
   let sized = 0;
+  // The windowed frames still held, which are not counted against the bound.
+  let windowedSized = 0;
 
   /**
    * The frames the socket has handed over, let go of: a frame is gone once
@@ -193,17 +199,23 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    * `held` is what the socket holds now.
    */
   const drained = (held: number): void => {
-    while (sizes.length > 0 && sized - (sizes[0] ?? 0) >= held) sized -= sizes.shift() ?? 0;
+    while (sizes.length > 0 && sized - (sizes[0]?.size ?? 0) >= held) {
+      const gone = sizes.shift();
+      if (gone === undefined) return;
+      sized -= gone.size;
+      if (gone.windowed) windowedSized -= gone.size;
+    }
   };
 
   /** One frame written to the socket, weighed in the bytes it goes out as. */
-  const wrote = (text: string): void => {
+  const wrote = (text: string, windowed = false): void => {
     const held = wire.buffered?.();
     if (held === undefined) return;
     drained(held);
     const size = Buffer.byteLength(text, 'utf8');
-    sizes.push(size);
+    sizes.push({ size, windowed });
     sized += size;
+    if (windowed) windowedSized += size;
   };
 
   /**
@@ -215,7 +227,8 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
    * frame that is not sent yet, which is the part the client has not taken:
    * what counts is what waits behind the frame it is reading, so a single
    * frame larger than the limit is sent whole and a client that stops reading
-   * after it is closed on the next.
+   * after it is closed on the next. A windowed channel's frames are held to
+   * their credit rather than to this bound, so they are left out of it.
    *
    * False for a wire that cannot say - the in-process pair - and for a peer
    * nobody bounded: a connection with no queue behind it cannot fall behind.
@@ -225,22 +238,20 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     const held = wire.buffered?.();
     if (held === undefined) return undefined;
     drained(held);
-    const holding = Math.max(0, (sizes[0] ?? 0) - Math.max(0, sized - held));
-    const queued = Math.max(0, held - holding);
+    const holding = Math.max(0, (sizes[0]?.size ?? 0) - Math.max(0, sized - held));
+    const queued = Math.max(0, held - holding - windowedSized);
     return queued > bound.limit() ? queued : undefined;
   };
 
-  const close = (removed = false): void => {
+  const close = (code?: number, reason?: string): void => {
     for (const [id, held] of [...waiting]) {
       waiting.delete(id);
       held.settle(new RpcClosed(held.method));
     }
-    const named = removed ? (wire as Wire & RemovedClose)[removedClose] : undefined;
-    if (named === undefined) wire.close();
-    else named();
+    wire.close(code, reason);
   };
 
-  const peer: Peer & RemovedClose = {
+  const peer: Peer = {
     send: (message) => {
       if (!wire.isOpen()) return;
       const queued = behind();
@@ -251,9 +262,15 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
          * what is in the queue either, so writing one more would be holding
          * more for somebody who has stopped. What it missed is what a
          * reconnect is answered with.
+         *
+         * Closed before the line is said: the line is a host log line, which
+         * goes to every client watching the host's log, this one too. Said
+         * first, it came back here still open and still behind, said itself
+         * again, and the daemon died of the stack.
          */
-        bound?.log?.(`held ${queued} bytes for a client that is not reading, past the ${bound.limit()} it is allowed, and was closed`, 'warn');
+        const limit = bound.limit();
         peer.close();
+        bound.log?.(`held ${queued} bytes for a client that is not reading, past the ${limit} it is allowed, and was closed`, 'warn');
         return;
       }
       const text = JSON.stringify(message);
@@ -262,6 +279,14 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     },
     notify: (method, params) => {
       peer.send({ jsonrpc: '2.0', method, params });
+    },
+    // A windowed channel's messages: held to their credit, so they are
+    // written without the queue bound and without counting against it.
+    unbounded: (message) => {
+      if (!wire.isOpen()) return;
+      const text = JSON.stringify(message);
+      wrote(text, true);
+      wire.send(text);
     },
     // The same socket, without this host having anything to say about the
     // frame: it was written by the host on the other end of a relayed one.
@@ -316,8 +341,7 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
         failure.data,
       ));
     },
-    close: () => close(),
-    [removedClose]: () => close(true),
+    close,
     // Reported rather than kept: what the socket holds is the socket's own
     // number, and it moves with what the client reads.
     buffered: () => wire.buffered?.(),
@@ -393,9 +417,19 @@ export function receive(raw: string, peer: Peer, handle: Handler): void {
     : {}) as Record<string, unknown>;
 
   void (async () => {
+    const deferred: (() => void)[] = [];
+    const defer: Defer = (after) => { deferred.push(after); };
     try {
-      const result = await handle({ method, params }, peer);
+      const result = await handle({ method, params }, peer, defer);
       if (id !== undefined) peer.send({ jsonrpc: '2.0', id, result: resultFrame(result) });
+      // What the handler held back until its answer was out, in order. The
+      // answer is already written, so a step that throws must not reach the
+      // catch below and answer the same id a second time; the steps after it
+      // still run.
+      for (const after of deferred) {
+        try { after(); }
+        catch { /* the answer stands; nothing is sent for a late step */ }
+      }
     } catch (error) {
       if (id === undefined) return;
       const shaped = rpcShaped(error);

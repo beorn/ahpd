@@ -30,7 +30,9 @@ import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '..
 import { actorFields } from '../access/actor.js';
 import type { ActorRecord } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
+import { valueAt } from '../host/toolpaths.js';
 import { toMcpContent } from './mcpcontent.js';
+import type { LogLevel } from '../log.js';
 import type { BoundTool } from '../types/agent.js';
 import type { ResourceRuleAnswer } from '../types/users.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS, type ClientCallAnswer } from './clientcalls.js';
@@ -95,6 +97,31 @@ export type MayRunTool = (
   resources?: readonly string[],
 ) => Promise<boolean> | boolean;
 
+/**
+ * One line a served MCP server writes to its own log.
+ *
+ * The message is what a client reads in that server's output channel, and the
+ * level says which subscriptions it reaches. A request's headers never go into
+ * one: the authorization header is the token that reaches the upstream.
+ */
+export interface McpTrafficLine {
+  level: LogLevel;
+  message: string;
+}
+
+/** Where a served server's log is written as its traffic passes. */
+export type McpTraffic = (line: McpTrafficLine) => void;
+
+/** Tell the log a line, never letting a log that throws fail the traffic. */
+const told = (traffic: McpTraffic | undefined, line: McpTrafficLine): void => {
+  try {
+    traffic?.(line);
+  }
+  catch {
+    // A record is worth less than the request it describes.
+  }
+};
+
 /** One session's endpoint, as a backend is handed it. */
 export interface ToolsEndpoint {
   /** Where the server is, absolute, on the host's own listener. */
@@ -148,15 +175,28 @@ export interface ProxyUpstream {
   name?: string;
   /** Headers its configuration names, sent on every request. */
   headers?: Record<string, string>;
+  /**
+   * How long one request that carries a body may wait for the answer, and
+   * between two events of a stream, in milliseconds.
+   *
+   * Unset is the host's own `clientToolTimeoutMs`; zero is no bound. A `GET`
+   * asks for the server's stream, which is silent between events by design, so
+   * it has no bound past its headers.
+   */
+  timeoutMs?: number;
+  /**
+   * The most one event-stream answer may run in total, in milliseconds.
+   *
+   * Unset is the host's own `mcpStreamMaxMs`; zero is no maximum.
+   */
+  streamMaxMs?: number;
   /** The token to send now, in place of a configured Authorization while it answers one. */
   tokenNow?: () => string | undefined;
   /** Told when the upstream refuses the token it was sent. */
   refused?: (refusal: UpstreamRefusal) => void;
   /**
-   * How long one request may wait for the upstream's answer, in milliseconds.
-   *
-   * Unset is UPSTREAM_ANSWER_BUDGET_MS; zero is no bound, for a server that
-   * answers slowly by design.
+   * The fork's original spelling for the answer timeout, in milliseconds.
+   * `timeoutMs` takes precedence when both are supplied.
    */
   answerBudgetMs?: number;
   /** Wait for a replacement credential for the named call, with endpoint cancellation. */
@@ -185,6 +225,14 @@ export interface ToolsServerOptions {
    * zero is no limit.
    */
   timeoutMs?: number;
+  /**
+   * The most one event-stream answer through a pass-through may run in total,
+   * in milliseconds, from `mcpStreamMaxMs`.
+   *
+   * Zero is no maximum, which is the default. A pass-through's own `streamMaxMs`
+   * wins over this.
+   */
+  streamMaxMs?: number;
   /** Where a call that ran out is said, once. */
   onProblem?: (message: string) => void;
   /**
@@ -221,12 +269,16 @@ export interface ToolsServers {
     toolsChanged?: ToolsChanged,
     mayRun?: MayRunTool,
     caller?: () => ServingCaller,
+    traffic?: McpTraffic,
   ): ToolsEndpoint | undefined;
   /**
    * Open a pass-through to one upstream MCP server, under a path and a token
    * of its own. Undefined where nothing can be served, as for `open`.
+   *
+   * `traffic` is told about each request and answer the pass-through carries,
+   * for the server's own log. It is never told a request header.
    */
-  openProxy(upstream: ProxyUpstream): ProxyEndpoint | undefined;
+  openProxy(upstream: ProxyUpstream, traffic?: McpTraffic): ProxyEndpoint | undefined;
   /** Answer a request for one of the endpoints open here, or nothing for a path that is not one. */
   request(request: Request): Promise<Response | undefined>;
 }
@@ -247,6 +299,9 @@ const DECODER = new TextDecoder();
 interface Proxied extends ProxyUpstream {
   token: string;
   inflight: Set<AbortController>;
+  traffic?: McpTraffic | undefined;
+  timeoutMs: number;
+  streamMaxMs: number;
 }
 
 /** One parameter of a `WWW-Authenticate` challenge: `scope` (RFC 6750 §3) or `resource_metadata` (RFC 9728 §5.1). */
@@ -279,6 +334,21 @@ const callIdIn = (body: ArrayBuffer | undefined): string | undefined => {
   if (typeof meta !== 'object' || meta === null) return undefined;
   const callId = (meta as { callId?: unknown }).callId;
   return typeof callId === 'string' && callId !== '' ? callId : undefined;
+};
+
+/** The JSON-RPC method a request body names, where it names one. */
+const methodIn = (body: ArrayBuffer | undefined): string | undefined => {
+  if (body === undefined || body.byteLength === 0) return undefined;
+  let said: unknown;
+  try {
+    said = JSON.parse(new TextDecoder().decode(body));
+  }
+  catch {
+    return undefined;
+  }
+  if (typeof said !== 'object' || said === null || Array.isArray(said)) return undefined;
+  const method = (said as { method?: unknown }).method;
+  return typeof method === 'string' ? method : undefined;
 };
 
 /**
@@ -353,6 +423,13 @@ const refusedFrame = (sent: ArrayBuffer | undefined, message: string): unknown =
   return answers.length === 0 ? undefined : answers;
 };
 
+/** The configured name or host used in upstream failure messages. */
+const upstreamLabel = (proxied: Proxied): string => {
+  if (proxied.name !== undefined) return proxied.name;
+  try { return new URL(proxied.url).host; }
+  catch { return 'The upstream MCP server'; }
+};
+
 /**
  * Forward one request to the endpoint's upstream and stream its answer back.
  *
@@ -368,27 +445,33 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   }
   const abort = new AbortController();
   proxied.inflight.add(abort);
-  const sent = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
-  /*
-   * A request that carries one is waiting for an answer, and that wait is
-   * bounded here (#39585): the child's own MCP client gives up at 300 s, and
-   * until then a stopped upstream is silence - neither an answer nor a reason
-   * to stop waiting. The bound runs to the end of the answer's body and not
-   * only to its headers, because an upstream that sends headers and then stalls
-   * is the same silence (@cto 2026-11-30). A `GET` asks for the server's
-   * stream, which is silent between events by design, so it has no bound past
-   * the headers - which is where it was before.
-   *
-   * The turn's abort still ends the call at once; whichever fires first.
-   */
-  const budgetMs = proxied.answerBudgetMs ?? UPSTREAM_ANSWER_BUDGET_MS;
-  const bounded = sent !== undefined && budgetMs > 0;
+  let sent: ArrayBuffer | undefined;
+  try {
+    sent = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
+  }
+  catch (error) {
+    proxied.inflight.delete(abort);
+    throw error;
+  }
+  // Trace only the served channel's request body. Headers carry credentials.
+  if (proxied.traffic !== undefined) {
+    const text = sent === undefined || sent.byteLength === 0 ? '' : ` ${DECODER.decode(sent)}`;
+    told(proxied.traffic, { level: 'debug', message: `request ${methodIn(sent) ?? request.method}${text}` });
+  }
+  const budgetMs = proxied.timeoutMs;
   const budget = new AbortController();
   let expiry: ReturnType<typeof setTimeout> | undefined;
+  let cap: ReturnType<typeof setTimeout> | undefined;
+  let expired: 'idle' | 'cap' | undefined;
+  const expire = (reason: 'idle' | 'cap'): void => {
+    if (expired !== undefined) return;
+    expired = reason;
+    budget.abort();
+  };
   /** Start the bound again: from now until the answer, or until its next event. */
   const arm = (): void => {
     if (expiry !== undefined) clearTimeout(expiry);
-    expiry = bounded ? setTimeout(() => { budget.abort(); }, budgetMs) : undefined;
+    expiry = budgetMs > 0 ? setTimeout(() => { expire('idle'); }, budgetMs) : undefined;
   };
   /** Let the bound go: the answer arrived whole, or the caller has gone. */
   const hold = (): void => {
@@ -397,17 +480,25 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
   };
   const done = (): void => {
     hold();
+    if (cap !== undefined) clearTimeout(cap);
     proxied.inflight.delete(abort);
   };
   /** The upstream's silence, in one sentence named for it (#39585). */
   const waited = (): string => {
-    const name = proxied.name ?? new URL(proxied.url).host;
+    const name = upstreamLabel(proxied);
+    if (expired === 'cap') return `${name} ran past its ${proxied.streamMaxMs} ms stream maximum`;
     return `${name} tools upstream did not answer in ${secondsOf(budgetMs)} s (server ${name}, request ${requestLabel(sent, request.method)})`;
   };
   /** What that silence is answered with: the call's own error, in the call's own place. */
   const silence = (): Response => {
-    const said = refusedFrame(sent, waited());
+    const message = waited();
+    told(proxied.traffic, { level: 'error', message });
+    const said = refusedFrame(sent, message);
     return said === undefined ? new Response(null, { status: 202 }) : json(200, said);
+  };
+  const failed = (message: string): Response => {
+    told(proxied.traffic, { level: 'error', message });
+    return json(502, failure(null, -32001, message));
   };
   arm();
   const signal = AbortSignal.any([abort.signal, budget.signal]);
@@ -430,13 +521,14 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     }
     catch {
       done();
-      if (!abort.signal.aborted && budget.signal.aborted) return silence();
-      return json(502, failure(null, -32001, 'The upstream MCP server could not be reached'));
+      if (sent !== undefined && !abort.signal.aborted && budget.signal.aborted) return silence();
+      return failed(`${upstreamLabel(proxied)} could not be reached`);
     }
+    if (sent === undefined) hold();
     if (answer.status >= 300 && answer.status < 400) {
       done();
       await answer.body?.cancel();
-      return json(502, failure(null, -32001, `The upstream MCP server answered ${answer.status}, a redirect this proxy does not follow`));
+      return failed(`${upstreamLabel(proxied)} answered ${answer.status}, a redirect this proxy does not follow`);
     }
     if (answer.status !== 401 && answer.status !== 403) break;
     const challenge = challengeFrom(answer.status, answer.headers.get('www-authenticate'));
@@ -473,9 +565,16 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     // the status alone is enough to say what happened.
     const said = await answer.text().catch(() => '');
     done();
+    told(proxied.traffic, { level: 'error', message: `answer ${answer.status}` });
     const refusal = refusedFrame(sent, saidBy(said) ?? `This server needs a sign-in: the request was refused with ${String(answer.status)} before it ran`);
     return refusal === undefined ? new Response(null, { status: 202 }) : json(200, refusal);
   }
+  // The final answer, after any refusal a person answered by signing in: one
+  // request has one answer, and a 4xx or 5xx is the server reporting an error.
+  told(proxied.traffic, {
+    level: answer.status >= 400 ? 'error' : 'trace',
+    message: `answer ${answer.status}`,
+  });
   const back = new Headers();
   for (const name of RETURNED) {
     const value = answer.headers.get(name);
@@ -494,7 +593,7 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
    * through, with the bound restarted on each event, and the refusal written
    * into the stream where none comes.
    */
-  if (bounded && !events) {
+  if (sent !== undefined && budgetMs > 0 && !events) {
     let whole: ArrayBuffer | undefined;
     try {
       whole = await answer.arrayBuffer();
@@ -505,47 +604,45 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     done();
     if (whole === undefined) {
       if (!abort.signal.aborted && budget.signal.aborted) return silence();
-      return json(502, failure(null, -32001, 'The upstream MCP server stopped before it answered'));
+      return failed(`${upstreamLabel(proxied)} stopped before it answered`);
     }
     return new Response(whole.byteLength === 0 ? null : whole, { status: answer.status, headers: back });
   }
   const reader = answer.body.getReader();
-  let held: ReadableStreamDefaultController<Uint8Array> | undefined;
-  let resumed: (() => void) | undefined;
   let gone = false;
-  const pump = async (): Promise<void> => {
-    try {
-      for (;;) {
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
         const part = await reader.read();
         if (gone) return;
         if (part.done) {
-          held?.close();
           done();
+          controller.close();
           return;
         }
-        arm();
-        held?.enqueue(part.value);
-        // The reader sets the pace: nothing is read ahead of what it has room for.
-        if ((held?.desiredSize ?? 1) > 0) continue;
-        await new Promise<void>((again) => { resumed = again; });
+        if (events && sent !== undefined) {
+          arm();
+          if (cap === undefined && proxied.streamMaxMs > 0) {
+            cap = setTimeout(() => { expire('cap'); }, proxied.streamMaxMs);
+          }
+        }
+        controller.enqueue(part.value);
       }
-    }
-    catch (problem) {
-      done();
-      if (gone) return;
-      if (!abort.signal.aborted && budget.signal.aborted && held !== undefined) {
-        const said = refusedFrame(sent, waited());
-        if (said !== undefined) held.enqueue(ENCODER.encode(`data: ${JSON.stringify(said)}\n\n`));
-        held.close();
-        return;
+      catch (problem) {
+        done();
+        if (gone) return;
+        if (!abort.signal.aborted && budget.signal.aborted) {
+          const message = waited();
+          told(proxied.traffic, { level: 'error', message });
+          const said = refusedFrame(sent, message);
+          if (said !== undefined) controller.enqueue(ENCODER.encode(`data: ${JSON.stringify(said)}\n\n`));
+          controller.close();
+          return;
+        }
+        controller.error(problem);
       }
-      held?.error(problem);
-    }
-  };
-  const body = new ReadableStream<Uint8Array>({
-    start: (controller) => { held = controller; void pump(); },
-    pull: () => { resumed?.(); resumed = undefined; },
-    cancel: () => { gone = true; done(); void reader.cancel(); },
+    },
+    cancel: () => { gone = true; done(); return reader.cancel(); },
   });
   return new Response(body, { status: answer.status, headers: back });
 };
@@ -621,6 +718,8 @@ export interface ToolsServing {
   toolsChanged?: ToolsChanged | undefined;
   /** Asked before a call is run, for a backend that cannot be in the path. */
   mayRun?: MayRunTool | undefined;
+  /** Where this server's own log is written as its requests and answers pass. */
+  traffic?: McpTraffic | undefined;
   /** The `GET` streams open for this serving, where it holds any. */
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
   /** Who the caller is and what their file rules reach, asked at each call, where the caller is bounded. */
@@ -808,7 +907,7 @@ const heldToRules = (
   if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { ...ids, tool: name, resource: '-', rule: rules }) };
   const resources: string[] = [];
   for (const key of declared) {
-    const said = input[key];
+    const said = Object.hasOwn(input, key) ? input[key] : valueAt(input, key);
     if (typeof said !== 'string') {
       return {
         refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,
@@ -980,7 +1079,19 @@ export const answerTools = async (request: Request, serving: ToolsServing, info:
   // A notification is answered with the fact that it was heard, which is
   // `notifications/initialized` and nothing else this server expects.
   if (said.id === undefined) return new Response(null, { status: 202 });
-  return json(200, await answered(serving, said, info));
+  const method = typeof said.method === 'string' ? said.method : 'a request';
+  told(serving.traffic, {
+    level: 'debug',
+    message: `request ${method}${said.params === undefined ? '' : ` ${JSON.stringify(said.params)}`}`,
+  });
+  const out = await answered(serving, said, info);
+  const outcome = out.result;
+  const wentWrong = 'error' in out || (typeof outcome === 'object' && outcome !== null && (outcome as { isError?: unknown }).isError === true);
+  told(serving.traffic, {
+    level: wentWrong ? 'error' : 'trace',
+    message: `answer ${method}${wentWrong ? ': failed' : ''}`,
+  });
+  return json(200, out);
 };
 
 /**
@@ -1012,7 +1123,7 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
   const info = { name: options.name ?? 'ahpd', version: options.version ?? '0' };
 
   return {
-    open: (tools, runClient, toolsChanged, mayRun, caller) => {
+    open: (tools, runClient, toolsChanged, mayRun, caller, traffic) => {
       const origin = options.origin();
       if (origin === undefined) return undefined;
       const path = `${TOOLS_PREFIX}/${crypto.randomUUID()}`;
@@ -1024,6 +1135,7 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         toolsChanged: toolsChanged ?? 'list',
         mayRun,
         caller,
+        traffic,
         streams: new Set(),
         timeoutMs: options.timeoutMs,
         onProblem: options.onProblem,
@@ -1050,12 +1162,19 @@ export const toolServers = (options: ToolsServerOptions): ToolsServers => {
         },
       };
     },
-    openProxy: (upstream) => {
+    openProxy: (upstream, traffic) => {
       const origin = options.origin();
       if (origin === undefined) return undefined;
       const path = `${TOOLS_PREFIX}/${crypto.randomUUID()}`;
       const token = crypto.randomUUID();
-      proxies.set(path, { ...upstream, token, inflight: new Set() });
+      proxies.set(path, {
+        ...upstream,
+        token,
+        traffic,
+        inflight: new Set(),
+        timeoutMs: upstream.timeoutMs ?? upstream.answerBudgetMs ?? options.timeoutMs ?? UPSTREAM_ANSWER_BUDGET_MS,
+        streamMaxMs: upstream.streamMaxMs ?? options.streamMaxMs ?? 0,
+      });
       return {
         url: `${origin.replace(/\/$/, '')}${path}`,
         token,

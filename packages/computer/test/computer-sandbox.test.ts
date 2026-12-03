@@ -12,6 +12,7 @@ import {
 import { closeAll, keeping } from './support/closing.js';
 import type { HostOptions } from '../../sdk/src/types/host.js';
 import { clearFolder } from '../../../tools/holders.ts';
+import { accepts } from '../../sdk/src/utils/configvalues.js';
 
 /*
  * The sandbox as this plugin hosts it: the root `sandbox` property it
@@ -43,11 +44,15 @@ const load = async (options: Record<string, unknown>) => {
   return result;
 };
 
-it('declares the root sandbox property through a provider configuration, VS Code\'s own, and no other setting', async () => {
+it('declares the root sandbox and sandboxProfile properties through a provider configuration, VS Code\'s own, and no other setting', async () => {
   const { options } = await load({ command: process.execPath, args: [FIXTURE], sessionSetting: false });
   const declared = options.providerConfigurations ?? [];
   expect(declared.map((one) => one.provider)).toEqual(['sandbox']);
-  expect(Object.keys(declared[0]?.properties ?? {})).toEqual(['sandbox']);
+  expect(Object.keys(declared[0]?.properties ?? {})).toEqual(['sandbox', 'sandboxProfile']);
+  expect(declared[0]?.settings).toEqual([
+    { key: 'sandbox', group: 'Agent Sandbox' },
+    { key: 'sandboxProfile', group: 'Agent Sandbox' },
+  ]);
   expect(declared[0]?.properties['sandbox']).toMatchObject({
     type: 'object',
     title: 'Agent Sandbox',
@@ -58,6 +63,20 @@ it('declares the root sandbox property through a provider configuration, VS Code
       allowedNetworkDomains: { type: 'array' },
     },
   });
+  const profile = declared[0]?.properties['sandboxProfile'];
+  expect(profile).toMatchObject({
+    type: 'object',
+    title: 'Sandbox Profile',
+    properties: {
+      id: { type: 'string', title: 'ID' },
+      name: { type: 'string', title: 'Name' },
+      sandbox: { type: 'object', title: 'Agent Sandbox' },
+    },
+  });
+  // No property is required: `{}` is how a client clears the profile.
+  expect(profile).not.toHaveProperty('required');
+  expect(accepts(profile, {})).toBe(true);
+  expect(accepts(profile, { id: 'p1', name: 'Strict', sandbox: { enabled: 'on' } })).toBe(true);
 });
 
 it('makes a machine for a sandboxed session to host the runtime, with VS Code\'s options, and one for any other session without them', async () => {

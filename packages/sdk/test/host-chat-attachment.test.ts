@@ -189,7 +189,7 @@ describe('a chat attached to a message', () => {
       ...machine(),
       users: directory({
         ana: ['session:write', 'session:read', 'session:create', 'chat:create', 'chat:send', 'chat:turns'],
-        gus: ['chat:send', 'chat:turns'],
+        gus: ['chat:send', 'chat:turns', 'session:others'],
       }),
     });
     const ana = await withRole(made, 'ana');

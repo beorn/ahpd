@@ -174,8 +174,17 @@ THEN the turn stays open, and that answer is part of it
 AND the turn ends at the result that names the steering message.
 WHEN a message waits in the queue meanwhile
 THEN it starts only after that result.
-WHEN a result names no prompt
+WHEN a result names no prompt, the command's own `status` frame or first message named none, and the CLI has named prompts before
+THEN it is a command of the CLI's own, such as the answer to a background task's notification, and ends no turn
+AND the turn's steering stays handed on.
+WHEN any other result names no prompt
 THEN it ends the turn.
+WHEN a steering message is with the CLI and the CLI aborts the request in flight, which it does for a message sent at `priority: 'now'`
+THEN a result that names the turn's prompt keeps the turn open, whether it is a `success` or an `error_during_execution` with `terminal_reason: aborted_streaming`
+AND it shows nothing
+AND the turn ends at the result that names the steering message.
+WHEN any other error result names the turn's prompt
+THEN the turn fails.
 WHEN the turn is stopped while the CLI holds the steering message, which it has not taken into the turn
 THEN a turn of its own opens at once, under the uuid the message was sent with, carrying the message
 AND it names the message in `queuedMessageId`

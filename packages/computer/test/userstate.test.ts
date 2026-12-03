@@ -1,10 +1,24 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { devContainer } from '../src/devcontainer.js';
 import {
+  STATE_PATH,
   USER_STATE_FOLDERS,
   buildLinkCommand,
   devContainerId,
@@ -14,8 +28,10 @@ import {
   stateVolumeLabels,
   stateVolumeName,
 } from '../src/userstate.js';
+import type { StateLinkProgress } from '../src/userstate.js';
 import { closeAll, keepingPort } from './support/closing.js';
 import type { ContainerSink, ContainerUserState } from '../../sdk/src/types/containers.js';
+import { posix } from '../../../tools/posix.ts';
 import { PROCESS_CASE_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -91,6 +107,11 @@ it('links the nested host and each agent session folder', () => {
 it('reads what the link script did', () => {
   const progress = parseLinkOutput([
     'vscode-state:step:folders',
+    'vscode-state:uid:root',
+    'vscode-state:capEff:000000000000000f',
+    'vscode-state:stateOwner:root',
+    'vscode-state:volumeOwner:user',
+    'vscode-state:missing:CAP_CHOWN',
     'vscode-state:folder:restored',
     'vscode-state:folder:moved',
     'vscode-state:folder:created',
@@ -103,6 +124,14 @@ it('reads what the link script did', () => {
   expect(progress).toEqual({
     step: 'folders',
     homeFound: true,
+    scriptUser: 'root',
+    capChown: true,
+    capDacOverride: true,
+    capDacReadSearch: true,
+    capFowner: true,
+    stateOwner: 'root',
+    volumeOwner: 'user',
+    missingCapabilities: ['CAP_CHOWN'],
     restoredFolders: 1,
     movedFolders: 1,
     createdFolders: 2,
@@ -110,9 +139,125 @@ it('reads what the link script did', () => {
     skippedFolders: 3,
     skipReasons: 'file,running,unknown',
   });
+  // Each reason the whole link can stop for is read in VS Code's name.
+  for (const outcome of ['missingCapabilities', 'readOnlyRootfs', 'homeInaccessible', 'stateNotRootOwned', 'untrustedState']) {
+    expect(parseLinkOutput(`vscode-state:skipped:${outcome}`).skipped).toBe(outcome);
+  }
   const noHome = parseLinkOutput('vscode-state:noHome');
   expect(noHome.homeFound).toBe(false);
   expect(noHome.step).toBeUndefined();
+  expect(noHome.skipped).toBeUndefined();
+});
+
+it.skipIf(!posix)('links a new volume in layout 2, one folder for each container user', () => {
+  // The script itself is run: file modes and symbolic links have nothing to run against on Windows.
+  const one = linkCase();
+  const ran = one.run();
+  expect(ran.status).toBe(0);
+  expect(ran.progress).toMatchObject({
+    homeFound: true,
+    scriptUser: 'root',
+    capChown: true,
+    capDacOverride: true,
+    stateOwner: 'root',
+    volumeOwner: 'root',
+    createdFolders: USER_STATE_FOLDERS.length,
+    skippedFolders: 0,
+  });
+  // The state folder is root's, and other users may only pass through it.
+  expect(modeOf(one.state)).toBe(0o711);
+  expect(readFileSync(join(one.state, '.layout'), 'utf8')).toBe('2\n');
+  // Each user has a folder of their own, root's and closed to other users.
+  const userState = join(one.state, USER_UID);
+  expect(modeOf(userState)).toBe(0o750);
+  expect(one.ownerOf(userState)).toBe(`0:${USER_GID}`);
+  // The marker a window leaves beside the state link.
+  expect(existsSync(one.connected)).toBe(true);
+  expect(readlinkSync(one.linkPath)).toBe(one.state);
+  for (const folder of USER_STATE_FOLDERS) {
+    expect(one.ownerOf(join(userState, folder))).toBe(`${USER_UID}:${USER_GID}`);
+    expect(readlinkSync(join(one.home, folder))).toBe(`${one.linkPath}/${USER_UID}/${folder}`);
+  }
+});
+
+it.skipIf(!posix)('moves a volume of layout 1 into each user\'s own folder', () => {
+  // The script itself is run: file modes and symbolic links have nothing to run against on Windows.
+  const one = linkCase();
+  mkdirSync(one.state);
+  chmodSync(one.state, 0o750);
+  one.own(one.state, `0:${USER_GID}`);
+  writeFileSync(join(one.state, '.layout'), '1\n');
+  for (const folder of USER_STATE_FOLDERS) earlierFolder(one, folder, `the ${folder} of layout 1`);
+
+  const ran = one.run();
+  expect(ran.status).toBe(0);
+  expect(ran.progress.skippedFolders).toBe(0);
+  expect(readFileSync(join(one.state, '.layout'), 'utf8')).toBe('2\n');
+  expect(modeOf(one.state)).toBe(0o711);
+  const userState = join(one.state, USER_UID);
+  for (const folder of USER_STATE_FOLDERS) {
+    // Each folder is where the user's folder is, no longer in the state folder itself.
+    expect(existsSync(join(one.state, folder))).toBe(false);
+    expect(readFileSync(join(userState, folder, 'state.txt'), 'utf8')).toBe(`the ${folder} of layout 1`);
+    expect(modeOf(join(userState, folder))).toBe(0o700);
+    expect(readlinkSync(join(one.home, folder))).toBe(`${one.linkPath}/${USER_UID}/${folder}`);
+  }
+  // The folders were already on the volume, so each is restored, not skipped.
+  expect(ran.progress.restoredFolders).toBe(USER_STATE_FOLDERS.length);
+  expect(ran.progress.existingFolders).toBe(0);
+});
+
+it.skipIf(!posix)('keeps a layout 1 folder beside the user\'s own copy of it', () => {
+  // The script itself is run: file modes and symbolic links have nothing to run against on Windows.
+  const one = linkCase();
+  mkdirSync(one.state);
+  chmodSync(one.state, 0o750);
+  one.own(one.state, `0:${USER_GID}`);
+  writeFileSync(join(one.state, '.layout'), '1\n');
+  earlierFolder(one, '.claude', 'from layout 1');
+  const userState = join(one.state, USER_UID);
+  mkdirSync(join(userState, '.claude'), { recursive: true });
+  chmodSync(userState, 0o750);
+  chmodSync(join(userState, '.claude'), 0o700);
+  one.own(userState, `0:${USER_GID}`);
+  one.own(join(userState, '.claude'), `${USER_UID}:${USER_GID}`);
+  writeFileSync(join(userState, '.claude', 'state.txt'), 'from layout 2');
+
+  const ran = one.run();
+  expect(ran.status).toBe(0);
+  // The user's own folder stays as it is.
+  expect(readFileSync(join(userState, '.claude', 'state.txt'), 'utf8')).toBe('from layout 2');
+  // The earlier layout's folder is kept beside it, not moved over it.
+  const deferred = readdirSync(userState).filter((entry) => entry.startsWith('.claude.deferred.'));
+  expect(deferred).toHaveLength(1);
+  expect(readFileSync(join(userState, deferred[0] ?? '', 'state.txt'), 'utf8')).toBe('from layout 1');
+  expect(readFileSync(join(one.state, '.layout'), 'utf8')).toBe('2\n');
+  expect(readlinkSync(join(one.home, '.claude'))).toBe(`${one.linkPath}/${USER_UID}/.claude`);
+  expect(ran.progress.restoredFolders).toBe(1);
+  expect(ran.progress.createdFolders).toBe(USER_STATE_FOLDERS.length - 1);
+});
+
+it.skipIf(!posix)('keeps a running container\'s folders that its processes may be using', () => {
+  // The script itself is run: file modes and symbolic links have nothing to run against on Windows.
+  const one = linkCase();
+  expect(one.run().status).toBe(0);
+  // The container replaced the links with folders its processes are writing.
+  for (const folder of USER_STATE_FOLDERS) {
+    unlinkSync(join(one.home, folder));
+    mkdirSync(join(one.home, folder), { recursive: true });
+    writeFileSync(join(one.home, folder, 'written.txt'), 'in the container');
+  }
+
+  const ran = one.run({ keepExistingFolders: true });
+  expect(ran.status).toBe(0);
+  expect(ran.progress.skippedFolders).toBe(USER_STATE_FOLDERS.length);
+  expect(ran.progress.skipReasons).toBe('running');
+  for (const folder of USER_STATE_FOLDERS) {
+    // The folder's files stay where they are, linked on a later connect.
+    expect(lstatSync(join(one.home, folder)).isSymbolicLink()).toBe(false);
+    expect(readFileSync(join(one.home, folder, 'written.txt'), 'utf8')).toBe('in the container');
+    expect(existsSync(join(one.state, USER_UID, `${folder}.deferred`))).toBe(true);
+  }
 });
 
 /** A folder that is a dev container. */
@@ -154,6 +299,168 @@ function sink(): ContainerSink & { userStates: ContainerUserState[]; closed: (st
     close: (why) => { closed.push(why); },
   };
 }
+
+/**
+ * The owners of a state volume, as the script's own user sees them.
+ *
+ * The script runs as root in the container, and a test cannot chown to root.
+ * The fakes below answer `stat` from a file the test seeds, and record what
+ * `chown` asked for, while paths and modes are the real ones.
+ */
+const USER_UID = String(process.getuid?.() ?? 0);
+const USER_GID = String(process.getgid?.() ?? 0);
+
+const FAKE_STAT = [
+  '#!/usr/bin/env node',
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  'const args = process.argv.slice(2);',
+  'if (args[0] !== "-c" || args[1] === undefined) {',
+  '  process.stderr.write("stat: only -c FORMAT is supported\\n");',
+  '  process.exit(1);',
+  '}',
+  'const format = args[1];',
+  'const owners = JSON.parse(fs.readFileSync(process.env.FAKE_OWNER_MAP, "utf8"));',
+  'const volume = process.env.FAKE_VOLUME;',
+  'const modeOf = (stat, rootOwned) => {',
+  '  const type = stat.isDirectory() ? "d" : stat.isSymbolicLink() ? "l" : "-";',
+  '  // The test host may put its temp folders in a group-writable one; a root-owned folder in the container is not.',
+  '  const mode = rootOwned ? stat.mode & ~0o022 : stat.mode;',
+  '  const bit = (value, letter) => (mode & value) === 0 ? "-" : letter;',
+  '  return type + bit(0o400, "r") + bit(0o200, "w") + bit(0o100, "x")',
+  '    + bit(0o040, "r") + bit(0o020, "w") + bit(0o010, "x")',
+  '    + bit(0o004, "r") + bit(0o002, "w") + bit(0o001, "x");',
+  '};',
+  'for (const operand of args.slice(2)) {',
+  '  const absolute = path.resolve(operand);',
+  '  let stat;',
+  '  try { stat = fs.lstatSync(absolute); }',
+  '  catch {',
+  '    process.stderr.write("stat: cannot stat \'" + operand + "\'\\n");',
+  '    process.exit(1);',
+  '  }',
+  '  const owner = owners[absolute] ?? (absolute === volume || absolute.startsWith(volume + path.sep) ? "0:0" : stat.uid + ":" + stat.gid);',
+  '  const values = { u: owner.split(":")[0], g: owner.split(":")[1], A: modeOf(stat, owner.split(":")[0] === "0") };',
+  '  process.stdout.write(format.replace(/%([ugA%])/g, (all, one) => one === "%" ? "%" : values[one]) + "\\n");',
+  '}',
+  '',
+].join('\n');
+
+const FAKE_CHOWN = [
+  '#!/usr/bin/env node',
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  'const args = process.argv.slice(2);',
+  'let recursive = false;',
+  'const rest = [];',
+  'for (const arg of args) {',
+  '  if (arg === "-R" || arg === "--recursive") recursive = true;',
+  '  else if (arg === "-h" || arg === "--no-dereference") continue;',
+  '  else rest.push(arg);',
+  '}',
+  'const owner = rest[0];',
+  'const owners = JSON.parse(fs.readFileSync(process.env.FAKE_OWNER_MAP, "utf8"));',
+  'const set = (one) => { owners[path.resolve(one)] = owner; };',
+  'const walk = (one) => {',
+  '  set(one);',
+  '  let entries;',
+  '  try { entries = fs.readdirSync(one, { withFileTypes: true }); }',
+  '  catch { return; }',
+  '  for (const entry of entries) walk(path.join(one, entry.name));',
+  '};',
+  'for (const one of rest.slice(1)) {',
+  '  if (recursive) walk(one); else set(one);',
+  '}',
+  'fs.writeFileSync(process.env.FAKE_OWNER_MAP, JSON.stringify(owners));',
+  '',
+].join('\n');
+
+const CONNECTED_PATH = '/.vscode-state-connected';
+
+interface LinkCase {
+  volume: string;
+  home: string;
+  linkPath: string;
+  connected: string;
+  state: string;
+  own(path: string, owner: string): void;
+  ownerOf(path: string): string | undefined;
+  run(options?: { keepExistingFolders?: boolean }): { status: number | null; stdout: string; stderr: string; progress: StateLinkProgress };
+}
+
+/**
+ * One state volume, one home folder and the script that links them.
+ *
+ * Absolute paths the script fixes in the container are moved under the test's
+ * temp folder: the two `/proc` files it reads, `/vscode-state` and the
+ * connected marker.
+ */
+function linkCase(): LinkCase {
+  const folder = mkdtempSync(join(root, 'link-'));
+  const volume = join(folder, 'volume');
+  const home = join(folder, 'home');
+  const linkPath = join(folder, 'vscode-state');
+  const connected = join(folder, 'connected');
+  const status = join(folder, 'status');
+  const mountinfo = join(folder, 'mountinfo');
+  const ownersFile = join(folder, 'owners.json');
+  const bin = join(folder, 'bin');
+  const state = join(volume, '.vscode-state');
+  for (const made of [volume, home, bin]) mkdirSync(made);
+  writeFileSync(status, ['Name:\tsh', 'Uid:\t0\t0\t0\t0', 'CapEff:\t00000000000000ff', ''].join('\n'));
+  writeFileSync(mountinfo, '1 0 0:1 / / rw,relatime - rootfs rootfs rw\n');
+  writeFileSync(join(bin, 'stat'), FAKE_STAT, { mode: 0o755 });
+  writeFileSync(join(bin, 'chown'), FAKE_CHOWN, { mode: 0o755 });
+  const owners: Record<string, string> = { '/': '0:0', [folder]: '0:0', [volume]: '0:0', [home]: `${USER_UID}:${USER_GID}` };
+  for (let at = dirname(folder); at !== '/'; at = dirname(at)) owners[at] = '0:0';
+  writeFileSync(ownersFile, JSON.stringify(owners));
+  const readOwners = (): Record<string, string> => JSON.parse(readFileSync(ownersFile, 'utf8')) as Record<string, string>;
+  return {
+    volume,
+    home,
+    linkPath,
+    connected,
+    state,
+    own(path, owner) {
+      writeFileSync(ownersFile, JSON.stringify({ ...readOwners(), [path]: owner }));
+    },
+    ownerOf(path) {
+      const known = readOwners()[path];
+      if (known !== undefined) return known;
+      return path === volume || path.startsWith(`${volume}/`) ? '0:0' : undefined;
+    },
+    run(options = {}) {
+      const command = buildLinkCommand({
+        volumePath: volume,
+        homeFolder: home,
+        uid: USER_UID,
+        gid: USER_GID,
+        ...(options.keepExistingFolders === undefined ? {} : { keepExistingFolders: options.keepExistingFolders }),
+      })
+        .replaceAll('/proc/self/status', status)
+        .replaceAll('/proc/self/mountinfo', mountinfo)
+        .replaceAll(`'${STATE_PATH}'`, `'${linkPath}'`)
+        .replaceAll(`'${CONNECTED_PATH}'`, `'${connected}'`);
+      const ran = spawnSync('/bin/sh', ['-c', command], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, FAKE_OWNER_MAP: ownersFile, FAKE_VOLUME: volume },
+      });
+      return { status: ran.status, stdout: ran.stdout, stderr: ran.stderr, progress: parseLinkOutput(ran.stdout) };
+    },
+  };
+}
+
+/** A folder the earlier layout kept in the state folder itself. */
+function earlierFolder(one: LinkCase, folder: string, content: string): string {
+  const at = join(one.state, folder);
+  mkdirSync(at, { recursive: true });
+  writeFileSync(join(at, 'state.txt'), content);
+  chmodSync(at, 0o700);
+  one.own(at, `${USER_UID}:${USER_GID}`);
+  return at;
+}
+
+const modeOf = (path: string): number => statSync(path).mode & 0o777;
 
 const launcher = () => {
   const port = devContainer({
@@ -206,6 +513,78 @@ it('reports the four stages, makes the volume and links it', async () => {
   expect(link?.command.join(' ')).toContain("home='/root'");
   // And the lifecycle commands run afterwards, by container id.
   expect(read().calls).toContainEqual(['run-user-commands', '--log-level', 'debug', '--container-id', 'abc123']);
+});
+
+it('sends each skip outcome and the script\'s facts in the notice', async () => {
+  wrote({
+    linkOut: [
+      'vscode-state:step:folders',
+      'vscode-state:uid:root',
+      'vscode-state:capEff:000000000000000f',
+      'vscode-state:stateOwner:root',
+      'vscode-state:volumeOwner:user',
+      'vscode-state:skipped:missingCapabilities',
+    ].join('\n'),
+  });
+  const folder = workspace();
+  const one = launcher();
+  const first = sink();
+  await one.connect({ connectionId: 'a', workspaceFolder: folder, name: 'Box', persistUserState: true }, first);
+
+  // The notice names the skip and carries what the script read.
+  expect(first.userStates.find((notice) => notice.stage === 'link')).toMatchObject({
+    outcome: 'skipped',
+    reason: 'missingCapabilities',
+    target: 'workspaces',
+    scriptUser: 'root',
+    capChown: true,
+    capDacOverride: true,
+    capDacReadSearch: true,
+    capFowner: true,
+    stateOwner: 'root',
+    volumeOwner: 'user',
+    restoredFolders: 0,
+    movedFolders: 0,
+    createdFolders: 0,
+    existingFolders: 0,
+    skippedFolders: 0,
+    skipReasons: '',
+  });
+});
+
+/*
+ * The other outcomes keep their VS Code names. Each is its own case, with
+ * fresh state files and a launcher of its own: changing the fake CLI's answer
+ * between connects of one case raced the previous connect's fake process,
+ * which wrote its state back over the change on a busy runner.
+ */
+it.each(['readOnlyRootfs', 'homeInaccessible', 'stateNotRootOwned', 'untrustedState'])('sends the %s skip outcome by its VS Code name', async (outcome) => {
+  wrote({ linkOut: `vscode-state:skipped:${outcome}` });
+  const where = sink();
+  await launcher().connect({ connectionId: 'b', workspaceFolder: workspace(), name: 'Box', persistUserState: true }, where);
+  expect(where.userStates).toContainEqual(expect.objectContaining({ stage: 'link', outcome: 'skipped', reason: outcome }));
+});
+
+it('reports moved folders and their counts in the notice', async () => {
+  wrote({
+    linkOut: [
+      'vscode-state:step:folders',
+      'vscode-state:folder:moved',
+      'vscode-state:folder:moved',
+      'vscode-state:folder:existing',
+    ].join('\n'),
+  });
+  const folder = workspace();
+  const where = sink();
+  await launcher().connect({ connectionId: 'a', workspaceFolder: folder, name: 'Box', persistUserState: true }, where);
+
+  expect(where.userStates.find((notice) => notice.stage === 'link')).toMatchObject({
+    outcome: 'linked',
+    movedFolders: 2,
+    existingFolders: 1,
+    createdFolders: 0,
+    restoredFolders: 0,
+  });
 });
 
 it('links a container that already has a state volume with the setting off', async () => {

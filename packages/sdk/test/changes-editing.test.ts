@@ -1,6 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -12,6 +11,7 @@ import type { Start } from '../src/types/agent.js';
 import type { ChangesetFile } from '../src/types/changes.js';
 import type { Peer } from '../src/types/rpc.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * AHP 1.1.0's `ChangesetFile.status` and `nonce`: a file an agent is editing
@@ -27,7 +27,7 @@ let hosts: ReturnType<typeof makeHost>[] = [];
 afterEach(async () => {
   for (const host of hosts) await host.close();
   hosts = [];
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
 });
 

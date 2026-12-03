@@ -1,7 +1,7 @@
 ---
 title: A stalled frame counts what is left
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -35,7 +35,7 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - behind-subtracts-the-unsent-part](task-01-behind-subtracts-the-unsent-part.md) | implemented | - |
+| [01 - behind-subtracts-the-unsent-part](task-01-behind-subtracts-the-unsent-part.md) | done | - |
 
 ## Risks and tradeoffs
 

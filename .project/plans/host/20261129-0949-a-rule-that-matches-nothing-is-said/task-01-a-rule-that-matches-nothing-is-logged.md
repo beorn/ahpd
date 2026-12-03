@@ -1,6 +1,6 @@
 ---
 title: A rule that matches nothing is logged
-status: implemented
+status: done
 depends: []
 layer: "sdk"
 refs:

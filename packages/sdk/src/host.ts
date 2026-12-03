@@ -27,7 +27,7 @@ import type {
   SubscribeView, ToolDefinition,
 } from '@microsoft/agent-host-protocol';
 import type { WireTurn } from './types/wire.js';
-import { closeRemovedPeer, INVALID_PARAMS, RpcError, METHOD_NOT_FOUND } from './rpc.js';
+import { INVALID_PARAMS, RpcError, METHOD_NOT_FOUND, ownerRefused, receive } from './rpc.js';
 import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
@@ -46,22 +46,23 @@ import type { Agent, BoundTool, Listed, McpServer } from './types/agent.js';
 import type { ToolsEndpoint } from './tools/server.js';
 import type { Bag } from './types/common.js';
 import type { Session, SubagentChat, SubagentRequest } from './types/session.js';
-import type { Peer } from './types/rpc.js';
+import type { Peer, Request, Defer } from './types/rpc.js';
+import { credit, creditTaken, deliver, takeFrame } from './host/windowed.js';
 import type { Opened } from './types/listen.js';
 import type { Owner } from './types/usage.js';
 import type { StoredWorktree } from './types/sessions.js';
 import type { ChannelSubscriber, PublishOptions } from './types/plugin.js';
 import { MEMBER_ASK_PLUGIN, actorOf, askerOf, claimedBy, formatTurnLine } from './access/actor.js';
 import type { AskerClaim } from './access/actor.js';
+import { accessLine, actorOfConnection } from './host/accesslines.js';
 import { bag, ownerFilter, ownerOfPrincipal } from './utils/values.js';
 import { reason } from './host/common.js';
 import { clientQueueBytes, replayBytes } from './host/limits.js';
 import { annotationsSummaryOf } from './host/annotationssummary.js';
 import {
   ROOT, RESTART_NEEDED, isRootChannel, AUTOMATIONS, AUTOMATIONS_ME, spaceOf, servedIn, methodIn, named,
-  chatUriFor, subagentChatUri, WORKER_ACTIONS, toolCallOfSubagentChat, isAutomations, automationOwner,
+  ownerUriOf, chatUriFor, subagentChatUri, WORKER_ACTIONS, toolCallOfSubagentChat, isAutomations, automationOwner,
   parseResourceWatchChannelUri, schemeOf, annotationsChannelOf, annotationsChannelsOf, sessionOfAnnotations, SHARED_SCHEME,
-  ownerUriOf,
 } from './host/channels.js';
 import type { Space } from './host/channels.js';
 import { DELTA_WINDOW_MS, merger } from './host/deltas.js';
@@ -84,6 +85,7 @@ import { createSessionConfig } from './host/sessionconfig.js';
 import { accountKey, createRoot, RESTART_KEY } from './host/root.js';
 import { createCatalogue } from './host/catalogue.js';
 import { createSpawn } from './host/spawn.js';
+import { createPendingCheck } from './host/pendingcheck.js';
 import { createBackground } from './host/background.js';
 import { createCanvases } from './host/canvases.js';
 import { createSandbox } from './host/sandbox.js';
@@ -93,6 +95,7 @@ import { localPath, uriOf } from './resources/fileuri.js';
 import { createLifecycle } from './host/lifecycle.js';
 import { createTooling } from './host/tooling.js';
 import { createAsking } from './host/asking.js';
+import { createClientForwarding, FORWARDING_CLOSE, FORWARDING_DATA } from './host/forwarding.js';
 import { createShellAuthentication } from './host/shellauth.js';
 import { createTerminalMethods, createTerminals } from './host/terminals.js';
 import { createShells } from './host/shells.js';
@@ -108,11 +111,13 @@ import { createAgentMerge } from './host/agentmerge.js';
 import { createQueueDrain } from './host/queuedrain.js';
 import { dropImports, noStagedImports } from './host/sessionimport.js';
 import { createTelemetry } from './host/telemetry.js';
+import { createMcpLogs } from './host/mcplogs.js';
 import { createAuth } from './host/auth.js';
 import { createAdmission } from './host/admission.js';
 import { createHandshake } from './host/handshake.js';
 import { createResourceMethods } from './host/resourcemethods.js';
 import { createSessionMethods } from './host/sessionmethods.js';
+import { createTcpConnections } from './host/tcp.js';
 import { createAutomationMethods } from './host/automations.js';
 import { createVscodeMethods } from './host/vscodemethods.js';
 import { createActions } from './host/actions.js';
@@ -361,6 +366,8 @@ export function createHost(options: HostOptions): Host {
    * each was created with, naming the source chat as this host holds it.
    */
   const madeFrom = new Map<string, Bag>();
+  /** The side chats asked to leave the source turn's text out of their first prompt. */
+  const withoutSourceContext = new Set<string>();
   /** How a person may use each chat whose maker said, and the tools it alone is offered. */
   const chatInteractivity = new Map<string, 'full' | 'read-only' | 'hidden'>();
   const chatTools = new Map<string, string[]>();
@@ -682,19 +689,21 @@ export function createHost(options: HostOptions): Host {
   /**
    * A root notification about a session, as one connection receives it.
    *
-   * An older VS Code window is told nothing about a session it may not see,
-   * and of one it may see only the chats it may see, as the reference host
-   * projects each notification for a client. Every other notification, and
-   * every other connection, gets it as it is.
+   * A connection that may not see a session is told nothing about it: its
+   * row, its summary changes and its removal are all `sessionVisible`'s, so a
+   * member is told only of the sessions they may open. An older VS Code window
+   * is also told, of a session it may see, only the chats it may see, as the
+   * reference host projects each notification for a client. Every other
+   * notification gets to every connection as it is.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4425
    */
   const projectNotificationForClient = (connection: Connection, method: string, params: unknown): unknown => {
-    if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
     const notice = bag(params);
     if (method === 'root/sessionAdded') {
       const summary = bag(notice.summary);
       const session = String(summary.resource ?? '');
       if (!sessionVisible(connection, session, typeof summary.defaultChat === 'string' ? summary.defaultChat : undefined)) return undefined;
+      if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
       return Array.isArray(summary.chats)
         ? { ...notice, summary: { ...summary, chats: (summary.chats as Bag[]).filter((chat) => chatShown(connection, chat.resource, session)) } }
         : params;
@@ -702,12 +711,14 @@ export function createHost(options: HostOptions): Host {
     if (method === 'root/sessionSummaryChanged') {
       const session = String(notice.session ?? '');
       if (!sessionVisible(connection, session)) return undefined;
+      if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
       const changes = bag(notice.changes);
       return Array.isArray(changes.chats)
         ? { ...notice, changes: { ...changes, chats: (changes.chats as Bag[]).filter((chat) => chatShown(connection, chat.resource, session)) } }
         : params;
     }
-    if (method === 'root/sessionRemoved') return sessionVisible(connection, String(notice.session ?? '')) ? params : undefined;
+    if (method === 'root/sessionRemoved') return removalVisible(connection, String(notice.session ?? '')) ? params : undefined;
+    if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
     return params;
   };
   /**
@@ -725,7 +736,11 @@ export function createHost(options: HostOptions): Host {
       const said = per === undefined ? projectNotificationForClient(connection, method, params) : per(connection);
       // Nothing for this connection: a plugin's action it may not see.
       if (said === undefined) continue;
-      connection.peer.notify(method, said);
+      // A windowed channel's message goes through its window, whole or in
+      // pieces as the credit allows; an ordinary channel's goes straight out.
+      const window = ctx.windows.get(connection)?.get(channel);
+      if (window === undefined) connection.peer.notify(method, said);
+      else deliver(window, method, said);
     }
   };
   /**
@@ -1041,6 +1056,11 @@ export function createHost(options: HostOptions): Host {
     // A root config change leaving the root's values as they are is not said,
     // this host's own included, as VS Code's host emits none.
     if (channel === ROOT && action.type === 'root/configChanged' && ctx.changesNothing(bag(action.config), action.replace === true)) return;
+    // A config change answers the waiting questions it now allows, once the
+    // change is applied; a newer change cancels a check in flight.
+    if (action.type === 'root/configChanged' || action.type === 'session/configChanged' || action.type === 'chat/configChanged') {
+      ctx.pendingCheck?.run();
+    }
     if (origin !== undefined) said.add(origin);
     /*
      * A resumed turn as one turn across its runs, as VS Code's host says it: a
@@ -1123,6 +1143,8 @@ export function createHost(options: HostOptions): Host {
        * waiting on a person a stopped turn no longer has.
        */
       asks.clearTurn(channel, String(action.turnId ?? ''));
+      // And a waiting question of a turn that ended has nobody left to answer it.
+      ctx.pendingCheck?.dropTurn(channel, String(action.turnId ?? ''));
       // And a resumed turn is over, its time with it.
       ctx.resumedTurns.delete(`${channel}\n${String(action.turnId ?? '')}`);
       // An asker a turn never started for is let go with the turn's id.
@@ -1260,7 +1282,7 @@ export function createHost(options: HostOptions): Host {
     }
     // What the chat's queue drain does with it: a turn's end, or any other action of the chat.
     if (ending) {
-      ctx.turnEnded(channel, action);
+      ctx.turnEnded(channel, action, origin);
       // And Agent Merge, whose repair turn ran in the chat: a review reply
       // left unpublished stops the folder's watch, and any other end asks the
       // pull request again.
@@ -1411,7 +1433,13 @@ export function createHost(options: HostOptions): Host {
     if (origin !== undefined) said.add(origin);
     deltas.flush();
     emit(channel, action, origin, requestAudience(channel, action, origin), { reason, by: peer });
-    peer.notify('action', { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason });
+    // The sender is told under its own channel, through its window when the
+    // channel has one.
+    const refusal = { channel, action, serverSeq: ctx.serverSeq, origin, rejectionReason: reason };
+    const sender = [...connections].find((connection) => connection.peer === peer);
+    const window = sender === undefined ? undefined : ctx.windows.get(sender)?.get(channel);
+    if (window === undefined) peer.notify('action', refusal);
+    else deliver(window, 'action', refusal);
   };
   /**
    * Let a watch's watchers go once nobody has listened to them for VS Code's
@@ -1753,10 +1781,9 @@ export function createHost(options: HostOptions): Host {
    * reference host's key and field names (`ISessionGitHubState`).
    *
    * Per directory, like the git facts, since a pull request is a branch's
-   * and the branch is the directory's. Published under the directory's own
-   * `file://` URI as the folder key, which `metaOf` names in
-   * `_meta.workingDirectoryKeys` so a client looks the key up rather than
-   * derives one that may not match. `pullRequestBranchName` says which
+   * and the branch is the directory's. Published under the folder key VS
+   * Code derives, which `metaOf` names in `_meta.workingDirectoryKeys` from
+   * the folder string a session lists. `pullRequestBranchName` says which
    * branch the URLs were found on, so a row on another branch does not draw
    * them; `pullRequestStateUrl` says which URL the state is of.
    */
@@ -1825,9 +1852,9 @@ export function createHost(options: HostOptions): Host {
         : options.catalogs?.agents?.[provider],
       HOST_CATALOGS,
     ],
-    replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
+    replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), windows: new Map(), tcpOpen: { total: 0, people: new Map() }, diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
     leadOf, wheres, worktrees, worktreeOf, githubFacts, kept, offered, decided, about, terminals,
-    madeFrom, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
+    madeFrom, withoutSourceContext, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
     logs, detached, refuse,
     serverSeq: 0,
     closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
@@ -1865,10 +1892,22 @@ export function createHost(options: HostOptions): Host {
   // What becomes of a client silent after a ping, from the host's own option:
   // set here because `accept` is where it is read.
   ctx.silentClients = options.silentClients ?? 'close';
+  // And what an agent turned off does to its sessions, read at each one.
+  ctx.agentOffSessions = options.agentOffSessions ?? 'sleep';
+  // And whether a side chat carries the selection it was made with, read as
+  // each one is made.
+  ctx.sideChatSelection = options.sideChatSelection ?? 'send';
+  // And what a dispose does with a row whose agent is not loaded, read at each one.
+  ctx.orphanSessions = options.orphanSessions ?? 'dispose';
+  // And what a backend's own cancel does with the queue, read at each turn's end.
+  ctx.queueAfterOwnCancel = options.queueAfterOwnCancel;
   // Before any area is built, because everything a person or a backend does
   // goes out through `emit`, which folds into this stream on the way.
   ctx.sessionEvents = createSessionEvents(ctx);
   Object.assign(ctx, createTelemetry(ctx));
+  // Each MCP server's log, which is a channel of its own rather than a second
+  // destination for the host's.
+  ctx.mcpLogs = createMcpLogs(ctx);
   // The content a backend hands this host to keep, in each session's own
   // folder, up to the bound this host was given.
   ctx.toolResults = toolResultResources(
@@ -1917,8 +1956,19 @@ export function createHost(options: HostOptions): Host {
    */
   ctx.shellAuth = createShellAuthentication(ctx);
   void ctx.shellAuth.update();
+  /*
+   * The sockets and helper a client's Git credentials and agents are reached
+   * through. Built after the root and the owners, which say whether it is on
+   * and whose clients may serve; off until the setting is on, so the default
+   * has nothing listening.
+   */
+  ctx.forwarding = createClientForwarding(ctx);
+  void ctx.forwarding.update();
   Object.assign(ctx, createCatalogue(ctx));
   ctx.keepAwake = createKeepAwake(options.keepAwake, () => ctx.rootConfig[KEEP_AWAKE_KEY], () => ctx.activeCount() > 0);
+  // Under its own name, because a config change in `dispatch` starts it, which
+  // is before `createSpawn` keeps the questions it later answers.
+  ctx.pendingCheck = createPendingCheck(ctx);
   Object.assign(ctx, createSpawn(ctx));
   // Under its own name rather than spread flat, because `heldTasks`, `rows`
   // and `forgetSession` are words other areas could reach for.
@@ -1967,7 +2017,7 @@ export function createHost(options: HostOptions): Host {
   const {
     spaceHere, nameOf, sessionOfChat, sessionFor, meantBy,
     sessionHolding, channelKind, sessionChannel, homeOf,
-    projectSnapshot, visible, sessionVisible, chatShown, claimable, unheld, ownId, clients, clientResources, heard, clientGone,
+    projectSnapshot, visible, sessionVisible, removalVisible, chatShown, claimable, unheld, ownId, clients, clientResources, heard, clientGone,
     dirOf, catalogueOf, changesetAt, changesetOf, operationsOf, operationsMoved, contentMoved, editingMoved,
     changesetsOf, operationContext, opKey, shown,
     describes, setArtifacts, captureBaseline, recordPullRequest, metaChanged, dirOfFile, wroteThrough,
@@ -2170,16 +2220,22 @@ export function createHost(options: HostOptions): Host {
   wirePlugins();
 
   /*
-   * The users directory, watched while a plugin listens for its change or the
-   * host is told whose agents are.
+   * The users directory, watched while a plugin listens for its change, the
+   * host is told whose agents are, or a signed-in connection stands on it.
    *
    * A change to the directory is a change to who may use what: a person who
    * joined a team, or left one, may use a different set of agents from that
    * moment. The agent list is sent again, and `projectActionForClient` filters it for each
    * connection, so a membership change reaches the callers it alters.
    *
-   * Whether a plugin listens for it is what a live fold can change, so the
-   * condition is asked again by `replace` rather than read once here.
+   * A signed-in connection keeps the watch open for the other direction of the
+   * same change: a person the file no longer holds answers `standing()` false,
+   * and their socket is closed rather than left reading what they may no
+   * longer see.
+   *
+   * Whether a plugin listens for it, and who is connected, is what a live fold
+   * and a connection can change, so the condition is asked again by
+   * `updateUsersWatch` rather than read once here.
    */
   const listeningForUsers = (): boolean => (options.events?.users_changed?.length ?? 0) > 0;
   const watchingUsers = (): boolean => listeningForUsers() || options.agentOwners !== undefined
@@ -2188,18 +2244,20 @@ export function createHost(options: HostOptions): Host {
     ? options.users?.watch?.(() => {
       for (const connection of connections) {
         if (connection.root !== true && connection.principal?.standing?.() === false) {
-          closeRemovedPeer(connection.peer);
+          connection.peer.close(4403, 'principal-removed');
         }
       }
       if (listeningForUsers()) void fire({ type: 'users_changed' });
-      // Said whatever the list holds: what each connection is shown of it
-      // follows its person's grants, which the directory has just moved.
+      // Said only where the list follows grants: with neither a listener nor
+      // agent owners, a connection keeps the watch open to be closed from it,
+      // and the agents a client is shown have not moved.
       if (listeningForUsers() || options.agentOwners !== undefined) {
         dispatch(ROOT, { type: 'root/agentsChanged', agents: descriptors() });
       }
     })
     : undefined;
   let usersWatch = openUsersWatch();
+  /** Open the watch while somebody needs it, and close it when nobody does. */
   const updateUsersWatch = (): void => {
     if (watchingUsers()) usersWatch ??= openUsersWatch();
     else if (usersWatch !== undefined) { usersWatch.close(); usersWatch = undefined; }
@@ -2218,9 +2276,15 @@ export function createHost(options: HostOptions): Host {
    * Why a fold cannot be taken live, or nothing.
    *
    * A store the host was built over is one every area reads and writes
-   * through, and a scheme names URIs a client has already been handed, so a
-   * fold that brings or moves either is a host rebuilt at its next start
-   * rather than swapped under the sessions using it.
+   * through, so a fold that brings or moves one is a host rebuilt at its next
+   * start rather than swapped under the sessions using it.
+   *
+   * A scheme names URIs a client has already been handed, so one added or
+   * taken away is refused too. A scheme served by a new object is a plugin
+   * imported again or given new options, and is taken: every area finds a
+   * provider at each call, and `replace` moves the watches running on it.
+   * That the same plugin serves it is the loader's to check, since only it
+   * knows whose each provider is.
    */
   const portMoved = (folded: HostOptions): string | undefined => {
     const before = options as unknown as Record<string, unknown>;
@@ -2228,13 +2292,44 @@ export function createHost(options: HostOptions): Host {
     for (const key of PORTS) {
       if (before[key] !== after[key]) return `${key} is a port the host was built over; restart the daemon to load the change.`;
     }
-    const was = options.resourceProviders ?? {};
-    const is = folded.resourceProviders ?? {};
-    const schemes = [...new Set([...Object.keys(was), ...Object.keys(is)])]
-      .filter((scheme) => (was as Record<string, unknown>)[scheme] !== (is as Record<string, unknown>)[scheme]);
+    const was = Object.keys(options.resourceProviders ?? {});
+    const is = Object.keys(folded.resourceProviders ?? {});
+    const schemes = [...was.filter((scheme) => !is.includes(scheme)), ...is.filter((scheme) => !was.includes(scheme))];
     if (schemes.length > 0)
-      return `The change moves the resource scheme ${schemes.join(', ')}; restart the daemon to load it.`;
+      return `The change adds or removes the resource scheme ${schemes.join(', ')}; restart the daemon to load it.`;
     return undefined;
+  };
+
+  /**
+   * Move the watches running on the schemes a fold served by a new object.
+   *
+   * A watcher belongs to the provider that started it, which the plugin's
+   * closers have already ended or left without a reader. Each one is closed,
+   * and started again on the new provider for a reader still subscribed, so a
+   * client keeps its subscription and hears changes from the new code. A
+   * watcher the new provider will not start is dropped, as a first subscribe
+   * it would not start answers nothing.
+   */
+  const moveWatches = async (schemes: ReadonlySet<string>): Promise<void> => {
+    for (const [channel, held] of [...watches]) {
+      const descriptor = parseResourceWatchChannelUri(channel);
+      if (descriptor === undefined || !schemes.has(schemeOf(descriptor.root))) continue;
+      const readers = [...held.watchers.keys()];
+      for (const [, one] of held.watchers) {
+        clearTimeout(one.grace);
+        try {
+          one.watcher.close();
+        }
+        catch (error) {
+          log.debug(`closing a watcher of ${channel} the old provider held: ${reason(error)}`);
+        }
+      }
+      watches.delete(channel);
+      for (const reader of readers) {
+        const by = [...connections].find((connection) => connection.activeSubscriptions.has(channel) && (connection.principal?.id ?? '') === reader);
+        if (by !== undefined) await attachWatch(channel, by.principal);
+      }
+    }
   };
 
   /**
@@ -2331,6 +2426,9 @@ export function createHost(options: HostOptions): Host {
        */
       const moved = portMoved(folded);
       if (moved !== undefined) return moved;
+      // The schemes this fold serves by a new object, whose watches move once it is taken.
+      const swapped = new Set(Object.keys(folded.resourceProviders ?? {})
+        .filter((scheme) => options.resourceProviders?.[scheme] !== folded.resourceProviders?.[scheme]));
       const clash = agentsProblem(folded.agents);
       if (clash !== undefined) return clash;
       /*
@@ -2383,6 +2481,7 @@ export function createHost(options: HostOptions): Host {
       }
       // One event, so a client reading the root lists the agents it holds now.
       ctx.publishAgentInfos();
+      if (swapped.size > 0) void moveWatches(swapped);
       return undefined;
     },
     endSessionsOf: async (agent) => {
@@ -2473,6 +2572,8 @@ export function createHost(options: HostOptions): Host {
         // The helpers first: a prompt waits on a person the closing host will
         // not ask, and the socket and the files go with it.
         going.push(step('shell authentication', () => ctx.shellAuth.close()));
+        // Every forwarded agent connection goes with the sockets it came through.
+        going.push(step('client forwarding', () => ctx.forwarding.close()));
         // Stopped rather than disposed: a daemon going down is a host that
         // comes back, and it resumes these sessions from the store. A backend
         // running nested in a machine is told to end its transport alone, so
@@ -2585,6 +2686,7 @@ export function createHost(options: HostOptions): Host {
         ...(opened?.origin === undefined ? {} : { origin: opened.origin }),
         ...(opened?.path === undefined ? {} : { path: opened.path }),
         ...(opened?.node === undefined ? {} : { node: opened.node }),
+        ...(opened?.relayed === true ? { relayed: true } : {}),
         /*
          * A socket that arrived on a personal connection token is already
          * somebody, so the gate reads this before the first command rather
@@ -2629,12 +2731,15 @@ export function createHost(options: HostOptions): Host {
       updateUsersWatch();
 
       const conn = {
-        connection, alive: true, containers: new Map(), subscriptions: new Map(), imports: noStagedImports(),
+        connection, alive: true, containers: new Map(), subscriptions: new Map(), windows: new Map(), imports: noStagedImports(),
       } as ConnectionContext;
       // Held beside `connections`, and for the same span: `stop` and `remove`
       // ask across every live connection's relays, and a map there is the one
       // this connection's own methods write.
       ctx.relays.set(connection, conn.containers);
+      ctx.windows.set(connection, conn.windows);
+      const tcp = createTcpConnections(ctx, conn);
+      conn.tcp = tcp;
       const { storeFor, methods } = createResourceMethods(ctx, conn);
       conn.storeFor = storeFor;
       const { admit } = createAdmission(ctx, conn);
@@ -2646,13 +2751,14 @@ export function createHost(options: HostOptions): Host {
       const vscode = createVscodeMethods(ctx, conn);
       const { applyDispatch } = createActions(ctx, conn);
 
-      const handlers: Record<string, (params: Record<string, unknown>) => Promise<unknown>> = {
+      const handlers: Record<string, (params: Record<string, unknown>, defer?: Defer) => Promise<unknown>> = {
         ...handshake,
         ...methods,
         ...sessionMethods,
         ...terminalMethods,
         ...automationMethods,
         ...vscode,
+        ...tcp.methods,
       };
       /** The id this connection's dispatches wait under, with every other connection of its client. */
       const queuedAs = (): string => connection.clientId;
@@ -2691,6 +2797,10 @@ export function createHost(options: HostOptions): Host {
         dispatchQueues.set(client, next);
         void next.then(() => { if (dispatchQueues.get(client) === next) dispatchQueues.delete(client); });
       };
+      // The assembled message a client sent in `channel/frame` pieces is
+      // answered through this connection's own handler; it is assigned once the
+      // handler below exists, which is always before a frame can arrive.
+      let handleRequest: (request: Request, defer?: Defer) => Promise<unknown>;
       /** Notifications: no id, no answer, and that is the whole difference. */
       const notifications: Record<string, (params: Record<string, unknown>) => void> = {
         unsubscribe: (params) => {
@@ -2701,6 +2811,11 @@ export function createHost(options: HostOptions): Host {
           connection.activeSubscriptions.delete(channel);
           // A subscribe of it still being answered loses its place with it.
           conn.subscriptions.delete(channel);
+          // And its window, if it had one: nothing more is sent or joined for it.
+          conn.windows.delete(channel);
+          // A TCP channel is its socket: nobody is reading it any more, so it
+          // goes with the subscription.
+          conn.tcp.release(channel);
           // A channel it has let go of owes it nothing; a later subscribe
           // is answered with its own baseline.
           ctx.clearBaselineDebt(connection.clientId, channel);
@@ -2770,25 +2885,52 @@ export function createHost(options: HostOptions): Host {
          * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/docs/specification/resource-watch-channel.md#L83
          */
         action: (params) => { heard(connection, params); },
-      };
-      return {
-        /*
-         * The keys of the table above, which is the only place they exist: it
-         * is rebuilt per connection, and the suite reads them here to assert
-         * that every one is classified in `GATE`.
+        /**
+         * One piece of a message a client sent in frames on a windowed channel.
+         *
+         * The pieces are joined at the last one, and the joined message is
+         * answered as if it had come whole. A client that sends past the host's
+         * receive window is reset and its pieces dropped.
          */
-        methods: Object.keys(handlers),
-        /*
-         * What becomes of this client when it stays silent after a ping, asked
-         * by the listener at each timeout, so a value pushed while the host
-         * runs applies to the next one. The line is named for the connection,
-         * as the queue limit's is.
-         */
-        silent: {
-          clients: () => ctx.silentClients,
-          log: (line) => { ctx.log(`${connection.clientId || 'a client'}: ${line}`); },
+        'channel/frame': (params) => {
+          const channel = meantBy(String(params.channel ?? ''));
+          // A TCP channel's pieces are joined where its socket is, so the
+          // credit that releases them goes back once the bytes are written.
+          if (conn.tcp.frame(channel, params)) return;
+          const window = conn.windows.get(channel);
+          if (window === undefined) return;
+          const data = typeof params.data === 'string' ? params.data : '';
+          const joined = takeFrame(window, data, params.final === true);
+          if (joined === undefined) return;
+          receive(joined, connection.peer, (request, _peer, defer) => handleRequest(request, defer));
+          // The bytes taken are credited once the message is handled.
+          connection.peer.notify('channel/credit', { channel: window.channel, consumedBytes: creditTaken(window) });
         },
-        async handle(request) {
+        /**
+         * A client's `channel/credit`, which releases the bytes it has taken
+         * and lets the channel's window send what waits.
+         */
+        'channel/credit': (params) => {
+          const channel = meantBy(String(params.channel ?? ''));
+          const window = conn.windows.get(channel);
+          if (window === undefined) return;
+          credit(window, typeof params.consumedBytes === 'number' ? params.consumedBytes : 0);
+          // A TCP socket paused while the credit was spent starts reading
+          // again now there is room.
+          conn.tcp.credited(channel);
+        },
+        /**
+         * A client's TCP bytes, an end or a reset: they belong to the channel's
+         * socket and not to a state channel, so `tcp.ts` takes them.
+         */
+        'tcp/data': (params) => { conn.tcp.received('tcp/data', params); },
+        'tcp/eof': (params) => { conn.tcp.received('tcp/eof', params); },
+        'tcp/reset': (params) => { conn.tcp.received('tcp/reset', params); },
+        /** What a client's Git credential helper or agent says, in the protocol's base64. */
+        [FORWARDING_DATA]: (params) => { ctx.forwarding.receiveData(connection, params); },
+        [FORWARDING_CLOSE]: (params) => { ctx.forwarding.receiveClose(connection, params); },
+      };
+      const handle = async (request: Request, defer?: Defer): Promise<unknown> => {
           /*
            * A request that throws is a refusal, counted on the connection for
            * its row before it goes on to be answered as an error.
@@ -2812,7 +2954,21 @@ export function createHost(options: HostOptions): Host {
             const served = methodIn(options.methods, request.method);
             const handler = ownIn(handlers, request.method) ?? (served === undefined
               ? undefined
-              : async (params: Record<string, unknown> | undefined) => served.method.handle(params ?? {}, connection.principal, connection.clientId, ownerFor(connection)));
+              : async (params: Record<string, unknown> | undefined, _defer?: Defer) => {
+                try {
+                  return await served.method.handle(params ?? {}, connection.principal, connection.clientId, ownerFor(connection));
+                } catch (error) {
+                  // A grant the served command's own check refuses is one more refusal, said as the gate's are.
+                  if (error instanceof RpcError && error.code === -32009) {
+                    const grant = refusedGrant(error.message);
+                    accessLine(ctx.log, 'deny', actorOfConnection(connection), {
+                      action: 'method', method: request.method, rule: 'grant',
+                      reason: grant === undefined || grant === '-' ? 'method-grant-refused' : `${connection.principal?.id ?? 'the caller'} may not ${grant} here`,
+                    });
+                  }
+                  throw error;
+                }
+              });
             /*
              * A method this host does not have is said, in the reference host's
              * words: a host that answered an empty success to it would leave the
@@ -2875,7 +3031,9 @@ export function createHost(options: HostOptions): Host {
               && !(fixed === ROOT && isRootChannel(named))) {
               throw new RpcError(INVALID_PARAMS, `${request.method} is answered on ${fixed}, not on ${named}`);
             }
-            const result = await handler(request.params);
+            const result = await handler(request.params, defer);
+            // A sign-in or a sign-out moves the connection onto or off the
+            // directory, and the watch it then depends on.
             if (request.method === 'authenticate') updateUsersWatch();
             return result;
           } catch (error) {
@@ -2894,11 +3052,40 @@ export function createHost(options: HostOptions): Host {
                 conn: connection.clientId || '-',
               });
             }
+            // A record another owner holds, refused by a module with no log of its own: whichever door it came through ends here.
+            const held = ownerRefused(error);
+            if (held !== undefined) {
+              accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: 'record', method: request.method, resource: held.record, rule: 'owner', reason: (error as Error).message });
+            }
             throw error;
           }
+      };
+      handleRequest = handle;
+      return {
+        /*
+         * The keys of the table above, which is the only place they exist: it
+         * is rebuilt per connection, and the suite reads them here to assert
+         * that every one is classified in `GATE`.
+         */
+        methods: Object.keys(handlers),
+        /*
+         * What becomes of this client when it stays silent after a ping, asked
+         * by the listener at each timeout, so a value pushed while the host
+         * runs applies to the next one. The line is named for the connection,
+         * as the queue limit's is.
+         */
+        silent: {
+          clients: () => ctx.silentClients,
+          log: (line) => { ctx.log(`${connection.clientId || 'a client'}: ${line}`); },
         },
+        handle,
         close() {
           const was = [...connection.activeSubscriptions];
+          // The window dies with the connection, as its subscriptions do.
+          conn.windows.clear();
+          // And every destination socket it opened, which is nobody's without
+          // the connection that made it.
+          conn.tcp.close();
           // A container is this connection's own process, and a socket that
           // drops takes its relays with it rather than leaving a host running
           // in a container for nobody.
@@ -2913,6 +3100,8 @@ export function createHost(options: HostOptions): Host {
             }
           }
           const departed = connections.delete(connection);
+          // What it forwarded is not served by a connection that is gone.
+          ctx.forwarding.clientGone(connection);
           if (departed) updateUsersWatch();
           // Said once, however often the close is asked for.
           if (departed && connection.socket !== undefined) clientsChanged({ socket: connection.socket, joined: false });
@@ -2924,6 +3113,7 @@ export function createHost(options: HostOptions): Host {
           // The relays above were ended one by one; the view across
           // connections drops this one with the connection itself.
           ctx.relays.delete(connection);
+          ctx.windows.delete(connection);
           // Its disk usage scans stop with it, as VS Code's host cancels them on a disconnect.
           for (const scan of ctx.diskUsage.scans.get(connection)?.values() ?? []) scan.abort();
           ctx.diskUsage.scans.delete(connection);

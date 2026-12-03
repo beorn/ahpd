@@ -1,6 +1,6 @@
 ---
 title: A host call holds the silence
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

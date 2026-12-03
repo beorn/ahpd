@@ -15,6 +15,7 @@
  * holds that say which one a command may use.
  */
 
+import { childEnvironment } from '../machines/childenv.js';
 import { shellOf } from '../machines/terminals.js';
 import { computerId } from '../machines/computers.js';
 import { localPath } from '../resources/fileuri.js';
@@ -108,6 +109,15 @@ interface Entry extends Heard {
 export interface HostShells {
   /** One chat's shells, or nothing where this host has no terminal store. */
   of(session: string, chat: string): Shells | undefined;
+  /**
+   * The directory the chat's shell is in now.
+   *
+   * The newest shell's own, as its shell integration last said, and where a
+   * shell would start when the chat has none yet. Absent for a session in a
+   * machine, whose shell has no integration: the host path the terminal was
+   * started with names nothing there.
+   */
+  directoryOf(session: string, chat: string): string | undefined;
   /** Forget a session's shells. Its terminals are closed with the session. */
   forgetSession(uri: string): void;
 }
@@ -260,12 +270,16 @@ export function createShells(ctx: HostContext): HostShells {
        */
       const machine = machineOf(session);
       /*
-       * The shell authentication variables this chat's commands run with.
+       * The shell authentication and client forwarding variables this chat's
+       * commands run with.
        *
-       * A shell on this host reaches the host's socket; one in a machine does
+       * A shell on this host reaches the host's sockets; one in a machine does
        * not, and the host inside the machine gives its own.
        */
-      const helperEnv = machine === undefined ? ctx.shellAuth.envFor(claim.chat) : {};
+      const childBase = machine === undefined ? childEnvironment(process.env, options.childEnvPass).env : undefined;
+      const helperEnv = childBase === undefined
+        ? {}
+        : { ...ctx.shellAuth.envFor(claim.chat, childBase), ...ctx.forwarding.envFor(claim.chat, childBase) };
       let asked: HeldShellOptions = {
         uri: ctx.nonPtyShellTerminalUri(session, claim.chat, key),
         cwd: whereOf(session, chat),
@@ -490,6 +504,12 @@ export function createShells(ctx: HostContext): HostShells {
       get: (id) => entries.get(id)?.shell,
       list: () => [...entries.values()].filter(alive).map((entry) => entry.shell),
       content,
+      directory: (shell) => {
+        const entry = entryOf(shell);
+        if (entry === undefined || !alive(entry)) return undefined;
+        const cwd = entry.terminal.state().cwd;
+        return cwd === undefined ? undefined : localPath(cwd);
+      },
       lifecycle: (shell) => {
         const entry = entryOf(shell);
         const state = entry?.terminal.lifecycle();
@@ -519,6 +539,19 @@ export function createShells(ctx: HostContext): HostShells {
         chats.set(chat, found);
       }
       return found;
+    },
+    directoryOf: (session, chat) => {
+      /*
+       * A shell in a machine has no integration, so the directory its terminal
+       * reports is the host path the descriptor was started in, which names
+       * nothing where the command runs.
+       */
+      if (machineOf(session) !== undefined) return undefined;
+      const found = sessions.get(session)?.get(chat);
+      const latest = found?.list().at(-1);
+      const known = found === undefined || latest === undefined ? undefined : found.directory(latest);
+      // No shell yet: where the first one will start.
+      return known ?? whereOf(session, chat);
     },
     forgetSession: (uri) => {
       sessions.delete(uri);

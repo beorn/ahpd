@@ -1,7 +1,7 @@
 ---
 title: A record names its MCP servers
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-11-28
 revalidated: 2026-11-28

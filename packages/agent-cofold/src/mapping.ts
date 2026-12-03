@@ -17,7 +17,7 @@
 
 import { ZERO_USAGE, addUsage } from '@cofold/agents';
 import type { AskQuestion, RunEvent, Usage } from '@cofold/agents';
-import type { Bag, CommandTerminal, PendingConfirmation } from '@ahpd/sdk';
+import type { Bag, BoundTool, CommandTerminal, PendingConfirmation } from '@ahpd/sdk';
 import { bag, str, withToolCallDuration } from '@ahpd/sdk';
 import { contributorOf, describe, intentionOf, pastTenseOf, toolCallPart, toolCompleteAction, toolInputOf, toolMetaOf, toolReadyAction, toolStartAction } from './tools.js';
 
@@ -76,6 +76,13 @@ export interface TurnMappingOptions {
    */
   ownerOf(name: string): string | undefined;
   /**
+   * The bound tool a call names, off the same definitions the host offered.
+   *
+   * Read so a question about a host tool can use its `display`, the wording a
+   * tool chose for its own question. Undefined for a name the host did not offer.
+   */
+  toolOf?(name: string): BoundTool | undefined;
+  /**
    * Whether the client has asked to stop this turn.
    *
    * Checked at `run.finished` because a cancel can land after the run already
@@ -89,6 +96,20 @@ export interface TurnMappingOptions {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agent.ts#L1499-L1541
    */
   confirmationOf?(name: string, input: unknown): PendingConfirmation;
+  /**
+   * The folder the session runs in, said on a shell call's question as
+   * `vscode.terminalWorkingDirectory`.
+   *
+   * cofold's `shell_exec` runs in the session's folder, so this is where its
+   * command would run.
+   */
+  where?: string;
+  /**
+   * The machine's name where the session runs in one, said on a shell call's
+   * question as `vscode.terminalEnvironment`. Absent for a session on the host,
+   * which is what that key's absence says.
+   */
+  computerName?: string;
   /**
    * Whether the turn can be run again, the store truncated back to the turn
    * before it with cofold's own `Store.sessions.truncate`.
@@ -626,10 +647,26 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
           if (options.cancelled()) return only([]);
           const displayName = options.displayNameOf(event.name);
           const prompt = event.prompt ?? `Run ${displayName}?`;
+          // A host tool's display words its own question, over the run's prompt,
+          // and a hidden input still goes to the tool; only the question leaves it out.
+          const display = options.toolOf?.(event.name)?.display?.(bag(event.input));
+          const title = display?.confirmationTitle ?? prompt;
+          const sentence = display?.confirmationMessage ?? prompt;
           const held = open.get(event.callId);
           const owner = held?.contributor ?? options.ownerOf(event.name);
           const shown = held?.shown ?? shownName(event.name, owner);
           const meta = toolMetaOf(event.name);
+          /*
+           * Where the command runs: the session's folder, which `shell_exec`
+           * keeps to, and the machine's name where the session runs in one.
+           * Only a shell call says it, and the ready repeats the whole bag
+           * because an action's `_meta` replaces the call's.
+           */
+          const askMeta: Bag | undefined = event.name !== 'shell_exec' ? meta : {
+            ...meta,
+            ...(options.where === undefined ? {} : { 'vscode.terminalWorkingDirectory': options.where }),
+            ...(options.computerName === undefined ? {} : { 'vscode.terminalEnvironment': options.computerName }),
+          };
           // The ask carries the input but not the subject, so the one the
           // proposal resolved is what the row keeps, as the live title does.
           const subject = held?.subject;
@@ -640,16 +677,17 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
                 toolName: shown,
                 displayName,
                 ...(intention !== undefined ? { intention } : {}),
-                ...(meta !== undefined ? { _meta: meta } : {}),
+                ...(askMeta !== undefined ? { _meta: askMeta } : {}),
                 ...contributorOf(owner),
               }
             : held.part.toolCall as Bag;
+          if (held !== undefined && askMeta !== undefined) call._meta = { ...bag(call._meta), ...askMeta };
           const confirmation = options.confirmationOf?.(event.name, event.input) ?? {};
           call.status = 'pending-confirmation';
-          call.confirmationTitle = prompt;
-          call.invocationMessage = prompt;
+          call.confirmationTitle = title;
+          call.invocationMessage = sentence;
           delete call.confirmed;
-          const written = toolInputOf(event.name, event.input, subject);
+          const written = display?.hideConfirmationInput === true ? undefined : toolInputOf(event.name, event.input, subject);
           if (written !== undefined) call.toolInput = written;
 
           const actions: Bag[] = [];
@@ -659,19 +697,21 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
            */
           if (held === undefined) {
             parts.push({ kind: 'toolCall', toolCall: call });
-            actions.push(toolStartAction(turnId, event.callId, shown, displayName, owner, meta, intention));
+            actions.push(toolStartAction(turnId, event.callId, shown, displayName, owner, askMeta, intention));
           } else {
             held.awaited = true;
-            held.invocation = prompt;
+            held.invocation = sentence;
           }
           actions.push({
             type: 'chat/toolCallReady',
             turnId,
             toolCallId: event.callId,
-            invocationMessage: prompt,
-            confirmationTitle: prompt,
+            invocationMessage: sentence,
+            confirmationTitle: title,
             ...contributorOf(owner),
             ...(written !== undefined ? { toolInput: written } : {}),
+            // The whole bag, because an action's `_meta` replaces the call's.
+            ...(call._meta !== undefined ? { _meta: call._meta } : {}),
             ...confirmation,
           });
 

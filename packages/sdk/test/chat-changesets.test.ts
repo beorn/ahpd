@@ -1,14 +1,15 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { gitChanges } from '../src/sessions/changes.js';
 import { idOf } from '../src/sessions/catalog.js';
+import { uriOf } from '../src/resources/fileuri.js';
 import { createHost } from '../src/host.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A chat's own changesets, as VS Code main's host names This Turn under the
@@ -20,7 +21,7 @@ const made: string[] = [];
 const hosts: ReturnType<typeof createHost>[] = [];
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
-  for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made.splice(0)) await clearFolderSoon(dir);
 });
 
 const settle = () => new Promise((r) => { setTimeout(r, 50); });
@@ -57,24 +58,25 @@ const serving = async () => {
     snapshot: { state: { defaultChat: string } };
   }).snapshot.state;
   /** A turn of the session that changed `docs/a.md`, as the backend's edit would be seen. */
-  const turned = async (turn: string): Promise<void> => {
-    const file = join(dir, 'docs', 'a.md');
-    // By the session's id, as the host hands every call of the port.
-    changes.observe?.(dir, idOf(session), turn, file, 'before');
+  const turned = async (turn: string, chat?: string, name = 'a.md'): Promise<void> => {
+    const file = join(dir, 'docs', name);
+    // By the session's id, as the host hands every call of the port; the chat
+    // is the one whose tool made the edit, when it is not the default chat.
+    changes.observe?.(dir, idOf(session), turn, file, 'before', undefined, chat);
     await settle();
     writeFileSync(file, `in ${turn}\n`);
-    changes.observe?.(dir, idOf(session), turn, file, 'after');
+    changes.observe?.(dir, idOf(session), turn, file, 'after', undefined, chat);
     await settle();
   };
-  /** A turn of the echo backend on the default chat, ended: a session's row moves at each turn. */
-  const spoken = async (turnId: string): Promise<void> => {
-    const turns = async (): Promise<number> => ((await client.handle({ method: 'subscribe', params: { channel: defaultChat } }) as {
+  /** A turn of the echo backend on a chat, ended: a chat's list moves at each turn. */
+  const spoken = async (turnId: string, chat = defaultChat): Promise<void> => {
+    const turns = async (): Promise<number> => ((await client.handle({ method: 'subscribe', params: { channel: chat } }) as {
       snapshot: { state: { turns: unknown[] } };
     }).snapshot.state.turns.length);
     const before = await turns();
     await client.handle({
       method: 'dispatchAction',
-      params: { channel: defaultChat, clientSeq: 0, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'hello', origin: { kind: 'user' } } } },
+      params: { channel: chat, clientSeq: 0, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'hello', origin: { kind: 'user' } } } },
     });
     for (const until = Date.now() + WAIT_MS; Date.now() < until && await turns() === before;) await settle();
   };
@@ -97,6 +99,26 @@ describe('a chat\'s own changesets', () => {
     ]);
   });
 
+  it('gives a chat other than the default its own Session Changes, scoped to its edits', async () => {
+    const { client, session, defaultChat, turned, spoken, dir } = await serving();
+    const peer = 'ahp-chat:/peer';
+    await client.handle({ method: 'createChat', params: { channel: session, chat: peer } });
+    // The default chat changes one file and the peer another.
+    await turned('t1');
+    await turned('t2', idOf(peer), 'b.md');
+    // A turn on the peer says its list again, as the session's own turn does.
+    await spoken('t3', peer);
+    const state = async (channel: string) => (await client.handle({ method: 'subscribe', params: { channel } }) as {
+      snapshot: { state: { changesets?: { uriTemplate: string; changeKind: string }[]; files?: { id: string }[] } };
+    }).snapshot.state;
+    const peerState = await state(peer);
+    expect(peerState.changesets?.map((one) => one.changeKind)).toEqual(['uncommitted', 'session', 'turn', 'compare-turns']);
+    expect(peerState.changesets?.find((one) => one.changeKind === 'session')?.uriTemplate).toBe(`${peer}/changeset/session`);
+    expect((await state(`${peer}/changeset/session`)).files?.map((one) => one.id)).toEqual([uriOf(join(dir, 'docs', 'b.md'))]);
+    const defaultState = await state(defaultChat);
+    expect(defaultState.changesets?.some((one) => one.changeKind === 'session')).toBe(false);
+  });
+
   it('keeps the session\'s own list as it was', async () => {
     const { client, session, turned, changes, dir } = await serving();
     await turned('t1');
@@ -107,6 +129,7 @@ describe('a chat\'s own changesets', () => {
     expect(state.changesets?.map((one) => one.uriTemplate)).toEqual([
       `${session}/changeset/uncommitted`,
       `${session}/changeset/session`,
+      `${session}/changeset/working-set`,
       `${session}/changeset/turn/{turnId}`,
       `${session}/changeset/compare/{originalTurnId}/{modifiedTurnId}`,
     ]);

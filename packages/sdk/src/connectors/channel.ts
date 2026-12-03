@@ -90,7 +90,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 
-import { INVALID_PARAMS, INTERNAL_ERROR, RpcError } from '../rpc.js';
+import { INVALID_PARAMS, INTERNAL_ERROR, ownerRefusal, RpcError } from '../rpc.js';
 import { sameOwnerOrHost } from './fields.js';
 import { fromEnvRef, scopeOf, secretRef } from '../access/vault.js';
 import {
@@ -570,7 +570,7 @@ export function connectorsChannel(options: ConnectorsChannelOptions): Connectors
         throw new RpcError(INVALID_PARAMS, `${field} names ${named}, and this host holds no such automation`);
       }
       if (!sameOwnerOrHost(owner, found.owner)) {
-        throw new RpcError(INVALID_PARAMS, `${field} names ${named}, which belongs to ${found.owner ?? 'the host'}, so ${owner} may not start it`);
+        throw ownerRefusal(`${field} names ${named}, which belongs to ${found.owner ?? 'the host'}, so ${owner} may not start it`, named);
       }
     }
   };

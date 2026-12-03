@@ -30,8 +30,9 @@ import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node
 import { pathToFileURL } from 'node:url';
 import { check, type JsonSchema } from '@cofold/commands';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
-import { alertList, checkIcons, holds, loggerOf, foldHostOptions, frozenCopy, gapLine, grantProblem, grantsRequiredBy, isRecord, isRecordSlug, pluginHost, readSecret, reason, RECORD_SLUG, runtime, schemaGaps, sdkVersion, secretRef, viewDataAt, withViewData } from '@ahpd/sdk';
+import { alertList, childEnvironment, checkIcons, holds, loggerOf, foldHostOptions, frozenCopy, gapLine, grantProblem, grantsRequiredBy, isRecord, isRecordSlug, pluginHost, readSecret, reason, RECORD_SLUG, runtime, schemaGaps, sdkVersion, secretRef, viewDataAt, withViewData } from '@ahpd/sdk';
 import type { Agent, AgentOwner, Alert, AlertList, Catalogs, InstallAnswer, Contribution, FoldedOptions, Grant, HostOptions, Icon, Loaded, LogLevel, NodeRegistry, Plugin, PluginContext, PluginContracts, PluginHost, PluginLink, PluginManifest, PluginSpec, PluginView, RecordStore, Route, SessionStore, Usage, Vault, ViewSurface } from '@ahpd/sdk';
+import { SET } from './commands/config.js';
 import { fetchIcons, ICON_LIMIT, resolveIcons } from './icons.js';
 import type { IconBounds } from './icons.js';
 import { readCatalogs } from './i18n.js';
@@ -39,6 +40,7 @@ import { satisfies } from './compat.js';
 import { run as runProgram } from './install.js';
 import type { Runner } from './install.js';
 import { redactFailurePatterns } from './pluginfailures.js';
+import { RELOAD_PARAM, registerReloadHook } from './reloadhook.js';
 
 /** One spec, turned into a URL to import. */
 export interface Resolved {
@@ -892,11 +894,31 @@ const manifestFields = (manifest: Manifest): PluginManifest | undefined => {
     ...(manifest.links === undefined ? {} : { links: manifest.links }),
     ...(manifest.contracts === undefined ? {} : { contracts: manifest.contracts }),
     ...(manifest.callerGrants === undefined ? {} : { callerGrants: manifest.callerGrants }),
+    // What the plugin's own connection asks for, so a client can ask a person.
+    ...(manifest.grants === undefined ? {} : { grants: manifest.grants }),
     ...(manifest.icons === undefined ? {} : { icons: manifest.icons }),
     ...(manifest.optionsSchema === undefined ? {} : { optionsSchema: manifest.optionsSchema }),
   };
   return Object.keys(fields).length === 0 ? undefined : fields;
 };
+
+/**
+ * The grants a manifest asks for that an entry does not hold.
+ *
+ * `held` is the entry's own list as written; one of the wrong shape holds
+ * nothing, as the loader drops it. Held means `holds`: a group or a wildcard
+ * the entry gives answers each operation it covers. The one rule the load's
+ * alert, a plugin row's `ungranted` and `x-ahpd/plugins/grant` read, so the
+ * three never disagree.
+ */
+export const ungrantedOf = (asked: readonly string[] | undefined, held: readonly unknown[] | undefined): string[] => {
+  const holding = new Set((held ?? []).filter((one): one is string => typeof one === 'string' && grantProblem(one) === undefined));
+  return (asked ?? []).filter((one) => !holds(holding, one as Grant));
+};
+
+/** The grants an entry gives, as written; none for an entry written as a string. */
+export const grantsOfSpec = (spec: PluginSpec): readonly unknown[] =>
+  typeof spec === 'object' && spec !== null && Array.isArray(spec.grants) ? spec.grants : [];
 
 /**
  * Whether a manifest is a shape anything can read.
@@ -1018,6 +1040,16 @@ export interface LoadOneOptions {
    * configuration folder to keep it in and a loader in a test has none.
    */
   hostId?: string;
+  /** The base an agent program is spawned from, handed to each plugin's context. */
+  childEnv?: () => Readonly<Record<string, string>>;
+  /**
+   * Whether the root config has `clientForwarding` on, read when asked.
+   *
+   * A function so a plugin sees the key as it is now rather than as it was
+   * when it applied; the daemon answers it from the live root config store.
+   * A loader that has no store answers `false`.
+   */
+  clientForwarding?: () => boolean;
   /**
    * Whether the host verifies people, read from the base's `users` port.
    *
@@ -1312,39 +1344,42 @@ export const schemaOf = (schema: Record<string, unknown>, key: string): Record<s
 };
 
 /**
- * The values among one spec's options that its schema marks `writeOnly` or `secret`.
+ * The values among a spec's options that its schema marks `writeOnly` or `secret`.
  *
- * A plugin's own error can quote what it was handed, and the record beside the
- * configuration is read by `ahpd doctor` and may be broadcast by a supervisor.
- * A reference is a name rather than a value, so it is left as written.
+ * A plugin's own error can quote what it was handed, and an option marked
+ * either way is a credential. Each such value is collected here so a load
+ * problem, an alert or a log line can take it out: a reference is a name
+ * rather than a value, so it is not one.
  */
-const secretsIn = (schema: Record<string, unknown> | undefined, value: unknown, found: string[]): void => {
+const secretsOf = (schema: Record<string, unknown> | undefined, value: unknown, found: string[]): void => {
   if (schema === undefined || secretRef(value) !== undefined) return;
   if (Array.isArray(value)) {
-    const items = isRecord(schema['items']) ? schema['items'] as Record<string, unknown> : undefined;
-    for (const one of value) secretsIn(items, one, found);
+    const items = isRecord(schema['items']) ? schema['items'] : undefined;
+    for (const one of value) secretsOf(items, one, found);
     return;
   }
   if (isRecord(value)) {
-    for (const [key, one] of Object.entries(value)) secretsIn(schemaOf(schema, key), one, found);
+    for (const [key, one] of Object.entries(value)) secretsOf(schemaOf(schema, key), one, found);
     return;
   }
-  if ((schema['writeOnly'] === true || schema['secret'] === true) && typeof value === 'string' && value !== '') found.push(value);
+  const marked = schema['writeOnly'] === true || schema['secret'] === true;
+  if (marked && typeof value === 'string' && value !== '') found.push(value);
 };
 
 /**
- * A failure line as the record beside the configuration may keep it.
+ * An alert, a log line or a load problem text as it is kept.
  *
- * What the plugin's own schema marks `writeOnly` or `secret` is taken out, as
- * a served row already does, and then what looks like a credential anywhere:
- * the file `doctor` prints from is not a place a token is repeated.
+ * Each write-only option value the plugin's own error quoted is masked, and
+ * then the text is cleared as VS Code's agent host clears a text before a
+ * person or a log reads it: an absolute URL's query, any URL's userinfo, a
+ * signed-URL parameter and a connection token (`redaction.ts`).
  */
-const withoutMarkedSecrets = (line: string, spec: PluginSpec, schema: Record<string, unknown> | undefined): string => {
+export const loadProblemOf = (line: string, spec: PluginSpec, schema: Record<string, unknown> | undefined): string => {
   const found: string[] = [];
-  if (typeof spec !== 'string') secretsIn(schema, spec.options, found);
-  let text = redactFailurePatterns(line);
-  for (const secret of found) text = text.split(secret).join('<redacted>');
-  return text;
+  if (typeof spec !== 'string') secretsOf(schema, spec.options, found);
+  let text = line;
+  for (const secret of found) text = text.split(secret).join(SET);
+  return redactFailurePatterns(text);
 };
 
 /**
@@ -1479,7 +1514,8 @@ export type Named = { refused: string } | {
  * because a second `import()` of one URL answers the module the runtime already
  * holds. The old module stays in memory until the daemon restarts: the runtime
  * never lets go of an imported URL, which is the price of loading new code with
- * no restart - and the docs say so.
+ * no restart - and the docs say so. `reloadhook.ts` gives the same count to
+ * each relative import under it, so the plugin's own files load again too.
  *
  * The parameter is not `v`: a test runner that sits on Vite reads `?v=` as its
  * own cache hash for an optimised dependency and drops it, which would hand
@@ -1490,7 +1526,9 @@ export async function namePlugin(resolved: Resolved, version: string, reload = 0
   if ('refused' in found) return found;
   const provisional = provisionalOf(resolved.spec, found);
   const started = Date.now();
-  const at = reload === 0 ? found.url : `${found.url}${found.url.includes('?') ? '&' : '?'}reload=${String(reload)}`;
+  // A reimport carries its count on to the plugin's own files, through the hook.
+  if (reload > 0) registerReloadHook();
+  const at = reload === 0 ? found.url : `${found.url}${found.url.includes('?') ? '&' : '?'}${RELOAD_PARAM}=${String(reload)}`;
   try {
     const module: unknown = await import(at);
     const declared = typeof module === 'object' && module !== null ? (module as Record<string, unknown>).name : undefined;
@@ -1695,7 +1733,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
    * load. A manifest never grants itself, on any host: only a person writes a
    * grant into the entry, so the line names the command that does.
    */
-  const unheld = (manifest?.grants ?? []).filter((one) => !holds(new Set(grants), one as Grant));
+  const unheld = ungrantedOf(manifest?.grants, grants);
   if (unheld.length > 0) {
     problems.push(`plugin ${name}: its manifest asks for ${unheld.join(', ')}, which its entry does not grant; run ahpd plugin install --grant ${said}, or add them to its entry's grants`);
   }
@@ -1725,6 +1763,8 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     configDir: options.configDir,
     ...(options.users === true ? { hasUsers: true } : {}),
     ...(options.hostId === undefined ? {} : { hostId: options.hostId }),
+    ...(options.childEnv === undefined ? {} : { childEnv: options.childEnv }),
+    ...(options.clientForwarding === undefined ? {} : { clientForwarding: options.clientForwarding }),
     log: loggerOf(options.log),
     say: options.say ?? (() => {}),
     // The host's own YAML subset, so a plugin needs no YAML dependency of its own.
@@ -2068,6 +2108,8 @@ export interface HeldPlugin {
   loaded: Loaded;
   /** What it registered, for the fold. */
   contribution: Contribution;
+  /** The module it was applied from, which a reimport that fails applies again. */
+  named: Named;
 }
 
 /** What one plugin's load produced. */
@@ -2086,8 +2128,6 @@ export interface StagedPlugin {
 interface Kept extends HeldPlugin {
   /** The spec as resolved when it loaded, which a reload imports again. */
   resolved: Resolved;
-  /** The module and its id, before `apply` ran. */
-  named: Named;
 }
 
 /**
@@ -2110,16 +2150,25 @@ export interface PluginSet {
    * is a problem naming it, and only the first entry is answered.
    */
   plan(specs: PluginSpec[]): Promise<{ entries: Planned[]; problems: string[] }>;
-  /** Import and apply one planned plugin, and hold what it contributed. */
-  load(entry: Planned): Promise<StagedPlugin>;
   /**
-   * Import one plugin again from a URL of its own, so new code runs.
+   * Import and apply one planned plugin, and hold what it contributed.
    *
-   * Follows an unload of the same id: the caller closes the plugin first, and
-   * this imports the code as it is now and applies it with the entry's options.
-   * The module the daemon held before stays in memory, because the runtime
-   * never drops an imported URL, so each reload keeps one copy until a restart.
+   * `imported` is a module already imported, by `stage` or by an earlier load;
+   * without it a plugin imported again before is imported once more, and one
+   * that never was takes the module the plan named.
    */
+  load(entry: Planned, imported?: Named): Promise<StagedPlugin>;
+  /**
+   * Import one plugin again from a URL of its own, without applying it.
+   *
+   * The caller still holds the old plugin, so an import that fails leaves the
+   * old code running: it closes the old plugin only once this answered a
+   * module, and hands that module to `load`. The module the daemon held
+   * before stays in memory, because the runtime never drops an imported URL,
+   * so each reload keeps one copy until a restart.
+   */
+  stage(entry: Planned): Promise<Named>;
+  /** `stage` and `load` in one, for a plugin that is not held. */
   reload(entry: Planned): Promise<StagedPlugin>;
   /**
    * Close one plugin and forget it.
@@ -2426,11 +2475,12 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     return { entries, problems };
   };
 
-  const load = async (entry: Planned): Promise<StagedPlugin> => {
+  const load = async (entry: Planned, imported?: Named): Promise<StagedPlugin> => {
     const { spec, id, resolved, named, unresolved } = entry;
-    // The schema is read from the manifest before the import, so it is here
-    // when the throw that has to be cleared of a credential is.
+    // The schema is read from the manifest before the import, so a line the
+    // plugin's own error quotes a credential into is masked where it is made.
     const schema = named !== undefined && !('refused' in named) ? named.found.manifest?.optionsSchema : undefined;
+    const masked = (line: string): string => loadProblemOf(line, spec, schema);
     // A load starts a clean row: a reload replaces what the last one said, and
     // keys the last run minted name nobody now.
     alerted.delete(id);
@@ -2438,7 +2488,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     answered.delete(id);
     personKeys.delete(id);
     if (resolved === undefined || named === undefined) {
-      const line = withoutMarkedSecrets(unresolved ?? `plugin ${id} did not resolve`, spec, schema);
+      const line = masked(unresolved ?? `plugin ${id} did not resolve`);
       addAlert(id, { level: 'error', text: line });
       answered.add(id);
       return { id, problems: [line] };
@@ -2453,17 +2503,26 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     const raised: string[] = [];
     const self = {};
     current.set(id, self);
+    // The module this load applies: the one handed in, a fresh import for a
+    // plugin imported again before, or the one the plan imported.
+    const count = counts.get(id) ?? 0;
+    const ready = imported ?? (count > 0 ? await namePlugin(resolved, version, count) : named);
     const one = await loadOne(resolved, {
       path: options.base.path,
       paths,
       version,
       configDir: options.configDir,
-      log: options.log,
+      log: (line, level) => options.log(masked(line), level),
       ...(options.say === undefined ? {} : { say: options.say }),
       agents: () => [...known, ...served],
       ...(options.base.agentOwners === undefined ? {} : { agentOwners: options.base.agentOwners }),
       ...(options.base.hostName === undefined ? {} : { hostName: options.base.hostName }),
       ...(options.hostId === undefined ? {} : { hostId: options.hostId }),
+      childEnv: () => childEnvironment(process.env, options.base.childEnvPass).env,
+      // The store keeps what a client wrote and answers it live, so a plugin
+      // reads the key as it is now. No store is a host that kept none, which
+      // reads as off.
+      clientForwarding: () => options.base.rootConfigStore?.read().clientForwarding === true,
       ...(options.base.users === undefined ? {} : { users: true }),
       usage: () => reached?.usage,
       vault: vaultInForce,
@@ -2474,17 +2533,14 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       sessions: () => hosted.then((host) => host.sessions),
       records: () => hosted.then((host) => host.records),
       collections,
-      reload: counts.get(id) ?? 0,
+      reload: count,
       // The plugin's own alerts, while it applies and after: the sink outlives
       // this call, so a plugin that kept its host still reaches its own row.
       alert: (alert) => {
         if (current.get(id) !== self) return;
-        // Every level is cleared, not only the error the start's record keeps:
-        // a warning lands in the log and on `ahpd doctor`'s screen, and the
-        // cost of clearing it is the same.
-        const said = withoutMarkedSecrets(alert.text, spec, schema);
-        if (!answered.has(id)) raised.push(alert.text);
-        addAlert(id, said === alert.text ? alert : { ...alert, text: said });
+        const text = masked(alert.text);
+        if (!answered.has(id)) raised.push(text);
+        addAlert(id, text === alert.text ? alert : { ...alert, text });
       },
       clearAlert: (ref) => { if (current.get(id) === self) dropAlert(id, ref); },
       // The plugin's own view, held the same way an alert is: a host that
@@ -2494,7 +2550,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       setViewData: (surface, path, value) => { if (current.get(id) === self) setViewValue(id, surface, path, value); },
       ...(options.fetcher === undefined ? {} : { fetcher: options.fetcher }),
       ...(options.run === undefined ? {} : { run: options.run }),
-    }, (counts.get(id) ?? 0) > 0 ? undefined : named);
+    }, ready);
     /*
      * The lines this load found, on the row as well as in the answer: the last
      * one when the plugin did not load says why, and every other line is what
@@ -2512,17 +2568,22 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       for (const gap of schemaGaps(optionsSchema)) one.problems.push(gapLine(id, 'options', gap));
     }
     for (const [at, line] of one.problems.entries()) {
-      if (raised.includes(line)) continue;
-      addAlert(id, { level: refused && at === one.problems.length - 1 ? 'error' : 'warning', text: withoutMarkedSecrets(line, spec, schema) });
+      // Masked in place, so the answer's problems, the row and every line
+      // stamped from them hold the one masked text; the comparison is against
+      // the masked alert the plugin raised, so a line it said shows once.
+      const text = masked(line);
+      one.problems[at] = text;
+      if (raised.includes(text)) continue;
+      addAlert(id, { level: refused && at === one.problems.length - 1 ? 'error' : 'warning', text });
     }
     answered.add(id);
     if (one.loaded === undefined || one.contribution === undefined) {
       // A plugin that did not load holds no key: anything minted before it
       // threw names nobody.
       personKeys.delete(id);
-      return { id, problems: one.problems.map((line) => withoutMarkedSecrets(line, spec, schema)) };
+      return { id, problems: one.problems };
     }
-    kept.set(id, { loaded: one.loaded, contribution: one.contribution, resolved, named });
+    kept.set(id, { loaded: one.loaded, contribution: one.contribution, resolved, named: ready });
     known.push(...one.contribution.agents);
     // A copy: the schema answers for a key a client edits, so it is the host's
     // to hold and not one a plugin may reach back into.
@@ -2533,13 +2594,17 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       standing = port.value as Vault;
       owner = one.contribution.by;
     }
-    return { id, loaded: one.loaded, contribution: one.contribution, problems: one.problems.map((line) => withoutMarkedSecrets(line, spec, schema)) };
+    return { id, loaded: one.loaded, contribution: one.contribution, problems: one.problems };
   };
 
-  const reload = (entry: Planned): Promise<StagedPlugin> => {
-    counts.set(entry.id, (counts.get(entry.id) ?? 0) + 1);
-    return load(entry);
+  const stage = async (entry: Planned): Promise<Named> => {
+    const count = (counts.get(entry.id) ?? 0) + 1;
+    counts.set(entry.id, count);
+    if (entry.resolved === undefined) return { refused: entry.unresolved ?? `plugin ${entry.id} did not resolve` };
+    return await namePlugin(entry.resolved, version, count);
   };
+
+  const reload = async (entry: Planned): Promise<StagedPlugin> => load(entry, await stage(entry));
 
   const unload = async (id: string): Promise<string[]> => {
     const one = kept.get(id);
@@ -2599,6 +2664,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     plan,
     load,
     reload,
+    stage,
     unload,
     personOf,
     held: (id) => kept.get(id),

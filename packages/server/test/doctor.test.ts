@@ -27,7 +27,6 @@ import {
   type DoctorFacts,
 } from '../src/doctor.js';
 import type { Ran, Runner } from '../src/install.js';
-import { writePluginFailures } from '../src/pluginfailures.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 let root: string;
@@ -297,46 +296,41 @@ describe('the Plugins check', () => {
     expect(one.line).toContain('<set>@example.com');
   });
 
-  /*
-   * The false green #38646 reports: the configuration names a plugin the
-   * daemon could import, and that plugin threw while it applied. Every static
-   * answer says the plugin loads; the running host is missing it.
-   */
-  it('says fail when the last start skipped a plugin', async () => {
-    const folder = join(root, 'demo-plugin');
-    mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, 'package.json'), `${JSON.stringify({
-      name: 'demo-plugin',
-      version: '1.0.0',
-      ahpd: { entry: './index.js' },
-    })}\n`);
-    writeFileSync(join(folder, 'index.js'), 'export function apply() {}\n');
-    put({ plugins: [join(folder, 'index.js')] });
-    writePluginFailures(configFolder, {
-      'demo-plugin': [{
-        level: 'error',
-        text: 'plugin demo-plugin failed in 2 ms: Error: minIncrementalReadGapMs must be a finite number of milliseconds, 0 or more, not undefined',
-      }],
-    }, new Date('2026-11-25T19:30:00.000Z'));
-    const one = await pluginCheck(facts());
+  it('says fail for a plugin the running start skipped', async () => {
+    const one = await pluginCheck(facts({
+      record: () => record(),
+      pluginFailures: () => ({
+        at: '2026-12-02T01:42:00.000Z',
+        failures: [{ plugin: 'broken', line: 'plugin broken failed: no port' }],
+      }),
+    }));
     expect(one.result).toBe('fail');
-    expect(one.line).toContain('the start at 2026-11-25T19:30:00.000Z skipped 1 plugin: demo-plugin:');
-    expect(one.line).toContain('minIncrementalReadGapMs');
+    expect(one.line).toBe('the start at 2026-12-02T01:42:00.000Z skipped 1 plugin: broken: plugin broken failed: no port');
     fixed(one);
   });
 
-  it('says ok when the last start only warned', async () => {
-    writePluginFailures(configFolder, { 'demo-plugin': [{ level: 'warning', text: 'plugin demo-plugin: an option was passed through' }] });
-    const one = await pluginCheck(facts());
-    expect(one).toEqual({ name: 'Plugins', result: 'ok', line: 'no plugin is configured' });
+  it('says warn for the last start\'s skipped plugins when no daemon runs', async () => {
+    const one = await pluginCheck(facts({
+      pluginFailures: () => ({
+        at: '2026-12-02T01:42:00.000Z',
+        failures: [
+          { plugin: 'broken', line: 'plugin broken failed: no port' },
+          { plugin: 'other', line: 'plugin other failed: no name' },
+        ],
+      }),
+    }));
+    expect(one.result).toBe('warn');
+    expect(one.line).toBe('the start at 2026-12-02T01:42:00.000Z skipped 2 plugins: broken: plugin broken failed: no port; other: plugin other failed: no name');
+    expect(one.fix).toContain('the next start tries it again');
   });
 
-  it('says fail when the record of the last start cannot be read', async () => {
-    writeFileSync(join(configFolder, 'plugin-failures.json'), 'not a record\n');
+  it('says fail, naming the file, when what the last start skipped does not read', async () => {
+    const file = join(configFolder, 'plugin-failures.json');
+    writeFileSync(file, '{ not json');
     const one = await pluginCheck(facts());
     expect(one.result).toBe('fail');
-    expect(one.line).toContain('the record of what the last start loaded is unreadable');
-    fixed(one);
+    expect(one.line).toContain(`${file} is not a plugin failure record`);
+    expect(one.fix).toContain(file);
   });
 });
 

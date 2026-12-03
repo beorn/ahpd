@@ -21,7 +21,7 @@ How a client proves who it is. Two layers, and they are separate: the door decid
 | Where it is presented | `?tkn=` on the WebSocket URL, or a bearer header | the same, with the secret `ahpd user token` printed | the command, against the resource the host advertises |
 | What it answers | whether a socket may exist at all | that, and nothing else | who is on the other end, for a socket that arrived as nobody |
 | Identity | the host itself, when a directory is configured | the person it belongs to, unless the record or the host requires the issuer | the person the directory or the issuer resolves the token to |
-| How it is revoked | rotate the token, restart, everybody reconnects | `ahpd user rm` closes the person's live connections and revokes their tokens; `ahpd token rm` revokes one minted token | `ahpd user rm` closes live connections authenticated as the removed user |
+| How it is revoked | rotate the token, restart, everybody reconnects | `ahpd user rm` revokes the person's tokens and closes their live sockets with code 4403. `ahpd token rm` revokes one minted token | `ahpd user rm` closes the removed person's sockets with code 4403 and refuses their queued work |
 | How many | one, shared | one full token per person, and up to `tokensPerPerson` minted ones | one per person |
 | Expiry | none | none, unless a minted token was given one | `expiresIn`, honoured |
 
@@ -40,6 +40,8 @@ ahpd --host 127.0.0.1 --without-connection-token             # explicit local de
 ```
 
 `--connection-token-file` writes a fresh secret, mode 0600, when the file is not there. Clients present the token as `?tkn=<secret>` on the WebSocket URL or as an `Authorization: Bearer <secret>` header. The query string is the one that always works, because a browser cannot set headers on a WebSocket handshake. A wrong token is refused with **401 at the handshake**, so it never reaches the host. Every 401 the host answers carries a bearer challenge in `WWW-Authenticate`, as HTTP has a 401 carry one: `Bearer realm="ahpd"` when no token came, and `Bearer realm="ahpd", error="invalid_token"` when one came that the host does not take ([RFC 6750, section 3](https://www.rfc-editor.org/rfc/rfc6750#section-3)).
+
+Before the token, an origin check runs: a handshake whose `Origin` is one this host does not serve is refused with 403, so a page of another site cannot even test a token against the socket. A handshake with no `Origin`, as from ahpc, goes on to the token check. The plain 401 and 426 carry no `Access-Control-Allow-Origin`, for the same reason: a page of another site may not read them.
 
 ```bash
 ahpc --host ws://192.168.1.10:9187 --token "$SECRET"
@@ -67,7 +69,7 @@ A person's own token opens the socket and names them: `initialize` answers `ahpd
 
 A person also mints tokens of their own, each limited to a subset of their grants. Such a token signs in as the person and holds only the grants the person and the token both have now. A role taken from the person is taken from every token at the next check. A revoked or expired token fails on its next call. A minted token cannot mint, list or revoke tokens. See [server/USERS.md](../server/USERS.md#tokens-of-their-own).
 
-Removing a user **does not close their socket**, but the next command on it is refused `-32007`: the directory is read again for every command, so removal and a role change both take effect at once, with no reconnection.
+Removing a user closes their live connections with 4403 `principal-removed`, and refuses the queued work they left behind; a turn already running goes on to its end. Their next connection is refused. A role change closes nothing: it applies to new subscriptions, and the subscriptions they already hold last until the client reconnects.
 
 ## `authenticate`
 
@@ -75,7 +77,7 @@ The command names a resource this host advertised and a token. The host's own si
 
 The host names its sign-in in the `data.resources` of the `-32007` that refuses a command before somebody signs in, as [VS Code's host](https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2634-L2642) says its host-level sign-in, and lists it on no agent, since a VS Code client asks for a token for every resource an agent lists. The record is `resource`, the identifier a client names in `authenticate`; `resource_name`; `resource_documentation`; and `required`. There is no `authorization_servers` until an issuer is configured, because this host is not an authorization server. The daemon prints the identifier at startup on a `sign-in` line. When a sign-in runs out, the connection is sent `auth/required` on the root with `reason: 'expired'`, naming the identifier alone, as VS Code's host says its own identity's expiry.
 
-A token pushed for a backend's own resource or an MCP server's is held per connection, unverified, and spent only on the sessions that connection asks for. For an MCP server those are the sessions the connection watches, which are also the ones whose servers' `authRequired` state it reads to sign in: the token goes to the servers waiting for it there and to no other client's, and a token no such session waits for, for a resource no backend advertises, is `-32602`. An empty token withdraws it; what is already running keeps the credential it was started with. `expiresIn`, a positive integer of seconds, is kept beside the token, and `auth/required` with `reason: 'expired'` is sent to that connection when it runs out.
+A token pushed for a backend's own resource or an MCP server's is held per connection, unverified, and spent only on the sessions that connection asks for. For an MCP server those are the sessions the connection watches, which are also the ones whose servers' `authRequired` state it reads to sign in: the token goes to the servers waiting for it there and to no other client's, and a token no such session waits for, for a resource no backend advertises, is `-32602`. An empty token withdraws it; what is already running keeps the credential it was started with. An empty token with a `target` is the exception: the backend of that target's session is told the token ran out, drops its copy and draws the server needing a sign-in again. `expiresIn`, a positive integer of seconds, is kept beside the token, and `auth/required` with `reason: 'expired'` is sent to that connection when it runs out.
 
 A client that answers one MCP server's sign-in names that server in `target`, by the session's URI and the server's customization id, both as this host published them. The token is then that server's alone: no server beside it, no other session and no backend's own resource is given it, even one with the same resource, and an empty token with the same target takes back only that server's. A target whose session this host does not hold, or whose id names no MCP server of that session, at the top level or inside another customization, is `-32602`. A target's token goes to every chat of its session, and a server takes it only for the resource it published. A session that runs in a computer hands the target on to the host inside.
 

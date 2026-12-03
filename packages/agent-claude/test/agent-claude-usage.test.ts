@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { metaKeys } from '../../../tools/wire.mjs';
+import { bag } from '@ahpd/sdk';
 import type { Bag, SubagentChat, SubagentRequest } from '@ahpd/sdk';
 
 /*
@@ -233,6 +234,34 @@ async function replay(frames: Record<string, unknown>[], resume?: string) {
 const reports = (main: Bag[]): Bag[] => main.filter((one) => one.type === 'chat/usage');
 const payload = (action: Bag | undefined): Bag => (action?.usage ?? {}) as Bag;
 
+/** A usage without the model call beside it, for the totals compared exactly. */
+const withoutCall = (usage: Bag): Bag => {
+  const meta = { ...bag(usage._meta) };
+  delete meta['vscode.modelCall'];
+  return { ...usage, _meta: meta };
+};
+
+/**
+ * Whether VS Code's `readAgentModelCallDiagnostics` would read the record.
+ *
+ * The same checks as its `id` and `measurement` readers: both required ids are
+ * non-empty strings of at most 256 characters, and every measurement is a
+ * finite number at or above zero.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentModelCallMeta.ts#L30-L58
+ */
+const readableCall = (record: Bag): boolean => {
+  const id = (key: string): boolean => {
+    const value = record[key];
+    return typeof value === 'string' && value.length > 0 && value.length <= 256;
+  };
+  const measurement = (key: string): boolean => {
+    const value = record[key];
+    return value === undefined || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  };
+  return record.schemaVersion === 1 && id('sdkSessionId') && id('eventId')
+    && ['durationMs', 'timeToFirstTokenMs', 'outputTokens'].every(measurement);
+};
+
 it('counts one call from the half of it that completes that half, and says so before the turn ends', async () => {
   const { main } = await replay([...fixture('claude-answered-round.jsonl'), result(0.5)]);
 
@@ -265,12 +294,12 @@ it('sends a total that grows with every call, a worker\'s included, and ends at 
   const said = reports(main);
   // One after each of the three calls, and the turn's own total after the last.
   expect(said).toHaveLength(4);
-  expect(said.slice(0, 3).map(payload)).toEqual([
+  expect(said.slice(0, 3).map(payload).map(withoutCall)).toEqual([
     total(answered),
     total(answered, empty),
     total(answered, empty, answered),
   ]);
-  expect(payload(said[3])).toEqual({
+  expect(withoutCall(payload(said[3]))).toEqual({
     ...total(answered, empty, answered),
     _meta: { ...total(answered, empty, answered)._meta as Bag, 'ahpd.cost': { amount: 1.25, currency: 'USD' } },
   });
@@ -281,6 +310,46 @@ it('sends a total that grows with every call, a worker\'s included, and ends at 
   // And the snapshot a client reads afterwards holds the same number.
   const turns = (session.chatState().turns ?? []) as Bag[];
   expect(turns[0]?.usage).toEqual(payload(said[3]));
+});
+
+it('sends each model call\'s own record with the usage that follows its delta', async () => {
+  const { main } = await replay([
+    ...fixture('claude-answered-round.jsonl'),
+    ...fixture('claude-empty-round.jsonl'),
+    result(0.5),
+  ]);
+  const said = reports(main);
+  // One after each call, and the turn's total when it ended.
+  expect(said).toHaveLength(3);
+
+  /** What one fixture's call must say: its ids, model, first token and output. */
+  const callOf = (name: string): Bag => {
+    const events = fixture(name);
+    const start = events.find((one) => one.type === 'stream_event' && bag(one.event).type === 'message_start') as Bag;
+    const delta = events.find((one) => one.type === 'stream_event' && bag(one.event).type === 'message_delta') as Bag;
+    const message = bag(bag(start.event).message);
+    return {
+      schemaVersion: 1,
+      sdkSessionId: start.session_id,
+      eventId: start.uuid,
+      providerCallId: message.id,
+      model: message.model,
+      timeToFirstTokenMs: start.ttft_ms,
+      outputTokens: bag(bag(delta.event).usage).output_tokens,
+    };
+  };
+
+  const records = said.map((one) => bag(bag(payload(one)._meta)['vscode.modelCall']));
+  expect(records[0]).toMatchObject(callOf('claude-answered-round.jsonl'));
+  expect(records[1]).toMatchObject(callOf('claude-empty-round.jsonl'));
+  // The two calls are told apart, not one record read twice.
+  expect(bag(records[0]).eventId).not.toBe(bag(records[1]).eventId);
+  for (const record of records) {
+    expect(readableCall(record)).toBe(true);
+    expect(record.durationMs).toBeGreaterThanOrEqual(0);
+  }
+  // The tokens beside the record are still the turn's total.
+  expect(payload(said[1])).toMatchObject({ outputTokens: answered.output + empty.output });
 });
 
 it('takes the turn\'s cost from the change in modelUsage, which is cumulative per query', async () => {
@@ -377,7 +446,7 @@ it('sends no cost the CLI could only guess at, and still differences the next on
   // `costBasis: 'unknown'` is a model the CLI had no price row for, so the
   // figure beside it is the default model's rate and nothing more.
   const { main, session } = await replay([...fixture('claude-answered-round.jsonl'), result(0.5, 'unknown')]);
-  expect(payload(reports(main).at(-1))?._meta).toEqual({ 'ahpd.cacheWriteTokens': answered.wrote });
+  expect(withoutCall(payload(reports(main).at(-1)))._meta).toEqual({ 'ahpd.cacheWriteTokens': answered.wrote });
 
   // The guess is not sent, but it is still on the books: the next result
   // differences from where this one left them, or it would bill those 0.5
@@ -418,7 +487,7 @@ it('writes no key into the usage\'s `_meta` that nothing has been told about', a
    * rather than in a capture nobody took.
    */
   expect(metaKeys(payload(reports(main).at(-1))).map((one) => one.key).sort())
-    .toEqual(['ahpd.cacheWriteTokens', 'ahpd.cost']);
+    .toEqual(['ahpd.cacheWriteTokens', 'ahpd.cost', 'vscode.modelCall']);
 });
 
 it('falls back to the result\'s own count when the stream carried no partial messages', async () => {

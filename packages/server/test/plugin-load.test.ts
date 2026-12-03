@@ -79,7 +79,7 @@ describe('loadPlugins', () => {
     // and a supervisor may page on, holds the same line and not the values.
     const dir = mkdtempSync(join(tmpdir(), 'ahpd-plugin-record-'));
     try {
-      writePluginFailures(dir, alerts, new Date('2026-11-25T19:30:00.000Z'));
+      expect(writePluginFailures(dir, alerts, loaded.map((one) => one.name), new Date('2026-11-25T19:30:00.000Z'))).toBeUndefined();
       const recorded = readFileSync(pluginFailuresPath(dir), 'utf8');
       expect(recorded).not.toContain('sk-live-3');
       expect(recorded).not.toContain('tk-live-4');

@@ -5,6 +5,8 @@ import type { Connection } from '../types/host.js';
 import { idOf } from '../sessions/catalog.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { Owner } from '../types/usage.js';
+import { covers } from '../usage/scopes.js';
+import { ownerOfPrincipal } from '../utils/values.js';
 import { ROOT, AUTOMATIONS, SHARED_SCHEME, annotatedResourceOf, isRootChannel, schemeOf, spaceOf } from './channels.js';
 import type { HostContext } from './context.js';
 import type { ChannelKind } from './channels.js';
@@ -94,6 +96,8 @@ export const NEEDS: Record<string, Grant> = {
   'vscode/deleteAgentHostDetachedWorktree': 'session:worktree',
   'vscode/reconcileAgentHostDetachedWorktrees': 'session:worktree',
   'vscode/removeSessionArtifact': 'session:artifacts',
+  // Removing a multi-root workspace undoes the folder action that recorded it.
+  'vscode/detachSessionsFromWorkspace': 'session:folders',
   /*
    * Stopping a background task is ending work a chat is running, which is the
    * grant `chat/turnCancelled` takes: a role that may not cancel a turn may not
@@ -132,6 +136,14 @@ export const NEEDS: Record<string, Grant> = {
   createTerminal: 'terminal:create',
   disposeTerminal: 'terminal:dispose',
 
+  /*
+   * A destination socket on this host's own network. The grant is its own
+   * rather than a file's, because what it reaches is a host and a port and
+   * not a folder: a role that may read files has not thereby agreed to let a
+   * client open a connection to anything this machine can reach.
+   */
+  createTcpConnection: 'tcp:connect',
+
   // automation
   listAutomationTriggerDefinitions: 'automation:list',
   fetchAutomationRuns: 'automation:list',
@@ -147,6 +159,9 @@ export const NEEDS: Record<string, Grant> = {
   // by proxy, so it is a grant of its own rather than the machine scheme's
   // operations: the params name a workspace folder, not a `computer://` URI.
   'vscode/devContainers/connect': 'container:connect',
+  // The listing is what a window offers as a folder to reconnect to, and a
+  // reconnect is a connect: reading it takes the same grant.
+  'vscode/devContainers/listFolderContainers': 'container:connect',
   'vscode/devContainers/connectEnvironment': 'container:connect',
   'vscode/devContainers/removeEnvironment': 'container:remove',
   'vscode/devContainers/disconnect': 'container:disconnect',
@@ -312,6 +327,10 @@ export const UNGATED = new Set([
   // a connection that has not signed in, and the one this repository ships
   // does.
   'vscode/devContainers/isDockerAvailable',
+  // Which engines this host runs, and which one holds a source's container: a
+  // read-only answer asked before a client offers a form, as the question
+  // above is.
+  'vscode/devContainers/getEngines',
   /*
    * Notifications, which cannot be refused *here*: the notification path
    * returns before this boundary, because a frame with no id has nowhere to
@@ -598,28 +617,38 @@ export const ownAgentExcused = (
 };
 
 /**
- * Whose a session is, from the owner its record names (#39713 row 4).
+ * Whether a principal owns a session, from the owner its record names.
  *
- * `mine` is the caller's own owner. `host` is the host itself - an automation
- * or a root connection - which carries no person's privacy and so stays with
- * `session:read`. Everything else is somebody else's: another person, a
- * plugin, a team or a project owner, or an owner this host cannot place at
- * all, which is never read as nobody's.
+ * Own is the session's `user:<id>`, a `team:` or `project:` the principal
+ * belongs to through `covers`, a plugin's own `plugin:<name>`, and any `root:` session, which is the host's
+ * own and has no person whose privacy a read would cross. A session with no
+ * owner record, or whose owner is not this principal, is somebody else's:
+ * unknown never becomes open.
  */
-export type SessionOwnership = 'mine' | 'host' | 'someone else';
-
-export const sessionOwnership = (owner: Owner | undefined, mine: Owner): SessionOwnership => {
-  if (owner === undefined) return 'someone else';
-  if (owner === mine) return 'mine';
-  return owner.startsWith('root:') ? 'host' : 'someone else';
+export const ownsSession = (owner: Owner | undefined, principal: Principal | undefined): boolean => {
+  if (owner === undefined || principal === undefined) return false;
+  if (owner === ownerOfPrincipal(principal)) return true;
+  if (owner.startsWith('root:')) return true;
+  if (principal.plugin !== undefined) return false;
+  const memberships = principal.memberships ?? [];
+  if (owner.startsWith('team:')) return covers(memberships, owner.slice('team:'.length));
+  if (owner.startsWith('project:')) return covers(memberships, owner.slice('project:'.length));
+  return false;
 };
 
-/** How a refusal names the owner: what kind it is, never who. */
+/** The owner's kind a refusal names: what it is, never who. */
 export const sessionOwnerKind = (owner: Owner | undefined): string => {
   if (owner === undefined) return 'nobody this host records';
   if (owner.startsWith('user:')) return 'another person';
-  if (owner.startsWith('plugin:')) return 'a plugin';
   if (owner.startsWith('team:')) return 'a team';
   if (owner.startsWith('project:')) return 'a project';
+  if (owner.startsWith('plugin:')) return 'a plugin';
   return 'another owner';
 };
+
+/**
+ * The refusal for a session the caller does not own, which names the owner's
+ * kind and never the owner.
+ */
+export const sessionOthersRefusal = (owner: Owner | undefined): string =>
+  `@gate/session-others This session is owned by ${sessionOwnerKind(owner)}; reading, changing or ending it needs session:others`;

@@ -38,6 +38,10 @@ interface Held {
   setWorkingDirectory(id: string, value: string | undefined): void;
   worktree(id: string): StoredWorktree | undefined;
   setWorktree(id: string, value: StoredWorktree | undefined): void;
+  baseRef(id: string, chat?: string): string | undefined;
+  setBaseRef(id: string, chat: string | undefined, value: string | undefined): void;
+  keeps(id: string): Record<string, string> | undefined;
+  setKeeps(id: string, value: Record<string, string> | undefined): void;
   additionalWorktrees(id: string): StoredWorktree[];
   setAdditionalWorktrees(id: string, value: StoredWorktree[]): void;
   autoArchivedAt(id: string): string | undefined;
@@ -168,10 +172,36 @@ export function memorySessions(): SessionStore & Held {
     setMultiRoot: (id, value) => { patch(id, { multiRoot: value }); },
     worktree: (id) => rows.get(id)?.worktree,
     setWorktree: (id, value) => { patch(id, { worktree: value }); },
+    baseRef: (id, chat) => (chat === undefined ? rows.get(id)?.baseRef : rows.get(id)?.chatBaseRefs?.get(chat)),
+    setBaseRef: (id, chat, value) => {
+      // By chat where one is named, else by session: the two are different
+      // answers, a chat's own base winning over the session's for that chat.
+      if (chat !== undefined) {
+        const held = new Map(rows.get(id)?.chatBaseRefs);
+        if (value === undefined) held.delete(chat);
+        else held.set(chat, value);
+        patch(id, { chatBaseRefs: held.size === 0 ? undefined : held });
+        return;
+      }
+      patch(id, { baseRef: value === '' ? undefined : value });
+    },
+    keeps: (id) => rows.get(id)?.keeps,
+    setKeeps: (id, value) => { patch(id, { keeps: value === undefined || Object.keys(value).length === 0 ? undefined : value }); },
     additionalWorktrees: (id) => rows.get(id)?.additionalWorktrees ?? [],
     setAdditionalWorktrees: (id, value) => { patch(id, { additionalWorktrees: value.length === 0 ? undefined : value }); },
     autoArchivedAt: (id) => rows.get(id)?.autoArchivedAt,
     setAutoArchivedAt: (id, value) => { patch(id, { autoArchivedAt: value === '' ? undefined : value }); },
+    archivedAt: (id, chat) => (chat === undefined ? rows.get(id)?.archivedAt : rows.get(id)?.chatArchivedAt?.get(chat)),
+    setArchivedAt: (id, chat, value) => {
+      if (chat === undefined) {
+        patch(id, { archivedAt: value === '' ? undefined : value });
+        return;
+      }
+      const held = new Map(rows.get(id)?.chatArchivedAt);
+      if (value === undefined) held.delete(chat);
+      else held.set(chat, value);
+      patch(id, { chatArchivedAt: held.size === 0 ? undefined : held });
+    },
     workingDirectory: (id) => rows.get(id)?.workingDirectory,
     setWorkingDirectory: (id, value) => { patch(id, { workingDirectory: value === '' ? undefined : value }); },
     changes: (id) => rows.get(id)?.changes,
@@ -334,14 +364,24 @@ export function memorySessions(): SessionStore & Held {
         ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
         ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
         ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
+        ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
+        ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: held.chatBaseRefs }),
         ...(held.additionalWorktrees === undefined ? {} : { additionalWorktrees: held.additionalWorktrees }),
         ...(held.autoArchivedAt === undefined ? {} : { autoArchivedAt: held.autoArchivedAt }),
+        ...(held.archivedAt === undefined ? {} : { archivedAt: held.archivedAt }),
+        ...(held.chatArchivedAt === undefined ? {} : { chatArchivedAt: held.chatArchivedAt }),
         ...(held.changes === undefined ? {} : { changes: held.changes }),
       };
     },
     unlisted: (id) => unlistedIds.has(id),
     setUnlisted: (id, value) => { if (value) unlistedIds.add(id); else unlistedIds.delete(id); },
     forget: (id) => { rows.delete(id); },
+    // A mark is not a row: it says what must not be listed, and it outlives
+    // the row it was made for. Held apart from `rows` for that reason, so a
+    // forget does not take it and no setter can write it into a file.
+    mark: (ids) => { for (const id of ids) if (id !== '') unlistedIds.add(id); },
+    marked: (id) => unlistedIds.has(id),
+    unmark: (id) => { unlistedIds.delete(id); },
     prune: (gone) => {
       // One id per row, since a session is remembered under whichever of the
       // row's fields was written last and nothing else names it.
@@ -400,9 +440,14 @@ const nestedOf = (value: unknown): NestedRecord | undefined => {
  */
 const automationOriginOf = (value: unknown): AutomationOrigin | undefined => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const held = value as { kind?: unknown; automation?: unknown; run?: unknown };
+  const held = value as { kind?: unknown; automation?: unknown; run?: unknown; purpose?: unknown };
   if (held.kind !== 'automation' || typeof held.automation !== 'string' || typeof held.run !== 'string') return undefined;
-  return { kind: 'automation', automation: held.automation, run: held.run };
+  return {
+    kind: 'automation',
+    automation: held.automation,
+    run: held.run,
+    ...(held.purpose === 'scheduledChat' ? { purpose: 'scheduledChat' } : {}),
+  };
 };
 
 /**
@@ -420,12 +465,14 @@ const worktreeOf = (value: unknown): StoredWorktree | undefined => {
   if (!text(held.repository) || !text(held.path) || !text(held.base)) return undefined;
   if (held.branch !== undefined && !text(held.branch)) return undefined;
   const commit = typeof held.commit === 'string' && /^[0-9a-f]{40}$/i.test(held.commit) ? held.commit : undefined;
+  const baseRef = typeof held.baseRef === 'string' && held.baseRef !== '' ? held.baseRef : undefined;
   return {
     repository: held.repository,
     path: held.path,
     base: held.base,
     ...(held.branch === undefined ? {} : { branch: held.branch }),
     ...(commit === undefined ? {} : { commit }),
+    ...(baseRef === undefined ? {} : { baseRef }),
   };
 };
 
@@ -497,10 +544,14 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
       ...(typeof configValues === 'object' && configValues !== null && !Array.isArray(configValues)
         ? { configValues: configValues as Record<string, unknown> }
         : {}),
+      ...(Array.isArray(held.workingDirectories) && held.workingDirectories.every(text) && held.workingDirectories.length > 0
+        ? { workingDirectories: [...held.workingDirectories] as string[] }
+        : {}),
       ...(typeof held.title === 'string' ? { title: held.title } : {}),
       ...(typeof origin === 'object' && origin !== null && !Array.isArray(origin)
         ? { origin: origin as Record<string, unknown> }
         : {}),
+      ...(held.withoutSourceContext === true ? { withoutSourceContext: true } : {}),
       ...(held.interactivity === 'full' || held.interactivity === 'read-only' || held.interactivity === 'hidden'
         ? { interactivity: held.interactivity }
         : {}),
@@ -561,9 +612,32 @@ interface Row {
   multiRoot?: MultiRoot | undefined;
   workingDirectory?: string | undefined;
   worktree?: StoredWorktree | undefined;
+  /** The base ref a person set for the session, as a full ref. */
+  baseRef?: string | undefined;
+  /** The base refs a person set for the session's chats, by the chat's URI. */
+  chatBaseRefs?: Map<string, string> | undefined;
+  /** The contents a person kept, by path from the folder, where there is no git. */
+  keeps?: Record<string, string> | undefined;
   additionalWorktrees?: StoredWorktree[] | undefined;
   autoArchivedAt?: string | undefined;
+  /** When an archive or restore last moved the session's own time. */
+  archivedAt?: string | undefined;
+  /** When an archive or restore last moved each of its chats' times, by chat URI. */
+  chatArchivedAt?: Map<string, string> | undefined;
   changes?: ChangesSummary | undefined;
+}
+
+/**
+ * The ids disposed here whose conversations are still in a backend's store.
+ *
+ * In one file beside the rows rather than a field on a row, because a mark is
+ * not a session: it says what a listing must not offer, and it outlives the
+ * row it was made for. It is written at once, before that row is forgotten, so
+ * a crash between the two does not bring the conversation back.
+ */
+interface Unlisted {
+  version: 1;
+  ids: string[];
 }
 
 /**
@@ -583,7 +657,9 @@ const empty = (row: Row): boolean =>
   && row.chatFlags === undefined && row.chatChanges === undefined && row.chatDrafts === undefined && row.annotations === undefined
   && row.parent === undefined && row.nested === undefined && row.chats === undefined
   && row.remoteOrigin === undefined && row.createdBy === undefined && row.automationOrigin === undefined && row.multiRoot === undefined
-  && row.worktree === undefined && row.additionalWorktrees === undefined && row.autoArchivedAt === undefined && row.changes === undefined;
+  && row.worktree === undefined && row.baseRef === undefined && row.chatBaseRefs === undefined && row.keeps === undefined
+  && row.additionalWorktrees === undefined && row.autoArchivedAt === undefined
+  && row.archivedAt === undefined && row.chatArchivedAt === undefined && row.changes === undefined;
 
 /**
  * What is persisted for one session: a `Row` as the file holds it.
@@ -643,10 +719,20 @@ interface Saved {
   workingDirectory?: string;
   /** The worktree this host made for the session. */
   worktree?: StoredWorktree;
+  /** The base ref a person set for the session, as a full ref. */
+  baseRef?: string;
+  /** The base refs a person set for the session's chats, by the chat's URI. */
+  chatBaseRefs?: Record<string, string>;
+  /** The contents a person kept, by path from the folder, where there is no git. */
+  keeps?: Record<string, string>;
   /** The trees the session worked in before a move, kept as its own. */
   additionalWorktrees?: StoredWorktree[];
   /** When the host archived the session because its pull requests were merged. */
   autoArchivedAt?: string;
+  /** When an archive or restore last moved the session's own time. */
+  archivedAt?: string;
+  /** When an archive or restore last moved each chat's time, by the chat's URI. */
+  chatArchivedAt?: Record<string, string>;
   /** What this session's own work added and removed, as it was last read. */
   changes?: ChangesSummary;
 }
@@ -688,6 +774,9 @@ const fileNameOf = (id: string): string => `${encodeURIComponent(id)}.json`;
 
 /** The folder the sessions' attachments sit under, one folder per session. */
 const ATTACHMENTS = 'attachments';
+
+/** The one file beside the rows that holds the ids disposed with no agent. */
+const UNLISTED = 'unlisted.json';
 
 /**
  * One session's folder under the attachments root, as a name.
@@ -774,13 +863,24 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
    * reserved - `load` skips it - because a session id is opaque and one could
    * spell it.
    */
-  const unlistedFile = 'unlisted.json';
-  const unlistedIds = new Set<string>();
-  const saveUnlisted = (): void => {
-    try { writeJsonAtomic(join(dir, unlistedFile), { version: 1, ids: [...unlistedIds] }, { dirMode: 0o700 }); }
-    catch (error) {
-      told(`Could not write ${join(dir, unlistedFile)}: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  let unlistedIds = new Set<string>();
+  const saveUnlisted = (ids: Set<string>): void => {
+    owned();
+    const file = join(dir, UNLISTED);
+    if (ids.size === 0) rmSync(file, { force: true });
+    else writeJsonAtomic(file, { version: 1, ids: [...ids] } as Unlisted, { dirMode: 0o700 });
+    unlistedIds = ids;
+  };
+  const markUnlisted = (ids: readonly string[]): void => {
+    const next = new Set(unlistedIds);
+    for (const id of ids) if (id !== '') next.add(id);
+    if (next.size !== unlistedIds.size) saveUnlisted(next);
+  };
+  const clearUnlisted = (id: string): void => {
+    if (!unlistedIds.has(id)) return;
+    const next = new Set(unlistedIds);
+    next.delete(id);
+    saveUnlisted(next);
   };
   /**
    * One session's attachments: a folder of its own, named beside its file.
@@ -871,8 +971,13 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
       ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
       ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
+      ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
+      ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: Object.fromEntries(held.chatBaseRefs) }),
+      ...(held.keeps === undefined ? {} : { keeps: held.keeps }),
       ...(held.additionalWorktrees === undefined ? {} : { additionalWorktrees: held.additionalWorktrees }),
       ...(held.autoArchivedAt === undefined ? {} : { autoArchivedAt: held.autoArchivedAt }),
+      ...(held.archivedAt === undefined ? {} : { archivedAt: held.archivedAt }),
+      ...(held.chatArchivedAt === undefined ? {} : { chatArchivedAt: Object.fromEntries(held.chatArchivedAt) }),
       ...(held.changes === undefined ? {} : { changes: held.changes }),
     };
   };
@@ -953,7 +1058,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
       // The unlisted ids' own file, which `loadUnlisted` reads.
-      if (name === unlistedFile) continue;
+      if (name === UNLISTED) continue;
       // A name that is not an id this version could have written is not one of
       // its files.
       const nameId = idIn(name.slice(0, -'.json'.length));
@@ -1107,6 +1212,24 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') inner.setWorkingDirectory(row.id, row.workingDirectory);
       const worktree = worktreeOf(row.worktree);
       if (worktree !== undefined) inner.setWorktree(row.id, worktree);
+      // A base ref is a full ref string, and anything that is not one is
+      // ignored rather than guessed at, as every other field here is.
+      if (typeof row.baseRef === 'string' && row.baseRef !== '') inner.setBaseRef(row.id, undefined, row.baseRef);
+      // A record of string base refs, one per chat, read as the session's own is.
+      if (typeof row.chatBaseRefs === 'object' && row.chatBaseRefs !== null && !Array.isArray(row.chatBaseRefs)) {
+        for (const [chatUri, ref] of Object.entries(row.chatBaseRefs)) {
+          if (typeof ref === 'string' && ref !== '') inner.setBaseRef(row.id, chatUri, ref);
+        }
+      }
+      // A kept file's path and text, each read as a string and anything else
+      // ignored rather than guessed at, as every other field here is.
+      if (typeof row.keeps === 'object' && row.keeps !== null && !Array.isArray(row.keeps)) {
+        const keeps: Record<string, string> = {};
+        for (const [path, text] of Object.entries(row.keeps)) {
+          if (typeof text === 'string' && path !== '') keeps[path] = text;
+        }
+        inner.setKeeps(row.id, keeps);
+      }
       // Each read as the session's own tree is, and one that is not a tree
       // is left out, since this record decides which trees a host takes away.
       if (Array.isArray(row.additionalWorktrees)) {
@@ -1117,6 +1240,17 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // at, since this record decides which session a host deletes.
       if (typeof row.autoArchivedAt === 'string' && !Number.isNaN(Date.parse(row.autoArchivedAt))) {
         inner.setAutoArchivedAt(row.id, row.autoArchivedAt);
+      }
+      // The times an archive or restore moved a session or one of its chats
+      // to. A string that is not a time is ignored rather than guessed at, as
+      // every other field here is.
+      if (typeof row.archivedAt === 'string' && !Number.isNaN(Date.parse(row.archivedAt))) {
+        inner.setArchivedAt?.(row.id, undefined, row.archivedAt);
+      }
+      if (typeof row.chatArchivedAt === 'object' && row.chatArchivedAt !== null && !Array.isArray(row.chatArchivedAt)) {
+        for (const [chatUri, value] of Object.entries(row.chatArchivedAt)) {
+          if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) inner.setArchivedAt?.(row.id, chatUri, value);
+        }
       }
       // What the session's own work was when it was last read, which is what
       // its row carries until something reads it again.
@@ -1166,13 +1300,17 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
      * is the answer a host that never unlisted anything gives, and the caller
      * that asked for the unlist is still the one holding the resume id.
      */
-    const marked = readJson(join(dir, unlistedFile));
+    const marked = readJson(join(dir, UNLISTED));
     if (marked.ok) {
-      const ids = (marked.value as { ids?: unknown } | null)?.ids;
-      if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string' && id !== '') unlistedIds.add(id);
+      const saved = marked.value as Partial<Unlisted> | null;
+      if (saved?.version === 1 && Array.isArray(saved.ids)) {
+        for (const id of saved.ids) if (typeof id === 'string' && id !== '') unlistedIds.add(id);
+      } else {
+        told(`Could not read ${join(dir, UNLISTED)}: it is not a list of disposed sessions this version can read`);
+      }
     }
     else if (marked.kind !== 'missing') {
-      told(`Could not read ${join(dir, unlistedFile)}: ${marked.kind === 'unreadable' ? marked.code ?? 'unreadable' : 'it is not JSON'}`);
+      told(`Could not read ${join(dir, UNLISTED)}: ${marked.kind === 'unreadable' ? marked.code ?? 'unreadable' : 'it is not JSON'}`);
     }
   }
   catch (error) { writer.release(); throw error; }
@@ -1228,10 +1366,16 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     setMultiRoot: (id, value) => { touched(id, () => { inner.setMultiRoot?.(id, value); }); },
     worktree: (id) => inner.worktree(id),
     setWorktree: (id, value) => { touched(id, () => { inner.setWorktree(id, value); }); },
+    baseRef: (id, chat) => inner.baseRef(id, chat),
+    setBaseRef: (id, chat, value) => { touched(id, () => { inner.setBaseRef(id, chat, value); }); },
+    keeps: (id) => inner.keeps(id),
+    setKeeps: (id, value) => { touched(id, () => { inner.setKeeps(id, value); }); },
     additionalWorktrees: (id) => inner.additionalWorktrees(id),
     setAdditionalWorktrees: (id, value) => { touched(id, () => { inner.setAdditionalWorktrees(id, value); }); },
     autoArchivedAt: (id) => inner.autoArchivedAt(id),
     setAutoArchivedAt: (id, value) => { touched(id, () => { inner.setAutoArchivedAt(id, value); }); },
+    archivedAt: (id, chat) => inner.archivedAt?.(id, chat),
+    setArchivedAt: (id, chat, value) => { touched(id, () => { inner.setArchivedAt?.(id, chat, value); }); },
     workingDirectory: (id) => inner.workingDirectory(id),
     setWorkingDirectory: (id, value) => { touched(id, () => { inner.setWorkingDirectory(id, value); }); },
     changes: (id) => inner.changes(id),
@@ -1278,12 +1422,10 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     damaged: () => damaged,
     attachmentsDir: attachmentsOf,
     unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => {
-      owned();
-      if (value) unlistedIds.add(id);
-      else unlistedIds.delete(id);
-      saveUnlisted();
-    },
+    setUnlisted: (id, value) => { if (value) markUnlisted([id]); else clearUnlisted(id); },
+    mark: markUnlisted,
+    marked: (id) => unlistedIds.has(id),
+    unmark: clearUnlisted,
     forget: (id) => {
       owned();
       // A person deleted the session, which is the one thing that removes a

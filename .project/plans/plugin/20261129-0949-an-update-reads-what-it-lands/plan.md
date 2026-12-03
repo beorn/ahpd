@@ -1,7 +1,7 @@
 ---
 title: An update reads what it lands
 domain: plugin
-status: planned
+status: active
 priority: medium
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -49,8 +49,8 @@ The facts were checked at ahpd `db7da5e35` and beorn's fork `e26825d9d`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-landed-version-that-cannot-load-goes-back](task-01-a-landed-version-that-cannot-load-goes-back.md) | implemented | - |
-| [02 - an-update-asks-for-the-new-grants](task-02-an-update-asks-for-the-new-grants.md) | implemented | 01 |
+| [01 - a-landed-version-that-cannot-load-goes-back](task-01-a-landed-version-that-cannot-load-goes-back.md) | done | - |
+| [02 - an-update-asks-for-the-new-grants](task-02-an-update-asks-for-the-new-grants.md) | done | 01 |
 
 ## Risks and tradeoffs
 

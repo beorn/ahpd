@@ -14,6 +14,8 @@ On 2026-11-21, CI's `windows (2/4)` on #429, run 44943713018, failed `host-catal
 It said `expected 78 to be greater than or equal to 80`: the first listing took 78 ms by `Date.now()`, against a backend that waits `WAIT`, 100 ms.
 #429 does not change the catalogue.
 
+On 2026-12-02 the same case failed its other bound, in a local sdk run on the branch `host/20261202-0142-an-agent-is-told-its-folders`, while five builders ran tests beside it: `expected 22 to be less than 10`, the second listing, answered from the held rows, taking 22 ms. The branch does not change the catalogue, and the case passed in CI.
+
 ## Cause
 
 Unknown.

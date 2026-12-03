@@ -1,7 +1,7 @@
 ---
 title: A dead server ends its turns
 domain: acp
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -48,9 +48,9 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-closing-server-opens-no-turn](task-01-a-closing-server-opens-no-turn.md) | implemented | - |
-| [02 - a-stop-holds-the-opening-too](task-02-a-stop-holds-the-opening-too.md) | implemented | - |
-| [03 - an-own-turn-reads-its-open-tool](task-03-an-own-turn-reads-its-open-tool.md) | implemented | - |
+| [01 - a-closing-server-opens-no-turn](task-01-a-closing-server-opens-no-turn.md) | done | - |
+| [02 - a-stop-holds-the-opening-too](task-02-a-stop-holds-the-opening-too.md) | done | - |
+| [03 - an-own-turn-reads-its-open-tool](task-03-an-own-turn-reads-its-open-tool.md) | done | - |
 
 ## Risks and tradeoffs
 

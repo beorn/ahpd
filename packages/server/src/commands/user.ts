@@ -18,6 +18,7 @@ import { covers, fileUsers, refusalReason } from '@ahpd/sdk';
 import type { Grant, Principal, Users } from '@ahpd/sdk';
 import { loadConfig, personalUrl } from '../config.js';
 import { isRoot, SIGN_IN } from './authorize.js';
+import { refusedCommand } from './scopes.js';
 import { conflict, servedUserAddFields, servedUserPrimaryFields, servedUserTokenFields, stop, unsetField, userAddFields, userAt, userPrimaryFields, userTokenFields } from './options.js';
 import type { ServedFacts } from './served.js';
 
@@ -37,7 +38,7 @@ export const bounded = (context: Pick<CommandContext, 'request' | 'surface'>, gr
   if (actor === undefined) throw new HttpError(401, SIGN_IN);
   if (isRoot(actor)) return;
   const missing = grants.find((one) => !actor.can(one));
-  if (missing !== undefined) throw new HttpError(403, refusalReason(actor.id, missing));
+  if (missing !== undefined) throw refusedCommand(actor, 'user', missing, refusalReason(actor.id, missing));
 };
 
 /**
@@ -218,7 +219,7 @@ export const declareUser = (registry: Registry<object>, served?: ServedFacts): C
       if (target !== undefined) bounded(context, target);
       const gone = await directory.remove(id);
       if (!gone) conflict(`No user called ${id}.`);
-      return output({ id }, `Removed ${id}. Their credentials are revoked.\n`);
+      return output({ id }, `Removed ${id}. Their credentials are revoked and their live connections are closed.\n`);
     },
   });
 

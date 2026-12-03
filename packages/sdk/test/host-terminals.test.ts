@@ -1,7 +1,6 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { Agent, McpServer, Start } from '../src/types/agent.js';
@@ -21,6 +20,7 @@ import { shellIntegrationOf } from '../../server/src/shellintegration.js';
 import { fakePty } from './support/pty.js';
 import { callsIn, openedFrom, replayed } from './support/replay.js';
 import { undeclaredIn } from './support/wire.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /** The space a command is typed after, which keeps it out of a POSIX shell's history; PowerShell, Windows' shell here, keeps none. */
 const HISTORY_SPACE = process.platform === 'win32' ? '' : ' ';
@@ -1019,7 +1019,7 @@ describe('a shell on this machine', () => {
       // Windows keeps a folder a process is in, so the shell goes before the folder.
       await client.handle({ method: 'disposeTerminal', params: { channel: uri } });
     } finally {
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(dir);
     }
   });
 
@@ -1046,7 +1046,7 @@ describe('a shell on this machine', () => {
       // Windows keeps a folder a process is in, so the shell goes before the folder.
       await client.handle({ method: 'disposeTerminal', params: { channel: uri } });
     } finally {
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(dir);
     }
   });
 

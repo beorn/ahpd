@@ -1,7 +1,7 @@
 ---
 title: Every test run goes through one launcher
 domain: daemon
-status: planned
+status: active
 priority: medium
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -53,7 +53,7 @@ The facts were checked at ahpd `bae7f6087` and beorn's fork `e26825d9d`.
 | --- | --- | --- |
 | [01 - a-launcher-runs-vitest-and-reaps-after-it](task-01-a-launcher-runs-vitest-and-reaps-after-it.md) | done | - |
 | [02 - every-test-script-calls-the-launcher](task-02-every-test-script-calls-the-launcher.md) | done | 01 |
-| [03 - a-run-drops-the-hosts-askpass](task-03-a-run-drops-the-hosts-askpass.md) | implemented | 02 |
+| [03 - a-run-drops-the-hosts-askpass](task-03-a-run-drops-the-hosts-askpass.md) | done | 02 |
 
 ## Risks and tradeoffs
 

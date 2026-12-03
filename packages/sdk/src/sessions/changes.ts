@@ -1,18 +1,20 @@
 /** What git says a directory has changed, as a host's `ChangesetSource`. */
 
 import { createHash } from 'node:crypto';
-import { watch, type FSWatcher } from 'node:fs';
+import { statSync, watch, type FSWatcher } from 'node:fs';
 import { lstat, readFile, readlink, realpath, rm, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
-  ChangeWords, ChangesSummary, ChangesUnknown, ChangesetFile, ChangesetOperation, ChangesetOperationResult, ChangesetScope, ChangesetSource, ChangesetState,
+  ChangesetFile, ChangesetKeeps, ChangesetOperation, ChangesetOperationContext, ChangesetOperationResult, ChangesetOperationTarget, ChangesetScope, ChangesetSource, ChangesetState, ChangesSummary, ChangesUnknown, ChangeWords,
 } from '../types/changes.js';
+import { CHAT_SESSION_SCOPE } from '../types/changes.js';
 import type { PullRequests } from '../types/github.js';
 import { commitPrompt, cutDiff, pullRequestPrompt, splitWords } from './changewords.js';
-import { removeAll, sessionTrees, type CheckpointEnds } from './checkpoints.js';
+import { keptTreeOf, removeAll, sessionTrees, submodulesOf, writeKeptTree, type CheckpointEnds } from './checkpoints.js';
 import { runGit } from '../repo/hardened.js';
 import { githubRemoteOf } from '../repo/git.js';
+import { baseCandidates } from '../repo/worktrees.js';
 import { uriOf } from '../resources/fileuri.js';
 import { INVALID_PARAMS } from '../rpc.js';
 
@@ -49,6 +51,146 @@ const counted = (before: string, after: string): { added: number; removed: numbe
   const kept_ = new Set(now);
   const removed = was.filter((row) => !kept_.has(row)).length;
   return { added, removed };
+};
+
+/** One run of lines a diff replaces: `before` at [aStart, aEnd), `after` as the new lines. */
+interface LineHunk {
+  /** The lines of the before text the run takes out, by their index in it. */
+  aStart: number;
+  aEnd: number;
+  /** The lines of the after text the run puts in, by their index in it. */
+  bStart: number;
+  bEnd: number;
+  /** The lines themselves, so a caller can put one side back without the text. */
+  aLines: string[];
+  bLines: string[];
+}
+
+/**
+ * The lines of a text, with a final newline kept as the empty last line it is.
+ *
+ * Splitting this way and joining with `\n` gives the same text back, which is
+ * what reversing a run of lines needs: a difference of the final newline alone
+ * is a difference of that last empty line, not a line that vanished.
+ */
+const linesOf = (text: string): string[] => text.split('\n');
+
+/** How many line pairs may be compared before a difference is taken as one run. */
+const DIFF_CELLS = 4_000_000;
+
+/**
+ * The runs of lines that differ between two texts.
+ *
+ * A longest common subsequence over the lines, with the common start and end
+ * trimmed off first: the edits this is asked about are an agent's, which are
+ * local to the file it changed. A difference too large to compare line by line
+ * is one run over the whole text, which is still a truthful edit, only a
+ * coarser one.
+ */
+const diffLines = (before: string, after: string): LineHunk[] => {
+  const a = linesOf(before);
+  const b = linesOf(after);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA--; endB--; }
+  if (start === endA && start === endB) return [];
+  const was = a.slice(start, endA);
+  const now = b.slice(start, endB);
+  if (was.length * now.length > DIFF_CELLS) {
+    return [{ aStart: 0, aEnd: a.length, bStart: 0, bEnd: b.length, aLines: a, bLines: b }];
+  }
+  // The LCS lengths, with a first row and column of zeroes.
+  const dp: Uint32Array[] = [];
+  for (let i = 0; i <= was.length; i++) dp.push(new Uint32Array(now.length + 1));
+  for (let i = 1; i <= was.length; i++) {
+    const row = dp[i] as Uint32Array;
+    const above = dp[i - 1] as Uint32Array;
+    for (let j = 1; j <= now.length; j++) {
+      row[j] = was[i - 1] === now[j - 1]
+        ? (above[j - 1] as number) + 1
+        : Math.max(above[j] as number, row[j - 1] as number);
+    }
+  }
+  // Walk the table back to the edit script, then read it forward into runs.
+  const ops: ('same' | 'minus' | 'plus')[] = [];
+  const lines: string[] = [];
+  let i = was.length;
+  let j = now.length;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && was[i - 1] === now[j - 1]) {
+      ops.push('same'); lines.push(was[i - 1] as string); i--; j--;
+    }
+    else {
+      const up = i > 0 ? ((dp[i - 1] as Uint32Array)[j] as number) : -1;
+      const left = ((dp[i] as Uint32Array)[j - 1] as number);
+      if (j === 0 || up >= left) {
+        ops.push('minus'); lines.push(was[i - 1] as string); i--;
+      }
+      else {
+        ops.push('plus'); lines.push(now[j - 1] as string); j--;
+      }
+    }
+  }
+  ops.reverse();
+  lines.reverse();
+  const hunks: LineHunk[] = [];
+  let atA = 0;
+  let atB = 0;
+  for (let at = 0; at < ops.length;) {
+    if (ops[at] === 'same') { atA++; atB++; at++; continue; }
+    const aStart = atA;
+    const bStart = atB;
+    const aLines: string[] = [];
+    const bLines: string[] = [];
+    while (at < ops.length && ops[at] !== 'same') {
+      if (ops[at] === 'minus') { aLines.push(lines[at] as string); atA++; }
+      else { bLines.push(lines[at] as string); atB++; }
+      at++;
+    }
+    hunks.push({ aStart: start + aStart, aEnd: start + atA, bStart: start + bStart, bEnd: start + atB, aLines, bLines });
+  }
+  return hunks;
+};
+
+/** Whether a case the person made falls inside one of the agent's own runs. */
+const overlapsHunk = (one: LineHunk, changes: readonly LineHunk[]): boolean =>
+  changes.some((change) => one.aStart < change.bEnd && one.aEnd > change.bStart);
+
+/**
+ * A line index in an edited text, as it was in the text before the edit.
+ *
+ * The runs between the two are the edit, and only the runs that end above the
+ * index move it: a line the edit added above is one the original did not have.
+ */
+const atOriginal = (at: number, changes: readonly LineHunk[]): number => {
+  let moved = 0;
+  for (const change of changes) {
+    if (change.bEnd <= at) moved += (change.bEnd - change.bStart) - (change.aEnd - change.aStart);
+  }
+  return at - moved;
+};
+
+/**
+ * The agent's text with the person's changes put into it.
+ *
+ * The baseline is the file as it would be with only the agent's edits taken
+ * out: the agent's `base`, plus anything the person changed between the
+ * agent's `agent` text and the `current` file. A person's change inside one of
+ * the agent's runs has no place to go, so it stays out and the row shows it.
+ */
+const withPersonChanges = (base: string, agent: string, current: string): string => {
+  const changes = diffLines(base, agent);
+  const persons = diffLines(agent, current);
+  const lines = linesOf(base);
+  for (const person of [...persons].sort((one, other) => other.aStart - one.aStart)) {
+    if (overlapsHunk(person, changes)) continue;
+    const start = atOriginal(person.aStart, changes);
+    const end = atOriginal(person.aEnd, changes);
+    lines.splice(start, end - start, ...person.bLines);
+  }
+  return lines.join('\n');
 };
 
 /**
@@ -101,6 +243,14 @@ const git = (dir: string, args: string[]): Promise<string | undefined> =>
     runGit(dir, args, { timeout: 5000, maxBuffer: 32 * 1024 * 1024, env: quiet(), windowsHide: true },
       (error, out) => answer(error ? undefined : out));
   });
+
+/**
+ * Whether git tracks a file, which an undo of an edit that started from an
+ * empty file reads to tell an existing empty file, written back empty, from one
+ * the edit made, which is removed.
+ */
+const tracked = async (dir: string, at: string): Promise<boolean> =>
+  (await git(dir, ['ls-files', '--error-unmatch', '--', at])) !== undefined;
 
 /**
  * The remote a branch with no upstream is pushed to, as VS Code chooses it:
@@ -223,6 +373,34 @@ const pathIn = async (dir: string, uri: string): Promise<string | undefined> => 
 };
 
 /**
+ * The innermost checked-out submodule a path from a changeset's directory
+ * lives in, and the path inside it.
+ *
+ * `path` is relative to `dir`, as `pathIn` answers it. The walk goes down one
+ * repository at a time: each `.gitmodules` names its own submodules, and a
+ * file below a submodule of a submodule belongs to the innermost one. A path
+ * that is the submodule's own directory is not inside it.
+ * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L954-L975
+ */
+const submoduleAt = async (dir: string, path: string): Promise<{ dir: string; path: string } | undefined> => {
+  const prefix = (await git(dir, ['rev-parse', '--show-prefix']))?.trim() ?? '';
+  let where = dir;
+  let at = `${prefix}${path.split(sep).join('/')}`;
+  let found: { dir: string; path: string } | undefined;
+  for (;;) {
+    const one = (await submodulesOf(where)).find((sub) => at === sub.path || at.startsWith(`${sub.path}/`));
+    if (one === undefined) return found;
+    // The target is the submodule itself, which the repository that records
+    // it restores. The one that holds that repository is what answers.
+    if (at === one.path) return found === undefined ? undefined : { dir: where, path: at };
+    const inside = at.slice(one.path.length + 1);
+    found = { dir: one.root, path: inside };
+    where = one.root;
+    at = inside;
+  }
+};
+
+/**
  * The scheme for the side of an edit that is not on disk.
  *
  * `before` is what a file *used to be*, so no `file://` URI addresses it and
@@ -310,6 +488,9 @@ const partsOf = (uri: string): { authority: string; segments: string[] } | undef
  */
 const CAPTURED = 'ahp-edit:';
 
+/** The scope holding the agent's edits that the person has not kept. */
+const WORKING_SET = 'working-set';
+
 /**
  * Uncommitted changes, from `git status` and `git diff`.
  *
@@ -333,6 +514,26 @@ interface Captured {
    * said, what it said is what a row carries.
    */
   counts?: { added: number; removed: number };
+  /**
+   * The path a renamed file came from, as git counted it.
+   *
+   * A turn's capture is content, so it cannot say that a file moved; only the
+   * diff between two commits can. A rename is not an edit a discard can undo,
+   * so the session's undo reads this and refuses the file.
+   */
+  movedFrom?: string;
+}
+
+/** The agent's edits to one file that the person has not kept yet. */
+interface Working {
+  /** The file's path as it was first named, which is what a row is served under. */
+  path: string;
+  /** The file before the agent's first unkept edit, with every other change folded in. */
+  base: string;
+  /** The file as the agent last left it. */
+  agent: string;
+  /** The agent made the file, so undoing every edit removes it. */
+  created: boolean;
 }
 
 /** The lines one captured pair is worth. */
@@ -445,11 +646,37 @@ const commitConfirmation = (files: readonly ChangesetFile[], subject: string | u
   return `${asked} The whole changeset takes ${counted}${untracked > 0 ? `, ${untracked} untracked` : ''}.`;
 };
 
+/*
+ * `discard` stays beside `discard-changes` while ahpapp asks for the old ids.
+ * ahpapp shows its revert button only when the operation list holds `revert`
+ * (`useSession.ts:588`, ahpapp `edd4e3a`), so an id that stops being offered
+ * takes its button with it.
+ */
 const DISCARD: ChangesetOperation = {
   id: 'discard',
   label: 'Discard Changes',
   description: 'Put this file, or every change, back the way HEAD has it',
   scopes: ['resource', 'changeset'],
+  confirmation: 'Discard these changes? This cannot be undone.',
+  icon: 'discard',
+  writes: true,
+};
+
+/**
+ * The same id on Uncommitted that the Working Set uses, under the same name.
+ *
+ * There the act is `discard`'s: a file or the whole changeset goes back to
+ * HEAD. The Working Set's range belongs to the agent's edits alone, so this
+ * one keeps `discard`'s scopes.
+ */
+const DISCARD_CHANGES_GIT: ChangesetOperation = {
+  id: 'discard-changes',
+  label: 'Discard Changes',
+  description: 'Put this file back the way HEAD has it',
+  // One file, as VS Code offers it on Uncommitted; `discard` keeps the whole
+  // changeset.
+  // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostDiscardChangesOperationProvider.ts#L35-L42
+  scopes: ['resource'],
   confirmation: 'Discard these changes? This cannot be undone.',
   icon: 'discard',
   writes: true,
@@ -483,12 +710,74 @@ const UNSTAGE: ChangesetOperation = {
  * too, and this goes to the state the turn found the file in - which is only
  * knowable because both sides were captured as the tool ran.
  */
+/*
+ * Kept beside `discard-changes` for the reason `discard` is: ahpapp checks for
+ * `revert` before it shows its button (`useSession.ts:588`, ahpapp `edd4e3a`).
+ */
 const REVERT: ChangesetOperation = {
   id: 'revert',
   label: 'Revert This File',
   description: 'Put this file back the way the agent found it',
   scopes: ['resource'],
   confirmation: 'Put this file back the way the agent found it? Anything written since is lost.',
+  icon: 'discard',
+  writes: true,
+};
+
+/**
+ * Keeping the agent's edits, so undoing the session leaves them.
+ *
+ * On the Working Set alone: there is nothing to keep in a set of changes that
+ * is already the person's, or in a turn whose edit has already been kept. A
+ * file target keeps the whole file; a range target keeps the hunks the range
+ * touches and leaves the rest listed.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostAcceptChangesOperationProvider.ts#L28-L39
+ */
+const ACCEPT_CHANGES: ChangesetOperation = {
+  id: 'accept-changes',
+  label: 'Accept Changes',
+  description: 'Keep these edits, so undoing the session leaves them',
+  scopes: ['resource', 'range'],
+  icon: 'check',
+  writes: true,
+};
+
+/**
+ * Undoing what the agent wrote since the last keep, and nothing else.
+ *
+ * On the Working Set alone, where a change is known to be the agent's. Discard
+ * Changes on a git scope is `discard`, which goes to HEAD and takes a person's
+ * uncommitted work with it. A file target undoes every agent hunk; a range
+ * target undoes the hunks it touches. A hunk that a later change overlaps is
+ * refused, because reversing it would take that change too.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/workbench/contrib/sessions/providers/agentHost/AGENT_HOST_SESSIONS_PROVIDER.md#L146-L150
+ */
+const DISCARD_CHANGES: ChangesetOperation = {
+  id: 'discard-changes',
+  label: 'Discard Changes',
+  description: 'Undo the agent\'s edits since the last keep, leaving your own changes',
+  // No confirmation, as VS Code asks none here: like undoing a file in an
+  // editing session's working set, it takes only the agent's hunks.
+  // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostDiscardChangesOperationProvider.ts#L53-L64
+  scopes: ['resource', 'range'],
+  icon: 'discard',
+  writes: true,
+};
+
+/**
+ * The same id on a turn's or the session's changeset, and only on a file.
+ *
+ * The tracked edits of that turn, or of every turn that changed the file, are
+ * reversed on the file as it is now, so the person's own changes stay. A
+ * range target is not offered: VS Code offers the resource-scoped operation
+ * on these changesets.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/workbench/contrib/sessions/providers/agentHost/AGENT_HOST_SESSIONS_PROVIDER.md#L146-L148
+ */
+const DISCARD_CHANGES_TRACKED: ChangesetOperation = {
+  id: 'discard-changes',
+  label: 'Discard Changes',
+  description: 'Undo the agent\'s edits to this file, leaving your own changes',
+  scopes: ['resource'],
   icon: 'discard',
   writes: true,
 };
@@ -540,6 +829,51 @@ const CHECKOUT: ChangesetOperation = {
   writes: true,
 };
 
+/*
+ * The reference host's base-branch pair, under its ids and its group.
+ *
+ * `list-base-branches` answers the branches a person can pick, as a
+ * `data:application/json` follow-up the reference client reads into its picker
+ * (`agentBaseBranchOperationMeta.ts`). `set-base-branch` is the picker's
+ * submit: the chosen full ref arrives under `_meta['vscode.baseBranchRef']`,
+ * and the host records it and reads the rows and the Git state again. Both
+ * change only what the rows compare against, so they run during a turn.
+ */
+// The labels and descriptions are VS Code's, at `9f04a0193e28`
+// (`agentHostBaseBranchOperationProvider.ts`).
+const LIST_BASE_BRANCHES: ChangesetOperation = {
+  id: 'list-base-branches',
+  label: 'List Base Branches',
+  description: 'List the branches that Branch Changes can compare against.',
+  scopes: ['changeset'],
+  icon: 'git-branch',
+  group: 'base-branch',
+};
+
+const SET_BASE_BRANCH: ChangesetOperation = {
+  id: 'set-base-branch',
+  label: 'Change Base Branch',
+  description: 'Compare Branch Changes against another branch.',
+  scopes: ['changeset'],
+  icon: 'git-branch',
+  group: 'base-branch',
+  writes: true,
+};
+
+/**
+ * Whether a session works on its base branch with nothing left to push, which
+ * is when Branch Changes offers Commit: the Branch rows are the uncommitted
+ * changes then, so the commit is the one on Uncommitted. A local base is the
+ * checked-out branch; a remote base is the branch's upstream with nothing
+ * outgoing.
+ */
+const onBaseWithoutOutgoing = (base: string, context: ChangesetOperationContext): boolean => {
+  const checked = context.branchName;
+  if (checked === undefined) return false;
+  if (base === checked) return true;
+  return context.upstreamBranchName === base && context.outgoingChanges === 0;
+};
+
 /** The reference client's key for the pull request form's fields. */
 const PR_META = 'vscode.pullRequest';
 
@@ -582,6 +916,105 @@ export function gitChanges(): ChangesetSource {
   const kept = new Map<string, string>();
   const sideKey = (session: string, turn: string, phase: string, path: string): string =>
     [session, turn, phase, folded(path)].join('\u0000');
+
+  /**
+   * The agent's edits the person has not kept, per session and file.
+   *
+   * Keyed by the resolved path so two spellings of one file are one entry.
+   * The baseline is kept rather than recomputed from the captures because a
+   * keep moves it: what was kept is no longer the agent's edit.
+   */
+  const working = new Map<string, Map<string, Working>>();
+  const fileKey = (path: string): string => folded(resolve(path));
+
+  /**
+   * The chat whose tool made each turn's edits, per session.
+   *
+   * The session's own id is its default chat: a turn captured without a chat
+   * is the default chat's. Held because This Turn is offered on the chat's
+   * latest turn, and a changeset's scope names the turn and not the chat it
+   * belongs to.
+   */
+  const turnChat = new Map<string, Map<string, string>>();
+
+  /** The chat a turn's edits belong to: the session's own id for its default chat. */
+  const chatOfTurn = (session: string, turn: string): string => turnChat.get(session)?.get(turn) ?? session;
+
+  /**
+   * The newest turn one chat made edits in.
+   *
+   * The session's map holds the turns of every chat, so the default chat's are
+   * the ones no other chat owns. A peer chat's turns are the ones recorded
+   * under its own id, in the order they were first seen.
+   */
+  const latestTurnOf = (session: string, chat: string): string | undefined => {
+    if (chat !== session) return [...(seen.get(chat)?.keys() ?? [])].at(-1);
+    let latest: string | undefined;
+    for (const turn of seen.get(session)?.keys() ?? []) if (chatOfTurn(session, turn) === session) latest = turn;
+    return latest;
+  };
+
+  /**
+   * Whether a turn scope is the one This Turn offers Discard Changes on.
+   *
+   * Only the chat's latest turn is offered: an older turn's edit is already
+   * under the turns that came after it, and undoing one of those while leaving
+   * the newer ones would have to be ordered against work that is not held.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/workbench/contrib/sessions/providers/agentHost/AGENT_HOST_SESSIONS_PROVIDER.md#L146-L148
+   */
+  const latestTurn = (session: string, scope: string): boolean => {
+    if (!scope.startsWith('turn/')) return false;
+    const turn = scope.slice('turn/'.length);
+    return latestTurnOf(session, chatOfTurn(session, turn)) === turn;
+  };
+
+  /**
+   * The files whose tracked turns a discard undid, per session.
+   *
+   * Session Changes is the difference between the session's checkpoints, which
+   * a discard does not move: the file it undid would be listed again from the
+   * checkpoint the turns left. The mark says the tracker, not the checkpoint,
+   * is what the file has now, until a later edit to it clears the mark.
+   */
+  const discardedPaths = new Map<string, Set<string>>();
+  const discardMark = (session: string, path: string): void => {
+    const set = discardedPaths.get(session) ?? new Set<string>();
+    discardedPaths.set(session, set);
+    set.add(fileKey(path));
+  };
+
+  /** The host's store for a keep, where the folder is not a repository. */
+  let hostKeeps: ChangesetKeeps | undefined;
+
+  /**
+   * The contents a person kept, by path from the folder.
+   *
+   * A repository keeps them under the session's own ref. A folder with no git
+   * has no ref to write, so the host's session store holds them instead, and
+   * the host hands that store over through `useKeeps`.
+   */
+  const keepsOf = async (dir: string, session: string): Promise<Map<string, string>> => {
+    const tree = await keptTreeOf(dir, session);
+    if (tree !== undefined) return tree;
+    const stored = hostKeeps?.read(session);
+    return new Map(Object.entries(stored ?? {}));
+  };
+
+  /** Record the kept contents, in git where there is a repository and on the session row where there is not. */
+  const saveKeeps = async (dir: string, session: string, keeps: Map<string, string>): Promise<void> => {
+    if (await writeKeptTree(dir, session, keeps)) return;
+    if (hostKeeps === undefined) {
+      throw new Error('This folder is not a repository, and the host has no session store to keep the contents in.');
+    }
+    hostKeeps.write(session, Object.fromEntries(keeps));
+  };
+
+  /**
+   * The path a keep is stored under: from the folder, with git's own
+   * separators. Not `slashed`, which makes a URI's path and so puts a leading
+   * slash on a Windows path, relative or not.
+   */
+  const keepPathOf = (dir: string, path: string): string => relative(dir, resolve(path)).split(sep).join('/');
 
   /**
    * The text a confirmation is previewing, by the URI it is served under.
@@ -730,6 +1163,27 @@ export function gitChanges(): ChangesetSource {
   const across = (session: string): Map<string, Captured> =>
     fold([...(seen.get(session) ?? new Map()).values()]);
 
+  /** The key one file is held under in a turn's captured map, which is its path as the tool named it. */
+  const capturedKey = (files: Map<string, Captured>, at: string): string | undefined => {
+    if (files.has(at)) return at;
+    const wanted = folded(at);
+    for (const key of files.keys()) if (folded(key) === wanted) return key;
+    return undefined;
+  };
+
+  /**
+   * The chat a chat-scoped Session Changes scope names, when it is one.
+   *
+   * A chat's entry is the protocol's `session` scope, so the host asks the
+   * source for the chat's id after this prefix instead. The edits under that
+   * id are the ones tracked in that chat alone.
+   */
+  const chatOfScope = (scope: string): string | undefined => {
+    if (!scope.startsWith(CHAT_SESSION_SCOPE)) return undefined;
+    const chat = scope.slice(CHAT_SESSION_SCOPE.length);
+    return chat === '' ? undefined : chat;
+  };
+
   /**
    * The turns from one to another, inclusive.
    *
@@ -826,6 +1280,7 @@ export function gitChanges(): ChangesetSource {
         ...(before !== undefined ? { before } : {}),
         ...(after !== undefined ? { after } : {}),
         counts: { added: count.added, removed: count.removed },
+        ...(count.movedFrom !== undefined ? { movedFrom: count.movedFrom } : {}),
       });
     }
     return files;
@@ -840,7 +1295,7 @@ export function gitChanges(): ChangesetSource {
    * The two commits it was computed from are held with it, so a later call
    * over the same pair is answered without reading any of it again.
    */
-  const fromCheckpoints = new Map<string, { from: string; to: string; files: Map<string, Captured> }>();
+  const fromCheckpoints = new Map<string, { key: string; files: Map<string, Captured> }>();
 
   /**
    * What a session did, as the difference between two of its checkpoints.
@@ -854,31 +1309,57 @@ export function gitChanges(): ChangesetSource {
    */
   const inCheckpoints = async (dir: string, session: string, read?: CheckpointEnds): Promise<Map<string, Captured> | undefined> => {
     const ends = read ?? await trees.ends(dir, session);
-    const from = ends.kind === 'known' ? ends.baseline : undefined;
-    const to = ends.kind === 'known' ? ends.latest : undefined;
-    if (from === undefined || to === undefined) {
+    if (ends.kind !== 'known' || ends.latest === undefined) {
       fromCheckpoints.delete(session);
       return undefined;
     }
-    if (from === to) {
-      const none = new Map<string, Captured>();
-      fromCheckpoints.set(session, { from, to, files: none });
-      return none;
-    }
+    const { baseline: from, latest: to, submodules } = ends;
+    const key = JSON.stringify([dir, from, to, submodules]);
     const known = fromCheckpoints.get(session);
-    if (known !== undefined && known.from === from && known.to === to) return known.files;
-    const files = await sidesBetween(dir, from, to);
+    if (known !== undefined && known.key === key) return known.files;
+    const files = from === to ? new Map<string, Captured>() : await sidesBetween(dir, from, to);
     if (files === undefined) {
       fromCheckpoints.delete(session);
       return undefined;
     }
-    fromCheckpoints.set(session, { from, to, files });
+    for (const one of submodules) {
+      const inside = await sidesBetween(one.root, one.from, one.to);
+      if (inside === undefined) continue;
+      // Replace a parent's submodule entry with the files that changed inside.
+      const pointer = fileKey(one.root);
+      for (const path of files.keys()) if (fileKey(path) === pointer) files.delete(path);
+      for (const [path, sides] of inside) files.set(path, sides);
+    }
+    fromCheckpoints.set(session, { key, files });
     return files;
   };
 
-  /** A session's changes: its checkpoints where they answer, the tracker where they do not. */
-  const sessionFiles = async (dir: string, session: string, read?: CheckpointEnds): Promise<Map<string, Captured>> =>
-    await inCheckpoints(dir, session, read) ?? across(session);
+  /**
+   * A session's changes: its checkpoints where they answer, the tracker where
+   * they do not.
+   *
+   * A path a discard undid is the tracker's to answer, because the checkpoint
+   * still holds the turn the discard took back. What the tracker has left of
+   * the path is the session's change to it, and nothing there means the
+   * session left the file as it found it.
+   */
+  const sessionFiles = async (dir: string, session: string, read?: CheckpointEnds): Promise<Map<string, Captured>> => {
+    const inCheckpoints_ = await inCheckpoints(dir, session, read);
+    if (inCheckpoints_ === undefined) return across(session);
+    const marked = discardedPaths.get(session);
+    if (marked === undefined || marked.size === 0) return inCheckpoints_;
+    const left = new Map([...across(session)].map(([path, sides]) => [fileKey(path), sides] as const));
+    // A copy, because the checkpoint answer is cached and read again.
+    const files = new Map(inCheckpoints_);
+    for (const path of inCheckpoints_.keys()) {
+      const key = fileKey(path);
+      if (!marked.has(key)) continue;
+      const rest = left.get(key);
+      if (rest === undefined) files.delete(path);
+      else files.set(path, rest);
+    }
+    return files;
+  };
 
   /** Those files as a row's counts. */
   const summaryOf = (files: Map<string, Captured>): ChangesSummary => {
@@ -900,6 +1381,9 @@ export function gitChanges(): ChangesetSource {
    * else that survives - git only ever knows what the tree looks like now.
    */
   const capturedFor = (session: string, scope: string): Map<string, Captured> | undefined => {
+    // A chat's own Session Changes holds the edits tracked in that chat.
+    const chat = chatOfScope(scope);
+    if (chat !== undefined) return across(chat);
     // The checkpoints where they have been read, since a file a terminal
     // command wrote is in one of them and in nothing the tracker was told.
     if (scope === 'session') return fromCheckpoints.get(session)?.files ?? across(session);
@@ -923,7 +1407,13 @@ export function gitChanges(): ChangesetSource {
    * survives a path somebody made on purpose.
    */
   const look = async (dir: string): Promise<{ files: ChangesetFile[]; summary: ChangesSummary } | undefined> => {
-    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    /*
+     * `--ignore-submodules=none` after the hardened `--ignore-submodules`:
+     * git keeps the last one, and the bare flag the hardening adds means
+     * `all`, which hides a changed submodule from `status` altogether. The
+     * rows taken from it are replaced below by the files inside it.
+     */
+    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']);
     if (status === undefined) return undefined;
     /*
      * Where the directory sits in its repository, as `sub/` or empty at the
@@ -935,6 +1425,12 @@ export function gitChanges(): ChangesetSource {
 
     /** Line counts per path, for the files git can already diff. */
     const counts = numstatOf(await git(dir, ['diff', '--numstat', '-z', 'HEAD']) ?? '');
+
+    const head = (await git(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']))?.trim() ?? '';
+    /** The submodules this repository registers and has checked out, by the path status names them by. */
+    const submodules = new Map((await submodulesOf(dir)).map((one) => [one.path, one]));
+    /** The rows a submodule's own files replace, kept in case it cannot be read. */
+    const expanded: { root: string; base: string; row: ChangesetFile; count: { added: number; removed: number } }[] = [];
 
     const files: ChangesetFile[] = [];
     const summary: ChangesSummary = { files: 0, additions: 0, deletions: 0 };
@@ -974,7 +1470,7 @@ export function gitChanges(): ChangesetSource {
         ? { added: await lines(`${dir}/${path}`), removed: 0 }
         : { added: 0, removed: 0 });
 
-      files.push({
+      const file: ChangesetFile = {
         id: uri,
         edit: {
           // Absent `before` is a creation and absent `after` a deletion. The
@@ -993,36 +1489,74 @@ export function gitChanges(): ChangesetSource {
         // A file can be both (`MM`): staged, then changed again. Saying only one
         // of the two would hide half of what a commit form has to decide.
         _meta: { 'ahpd.staged': staged, 'ahpd.unstaged': unstaged },
-      });
+      };
+      /*
+       * A changed submodule is one row, and its own repository holds the files
+       * that changed inside it. Its baseline is the commit the outer
+       * repository records for it; a submodule new since HEAD has none and
+       * keeps the one row that says it is new. The rows the submodule answers
+       * name absolute paths under its root, which are under this directory.
+       *
+       * Their nonces are read from the submodule's own commits too, so the
+       * changeset's signature moves when a file inside it does - the reach
+       * VS Code's branch fingerprint has into the same submodules.
+       * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L891-L913
+       * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L1009-L1016
+       */
+      const submodule = submodules.get(fromRoot);
+      const subBase = submodule === undefined || head === ''
+        ? undefined
+        : (await git(dir, ['rev-parse', '--verify', '--quiet', `${head}:${fromRoot}`]))?.trim();
+      if (submodule !== undefined && subBase !== undefined && subBase !== '') {
+        expanded.push({ root: submodule.root, base: subBase, row: file, count });
+        continue;
+      }
+      files.push(file);
       summary.files = (summary.files ?? 0) + 1;
       summary.additions = (summary.additions ?? 0) + count.added;
       summary.deletions = (summary.deletions ?? 0) + count.removed;
     }
-    const head = (await git(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']))?.trim() ?? '';
-    return { files: await withNonces(files, head), summary };
+
+    /** The rows the outer repository answered, with the submodules' own put in their place. */
+    const nonced = await withNonces(files, head);
+    for (const one of expanded) {
+      const inside = await branchLook(one.root, one.base);
+      if (inside === undefined) {
+        // The submodule is not readable, so the outer repository's one row is
+        // all there is to say about it.
+        nonced.push(...await withNonces([one.row], head));
+        summary.files = (summary.files ?? 0) + 1;
+        summary.additions = (summary.additions ?? 0) + one.count.added;
+        summary.deletions = (summary.deletions ?? 0) + one.count.removed;
+        continue;
+      }
+      nonced.push(...inside.files);
+      summary.files = (summary.files ?? 0) + (inside.summary.files ?? 0);
+      summary.additions = (summary.additions ?? 0) + (inside.summary.additions ?? 0);
+      summary.deletions = (summary.deletions ?? 0) + (inside.summary.deletions ?? 0);
+      // A submodule's `before` sides are read from its own commits, so `read`
+      // has to know the directory they are read in.
+      held.set(one.root, inside);
+    }
+    return { files: nonced, summary };
   };
 
   /**
    * The commit a branch's changes are read from: where it left its base.
    *
    * The fork point, which is what makes the difference the branch's own work:
-   * everything the base has done since is on both sides of it. The remote's
-   * copy of the base is preferred where there is one, because a local `main` is
-   * often behind what the person actually forked from, and then the local name,
-   * and then `HEAD` - a base this repository has never had, or one with no
-   * history in common, leaves the working tree as the only side there is. The
-   * empty tree is the last of them, for a repository with no commit at all,
-   * where every file is new.
+   * everything the base has done since is on both sides of it. The base is
+   * taken exactly as it was recorded - a local base is the local branch and a
+   * remote base the remote one - and `HEAD` is the fallback for a base this
+   * repository has never had, or one with no history in common, which leaves
+   * the working tree as the only side there is. The empty tree is the last of
+   * them, for a repository with no commit at all, where every file is new.
    *
    * Always a commit-ish, so a branch scope that was offered is always one that
    * can be answered.
    */
   const mergeBaseOf = async (dir: string, base: string): Promise<string> => {
-    const remote = `refs/remotes/origin/${base}`;
-    const named = /^[0-9a-f]{40}$/i.test(base) || await git(dir, ['show-ref', '--verify', '--quiet', remote]) === undefined
-      ? base
-      : `origin/${base}`;
-    for (const against of [named, 'HEAD']) {
+    for (const against of [base, 'HEAD']) {
       const found = (await git(dir, ['merge-base', 'HEAD', against]))?.trim();
       if (found !== undefined && found !== '') return found;
     }
@@ -1047,11 +1581,16 @@ export function gitChanges(): ChangesetSource {
    * without anything of this source's asking.
    */
   const branchLook = async (dir: string, against: string): Promise<{ files: ChangesetFile[]; summary: ChangesSummary } | undefined> => {
-    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    // As in `look`: the last `--ignore-submodules` wins, and a changed
+    // submodule has to be in the list before its own files can replace it.
+    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']);
     if (status === undefined) return undefined;
     const prefix = (await git(dir, ['rev-parse', '--show-prefix']))?.trim() ?? '';
-    const counts = numstatOf(await git(dir, ['diff', '--numstat', '-z', '--diff-filter=ADMR', against]) ?? '');
-    const statuses = statusesOf(await git(dir, ['diff', '--name-status', '-z', '--diff-filter=ADMR', against]) ?? '');
+    const counts = numstatOf(await git(dir, ['diff', '--numstat', '-z', '--diff-filter=ADMR', against, '--ignore-submodules=none']) ?? '');
+    const statuses = statusesOf(await git(dir, ['diff', '--name-status', '-z', '--diff-filter=ADMR', against, '--ignore-submodules=none']) ?? '');
+    const submodules = new Map((await submodulesOf(dir)).map((one) => [one.path, one]));
+    /** The submodule rows whose files are read below, by where the row sits. */
+    const expanded: { at: number; path: string; count: { added: number; removed: number } }[] = [];
 
     const files: ChangesetFile[] = [];
     const summary: ChangesSummary = { files: 0, additions: 0, deletions: 0 };
@@ -1086,8 +1625,16 @@ export function gitChanges(): ChangesetSource {
 
     for (const one of statuses) {
       if (!one.path.startsWith(prefix)) continue;
+      /*
+       * A path `--numstat` does not list is a stat-only change: the refresh is
+       * off, so `--name-status` names a file whose timestamp moved and whose
+       * content did not, and `--numstat` has no lines to give it. It makes no
+       * row. A rename is listed under its new path, and a binary file as
+       * `-`/`-`, so both are still here.
+       */
+      const count = counts.get(one.path);
+      if (count === undefined) continue;
       const path = one.path.slice(prefix.length);
-      const count = counts.get(one.path) ?? { added: 0, removed: 0 };
       /*
        * The name the `before` side is read under. A rename keeps the name it
        * came from - so reading that side shows a move rather than a file that
@@ -1099,6 +1646,9 @@ export function gitChanges(): ChangesetSource {
         ? one.movedFrom.slice(prefix.length)
         : undefined;
       const before = movedFrom ?? (one.status.startsWith('A') || one.status.startsWith('R') ? undefined : path);
+      // A submodule's own files replace the one row that stands for it, so
+      // where that row lands is remembered before it is written.
+      if (submodules.has(one.path)) expanded.push({ at: files.length, path: one.path, count });
       // And `D` is the one with no side on disk: the base's copy of it is the
       // whole of the difference.
       row(path, before, !one.status.startsWith('D'), count);
@@ -1115,7 +1665,33 @@ export function gitChanges(): ChangesetSource {
       // `lines` counts it that way.
       row(path, undefined, true, { added: await lines(`${dir}/${path}`), removed: 0 });
     }
-    return { files: await withNonces(files, against), summary };
+    /*
+     * A changed submodule is read from the commit this repository records for
+     * it, which is the baseline its one row stands for; a submodule new since
+     * the base has none and keeps that row. Its own rows are absolute paths
+     * under its root, so they are under this directory already.
+     * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L891-L913
+     */
+    const replaced = new Set<number>();
+    const inner: ChangesetFile[] = [];
+    for (const one of expanded) {
+      const base = (await git(dir, ['rev-parse', '--verify', '--quiet', `${against}:${one.path}`]))?.trim();
+      if (base === undefined || base === '') continue;
+      const root = submodules.get(one.path)?.root;
+      if (root === undefined) continue;
+      const inside = await branchLook(root, base);
+      if (inside === undefined) continue;
+      replaced.add(one.at);
+      summary.files = (summary.files ?? 0) - 1 + (inside.summary.files ?? 0);
+      summary.additions = (summary.additions ?? 0) - one.count.added + (inside.summary.additions ?? 0);
+      summary.deletions = (summary.deletions ?? 0) - one.count.removed + (inside.summary.deletions ?? 0);
+      inner.push(...inside.files);
+      // The submodule's `before` sides are read from its commits, so `read`
+      // has to know the directory they are read in.
+      held.set(root, inside);
+    }
+    const kept = files.filter((_, at) => !replaced.has(at));
+    return { files: [...await withNonces(kept, against), ...inner], summary };
   };
 
   /**
@@ -1205,8 +1781,13 @@ export function gitChanges(): ChangesetSource {
    * be handed an empty list.
    */
   const changedBy = async (dir: string, args: string[], untracked: boolean): Promise<{ files: string[]; diff: string }> => {
-    const names = (await git(dir, ['diff', '--name-only', ...args]))?.trim() ?? '';
-    const listed = names === '' ? [] : names.split('\n');
+    /*
+     * The paths come from `--numstat` rather than `--name-only`: with the
+     * refresh off, `--name-only` names a file whose timestamp moved and whose
+     * content did not, and `--numstat` does not. A rename is listed under its
+     * new path and a binary file as `-`/`-`, so both are still here.
+     */
+    const listed = [...numstatOf(await git(dir, ['diff', '--numstat', '-z', ...args]) ?? '').keys()];
     const others = untracked ? (await git(dir, ['ls-files', '--others', '--exclude-standard']))?.trim() ?? '' : '';
     const diff = await git(dir, ['diff', ...args]) ?? '';
     return {
@@ -1492,8 +2073,382 @@ export function gitChanges(): ChangesetSource {
     return { message: { markdown: `Checked out branch \`${treeish}\`.` } };
   };
 
+  /**
+   * The Working Set's rows: the agent's edits since the last keep.
+   *
+   * Each row is against a baseline that holds the file before the agent's
+   * first unkept edit, with anything the person changed since folded in - so
+   * the row is the agent's edit and only the agent's edit. The content is
+   * served from here because the baseline is on no disk.
+   */
+  const workingSetOf = async (dir: string, session: string): Promise<ChangesetState> => {
+    const edits = new Map(working.get(session) ?? []);
+    /*
+     * A live checkpoint can show edits the tracker did not see. A file that
+     * differs from the stored accepted contents has an edit the person has
+     * not kept. The tracker wins where it has the file, since a checkpoint may
+     * fold a person's change in.
+     */
+    let keeps: Map<string, string> | undefined;
+    for (const [path, sides] of await sessionFiles(dir, session)) {
+      const key = fileKey(path);
+      if (edits.has(key)) continue;
+      keeps ??= await keepsOf(dir, session);
+      const at = resolve(path);
+      const kept = keeps.get(keepPathOf(dir, at));
+      edits.set(key, {
+        path: at,
+        base: kept ?? sides.before ?? '',
+        agent: sides.after ?? '',
+        created: kept === undefined && (sides.before ?? '') === '',
+      });
+    }
+    const files: ChangesetFile[] = [];
+    for (const one of edits.values()) {
+      const now = await readFile(one.path, 'utf8').catch(() => undefined);
+      const current = now ?? '';
+      const base = withPersonChanges(one.base, one.agent, current);
+      if (base === current) continue;
+      const uri = uriOf(one.path);
+      const before = capturedUri(session, WORKING_SET, one.path, 'before');
+      const after = capturedUri(session, WORKING_SET, one.path, 'after');
+      kept.set(sideKey(session, WORKING_SET, 'before', one.path), base);
+      kept.set(sideKey(session, WORKING_SET, 'after', one.path), current);
+      files.push({
+        id: uri,
+        edit: {
+          // An empty baseline is a file the agent made, which the protocol
+          // says by leaving the side out.
+          ...(base !== '' ? { before: { uri, content: { uri: before } } } : {}),
+          ...(now !== undefined ? { after: { uri, content: { uri: after } } } : {}),
+          diff: counted(base, current),
+        },
+        nonce: nonceOf(base, current),
+      });
+    }
+    return { status: 'ready', files };
+  };
+
+  /**
+   * The hunks a range touches, as the file now has them.
+   *
+   * The hunk is the smallest thing a keep takes: a range that reaches any line
+   * of one keeps the whole of it. A deletion has no lines of its own in the
+   * file now, so it is touched when the range names either line beside it.
+   */
+  const touchedBy = (hunks: readonly LineHunk[], range: ChangesetOperationTarget['range']): number[] => {
+    if (range === undefined) throw new Error('A range target needs a range.');
+    const first = Math.min(range.startLine, range.endLine);
+    const last = Math.max(range.startLine, range.endLine);
+    return hunks.flatMap((hunk, at) => {
+      if (hunk.bEnd > hunk.bStart) return hunk.bStart + 1 <= last && hunk.bEnd >= first ? [at] : [];
+      return first <= hunk.bStart + 1 && last >= hunk.bStart ? [at] : [];
+    });
+  };
+
+  /**
+   * Keep a file, or the hunks a range touches.
+   *
+   * The kept content is the file as it would be with only the kept hunks
+   * applied, which is what a later edit and a discard compare against. A
+   * whole-file keep takes the file as it is; a range keep takes the baseline
+   * with the touched hunks applied, so the rest stays listed.
+   */
+  const acceptChanges = async (dir: string, session: string, target: ChangesetOperationTarget): Promise<ChangesetOperationResult> => {
+    const path = await pathIn(dir, target.resource);
+    if (path === undefined) throw new Error('That file is not in this directory.');
+    if (path === '.') throw new Error('That operation takes one file, not a folder.');
+    const at = resolve(join(dir, path));
+    const key = fileKey(at);
+    const one = working.get(session)?.get(key);
+    if (one === undefined) throw new Error('The Working Set does not hold that file.');
+    const now = await readFile(at, 'utf8').catch(() => undefined);
+    if (now === undefined) throw new Error('That file is gone.');
+    const base = withPersonChanges(one.base, one.agent, now);
+    const hunks = diffLines(base, now);
+    if (hunks.length === 0) throw new Error('The Working Set holds no change to that file.');
+    const touched = target.kind === 'range' ? touchedBy(hunks, target.range) : hunks.map((_, index) => index);
+    if (touched.length === 0) throw new Error('That range does not touch an agent change.');
+
+    let kept = now;
+    if (target.kind === 'range') {
+      const lines = linesOf(base);
+      // From the bottom up, so a hunk's own positions are the ones the text
+      // still has when it is applied.
+      for (const index of [...touched].reverse()) {
+        const hunk = hunks[index] as LineHunk;
+        lines.splice(hunk.aStart, hunk.aEnd - hunk.aStart, ...hunk.bLines);
+      }
+      kept = lines.join('\n');
+    }
+
+    const keeps = await keepsOf(dir, session);
+    keeps.set(keepPathOf(dir, at), kept);
+    await saveKeeps(dir, session, keeps);
+
+    // What is left is the hunks the range did not reach. The kept content is
+    // the baseline they are now against, so the file stays listed with only
+    // those hunks.
+    const edits = working.get(session) ?? new Map<string, Working>();
+    working.set(session, edits);
+    if (touched.length === hunks.length) edits.delete(key);
+    else edits.set(key, { path: at, base: kept, agent: now, created: false });
+
+    return { message: target.kind === 'range' ? `Accepted the changes to ${path} in this range` : `Accepted ${path}` };
+  };
+
+  /**
+   * Whether two hunks of the file now change a line in common.
+   *
+   * A hunk with no lines on the after side is an insertion between two lines,
+   * or a deletion that leaves none; it only overlaps another hunk that takes
+   * lines around that same point. A change on the line after it is not an
+   * overlap, which is what a person appending a line produces.
+   */
+  const overlapNow = (one: LineHunk, other: LineHunk): boolean => {
+    if (one.bEnd === one.bStart && other.bEnd === other.bStart) return one.bStart === other.bStart;
+    if (one.bEnd === one.bStart) return other.bStart < one.bStart && one.bStart < other.bEnd;
+    if (other.bEnd === other.bStart) return one.bStart < other.bStart && other.bStart < one.bEnd;
+    return one.bStart < other.bEnd && one.bEnd > other.bStart;
+  };
+
+  /** The lines a range discard undid, as the protocol words them: one-based, end exclusive. */
+  const undoneRange = (touched: readonly number[], hunks: readonly LineHunk[]): { startLineNumber: number; endLineNumberExclusive: number } => {
+    const chosen = touched.map((index) => hunks[index] as LineHunk);
+    return {
+      startLineNumber: Math.min(...chosen.map((hunk) => hunk.bStart)) + 1,
+      endLineNumberExclusive: Math.max(...chosen.map((hunk) => (hunk.bEnd > hunk.bStart ? hunk.bEnd + 1 : hunk.bStart + 1))),
+    };
+  };
+
+  /**
+   * The hunks of one captured edit reversed on the file as it is now.
+   *
+   * One reversal for every changeset that undoes the agent's edits: the
+   * Working Set since the last keep, a turn's tracked edits, and the session's.
+   * A hunk a change made after the agent's edit overlaps is refused, because
+   * the two cannot be told apart in the file now and undoing one would undo
+   * the other too. The rest of the file is left as it is, so the person's own
+   * changes stay.
+   */
+  const reverseHunks = (hunks: readonly LineHunk[], touched: readonly number[], now: string, agent: string, path: string): string => {
+    const persons = diffLines(agent, now);
+    for (const index of touched) {
+      const hunk = hunks[index] as LineHunk;
+      if (persons.some((person) => overlapNow(hunk, person)))
+        throw new Error(`Discard Changes cannot undo ${path}: a change made after the agent's edit overlaps it.`);
+    }
+
+    const lines = linesOf(now);
+    // From the bottom up, so a hunk's own positions are the ones the text
+    // still has when it is reversed.
+    for (const index of [...touched].sort((one, other) => other - one)) {
+      const hunk = hunks[index] as LineHunk;
+      lines.splice(hunk.bStart, hunk.bEnd - hunk.bStart, ...hunk.aLines);
+    }
+    return lines.join('\n');
+  };
+
+  /**
+   * Undo the agent's hunks since the keep, on the file as it is now.
+   *
+   * The baseline already holds the person's changes that do not overlap an
+   * agent hunk, so reversing the agent hunks on the file now leaves them in
+   * place. A hunk a later change overlaps is refused: the two cannot be told
+   * apart in the file now, and undoing one would undo the other too.
+   */
+  const discardChanges = async (dir: string, session: string, target: ChangesetOperationTarget): Promise<ChangesetOperationResult> => {
+    const path = await pathIn(dir, target.resource);
+    if (path === undefined) throw new Error('That file is not in this directory.');
+    if (path === '.') throw new Error('That operation takes one file, not a folder.');
+    const at = resolve(join(dir, path));
+    const key = fileKey(at);
+    const one = working.get(session)?.get(key);
+    if (one === undefined) throw new Error('The Working Set does not hold that file.');
+    const edits = working.get(session) ?? new Map<string, Working>();
+    working.set(session, edits);
+
+    // A file the session created is the session's, so undoing its creation
+    // removes it, and whatever was added to it since goes with it.
+    if (one.created && !(await tracked(dir, at))) {
+      await rm(at, { force: true });
+      edits.delete(key);
+      return { message: `Removed ${path}, which this session created`, discarded: [{ resource: uriOf(at), deleted: true }] };
+    }
+
+    const now = await readFile(at, 'utf8').catch(() => undefined);
+    if (now === undefined) throw new Error('That file is gone.');
+    const base = withPersonChanges(one.base, one.agent, now);
+    const hunks = diffLines(base, now);
+    if (hunks.length === 0) throw new Error('The Working Set holds no change to that file.');
+    const touched = target.kind === 'range' ? touchedBy(hunks, target.range) : hunks.map((_, index) => index);
+    if (touched.length === 0) throw new Error('That range does not touch an agent change.');
+
+    const undone = reverseHunks(hunks, touched, now, one.agent, path);
+    await writeFile(at, undone, 'utf8');
+
+    // The baseline is what a restart measures against, and it already holds
+    // the person's changes; the undone file is now what the agent's remaining
+    // hunks - none, when the whole file went - are measured from.
+    const keeps = await keepsOf(dir, session);
+    keeps.set(keepPathOf(dir, at), base);
+    await saveKeeps(dir, session, keeps);
+    edits.set(key, { path: at, base, agent: undone, created: false });
+
+    return {
+      message: target.kind === 'range' ? `Discarded the agent's changes to ${path} in this range` : `Discarded the agent's changes to ${path}`,
+      discarded: [{
+        resource: uriOf(at),
+        deleted: false,
+        ...(target.kind === 'range' ? { lines: undoneRange(touched, hunks) } : {}),
+      }],
+    };
+  };
+
+  /**
+   * Forget one turn's capture of a file, in the session's map and the chat's.
+   *
+   * A peer chat records its turns twice, once under the session and once under
+   * its own id, so an undo has to take the file out of both or the chat's own
+   * Session Changes would still list it.
+   */
+  const forgetCapture = (session: string, turn: string, at: string, key: string): void => {
+    seen.get(session)?.get(turn)?.delete(key);
+    const chat = chatOfTurn(session, turn);
+    const own = chat === session ? undefined : seen.get(chat)?.get(turn);
+    const ownKey = own === undefined ? undefined : capturedKey(own, at);
+    if (own !== undefined && ownKey !== undefined) own.delete(ownKey);
+  };
+
+  /**
+   * Undo the tracked edits one turn holds for a file, on the file as it is now.
+   *
+   * The turn's captured sides are its own edit, so reversing them takes back
+   * what the turn did and leaves every other change - the person's, and another
+   * turn's - where they are. A hunk a later change overlaps is refused and the
+   * file is left untouched. A file another chat of the session also edited is
+   * refused, because one chat's discard cannot be ordered against another
+   * chat's edits. A file the turn created is removed, with its later changes.
+   */
+  const discardTurn = async (dir: string, session: string, turn: string, target: ChangesetOperationTarget): Promise<ChangesetOperationResult> => {
+    const path = await pathIn(dir, target.resource);
+    if (path === undefined) throw new Error('That file is not in this directory.');
+    if (path === '.') throw new Error('That operation takes one file, not a folder.');
+    const at = resolve(join(dir, path));
+
+    const files = seen.get(session)?.get(turn);
+    const key = files === undefined ? undefined : capturedKey(files, at);
+    const sides = key === undefined ? undefined : files?.get(key);
+    if (files === undefined || key === undefined || sides === undefined) throw new Error('This changeset does not hold that file.');
+
+    // Another chat's edits to the same file cannot be told from this turn's in
+    // the file now, so a discard of one cannot be ordered against the other.
+    const mine = chatOfTurn(session, turn);
+    for (const [other, one] of seen.get(session) ?? []) {
+      if (chatOfTurn(session, other) === mine) continue;
+      if (capturedKey(one, at) !== undefined)
+        throw new Error(`Discard Changes cannot undo ${path}: another chat of this session also edited it.`);
+    }
+
+    // A file the turn created is the turn's, so undoing its creation removes
+    // it, and whatever was added to it since goes with it.
+    if ((sides.before ?? '') === '' && !(await tracked(dir, at))) {
+      await rm(at, { force: true });
+      forgetCapture(session, turn, at, key);
+      discardMark(session, at);
+      return { message: `Removed ${path}, which this turn created`, discarded: [{ resource: uriOf(at), deleted: true }] };
+    }
+
+    const now = await readFile(at, 'utf8').catch(() => undefined);
+    if (now === undefined) throw new Error('That file is gone.');
+    const base = withPersonChanges(sides.before ?? '', sides.after ?? '', now);
+    const hunks = diffLines(base, now);
+    if (hunks.length === 0) throw new Error('This changeset holds no change to that file.');
+    const undone = reverseHunks(hunks, hunks.map((_, index) => index), now, sides.after ?? '', path);
+    await writeFile(at, undone, 'utf8');
+
+    forgetCapture(session, turn, at, key);
+    discardMark(session, at);
+    return {
+      message: `Discarded the agent's changes to ${path}`,
+      discarded: [{ resource: uriOf(at), deleted: false }],
+    };
+  };
+
+  /**
+   * Undo every tracked turn's edits to one file, newest turn first.
+   *
+   * The file now is taken back through each turn's captured sides in reverse
+   * order, so each edit is removed from the text the turn after it left. A hunk
+   * an earlier undo already reversed is not in the difference again, so it is
+   * skipped rather than applied twice. The file is written once, at the end, so
+   * a refusal leaves it untouched. Only one chat's turns may be undone on a
+   * file: another chat's edits cannot be ordered against them, and the file is
+   * refused. A renamed file is refused too, because the name it came from is a
+   * change no turn's capture holds.
+   */
+  const discardSession = async (dir: string, session: string, scope: string, target: ChangesetOperationTarget): Promise<ChangesetOperationResult> => {
+    const path = await pathIn(dir, target.resource);
+    if (path === undefined) throw new Error('That file is not in this directory.');
+    if (path === '.') throw new Error('That operation takes one file, not a folder.');
+    const at = resolve(join(dir, path));
+
+    const asked = chatOfScope(scope);
+    const turns = seen.get(session) ?? new Map<string, Map<string, Captured>>();
+    const touching = [...turns]
+      .map(([turn, files]) => [turn, capturedKey(files, at)] as const)
+      .filter((pair): pair is readonly [string, string] => pair[1] !== undefined);
+
+    // A rename is a change git knows and no turn's capture holds, so there is
+    // nothing to reverse and the file is refused.
+    if (asked === undefined) {
+      const checkpointed = [...(await inCheckpoints(dir, session) ?? new Map<string, Captured>())]
+        .find(([path]) => fileKey(path) === fileKey(at))?.[1];
+      if (checkpointed?.movedFrom !== undefined)
+        throw new Error(`Discard Changes cannot undo ${path}: the file was renamed.`);
+    }
+
+    if (touching.length === 0) throw new Error('This changeset does not hold that file.');
+    const owners = new Set(touching.map(([turn]) => chatOfTurn(session, turn)));
+    if (asked === undefined ? owners.size > 1 : touching.some(([turn]) => chatOfTurn(session, turn) !== asked))
+      throw new Error(`Discard Changes cannot undo ${path}: another chat of this session also edited it.`);
+
+    // A file the session created goes, with everything written into it since,
+    // including the person's own changes - the creation is what is undone.
+    const oldest = turns.get(touching[0]?.[0] ?? '')?.get(touching[0]?.[1] ?? '');
+    if ((oldest?.before ?? '') === '' && !(await tracked(dir, at))) {
+      await rm(at, { force: true });
+      for (const [turn, key] of touching) forgetCapture(session, turn, at, key);
+      discardMark(session, at);
+      return { message: `Removed ${path}, which this session created`, discarded: [{ resource: uriOf(at), deleted: true }] };
+    }
+
+    let now = await readFile(at, 'utf8').catch(() => undefined);
+    if (now === undefined) throw new Error('That file is gone.');
+    for (const [turn, key] of [...touching].reverse()) {
+      const sides = turns.get(turn)?.get(key) as Captured;
+      const base = withPersonChanges(sides.before ?? '', sides.after ?? '', now);
+      const hunks = diffLines(base, now);
+      // An edit an earlier undo already reversed is not in the difference
+      // between the file now and this turn's baseline, so it is skipped.
+      if (hunks.length === 0) continue;
+      now = reverseHunks(hunks, hunks.map((_, index) => index), now, sides.after ?? '', path);
+    }
+    await writeFile(at, now, 'utf8');
+
+    for (const [turn, key] of touching) forgetCapture(session, turn, at, key);
+    discardMark(session, at);
+    return {
+      message: `Discarded the agent's changes to ${path}`,
+      discarded: [{ resource: uriOf(at), deleted: false }],
+    };
+  };
+
   /** The rows behind one scope, before what is being edited is marked on them. */
   const stateOf = async (dir: string, session: string, scope: string, base?: string): Promise<ChangesetState | undefined> => {
+    // The Working Set is the tracker's, not git's: a folder with no repository
+    // still has agent edits and still has rows.
+    if (scope === WORKING_SET) return workingSetOf(dir, session);
     if (scope === 'uncommitted') {
       const found = held.get(dir) ?? await look(dir);
       if (!found) return undefined;
@@ -1509,6 +2464,15 @@ export function gitChanges(): ChangesetSource {
       const files = await sessionFiles(dir, session);
       if (files.size === 0) return { status: 'ready', files: [] };
       return { status: 'ready', files: rowsOf(session, 'session', files) };
+    }
+    // A chat's own Session Changes reads the edits tracked in that chat, not
+    // the session's checkpoints: a checkpoint is the shared working tree and
+    // attributes nothing to one chat.
+    const chat = chatOfScope(scope);
+    if (chat !== undefined) {
+      const files = across(chat);
+      if (files.size === 0) return { status: 'ready', files: [] };
+      return { status: 'ready', files: rowsOf(chat, 'session', files) };
     }
     if (scope.startsWith('compare/')) {
       const [from, to] = scope.slice('compare/'.length).split('/');
@@ -1542,13 +2506,13 @@ export function gitChanges(): ChangesetSource {
         }]
         : [];
       /*
-       * Branch Changes, for a session that was cut from a branch.
+       * Branch Changes, for a session on a branch.
        *
        * It goes beside the working tree rather than among the scopes below,
        * because it is not the conversation's: a session that has not said
        * anything yet is still on a branch, and the branch is what its work will
-       * be judged by. A session in a directory rather than a worktree passes no
-       * base and is offered none - there is no branch of its own to show.
+       * be judged by. A worktree session carries the branch it was cut from,
+       * and a folder session the base ref recorded at its start.
        */
       if (base !== undefined && held.has(dir)) {
         scopes.push({
@@ -1574,6 +2538,15 @@ export function gitChanges(): ChangesetSource {
           description: 'Show all changes made in this session',
           changeKind: 'session',
           reviewable: true,
+        },
+        // The agent's edits the person has not kept, beside the conversation
+        // they came from. VS Code reads this entry from the session channel
+        // only, never from a chat's catalogue.
+        {
+          id: WORKING_SET,
+          label: 'Working Set',
+          description: 'Show changes made in this session that have not been accepted',
+          changeKind: 'working-set',
         },
         // Templates, which is how the protocol offers a scope that has to be
         // filled in: a client expands them from turns it can already see.
@@ -1603,6 +2576,9 @@ export function gitChanges(): ChangesetSource {
 
     state: async (dir, session, scope, base) => withEditing(await stateOf(dir, session, scope, base)),
 
+    /** The host's store for a keep, which a folder with no git writes to. */
+    useKeeps: (keeps) => { hostKeeps = keeps; },
+
     /*
      * Both sides of a file, captured as the tool runs.
      *
@@ -1612,21 +2588,70 @@ export function gitChanges(): ChangesetSource {
      * because by the time an agent says it changed a file the only copy of
      * what it held is the diff it sent.
      */
-    observe: (dir, session, turnId, path, phase, given) => {
+    observe: (dir, session, turnId, path, phase, given, chat) => {
       const id = uriOf(path);
+      // The turn belongs to the chat its tool ran in, which This Turn needs to
+      // know its latest: the session's own id is its default chat.
+      const owner = chat !== undefined && chat !== session ? chat : session;
+      const byTurn = turnChat.get(session) ?? new Map<string, string>();
+      turnChat.set(session, byTurn);
+      byTurn.set(turnId, owner);
+      // A new edit is the tracker's again, not the checkpoint the discarded
+      // edit is still in.
+      discardedPaths.get(session)?.delete(fileKey(path));
       if (phase === 'before') editing.set(id, (editing.get(id) ?? new Set()).add(editKey(session, turnId)));
       return (async () => {
         const text = given ?? await readFile(path, 'utf8').catch(() => undefined);
-        const turns = seen.get(session) ?? new Map<string, Map<string, Captured>>();
-        seen.set(session, turns);
-        const files = turns.get(turnId) ?? new Map<string, Captured>();
-        turns.set(turnId, files);
-        const sides = files.get(path) ?? {};
-        // The first `before` wins: a turn that edits one file twice found it
-        // in one state, and the second read is already its own work.
-        if (phase === 'before' && sides.before === undefined) sides.before = text ?? '';
-        if (phase === 'after') sides.after = text ?? '';
-        files.set(path, sides);
+        const record = (key: string): { sides: Captured; previous: string | undefined } => {
+          const turns = seen.get(key) ?? new Map<string, Map<string, Captured>>();
+          seen.set(key, turns);
+          const files = turns.get(turnId) ?? new Map<string, Captured>();
+          turns.set(turnId, files);
+          const sides = files.get(path) ?? {};
+          // The side this call found, which says whether the edit is still the
+          // same turn's work or a person's change came between two turns.
+          const previous = sides.after;
+          // The first `before` wins: a turn that edits one file twice found it
+          // in one state, and the second read is already its own work.
+          if (phase === 'before' && sides.before === undefined) sides.before = text ?? '';
+          if (phase === 'after') sides.after = text ?? '';
+          files.set(path, sides);
+          return { sides, previous };
+        };
+        const { sides, previous } = record(session);
+        // A chat other than the default keeps its own turns, so its own
+        // Session Changes is the edits made in that chat alone.
+        if (chat !== undefined && chat !== session) record(chat);
+
+        /*
+         * The file's unkept edit, built as the turn runs.
+         *
+         * The first turn's `before` is the baseline, and every later turn's
+         * `before` differs from the last `after` only by what the person
+         * changed between them, which is folded into the baseline.
+         */
+        if (phase === 'after') {
+          const edits = working.get(session) ?? new Map<string, Working>();
+          working.set(session, edits);
+          const key = fileKey(path);
+          const unkept = edits.get(key);
+          if (unkept === undefined) {
+            edits.set(key, {
+              path: resolve(path),
+              base: sides.before ?? '',
+              agent: sides.after ?? '',
+              created: (sides.before ?? '') === '',
+            });
+          }
+          else {
+            // A second `after` in one turn is the same edit still running:
+            // only a turn's first `after` can follow a person's change.
+            if (previous === undefined && sides.before !== undefined) {
+              unkept.base = withPersonChanges(unkept.base, unkept.agent, sides.before);
+            }
+            unkept.agent = sides.after ?? '';
+          }
+        }
 
         kept.set(sideKey(session, turnId, phase, path), text ?? '');
 
@@ -1639,10 +2664,12 @@ export function gitChanges(): ChangesetSource {
          * `before` is the state a tick was about.
          */
         if (phase === 'after') {
-          for (const scope of [turnId, 'session', 'branch']) {
-            // The same builder the row was minted with, or the tick keeps
-            // standing against a URI the tick was never made under.
-            reviewed.get(reviewKey(session, scope))?.delete(uriOf(path));
+          for (const key of chat !== undefined && chat !== session ? [session, chat] : [session]) {
+            for (const scope of [turnId, 'session', 'branch']) {
+              // The same builder the row was minted with, or the tick keeps
+              // standing against a URI the tick was never made under.
+              reviewed.get(reviewKey(key, scope))?.delete(uriOf(path));
+            }
           }
         }
       })().catch(() => {}).finally(() => { if (phase === 'after') editOver(id, editKey(session, turnId)); });
@@ -1858,7 +2885,14 @@ export function gitChanges(): ChangesetSource {
     review: (_dir, session, scope, files, isReviewed) => {
       if (scope === 'uncommitted')
         return 'The working tree is not reviewable: a file in it may be rewritten under a tick at any time';
-      const key = reviewKey(session, scope.startsWith('turn/') ? scope.slice('turn/'.length) : scope);
+      // A chat's Session Changes is ticked under the chat, as its rows are
+      // minted: the scope the host asks about names the chat after a prefix.
+      const chat = chatOfScope(scope);
+      const owner = chat ?? session;
+      const named = chat === undefined
+        ? scope.startsWith('turn/') ? scope.slice('turn/'.length) : scope
+        : 'session';
+      const key = reviewKey(owner, named);
       const ticked = reviewed.get(key) ?? new Set<string>();
       reviewed.set(key, ticked);
       let moved = false;
@@ -1878,6 +2912,9 @@ export function gitChanges(): ChangesetSource {
      * access model is that a client may only invoke what it was offered.
      */
     operations: (dir, session, scope, context) => {
+      // The Working Set is not git's, so it is answered before the repository
+      // check: a folder with no git still has agent edits to keep.
+      if (scope === WORKING_SET) return [ACCEPT_CHANGES, DISCARD_CHANGES];
       // Not a repository. `held` is only ever set for a directory `git status`
       // answered for, which is the same question as "is there git here".
       if (!held.has(dir)) return [];
@@ -1895,14 +2932,37 @@ export function gitChanges(): ChangesetSource {
       if (scope === 'uncommitted') {
         return [
           ...(dirty
-            ? [{ ...COMMIT, confirmation: commitConfirmation(held.get(dir)?.files ?? [], context?.subject) }, DISCARD, STAGE, UNSTAGE]
+            ? [{ ...COMMIT, confirmation: commitConfirmation(held.get(dir)?.files ?? [], context?.subject) }, DISCARD, DISCARD_CHANGES_GIT, STAGE, UNSTAGE]
             : []),
           ...pr,
           ...(context?.unused === true ? [CHECKOUT] : []),
         ];
       }
       const files = capturedFor(session, scope);
-      return [...(files && files.size > 0 ? [REVERT] : []), ...pr];
+      if (scope === 'branch') {
+        /*
+         * Commit on the branch, under the reference host's check: the session
+         * works on its base branch with nothing outgoing, where the Branch rows
+         * are the uncommitted changes, so the commit is the one on Uncommitted.
+         * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostCommitOperationProvider.ts#L76-L100
+         */
+        const onBase = dirty && context?.base !== undefined && onBaseWithoutOutgoing(context.base, context);
+        return [
+          ...(onBase ? [{ ...COMMIT, confirmation: commitConfirmation(held.get(dir)?.files ?? [], context?.subject) }] : []),
+          LIST_BASE_BRANCHES,
+          SET_BASE_BRANCH,
+          ...pr,
+        ];
+      }
+      // Session Changes, the session's own and a chat's, undoes every tracked
+      // turn's edits to a file; This Turn only the latest turn's.
+      const sessionChanges = scope === 'session' || chatOfScope(scope) !== undefined;
+      const discardTracked = sessionChanges || latestTurn(session, scope);
+      return [
+        ...(files && files.size > 0 ? [REVERT] : []),
+        ...(files && files.size > 0 && discardTracked ? [DISCARD_CHANGES_TRACKED] : []),
+        ...pr,
+      ];
     },
 
     /*
@@ -1914,6 +2974,49 @@ export function gitChanges(): ChangesetSource {
      * and saying what git said when it did not work.
      */
     invoke: async ({ dir, session, scope, operationId, target, subject, meta, base, github, changeWords, conversation }) => {
+      if (operationId === 'accept-changes') {
+        if (scope !== WORKING_SET) throw new Error('Accept Changes is offered on the Working Set only.');
+        if (target === undefined) throw new Error('Accept Changes takes a file or a range.');
+        return acceptChanges(dir, session, target);
+      }
+      if (operationId === 'discard-changes' && scope === WORKING_SET) {
+        if (target === undefined) throw new Error('Discard Changes takes a file or a range.');
+        return discardChanges(dir, session, target);
+      }
+      if (operationId === 'discard-changes' && scope.startsWith('turn/')) {
+        if (target === undefined) throw new Error('Discard Changes takes a file.');
+        // Offered on a chat's latest turn alone, so an older one is refused
+        // where a client asks for it anyway.
+        if (!latestTurn(session, scope)) throw new Error('Discard Changes undoes only the latest turn of a chat.');
+        return discardTurn(dir, session, scope.slice('turn/'.length), target);
+      }
+      if (operationId === 'discard-changes' && (scope === 'session' || chatOfScope(scope) !== undefined)) {
+        if (target === undefined) throw new Error('Discard Changes takes a file.');
+        return discardSession(dir, session, scope, target);
+      }
+      if (operationId === 'list-base-branches') {
+        const answer = await baseCandidates(dir);
+        return {
+          followUp: {
+            content: {
+              uri: `data:application/json,${encodeURIComponent(JSON.stringify(answer))}`,
+              contentType: 'application/json',
+            },
+          },
+        };
+      }
+      if (operationId === 'set-base-branch') {
+        /*
+         * The chosen ref, under the reference client's own key. A ref the
+         * picker could not have offered is refused, and the store keeps the
+         * base it had: the list is the whole of what a client may set.
+         */
+        const ref = meta?.['vscode.baseBranchRef'];
+        if (typeof ref !== 'string' || ref === '') throw new OperationError('Select a base branch.', INVALID_PARAMS);
+        const { refs } = await baseCandidates(dir);
+        if (!refs.includes(ref)) throw new OperationError(`Branch Changes cannot compare against '${ref}'.`, INVALID_PARAMS);
+        return { baseBranchRef: ref };
+      }
       if (operationId === 'checkout') return checkout(dir, meta ?? {});
       if (operationId === 'prepare-pull-request' || operationId === 'create-pr') {
         if (github === undefined) throw new Error('This directory has no GitHub remote to open a pull request on.');
@@ -2004,11 +3107,11 @@ export function gitChanges(): ChangesetSource {
       const at = folder ? dir : join(dir, path);
       // The two undos below act on one file, and a folder is a different act
       // than either of them means. The whole changeset is a discard of its own.
-      if (folder && !whole && (operationId === 'discard' || operationId === 'revert')) {
+      if (folder && !whole && (operationId === 'discard' || operationId === 'discard-changes' || operationId === 'revert')) {
         throw new Error('That operation takes one file, not a folder.');
       }
 
-      if (operationId === 'discard' && whole) {
+      if ((operationId === 'discard' || operationId === 'discard-changes') && whole) {
         /*
          * Every tracked change back to HEAD, then every untracked file removed.
          *
@@ -2031,7 +3134,7 @@ export function gitChanges(): ChangesetSource {
         return { message: 'Discarded every change' };
       }
 
-      if (operationId === 'discard') {
+      if (operationId === 'discard' || operationId === 'discard-changes') {
         /*
          * Tracked and untracked are different undos.
          *
@@ -2039,10 +3142,15 @@ export function gitChanges(): ChangesetSource {
          * anywhere else, so putting it back means removing it. `restore` will
          * not do the second - it fails on a pathspec it has no record of - so
          * the failure is the signal to try the other one.
+         *
+         * A file inside a submodule is that repository's, not this one's: git
+         * does not walk into a gitlink, so the same undo runs there, under the
+         * path the file has inside it.
          */
-        const back = await run(dir, ['restore', '--staged', '--worktree', '--source=HEAD', '--', path]);
+        const undo = await submoduleAt(dir, path) ?? { dir, path };
+        const back = await run(undo.dir, ['restore', '--staged', '--worktree', '--source=HEAD', '--', undo.path]);
         if (!back.ok) {
-          const cleaned = await run(dir, ['clean', '-f', '--', path]);
+          const cleaned = await run(undo.dir, ['clean', '-f', '--', undo.path]);
           if (!cleaned.ok) throw new Error(`Could not discard: ${back.err || cleaned.err}`);
         }
         return { message: `Discarded ${named}` };
@@ -2234,6 +3342,83 @@ export function gitChanges(): ChangesetSource {
         closed = true;
         stop?.();
       }, { ready });
+    },
+
+    /*
+     * The whole working tree, while a turn runs and the host is told to watch
+     * rather than poll.
+     *
+     * A command an agent runs writes files this host hears nothing about, and
+     * a recursive watch is the other way to read them before the turn ends.
+     * The host's own checkpoints sit under `.git/refs/agents` and change no
+     * file a changeset lists, so an event there is dropped before the debounce
+     * rather than after it.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostFileMonitorService.ts#L22
+     */
+    watchTree: (dir, onChange) => {
+      let closed = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      /*
+       * VS Code's own list of what a working-tree watch leaves out, which
+       * includes the host's checkpoints under `.git/refs/agents`. `.git` and
+       * `.git/refs` themselves are left out too: on Windows a recursive watch
+       * also reports the folder that holds a new entry, so a checkpoint would
+       * otherwise arrive as a change of `.git/refs`, and a real ref's change
+       * still arrives as its own file.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostFileMonitorService.ts#L17-L28
+       */
+      const leftOut = (name: string | null): boolean => {
+        if (name === null) return false;
+        const parts = name.split(/[\\/]/u);
+        const last = parts[parts.length - 1] ?? '';
+        if (last.includes('.watchman-cookie-')) return true;
+        const at = parts.indexOf('.git');
+        if (at < 0) return false;
+        const inner = parts.slice(at + 1);
+        if (inner.length === 0) return true;
+        if (['lfs', 'logs', 'objects', 'subtree-cache'].includes(inner[0] ?? '')) return true;
+        if (inner[0] === 'refs' && (inner.length === 1 || inner[1] === 'agents')) return true;
+        return last.endsWith('.lock') || last === 'FETCH_HEAD' || inner.includes('fsmonitor--daemon');
+      };
+      let watcher: FSWatcher;
+      try {
+        // `fs.watch` reports a missing folder asynchronously on Linux, where a
+        // watch that fails must answer `undefined`, so the folder is read first.
+        if (!statSync(dir).isDirectory()) return undefined;
+        watcher = watch(dir, { recursive: true }, (_event, name) => {
+          if (closed || leftOut(typeof name === 'string' ? name : null)) return;
+          // A command writes many files and the system reports each write more
+          // than once, so a folder is read again once its events go quiet, as
+          // the Git-directory watch coalesces them.
+          if (timer !== undefined) clearTimeout(timer);
+          timer = setTimeout(() => {
+            timer = undefined;
+            if (!closed) onChange();
+          }, 150);
+        });
+      }
+      catch {
+        // A tree this process may not watch: the host reads it again when the
+        // turn ends, and tries the watch again at the next turn's start or end.
+        return undefined;
+      }
+      /*
+       * A failed watcher takes its handle and the read it queued, as the
+       * Git-directory watch does; an `error` with no listener would end the
+       * process instead.
+       */
+      watcher.on('error', () => {
+        closed = true;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        watcher.close();
+      });
+      return () => {
+        closed = true;
+        if (timer !== undefined) clearTimeout(timer);
+        timer = undefined;
+        watcher.close();
+      };
     },
   };
 }

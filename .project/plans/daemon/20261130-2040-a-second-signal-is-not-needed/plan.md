@@ -1,7 +1,7 @@
 ---
 title: A second signal is not needed
 domain: daemon
-status: planned
+status: active
 priority: low
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -35,7 +35,7 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-first-signal-escalates-after-10-s](task-01-the-first-signal-escalates-after-10-s.md) | implemented | - |
+| [01 - the-first-signal-escalates-after-10-s](task-01-the-first-signal-escalates-after-10-s.md) | done | - |
 
 ## Risks and tradeoffs
 

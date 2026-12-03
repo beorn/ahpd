@@ -21,9 +21,13 @@ beforeEach(resetSdk);
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L11018-L11034
  */
 
-/** This host's keys after the agent's, in the order the reference host adds them. */
+/**
+ * This host's keys after the agent's, in the order the reference host adds
+ * them, `worktreeFolders` after the symlink folders.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L11780-L11791
+ */
 const TAIL = [
-  'branch', 'worktreeBranchPrefix', 'worktreeIncludeFiles', 'worktreeSymlinkFolders',
+  'branch', 'worktreeBranchPrefix', 'worktreeIncludeFiles', 'worktreeSymlinkFolders', 'worktreeFolders',
   'worktreeCreateNewBranch', 'worktreeBranchTrack',
 ];
 
@@ -77,7 +81,9 @@ it('reports a running session in the same order', async () => {
     snapshot: { state: { config: { schema: { properties: Record<string, unknown> } } } };
   }).snapshot.state;
   const keys = Object.keys(state.config.schema.properties);
+  // One folder, and `worktreeFolders` is offered only for more than one.
+  const tail = TAIL.filter((one) => one !== 'worktreeFolders');
   expect(keys.slice(0, 2)).toEqual(['computer', 'isolation']);
-  expect(keys.slice(-TAIL.length)).toEqual(TAIL);
-  expect(keys.slice(2, -TAIL.length)).toContain('permissionMode');
+  expect(keys.slice(-tail.length)).toEqual(tail);
+  expect(keys.slice(2, -tail.length)).toContain('permissionMode');
 });

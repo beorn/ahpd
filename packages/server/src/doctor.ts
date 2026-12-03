@@ -31,7 +31,7 @@ import { run as runProgram } from './install.js';
 import type { Runner } from './install.js';
 import { describePlugin } from './plugins.js';
 import type { PluginRow } from './plugins.js';
-import { pluginFailuresPath, readPluginFailures } from './pluginfailures.js';
+import { pluginFailuresPath, readPluginFailures, redactFailurePatterns } from './pluginfailures.js';
 import type { PluginFailures } from './pluginfailures.js';
 import { fileRecords } from './records.js';
 import { installFile, serviceOn } from './service.js';
@@ -89,6 +89,8 @@ export interface DoctorFacts {
   exists?(file: string): boolean;
   /** The configuration as it was read. Defaults to `loadConfig`. */
   config?(): LoadedConfig;
+  /** What the last load skipped, or nothing. Defaults to `readPluginFailures`. */
+  pluginFailures?(): PluginFailures | undefined;
   /** This ahpd's name and version. Defaults to `manifest`. */
   self?(): { name: string; version: string };
 }
@@ -322,34 +324,37 @@ export const pluginCheck = async (facts: DoctorFacts): Promise<Check> => {
       fix: 'fix the configuration, then run ahpd doctor again',
     };
   }
-  /*
-   * What the fold now running could not load.
-   *
-   * Read first as a fact about the daemon, because it survives the config
-   * change that has not been applied yet: a host whose plan no longer names the
-   * plugin is still a host missing that plugin's work until it restarts.
-   */
-  let last: PluginFailures | undefined;
-  try { last = (facts.pluginFailures ?? (() => readPluginFailures(configDir())))(); }
+  // What the load now running skipped, read before the configuration: a file
+  // is written by a load and removed by the next one that skips nothing, so it
+  // describes the daemon in a way the file a person may have edited does not.
+  let kept: PluginFailures | undefined;
+  try {
+    kept = (facts.pluginFailures ?? readPluginFailures)();
+  }
   catch (error) {
     return {
       name: 'Plugins',
       result: 'fail',
-      line: `the record of what the last start loaded is unreadable: ${reason(error)}`,
-      fix: `remove ${pluginFailuresPath(configDir())}, then start the daemon again`,
+      line: reason(error),
+      fix: `fix or remove ${pluginFailuresPath()}, then run ahpd doctor again`,
     };
   }
-  if (last !== undefined && last.failures.length > 0) {
-    const count = last.failures.length;
+  if (kept !== undefined && kept.failures.length > 0) {
+    const count = kept.failures.length;
+    const line = `the start at ${kept.at} skipped ${String(count)} ${count === 1 ? 'plugin' : 'plugins'}: ${kept.failures.map((one) => `${one.plugin}: ${redactFailurePatterns(one.line)}`).join('; ')}`;
+    if ((facts.record ?? running)() !== undefined) {
+      return {
+        name: 'Plugins',
+        result: 'fail',
+        line,
+        fix: 'fix the configuration or the plugin the line names, then run ahpd restart',
+      };
+    }
     return {
       name: 'Plugins',
-      result: 'fail',
-      line: withoutUserinfoIn(
-        `the start at ${last.at} skipped ${String(count)} ${count === 1 ? 'plugin' : 'plugins'}: `
-        + last.failures.map((failure) => `${failure.plugin}: ${failure.line}`).join('; '),
-      ),
-      fix: 'install the build the plugin needs, or point its source at one that supports what the configuration declares, '
-        + "then restart the daemon; until then the host is up without that plugin's work",
+      result: 'warn',
+      line,
+      fix: 'fix the configuration or the plugin the line names; the next start tries it again',
     };
   }
   if (plugins.length === 0) {
@@ -527,5 +532,6 @@ export const realFacts = (): DoctorFacts => ({
   open: openSocket,
   exists: existsSync,
   config: loadConfig,
+  pluginFailures: readPluginFailures,
   self: manifest,
 });

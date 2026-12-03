@@ -616,6 +616,30 @@ it.each([undefined, 'true', 1, null])('does not manufacture provenance from hist
   store.close?.();
 });
 
+it('keeps the times an archive moved a session and each of its chats to', () => {
+  const dir = join(root, 'sessions');
+  const store = fileSessions({ dir });
+  store.setArchivedAt?.('a', undefined, '2026-12-02T10:00:00.000Z');
+  store.setArchivedAt?.('a', 'ahp-chat:/a/one', '2026-12-02T10:00:01.000Z');
+  store.setArchivedAt?.('a', 'ahp-chat:/a/two', '2026-12-02T10:00:02.000Z');
+  store.flush?.();
+  store.close?.();
+
+  const second = fileSessions({ dir });
+  expect(second.archivedAt?.('a', undefined)).toBe('2026-12-02T10:00:00.000Z');
+  expect(second.archivedAt?.('a', 'ahp-chat:/a/one')).toBe('2026-12-02T10:00:01.000Z');
+  expect(second.archivedAt?.('a', 'ahp-chat:/a/two')).toBe('2026-12-02T10:00:02.000Z');
+
+  // One chat's time forgotten leaves its siblings', and the session's own, as they were.
+  second.setArchivedAt?.('a', 'ahp-chat:/a/two', undefined);
+  second.flush?.();
+  second.close?.();
+  const third = fileSessions({ dir });
+  expect(third.archivedAt?.('a', 'ahp-chat:/a/two')).toBeUndefined();
+  expect(third.archivedAt?.('a', 'ahp-chat:/a/one')).toBe('2026-12-02T10:00:01.000Z');
+  expect(third.archivedAt?.('a', undefined)).toBe('2026-12-02T10:00:00.000Z');
+});
+
 it('keeps one file per session, and writes only the one that changed', async () => {
   const dir = join(root, 'sessions');
   const store = fileSessions({ dir });
@@ -633,6 +657,33 @@ it('keeps one file per session, and writes only the one that changed', async () 
   await new Promise((tick) => { setTimeout(tick, 5); });
   expect(row(dir, 'a')).toEqual({ version: 1, id: 'a', flags: READ | ARCHIVED });
   expect(statSync(join(dir, 'b.json')).mtimeMs).toBe(before);
+});
+
+it('keeps a disposed mark across a reload, in one file beside the rows', async () => {
+  const dir = join(root, 'sessions');
+  const store = fileSessions({ dir });
+  store.mark?.(['gone', 'gone-peer']);
+  expect(store.marked?.('gone')).toBe(true);
+  // Written at once, beside the rows rather than in one, so a crash after the
+  // mark and before the row is forgotten cannot bring the row back.
+  expect(JSON.parse(readFileSync(join(dir, 'unlisted.json'), 'utf8'))).toEqual({ version: 1, ids: ['gone', 'gone-peer'] });
+
+  store.close?.();
+  const second = fileSessions({ dir });
+  expect(second.marked?.('gone')).toBe(true);
+  expect(second.marked?.('gone-peer')).toBe(true);
+  // The marks are not a session, and no listing reads them as one.
+  expect(second.sessions()).not.toContain('unlisted');
+
+  // A mark cleared is a mark gone from the file, and the file goes when the
+  // last one does.
+  second.unmark?.('gone');
+  second.close?.();
+  const third = fileSessions({ dir });
+  expect(third.marked?.('gone')).toBe(false);
+  expect(third.marked?.('gone-peer')).toBe(true);
+  third.unmark?.('gone-peer');
+  expect(existsSync(join(dir, 'unlisted.json'))).toBe(false);
 });
 
 it('reads back an id that is not a file name as it stands', async () => {
@@ -1453,7 +1504,8 @@ it('says neither who sent a turn nor whose a session is when the host has no dir
   const row = (await client.handle({ method: 'subscribe', params: { channel: SESSION } }) as {
     snapshot: { state: { _meta?: Bag } };
   }).snapshot.state;
-  expect(row._meta).toBeUndefined();
+  // No owner: the one key left is the folder key policy every session with a folder says.
+  expect(row._meta).toEqual({ 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
 
   await ask(client, chat, 'turn-1');
   await new Promise((tick) => { setTimeout(tick, 100); });

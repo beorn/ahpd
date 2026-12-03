@@ -17,8 +17,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { ArgumentError, CofoldError, check, type Field, type JsonSchema, type OptionSpec } from '@cofold/commands';
-import { habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
-import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv } from '@ahpd/sdk';
+import { childEnvPassProblems, habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
+import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv, StandingCheck } from '@ahpd/sdk';
 import type { Config, HttpSetting, RoutesSetting } from '../config.js';
 import { asSpec, configDir, configPath, eligibilityProblems, loadConfig, managedPermissionsProblems, shellEnvProblems } from '../config.js';
 import { READY_TIMEOUT_MS } from '../daemon.js';
@@ -52,8 +52,21 @@ export interface Options {
   host: string;
   /** Serve one connection over this process's own stdin and stdout. */
   stdio: boolean;
+  /**
+   * Start with the root key `clientForwarding` on, as a host of a dev
+   * container is started. The key is held, not written to the state file.
+   */
+  clientForwarding: boolean;
   /** The directories whose sessions this host serves, the first being the default. */
   paths: string[];
+  /**
+   * How much of the disk each admitted connection reaches.
+   *
+   * `full` is the whole disk for every person. `controlled`, the default,
+   * bounds a person to the folders their records name and the daemon's
+   * `paths`; root, a plugin and a host with no users file keep the whole disk.
+   */
+  fileAccess: 'full' | 'controlled';
   /**
    * The folder this run was started in, when it serves that folder because no
    * flag and no file names one. Absent when a folder is named.
@@ -115,14 +128,26 @@ export interface Options {
   agentOrchestrationLimitsScope: 'sessionTree' | 'session';
   /** What archiving a session does with a working tree that has changes nobody committed. */
   archiveDirtyWorktree: 'keep' | 'commit';
+  /** How a file a command writes during a turn shows before the turn ends. */
+  turnWrites: 'poll' | 'watch';
+  /** Which base Branch Changes diffs against when nobody set one. */
+  branchChangesBase: 'ref' | 'cut';
   /** What a session on a joined node does when that node's `ahpd join` restarts. */
   nodeRestart: 'end' | 'reconnect';
+  /** The times a node asks the hub to confirm the sender of relayed work, and drains it again. */
+  standingCheck?: StandingCheck;
   /** How the merged sessions pass learns the state of a pull request. */
   pullRequestLookup: 'url' | 'branch';
   /** What becomes of a client that stays silent after a ping. */
   silentClients: 'close' | 'keep';
   /** What turning an agent off does to the sessions running on it. */
   agentOffSessions: 'sleep' | 'finish';
+  /** Whether a side chat's first prompt carries the text of the selection it was made with. */
+  sideChatSelection: 'send' | 'omit';
+  /** What a backend's own cancel does to the chat's queue. */
+  queueAfterOwnCancel?: 'wait' | 'start';
+  /** What disposing a session whose recorded agent this host is not serving does. */
+  orphanSessions: 'refuse' | 'dispose';
   /** How the zsh folder shell integration points zsh at is taken when it is there already. */
   zshFolder: 'owned' | 'asFound';
   /** How a plugin whose entry points outside its own package is taken. */
@@ -137,10 +162,14 @@ export interface Options {
   readyTimeoutMs: number;
   /** How long a call a client runs may wait, absent when the deployment said nothing. */
   clientToolTimeoutMs?: number;
+  /** The most one event-stream answer through an MCP pass-through may run, absent when the deployment said nothing. */
+  mcpStreamMaxMs?: number;
   /** How long a gone client keeps its place and its calls, absent when the deployment said nothing. */
   clientToolCallDisconnectTimeoutMs?: number;
   /** The environment every shell this host starts is given, absent when the deployment named none. */
   shellEnv?: ShellEnv;
+  /** What is added to and removed from the names an agent program inherits, absent when the deployment named none. */
+  childEnvPass?: string[];
   /** The rules a session's commands are matched against when no window pushed any. */
   terminalAutoApproveDefaults: 'vscode' | 'none';
   /** The managed permissions every session is held to, absent when the deployment set none. */
@@ -359,13 +388,28 @@ export const programGlobals: readonly OptionSpec[] = [
 ];
 
 /**
+ * One value of a server's `env` or `headers`: text, or the name of a vault secret.
+ *
+ * `writeOnly` keeps it out of what a client reads back, because a value in
+ * either is a credential more often than not.
+ */
+const credentialValue = {
+  anyOf: [
+    { type: 'string' },
+    { type: 'object', properties: { $secret: { type: 'string', minLength: 1 } }, required: ['$secret'], additionalProperties: false },
+  ],
+  writeOnly: true,
+};
+
+/**
  * One `mcpServers` entry, as the file writes it and as an answer shows it.
  *
  * VS Code's two shapes, with `env` and `headers` marked `writeOnly`: a value in
  * either is a credential more often than not, and a header always is, so a
- * client is told it is set and never what it says. A header may be
- * `{ "$secret": "<name>" }` instead, which the host reads from the vault when a
- * session opens and which answers as written, being a name and not a value.
+ * client is told it is set and never what it says. A header or an `env` value
+ * may be `{ "$secret": "<name>" }` instead, which the host reads from the vault
+ * when a session opens and which answers as written, being a name and not a
+ * value.
  *
  * Typed as it is rather than as a `JsonSchema` because that type has no
  * `writeOnly` and its `additionalProperties` is a switch; the check below is
@@ -377,38 +421,34 @@ export const mcpServerSchema: Record<string, unknown> = {
     type: { type: 'string', enum: ['stdio', 'http'] },
     command: { type: 'string', minLength: 1 },
     args: { type: 'array', items: { type: 'string' } },
-    env: { type: 'object', additionalProperties: { type: 'string', writeOnly: true } },
+    env: { type: 'object', additionalProperties: credentialValue },
     cwd: { type: 'string' },
     url: { type: 'string', minLength: 1 },
     headers: {
       type: 'object',
-      additionalProperties: {
-        anyOf: [
-          { type: 'string' },
-          { type: 'object', properties: { $secret: { type: 'string', minLength: 1 } }, required: ['$secret'], additionalProperties: false },
-        ],
-        writeOnly: true,
-      },
+      additionalProperties: credentialValue,
     },
+    timeoutMs: { type: 'integer', minimum: 0 },
+    streamMaxMs: { type: 'integer', minimum: 0 },
   },
   required: ['type'],
 };
 
 /**
- * What is wrong with one entry's headers, or `undefined` when nothing is.
+ * What is wrong with one entry's headers or `env`, or `undefined` when nothing is.
  *
- * Held here because `check` copies a map value without holding it to the
- * value schema: each header is text, or a reference whose name is one of the
- * three a secret name may be. The refusal names the header and never its value.
+ * Held here because `check` copies a map value without holding it to the value
+ * schema: each value is text, or a reference whose name is one of the three a
+ * secret name may be. The refusal names the key and never its value.
  */
-const headersProblem = (headers: unknown, label: string): string | undefined => {
-  if (headers === undefined) return undefined;
-  for (const [header, value] of Object.entries(isRecord(headers) ? headers : {})) {
+const mapProblem = (field: 'headers' | 'env', map: unknown, label: string): string | undefined => {
+  if (map === undefined) return undefined;
+  for (const [key, value] of Object.entries(isRecord(map) ? map : {})) {
     if (typeof value === 'string') continue;
     const named = secretRef(value);
-    if (named === undefined) return `${label}.headers.${header} must be text or { "$secret": "<name>" }; ignored`;
+    if (named === undefined) return `${label}.${field}.${key} must be text or { "$secret": "<name>" }; ignored`;
     try { scopeOf(named); }
-    catch (why: unknown) { return `${label}.headers.${header}: ${why instanceof Error ? why.message : String(why)}; ignored`; }
+    catch (why: unknown) { return `${label}.${field}.${key}: ${why instanceof Error ? why.message : String(why)}; ignored`; }
   }
   return undefined;
 };
@@ -566,9 +606,14 @@ export const mcpServers = (
       warnings.push(`${label} is a ${shape} server with no ${needed}; ignored`);
       continue;
     }
-    const headers = headersProblem((entry as Record<string, unknown>)['headers'], label);
+    const headers = mapProblem('headers', (entry as Record<string, unknown>)['headers'], label);
     if (headers !== undefined) {
       warnings.push(headers);
+      continue;
+    }
+    const env = mapProblem('env', (entry as Record<string, unknown>)['env'], label);
+    if (env !== undefined) {
+      warnings.push(env);
       continue;
     }
     servers[name] = entry as ConfiguredMcpServer;
@@ -583,6 +628,13 @@ export const mcpServers = (
  * The value schema is what a client draws a row from. Each value is held by
  * `shellEnvProblems`, because `check` copies a map value without a check.
  */
+const childEnvPassField = {
+  type: 'array',
+  title: 'Agent environment',
+  items: { type: 'string' },
+  description: 'What is added to and removed from the environment names an agent program inherits from this host: NAME or NAME* passes a name or a family, !NAME removes a default name, such as ["SSH_AUTH_SOCK", "AMP_*", "!TZ"]. A name that looks like a credential is refused. Set in the configuration file only.',
+} as const;
+
 const shellEnvField: MapSchema = {
   type: 'object',
   title: 'Shell environment',
@@ -617,7 +669,7 @@ const mcpServersField: MapSchema = {
   type: 'object',
   title: 'MCP servers',
   additionalProperties: mcpServerSchema as JsonSchema,
-  description: 'The MCP servers every session is offered, by the name a person gave them: a stdio server is a command an agent starts, and an http one is an endpoint it calls. An env or a header is a credential wherever it is, so each answers <set>; a header may be {"$secret": "<name>"} instead, read from the vault when a session opens. An agent record that lists mcpServers is offered only the ones it names. A session adds the servers of its own client plugins over these. Set in the configuration file only.',
+  description: 'The MCP servers every session is offered, by the name a person gave them: a stdio server is a command an agent starts, and an http one is an endpoint it calls. An env or a header is a credential wherever it is, so each answers <set>; an env or a header may be {"$secret": "<name>"} instead, read from the vault when a session opens. An agent record that lists mcpServers is offered only the ones it names. A session adds the servers of its own client plugins over these. Set in the configuration file only.',
 };
 
 /** Every flag a run takes, as the fields help and the parser read. */
@@ -638,12 +690,23 @@ export const serverFields = {
     type: 'boolean',
     description: 'Serve one connection over stdin and stdout instead of binding a port. This is how a host runs inside a container for another host to carry: one line of JSON per frame, no token, and the connection is this host itself.',
   },
+  clientForwarding: {
+    type: 'boolean',
+    description: 'Start with the root key clientForwarding on, so this host forwards its client\'s Git configuration, Git credentials and SSH and GPG agents. A window that changes the key afterwards wins. This is how the host of a dev container is started while the outer host has the key on.',
+    cli: { negatable: false },
+  },
   paths: {
     type: 'array',
     title: 'Folders',
     items: { type: 'string', title: 'Folder' },
     description: 'A directory this host serves. Repeatable; the first is the default a client gets when it names none.',
     cli: { flag: '--path', value: 'DIR' },
+  },
+  fileAccess: {
+    type: 'string',
+    enum: ['full', 'controlled'],
+    title: 'File access',
+    description: 'How much of the disk each connection reaches: full is the whole disk for every person; controlled, the default, bounds a person to the folders their records name and the paths this host serves.',
   },
   noCwd: {
     type: 'boolean',
@@ -779,10 +842,31 @@ export const serverFields = {
     enum: ['keep', 'commit'],
     description: 'What archiving a session does with a working tree that has uncommitted changes: keep leaves the tree, commit commits the changes on its branch and removes the tree.',
   },
+  turnWrites: {
+    type: 'string',
+    enum: ['poll', 'watch'],
+    description: 'How a file a command writes during a turn shows before the turn ends: poll, the default, reads every folder of the session again every 2 s while its turn runs; watch opens a recursive watch on each working tree. Under either, a path under .git/refs/agents causes no read.',
+  },
+  branchChangesBase: {
+    type: 'string',
+    enum: ['ref', 'cut'],
+    description: 'Which base Branch Changes diffs against when nobody set one: ref, the default, diffs against the recorded full ref, as VS Code does; cut diffs against the commit the tree was cut from.',
+  },
   nodeRestart: {
     type: 'string',
     enum: ['end', 'reconnect'],
     description: 'What a session on a joined node does when that node\'s "ahpd join" restarts: end ends it with a sentence, and the next turn resumes it by id; reconnect keeps it and opens it again on the socket the node dials when it comes back. Default end.',
+  },
+  standingCheck: {
+    type: 'object',
+    title: 'Standing check',
+    properties: {
+      askAfterMs: { type: 'array', items: { type: 'integer', minimum: 0 } },
+      askLimitMs: { type: 'integer', minimum: 0 },
+      drainAfterMs: { type: 'array', items: { type: 'integer', minimum: 0 } },
+    },
+    additionalProperties: false,
+    description: 'The times a node asks the hub whether the sender of a relayed queued or steering message still stands, and when it drains a message the hub did not confirm again. Default: ask at 0 ms, 250 ms and 1 s, each waiting up to 2 s; drain again after 30 s and 120 s. Set in the configuration file only.',
   },
   pullRequestLookup: {
     type: 'string',
@@ -798,6 +882,21 @@ export const serverFields = {
     type: 'string',
     enum: ['sleep', 'finish'],
     description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish, then puts the session to sleep. Either way a queued message waits, and runs when the agent is on again, which wakes the session into its conversation.',
+  },
+  sideChatSelection: {
+    type: 'string',
+    enum: ['send', 'omit'],
+    description: 'Whether a side chat\'s first prompt carries the text of the selection it was made with: send, the default, adds it under a "Selected text:" line; omit leaves it out.',
+  },
+  queueAfterOwnCancel: {
+    type: 'string',
+    enum: ['wait', 'start'],
+    description: 'What a backend\'s own cancel does to the chat\'s queue: wait keeps it pending, start takes the head. When unset, only a cancel stamped by the backend as cancelled takes the head. A person or host stop always keeps the queue pending.',
+  },
+  orphanSessions: {
+    type: 'string',
+    enum: ['refuse', 'dispose'],
+    description: 'For a session whose recorded agent is unavailable, dispose removes its host row and resources while keeping the conversation. Refuse gives the VS Code refusal. The fork defaults to dispose.',
   },
   zshFolder: {
     type: 'string',
@@ -853,6 +952,12 @@ export const serverFields = {
     description: 'How long a call a client runs may wait. Default ten minutes; 0 waits for ever.',
     cli: { value: 'MS' },
   },
+  mcpStreamMaxMs: {
+    type: 'integer',
+    minimum: 0,
+    description: 'The most one event-stream answer through an MCP pass-through may run. Default 0, no maximum.',
+    cli: { value: 'MS' },
+  },
   clientToolCallDisconnectTimeoutMs: {
     type: 'integer',
     minimum: 0,
@@ -860,6 +965,7 @@ export const serverFields = {
     cli: { value: 'MS' },
   },
   shellEnv: asJsonSchema(shellEnvField),
+  childEnvPass: childEnvPassField,
   terminalAutoApproveDefaults: {
     type: 'string',
     enum: ['vscode', 'none'],
@@ -1089,10 +1195,10 @@ export const serverFields = {
 } satisfies Record<string, Field>;
 
 /** The fields only the configuration file sets, which have no flag. */
-const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs'] as const;
+const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'childEnvPass', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs'] as const;
 
 /** The flags that mean something only when typed, which the file does not set. */
-const TYPED_ONLY = ['stdio', 'configFile', 'noPlugins', 'noCwd', 'pluginOptions'] as const;
+const TYPED_ONLY = ['stdio', 'configFile', 'noPlugins', 'noCwd', 'clientForwarding', 'pluginOptions'] as const;
 
 /** A copy of `fields` without the keys named. */
 const without = <T extends Record<string, Field>, K extends keyof T>(fields: T, keys: readonly K[]): Omit<T, K> =>
@@ -1365,6 +1471,8 @@ export function checkConfig(file: object, source: (key: string) => string): stri
   if (pluginsNamed.length > 0) stop(pluginsNamed.map((one) => `${source('plugins')}: ${one}`).join('\n'));
   const shellEnvBad = shellEnvProblems((file as Config).shellEnv);
   if (shellEnvBad.length > 0) stop(shellEnvBad.map((one) => `${source('shellEnv')}: ${one}`).join('\n'));
+  const passBad = childEnvPassProblems((file as Config).childEnvPass ?? []);
+  if (passBad.length > 0) stop(passBad.map((one) => `${source('childEnvPass')}: ${one}`).join('\n'));
   const managedBad = managedPermissionsProblems((file as Config).managedSettingsPermissions);
   if (managedBad.length > 0) stop(managedBad.map((one) => `${source('managedSettingsPermissions')}: ${one}`).join('\n'));
   const eligibleBad = eligibilityProblems((file as Config).eligibleForAutoApproval);
@@ -1560,10 +1668,14 @@ const noCwd = input['noCwd'] === true;
   const issuerVerify = given('issuerVerify');
   const wire = given('wire');
   const clientToolTimeoutMs = given('clientToolTimeoutMs');
+  const mcpStreamMaxMs = given('mcpStreamMaxMs');
   const clientToolCallDisconnectTimeoutMs = given('clientToolCallDisconnectTimeoutMs');
   const shellEnv = given('shellEnv');
+  const childEnvPass = given('childEnvPass');
+  const queueAfterOwnCancel = given('queueAfterOwnCancel');
   const managedSettingsPermissions = given('managedSettingsPermissions');
   const managedSettingsSandbox = given('managedSettingsSandbox');
+  const standingCheck = given('standingCheck');
   const eligibleForAutoApproval = given('eligibleForAutoApproval');
   // File-only, and already absolute: `anchored` resolved it against the file.
   const commandParser = file.commandParser;
@@ -1594,10 +1706,12 @@ const noCwd = input['noCwd'] === true;
     port: given('port') ?? 9187,
     host: given('host') ?? '127.0.0.1',
     stdio: input['stdio'] === true,
+    clientForwarding: input['clientForwarding'] === true,
     paths,
     ...(startFolder === undefined ? {} : { startFolder }),
     noCwd,
     ...(worktreesRoot === undefined ? {} : { worktreesRoot }),
+    fileAccess: given('fileAccess') ?? 'controlled',
     ...(token === undefined ? {} : { token }),
     ...(tokenFile === undefined ? {} : { tokenFile }),
     open: given('withoutConnectionToken') ?? false,
@@ -1625,10 +1739,15 @@ const noCwd = input['noCwd'] === true;
     backendBackgroundWork: given('backendBackgroundWork') ?? 'drop',
     agentOrchestrationLimitsScope: given('agentOrchestrationLimitsScope') ?? 'sessionTree',
     archiveDirtyWorktree: given('archiveDirtyWorktree') ?? 'keep',
+    turnWrites: given('turnWrites') ?? 'poll',
+    branchChangesBase: given('branchChangesBase') ?? 'ref',
     nodeRestart: given('nodeRestart') ?? 'end',
     pullRequestLookup: given('pullRequestLookup') ?? 'url',
     silentClients: given('silentClients') ?? 'close',
     agentOffSessions: given('agentOffSessions') ?? 'sleep',
+    sideChatSelection: given('sideChatSelection') ?? 'send',
+    ...(queueAfterOwnCancel === undefined ? {} : { queueAfterOwnCancel }),
+    orphanSessions: given('orphanSessions') ?? 'dispose',
     zshFolder: given('zshFolder') ?? 'owned',
     pluginEntryOutside: given('pluginEntryOutside') ?? 'refuse',
     rootConfigWrite: given('rootConfigWrite') ?? 'merged',
@@ -1636,9 +1755,12 @@ const noCwd = input['noCwd'] === true;
     iconTimeoutMs: given('iconTimeoutMs') ?? ICON_TIMEOUT_MS,
     readyTimeoutMs: given('readyTimeoutMs') ?? READY_TIMEOUT_MS,
     ...(clientToolTimeoutMs === undefined ? {} : { clientToolTimeoutMs }),
+    ...(mcpStreamMaxMs === undefined ? {} : { mcpStreamMaxMs }),
     ...(clientToolCallDisconnectTimeoutMs === undefined ? {} : { clientToolCallDisconnectTimeoutMs }),
     ...(shellEnv === undefined ? {} : { shellEnv }),
+    ...(childEnvPass === undefined ? {} : { childEnvPass }),
     terminalAutoApproveDefaults: given('terminalAutoApproveDefaults') ?? 'vscode',
+    ...(standingCheck === undefined ? {} : { standingCheck }),
     ...(managedSettingsPermissions === undefined ? {} : { managedSettingsPermissions }),
     ...(managedSettingsSandbox === undefined ? {} : { managedSettingsSandbox }),
     ...(eligibleForAutoApproval === undefined ? {} : { eligibleForAutoApproval }),
@@ -1728,16 +1850,9 @@ export function secret(options: Options): { token?: string; from: string } {
     writeFileSync(options.tokenFile, `${made}\n`, { mode: 0o600 });
     return { token: made, from: `token: written to ${options.tokenFile}` };
   }
-  if (!options.stdio) {
-    // The foreground start validates the directory before binding any listener.
-    if (options.users !== undefined) return { from: 'users: from --users' };
-    stop('@gate/ahpd-network-auth: Network startup requires --connection-token, --connection-token-file, or a nonempty --users file. '
-      + 'For local development, explicitly pass --without-connection-token.');
-  }
-  const loopback = options.host === '127.0.0.1' || options.host === '::1' || options.host === 'localhost';
-  if (!loopback) {
-    stop(`Binding ${options.host} exposes this host beyond this machine.\n`
-      + 'Pass --connection-token, --connection-token-file, or --without-connection-token.');
-  }
-  return { from: 'no token: loopback only' };
+  if (options.stdio) return { from: 'no token: stdio' };
+  // The foreground start validates the directory before binding any listener.
+  if (options.users !== undefined) return { from: 'users: from --users' };
+  stop('@gate/ahpd-network-auth: Network startup requires --connection-token, --connection-token-file, or a nonempty --users file. '
+    + 'For local development, explicitly pass --without-connection-token.');
 }

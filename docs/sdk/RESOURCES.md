@@ -21,6 +21,13 @@ Terms, one line each:
 The daemon grants access to the directories explicitly configured in `paths` or passed with `--path`. It resolves those directories at startup and refuses a missing directory. Restart the daemon to apply changes to the file grants. The implicit startup directory grants no file access. A window's folder dialog can browse the declared folders. Network startup requires a connection token or a nonempty users directory. Local development can explicitly select `--without-connection-token`.
 
 SDK hosts can pass `fileResources({ roots })` with their own folder grants. An empty array denies every file operation. Omitting `roots` gives SDK hosts unrestricted filesystem access.
+The host also checks a person's folders under `fileAccess: controlled`, the default for a host with a users file. A person's folder list combines the daemon's `paths` and the `folders` their roles, teams, projects and own record name. When the users file or the host declares any folders, a person with an empty list reaches none. A legacy SDK host without folder declarations continues to use its existing grants and file rules. Root, plugins and `fileAccess: full` bypass this additional folder check. The file store applies any configured deployment roots.
+
+The rule holds every `file:` command - `resourceList`, `resourceRead`, `resourceResolve`, `resourceWrite`, `resourceDelete`, `resourceMkdir`, `resourceMove`, `resourceCopy`, `createResourceWatch`, and the subscribe to a watch it made - and every path a person names outside them: a session's working folders, a terminal's `cwd`, a file attached to a message, and a worktree whose disk usage is asked for. A path is resolved through links and `..` before it is compared, so a link out of the folders is refused and a `..` that lands back inside is served. A read opens the final entry with `O_NOFOLLOW`, and a write, a delete, a move and a copy check it without following it. Anything else outside the folders is refused `-32009`, naming the path and saying it is outside the person's folders.
+
+A window's folder dialog walks those permitted folders through `resourceList` and `resourceResolve`. Where a store serves their parents, listings show only the children on the way down to a folder the person can reach.
+
+A shell or an agent runs as the daemon's user. `controlled` checks the paths a person names to the host.
 
 Reading resolves the path through symlinks where it exists, so what is opened is what a listing showed rather than the text that was sent. Writing resolves the *parent* instead, because the thing being written may not be there yet, and the final open carries `O_NOFOLLOW` and refuses a symbolic link rather than following it out of where the write was aimed. A read reports its own encoding: bytes that are valid UTF-8 with no zero byte come back `utf-8`, and anything else comes back `base64` whatever the client asked for, so a client that asked for text and got a PNG is not handed four hundred thousand replacement characters.
 
@@ -80,7 +87,7 @@ Resources have no key of their own. What changes what a client can reach is whic
 
 | Key | Values | Default | What changes |
 | --- | --- | --- | --- |
-| `paths` | list of directories | the directory the daemon was started in | The directories this host serves. The first is the session default, where a session goes when a client names none under the default `workspacelessFolder`; a client reads anywhere this process can, as [What `file:` serves](#what-file-serves) says |
+| `paths` | list of directories | the directory the daemon was started in | The directories this host serves. The first is the session default, where a session goes when a client names none under the default `workspacelessFolder`; each is one of the folders a person reaches under the default `controlled`, as [What `file:` serves](#what-file-serves) says |
 | `plugins` | a list of specs | none | Which plugins are loaded, and so which schemes this host serves |
 
 Everything else about the daemon's keys is [HOST.md](HOST.md#configuration-keys), and a host built from the SDK is given its file store and its schemes directly - [BUILD-A-HOST.md](BUILD-A-HOST.md).

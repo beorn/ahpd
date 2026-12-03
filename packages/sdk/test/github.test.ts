@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
-import { githubPullRequests } from '../src/repo/github.js';
+import { githubPullRequests, GitHubSsoRefusal } from '../src/repo/github.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
@@ -28,7 +28,8 @@ afterEach(() => {
 const fakeGh = (answer: string, exit = 0): string => {
   const dir = mkdtempSync(join(tmpdir(), 'ahpd-gh-'));
   made.push(dir);
-  writeFileSync(join(dir, 'gh'), `#!/bin/sh\necho "$@" > "${dir}/asked"\nif [ ${exit} -ne 0 ]; then echo 'gh: not logged in' >&2; exit ${exit}; fi\ncat <<'JSON'\n${answer}\nJSON\n`);
+  // `-i` prints a status line and a blank line before the body, as `gh api -i` does.
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh\necho "$@" > "${dir}/asked"\nif [ ${exit} -ne 0 ]; then echo 'gh: not logged in' >&2; exit ${exit}; fi\ncase " $* " in *" -i "*) printf 'HTTP/2 200\\n\\n';; esac\ncat <<'JSON'\n${answer}\nJSON\n`);
   chmodSync(join(dir, 'gh'), 0o755);
   process.env.PATH = `${dir}:${process.env.PATH ?? ''}`;
   return dir;
@@ -234,10 +235,24 @@ describe('what a repair turn reads of one pull request', () => {
     ['repos/softov/ahpd/commits/abc123/status', {
       statuses: [{ context: 'ci/lint', state: 'success', target_url: 'https://ci.example.com/lint' }],
     }],
-    ['repos/softov/ahpd/branches/main/protection/required_status_checks', {
-      contexts: ['build'],
-      checks: [{ context: 'ci/lint' }],
+    ['repos/softov/ahpd/branches/main', {
+      name: 'main',
+      protected: true,
+      protection: {
+        required_status_checks: {
+          enforcement_level: 'everyone',
+          contexts: ['build'],
+          checks: [{ context: 'ci/lint' }],
+        },
+      },
     }],
+    ['repos/softov/ahpd/rules/branches/main?per_page=100', [{
+      type: 'required_status_checks',
+      parameters: { required_status_checks: [{ context: 'ci/ruleset' }] },
+    }]],
+    ['repos/softov/ahpd/commits/abc123/check-suites?per_page=100', { total_count: 1, check_suites: [
+      { id: 5, status: 'completed', conclusion: 'success', latest_check_runs_count: 1, app: { name: 'GitHub Actions', slug: 'github-actions' } },
+    ] }],
   ]);
 
   const answerFor = (answers: Map<string, unknown>) => async (url: string) => {
@@ -267,6 +282,28 @@ describe('what a repair turn reads of one pull request', () => {
       : { ok: true, status: 200, text: async () => JSON.stringify(found), json: async () => found };
   };
 
+  /** An answer of one REST read, with the `Link` header that names a next page. */
+  const restAnswer = (body: unknown, link?: string) => ({
+    ok: true, status: 200,
+    headers: { get: (name: string) => name.toLowerCase() === 'link' ? link ?? null : null },
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  });
+
+  /** The one pull request every detail read in this block asks for. */
+  const pull = {
+    html_url: page, number: 9, state: 'open', merged_at: null, title: 'Repair the merge', draft: false,
+    mergeable: true, mergeable_state: 'clean',
+    head: { sha: 'abc123', ref: 'fix/x', repo: { permissions: { push: false } } },
+    base: { ref: 'main', repo: { permissions: { push: true } } },
+  };
+
+  /** The feedback query's empty answer. */
+  const noFeedback = {
+    ok: true, status: 200,
+    json: async () => ({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] }, reviews: { nodes: [] }, comments: { nodes: [] } } } } }),
+  };
+
   it('reads the core, both kinds of check, mergeability and the reviews from the token', async () => {
     vi.stubGlobal('fetch', answerFor(detailAnswers()));
     const detail = await githubPullRequests().detail?.(page, 'gho_x', '/tmp');
@@ -281,6 +318,9 @@ describe('what a repair turn reads of one pull request', () => {
           { id: 'ci/lint/success', name: 'ci/lint', type: 'statusContext', status: 'SUCCESS', required: true, detailsUrl: 'https://ci.example.com/lint' },
         ],
         requirednessComplete: true,
+        requiredContexts: ['build', 'ci/lint', 'ci/ruleset'],
+        expectedSuites: [{ id: '5', name: 'GitHub Actions', status: 'completed', conclusion: 'success', checkRunsReported: true }],
+        expectedSuitesComplete: true,
       },
       // What merging needs is on the base repository, not the head's fork, and
       // so are the methods the repository permits.
@@ -298,12 +338,109 @@ describe('what a repair turn reads of one pull request', () => {
     // A 403 is "you may not see the protection"; a 404 would be "the branch is
     // not protected", which is a complete answer of no required checks.
     const answers = answerFor(detailAnswers());
-    vi.stubGlobal('fetch', async (url: string) => url.endsWith('/protection/required_status_checks')
+    vi.stubGlobal('fetch', async (url: string) => url.endsWith('/branches/main')
       ? { ok: false, status: 403, json: async () => ({}) }
       : answers(url));
     const detail = await githubPullRequests().detail?.(page, 'gho_x', '/tmp');
     expect(detail?.checks.requirednessComplete).toBe(false);
     expect(detail?.checks.checks.map((check) => check.required)).toEqual([undefined, undefined]);
+  });
+
+  it('reads every page of check runs, not only the first hundred', async () => {
+    const pageUrl = (n: number): string => n === 1
+      ? 'https://api.github.com/repos/softov/ahpd/commits/abc123/check-runs?per_page=100'
+      : `https://api.github.com/repos/softov/ahpd/commits/abc123/check-runs?per_page=100&page=${n}`;
+    const runsAt = (n: number, count: number) => Array.from({ length: count }, (_, at) => ({
+      id: n * 100 + at, name: `job-${n}-${at}`, status: 'completed', conclusion: 'success',
+    }));
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === pageUrl(1)) return restAnswer({ check_runs: runsAt(1, 100) }, `<${pageUrl(2)}>; rel="next"`);
+      if (url === pageUrl(2)) return restAnswer({ check_runs: runsAt(2, 100) }, `<${pageUrl(3)}>; rel="next"`);
+      if (url === pageUrl(3)) return restAnswer({ check_runs: runsAt(3, 50) });
+      if (url === 'https://api.github.com/repos/softov/ahpd/pulls/9') return restAnswer(pull);
+      if (url === 'https://api.github.com/graphql') return noFeedback;
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+    });
+    const detail = await githubPullRequests().detail?.(page, 'gho_x', '/tmp');
+    expect(detail?.checks.checks).toHaveLength(250);
+    expect(detail?.checks.checks.at(-1)?.name).toBe('job-3-49');
+  });
+
+  it('lists the jobs a required gate needs behind it', async () => {
+    const workflow = JSON.stringify({ jobs: { gate: { needs: ['build', 'test'] }, build: {}, test: {} } });
+    const suites = { total_count: 0, check_suites: [] };
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/commits/abc123/check-runs?per_page=100')) {
+        return restAnswer({ check_runs: [
+          { id: 1, name: 'gate', status: 'in_progress', details_url: 'https://github.com/softov/ahpd/actions/runs/77/job/1' },
+          { id: 2, name: 'build', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/softov/ahpd/actions/runs/77/job/2' },
+          { id: 3, name: 'test', status: 'completed', conclusion: 'success', details_url: 'https://github.com/softov/ahpd/actions/runs/77/job/3' },
+        ] });
+      }
+      if (url.endsWith('/branches/main')) {
+        return restAnswer({ protection: { required_status_checks: { enforcement_level: 'everyone', contexts: ['gate'] } } });
+      }
+      if (url.endsWith('/rules/branches/main?per_page=100')) return restAnswer([]);
+      if (url.endsWith('/commits/abc123/check-suites?per_page=100')) return restAnswer(suites);
+      if (url.endsWith('/actions/runs/77')) return restAnswer({ path: '.github/workflows/ci.yml' });
+      if (url.includes('/contents/.github/workflows/ci.yml?ref=abc123')) {
+        return restAnswer({ encoding: 'base64', content: Buffer.from(workflow).toString('base64') });
+      }
+      if (url === 'https://api.github.com/repos/softov/ahpd/pulls/9') return restAnswer(pull);
+      if (url === 'https://api.github.com/graphql') return noFeedback;
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+    });
+    const detail = await githubPullRequests({ parseYaml: (text) => JSON.parse(text) }).detail?.(page, 'gho_x', '/tmp');
+    expect(detail?.checks.checks.map((check) => ({ name: check.name, requiredBy: check.requiredBy }))).toEqual([
+      { name: 'gate', requiredBy: undefined },
+      { name: 'build', requiredBy: ['gate'] },
+      { name: 'test', requiredBy: ['gate'] },
+    ]);
+  });
+
+  it('reads a run and its workflow file once across two reads of the same head', async () => {
+    const workflow = JSON.stringify({ jobs: { gate: { needs: ['build'] }, build: {} } });
+    let runs = 0;
+    let files = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/commits/abc123/check-runs?per_page=100')) {
+        return restAnswer({ check_runs: [
+          { id: 1, name: 'gate', status: 'in_progress', details_url: 'https://github.com/softov/ahpd/actions/runs/77/job/1' },
+          { id: 2, name: 'build', status: 'completed', conclusion: 'failure', details_url: 'https://github.com/softov/ahpd/actions/runs/77/job/2' },
+        ] });
+      }
+      if (url.endsWith('/branches/main')) {
+        return restAnswer({ protection: { required_status_checks: { enforcement_level: 'everyone', contexts: ['gate'] } } });
+      }
+      if (url.endsWith('/rules/branches/main?per_page=100')) return restAnswer([]);
+      if (url.endsWith('/commits/abc123/check-suites?per_page=100')) return restAnswer({ total_count: 0, check_suites: [] });
+      if (url.endsWith('/actions/runs/77')) {
+        runs++;
+        return restAnswer({ path: '.github/workflows/ci.yml' });
+      }
+      if (url.includes('/contents/.github/workflows/ci.yml?ref=abc123')) {
+        files++;
+        return restAnswer({ encoding: 'base64', content: Buffer.from(workflow).toString('base64') });
+      }
+      if (url === 'https://api.github.com/repos/softov/ahpd/pulls/9') return restAnswer(pull);
+      if (url === 'https://api.github.com/graphql') return noFeedback;
+      return { ok: false, status: 404, json: async () => ({}), text: async () => '' };
+    });
+    const port = githubPullRequests({ parseYaml: (text) => JSON.parse(text) });
+    await port.detail?.(page, 'gho_x', '/tmp');
+    const second = await port.detail?.(page, 'gho_x', '/tmp');
+    expect(second?.checks.checks.find((check) => check.name === 'build')?.requiredBy).toEqual(['gate']);
+    expect({ runs, files }).toEqual({ runs: 1, files: 1 });
+  });
+
+  it('says the check suites could not be read when GitHub refuses them', async () => {
+    const answers = answerFor(detailAnswers());
+    vi.stubGlobal('fetch', async (url: string) => url.endsWith('/check-suites?per_page=100')
+      ? { ok: false, status: 403, json: async () => ({}), text: async () => '' }
+      : answers(url));
+    const detail = await githubPullRequests().detail?.(page, 'gho_x', '/tmp');
+    expect(detail?.checks.expectedSuites).toEqual([]);
+    expect(detail?.checks.expectedSuitesComplete).toBe(false);
   });
 
   it('reads the jobs of a run, and caps a log at what readAgentMergeCI keeps', async () => {
@@ -345,7 +482,7 @@ describe('what a repair turn reads of one pull request', () => {
     ]);
     const { readFileSync } = await import('node:fs');
     expect(readFileSync(join(dir, 'asked'), 'utf8').trim())
-      .toBe('api repos/softov/ahpd/actions/runs/9/jobs?per_page=100');
+      .toBe('api -i repos/softov/ahpd/actions/runs/9/jobs?per_page=100');
   });
 
   it('answers nothing where there is neither a token nor a gh to ask', async () => {
@@ -355,6 +492,33 @@ describe('what a repair turn reads of one pull request', () => {
     expect(await githubPullRequests().detail?.(page, undefined, empty)).toBeUndefined();
     expect(await githubPullRequests().jobs?.(page, '9', undefined, empty)).toBeUndefined();
     expect(await githubPullRequests().jobLog?.(page, '7', undefined, empty)).toBeUndefined();
+  });
+
+  it('names the page a single sign-on refusal carries, on the token route', async () => {
+    const sso = 'https://github.com/orgs/softov/sso?authorization_request=1';
+    vi.stubGlobal('fetch', async () => ({
+      ok: false, status: 403,
+      headers: { get: (name: string) => name.toLowerCase() === 'x-github-sso' ? `required; url=${sso}` : null },
+      json: async () => ({}),
+      text: async () => '',
+    }));
+    await expect(githubPullRequests().detail?.(page, 'gho_x', '/tmp')).rejects.toMatchObject({
+      name: 'GitHubSsoRefusal', organization: 'softov', ssoPage: sso,
+    });
+  });
+
+  // `fakeGh` answers a fixed body; a `gh api -i` refusal prints the status line
+  // and headers to stdout and exits non-zero, so the route has its own script.
+  it.skipIf(!posix)('reads the single sign-on page from gh api -i on a refusal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-gh-sso-'));
+    made.push(dir);
+    const sso = 'https://github.com/orgs/softov/sso?authorization_request=1';
+    writeFileSync(join(dir, 'gh'), `#!/bin/sh\nprintf 'HTTP/2 403\\nX-GitHub-SSO: required; url=${sso}\\n\\n{"message": "refused"}\\n'\necho 'gh: refused (HTTP 403)' >&2\nexit 1\n`);
+    chmodSync(join(dir, 'gh'), 0o755);
+    process.env.PATH = `${dir}:${process.env.PATH ?? ''}`;
+    await expect(githubPullRequests().detail?.(page, undefined, dir)).rejects.toMatchObject({
+      name: 'GitHubSsoRefusal', organization: 'softov', ssoPage: sso,
+    });
   });
 });
 

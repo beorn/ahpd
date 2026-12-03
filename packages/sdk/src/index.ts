@@ -24,6 +24,7 @@
  */
 
 export { createHost, HOST_CLOSE_WAIT_MS, ROOT, refusalReason } from './host.js';
+export { ownsSession } from './host/gate.js';
 export { subagentChatUri } from './host/channels.js';
 export { eachPreset, foldHostOptions, grantsRequiredBy, pluginHost, raise, routeOf, routePrefix, AGENT_CLASH, ROUTE_ROOT } from './plugins/plugins.js';
 export { frozenCopy, deepFreeze } from './utils/frozen.js';
@@ -53,9 +54,13 @@ export { clientPluginsIn } from './plugins/clientplugins.js';
 export { partsOf as pluginPartsOf } from './plugins/pluginparts.js';
 export { highteaTools, managedTurnOf, mcpServerCustomization, mcpServerIdOf, offeredServers, protectedResource } from './tools/mcpserver.js';
 export type { ManagedTurn } from './tools/mcpserver.js';
+export { MCP_SERVER_LOGS_META_KEY, mcpServerLogsTemplate, parseMcpServerLogsChannel, withMcpServerLogs } from './host/mcplogs.js';
+export type { McpServerLogChannel } from './host/mcplogs.js';
 export { shellTerminals } from './machines/terminals.js';
 export { isShellName, shellEnvOf } from './machines/shellenv.js';
 export type { ShellEnv } from './machines/shellenv.js';
+export { DEFAULT_CHILD_ENV, childEnvPassProblems, childEnvironment, heldBackLog, machineBase } from './machines/childenv.js';
+export type { ChildEnvironment } from './machines/childenv.js';
 export { isManagedDomainBoundaryRule } from './vscode/managedrules.js';
 export { normalizeDomainPattern } from './vscode/domainmatcher.js';
 export {
@@ -64,12 +69,13 @@ export {
 } from './vscode/reasoningeffort.js';
 export type { ReasoningEffortLevel } from './vscode/reasoningeffort.js';
 export { readSkillArgumentHint, withSkillArgumentHintMeta } from './vscode/skillcustomizationmeta.js';
+export { agentMetaOf } from './vscode/agentcustomizationmeta.js';
 export type { AgentPermissionDecisionSource } from './vscode/agentpermissionresponsemeta.js';
 export { managedRuleOf } from './host/permissions.js';
 export { hostTools } from './tools/index.js';
 export { answerTools, challengeFrom, MCP_PROTOCOL, MCP_PROTOCOL_HEADER, MCP_SESSION_HEADER, toolServers, TOOLS_PREFIX } from './tools/server.js';
 export type {
-  MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServerOptions, ToolsServers, UpstreamRefusal,
+  MayRunTool, McpTraffic, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint, ToolsInfo, ToolsServing, ToolsServerOptions, ToolsServers, UpstreamRefusal,
 } from './tools/server.js';
 export { createMcpHttpClient } from './tools/client.js';
 export type { McpCallResult, McpContentBlock, McpHttpClient, McpHttpClientOptions, McpTool } from './tools/client.js';
@@ -79,11 +85,12 @@ export { toMcpContent } from './tools/mcpcontent.js';
 export { machineAsked, refuseComputer, computersFor, computerId, computerSource, machineRefusal, openComputer } from './machines/computers.js';
 export { isUUID } from './vscode/chatid.js';
 export {
-  normalizeSandboxFileSystemPath, readChatSandboxState, readSessionSandboxPolicy, readSessionSandboxState, resolveSandboxEnabled,
-  sandboxResolution, sessionSandboxConfig, sessionSandboxOverrides, withChatSandboxState, withSessionSandboxPolicy, withSessionSandboxState,
+  getSandboxProfileAssignment, normalizeSandboxFileSystemPath, readChatSandboxState, readSessionSandboxPolicy, readSessionSandboxState,
+  resolveSandboxEnabled, rootSandboxConfig, sandboxResolution, sessionSandboxConfig, sessionSandboxOverrides, withChatSandboxState,
+  withSessionSandboxPolicy, withSessionSandboxState,
 } from './sandbox.js';
 export type { SandboxOverrides } from './sandbox.js';
-export { SANDBOX_ENABLED_KEY, SANDBOX_ENABLED_PROPERTY, SANDBOX_ROOT_KEY } from './types/sandbox.js';
+export { SANDBOX_ENABLED_KEY, SANDBOX_ENABLED_PROPERTY, SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from './types/sandbox.js';
 export { KEEP_AWAKE_KEY, KEEP_AWAKE_RELEASE_DELAY, keepAwakeModeOf } from './host/keepawake.js';
 export { createWorktreeRemovalQueue, memoryWorktreeRemovals } from './host/worktreeremovals.js';
 export type { RemovalOutcome, RemovalTimings, WorktreeCleanupStatus, WorktreeRemoval, WorktreeRemovalStore } from './host/worktreeremovals.js';
@@ -120,6 +127,7 @@ export { fileSessions, memorySessions, migrateSessions } from './sessions/sessio
 export type { FileSessionOptions } from './sessions/sessions.js';
 export { fileUsage, usageMethods, usageProvider } from './usage/usage.js';
 export type { FileUsageOptions, UsageAnswers, UsageNamedGroup, UsagePeriods, UsagePool, UsageProvider, UsageProviderOptions } from './usage/usage.js';
+export { accessLine, actorOfConnection } from './host/accesslines.js';
 export { createMinuteMeter } from './usage/minute.js';
 export type { MinuteMeter } from './usage/minute.js';
 export { checkKeyLimits, checkPolicy, filePolicies, memoryPolicies } from './access/policies.js';

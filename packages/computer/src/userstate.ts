@@ -12,8 +12,10 @@ import { testRunFlags } from './testrun.js';
  * that runs as root before the host inside starts.
  *
  * Every name, label, target and progress token is VS Code's, so a volume made
- * here is the volume a window made for the same container.
- * https://github.com/microsoft/vscode/blob/ddbdd50a9ed1/src/vs/platform/agentHost/node/devContainerState.ts
+ * here is the volume a window made for the same container. This is layout 2,
+ * where each container user has a state folder of their own under
+ * `.vscode-state`, read from VS Code at the commit below.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/devContainerState.ts
  */
 
 /** The label that names the dev container a state volume belongs to. */
@@ -34,8 +36,11 @@ export const STATE_FALLBACK_TARGET = '/.vscode-volume';
 /** The folder directly under the state volume that holds the linked state. */
 const STATE_FOLDER = '.vscode-state';
 
+/** Marks a container that was linked before. */
+const STATE_CONNECTED_PATH = '/.vscode-state-connected';
+
 /** The layout version written into the state folder. */
-const STATE_LAYOUT_VERSION = '1';
+const STATE_LAYOUT_VERSION = '2';
 
 /** How much of the computed dev container id names a state volume. */
 const STATE_VOLUME_ID_LENGTH = 12;
@@ -53,10 +58,19 @@ const FOLDER_ID_LABELS = ['vsch.local.repository.folder', 'vsch.local.repository
 const LINK_PROGRESS_PREFIX = 'vscode-state:';
 
 /** The steps the link script reports. */
-const LINK_STEPS = ['volume', 'stateFolder', 'statePath', 'stateLink', 'home', 'mountinfo', 'folders'];
+const LINK_STEPS = ['capabilities', 'rootfs', 'volume', 'stateFolder', 'migrate', 'statePath', 'stateLink', 'home', 'mountinfo', 'folders'];
 
 /** The reasons the link script gives for not linking a folder. */
-const LINK_SKIP_REASONS = ['parent', 'mounted', 'symlink', 'file', 'state', 'home', 'running'];
+const LINK_SKIP_REASONS = ['parent', 'mounted', 'symlink', 'file', 'state', 'notMoved', 'home', 'homeUntrusted', 'running', 'untrusted'];
+
+/** The outcomes that stop the whole link, rather than one folder. */
+const LINK_SKIPPED_OUTCOMES = ['missingCapabilities', 'readOnlyRootfs', 'homeInaccessible', 'stateNotRootOwned', 'untrustedState'] as const;
+
+/** Capabilities root needs to manage another user's folders, by their bit in `CapEff`. */
+const LINK_CAPABILITIES = { CAP_CHOWN: 0, CAP_DAC_OVERRIDE: 1, CAP_DAC_READ_SEARCH: 2, CAP_FOWNER: 3 } as const;
+
+/** Who owns a folder the link script reads. */
+const STATE_OWNERS = ['root', 'user', 'other'] as const;
 
 /**
  * The home folders a container keeps on its state volume.
@@ -92,11 +106,32 @@ export interface StateMountConfiguration {
   readonly runArgs?: unknown;
 }
 
+/** An outcome that stopped the link before any folder was linked. */
+export type StateLinkSkippedOutcome = typeof LINK_SKIPPED_OUTCOMES[number];
+
+/** Who owns a folder the link script read. */
+export type StateLinkOwner = typeof STATE_OWNERS[number];
+
 /** What the link script reported on stdout. */
 export interface StateLinkProgress {
   /** The last step the script started, which is the failed step when it failed. */
   step?: string;
   homeFound: boolean;
+  /** Why the script did not link any folder, if it skipped them all. */
+  skipped?: StateLinkSkippedOutcome;
+  /** The capabilities root needs and lacks, when it skipped linking because of them. */
+  missingCapabilities?: readonly string[];
+  /** Whether the script ran as root. */
+  scriptUser?: 'root' | 'other';
+  /** The script's effective capabilities, when it could read them. */
+  capChown?: boolean;
+  capDacOverride?: boolean;
+  capDacReadSearch?: boolean;
+  capFowner?: boolean;
+  /** Who owns the state folder. */
+  stateOwner?: StateLinkOwner;
+  /** Who owns the volume's root folder, which can replace the state folder. */
+  volumeOwner?: StateLinkOwner;
   /** Folders whose state from an earlier container replaced the container's own folder. */
   restoredFolders: number;
   /** Folders moved from the container to the state volume. */
@@ -109,7 +144,7 @@ export interface StateLinkProgress {
   skipReasons: string;
 }
 
-/** The counts a link report carries. */
+/** The fields a link report carries. */
 export interface StateLinkCounts {
   restoredFolders: number;
   movedFolders: number;
@@ -117,9 +152,16 @@ export interface StateLinkCounts {
   existingFolders: number;
   skippedFolders: number;
   skipReasons: string;
+  scriptUser?: 'root' | 'other';
+  capChown?: boolean;
+  capDacOverride?: boolean;
+  capDacReadSearch?: boolean;
+  capFowner?: boolean;
+  stateOwner?: StateLinkOwner;
+  volumeOwner?: StateLinkOwner;
 }
 
-/** The counts a link report adds to a notice, or nothing when it did not report. */
+/** The fields a link report adds to a notice, or nothing when it did not report. */
 export const linkCounts = (progress: StateLinkProgress | undefined): Partial<StateLinkCounts> => progress === undefined ? {} : {
   restoredFolders: progress.restoredFolders,
   movedFolders: progress.movedFolders,
@@ -127,6 +169,13 @@ export const linkCounts = (progress: StateLinkProgress | undefined): Partial<Sta
   existingFolders: progress.existingFolders,
   skippedFolders: progress.skippedFolders,
   skipReasons: progress.skipReasons,
+  ...(progress.scriptUser === undefined ? {} : { scriptUser: progress.scriptUser }),
+  ...(progress.capChown === undefined ? {} : { capChown: progress.capChown }),
+  ...(progress.capDacOverride === undefined ? {} : { capDacOverride: progress.capDacOverride }),
+  ...(progress.capDacReadSearch === undefined ? {} : { capDacReadSearch: progress.capDacReadSearch }),
+  ...(progress.capFowner === undefined ? {} : { capFowner: progress.capFowner }),
+  ...(progress.stateOwner === undefined ? {} : { stateOwner: progress.stateOwner }),
+  ...(progress.volumeOwner === undefined ? {} : { volumeOwner: progress.volumeOwner }),
 };
 
 /** What the link script is given. */
@@ -354,7 +403,7 @@ export const stageSucceeded = (stdout: string): boolean => {
  */
 export const buildLinkCommand = (options: StateLinkOptions): string => {
   const { uid, gid } = options;
-  const folders = options.folders ?? USER_STATE_FOLDERS;
+  const folders = [...new Set(options.folders ?? USER_STATE_FOLDERS)];
   const volumePath = normalizeMountTarget(options.volumePath);
   const homeFolder = normalizeMountTarget(options.homeFolder);
   if (
@@ -368,22 +417,61 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
   ) {
     throw new Error('Invalid Dev Container state folder or user');
   }
-  const link = (folder: string): string => {
+  const withParents = (command: string, folder: string): string => {
     const segments = folder.split('/');
     const parents = segments.slice(1).map((_, at) => segments.slice(0, at + 1).join('/'));
-    return `link_state ${[folder, ...parents].map(shellQuote).join(' ')}`;
+    return `${command} ${[folder, ...parents].map(shellQuote).join(' ')}`;
   };
+  const link = (folder: string) => withParents('link_state', folder);
   return [
     'set -eu',
     'umask 022',
     `volume=${shellQuote(volumePath)}`,
     `home=${shellQuote(homeFolder)}`,
     `owner=${shellQuote(`${uid}:${gid}`)}`,
+    `user_uid=${shellQuote(uid)}`,
     `state_owner=${shellQuote(`0:${gid}`)}`,
     `keep_existing=${options.keepExistingFolders ? '1' : ''}`,
     `state="$volume/"${shellQuote(STATE_FOLDER)}`,
     `link_path=${shellQuote(STATE_PATH)}`,
+    // Progress on stdout for the notice; messages go to stderr.
     `progress() { echo ${shellQuote(LINK_PROGRESS_PREFIX)}"$1"; }`,
+    'progress step:capabilities',
+    // Root needs capabilities to manage another user's folders, which cap_drop can remove.
+    'script_uid=',
+    'cap_eff=',
+    'if [ -r /proc/self/status ]; then',
+    '  while read -r key first second rest; do',
+    '    case "$key" in',
+    '      Uid:) script_uid=$second ;;',
+    '      CapEff:) cap_eff=$first ;;',
+    '    esac',
+    '  done < /proc/self/status',
+    'fi',
+    'case "$script_uid" in "") ;; 0) progress uid:root ;; *) progress uid:other ;; esac',
+    'case "$cap_eff" in ""|*[!0-9a-fA-F]*) cap_eff= ;; *) progress "capEff:$cap_eff"; cap_low=${cap_eff#"${cap_eff%?}"} ;; esac',
+    // True if the capabilities are unknown.
+    'has_cap() { [ -z "$cap_eff" ] || [ $((0x$cap_low >> $1 & 1)) = 1 ]; }',
+    'missing=',
+    'need_cap() {',
+    '  if ! has_cap $1; then progress "missing:$2"; missing="$missing $2"; fi',
+    '}',
+    `case "$owner" in 0:0) ;; *) need_cap ${LINK_CAPABILITIES.CAP_CHOWN} CAP_CHOWN ;; esac`,
+    `case "$owner" in 0:*) ;; *) need_cap ${LINK_CAPABILITIES.CAP_DAC_OVERRIDE} CAP_DAC_OVERRIDE ;; esac`,
+    'if [ -n "$missing" ]; then progress skipped:missingCapabilities; echo "Not persisting user state: the container lacks$missing" >&2; exit 0; fi',
+    'progress step:rootfs',
+    // The state link is in the root folder.
+    'if [ -r /proc/self/mountinfo ]; then',
+    '  root_options=',
+    '  while read -r mount_id parent_id device root mount_point mount_options rest; do',
+    '    if [ "$mount_point" = / ]; then root_options=$mount_options; fi',
+    '  done < /proc/self/mountinfo',
+    '  case ",$root_options," in *,ro,*) progress skipped:readOnlyRootfs; echo "Not persisting user state: the root file system is read-only" >&2; exit 0 ;; esac',
+    'fi',
+    // Marked before anything can skip linking, see the restore below.
+    `connected=${shellQuote(STATE_CONNECTED_PATH)}`,
+    'connected_before=',
+    'if [ -e "$connected" ] || [ -L "$connected" ]; then connected_before=1; else mkdir "$connected" 2>/dev/null || :; fi',
     'progress step:volume',
     'test ! -L "$volume"',
     'test -d "$volume"',
@@ -392,13 +480,143 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
     'test ! -L "$state"',
     'test -d "$state" || mkdir "$state" || test -d "$state"',
     'cd -P "$state"',
-    `if [ "$(pwd -P)" != "$volume_real/"${shellQuote(STATE_FOLDER)} ]; then echo "$state is not a folder on the volume" >&2; exit 1; fi`,
-    'if [ "$(stat -c %u .)" != 0 ]; then echo "$state is not owned by root" >&2; exit 1; fi',
-    'chown -h "$state_owner" .',
-    'chmod 750 .',
+    `state_real="$volume_real/"${shellQuote(STATE_FOLDER)}`,
+    'if [ "$(pwd -P)" != "$state_real" ]; then echo "$state is not a folder on the volume" >&2; exit 1; fi',
+    'owner_kind() { case "$1" in 0) echo root ;; "$user_uid") echo user ;; *) echo other ;; esac; }',
+    'state_uid=$(stat -c %u .)',
+    'progress "stateOwner:$(owner_kind "$state_uid")"',
+    // The volume's root folder.
+    'volume_uid=$(stat -c %u ..)',
+    'progress "volumeOwner:$(owner_kind "$volume_uid")"',
+    // Links of the earlier layout point to the state folder itself, see `migrate_state`.
+    'is_state_link() { [ -L "$1" ] && case "$(readlink "$1")" in "$link_path/$user_uid/$2"|"$link_path/$2") true ;; *) false ;; esac; }',
+    // Removes the container user's earlier links to state they cannot trust, so their folders start fresh.
+    'unlink_folder() (',
+    '  cd -P "$1/$(dirname "$2")" 2>/dev/null || exit 0',
+    '  name=${2##*/}',
+    '  if [ "$(stat -c %u .)" = "$user_uid" ] && is_state_link "$name" "$2"; then',
+    '    rm -f "$name"',
+    '    echo "No longer persisting ~/$2" >&2',
+    '  fi',
+    ')',
+    'unlink_state() {',
+    `  for rel in ${folders.map(shellQuote).join(' ')}; do unlink_folder "$home" "$rel"; done`,
+    '}',
+    'user_state="$state/$user_uid"',
+    // A folder only root and the container user can change.
+    'private_folder() { [ "$(owner_kind "$(stat -c %u "$1")")" != other ] && case "$(stat -c %A "$1")" in d????-??-?*) true ;; *) false ;; esac; }',
+    'not_root_owned() {',
+    '  progress skipped:stateNotRootOwned',
+    '  echo "Not persisting user state: $1 is not owned by root. To keep it, give it and its contents back to root (chown -R root:root) if you trust them, or remove it to start fresh" >&2',
+    '  if [ "$user_uid" = 0 ] || [ "$(owner_kind "$volume_uid")" = other ] || ! private_folder . || { { [ -e "./$user_uid" ] || [ -L "./$user_uid" ]; } && ! private_folder "./$user_uid"; }; then unlink_state; fi',
+    '  exit 0',
+    '}',
+    'if [ "$state_uid" != 0 ]; then not_root_owned "$state"; fi',
+    'is_other() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; }',
+    'user_state_other() {',
+    '  progress skipped:untrustedState; echo "Not persisting user state: $user_state is not a folder" >&2; unlink_state; exit 0',
+    '}',
+    'check_user_state() {',
+    '  if is_other "./$user_uid"; then user_state_other; fi',
+    '  if [ -d "./$user_uid" ]; then',
+    '    user_state_uid=$(stat -c %u "./$user_uid")',
+    '    if [ "$user_state_uid" != 0 ]; then progress "stateOwner:$(owner_kind "$user_state_uid")"; not_root_owned "$user_state"; fi',
+    '  fi',
+    '}',
+    'check_user_state',
+    'root_only() { case "$(stat -c %u:%A "$1")" in 0:d????-??-?*) return 0 ;; *) return 1 ;; esac; }',
+    // A root user's state must neither come from nor be replaceable by another user.
+    'if [ "$user_uid" = 0 ]; then',
+    '  if ! root_only . || ! root_only .. || { [ -d ./0 ] && ! root_only ./0; }; then',
+    '    progress skipped:untrustedState; echo "Not persisting user state: a user other than root can write to $user_state, $state or $volume" >&2; unlink_state; exit 0',
+    '  fi',
+    'elif [ "$(owner_kind "$volume_uid")" = other ]; then',
+    '  progress skipped:untrustedState; echo "Not persisting user state: another user owns $volume" >&2; unlink_state; exit 0',
+    'fi',
+    // Only root may change the state folder while moving the earlier layout's folders, see `migrate_state`.
+    'chmod go-w .',
+    // Serializes links, e.g., from two windows opening the container.
     'locked=',
     'if command -v flock >/dev/null 2>&1; then exec 9<.; flock 9; locked=1; fi',
-    `test -e .layout || printf '%s\\n' ${shellQuote(STATE_LAYOUT_VERSION)} > .layout`,
+    'check_user_state',
+    'progress step:migrate',
+    // The state folder of the user with the given uid and group.
+    'user_folder() {',
+    '  if is_other "./$1"; then return 1; fi',
+    '  if [ ! -d "./$1" ]; then',
+    '    mkdir "./$1" || return 1',
+    '    if ! chown -h "0:$2" "./$1" || ! chmod 750 "./$1"; then rmdir "./$1"; return 1; fi',
+    '  fi',
+    '  root_only "./$1"',
+    '}',
+    // The earlier layout kept all users' folders in the state folder itself.
+    'migrate_state() {',
+    '  rel=$1',
+    '  shift',
+    '  for parent in "$@"; do',
+    '    if [ -L "./$parent" ] || [ ! -d "./$parent" ]; then return 0; fi',
+    '    if ! root_only "./$parent"; then echo "Not moving $state/$rel: a user other than root can change $state/$parent" >&2; return 0; fi',
+    '  done',
+    '  for entry in "./$rel" "./$rel".deferred.* "./$rel".moving.*; do',
+    '    if [ -L "$entry" ] || [ ! -d "$entry" ]; then continue; fi',
+    '    entry_uid=$(stat -c %u "$entry")',
+    '    if [ "$entry_uid" = 0 ] && ! root_only "$entry"; then echo "Not moving $state/${entry#./}: a user other than root can change it" >&2; continue; fi',
+    '    if [ -n "$keep_existing" ] && [ "$entry_uid" != "$user_uid" ]; then',
+    '      echo "Not moving $state/${entry#./} while the container is running: another user may be using it" >&2',
+    '      chmod go-rwx "$entry" || :',
+    '      continue',
+    '    fi',
+    '    if ! user_folder "$entry_uid" "$(stat -c %g "$entry")"; then echo "Not moving $state/${entry#./}: $state/$entry_uid is not a folder only root can change" >&2; continue; fi',
+    '    for parent in "$@"; do',
+    '      if is_other "./$entry_uid/$parent" || { [ -d "./$entry_uid/$parent" ] && ! root_only "./$entry_uid/$parent"; }; then continue 2; fi',
+    '      test -d "./$entry_uid/$parent" || mkdir "./$entry_uid/$parent"',
+    '    done',
+    '    to="./$entry_uid/${entry#./}"',
+    '    if [ -e "$to" ] || [ -L "$to" ]; then to=$(mktemp -d "./$entry_uid/$rel.deferred.XXXXXX"); rmdir "$to"; fi',
+    '    if ! mv "$entry" "$to"; then continue; fi',
+    '    if [ "$entry" = "./$rel" ] && [ -f "./$rel.deferred" ] && [ ! -L "./$rel.deferred" ] && [ ! -e "./$entry_uid/$rel.deferred" ] && [ ! -L "./$entry_uid/$rel.deferred" ]; then mv "./$rel.deferred" "./$entry_uid/$rel.deferred"; fi',
+    '    echo "Moved $state/${entry#./} to $state/${to#./}" >&2',
+    '  done',
+    '  if [ ! -e "./$rel" ] && [ ! -L "./$rel" ] && [ -f "./$rel.deferred" ] && [ ! -L "./$rel.deferred" ]; then rm -f "./$rel.deferred"; fi',
+    '  parent=$rel',
+    '  while [ "${parent%/*}" != "$parent" ]; do parent=${parent%/*}; rmdir "./$parent" 2>/dev/null || break; done',
+    '}',
+    'state_mounted() {',
+    '  test -r /proc/self/mountinfo || return 0',
+    '  case "$state_real" in *[[:space:]\\\\]*) return 0 ;; esac',
+    '  while read -r mount_id parent_id device root mount_point rest; do',
+    '    case "$mount_point" in "$state_real"|"$state_real"/*) return 0 ;; esac',
+    '  done < /proc/self/mountinfo',
+    '  return 1',
+    '}',
+    'if state_mounted; then',
+    '  echo "Not moving the earlier layout\'s folders: a folder is mounted at or inside $state" >&2',
+    'else',
+    ...folders.map((folder) => `  ${withParents('migrate_state', folder)}`),
+    'fi',
+    // Anything other users can access in the state folder, other than users' state folders, symlinks, the layout file and markers.
+    'legacy_left() {',
+    '  for entry in ./* ./.[!.]* ./..?*; do',
+    '    if [ -L "$entry" ] || [ ! -e "$entry" ] || { [ "$entry" = ./.layout ] && [ -f "$entry" ]; } || { [ -f "$entry" ] && [ ! -s "$entry" ]; }; then continue; fi',
+    '    case "${entry#./}" in *[!0-9]*) ;; *) if [ -d "$entry" ]; then continue; fi ;; esac',
+    '    case "$(stat -c %A "$entry" 2>/dev/null)" in ????------) ;; *) return 0 ;; esac',
+    '  done',
+    '  return 1',
+    '}',
+    'if legacy_left; then',
+    '  echo "Not letting other users enter $state yet: some of the earlier layout\'s folders are still in it" >&2',
+    '  chown -h "$state_owner" .',
+    '  chmod 750 .',
+    'else',
+    '  chown -h 0:0 .',
+    '  chmod 711 .',
+    'fi',
+    `if [ ! -L .layout ] && { [ ! -e .layout ] || [ -f .layout ]; } && [ "$(cat .layout 2>/dev/null)" != ${shellQuote(STATE_LAYOUT_VERSION)} ]; then printf '%s\\n' ${shellQuote(STATE_LAYOUT_VERSION)} > .layout; fi`,
+    'test -d "./$user_uid" || mkdir "./$user_uid" || test -d "./$user_uid"',
+    'chown -h "$state_owner" "./$user_uid"',
+    'chmod 750 "./$user_uid"',
+    'cd -P "./$user_uid"',
+    'if [ "$(pwd -P)" != "$state_real/$user_uid" ]; then echo "$user_state is not a folder on the volume" >&2; exit 1; fi',
     'progress step:statePath',
     'if [ -e "$link_path" ] && [ ! -L "$link_path" ]; then echo "$link_path exists and is not a symlink" >&2; exit 1; fi',
     'progress step:stateLink',
@@ -407,13 +625,52 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
     'set_home() {',
     '  home_prefix=${1%/}',
     '  home_found=',
+    '  home_inaccessible=',
+    '  home_untrusted=',
     '  if [ -d "$1" ]; then',
-    '    home_real=$(cd "$1" && pwd -P)',
-    '    home_real=${home_real%/}',
-    '    home_found=1',
+    '    if home_real=$(cd "$1" 2>/dev/null && pwd -P); then',
+    '      home_real=${home_real%/}',
+    '      home_found=1',
+    '      if home_trusted; then home_prefix=$home_real; else home_untrusted=1; fi',
+    '    else',
+    '      home_inaccessible=1',
+    '    fi',
+    '  else',
+    '    check_home_access "$1"',
     '  fi',
     '}',
+    // A home folder another user can replace would make root move and link another user's folders.
+    'home_trusted() {',
+    '  [ "$(stat -c %u "${home_real:-/}")" = "$user_uid" ] || return 1',
+    '  home_parent=$home_real',
+    '  while [ -n "$home_parent" ]; do',
+    '    home_parent=${home_parent%/*}',
+    '    root_only "${home_parent:-/}" || return 1',
+    '  done',
+    '}',
+    // The home folder or a symlink's target may exist below a folder that root cannot enter. Only reads, never writes.
+    'check_home_access() {',
+    '  home_path=$1',
+    '  home_links=0',
+    '  while [ $home_links -lt 40 ]; do',
+    '    while [ "$home_path" != / ] && [ ! -e "$home_path" ] && [ ! -L "$home_path" ]; do home_path=$(dirname "$home_path"); done',
+    '    if [ -e "$home_path" ] || [ ! -L "$home_path" ]; then break; fi',
+    '    home_target=$(readlink "$home_path") || return 0',
+    '    case "$home_target" in /*) home_path=$home_target ;; *) home_path=$(dirname "$home_path")/$home_target ;; esac',
+    '    home_links=$((home_links + 1))',
+    '  done',
+    '  if [ -d "$home_path" ] && ! (cd "$home_path" 2>/dev/null); then home_inaccessible=1; fi',
+    '}',
     'set_home "$home"',
+    'if [ -n "$home_inaccessible" ]; then',
+    `  if has_cap ${LINK_CAPABILITIES.CAP_DAC_OVERRIDE} || has_cap ${LINK_CAPABILITIES.CAP_DAC_READ_SEARCH}; then`,
+    '    progress skipped:homeInaccessible; echo "Not persisting user state: home folder $home is not accessible" >&2',
+    '  else',
+    '    progress missing:CAP_DAC_OVERRIDE; progress missing:CAP_DAC_READ_SEARCH; progress skipped:missingCapabilities',
+    '    echo "Not persisting user state: root cannot enter home folder $home without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH" >&2',
+    '  fi',
+    '  exit 0',
+    'fi',
     'if [ -z "$home_found" ]; then progress noHome; echo "Not persisting user state: home folder $home not found" >&2; exit 0; fi',
     'progress step:mountinfo',
     'test -r /proc/self/mountinfo',
@@ -430,28 +687,73 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
     'EOF',
     '  return 1',
     '}',
-    'is_other() { [ -L "$1" ] || { [ -e "$1" ] && [ ! -d "$1" ]; }; }',
     'skip() { progress "skip:$1"; echo "Not persisting ~/$rel: $2" >&2; }',
+    // Copying the user's files with their permissions changes files root does not own. Checked before replacing anything.
+    'need_fowner() {',
+    '  case "$owner" in 0:*) return 0 ;; esac',
+    `  if ! has_cap ${LINK_CAPABILITIES.CAP_FOWNER}; then`,
+    '    progress missing:CAP_FOWNER; progress skipped:missingCapabilities',
+    '    echo "Not persisting ~/$rel and the remaining folders: the container lacks CAP_FOWNER" >&2; exit 0',
+    '  fi',
+    '}',
+    // Restoring files another user wrote would let them plant hooks that run as this user.
+    'untrusted_files() {',
+    '  if [ "$user_uid" = 0 ]; then',
+    '    set -- "$1" \\( ! -user 0 -o ! -type l \\( -perm -020 -o -perm -002 \\) \\)',
+    '  else',
+    '    set -- "$1" ! -user 0 ! -user "$user_uid"',
+    '  fi',
+    '  { find "$@" -print 2>&1 || echo failed; } | { read -r line; }',
+    '}',
     'link_state() {',
     '  rel=$1',
     '  shift',
     '  src="$home_prefix/$rel"',
+    // Relative to the user's state folder, see above.
     '  dst="./$rel"',
-    '  target="$link_path/$rel"',
-    '  if [ -z "$home_found" ]; then skip home "home folder $home_prefix not found"; return 0; fi',
+    '  target="$link_path/$user_uid/$rel"',
+    '  if [ -z "$home_found" ]; then',
+    '    if [ -n "$home_inaccessible" ]; then skip home "home folder $home_prefix is not accessible"; else skip home "home folder $home_prefix not found"; fi',
+    '    return 0',
+    '  fi',
+    '  if [ -n "$home_untrusted" ]; then skip homeUntrusted "home folder $home_prefix is not owned by the container user, or a user other than root can replace it"; return 0; fi',
     '  for parent in "$@"; do',
     '    if is_other "$home_prefix/$parent" || is_other "./$parent"; then skip parent "~/$parent is not a folder"; return 0; fi',
+    '    if [ -d "./$parent" ] && ! root_only "./$parent"; then',
+    '      if is_state_link "$src" "$rel"; then rm -f "$src"; fi',
+    '      skip untrusted "a user other than root can change $user_state/$parent"; return 0',
+    '    fi',
     '  done',
     '  if has_mount "$home_real/$rel"; then skip mounted "it is already mounted"; return 0; fi',
+    '  earlier_link=',
     '  if [ -L "$src" ]; then',
-    '    if [ "$(readlink "$src")" != "$target" ]; then skip symlink "it is a symlink"; return 0; fi',
+    '    case "$(readlink "$src")" in',
+    '      "$target") ;;',
+    '      "$link_path/$rel")',
+    '        if [ -e "../$rel" ] || [ -L "../$rel" ]; then',
+    '          rm -f "$src"',
+    '          skip notMoved "$state/$rel was not moved to $user_state"; return 0',
+    '        fi',
+    '        earlier_link=1 ;;',
+    '      *) skip symlink "it is a symlink"; return 0 ;;',
+    '    esac',
     '  elif [ -e "$src" ] && [ ! -d "$src" ]; then',
     '    skip file "it is not a folder"; return 0',
     '  fi',
-    '  if is_other "$dst"; then skip state "$state/$rel is not a folder"; return 0; fi',
+    '  if is_other "$dst"; then',
+    '    if is_state_link "$src" "$rel"; then rm -f "$src"; fi',
+    '    skip state "$user_state/$rel is not a folder"; return 0',
+    '  fi',
+    '  if [ -L "$dst.deferred" ] || { [ -e "$dst.deferred" ] && [ ! -f "$dst.deferred" ]; }; then skip state "$user_state/$rel.deferred is not a file"; return 0; fi',
+    // Moving or replacing a folder that is in use would lose the changes made to it meanwhile.
     '  if [ -n "$keep_existing" ] && [ ! -L "$src" ] && [ -d "$src" ]; then',
     '    if [ -d "$dst" ]; then : > "$dst.deferred"; fi',
     '    skip running "it exists and the container was already running"; return 0',
+    '  fi',
+    '  if [ -d "$dst" ] && { [ -n "$earlier_link" ] || [ ! -L "$src" ] || [ "$(stat -c %u:%g "$dst")" != "$owner" ]; } && untrusted_files "$dst"; then',
+    '    if [ -L "$src" ]; then rm -f "$src"; fi',
+    '    : > "$dst.deferred"',
+    '    skip untrusted "a user other than root or the container user owns or can change files in $user_state/$rel"; return 0',
     '  fi',
     '  for parent in "$@"; do',
     '    if [ ! -d "$home_prefix/$parent" ]; then',
@@ -465,15 +767,17 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
     '    if [ -d "$dst" ]; then',
     '      result=restored',
     '      if [ -d "$src" ]; then',
-    '        if [ -e "$dst.deferred" ]; then',
+    '        if [ -n "$connected_before" ] || [ -e "$dst.deferred" ]; then',
+    '          need_fowner',
     '          copy=$(mktemp -d "$dst.deferred.XXXXXX")',
     '          cp -a "$src/." "$copy"',
-    '          echo "Keeping the previous ~/$rel in $state/${copy#./}" >&2',
+    '          echo "Keeping the previous ~/$rel in $user_state/${copy#./}" >&2',
     '        fi',
     '        rm -rf "$src"',
     '      fi',
     '    elif [ -d "$src" ]; then',
     '      result=moved',
+    '      need_fowner',
     '      if [ -n "$locked" ]; then rm -rf "$dst".moving.*; else rm -rf "$dst.moving.$$"; fi',
     '      cp -a "$src" "$dst.moving.$$"',
     '      mv "$dst.moving.$$" "$dst"',
@@ -484,10 +788,12 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
     '    rm -f "$dst.deferred"',
     '  fi',
     '  test -d "$dst" || mkdir "$dst" || test -d "$dst"',
-    '  if [ "$(stat -c %u:%g "$dst")" != "$owner" ]; then chown -R "$owner" "$dst"; fi',
+    // The folder itself first, unlike GNU `chown -R`, so an interrupted change still shows in its owner.
+    '  if [ "$(stat -c %u:%g "$dst")" != "$owner" ]; then chown -h "$owner" "$dst"; chown -R "$owner" "$dst"; fi',
+    '  if [ -n "$earlier_link" ]; then rm -f "$src"; fi',
     '  if [ ! -L "$src" ]; then',
     '    ln -sT "$target" "$src" || test "$(readlink "$src")" = "$target"',
-    '    echo "Persisting ~/$rel in $state/$rel" >&2',
+    '    echo "Persisting ~/$rel in $user_state/$rel" >&2',
     '  fi',
     '  progress "folder:$result"',
     '}',
@@ -500,6 +806,12 @@ export const buildLinkCommand = (options: StateLinkOptions): string => {
 export const parseLinkOutput = (stdout: string): StateLinkProgress => {
   let step: string | undefined;
   let homeFound = true;
+  let skipped: StateLinkSkippedOutcome | undefined;
+  const missingCapabilities: string[] = [];
+  let scriptUser: 'root' | 'other' | undefined;
+  let capabilities: number | undefined;
+  let stateOwner: StateLinkOwner | undefined;
+  let volumeOwner: StateLinkOwner | undefined;
   const folders: Record<'restored' | 'moved' | 'created' | 'existing', number> = { restored: 0, moved: 0, created: 0, existing: 0 };
   let skippedFolders = 0;
   const skipReasons = new Set<string>();
@@ -516,13 +828,44 @@ export const parseLinkOutput = (stdout: string): StateLinkProgress => {
       skippedFolders++;
       skipReasons.add(LINK_SKIP_REASONS.includes(value) ? value : 'unknown');
     }
-    else if (kind === 'folder' && (value === 'restored' || value === 'moved' || value === 'created' || value === 'existing')) {
-      folders[value] += 1;
+    else if (kind === 'folder' && Object.prototype.hasOwnProperty.call(folders, value)) {
+      folders[value as keyof typeof folders] += 1;
+    }
+    else if (kind === 'skipped') {
+      skipped = LINK_SKIPPED_OUTCOMES.find((outcome) => outcome === value);
+    }
+    else if (kind === 'missing' && Object.prototype.hasOwnProperty.call(LINK_CAPABILITIES, value)) {
+      missingCapabilities.push(value);
+    }
+    else if (kind === 'uid' && (value === 'root' || value === 'other')) {
+      scriptUser = value;
+    }
+    else if (kind === 'capEff' && /^[0-9a-f]+$/i.test(value)) {
+      // The capabilities used are in the last digit.
+      capabilities = parseInt(value.slice(-1), 16);
+    }
+    else if (kind === 'stateOwner') {
+      stateOwner = STATE_OWNERS.find((owner) => owner === value);
+    }
+    else if (kind === 'volumeOwner') {
+      volumeOwner = STATE_OWNERS.find((owner) => owner === value);
     }
   }
+  const hasCapability = (bit: number): boolean => capabilities !== undefined && (capabilities >> bit & 1) === 1;
   return {
     ...(step === undefined ? {} : { step }),
     homeFound,
+    ...(skipped === undefined ? {} : { skipped }),
+    ...(missingCapabilities.length === 0 ? {} : { missingCapabilities }),
+    ...(scriptUser === undefined ? {} : { scriptUser }),
+    ...(capabilities === undefined ? {} : {
+      capChown: hasCapability(LINK_CAPABILITIES.CAP_CHOWN),
+      capDacOverride: hasCapability(LINK_CAPABILITIES.CAP_DAC_OVERRIDE),
+      capDacReadSearch: hasCapability(LINK_CAPABILITIES.CAP_DAC_READ_SEARCH),
+      capFowner: hasCapability(LINK_CAPABILITIES.CAP_FOWNER),
+    }),
+    ...(stateOwner === undefined ? {} : { stateOwner }),
+    ...(volumeOwner === undefined ? {} : { volumeOwner }),
     restoredFolders: folders.restored,
     movedFolders: folders.moved,
     createdFolders: folders.created,

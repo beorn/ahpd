@@ -529,6 +529,7 @@ describe('the shell integration a terminal asks for', () => {
       preventShellHistory?: boolean;
       nonInteractive?: boolean;
       pty?: boolean;
+      claim?: { kind: 'session'; session: string; chat: string };
     } = {},
   ) => {
     const calls: Ask[] = [];
@@ -544,7 +545,7 @@ describe('the shell integration a terminal asks for', () => {
       uri: 'ahp-terminal:/integration',
       cwd: '/tmp',
       shell: asked.shell ?? '/bin/bash',
-      claim: { kind: 'user' },
+      claim: asked.claim ?? { kind: 'user' },
       ...(asked.command === undefined ? {} : { command: asked.command }),
       ...(asked.machine === undefined ? {} : { machine: asked.machine }),
       ...(asked.nonce === undefined ? {} : { nonce: asked.nonce }),
@@ -619,6 +620,17 @@ describe('the shell integration a terminal asks for', () => {
     expect(bash.fake.started.at(-1)?.env.PROMPT_EOL_MARK).toBeUndefined();
     const zsh = began(undefined, { shell: '/bin/zsh', nonInteractive: true });
     expect(zsh.fake.started.at(-1)?.env.PROMPT_EOL_MARK).toBe('');
+  });
+
+  it('sets the zsh fixups for a session\'s claim, and only there', () => {
+    // VS Code's switch for an agent's zsh: `!` and `#` read the way the
+    // integration script needs, for a session's shell and no other.
+    const claim = { kind: 'session', session: 'ahp-session:/one', chat: 'ahp-chat:/one' } as const;
+    expect(began(undefined, { shell: '/bin/zsh', claim }).fake.started.at(-1)?.env.VSCODE_AGENT_ZSH_FIXUPS).toBe('1');
+    expect(began(undefined, { shell: '/bin/zsh.exe', claim }).fake.started.at(-1)?.env.VSCODE_AGENT_ZSH_FIXUPS).toBe('1');
+    // A client's zsh, and a session's bash, do not get it.
+    expect(began(undefined, { shell: '/bin/zsh' }).fake.started.at(-1)?.env.VSCODE_AGENT_ZSH_FIXUPS).toBeUndefined();
+    expect(began(undefined, { shell: '/bin/bash', claim }).fake.started.at(-1)?.env.VSCODE_AGENT_ZSH_FIXUPS).toBeUndefined();
   });
 });
 

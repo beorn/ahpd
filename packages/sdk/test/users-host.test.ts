@@ -317,6 +317,9 @@ it('sends the same list to every connection when there is no directory', async (
  * `plugin:install` is the one: it installs or removes a plugin, which runs
  * code with the daemon's permissions, so `plugin:write` may not confer it.
  * Only a grant naming the operation, `plugin:*` or admin's `*:*` holds it.
+ * `session:others` is the other: it reads, changes or ends a session somebody
+ * else owns, which `session:read` and `session:write` must not confer on
+ * every member.
  */
 const UNGROUPED: Record<string, string[]> = { plugin: ['install'], session: ['others'] };
 
@@ -344,7 +347,7 @@ it('advertises the operations of every subject it gates, on both blocks', async 
   const grants = await grantsOf(client);
 
   expect(Object.keys(grants)).toEqual([
-    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'node',
+    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'tcp', 'node',
     'trust', 'gateway', 'mcp', 'account',
   ]);
   // The root snapshot says the same thing the handshake said, to a client that
@@ -424,7 +427,7 @@ it('advertises the schemes it serves beside the built-ins, so a role editor read
   // follows under its own name: `team:put` is written into a role the way
   // `file:put` is.
   expect(Object.keys(grants)).toEqual([
-    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'node',
+    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'tcp', 'node',
     'trust', 'gateway', 'mcp', 'account', 'user', 'team', 'project', 'role',
   ]);
   // The root snapshot says the same thing the handshake said.

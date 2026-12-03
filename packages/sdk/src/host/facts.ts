@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ARTIFACTS_META, artifactsIn, isGitHubLink, recordArtifact } from '../tools/artifacts.js';
 import { SESSION_META_EXTERNAL_KEY, SESSION_META_WORKSPACELESS_KEY, idOf } from '../sessions/catalog.js';
 import { isWorkspaceless } from './lifecycle.js';
-import { localPath, uriOf } from '../resources/fileuri.js';
+import { folderKeyOf, localPath, uriOf } from '../resources/fileuri.js';
 import { CREATED_BY_META, MULTI_ROOT_META, REMOTE_ORIGIN_META, SPAWN_DEPTH_META, depthOf } from '../sessions/remotesession.js';
 import { reason } from '../utils/values.js';
 import { normalizeScopes } from './auth.js';
@@ -33,6 +33,43 @@ const MAX_SESSION_PULL_REQUEST_REFERENCES = 10;
 /** The key a session's pull requests and what GitHub says of each go under in its `_meta`. */
 export const PULL_REQUESTS_META = 'ahpd.pullRequests';
 
+/** A session's `_meta` key: how its folder keys compare, as VS Code's window reads them. */
+export const WORKING_DIRECTORY_KEY_POLICY_META = 'vscode.workingDirectoryKeyPolicy';
+
+/** The policy this host writes: its folder keys are exact, so a folder's own case is kept. */
+export const WORKING_DIRECTORY_KEY_POLICY = 'matchCase';
+
+/** A session's `_meta` key: the folders read and found not to be Git repositories, by folder key. */
+export const NON_REPOSITORY_FOLDERS_META = 'vscode.nonRepositoryFolders';
+
+/** A session's `_meta` key: the repositories found in each folder, by folder key. */
+export const SESSION_REPOSITORIES_META = 'vscode.sessionRepositories';
+
+/**
+ * A session's `_meta` key: the worktrees its chats' own moves made, as `file`
+ * URIs, which a client may offer as locations of its folder. VS Code's
+ * convention on the protocol's `_meta`: a client that ignores it lists none.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/state/sessionState.ts#L2203-L2227
+ */
+export const SESSION_ISOLATED_CHAT_WORKTREES_META = 'vscode.isolatedChatWorktrees';
+
+/** A session's `_meta` key: the repositories each changeset of several could not read, by changeset URI. */
+export const CHANGESET_FOLDER_FAILURES_META = 'vscode.changesetFolderFailures';
+
+/**
+ * The most repositories one changeset of a session reads, as VS Code bounds a
+ * changeset's folders.
+ */
+const MAX_CHANGESET_REPOSITORIES = 16;
+
+/**
+ * The most session folders one discovery looks at, and the most repositories
+ * it finds, as VS Code's host bounds a discovery.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L76-L78
+ */
+const MAX_DISCOVERED_FOLDERS = 16;
+const MAX_ADDITIONAL_FOLDER_GIT_READS = 16;
+
 /** The longest description a pull request carries in `_meta`, since `_meta` goes with every session summary. */
 export const PULL_REQUEST_BODY_LIMIT = 1000;
 
@@ -42,6 +79,26 @@ export const PULL_REQUEST_BODY_LIMIT = 1000;
  * https://github.com/microsoft/vscode/blob/6e68549edb69380c9316e49df5d3795d5064a2b0/src/vs/workbench/contrib/sessions/browser/github/models/githubPullRequestModel.ts#L22
  */
 export const PULL_REQUEST_POLL_MS = 60_000;
+
+/**
+ * How often a folder of a session with a running turn is read again under
+ * `turnWrites: poll`, so a command's files show before its turn ends.
+ */
+const TURN_WRITE_POLL_MS = 2000;
+
+/**
+ * The three names the Git state reports for a recorded base ref: the full ref
+ * itself, the same base with its remote and no `refs/` prefix, and the branch
+ * name with no remote. A local base answers its own name for the last two.
+ */
+const baseNamesOf = (ref: string): { baseBranchRef: string; baseBranchFullName: string; baseBranchName: string } => {
+  const fullName = ref.startsWith('refs/remotes/')
+    ? ref.slice('refs/remotes/'.length)
+    : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+  const cut = fullName.indexOf('/');
+  const name = ref.startsWith('refs/remotes/') && cut !== -1 ? fullName.slice(cut + 1) : fullName;
+  return { baseBranchRef: ref, baseBranchFullName: fullName, baseBranchName: name };
+};
 
 /** What a session's directory says about it, and what the host asks to move it. */
 export interface Facts {
@@ -60,6 +117,12 @@ export interface Facts {
   readFacts(dir: string): Promise<boolean>;
   refreshFacts(dir: string): void;
   sessionMetaChanged(uri: string): void;
+  /**
+   * The directories a session's changesets read, at most 16: each folder that
+   * is in a repository as the folder itself, and each repository found one
+   * level inside a folder that is not, as that repository's root.
+   */
+  changesDirectoriesOf(uri: string): Promise<string[]>;
   /**
    * Set every plugin's `changed` on the entry it closes over.
    *
@@ -80,8 +143,11 @@ export interface Facts {
 export function createFacts(ctx: HostContext): Facts {
   const {
     options, sessions, owners, connections, worktreeOf, githubFacts, kept, log, getAuthToken, dispatch,
-    dirOf, leadOf, changesetAt, changesetOf, catalogueOf, contentMoved, operationsMoved, listedMeta,
+    dirOf, leadOf, changesetAt, changesetOf, catalogueOf, contentMoved, operationsMoved, listedMeta, wheres,
   } = ctx;
+  // How a running turn's writes are seen, from the host's own option: read as
+  // each turn starts, so a live push applies to the next turn.
+  ctx.turnWrites = options.turnWrites ?? 'poll';
 
   /**
    * The keys plugins add to a session's `_meta`.
@@ -110,6 +176,171 @@ export function createFacts(ctx: HostContext): Facts {
     return values;
   };
 
+  /** One folder a session works in: its local path, and the URI as the session or chat spells it. */
+  interface SessionFolder {
+    path: string;
+    uri: string;
+  }
+
+  /**
+   * Every folder a session works in, each once.
+   *
+   * The session's own folders come from its chats, because a chat answers its
+   * folders as URIs and the first folder of a chat given a workspace of its
+   * own is that workspace rather than the session's first. Where the chats
+   * name none, the session's folders are the ones it holds.
+   */
+  const foldersOf = (uri: string): SessionFolder[] => {
+    const found: SessionFolder[] = [];
+    const seen = new Set<string>();
+    const add = (path: string, spelled?: string): void => {
+      if (path === '' || seen.has(path)) return;
+      seen.add(path);
+      found.push({ path, uri: spelled ?? uriOf(path) });
+    };
+    const held = sessions.get(uri);
+    if (held === undefined) {
+      for (const one of wheres.get(uri) ?? []) add(localPath(one), one);
+      return found;
+    }
+    for (const chat of held.chats.values()) {
+      for (const one of chat.workingDirectories()) add(localPath(one), one);
+    }
+    if (held.workingDirectory !== undefined) add(held.workingDirectory);
+    for (const one of held.additional ?? []) add(one);
+    return found;
+  };
+
+  /** The sessions this host runs that work in `dir`, in any position. */
+  const havingFolder = (dir: string): string[] =>
+    [...sessions.keys()].filter((uri) => foldersOf(uri).some((one) => one.path === dir));
+
+  /** What a discovery found for one session, and whether its map is worth publishing. */
+  interface SessionRepositories {
+    /** The repositories of each discovered folder, by folder key. */
+    repositories: Record<string, { root: string; kind: 'folder' | 'nested' }[]>;
+    /** The nested roots, each read under its own scope. */
+    nested: string[];
+    /** Whether `vscode.sessionRepositories` says anything a client does not already know. */
+    publish: boolean;
+  }
+  /** What discovery found for each session, by session URI. */
+  const discovered = new Map<string, SessionRepositories>();
+  /** The folders read and found not to be a Git repository, by folder path. */
+  const nonRepositories = new Set<string>();
+
+  /** The scope id of one folder, as `gitData` is keyed by it. */
+  const scopeIdOf = (folder: string): string =>
+    createHash('sha1').update(JSON.stringify([folderKeyOf(folder)])).digest('hex');
+
+  /**
+   * Find the repositories of each folder of a session, and read the Git facts
+   * of each repository found one level inside a folder that is not in one.
+   *
+   * Bounded and shaped as VS Code's host discovers them: the first
+   * `MAX_DISCOVERED_FOLDERS` folders are looked at, and the first
+   * `MAX_ADDITIONAL_FOLDER_GIT_READS` repositories after the first folder are
+   * found. A folder that is in a repository names its own root; one that is
+   * not is looked into once, and a root already seen - another folder, or
+   * another folder's own root - is not listed again.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133
+   */
+  const discoverRepositories = async (uri: string): Promise<boolean> => {
+    const directories = options.directories;
+    if (directories?.repositoryRoot === undefined) return false;
+    const folders = foldersOf(uri);
+    const looked = folders.slice(0, MAX_DISCOVERED_FOLDERS);
+    let remaining = Math.max(0, MAX_ADDITIONAL_FOLDER_GIT_READS - Math.max(0, folders.length - 1));
+    let changed = false;
+
+    // Every folder's own root first, because a nested root that is another
+    // folder's is already seen when the search reaches it.
+    const ownRoots = new Map<string, string>();
+    for (const one of looked) {
+      const root = await directories.repositoryRoot(one.path);
+      if (root === undefined) {
+        if (!nonRepositories.has(one.path)) {
+          nonRepositories.add(one.path);
+          changed = true;
+        }
+        continue;
+      }
+      ownRoots.set(one.path, root);
+      if (nonRepositories.delete(one.path)) changed = true;
+    }
+    const seen = new Set<string>();
+    for (const one of looked) seen.add(scopeIdOf(one.uri));
+    for (const root of ownRoots.values()) seen.add(scopeIdOf(uriOf(root)));
+
+    const repositories: Record<string, { root: string; kind: 'folder' | 'nested' }[]> = {};
+    const nested: string[] = [];
+    let nestedFound = false;
+    let rootAboveFolder = false;
+    for (const one of looked) {
+      const ownRoot = ownRoots.get(one.path);
+      const entries: { root: string; kind: 'folder' | 'nested' }[] = [];
+      if (ownRoot !== undefined) {
+        const root = uriOf(ownRoot);
+        if (scopeIdOf(root) !== scopeIdOf(one.uri)) rootAboveFolder = true;
+        entries.push({ root, kind: 'folder' });
+      }
+      else if (remaining > 0 && directories.nestedRepositories !== undefined) {
+        const found = await directories.nestedRepositories(one.path, remaining);
+        for (const at of found) {
+          if (remaining <= 0) break;
+          const root = uriOf(at);
+          const id = scopeIdOf(root);
+          if (seen.has(id)) continue;
+          seen.add(id);
+          remaining -= 1;
+          nestedFound = true;
+          entries.push({ root, kind: 'nested' });
+          nested.push(at);
+          // Each nested repository is read under its own root, as VS Code's
+          // host reads one it discovered.
+          if (await directories.refresh?.(at) === true) changed = true;
+          if (await refreshPullRequests(at)) changed = true;
+        }
+      }
+      repositories[folderKeyOf(one.uri)] = entries;
+    }
+    const next: SessionRepositories = {
+      repositories,
+      nested,
+      // VS Code's own test for a map that says something: a repository was
+      // found inside a folder, a folder sits below its repository's root, or
+      // more than one folder has a repository of its own.
+      publish: nestedFound || rootAboveFolder || ownRoots.size > 1,
+    };
+    if (!isDeepStrictEqual(discovered.get(uri), next)) {
+      discovered.set(uri, next);
+      changed = true;
+    }
+    return changed;
+  };
+
+  /**
+   * The directories a session's changesets read.
+   *
+   * A folder that is in a repository is read as the folder, so its rows stay
+   * inside it and a folder below its repository's root changes nothing. A
+   * folder that is not in one is read as each repository found one level
+   * inside it. The order is the order discovery found them, and the list is
+   * bounded as VS Code bounds a changeset's folders.
+   */
+  const changesDirectoriesOf = async (uri: string): Promise<string[]> => {
+    if (!discovered.has(uri)) await discoverRepositories(uri);
+    const found = discovered.get(uri);
+    const repositories = found?.repositories ?? {};
+    const dirs: string[] = [];
+    for (const one of foldersOf(uri)) {
+      const entries = repositories[folderKeyOf(one.uri)] ?? [];
+      if (entries.some((entry) => entry.kind === 'folder')) dirs.push(one.path);
+      else for (const entry of entries) dirs.push(localPath(entry.root));
+    }
+    return [...new Set(dirs)].slice(0, MAX_CHANGESET_REPOSITORIES);
+  };
+
   /**
    * The session's `_meta`, whole.
    *
@@ -125,77 +356,179 @@ export function createFacts(ctx: HostContext): Facts {
     // A session in no directory still has what its plugins say about it, which
     // is the one part of the map that does not come from where it works.
     if (dir === undefined) return Object.keys(added).length === 0 ? undefined : added;
-    const meta = options.directories?.meta(dir);
     const base = worktreeOf(uri)?.base;
-    const git = typeof (meta as { git?: unknown } | undefined)?.git === 'object'
-      ? (meta as { git: Record<string, unknown> }).git
-      : undefined;
-    const told = base !== undefined && base !== 'HEAD' && git !== undefined
-      ? { ...meta, git: { ...git, baseBranchName: base } }
-      : meta;
-    const github = githubFacts.get(dir);
+    /*
+     * The git facts of one folder, as its directory answers them.
+     *
+     * The branch a worktree was cut from is this host's own fact, and the
+     * tree it cut is the session's first folder; a chat's own workspace and
+     * the session's other folders continue the branch they were on.
+     */
+    const meta = options.directories?.meta(dir);
+    const recorded = kept.baseRef?.(idOf(uri)) ?? worktreeOf(uri)?.baseRef;
+    const gitOf = (at: string): Record<string, unknown> | undefined => {
+      const atMeta = at === dir ? meta : options.directories?.meta(at);
+      const git = typeof (atMeta as { git?: unknown } | undefined)?.git === 'object'
+        ? (atMeta as { git: Record<string, unknown> }).git
+        : undefined;
+      if (at !== dir || git === undefined) return git;
+      // The recorded full ref, or the base a person set, names all three Git
+      // state keys; an older record with only a short name keeps
+      // `baseBranchName` alone, as it did before a base was recorded.
+      if (recorded !== undefined) return { ...git, ...baseNamesOf(recorded) };
+      return base !== undefined && base !== 'HEAD' ? { ...git, baseBranchName: base } : git;
+    };
+    const firstGit = gitOf(dir);
+    const told = meta === undefined || firstGit === undefined ? meta : { ...meta, git: firstGit };
+    /*
+     * Every folder the session works in, its own first, each with the git
+     * state its own directory answered. The maps below carry each one under
+     * its own key, which is what a window looks a folder up by.
+     */
+    const folders = foldersOf(uri);
+    const firstFolder = folders.find((one) => one.path === dir) ?? { path: dir, uri: uriOf(dir) };
+    const ordered = [firstFolder, ...folders.filter((one) => one.path !== dir)];
+    const gitStates = new Map<string, Record<string, unknown> | undefined>([[dir, firstGit]]);
+    for (const one of ordered) {
+      if (!gitStates.has(one.path)) gitStates.set(one.path, gitOf(one.path));
+    }
+    /*
+     * The repositories of each folder, as discovery found them: a folder that
+     * is in a repository names its own root, and a folder that is not names
+     * each repository one level inside it. The map is absent where nothing
+     * says the folders are not each their own repository.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentSessionRepositoriesMeta.ts#L6-L46
+     */
+    const found = discovered.get(uri);
+    const repositories = found?.publish === true ? found.repositories : undefined;
+    const nested = found?.nested ?? [];
+    for (const root of nested) {
+      if (!gitStates.has(root)) gitStates.set(root, gitOf(root));
+    }
+    /*
+     * The folders of a session of several that were read and are not in a
+     * repository, by key. Its first folder is the session's own Git state, so
+     * it is not one of them.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentSessionNonRepositoryFoldersMeta.ts#L6-L30
+     */
+    const nonRepository = ordered.slice(1)
+      .filter((one) => nonRepositories.has(one.path))
+      .map((one) => folderKeyOf(one.uri));
     const artifacts = kept.artifacts(idOf(uri));
     const baseline = kept.pullRequests(idOf(uri));
     // The directory's facts and the session's baseline meet here: the
     // baseline is one session's and the facts are every session's in the
     // directory, and `session/metaChanged` carries the whole map. Composed
-    // once because two keys below carry the same thing, and a second
+    // once because the keys below carry the same thing, and a second
     // composition is a second thing that can drift.
-    const facts = github === undefined && baseline === undefined
-      ? undefined
-      : {
-        ...github,
-        ...(baseline === undefined ? {} : {
-          initialPullRequestUrls: baseline.initialPullRequestUrls,
-          associatedPullRequestUrls: baseline.associatedPullRequestUrls,
-        }),
-      };
+    // Composed once per folder and kept, so the session's own `github` and
+    // the same folder's entry in `githubData` are one object, as they were
+    // when the map carried the session folder alone.
+    const githubByFolder = new Map<string, Bag | undefined>();
+    const githubOf = (at: string): Bag | undefined => {
+      if (githubByFolder.has(at)) return githubByFolder.get(at);
+      const github = githubFacts.get(at);
+      // The baseline is the branch the session began on, which is its first
+      // folder's.
+      const atBaseline = at === dir ? baseline : undefined;
+      const facts = github === undefined && atBaseline === undefined
+        ? undefined
+        : {
+          ...github,
+          ...(atBaseline === undefined ? {} : {
+            initialPullRequestUrls: atBaseline.initialPullRequestUrls,
+            associatedPullRequestUrls: atBaseline.associatedPullRequestUrls,
+          }),
+        };
+      githubByFolder.set(at, facts);
+      return facts;
+    };
+    const github = githubOf(dir);
+    const published = [
+      ...ordered.map((one) => ({ uri: one.uri, facts: githubOf(one.path) })),
+      ...nested.map((root) => ({ uri: uriOf(root), facts: githubOf(root) })),
+    ].filter((one): one is { uri: string; facts: Bag } => one.facts !== undefined);
     const pullRequests = pullRequestsMetaOf(uri, dir);
-    if (told === undefined && facts === undefined && artifacts === undefined && pullRequests === undefined && Object.keys(added).length === 0) return undefined;
-    // The folder the state belongs to, and the key it is published under. One
-    // string for both, so a client that reads the key it was given and a
-    // client that derives the key from the working directory arrive at the
-    // same entry.
-    const folder = uriOf(dir);
     /*
      * The git state again for each other chat of the session, under the scope
      * of the folders it works in, as VS Code's host writes the git state of a
      * chat that is not the session's default: `gitData` keyed by the scope's
      * id, the hash of its folders' sorted keys, and `workingDirectoryScopeIds`
-     * naming the id of each folder list as the chat gives it.
+     * naming the id of each folder list as the chat gives it. The state is
+     * the one of the folder the chat's agent runs in, which is the chat's
+     * first.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L959-L972
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agentHostWorkingDirectories.ts#L29-L35
      */
     const held = sessions.get(uri);
-    const gitState = (told as { git?: unknown } | undefined)?.git;
-    const scopes = gitState === undefined || held === undefined ? [] : [...held.chats]
-      .filter(([chatUri]) => chatUri !== held.defaultChat)
-      .map(([, chat]) => {
-        const folders = chat.workingDirectories();
-        return [JSON.stringify(folders), createHash('sha1').update(JSON.stringify([...new Set(folders)].sort())).digest('hex')] as const;
+    const scopes: { list: string; id: string; git: Record<string, unknown> }[] = [];
+    if (held !== undefined) {
+      for (const [chatUri, chat] of held.chats) {
+        if (chatUri === held.defaultChat) continue;
+        const chatFolders = chat.workingDirectories();
+        const keys = [...new Set(chatFolders.map(folderKeyOf))].sort();
+        const id = createHash('sha1').update(JSON.stringify(keys)).digest('hex');
+        const where = chatFolders[0] === undefined ? undefined : localPath(chatFolders[0]);
+        const git = where === undefined ? undefined : gitStates.get(where);
+        if (git !== undefined) scopes.push({ list: JSON.stringify(chatFolders), id, git });
+      }
+    }
+    // And each repository found inside a folder, under the scope of its root
+    // alone, as the reference writes a folder's Git state for it.
+    for (const root of nested) {
+      const git = gitStates.get(root);
+      if (git === undefined) continue;
+      const rootFolder = uriOf(root);
+      scopes.push({
+        list: JSON.stringify([rootFolder]),
+        id: createHash('sha1').update(JSON.stringify([folderKeyOf(rootFolder)])).digest('hex'),
+        git,
       });
+    }
+    const folderFailures = ctx.folderFailuresOf(uri);
+    // The trees a chat's own move made: the session's own tree is not one.
+    const isolatedTrees = (kept.additionalWorktrees?.(idOf(uri)) ?? [])
+      .filter((one) => one.chat !== undefined)
+      .map((one) => uriOf(one.path));
     return {
       // A plugin's keys first, so the directory's facts win a collision: the
       // plugin's key is its own name and this host's answer about where the
       // session is.
       ...added,
       ...told,
+      [WORKING_DIRECTORY_KEY_POLICY_META]: WORKING_DIRECTORY_KEY_POLICY,
       ...(scopes.length === 0 ? {} : {
-        gitData: Object.fromEntries(scopes.map(([, id]) => [id, gitState])),
-        workingDirectoryScopeIds: Object.fromEntries(scopes),
+        gitData: Object.fromEntries(scopes.map((one) => [one.id, one.git])),
+        workingDirectoryScopeIds: Object.fromEntries(scopes.map((one) => [one.list, one.id])),
       }),
       /*
        * The same state under the three names it is read by: `githubData`
-       * keyed by the folder, with `workingDirectoryKeys` saying which folder,
-       * and `github` for a client that has not moved to the per-folder map.
+       * keyed by each folder's key, `workingDirectoryKeys` saying which
+       * folder that key is, and `github` for a client that has not moved to
+       * the per-folder map. A folder whose directory has answered nothing
+       * has no entry: a key published with nothing under it is a different
+       * answer from one never published.
        */
-      ...(facts === undefined
+      ...(published.length === 0
         ? {}
         : {
-          github: facts,
-          githubData: { [folder]: facts },
-          workingDirectoryKeys: { [folder]: folder },
+          ...(github === undefined ? {} : { github }),
+          githubData: Object.fromEntries(published.map((one) => [folderKeyOf(one.uri), one.facts])),
+          workingDirectoryKeys: Object.fromEntries(published.map((one) => [one.uri, folderKeyOf(one.uri)])),
         }),
+      /*
+       * The repositories of each folder, and the folders read and found to be
+       * no repository. Both are written only when there is something to say:
+       * absent, a client reads each folder as its own repository.
+       */
+      ...(repositories === undefined ? {} : { [SESSION_REPOSITORIES_META]: repositories }),
+      ...(nonRepository.length === 0 ? {} : { [NON_REPOSITORY_FOLDERS_META]: nonRepository }),
+      ...(isolatedTrees.length === 0 ? {} : { [SESSION_ISOLATED_CHAT_WORKTREES_META]: isolatedTrees }),
+      // The repositories each changeset of a session of several could not
+      // read, by changeset URI, as the window names them beside the rows that
+      // did load. Empty when every repository answered, or when the owner has
+      // one repository and the changeset itself failed.
+      ...(Object.keys(folderFailures).length === 0 ? {} : { [CHANGESET_FOLDER_FAILURES_META]: folderFailures }),
       // The session's own, beside the directory's: what the agent recorded
       // as worth coming back to, under the key the reference client reads.
       ...(artifacts !== undefined && artifacts.length > 0 ? { [ARTIFACTS_META]: artifacts } : {}),
@@ -532,9 +865,17 @@ export function createFacts(ctx: HostContext): Facts {
 
   /** Every session in a directory, since a fact is the directory's. */
   const inThere = (dir: string): string[] => [...sessions.keys()].filter((uri) => dirOf(uri) === dir);
-  /** `_meta` changed: every session in the directory says so, and its row, as VS Code's producers dispatch `session/metaChanged`. */
-  const metaChanged = (dir: string): void => {
+  /** The base ref of the sessions in a directory, for a facts read to count commits ahead against. */
+  const baseRefFor = (dir: string): string | undefined => {
     for (const uri of inThere(dir)) {
+      const ref = kept.baseRef?.(idOf(uri)) ?? worktreeOf(uri)?.baseRef;
+      if (ref !== undefined) return ref;
+    }
+    return undefined;
+  };
+  /** Each of `uris` says its `_meta`, and its row, as VS Code's producers dispatch `session/metaChanged`. */
+  const sayMeta = (uris: Iterable<string>): void => {
+    for (const uri of uris) {
       const meta = describes(uri)._meta as Bag | undefined;
       dispatch(uri, { type: 'session/metaChanged', ...(meta ? { _meta: meta } : {}) });
       ctx.markSummaryDirty(uri);
@@ -543,6 +884,8 @@ export function createFacts(ctx: HostContext): Facts {
       operationsMoved(uri);
     }
   };
+  /** `_meta` changed for the sessions in a directory. */
+  const metaChanged = (dir: string): void => sayMeta(inThere(dir));
 
   /**
    * The sessions in a directory that a move of its changesets is told to.
@@ -660,7 +1003,39 @@ export function createFacts(ctx: HostContext): Facts {
     }
   };
 
-  /** A source watch per directory, opened when the first changeset there is read. */
+  /**
+   * Whether a client watches a changeset of a session that works in `dir`, in
+   * any position.
+   *
+   * A session's changesets are read in its first folder, so a folder that is
+   * not the first has none of its own: its facts stay current while a client
+   * watches a changeset of a session working there.
+   */
+  const folderWatched = (dir: string): boolean => {
+    const there = havingFolder(dir);
+    if (there.length === 0) return false;
+    for (const connection of connections) {
+      for (const channel of connection.activeSubscriptions) {
+        if (there.some((uri) => changesetOf(channel, uri))) return true;
+      }
+    }
+    return false;
+  };
+  /**
+   * Read one folder's facts again, and tell every session that works in it.
+   *
+   * A folder that is not a session's first has no changesets of its own, so
+   * its events re-read the facts and the pull requests, and not the changes.
+   */
+  const refreshFolderFacts = (dir: string): void => {
+    void (async () => {
+      const facts = await options.directories?.refresh?.(dir) === true;
+      const pullRequests = await refreshPullRequests(dir);
+      if (facts || pullRequests) sayMeta(havingFolder(dir));
+    })().catch(() => {});
+  };
+
+  /** A source watch per directory, opened when the first changeset there is read, and per other folder of its sessions. */
   const dirWatchers = new Map<string, () => void>();
   /** The pull request poll of each watched directory, with whether a tick is reading. */
   const polls = new Map<string, { timer: ReturnType<typeof setInterval>; reading: boolean }>();
@@ -694,18 +1069,21 @@ export function createFacts(ctx: HostContext): Facts {
     if (poll !== undefined) clearInterval(poll.timer);
     polls.delete(dir);
   };
-  const startWatchingDir = (dir: string): void => {
-    pollPullRequests(dir);
+  /**
+   * Open a source watch on `dir` unless one is open, and on each event read
+   * what that folder is: its changesets where a client watches them, and
+   * otherwise its facts while a client watches a session working there.
+   */
+  const startFolderWatch = (dir: string): void => {
     if (dirWatchers.has(dir)) return;
-    const stop = options.changes?.watch?.(dir, () => {
+    const moved = (): void => {
+      if (watchedIn(dir)) void refreshWatched(dir);
+      else if (folderWatched(dir)) refreshFolderFacts(dir);
       // The last session left: nothing here is worth a watcher, so this closes
       // the handle rather than leaving it firing for nobody.
-      if (!watchedIn(dir)) {
-        stopUnwatched(dir);
-        return;
-      }
-      void refreshWatched(dir);
-    });
+      else stopUnwatched(dir);
+    };
+    const stop = options.changes?.watch?.(dir, moved);
     if (stop === undefined) return;
     dirWatchers.set(dir, stop);
     /*
@@ -714,12 +1092,157 @@ export function createFacts(ctx: HostContext): Facts {
      * watch was stopped by then.
      */
     void stop.ready?.then(() => {
-      if (dirWatchers.get(dir) === stop) void refreshWatched(dir);
+      if (dirWatchers.get(dir) === stop) moved();
     }, () => {});
   };
-  /** The watch on a directory, closed once no subscribed changeset is there. */
+  /**
+   * Watch the folder a session's changesets are read in, and every other
+   * folder of that session.
+   *
+   * Each folder has its own git state, so a client that reads one changeset
+   * makes all of its session's folders worth watching.
+   */
+  const startWatchingDir = (dir: string): void => {
+    pollPullRequests(dir);
+    startFolderWatch(dir);
+    for (const uri of inThere(dir)) {
+      for (const one of foldersOf(uri)) startFolderWatch(one.path);
+    }
+  };
+
+  /**
+   * A folder being read while a turn writes there: the sessions whose turn is
+   * running, and the timer or the watch that reads it.
+   *
+   * One of each per folder, so two sessions working in the same place share a
+   * timer or a watch, and neither closes it while the other's turn runs.
+   */
+  interface TurnReading {
+    sessions: Set<string>;
+    timer?: ReturnType<typeof setInterval> | undefined;
+    /** Whether the read a tick started is still running, which skips the next tick. */
+    reading: boolean;
+    stop?: (() => void) | undefined;
+  }
+  const turnReadings = new Map<string, TurnReading>();
+
+  /** Whether the session's own chat has a turn running, which is the turn a person reads. */
+  const turnRuns = (uri: string): boolean => {
+    const chat = sessions.get(uri)?.defaultChat;
+    const state = chat === undefined ? undefined : ctx.stateOf(chat);
+    return state?.activeTurn !== undefined && state.activeTurn !== null;
+  };
+
+  /** Close the timer or the watch a folder holds, and forget the folder. */
+  const closeTurnReading = (dir: string, held: TurnReading): void => {
+    if (held.timer !== undefined) clearInterval(held.timer);
+    held.timer = undefined;
+    held.stop?.();
+    held.stop = undefined;
+    if (turnReadings.get(dir) === held) turnReadings.delete(dir);
+  };
+
+  /** Drop the sessions whose turn no longer runs, and close the folder when none is left. */
+  const pruneTurnReading = (dir: string, held: TurnReading): void => {
+    for (const uri of [...held.sessions]) {
+      if (!sessions.has(uri) || !turnRuns(uri)) held.sessions.delete(uri);
+    }
+    if (held.sessions.size > 0) return;
+    closeTurnReading(dir, held);
+  };
+
+  /** Read the folder on every tick, and skip a tick while the read before it runs. */
+  const pollTurnWrites = (dir: string, held: TurnReading): void => {
+    if (held.stop !== undefined) {
+      held.stop();
+      held.stop = undefined;
+    }
+    if (held.timer !== undefined) return;
+    held.timer = setInterval(() => {
+      pruneTurnReading(dir, held);
+      if (held.timer === undefined) return;
+      // Two reads of one folder at once add nothing, and `git status` is not free.
+      if (held.reading || !watchedIn(dir)) return;
+      held.reading = true;
+      void refreshWatched(dir).finally(() => {
+        held.reading = false;
+        pruneTurnReading(dir, held);
+      });
+    }, TURN_WRITE_POLL_MS);
+    held.timer.unref?.();
+  };
+
+  /** Read the folder when its working tree changes, which a command's write does. */
+  const watchTurnWrites = (dir: string, held: TurnReading): void => {
+    if (held.timer !== undefined) {
+      clearInterval(held.timer);
+      held.timer = undefined;
+      held.reading = false;
+    }
+    if (held.stop !== undefined) return;
+    const stop = options.changes?.watchTree?.(dir, () => {
+      pruneTurnReading(dir, held);
+      if (held.sessions.size === 0) return;
+      void refreshWatched(dir);
+    });
+    if (stop === undefined) {
+      // A failed watch leaves the turn's end to read the folder again, and the
+      // next turn start or end tries the watch once more.
+      log.warn(`watching ${dir} for a turn's writes failed; its changes show when the turn ends`);
+      return;
+    }
+    held.stop = stop;
+  };
+
+  /** Read `dir` while the session's turn runs, under the mode set now. */
+  const startTurnReading = (dir: string, uri: string): void => {
+    let held = turnReadings.get(dir);
+    if (held === undefined) {
+      held = { sessions: new Set(), reading: false };
+      turnReadings.set(dir, held);
+    }
+    held.sessions.add(uri);
+    if (ctx.turnWrites === 'watch') watchTurnWrites(dir, held);
+    else pollTurnWrites(dir, held);
+  };
+
+  /** Drop the session from every folder, and close the folders no other turn reads. */
+  const stopTurnReading = (uri: string): void => {
+    for (const [dir, held] of [...turnReadings]) {
+      held.sessions.delete(uri);
+      if (held.sessions.size === 0) {
+        closeTurnReading(dir, held);
+        continue;
+      }
+      // A watch that failed is tried again as another turn there ends.
+      if (ctx.turnWrites === 'watch' && held.stop === undefined) watchTurnWrites(dir, held);
+    }
+  };
+
+  /*
+   * The session's own turn starts and ends on the event stream, where every
+   * action a person or a backend does passes. A worker's turn is not the
+   * session's and neither is another chat's, so the default chat's active turn
+   * is what both halves read, after its state has taken the action.
+   */
+  ctx.sessionEvents.turns((turn) => {
+    for (const one of foldersOf(turn.session)) startTurnReading(one.path, turn.session);
+  });
+  ctx.sessionEvents.watch((event) => {
+    if (event.kind !== 'turnCompleted' && event.kind !== 'turnCancelled' && event.kind !== 'turnFailed') return;
+    if (turnRuns(event.session)) return;
+    stopTurnReading(event.session);
+  });
+
+  /** The watch on a directory, closed once no client watches a changeset of a session working in it. */
   const stopUnwatched = (dir: string): void => {
-    if (!watchedIn(dir)) stopWatchingDir(dir);
+    for (const at of [dir, ...dirWatchers.keys()]) {
+      if (watchedIn(at) || folderWatched(at)) continue;
+      stopWatchingDir(at);
+    }
+    // A session that went while its turn ran leaves no end event, so its
+    // folders are pruned here, where a session's going already lands.
+    for (const [at, held] of [...turnReadings]) pruneTurnReading(at, held);
   };
   /**
    * Ask GitHub about the branch a directory is on, answering whether what it
@@ -869,8 +1392,23 @@ export function createFacts(ctx: HostContext): Facts {
    */
   const readFacts = async (dir: string): Promise<boolean> => {
     const facts = (async () => {
-      if (await options.directories?.refresh?.(dir) === true) metaChanged(dir);
-      if (await refreshPullRequests(dir)) metaChanged(dir);
+      /*
+       * Every folder each session here works in, not only the one its
+       * changesets are read in: each has its own git state and its own pull
+       * requests, and the map carries all of them.
+       */
+      const dirs = [...new Set([dir, ...inThere(dir).flatMap((uri) => foldersOf(uri).map((one) => one.path))])];
+      let moved = false;
+      for (const at of dirs) {
+        if (await options.directories?.refresh?.(at, baseRefFor(at)) === true) moved = true;
+        if (await refreshPullRequests(at)) moved = true;
+      }
+      // Then the repositories one level inside the folders that are not in
+      // one, whose own facts are read as each is found.
+      for (const uri of inThere(dir)) {
+        if (await discoverRepositories(uri)) moved = true;
+      }
+      if (moved) sayMeta([...new Set(dirs.flatMap((at) => havingFolder(at)))]);
     })().catch(() => {});
 
     /*
@@ -966,6 +1504,7 @@ export function createFacts(ctx: HostContext): Facts {
 
   return {
     describes, setArtifacts, captureBaseline, recordPullRequest, metaChanged, dirOfFile, wroteThrough,
+    changesDirectoriesOf,
     refreshWatched, startWatchingDir, stopUnwatched, refreshPullRequests, readFacts, refreshFacts,
     sessionMetaChanged, wireSessionMeta, wireCanvases,
   };

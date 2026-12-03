@@ -143,11 +143,23 @@ export interface ResourceStore {
   /** One file's bytes, or the range of them that was asked for. */
   read(uri: string, wanted?: string): Promise<Read>;
   /**
+   * One file's bytes, with the final entry opened as itself.
+   *
+   * Asked by a host that bounds a connection to a person's folders: the path
+   * is resolved already, and the read must not be redirected by a link that
+   * replaced the last entry after that resolution. A store without it is read
+   * with `read`, which follows whatever the path names by then.
+   */
+  readNoFollow?(uri: string, wanted?: string): Promise<Read>;
+  /**
    * A byte range of one file, with the file's `size`. A store without it
    * answers a ranged `resourceRead` with the whole file, as AHP 1.1.0 lets a
    * receiver that does not honour ranges.
+   *
+   * `noFollow` is `readNoFollow`'s answer for a range: the final entry is
+   * opened as itself rather than followed.
    */
-  readRange?(uri: string, wanted: string | undefined, range: ReadRange): Promise<Read>;
+  readRange?(uri: string, wanted: string | undefined, range: ReadRange, noFollow?: boolean): Promise<Read>;
   /** What a URI is, without reading it. */
   resolve(uri: string, followSymlinks?: boolean): Promise<Metadata>;
   /** Paths under `base` that start with what is typed. */

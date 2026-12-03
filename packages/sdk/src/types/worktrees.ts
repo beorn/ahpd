@@ -141,8 +141,29 @@ export interface Worktrees {
    */
   defaultBranch?(repository: string): Promise<string | undefined>;
 
-  /** Make one. Answers the path it made, which is where the session runs. */
-  create(worktree: Worktree): Promise<void>;
+  /**
+   * Fetch the branch `base` names from its remote, before a tree is cut from
+   * it, so the tree starts from what the remote holds now.
+   *
+   * `local` for a base that names a local branch, `HEAD`, or no remote branch:
+   * a local branch is cut as it stands. `fetched` when a fetch ran. A
+   * rejection is the fetch's own failure, in git's words. Optional, so a port
+   * that cannot fetch cuts as today.
+   */
+  fetchBranch?(repository: string, base: string): Promise<'fetched' | 'local'>;
+
+  /**
+   * The full ref `base` names, as git reads a short name: `refs/heads/<base>`
+   * where that ref exists, else `refs/remotes/<base>` where that does. A base
+   * that is already a full ref is answered as itself where it resolves. Nothing
+   * for `HEAD`, and for a base that names no existing ref. Optional, as
+   * `fetchBranch` is: a port that cannot answer it leaves no recorded ref, and
+   * the base's short name answers instead.
+   */
+  baseRefOf?(repository: string, base: string): Promise<string | undefined>;
+
+  /** Make one. Answers where the session runs, and whether Git LFS files are pointers. */
+  create(worktree: Worktree): Promise<{ gitLfsPointerFiles?: boolean } | void>;
 
   /**
    * Whether anything in it is uncommitted.

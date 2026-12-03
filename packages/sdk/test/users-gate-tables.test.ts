@@ -6,7 +6,7 @@ import { host, peer } from './users-gate-helpers.js';
 import type { Grant } from '../src/types/users.js';
 
 /** How many methods the host serves. A method added is a number raised here. */
-const SERVED = 70;
+const SERVED = 74;
 
 it('classifies every handler the host serves', () => {
   /*
@@ -138,4 +138,24 @@ it('answers every method and action for a role of whole groups as the verb it re
   expect(holds(guest, need('runAutomation'))).toBe(false);
   expect(holds(guest, GATE.ACTION_NEEDS['chat/turnStarted'] as Grant)).toBe(false);
   expect(holds(guest, need('listAutomationTriggerDefinitions'))).toBe(true);
+});
+
+it('holds session:others only by name, a wildcard or admin, and never by a group', () => {
+  /*
+   * `others` is an operation in neither group: the two groups are what a
+   * member and a guest hold, and neither may reach somebody else's session by
+   * them. Only the operation's own name, `session:*` or `*:*` grants it.
+   */
+  expect(holds(new Set(['*:*']), 'session:others')).toBe(true);
+  expect(holds(new Set(['session:*']), 'session:others')).toBe(true);
+  expect(holds(new Set(['session:others']), 'session:others')).toBe(true);
+  // The two groups, which is what the built-ins `member` and `guest` hold.
+  const member = new Set(['session:read', 'session:write']);
+  const guest = new Set(['session:read']);
+  expect(holds(member, 'session:others')).toBe(false);
+  expect(holds(guest, 'session:others')).toBe(false);
+  // It sits in no group, so `groupOf` answers nothing for it.
+  expect(groupOf('session', 'others')).toBeUndefined();
+  // And it is in the operations once, beside the groups' own words.
+  expect(OPERATIONS['session']?.operations.filter((one) => one === 'others')).toEqual(['others']);
 });

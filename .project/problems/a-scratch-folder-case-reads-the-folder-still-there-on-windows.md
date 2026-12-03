@@ -12,6 +12,7 @@ refs:
 
 `host-files.test.ts` "works one that names none in a scratch folder of its own, removed with it, when the daemon says scratch" failed once on `windows (1/4)` for PR #505: `expected true to be false` at the check that the scratch folder is gone after `disposeSession`.
 The same case passed on the same shard for PRs #506, #509, #511 and #512, which run the same code there.
+It also failed on main on 2026-11-23, in run 45180478336, `windows (1/4)`.
 
 ## Cause
 
@@ -27,5 +28,4 @@ A rerun of the failed job, on Softov's word.
 
 ## Fix
 
-- Wait in the case for the folder to go, for a bounded time, if the removal is meant to finish after the answer.
-- Or make `disposeSession` answer only after the folder is gone, if a client may rely on that.
+Planned as [host/20261201-2240-a-scratch-folder-goes-on-windows](../plans/host/20261201-2240-a-scratch-folder-goes-on-windows/plan.md): the removal tries again on Windows. This file goes after 14 days with no failure once the plan is merged, on Softov's word of 2026-12-01.

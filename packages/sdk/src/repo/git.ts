@@ -1,7 +1,8 @@
 /** What git can say about a directory the host serves. */
 
 import { existsSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { readdir } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ProjectInfo } from '@microsoft/agent-host-protocol';
 import { uriOf } from '../resources/fileuri.js';
@@ -115,7 +116,7 @@ export function gitBranches(): DirectoryFacts {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostGitService.ts#L225-L270
    */
   const refreshProject = async (dir: string): Promise<boolean> => (read.has(dir) ? false : readProject(dir));
-  const refresh = async (dir: string): Promise<boolean> => {
+  const refresh = async (dir: string, baseRef?: string): Promise<boolean> => {
     const placed = await readProject(dir);
     const said = await git(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const branchName = said === undefined || said === '' || said === 'HEAD' ? undefined : said;
@@ -151,8 +152,18 @@ export function gitBranches(): DirectoryFacts {
     const lines = (status ?? '').split('\n');
     const head = lines[0] ?? '';
     const upstream = /^## [^.]*\.\.\.(\S+)/.exec(head)?.[1];
-    const ahead = Number(/\[.*?ahead (\d+)/.exec(head)?.[1] ?? 0);
     const behind = Number(/\[.*?behind (\d+)/.exec(head)?.[1] ?? 0);
+    /*
+     * Ahead is read against the upstream by default. A base ref given is what a
+     * session's Branch Changes compares against, so commits ahead are counted
+     * against it instead: a worktree branch tracks nothing, and its own work is
+     * what the base lacks, not what the upstream does.
+     */
+    let ahead = Number(/\[.*?ahead (\d+)/.exec(head)?.[1] ?? 0);
+    if (baseRef !== undefined) {
+      const counted = await git(dir, ['rev-list', '--count', `${baseRef}..HEAD`]);
+      if (counted !== undefined) ahead = Number(counted) || 0;
+    }
     const owner = github(origin);
     const now: Record<string, unknown> = {
       branchName,
@@ -161,12 +172,14 @@ export function gitBranches(): DirectoryFacts {
        *
        * A branch with no upstream is not zero ahead and zero behind, it is
        * neither - and a client draws these as arrows beside the branch, so a
-       * pair of zeroes is two arrows saying nothing. The reference host omits
-       * them the same way.
+       * pair of zeroes is two arrows saying nothing. A base ref given is a
+       * drift from the base, so ahead is said even where no upstream is.
        */
-      ...(upstream === undefined ? {} : {
-        upstreamBranchName: upstream,
-        incomingChanges: behind,
+      ...(upstream === undefined && baseRef === undefined ? {} : {
+        ...(upstream === undefined ? {} : {
+          upstreamBranchName: upstream,
+          incomingChanges: behind,
+        }),
         outgoingChanges: ahead,
       }),
       uncommittedChanges: lines.slice(1).filter((one) => one.trim() !== '').length,
@@ -207,5 +220,41 @@ export function gitBranches(): DirectoryFacts {
     },
     refreshProject,
     refresh,
+    /*
+     * One level deep, as VS Code's host finds the repositories of a folder
+     * that is not in one: each immediate subfolder with a `.git` entry is a
+     * repository root, and a folder already in a repository has none.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L876-L890
+     */
+    nestedRepositories: async (dir, limit) => {
+      if (limit <= 0 || !existsSync(dir)) return [];
+      // Also where the repository's root is above this folder: the folder is
+      // in a repository, and its own state is the folder's.
+      if (await git(dir, ['rev-parse', '--show-toplevel']) !== undefined) return [];
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      }
+      catch {
+        return [];
+      }
+      const found: string[] = [];
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (found.length >= limit) break;
+        // A clone keeps `.git` as a directory and a worktree as a file.
+        if (entry.isDirectory() && existsSync(join(dir, entry.name, '.git'))) found.push(join(dir, entry.name));
+      }
+      return found;
+    },
+    /*
+     * The root git places the folder in: the folder itself where it is the
+     * root, and the folder above it where the folder is inside a repository.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133
+     */
+    repositoryRoot: async (dir) => {
+      if (!existsSync(dir)) return undefined;
+      const root = await git(dir, ['rev-parse', '--show-toplevel']);
+      return root === undefined || root === '' ? undefined : resolve(root);
+    },
   };
 }

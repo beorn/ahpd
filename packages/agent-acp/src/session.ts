@@ -224,6 +224,7 @@ export function acpSession(
     acpSessionId: undefined,
     openedMeta: undefined,
     hostTools: undefined,
+    droppedUpdates: 0,
     closes: false,
     loads: false,
     resumes: false,
@@ -349,6 +350,18 @@ export function acpSession(
       const needed = [...ctx.permissions.values(), ...ctx.elicitations.values()]
         .flatMap((one) => (one.entry === undefined ? [] : [one.entry]))
         .concat(ctx.calls.entries());
+      /*
+       * What the conversation was given: the `_meta` of the ACP answer that
+       * opened it, then what this bridge knows itself. A key of its own wins
+       * over the same key from the server, because the server cannot know
+       * what the host offered or which updates the bridge dropped.
+       */
+      const meta: Record<string, unknown> = {
+        ...(ctx.openedMeta === undefined ? {} : structuredClone(ctx.openedMeta)),
+        ...(ctx.hostTools === undefined ? {} : { 'ahpd.hostTools': { ...ctx.hostTools }, 'ahpd/hostTools': { ...ctx.hostTools } }),
+        ...(ctx.droppedUpdates > 0 ? { 'ahpd.droppedUpdates': ctx.droppedUpdates } : {}),
+        'ahpd/unshownUpdateCount': ctx.outsideTurn,
+      };
       return {
         // No `resource`: it is declared on `SessionSummary` and not on
         // `SessionState`, and a client subscribed to this channel named it.
@@ -366,14 +379,7 @@ export function acpSession(
         // where each one sits. The schema carries the server's modes once they
         // are known, so `permissionMode` has an enum exactly when it can have one.
         config: { schema: ctx.schemaOf(), values: { ...values } },
-        // The server's own word on opening the conversation, untouched (#37272),
-        // beside the host's own answer on whether the session was offered its tools.
-        _meta: {
-          ...(ctx.openedMeta === undefined ? {} : structuredClone(ctx.openedMeta)),
-          ...(ctx.hostTools === undefined ? {} : { 'ahpd/hostTools': { ...ctx.hostTools } }),
-          /** Updates this bridge could not show. Resets when the bridge process restarts. */
-          'ahpd/unshownUpdateCount': ctx.outsideTurn,
-        },
+        _meta: meta,
       };
     },
 

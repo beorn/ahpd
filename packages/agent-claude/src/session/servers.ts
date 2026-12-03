@@ -12,7 +12,7 @@ import { configDirOf, diskBoundsOf, diskOf, managedDirOf } from './disk.js';
 import { createClaudeCustomizationWatcher } from './watch.js';
 import { createMcpSkills } from './mcpskills.js';
 import type { McpSkills } from './mcpskills.js';
-import { sdkVersion } from '@ahpd/sdk';
+import { sdkVersion, withMcpServerLogs } from '@ahpd/sdk';
 import type { Published } from './customizations.js';
 import type { Disk, DiskKind } from './disk.js';
 
@@ -175,6 +175,44 @@ export function createServers(ctx: SessionContext): Servers {
   let lastPlugins: Bag[] = [];
 
   /**
+   * What the CLI last said of each server's status and error, by name.
+   *
+   * A status is read at the handshake and again where a server moves, so a
+   * read that changed nothing would be written again on every one. Kept here
+   * so a server's log holds what moved and not the reading.
+   */
+  const lastSaid = new Map<string, { status: string; error?: string }>();
+
+  /**
+   * Write what moved in the CLI's server statuses to each server's log.
+   *
+   * The CLI reports a server's status and its error, and nothing of its
+   * traffic, so this is all there is to write. The first record says so, once
+   * per server, so a client that opens the channel knows what it will not
+   * find in it.
+   */
+  const logStatuses = (servers: unknown[]): void => {
+    const write = ctx.options.mcpServerLog;
+    if (write === undefined) return;
+    for (const raw of servers) {
+      const server = bag(raw);
+      const name = str(server.name);
+      if (name === undefined) continue;
+      const status = str(server.status) ?? 'unknown';
+      const error = str(server.error);
+      const before = lastSaid.get(name);
+      lastSaid.set(name, { status, ...(error === undefined ? {} : { error }) });
+      if (before === undefined) {
+        write(name, { level: 'info', message: 'traffic is not logged for this server yet: the Claude CLI runs it' });
+        continue;
+      }
+      if (before.status === status && before.error === error) continue;
+      if (error === undefined) write(name, { level: 'info', message: `status ${status}` });
+      else write(name, { level: 'error', message: `status ${status}: ${error}` });
+    }
+  };
+
+  /**
    * The disk as it is now, read again each time so a file written since is the
    * file listed. A session in a machine reads nothing here: its CLI reads its
    * own volume.
@@ -185,6 +223,14 @@ export function createServers(ctx: SessionContext): Servers {
     ...(ctx.options.cwd !== undefined ? { cwd: ctx.options.cwd } : {}),
     ...diskBoundsOf(ctx.values),
   }, ctx.options.parseYaml));
+
+  /** Each MCP server's customization with the channel its log is written to. */
+  const withLogs = (entries: Bag[]): Bag[] => entries.map((entry) => {
+    const name = str(entry.name);
+    return str(entry.type) === 'mcpServer' && name !== undefined
+      ? withMcpServerLogs(entry, ctx.options.uri, name)
+      : entry;
+  });
 
   /**
    * Lay the session's customizations out from a plugin list, and say them.
@@ -206,10 +252,10 @@ export function createServers(ctx: SessionContext): Servers {
     const was = JSON.stringify(ctx.customizations);
     // A served skill is listed under its server, and not again as the CLI's own.
     const own = (given: unknown[]): unknown[] => given.filter((raw) => !skills.mine(str(bag(raw).name) ?? ''));
-    ctx.customizations = customizationsOf(
+    ctx.customizations = withLogs(customizationsOf(
       { ...reported.init, ...(Array.isArray(reported.init.commands) ? { commands: own(reported.init.commands) } : {}) },
       withDeclared(reported.mcp), own(reported.skills), wanted, plugins, handed, off, diskNow(), stopRequested, lapsed,
-    );
+    ));
     skills.lay(ctx.customizations);
     if (JSON.stringify(ctx.customizations) !== was) {
       ctx.emit('session', { type: 'session/customizationsChanged', customizations: ctx.customizations });
@@ -221,7 +267,7 @@ export function createServers(ctx: SessionContext): Servers {
     session: ctx.options.uri,
     cwd: ctx.options.cwd,
     here: ctx.options.spawn === undefined,
-    env: () => ctx.cliEnv ?? process.env,
+    env: () => ctx.cliEnv ?? {},
     version: sdkVersion(),
     warn: (said) => { ctx.options.log?.(said, 'warn'); },
   });
@@ -291,6 +337,7 @@ export function createServers(ctx: SessionContext): Servers {
     // A CLI that does not answer, or was put away meanwhile, says nothing of its servers.
     if (found === undefined || ctx.disposed || ctx.query !== to) return;
     reported.mcp = found;
+    logStatuses(found);
     await discover(found);
     const disk = diskNow();
     const visible = withDeclared(found);
@@ -299,7 +346,7 @@ export function createServers(ctx: SessionContext): Servers {
       const name = str(server.name);
       if (!name) continue;
       const held = ctx.customizations.find((entry) => str(entry.type) === 'mcpServer' && str(entry.name) === name);
-      const fresh = bag(customizationsOf({}, [server], [], wanted, [], undefined, [], disk, stopRequested, lapsed)
+      const fresh = bag(withLogs(customizationsOf({}, [server], [], wanted, [], undefined, [], disk, stopRequested, lapsed))
         .find((entry) => str(entry.type) === 'mcpServer'));
       if (!held) {
         ctx.customizations.push(fresh);
@@ -586,7 +633,7 @@ export function createServers(ctx: SessionContext): Servers {
     );
     const own = (ctx.options.seedCustomizations ?? []).filter((one) => str(one.type) !== 'mcpServer');
     const held = new Set(own.map((one) => str(one.id)));
-    return [...own, ...scanned.filter((one) => !held.has(str(one.id)))].map((one) => {
+    return withLogs([...own, ...scanned.filter((one) => !held.has(str(one.id)))]).map((one) => {
       const plugin = str(one.type) === 'plugin' ? switched.get(str(one.id) ?? '') : undefined;
       const server = str(one.type) === 'mcpServer' ? desired.get(str(one.name) ?? '') : undefined;
       if (plugin !== undefined) {
@@ -675,6 +722,7 @@ export function createServers(ctx: SessionContext): Servers {
     }
     reported.init = init;
     reported.mcp = mcp;
+    logStatuses(mcp);
     reported.skills = skills;
     await discover(mcp);
     laid(plugins);
@@ -889,6 +937,9 @@ export function createServers(ctx: SessionContext): Servers {
      * published, drawn `authRequired` with reason `expired` until a token
      * arrives. Only a server of that resource that a token signed in, or one
      * already waiting for it again, takes the expiry.
+     *
+     * Before the CLI starts, publish the provisional customizations. The
+     * first CLI starts with the updated server set.
      */
     expired: async (resource, server) => {
       const named = serverNamed(server);

@@ -836,6 +836,39 @@ it('reads a paused run back interrupted and resumable, rejoining nothing as it o
   after.session.close();
 });
 
+it('reads a run left running back interrupted and not resumable', async () => {
+  const at = '2026-01-01T00:00:00.000Z';
+  const store = createMemoryStore();
+  await store.sessions.create({ sessionId: 'one', agentId: 'cofold' });
+  await store.runs.create({
+    runId: 'r1',
+    sessionId: 'one',
+    agentId: 'cofold',
+    status: 'running',
+    createdAt: at,
+    updatedAt: at,
+    usage: { inputTokens: 1, outputTokens: 0 },
+    steps: 0,
+    denials: [],
+    inputMessageId: 'u1',
+  });
+  await store.sessions.claimWriter({ sessionId: 'one', runId: 'r1' });
+  await store.sessions.appendMessages({
+    sessionId: 'one',
+    runId: 'r1',
+    messages: [{ id: 'u1', role: 'user', source: 'input', createdAt: at, parts: [{ type: 'text', text: 'hi' }] }],
+  });
+
+  // A run no process runs any more reads back as a turn cut off: an error, and
+  // no resume, because no question is what a resume would continue.
+  const turns = await turnsOf(store, 'one');
+  expect(turns).toHaveLength(1);
+  expect(turns[0]?.state).toBe('error');
+  const last = ((turns[0]?.responseParts ?? []) as Bag[]).at(-1);
+  expect(last).toMatchObject({ kind: 'error', error: { errorType: 'executionInterrupted' } });
+  expect(last).not.toHaveProperty('resumable');
+});
+
 it('continues a paused run when a client resumes its turn, writing the input once', async () => {
   const { root, sweep } = place();
   const ran: string[] = [];

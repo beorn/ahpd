@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from 'node:path';
+import { basename, isAbsolute, resolve } from 'node:path';
 import {
   CREATE_SESSION_MODEL_OPTIONS_DESCRIPTION, createdModelOptionsOf, createSessionModelOptionsProperties,
   describeCreateSessionModelOptions, sessionModelOptionsOf,
@@ -8,7 +8,10 @@ import { Status, idOf } from '../sessions/catalog.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { flag, optional, required, when } from '../utils/toolinput.js';
 import { chatIdFor } from '../host/channels.js';
+import { readChatWorkspaceValue, requireNonScratchChatFolder } from '../host/chatworkspace.js';
+import type { ChatWorkspace } from '../host/chatworkspace.js';
 import type { HostTool, SendMessageRequest, SessionlessToolCall, ToolCall } from '../types/host.js';
+import type { ToolDisplay } from '../types/agent.js';
 import type { ToolDefinition } from '@microsoft/agent-host-protocol';
 import type { Summary } from '../types/catalog.js';
 import type { Bag } from '../types/common.js';
@@ -37,6 +40,13 @@ const LINK = 'agent-host-session';
 /** The clickable spelling of a session, or of one chat in it. */
 export const openLink = (session: string, provider: string, chatId?: string): string =>
   `${LINK}://${provider}/${idOf(session)}${chatId !== undefined ? `?chat=${encodeURIComponent(chatId)}` : ''}`;
+
+/**
+ * What a made call says the person allowed, when they allowed it more room
+ * than the limit held: the host's own sentence, on its own line.
+ */
+const allowedMore = (made: { userAllowedMore?: string }): string =>
+  (made.userAllowedMore === undefined ? '' : `\n${made.userAllowedMore}`);
 
 /**
  * The session a tool named, by its URI or by an `agent-host-session://` link.
@@ -552,6 +562,33 @@ const workspaceMeant = (asked: string, rows: Summary[], tool: string): string =>
   return parsed;
 };
 
+/**
+ * The folder `create_session` gives a chat of the current session, as a chat
+ * workspace.
+ *
+ * A plain absolute `file:` URI with no query and no fragment: that is the shape
+ * a window writes into the chat workspace meta, and anything else - a path, a
+ * relative one, a URI carrying a query - is refused rather than guessed at. A
+ * scratch folder belongs to one chat, so it is refused here as `createChat`
+ * refuses it.
+ */
+const chatWorkspaceMeant = (asked: string, tool: string): ChatWorkspace => {
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(asked);
+  }
+  catch {
+    parsed = undefined;
+  }
+  const read = parsed === undefined || parsed.protocol !== 'file:' || parsed.search !== '' || parsed.hash !== ''
+    ? 'invalid' as const
+    : readChatWorkspaceValue({ kind: 'folder', folder: asked, isolation: 'folder' });
+  if (read === 'invalid' || read.kind !== 'folder')
+    throw new Error(`Invalid ${tool} input: workspace for relationship "currentSession" must be an absolute file URI with no query or fragment.`);
+  requireNonScratchChatFolder(read.folder);
+  return read;
+};
+
 const LIST_STATUS = ['idle', 'inProgress', 'inputNeeded', 'error', 'archived'];
 
 /**
@@ -631,8 +668,8 @@ const CREATE_SESSION: ToolDefinition = {
     properties: {
       relationship: { type: 'string', enum: ['currentSession', 'independent'], description: 'Whether this work belongs to the current session or is independently managed. Use `currentSession` for tasks from the current plan or deliverable, including parallel or delegated tasks, unless the user explicitly requests a worktree. Use `independent` for a separate deliverable that needs its own workspace, provider, or top-level lifecycle, or for an explicitly requested worktree.' },
       prompt: { type: 'string', description: 'Initial prompt to send to the new session.' },
-      workspace: { type: 'string', description: 'For `independent` work: unique project name, project/workspace URI, absolute folder path, or working directory from an existing session. Required for `independent` and invalid for `currentSession`.' },
-      worktree: { type: 'boolean', description: 'Override isolation for the new independent session. Set true only when the user explicitly asks to create a worktree, or false only when the user explicitly asks to work without one. Omit to preserve the existing isolation behavior: inherit the creating session\'s isolation for the same project, otherwise use worktree isolation. Only valid with relationship `independent`; omit for `currentSession`.' },
+      workspace: { type: 'string', description: 'For `independent` work: unique project name, project/workspace URI, absolute folder path, or working directory from an existing session, required. For `currentSession`, where the agent keeps a folder per chat: the absolute `file:` URI of a folder the new chat works in, with no query or fragment. The folder joins the session and only the new chat works in it. Invalid for `currentSession` on an agent with one folder.' },
+      worktree: { type: 'boolean', description: 'Override isolation for the new independent session. Set true only when the user explicitly asks to create a worktree, or false only when the user explicitly asks to work without one. Omit to preserve the existing isolation behavior: inherit the creating session\'s isolation for the same project, otherwise use worktree isolation. Only valid with relationship `independent`; chats in the current session share its workspace.' },
       title: { type: 'string', maxLength: 200, description: 'Short title for the new chat or independent session.' },
       model: { type: 'string', description: 'Optional model ID or display name. Defaults to the current chat\'s model. For `currentSession`, the model must belong to the current session\'s provider; for `independent`, the model selects the new session\'s provider.' },
       agent: { type: 'string', description: 'Optional provider id of the agent to run, such as one `list_sessions` shows. Defaults to the model\'s provider, then the current chat\'s.' },
@@ -680,7 +717,66 @@ const moveRefused = (error: unknown, wholeSession: boolean): unknown => {
   return sentence === undefined ? error : new Error(`Cannot move: ${sentence}`);
 };
 
-/** VS Code's session tools, in its order. */
+/**
+ * The absolute paths of a well-formed `folders` argument with no other
+ * property, or `undefined`.
+ *
+ * A list that is empty, not all absolute paths, or beside another property is
+ * malformed, as VS Code's host reads it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts#L104-L115
+ */
+const readFoldersArgument = (input: unknown): string[] | undefined => {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const { folders, ...rest } = input as { folders?: unknown };
+  if (Object.keys(rest).length > 0 || !Array.isArray(folders) || folders.length === 0
+    || !folders.every((folder) => typeof folder === 'string' && isAbsolute(folder))) return undefined;
+  return folders as string[];
+};
+
+/** Whether two paths name one folder on this file system. */
+const sameFolder = (one: string, other: string): boolean =>
+  process.platform === 'win32' || process.platform === 'darwin' ? one.toLowerCase() === other.toLowerCase() : one === other;
+
+/**
+ * VS Code's display for `isolate_session`, with the full paths its question
+ * names, and the raw input hidden.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts#L117-L142
+ */
+const isolateDisplay = (input: unknown): ToolDisplay => {
+  const folders = readFoldersArgument(input);
+  const names = folders?.map((folder) => basename(folder));
+  return {
+    displayName: 'Move to a New Worktree',
+    invocationMessage: names?.length === 1
+      ? `Requesting a worktree for ${names[0]}`
+      : names !== undefined
+        ? `Requesting worktrees for ${names.length} folders`
+        : 'Requesting a new worktree',
+    pastTenseMessage: names?.length === 1
+      ? `Requested a worktree for ${names[0]}`
+      : names !== undefined
+        ? `Requested worktrees for ${names.length} folders`
+        : 'Requested a new worktree',
+    confirmationTitle: folders !== undefined && folders.length > 1
+      ? 'Move Folders to New Worktrees?'
+      : 'Move to a New Worktree?',
+    // Full paths, as the raw input is not shown: folders of several repositories can share a name
+    confirmationMessage: folders?.length === 1
+      ? `Move ${folders[0]} to a new worktree for this chat? Your checkout and other chats are left unchanged. Uncommitted edits are not copied, except configured worktree include-files. Skip to keep working where you are.`
+      : folders !== undefined
+        ? `Move ${folders.length} folders to new worktrees for this chat: ${folders.join(', ')}? Your checkouts and other chats are left unchanged. Uncommitted edits are not copied, except configured worktree include-files. Skip to keep working where you are.`
+        : 'Move this chat\'s folders to new worktrees? Your checkouts and other chats are left unchanged. Uncommitted edits are not copied, except configured worktree include-files. Skip to keep working where you are.',
+    hideConfirmationInput: true,
+  };
+};
+
+/**
+ * VS Code's session tools, in its order.
+ *
+ * Each is deferred, as VS Code's are: a backend with tool search loads it on
+ * demand rather than carrying the whole list on every turn.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L293-L371
+ */
 export const sessionTools = (): HostTool[] => [
   {
     definition: {
@@ -718,9 +814,18 @@ export const sessionTools = (): HostTool[] => [
      */
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'list_sessions';
-      const found = filterSessions(await at.sessions(), input, tool);
+      /*
+       * Cut to what the caller may open before any input filter: a person is
+       * listed what they own plus whatever `session:others` opens, and a call
+       * nobody is behind - which holds the read half - is listed every row it
+       * may read, as it is. The catalogue `at.sessions()` is the whole of what
+       * they may read; the owner cut is the listing's own.
+       */
+      const rows = await at.sessions();
+      const found = filterSessions(rows.filter((row) => at.mayOpen(row.resource)), input, tool);
       const asked = input.limit;
       if (asked !== undefined && (typeof asked !== 'number' || !Number.isFinite(asked) || asked < 1))
         throw new Error(`Invalid ${tool} input: limit must be a positive number.`);
@@ -750,6 +855,7 @@ export const sessionTools = (): HostTool[] => [
      */
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: (_input, at) => {
       const models = at.models();
       return JSON.stringify({
@@ -781,6 +887,7 @@ export const sessionTools = (): HostTool[] => [
     }),
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: (input, at) => {
       const tool = 'list_models';
       const asked = optional(input.agent, 'agent', tool);
@@ -815,6 +922,7 @@ export const sessionTools = (): HostTool[] => [
       inputSchema: { type: 'object', properties: {} },
       annotations: { title: 'Get Current Session', readOnlyHint: true, openWorldHint: false },
     },
+    deferLoading: true,
     run: async (_input, at) => {
       allowed(at, 'session:read');
       const row = await self(at);
@@ -848,6 +956,7 @@ export const sessionTools = (): HostTool[] => [
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L300-L307
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L2255-L2258
      */
+    paths: ['workspaceFolder'],
     deferLoading: true,
     forSession: ({ startedWorkspaceless }) => (startedWorkspaceless === true ? { deferLoading: false } : undefined),
     run: (input, at) => {
@@ -876,8 +985,19 @@ export const sessionTools = (): HostTool[] => [
     definition: {
       name: 'isolate_session',
       title: 'Change Workspace to a New Worktree',
-      description: 'Move only the current chat to a new Git worktree when the user wants to continue this task without changing its current checkout. This preserves the chat and its history; it does not create a separate task or move other chats, even those sharing the same folder. The session workspace will include the new worktree. The original folder is unchanged, and uncommitted edits are not copied except configured worktree include-files. Requires a chat working in one local Git folder. Follow the tool confirmation flow. Make this the final tool call and end the turn after it succeeds; the host then moves this chat and continues its task automatically. Do not poll or repeat the request.',
-      inputSchema: { type: 'object', properties: {} },
+      description: 'Move folders of the current chat into new Git worktrees of their own, so that its changes do not touch the user\'s checkouts. Pass only the folders you are about to change that the working directories list as shared Git checkouts, before any tool that creates, edits or deletes files or runs commands that change files there, or the chat\'s folder when the user asks to continue this task in a new worktree. Moving the chat\'s main folder moves the chat to a new worktree; its other folders stay unless you pass them too. Not needed for reading, or for folders that are already in a worktree or not in a Git repository. Only this chat changes: other chats and the original checkouts are left unchanged, and uncommitted edits are not copied except configured worktree include-files. Folders in the same checkout share one worktree. Follow the tool confirmation flow; if the user skips it, nothing moves and you continue where you are. Make this the final tool call and end the turn after it succeeds; the host then moves the folders and continues the task automatically, telling you the new paths. Do not poll or repeat the request.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          folders: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            description: 'Absolute paths of this chat\'s folders to move into worktrees of their own: only the shared Git checkouts you are about to change, as listed in the working directories.',
+          },
+        },
+        required: ['folders'],
+      },
       annotations: { title: 'Change Workspace to a New Worktree', readOnlyHint: false, destructiveHint: true },
     },
     /*
@@ -885,36 +1005,63 @@ export const sessionTools = (): HostTool[] => [
      * worker chat a call spawned has no folder of its own to move. Offered
      * only where the agent keeps a folder per chat, since a session with one
      * folder moves as a whole, which is `set_workspace`'s.
-     * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts#L19-L28
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts#L38-L65
      */
     deferLoading: true,
     topLevelChatOnly: true,
     isEnabledForSession: ({ multipleDirectories }) => multipleDirectories === true,
+    display: (input) => isolateDisplay(input),
     run: async (input, at) => {
       const tool = 'isolate_session';
       allowed(at, 'session:write');
       // The checks are VS Code's, in its order: a turn first, then the arguments.
       if (at.turn() === undefined)
-        throw new Error('Changing a chat\'s workspace with this tool requires an active turn.');
-      const args: unknown = input;
-      if (typeof args !== 'object' || args === null || Array.isArray(args) || Object.keys(args).length > 0)
-        throw new Error('isolate_session takes no arguments.');
+        throw new Error('Moving folders to worktrees with this tool requires an active turn.');
+      const asked = readFoldersArgument(input);
+      const isolatable = await at.isolatableFolders();
       /*
-       * The folder is the chat's own, which a chat this host does not hold -
-       * a worker chat a call spawned - has none of.
+       * Each requested folder as the chat lists it, so that a path differing
+       * only in case where the file system ignores it is that folder. A
+       * folder named twice, also by paths that differ only in case, is a
+       * malformed call.
        */
-      const folders = at.workingDirectories();
-      const folder = folders.length === 1 ? localPath(folders[0] ?? '') : '';
-      if (folder === '')
-        throw new Error(`Invalid ${tool}: it needs a chat working in one local Git folder.`);
-      if (await at.isolation(folder) !== 'worktree')
-        throw new Error(`Invalid ${tool}: this host cannot cut a Git worktree from ${uriOf(folder)}.`);
-      at.setWorkspace(folder, true);
-      return 'Moving this chat to a new worktree is scheduled. End this turn now without calling more tools or replying. The host will move only this chat to a new worktree, update the session workspace, and continue the original task automatically. Other chats remain unchanged.';
+      const folders = asked?.map((path) => isolatable.folders.find((candidate) => sameFolder(candidate, path)));
+      if (!folders?.length || folders.some((folder) => folder === undefined) || new Set(folders).size !== folders.length) {
+        const invalid = asked?.filter((_path, index) => folders?.[index] === undefined) ?? [];
+        throw new Error([
+          `${tool} takes 'folders': the absolute paths, each once, of folders of this chat that are local Git checkouts not in a worktree yet, and no other arguments.`,
+          ...(invalid.length > 0 ? [`Not a folder you can pass: ${invalid.map((path) => JSON.stringify(path)).join(', ')}.`] : []),
+          isolatable.folders.length > 0
+            ? `Folders you can pass: ${isolatable.folders.map((folder) => JSON.stringify(folder)).join(', ')}.`
+            : 'This chat has no folder to move into a worktree.',
+        ].join(' '));
+      }
+      const resolved = folders as string[];
+      const primary = isolatable.primary;
+      if (primary !== undefined && resolved.includes(primary)) {
+        const others = resolved.filter((folder) => folder !== primary);
+        at.setWorkspace(primary, true, others);
+        return others.length > 0
+          ? `Moving this chat to a new worktree of ${JSON.stringify(primary)}, and ${others.map((folder) => JSON.stringify(folder)).join(', ')} into worktrees of their own, is scheduled. End this turn now without calling more tools or replying. The host will move only this chat and those folders, update the session workspace, and continue the original task automatically, telling you each new path. Other chats remain unchanged.`
+          : 'Moving this chat to a new worktree is scheduled. End this turn now without calling more tools or replying. The host will move only this chat to a new worktree, update the session workspace, and continue the original task automatically. Other chats remain unchanged.';
+      }
+      /*
+       * The chat's own folder was not passed, so the chat stays where it is
+       * and only the folders take worktrees. The move is kept with the chat's
+       * first folder, which is the one it does not move from: spelt as the
+       * folder list spells it, as the move above names it, where the list has
+       * it.
+       */
+      const chatFolder = at.workingDirectories()[0];
+      at.setWorkspace(primary ?? (chatFolder === undefined ? '' : localPath(chatFolder)), false, resolved);
+      return `Moving ${resolved.map((folder) => JSON.stringify(folder)).join(', ')} into worktrees of their own is scheduled. End this turn now without calling more tools or replying. The host will move the folders, update the session workspace, and continue the original task automatically, telling you each folder's new path; from then on, make every change to those folders there only.`;
     },
   },
   {
     definition: CREATE_SESSION,
+    paths: ['workspace'],
+    // A project name is a workspace too: it is resolved below, and its folder is held there.
+    namesFolders: ['workspace'],
     /*
      * The `agent` input is one caller's list, so the definition is shaped for
      * the caller each time it is offered: an agent held by somebody else is
@@ -959,6 +1106,7 @@ export const sessionTools = (): HostTool[] => [
      * names no workspace is refused rather than guessed at (#39713).
      */
     resourceInputs: ['workspace'],
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'create_session';
       allowed(at, 'session:write');
@@ -982,8 +1130,12 @@ export const sessionTools = (): HostTool[] => [
       if (relationship === 'currentSession') {
         if (calling === undefined)
           throw new Error('currentSession needs a calling session; use independent');
-        if (input.workspace !== undefined || input.worktree !== undefined)
-          throw new Error(`Invalid ${tool} input: workspace and worktree are only valid with relationship "independent".`);
+        const askedWorkspace = optional(input.workspace, 'workspace', tool);
+        if (askedWorkspace !== undefined && !at.multipleDirectories())
+          throw new Error(`Invalid ${tool} input: workspace is only valid when relationship is "independent".`);
+        if (input.worktree !== undefined)
+          throw new Error(`Invalid ${tool} input: worktree is only valid when relationship is "independent"; chats in the current session share its workspace.`);
+        const workspace = askedWorkspace === undefined ? undefined : chatWorkspaceMeant(askedWorkspace, tool);
         const model = modelMeant(at, optional(input.model, 'model', tool), tool, agent ?? mine?.provider);
         const made = await at.createChat(calling, {
           title,
@@ -992,11 +1144,14 @@ export const sessionTools = (): HostTool[] => [
           ...(config !== undefined ? { config } : {}),
           ...(model ? { model: model.id } : {}),
           ...(modelOptions !== undefined ? { modelOptions } : {}),
+          ...(workspace === undefined ? {} : { workspace }),
           from: delegated(at),
         });
-        return `Chat created in the current session (${openLink(calling, agent ?? mine?.provider ?? 'claude', idOf(made.chat))}).`;
+        return `Chat created in the current session (${openLink(calling, agent ?? mine?.provider ?? 'claude', idOf(made.chat))}).${allowedMore(made)}`;
       }
       const workspace = workspaceMeant(required(input.workspace, 'workspace', tool), rows, tool);
+      // The folder a project name resolved to, held to the caller's folders as a path given outright is.
+      await at.reach?.(workspace);
       const worktree = flag(input.worktree, 'worktree', tool);
       const model = modelMeant(at, optional(input.model, 'model', tool), tool, agent);
       /*
@@ -1027,7 +1182,7 @@ export const sessionTools = (): HostTool[] => [
         prompt,
         from: delegated(at),
       });
-      return `New session created (${openLink(made.session, agent ?? model?.provider ?? mine?.provider ?? 'claude')}).`;
+      return `New session created (${openLink(made.session, agent ?? model?.provider ?? mine?.provider ?? 'claude')}).${allowedMore(made)}`;
     },
   },
   {
@@ -1049,6 +1204,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'create_chat';
       allowed(at, 'session:write');
@@ -1064,7 +1220,7 @@ export const sessionTools = (): HostTool[] => [
         prompt: required(input.prompt, 'prompt', tool),
         from: delegated(at),
       });
-      return `Chat created (${openLink(session, provider, idOf(made.chat))}).`;
+      return `Chat created (${openLink(session, provider, idOf(made.chat))}).${allowedMore(made)}`;
     },
   },
   {
@@ -1223,6 +1379,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'send_message';
       allowed(at, 'session:write');
@@ -1278,6 +1435,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'get_session_context';
       allowed(at, 'session:read');
@@ -1347,6 +1505,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'delete_session';
       allowed(at, 'session:write');

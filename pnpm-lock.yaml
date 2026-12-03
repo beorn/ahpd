@@ -172,8 +172,8 @@ importers:
         specifier: ^0.2.2
         version: 0.2.2(@cofold/agents@0.4.1)
       '@cofold/tools':
-        specifier: ^0.4.2
-        version: 0.4.2(@cofold/agents@0.4.1)
+        specifier: ^0.5.0
+        version: 0.5.0(@cofold/agents@0.4.1)
     devDependencies:
       '@ahpd/sdk':
         specifier: workspace:*
@@ -181,6 +181,9 @@ importers:
 
   packages/agent-pi:
     dependencies:
+      '@cofold/mcp-client':
+        specifier: ^0.3.0
+        version: 0.3.0(@cofold/agents@0.4.1)
       '@earendil-works/pi-ai':
         specifier: ^1.5.2
         version: 1.5.2(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(@smithy/signature-v4@5.7.3)(bufferutil@4.1.0)(undici@8.12.3)(utf-8-validate@5.0.10)(ws@8.21.3(bufferutil@4.1.0)(utf-8-validate@5.0.10))(zod@4.6.7)
@@ -673,6 +676,12 @@ packages:
     peerDependencies:
       '@cofold/agents': '>=0.4 <0.5'
 
+  '@cofold/mcp-client@0.3.0':
+    resolution: {integrity: sha512-kJoW+eddMzNITb3njeOEky7zgYKVdRU9F9a//U6EnMS4ds9kdigkiK9lUoJbOxShM9HT5BFzby8U8lUUR3Gqeg==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      '@cofold/agents': '>=0.4 <0.5'
+
   '@cofold/model-openai-compat@0.3.0':
     resolution: {integrity: sha512-FeiLay78uIB8AaHyceYaH4Jfx1o1z0Gj3DxhFcnUTZVbDd5WY5KYm8JgBGBSKMdbbVRPoLn6ssWXPxOU6PACwQ==}
     engines: {node: '>=22'}
@@ -697,8 +706,8 @@ packages:
     resolution: {integrity: sha512-pnuYgs7PvrAIV05V2I3L3EjeC8QXPkeVrVTbVf5IKogbxpjf73ebyDijaxG98pNVIPXYP+RYPQknDvXlGgltIQ==}
     engines: {node: '>=22'}
 
-  '@cofold/tools@0.4.2':
-    resolution: {integrity: sha512-eVGG21OuiKFPx4FoQYPSKra+WVWBqBqfVDEm02P354kvFxeNHN0qZkRsU48CVUQu6LfyIfCimnWqCefBiUrq3Q==}
+  '@cofold/tools@0.5.0':
+    resolution: {integrity: sha512-I9uTZWAdmKsQ+vGk22YxjmXzlJ5BDq/SvsvKdam0pvYTsxUOiKDnVon5ni1MXWvX8EGOnllzUZAkDx9xtLPYag==}
     engines: {node: '>=22'}
     peerDependencies:
       '@cofold/agents': '>=0.2 <0.5'
@@ -3589,6 +3598,10 @@ snapshots:
     dependencies:
       '@cofold/agents': 0.4.1
 
+  '@cofold/mcp-client@0.3.0(@cofold/agents@0.4.1)':
+    dependencies:
+      '@cofold/agents': 0.4.1
+
   '@cofold/model-openai-compat@0.3.0(@cofold/agents@0.4.1)':
     dependencies:
       '@cofold/agents': 0.4.1
@@ -3607,7 +3620,7 @@ snapshots:
     dependencies:
       '@cofold/commands': 0.3.0
 
-  '@cofold/tools@0.4.2(@cofold/agents@0.4.1)':
+  '@cofold/tools@0.5.0(@cofold/agents@0.4.1)':
     dependencies:
       '@cofold/agents': 0.4.1
 

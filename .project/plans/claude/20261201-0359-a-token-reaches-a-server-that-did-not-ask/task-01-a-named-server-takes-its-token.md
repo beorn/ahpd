@@ -1,6 +1,6 @@
 ---
 title: A named server takes its token
-status: implemented
+status: done
 depends: []
 layer: "agent-claude"
 refs:

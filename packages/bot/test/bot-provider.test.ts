@@ -956,7 +956,7 @@ it('lets an admin make a bot for a team they are not in', async () => {
   expect((await record(soft, 'bot://motion'))['owner']).toBe('team:backend');
 });
 
-it('lets an admin make a bot for this host, which a person without bot:get does not see', async () => {
+it('lets an admin make a bot for this host, which a person reads as the host\'s own', async () => {
   const { host } = made({ soft: ['*:*'], ana: ['bot:write', 'session:create'] });
   const soft = await as(host, 'soft');
 
@@ -964,9 +964,11 @@ it('lets an admin make a bot for this host, which a person without bot:get does 
     .toEqual({ result: {} });
   expect((await record(soft, 'bot://keeper'))['owner']).toBe('root:test');
 
+  // The host's own bot is nobody's privacy, so a person reads it without
+  // `bot:get`, as a `root:` session is open to anybody.
   const ana = await as(host, 'ana');
-  expect(await call(ana, 'resourceRead', { uri: 'bot://keeper' })).toMatchObject({ code: -32009 });
-  expect(await listing(ana, 'bot://')).toEqual([]);
+  expect(await call(ana, 'resourceRead', { uri: 'bot://keeper' })).toHaveProperty('result');
+  expect(await listing(ana, 'bot://')).toEqual(['keeper']);
 });
 
 it('writes any root: an admin names as the host under its name today', async () => {

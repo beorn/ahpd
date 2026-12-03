@@ -649,6 +649,7 @@ export const commentTools = (): HostTool[] => [
       },
       annotations: { readOnlyHint: false },
     },
+    paths: ['resourceUri', 'resource'],
     deferLoading: true,
     run: (input, at) => run(at, ADD_COMMENT, input, true),
   },
@@ -666,6 +667,7 @@ export const commentTools = (): HostTool[] => [
       },
       annotations: { readOnlyHint: true },
     },
+    paths: ['resource'],
     deferLoading: true,
     run: (input, at) => run(at, LIST_COMMENTS, input, false),
   },
@@ -686,6 +688,7 @@ export const commentTools = (): HostTool[] => [
       annotations: { readOnlyHint: false },
     },
     deferLoading: true,
+    paths: ['resource'],
     run: (input, at) => run(at, REPLY_TO_COMMENT, input, true),
   },
   {
@@ -704,6 +707,7 @@ export const commentTools = (): HostTool[] => [
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     deferLoading: true,
+    paths: ['resource'],
     run: (input, at) => run(at, DELETE_COMMENTS, input, true),
   },
   {
@@ -723,6 +727,7 @@ export const commentTools = (): HostTool[] => [
       annotations: { readOnlyHint: false },
     },
     deferLoading: true,
+    paths: ['resource'],
     run: (input, at) => run(at, RESOLVE_COMMENTS, input, true),
   },
   {

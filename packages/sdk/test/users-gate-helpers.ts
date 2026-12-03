@@ -1,6 +1,6 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { clearFolder } from '../../../tools/holders.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach } from 'vitest';
@@ -31,10 +31,12 @@ beforeEach(() => {
 });
 /** The hosts a case made, closed before its folder goes: a shell one left running keeps it on Windows. */
 const made: ReturnType<typeof createHost>[] = [];
-// Awaited, with retries: on Windows a process the case started can hold the folder a moment longer.
+// Cleared, not removed: on Windows a process the case started can hold the
+// folder after its host closed, and `clearFolder` ends it and tries again for
+// as long as Windows takes, where five 100 ms retries ran out.
 afterEach(async () => {
   for (const one of made.splice(0)) await one.close();
-  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  clearFolder(root);
 });
 
 export const peer = (): Peer => ({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} });

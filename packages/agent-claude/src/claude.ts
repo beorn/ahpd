@@ -502,7 +502,7 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       // This host's path; the port reads it through the machine's mounts and
       // falls back to the machine's own working directory.
       ...(start.workingDirectory === undefined ? {} : { cwd: start.workingDirectory }),
-    }), said, (options.presetOf?.() ?? options.preset ?? {})['portFailures'] === 'message' ? 'message' : 'spawn');
+    }), said, (options.presetOf?.() ?? options.preset ?? {})['portFailures'] === 'message' ? 'message' : 'spawn', start.childEnv);
   };
 
   return {
@@ -845,6 +845,9 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       ...(start.deniedMcpServers && start.deniedMcpServers.length > 0
         ? { deniedMcpServers: start.deniedMcpServers }
         : {}),
+      // The host's seam for one server's log, which this backend writes what
+      // it reads about the CLI's servers to.
+      ...(start.mcpServerLog === undefined ? {} : { mcpServerLog: start.mcpServerLog }),
       // The same answer again, for what the query loads from the folder's own
       // settings - the two halves of one decision, read where each is used.
       ...(start.trusted === undefined ? {} : { trusted: start.trusted }),
@@ -873,6 +876,11 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       // The operator's environment for this session's shells, carried as the
       // host resolved it, so the Bash hook writes the lines once.
       ...(start.shellEnv === undefined ? {} : { shellEnv: start.shellEnv }),
+      ...(start.childEnv === undefined ? {} : { childEnv: start.childEnv }),
+      // The shell's directory at the moment a command asks, and the machine's
+      // name where the session runs in one, which its question carries.
+      ...(start.shellDirectory === undefined ? {} : { shellDirectory: start.shellDirectory }),
+      ...(start.computerName === undefined ? {} : { computerName: start.computerName }),
       ...(Object.keys(cliEnv).length === 0 ? {} : { env: cliEnv }),
       // How long the CLI has to answer its handshake, which this variant's own
       // option decides and which the backend's default answers without one.

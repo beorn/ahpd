@@ -21,24 +21,32 @@ import { groupOf } from '../access/users.js';
 import { teamsOf } from '../usage/scopes.js';
 import { enablementKeyOf } from '../plugins/enablement.js';
 import { chatIdFor, schemeOf } from './channels.js';
+import { newChatScratchFolder, removeScratchFolder } from './chatworkspace.js';
+import type { ChatWorkspace } from './chatworkspace.js';
 import { chatUriFormatOf, mintPeerChatUri } from '../vscode/chatminting.js';
+import { withCustomizationSourceUri } from '../vscode/customizationsourceuri.js';
 import { filterChatConfigValues } from './chatconfig.js';
 import type { ConfigSchema } from './chatconfig.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
-import { agentRefusal, need, noProvider } from './common.js';
+import { agentRefusal, mapAtMost, need, noProvider, pathKey } from './common.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { asksForTool } from './permissions.js';
+import { holdCallToFolders, pathsOfCall } from './toolpaths.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
+import { bounded } from './reach.js';
+import { HOST_ASK } from './asking.js';
+import { unattended } from './shellauth.js';
 import { preambleOf } from './preamble.js';
 import { chatFlag, readAggregate, sessionFlag, startsRead } from './chatactions.js';
-import { heldToGrants, refusalReason } from './gate.js';
+import { heldToGrants, ownsSession, refusalReason } from './gate.js';
 import { tokensForConnection } from './auth.js';
 import { createChatMover } from './sessionmethods.js';
 import type { Bag } from '../types/common.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { Owner } from '../types/usage.js';
 import type { ClientPlugins, SyncedPlugin } from '../types/clientplugins.js';
-import type { Connection, HostOptions, HostTool, SendMessageAnswer, SendMessageRequest, SessionlessToolCall, ToolCall, ToolCaller, TitleStrategy, ToolSession } from '../types/host.js';
-import type { Agent, BoundTool, McpServer, ToolCallFacts } from '../types/agent.js';
+import type { AllowedMore, AskedQuestion, Connection, HostOptions, HostTool, SendMessageAnswer, SendMessageRequest, SessionlessToolCall, ToolCall, ToolCaller, TitleStrategy, ToolSession } from '../types/host.js';
+import type { Agent, BoundTool, McpServer, ToolCallFacts, ToolDisplay } from '../types/agent.js';
 import type { Chosen, MessageFrom, Session, TurnOptions } from '../types/session.js';
 import type { DiscardedFileEdits } from '../types/changes.js';
 import type { ChatSummary, ToolDefinition } from '@microsoft/agent-host-protocol';
@@ -147,6 +155,13 @@ Load ${SEND_REMOTE_MESSAGE} with tool search if needed.
 Only claim delivery after "sent" or "queued"; report failures here. Do not retry uncertain delivery.
 Do not acknowledge messages with no new task or question. Continue independent work or end your turn; do not sleep or poll for replies.
 </remote_session_origin>`;
+
+/**
+ * What a session whose tree has Git LFS pointer files is told on its next
+ * turn, once: the files are not their contents, and must not be edited or
+ * committed as if they were.
+ */
+const GIT_LFS_POINTER_INSTRUCTION = 'This worktree was checked out without Git LFS, so files tracked by Git LFS are pointer files here, not their contents. Do not edit or commit those files unless the user asks you to.';
 
 /**
  * What a toggle on a client plugin landed on.
@@ -337,6 +352,13 @@ export interface Tooling {
   chatMeant(held: Held, chatId: string | undefined): { uri: string; chat: Session } | undefined;
   /** A move a session's agent asked for, waiting for its turn to end. */
   moving: Map<string, Move>;
+  /**
+   * End every question a session tool asked at a limit.
+   *
+   * Called when `agentOrchestrationLimits` turns off: a call waiting on a
+   * person's answer goes ahead, as it would where the limits were never on.
+   */
+  orchestrationLimitsOff(): void;
   /** Give a chat a title, its held state and its row together, and say so. */
   renameChat(uri: string, chatUri: string, title: string): void;
   /**
@@ -419,15 +441,28 @@ export interface Tooling {
    * What one turn of a session is given, for the backend to read when it begins.
    *
    * What the session's clients undid of its agent's edits since its last turn,
-   * told once, and for a session another window sent here whose clients can
-   * report back, how to report.
+   * told once, for a session another window sent here whose clients can report
+   * back, how to report, and for a chat of more than one folder the folders it
+   * works in, until its agent was told that list. A promise only where the
+   * folders' Git roots have to be read, so a turn in one folder, or one whose
+   * list was told already, is handed its options in the same tick.
    */
-  turnInstructions(uri: string): TurnOptions;
+  turnInstructions(uri: string, chatUri: string): TurnOptions | Promise<TurnOptions>;
+  /**
+   * A chat whose history was truncated was told nothing its agent still holds:
+   * its next turn says the folder list again.
+   */
+  forgetWorkingDirectories(chatUri: string): void;
   /**
    * An agent's changes to a file that an operation on `session`'s changeset
    * undid, told to the session's agent with its next turn.
    */
   reportDiscarded(session: string, edits: DiscardedFileEdits): void;
+  /**
+   * A session whose tree was cut with Git LFS pointer files, told once on its
+   * next turn.
+   */
+  noteGitLfsPointerFiles(uri: string): void;
   /**
    * A second chat in a running session, on the backend it is asked for.
    *
@@ -457,6 +492,8 @@ interface ChatStart {
   modelOptions?: CreatedModelOptions;
   provider?: string;
   config?: Record<string, unknown>;
+  /** A folder of the new chat's own, which the session gains and other chats do not work in. */
+  workspace?: ChatWorkspace;
   prompt?: string;
   from?: Bag;
   /** What the chat was made from; `user` where absent. A `tool` origin names a chat of the same session. */
@@ -1018,6 +1055,11 @@ export function createTooling(ctx: HostContext): Tooling {
    * does not move, and a client reads the list far more often than a plugin is
    * copied.
    *
+   * A child with a file of its own carries `vscode.sourceUri`: the same path
+   * under the URI the client announced the plugin at, so the Customizations
+   * editor opens the client's file rather than this host's copy of it. An MCP
+   * server has no file of its own and carries none.
+   *
    * `childEnablement` is a client's decisions, keyed by a child's name, and the
    * protocol lets one hang on an MCP server alone: a skill, an agent, a rule
    * and a hook load with the plugin they arrived in. So a server the client
@@ -1030,14 +1072,28 @@ export function createTooling(ctx: HostContext): Tooling {
    * contributes nothing.
    */
   const childrenAt = (one: HeldPlugin, path: string): Bag[] | undefined => {
-    const parts = partsOf(path, uriOf(path));
+    const copyUri = uriOf(path);
+    const parts = partsOf(path, copyUri);
     if (parts === undefined) return undefined;
+    const copyRoot = copyUri.replace(/\/$/, '');
+    const clientRoot = str(one.announced.uri)?.replace(/\/$/, '');
+    /** The client's file a child came from, where the child has a file of its own. */
+    const sourceOf = (part: Bag): string | undefined => {
+      const where = str(part.uri);
+      if (clientRoot === undefined || where === undefined || !where.startsWith(`${copyRoot}/`)) return undefined;
+      return `${clientRoot}/${where.slice(copyRoot.length + 1)}`;
+    };
     const named = bag(one.announced.childEnablement);
     return parts.map((part) => {
       const name = str(part.name) ?? '';
-      if (part.type !== 'mcpServer' || !Object.hasOwn(named, name)) return part;
+      let child = part;
+      if (part.type !== 'mcpServer') {
+        const source = sourceOf(part);
+        if (source !== undefined) child = { ...part, _meta: withCustomizationSourceUri(bag(part._meta), source) };
+      }
+      if (part.type !== 'mcpServer' || !Object.hasOwn(named, name)) return child;
       const decisions = enablementOf(named[name]).sort((a, b) => specificityOf(a) - specificityOf(b));
-      return decisions.length === 0 ? part : { ...part, enablement: decisions };
+      return decisions.length === 0 ? child : { ...child, enablement: decisions };
     });
   };
 
@@ -1450,27 +1506,271 @@ export function createTooling(ctx: HostContext): Tooling {
   const enforced = (): boolean => ctx.rootConfig.agentOrchestrationLimits !== 'off';
 
   /**
-   * Refuse one more of something a budget has no room for, in VS Code's words,
-   * the tree named where the budget is one.
-   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L86-L94
+   * The calls holding a place in a budget they have not spent yet, by budget
+   * and by which of the three.
+   *
+   * A call reserves before it acts and ends the reservation once it has acted
+   * or failed, so two calls racing at the last place cannot both act and leave
+   * a budget over its limit. The place counts with the committed times when a
+   * call asks for room, and a call that finds only places held in its way
+   * waits for one to end.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sessionActionLimiter.ts#L46-L90
    */
-  const room = (budget: string, what: Made): void => {
-    if (!enforced()) return;
-    const max = maxima[what];
-    const recent = recentIn(budget, what);
-    if (recent.length < max) return;
-    const retryAfterSeconds = Math.max(1, Math.ceil(((recent[0] ?? Date.now()) + LIMIT_WINDOW_MS - Date.now()) / 1000));
-    const per = ctx.agentOrchestrationLimitsScope === 'session' ? 'session' : 'session tree';
-    throw new Error(`Refusing to ${ORCHESTRATION_ACTIONS[what]}: this ${per} already used ${recent.length} of ${max}`
-      + ` allowed in the last ${Math.round(LIMIT_WINDOW_MS / 60000)} minutes. The limit applies to each ${per}`
-      + ' separately and frees up as older actions leave that window.'
-      + ` Retry after ${retryAfterSeconds} seconds, or turn off agent orchestration limits in settings.`);
+  type Place = {
+    /** The act happened: count it, and end the place. */
+    commit: () => void;
+    /** The act did not happen: end the place without counting it. */
+    giveBack: () => void;
   };
+
+  const inFlight = new Map<string, Record<Made, Promise<void>[]>>();
+
+  /** The calls at a budget's limit that have not ended yet, as the wait on each. */
+  const runningIn = (budget: string, what: Made): Promise<void>[] => inFlight.get(budget)?.[what] ?? [];
 
   /** One more, counted once the thing it counts has actually been made. */
   const countUp = (budget: string, what: Made): void => {
     const held = counted.get(budget) ?? { sessions: [], chats: [], messages: [] };
     counted.set(budget, { ...held, [what]: [...recentIn(budget, what), Date.now()] });
+  };
+
+  /** A place in a budget's count, ended once the call acts or fails. */
+  const holdPlace = (budget: string, what: Made): Place => {
+    let finish!: () => void;
+    const ended = new Promise<void>((resolve) => { finish = resolve; });
+    const now = inFlight.get(budget) ?? { sessions: [], chats: [], messages: [] };
+    inFlight.set(budget, { ...now, [what]: [...(now[what] ?? []), ended] });
+    let finished = false;
+    const end = (made: boolean): void => {
+      if (finished) return;
+      finished = true;
+      const at = inFlight.get(budget) ?? { sessions: [], chats: [], messages: [] };
+      inFlight.set(budget, { ...at, [what]: (at[what] ?? []).filter((one) => one !== ended) });
+      if (made) countUp(budget, what);
+      finish();
+    };
+    return { commit: () => end(true), giveBack: () => end(false) };
+  };
+
+  /**
+   * The room a person allowed a budget, for one of the three, by the budget it
+   * was allowed to. In memory until this host restarts, as the counts are.
+   */
+  const allowance = new Map<string, Partial<Record<Made, number | 'unlimited'>>>();
+
+  /** The minutes a budget's window spans, as the texts say it. */
+  const windowMinutes = Math.round(LIMIT_WINDOW_MS / 60000);
+
+  /** The budget a count is kept for, named as VS Code names it. */
+  const per = (): string => (ctx.agentOrchestrationLimitsScope === 'session' ? 'session' : 'session tree');
+
+  /** The limit a budget is held to now: its own, and whatever a person allowed. */
+  const limitOf = (budget: string, what: Made): number => {
+    const more = allowance.get(budget)?.[what];
+    return more === 'unlimited' ? Infinity : maxima[what] + (more ?? 0);
+  };
+
+  /** The choice that allows one more limit's worth, at the limit's own maximum. */
+  const allowMoreFor = (what: Made): string => `Allow ${maxima[what]} More`;
+
+  /**
+   * What an allowed call says the person did, as its result carries it, in
+   * VS Code's words.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/orchestrationLimitGate.ts#L86-L90
+   */
+  const allowedWords = (what: Made, limit: number, more: number | 'unlimited'): string =>
+    (more === 'unlimited'
+      ? `This ${per()} reached its limit of ${limit} in ${windowMinutes} minutes, and the user allowed it to ${ORCHESTRATION_ACTIONS[what]} without a limit until the agent host restarts.`
+      : `This ${per()} reached its limit of ${limit} in ${windowMinutes} minutes, and the user allowed it to ${ORCHESTRATION_ACTIONS[what]}: another ${more} before they are asked again.`);
+
+  /** Allow a budget more room, and answer what the call's result says about it. */
+  const allowMore = (budget: string, what: Made, limit: number, more: number | 'unlimited'): string => {
+    const held = allowance.get(budget) ?? {};
+    const now = held[what];
+    allowance.set(budget, {
+      ...held,
+      [what]: more === 'unlimited' || now === 'unlimited' ? 'unlimited' : (now ?? 0) + more,
+    });
+    return allowedWords(what, limit, more);
+  };
+
+  /** A full budget's question title, in VS Code's words. */
+  const TITLES: Record<Made, string> = {
+    sessions: 'Session Limit Reached',
+    chats: 'Chat Limit Reached',
+    messages: 'Message Limit Reached',
+  };
+
+  /** A full budget's question message, in VS Code's words. */
+  const messageFor = (what: Made, limit: number): string => {
+    const max = maxima[what];
+    const [reached, more, unlimited, refused] = {
+      sessions: [`${limit} new sessions`, 'sessions', 'no limit on new sessions', "this session isn't created"],
+      chats: [`${limit} new chats`, 'chats', 'no limit on new chats', "this chat isn't created"],
+      messages: [`${limit} messages sent to other chats`, 'messages', 'no message limit', "this message isn't sent"],
+    }[what];
+    return `This ${per()} reached its limit of ${reached} in ${windowMinutes} minutes.\n\n`
+      + `- **Allow ${max} More**: you're asked again after ${max} more ${more}.\n`
+      + `- **Allow for This Session**: ${unlimited} for this ${per()} until the agent host restarts.\n`
+      + `- **Don't Allow**: ${refused}.\n\n`
+      + 'To turn off agent orchestration limits for every session, set `chat.agentHost.agentOrchestrationLimits` to `off`.';
+  };
+
+  /**
+   * One question a full budget asks, at the limit it is full of, with VS
+   * Code's title, message and three answers: one more limit's worth, the
+   * budget lifted until this host restarts, or nothing. The first is marked as
+   * the choice a client draws recommended, as VS Code marks it.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/orchestrationLimitGate.ts#L176-L224
+   */
+  const questionFor = (what: Made, limit: number): AskedQuestion => ({
+    id: 'limit',
+    header: TITLES[what],
+    question: messageFor(what, limit),
+    options: [
+      { label: allowMoreFor(what), recommended: true },
+      { label: 'Allow for This Session' },
+      { label: "Don't Allow" },
+    ],
+    allowOther: false,
+  });
+
+  /**
+   * What the one shared answer came to: room allowed, the call asking again,
+   * or a refusal for every call that waited on it.
+   *
+   * The allowance is added when the question is answered, once however many
+   * calls wait on it, so ten calls answered by one "Allow 100 More" take ten
+   * of the hundred and not a thousand.
+   */
+  type Verdict = { allowed: AllowedMore } | 'again' | 'refuse';
+
+  /**
+   * The question a full budget has open, by the budget and limit it is full of,
+   * and the calls waiting on its one answer.
+   */
+  const questions = new Map<string, { id: string; verdict: Promise<Verdict> }>();
+
+  /** The question already open at this budget and limit, or a new one on `chat`. */
+  const askMore = (budget: string, what: Made, chat: string, turn: string, limit: number): Promise<Verdict> => {
+    const key = `${budget}\u0000${what}`;
+    const open = questions.get(key);
+    if (open !== undefined) return open.verdict;
+    const id = `${HOST_ASK}orchestration:${crypto.randomUUID()}`;
+    const verdict = ctx.asks.ask(chat, turn, [questionFor(what, limit)], { id }).then((answer): Verdict => {
+      const picked = answer.answers.limit;
+      const label = typeof picked === 'string' ? picked : Array.isArray(picked) ? picked[0] : undefined;
+      if (answer.response === 'accept' && label === allowMoreFor(what)) {
+        return { allowed: { userAllowedMore: allowMore(budget, what, limit, maxima[what]) } };
+      }
+      if (answer.response === 'accept' && label === 'Allow for This Session') {
+        return { allowed: { userAllowedMore: allowMore(budget, what, limit, 'unlimited') } };
+      }
+      // The turn the question was asked in ending is not a person answering:
+      // a call in another chat whose own turn still runs asks again there,
+      // while the asking chat's call is refused by its own missing turn. A
+      // question a person cancelled where the turn still runs is a "Don't
+      // Allow", as VS Code reads any answer but an accept.
+      if (answer.response !== 'cancel') return 'refuse';
+      return activeTurnOf(chat) === undefined ? 'again' : 'refuse';
+    });
+    const entry = { id, verdict };
+    questions.set(key, entry);
+    // Gone as soon as it is answered, so the next call at this limit asks again.
+    const clear = (): void => {
+      if (questions.get(key) === entry) questions.delete(key);
+    };
+    void verdict.then(clear, clear);
+    return verdict;
+  };
+
+  /**
+   * End every open question, as turning the limits off does: each call waiting
+   * on one goes ahead, as it would where the limits were never on.
+   */
+  const orchestrationLimitsOff = (): void => {
+    for (const one of [...questions.values()]) {
+      if (ctx.asks.holds(one.id)) ctx.asks.settle(one.id, 'cancel', {});
+    }
+  };
+
+  /**
+   * Refuse one more of something a budget has no room for, in VS Code's words,
+   * the tree named where the budget is one.
+   *
+   * The running calls are counted as used: a place held and not yet spent is
+   * still room nobody else may take. A refusal the person answered says not to
+   * retry, since the next call will only ask them again.
+   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L86-L94
+   */
+  const refuse = (budget: string, what: Made, recent: number[], running: number, limit: number, asked = false): never => {
+    // The person said no: VS Code's words for a refusal they answered.
+    // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/orchestrationLimitGate.ts#L83-L85
+    if (asked) {
+      throw new Error(`Refusing to ${ORCHESTRATION_ACTIONS[what]}: this ${per()} reached its limit of ${limit} in ${windowMinutes}`
+        + ' minutes and the user did not allow more. Do not retry unless the user asks you to.');
+    }
+    const used = recent.length + running;
+    const retryAfterSeconds = Math.max(1, Math.ceil(((recent[0] ?? Date.now()) + LIMIT_WINDOW_MS - Date.now()) / 1000));
+    throw new Error(`Refusing to ${ORCHESTRATION_ACTIONS[what]}: this ${per()} already used ${used} of ${limit}`
+      + ` allowed in the last ${Math.round(LIMIT_WINDOW_MS / 60000)} minutes. The limit applies to each ${per()}`
+      + ' separately and frees up as older actions leave that window.'
+      + ` Retry after ${retryAfterSeconds} seconds, or turn off agent orchestration limits in settings.`);
+  };
+
+  /**
+   * Take a place in a budget for one call, wait for a running call to end
+   * where only running calls fill it, and ask where the committed times have
+   * spent it.
+   *
+   * A call is asked in the chat it runs in, and only while its own turn runs:
+   * a turn that has ended will not see what the place was taken for, and there
+   * is nobody in autopilot to answer. Such a call is refused as it was before
+   * there was a question to ask.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/orchestrationLimitGate.ts#L48-L114
+   */
+  type Room = AllowedMore & {
+    /** The place the call holds, absent where the limits are off or nothing counts. */
+    place?: Place;
+  };
+
+  /** What a call's result says a person allowed, when they allowed anything. */
+  const saidAllowed = (room: Room): AllowedMore =>
+    (room.userAllowedMore === undefined ? {} : { userAllowedMore: room.userAllowedMore });
+
+  const room = async (budget: string, what: Made, chat: string): Promise<Room> => {
+    if (!enforced()) return {};
+    let allowed: AllowedMore = {};
+    // Once a call has waited, it goes ahead only while its own turn still runs.
+    let waited = false;
+    for (;;) {
+      if (!enforced()) return allowed;
+      const recent = recentIn(budget, what);
+      const running = runningIn(budget, what);
+      const limit = limitOf(budget, what);
+      if (waited && activeTurnOf(chat) === undefined) refuse(budget, what, recent, running.length, limit);
+      if (recent.length + running.length < limit) return { ...allowed, place: holdPlace(budget, what) };
+      if (recent.length < limit) {
+        // Only calls in progress fill it: wait for one to end, not for a person.
+        if (activeTurnOf(chat) === undefined) refuse(budget, what, recent, running.length, limit);
+        await Promise.race(running);
+        waited = true;
+        continue;
+      }
+      // The committed times have spent it: ask, unless there is nobody to ask.
+      const turn = activeTurnOf(chat) ?? refuse(budget, what, recent, running.length, limit);
+      if (unattended(ctx, chat)) refuse(budget, what, recent, running.length, limit);
+      const verdict = await askMore(budget, what, chat, turn, limit);
+      waited = true;
+      // The limits turned off while the question was open: it was settled
+      // for that, and the call goes ahead as it would without them.
+      if (!enforced()) return allowed;
+      // A cancel is the question ending with nobody answering: the call asks
+      // again where its turn still runs, and is refused where it does not.
+      if (verdict === 'again') continue;
+      if (verdict === 'refuse') refuse(budget, what, recent, running.length, limit, true);
+      else allowed = verdict.allowed;
+    }
   };
 
   /**
@@ -1832,6 +2132,36 @@ export function createTooling(ctx: HostContext): Tooling {
    * Read off the chat rather than remembered, because a turn begins and ends
    * without this host being consulted: the backend is what holds the state.
    */
+  /**
+   * Who a session's host tool call acts for, as the reach check reads it.
+   *
+   * The host's own session, a plugin's and one nobody owns are not bounded. A
+   * person's is held to their folders: the principal this process met, or the
+   * one the users file answers for them, since a session can run after a
+   * restart before its owner connects again. An owner neither answers for, such
+   * as a person since removed, reaches no folder: the check fails closed.
+   */
+  const actingFor = async (owner: Owner | undefined): Promise<Pick<Connection, 'root' | 'principal'> | undefined> => {
+    if (owner === undefined || owner.startsWith('root:') || owner.startsWith('plugin:')) return { root: true };
+    const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);
+    return known === undefined ? undefined : { principal: known };
+  };
+
+  /**
+   * A path a tool resolved itself, held to the folders of whom its call acts
+   * for, as a declared path input is: the session's owner, or a sessionless
+   * caller. An owner the users file does not name reaches no folder.
+   */
+  const reachFor = async (who: Pick<Connection, 'root' | 'principal'> | undefined, owner: string | undefined, path: string): Promise<void> => {
+    if (who !== undefined) {
+      await holdCallToFolders(options, who, 'the tool', ['path'], { path }, ctx.log);
+      return;
+    }
+    if (!bounded(options, {})) return;
+    accessLine(ctx.log, 'deny', actorOfConnection(undefined), { action: 'folder', owner: owner ?? 'nobody', rule: 'folders', reason: 'owner-not-in-users-file' });
+    throw new Error(`The call acts for ${owner ?? 'nobody'}, whom this host's users file does not name, so it reaches no folder.`);
+  };
+
   const activeTurnOf = (chatUri: string): string | undefined => {
     const chat = byChat.get(chatUri)?.chat;
     const active = chat === undefined ? undefined : (chat.chatState() as { activeTurn?: { id?: unknown } }).activeTurn;
@@ -2079,7 +2409,6 @@ export function createTooling(ctx: HostContext): Tooling {
      * session an agent is running in is the one whose spending is bounded.
      */
     const budget = calling === undefined ? undefined : budgetOf(idOf(calling.uri));
-    if (budget !== undefined) room(budget, 'chats');
     /*
      * Which backend serves it. A name this host does not hold is refused
      * rather than quietly started on the session's own: the plugin asked for
@@ -2158,35 +2487,94 @@ export function createTooling(ctx: HostContext): Tooling {
     if (asked.origin !== undefined && asked.origin.kind !== 'user') ctx.madeFrom.set(chatUri, asked.origin);
     if (asked.interactivity !== undefined && asked.interactivity !== 'full') ctx.chatInteractivity.set(chatUri, asked.interactivity);
     if (asked.tools !== undefined && asked.tools.length > 0) ctx.chatTools.set(chatUri, [...asked.tools]);
-    let chat: Session;
+    const roomed: Room = budget === undefined || calling === undefined ? {} : await room(budget, 'chats', calling.chatUri);
     try {
-      chat = await spawn(agent, at, chatUri, chatIdFor(at, chatUri), config, preamble === undefined ? undefined : { context: preamble }, held.workingDirectory, undefined, held.additional, undefined, undefined, undefined, false);
+      let chat: Session;
+      try {
+        chat = await spawn(agent, at, chatUri, chatIdFor(at, chatUri), config, preamble === undefined ? undefined : { context: preamble }, held.workingDirectory, undefined, held.additional, undefined, undefined, undefined, false);
+      }
+      catch (error) {
+        ctx.madeFrom.delete(chatUri);
+        ctx.chatInteractivity.delete(chatUri);
+        ctx.chatTools.delete(chatUri);
+        throw error;
+      }
+      log(`opened ${chatUri} in ${at}`);
+      ctx.keepChatOwnConfigValues(at, chatUri, own);
+      if (asked.title !== undefined) persistChatTitle(at, chatUri, asked.title);
+      // The default chat takes its own title from here, before the new chat is said.
+      snapshotDefaultChatTitle(at);
+      /*
+       * The folder it was asked for, entered before the chat is said so a
+       * client that hears of it draws it there. The folder joins the session
+       * and only this chat works in it, as a client's `createChat` with
+       * `vscode.chatWorkspace` moves a chat. The window that sent the calling
+       * turn is asked about a folder the session did not have; one it already
+       * held was vouched for then. Nothing continues: the first prompt is sent
+       * after this.
+       */
+      if (asked.workspace !== undefined) {
+        const workspace = asked.workspace;
+        const directory = workspace.kind === 'scratch' ? await newChatScratchFolder() : workspace.folder;
+        const known = [held.workingDirectory, ...(held.additional ?? [])].filter((one): one is string => one !== undefined);
+        const turn = calling === undefined ? undefined : activeTurnOf(calling.chatUri);
+        const sender = turn === undefined ? undefined : sentBy.get(turn);
+        try {
+          await ctx.moveChatWorkspace(at, {
+            chat: chatUri,
+            directory,
+            isolation: workspace.kind === 'folder' && workspace.isolation === 'worktree',
+            ...(sender === undefined ? {} : { sender }),
+            continuation: false,
+            trust: workspace.kind === 'folder' && !known.includes(workspace.folder),
+            ...(workspace.kind === 'folder' && workspace.isolation === 'worktree' && workspace.baseBranch !== undefined
+              ? { baseBranch: workspace.baseBranch }
+              : {}),
+          });
+        }
+        catch (error) {
+          if (workspace.kind === 'scratch') await removeScratchFolder(directory);
+          // The chat the failed move took away is not one a client was told
+          // about, so nothing it kept stays behind.
+          const current = byChat.get(chatUri);
+          if (current !== undefined) {
+            try { await current.chat.close('dispose'); }
+            catch { /* the failure that got here is the one to report */ }
+            byChat.delete(chatUri);
+          }
+          held.chats.delete(chatUri);
+          ctx.chatRelaunches.delete(chatUri);
+          ctx.madeFrom.delete(chatUri);
+          ctx.chatInteractivity.delete(chatUri);
+          ctx.chatTools.delete(chatUri);
+          kept.setChatTitle(idOf(at), chatUri, '');
+          ctx.dropChat(at, chatUri);
+          ctx.forgetChatOutputs(at, chatUri);
+          ctx.forgetChatLocalTurns(at, chatUri);
+          ctx.closeState(chatUri);
+          throw error;
+        }
+        // The move started the chat again, and that is the one to say.
+        chat = held.chats.get(chatUri) ?? chat;
+      }
+      dispatch(at, { type: 'session/chatAdded', summary: chatSummary(at, chatUri, chat) });
+      // And the row: a client listing sessions reads a session's chats there.
+      markSummaryDirty(at);
+      if (asked.prompt !== undefined) {
+        const firstTurn = crypto.randomUUID();
+        // Written down as the calling turn's, so it runs for whoever sent that
+        // turn, as VS Code's host runs a delegated prompt with the calling
+        // chat's credentials.
+        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1373
+        if (calling !== undefined) remember(calling.chatUri, firstTurn);
+        void ctx.startTurn(chat, firstTurn, asked.prompt, model, asked.from);
+      }
+      roomed.place?.commit();
+      return { chat: chatUri, ...saidAllowed(roomed) };
     }
-    catch (error) {
-      ctx.madeFrom.delete(chatUri);
-      ctx.chatInteractivity.delete(chatUri);
-      ctx.chatTools.delete(chatUri);
-      throw error;
+    finally {
+      roomed.place?.giveBack();
     }
-    log(`opened ${chatUri} in ${at}`);
-    ctx.keepChatOwnConfigValues(at, chatUri, own);
-    if (asked.title !== undefined) persistChatTitle(at, chatUri, asked.title);
-    // The default chat takes its own title from here, before the new chat is said.
-    snapshotDefaultChatTitle(at);
-    dispatch(at, { type: 'session/chatAdded', summary: chatSummary(at, chatUri, chat) });
-    // And the row: a client listing sessions reads a session's chats there.
-    markSummaryDirty(at);
-    if (asked.prompt !== undefined) {
-      const firstTurn = crypto.randomUUID();
-      // Written down as the calling turn's, so it runs for whoever sent that
-      // turn, as VS Code's host runs a delegated prompt with the calling
-      // chat's credentials.
-      // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1373
-      if (calling !== undefined) remember(calling.chatUri, firstTurn);
-      void ctx.startTurn(chat, firstTurn, asked.prompt, model, asked.from);
-    }
-    if (budget !== undefined) countUp(budget, 'chats');
-    return { chat: chatUri };
   };
 
   /**
@@ -2326,6 +2714,34 @@ export function createTooling(ctx: HostContext): Tooling {
   };
 
   /**
+   * The folders of a chat that `isolate_session` can move, and its first
+   * folder when it is one of them.
+   *
+   * A folder is passable where it is a local Git checkout and no worktree of
+   * the session was cut from its checkout yet, which is VS Code's rule. The
+   * repository lookups run side by side, five at a time, as its host's do.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L13730-L13762
+   */
+  const isolatableFoldersOf = async (uri: string, chatUri: string): Promise<{ folders: string[]; primary?: string }> => {
+    const folders = (sessions.get(uri)?.chats.get(chatUri)?.workingDirectories() ?? []).map(localPath);
+    if (folders.length === 0) return { folders: [] };
+    const treeRoots = new Set([ctx.worktreeOf(uri), ...(kept.additionalWorktrees?.(idOf(uri)) ?? [])]
+      .flatMap((one) => (one === undefined ? [] : [pathKey(one.path)])));
+    const port = options.worktrees;
+    const roots: (string | undefined)[] = port === undefined
+      ? folders.map(() => undefined)
+      : await mapAtMost(folders, 5, (folder) => port.repository(folder).catch(() => undefined));
+    const isolatable = folders.filter((_folder, index) => {
+      const root = roots[index];
+      return root !== undefined && !treeRoots.has(pathKey(root));
+    });
+    return {
+      folders: isolatable,
+      ...(isolatable[0] === folders[0] ? { primary: folders[0] } : {}),
+    };
+  };
+
+  /**
    * Archive a chat, or the whole session for its default chat or a session link.
    *
    * The host's own bit, through the same function a client's archive action
@@ -2359,6 +2775,10 @@ export function createTooling(ctx: HostContext): Tooling {
     ...(call?.toolCallId === undefined ? {} : { toolCallId: call.toolCallId }),
     ...(call?.opened === undefined ? {} : { opened: call.opened }),
     turn: () => activeTurnOf(chatUri),
+    reach: async (path) => {
+      const owner = kept.owner(idOf(uri));
+      await reachFor(await actingFor(owner), owner, path);
+    },
     person: () => personOfCall(uri, chatUri),
     may: (grant) => mayDo(chatUri, grant),
     refusal: (grant) => refusalOf(chatUri, grant),
@@ -2380,7 +2800,15 @@ export function createTooling(ctx: HostContext): Tooling {
       const summaries = await listSessions();
       return mayDo(chatUri, 'session:read') ? summaries : [];
     },
+    mayOpen: (session) => {
+      const person = personOf(chatUri);
+      if (person === undefined || person === 'nobody') return true;
+      if (person.can('session:others')) return true;
+      return ownsSession(kept.owner(idOf(session)), person);
+    },
     chats: chatsOf,
+    multipleDirectories: () =>
+      (sessions.get(uri)?.agent ?? (provider === undefined ? undefined : ctx.agents.get(provider)))?.multipleDirectories === true,
     models: modelsKnown,
     providers: providersKnown,
     agents: () => {
@@ -2403,7 +2831,7 @@ export function createTooling(ctx: HostContext): Tooling {
        * and a cancellation act on one already counted.
        */
       const budget = budgetOf(idOf(uri));
-      if (request.operation === 'send') room(budget, 'messages');
+      const roomed: Room = request.operation === 'send' ? await room(budget, 'messages', chatUri) : {};
       // A session asleep in the catalogue is woken for the message, and held
       // awake until it has begun.
       const release = ctx.hold(at);
@@ -2418,13 +2846,15 @@ export function createTooling(ctx: HostContext): Tooling {
           sourceChat: chatUri,
           by: calling === undefined ? undefined : { owner: senderOf(calling), connection: sentBy.get(calling) },
         }, (turnId) => { remember(chatUri, turnId); });
-        if (request.operation === 'send') countUp(budget, 'messages');
-        return answer;
+        roomed.place?.commit();
+        return { ...answer, ...saidAllowed(roomed) };
       } finally {
         release();
+        roomed.place?.giveBack();
       }
     },
     isolation: isolationOf,
+    isolatableFolders: () => isolatableFoldersOf(uri, chatUri),
     create: async (asked) => {
       /*
        * The chain this session is part of, and the budget it spends.
@@ -2434,7 +2864,6 @@ export function createTooling(ctx: HostContext): Tooling {
        * in its chain, and how much its budget has made.
        */
       const budget = budgetOf(idOf(uri));
-      room(budget, 'sessions');
       const depth = kept.depthOf?.(idOf(uri)) ?? 0;
       if (enforced() && depth >= MAX_SPAWN_DEPTH) {
         throw new Error(
@@ -2486,45 +2915,51 @@ export function createTooling(ctx: HostContext): Tooling {
         ...(asked.isolation !== undefined ? { isolation: asked.isolation } : {}),
         ...(model !== undefined ? { model: model.id } : {}),
       };
-      // The same steps `createSession` takes for a client, in the same order:
-      // the host's keys kept apart from the backend's, and a worktree made at
-      // the first send. None named, the daemon's `workspacelessFolder` says
-      // where it works.
-      const where = asked.workingDirectory ?? await scratchFolder(made);
-      await resolveCreatedSessionConfig(made, where, config);
-      // The owner of the session this one was made inside, which is what a
-      // tool acting for somebody means: the work is theirs whichever session
-      // it ends up running in. And the session, chat and turn it was made
-      // from, which `createProviderSession` writes down beside the record so the summary
-      // carries them from its announcement, as the reference host's create
-      // carries its creation reference.
-      // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1236-L1242
-      const madeFrom = { session: uri, chat: chatUri, ...(turn === undefined ? {} : { turnId: turn }) };
-      // Its default chat in the format the window that sent the turn
-      // addresses, as the reference host mints one for the client whose turn
-      // made the session.
-      // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L10100-L10116
-      const legacyChatUris = turn !== undefined && sentBy.get(turn)?.legacyChatUris === true;
-      await createProviderSession(made, provider, { ...config, _meta: { [CREATED_BY_META]: madeFrom } }, where, undefined, undefined, undefined,
-        asked.title, { ...forWhom(kept.owner(idOf(uri))), legacyChatUris });
-      /*
-       * The session this one was made inside, kept with its record.
-       *
-       * In the store rather than in memory, because what the link is for is
-       * telling this session when its child ends, and a child can end after a
-       * restart. The id is what is kept, so the session is found again under
-       * whichever scheme this host is publishing it by then.
-       */
-      kept.setParent?.(idOf(made), idOf(uri));
-      ctx.oweTree(made, {}, () => ({}));
-      const opened = sessions.get(made)?.defaultChat;
-      const lead = opened === undefined ? undefined : byChat.get(opened);
-      if (opened === undefined || lead === undefined) throw new Error(`${made} did not start`);
-      const firstTurn = crypto.randomUUID();
-      remember(chatUri, firstTurn);
-      void ctx.startTurn(lead.chat, firstTurn, asked.prompt, model, asked.from);
-      countUp(budget, 'sessions');
-      return { session: made, chat: opened };
+      const roomed: Room = await room(budget, 'sessions', chatUri);
+      try {
+        // The same steps `createSession` takes for a client, in the same order:
+        // the host's keys kept apart from the backend's, and a worktree made at
+        // the first send. None named, the daemon's `workspacelessFolder` says
+        // where it works.
+        const where = asked.workingDirectory ?? await scratchFolder(made);
+        await resolveCreatedSessionConfig(made, where, config, undefined, false, 1);
+        // The owner of the session this one was made inside, which is what a
+        // tool acting for somebody means: the work is theirs whichever session
+        // it ends up running in. And the session, chat and turn it was made
+        // from, which `createProviderSession` writes down beside the record so the summary
+        // carries them from its announcement, as the reference host's create
+        // carries its creation reference.
+        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1236-L1242
+        const madeFrom = { session: uri, chat: chatUri, ...(turn === undefined ? {} : { turnId: turn }) };
+        // Its default chat in the format the window that sent the turn
+        // addresses, as the reference host mints one for the client whose turn
+        // made the session.
+        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L10100-L10116
+        const legacyChatUris = turn !== undefined && sentBy.get(turn)?.legacyChatUris === true;
+        await createProviderSession(made, provider, { ...config, _meta: { [CREATED_BY_META]: madeFrom } }, where, undefined, undefined, undefined,
+          asked.title, { ...forWhom(kept.owner(idOf(uri))), legacyChatUris });
+        /*
+         * The session this one was made inside, kept with its record.
+         *
+         * In the store rather than in memory, because what the link is for is
+         * telling this session when its child ends, and a child can end after a
+         * restart. The id is what is kept, so the session is found again under
+         * whichever scheme this host is publishing it by then.
+         */
+        kept.setParent?.(idOf(made), idOf(uri));
+        ctx.oweTree(made, {}, () => ({}));
+        const opened = sessions.get(made)?.defaultChat;
+        const lead = opened === undefined ? undefined : byChat.get(opened);
+        if (opened === undefined || lead === undefined) throw new Error(`${made} did not start`);
+        const firstTurn = crypto.randomUUID();
+        remember(chatUri, firstTurn);
+        void ctx.startTurn(lead.chat, firstTurn, asked.prompt, model, asked.from);
+        roomed.place?.commit();
+        return { session: made, chat: opened, ...saidAllowed(roomed) };
+      }
+      finally {
+        roomed.place?.giveBack();
+      }
     },
     createChat: async (session, asked) => await openChat(session, asked, { uri, chatUri }),
     rename: (session, chat, title) => { renameChat(session, chat, title); },
@@ -2557,7 +2992,7 @@ export function createTooling(ctx: HostContext): Tooling {
       await removeSession(session, by?.principal ?? by?.owner);
     },
     archive: async (session, chat) => archiveOf(session, chat),
-    setWorkspace: (directory, isolation) => {
+    setWorkspace: (directory, isolation, folders) => {
       /*
        * The connection that asked, kept beside the move.
        *
@@ -2572,6 +3007,7 @@ export function createTooling(ctx: HostContext): Tooling {
         chat: chatUri,
         directory: localPath(directory),
         isolation,
+        ...(folders === undefined ? {} : { folders: folders.map(localPath) }),
         ...(sender === undefined ? {} : { sender }),
       });
       // Whether its chats may move, which a session changing its workspace's may not.
@@ -2735,12 +3171,20 @@ export function createTooling(ctx: HostContext): Tooling {
     const sent = (turnId: string): void => { if (sender !== undefined) senders.set(turnId, sender); };
     return {
       turn: () => undefined,
+      reach: (path) => reachFor(caller, undefined, path),
       person: () => person,
       may: (grant) => callerMay(caller, grant),
       refusal: (grant) => refusalReason(person ?? 'host', grant),
       teams: () => (caller.root === true || caller.principal === undefined ? [] : teamsOf(caller.principal)),
       sessions: async () => (callerMay(caller, 'session:read') ? await listSessions() : []),
+      mayOpen: (session) => {
+        if (caller.principal === undefined) return true;
+        if (caller.principal.can('session:others')) return true;
+        return ownsSession(kept.owner(idOf(session)), caller.principal);
+      },
       chats: chatsOf,
+      // A call with no session has no chat to keep a folder of its own.
+      multipleDirectories: () => false,
       models: modelsKnown,
       providers: providersKnown,
       agents: () => usableAgents(caller.principal, caller.root === true),
@@ -2763,6 +3207,8 @@ export function createTooling(ctx: HostContext): Tooling {
         }
       },
       isolation: isolationOf,
+      // No session, so no chat with folders of its own that this call could move.
+      isolatableFolders: async () => ({ folders: [] }),
       create: async (asked) => {
         // No chain and no budget: a session made here belongs to the caller,
         // has no parent, and spends nothing a budget keeps.
@@ -2787,7 +3233,7 @@ export function createTooling(ctx: HostContext): Tooling {
         };
         // None named, the daemon's `workspacelessFolder` says where it works.
         const where = asked.workingDirectory ?? await scratchFolder(made);
-        await resolveCreatedSessionConfig(made, where, config);
+        await resolveCreatedSessionConfig(made, where, config, undefined, false, 1);
         await createProviderSession(made, provider, config, where, undefined, undefined, undefined, asked.title,
           sender === undefined ? undefined : forWhom(sender, caller.principal));
         ctx.oweTree(made, {}, () => ({}));
@@ -2858,6 +3304,8 @@ export function createTooling(ctx: HostContext): Tooling {
       const asked = one.forSession?.(session);
       const definition = asked?.definition === undefined ? one.definition : { ...one.definition, ...asked.definition };
       const person = callerPerson(caller);
+      const paths = one.paths ?? one.resourceInputs;
+      const resourceInputs = one.resourceInputs ?? one.paths;
       return [{
         /*
          * A frozen copy, as for a session: this one leaves the host with a
@@ -2884,8 +3332,10 @@ export function createTooling(ctx: HostContext): Tooling {
              * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agentHostManagedSettings.ts#L43-L47
              */
             if (options.managedRules !== 'handed' && asksForTool(options.eligibleForAutoApproval, `host/${definition.name}`)) {
+              accessLine(ctx.log, 'deny', actorOfConnection(caller), { action: 'tool', tool: definition.name, rule: 'eligibleForAutoApproval', reason: 'asks-every-time' });
               throw new Error(`${definition.name} asks every time: eligibleForAutoApproval names host/${definition.name}, and /mcp has no session to ask in`);
             }
+            await holdCallToFolders(options, caller, definition.name, paths, input, ctx.log, one.namesFolders);
             const answer = await one.run(input, sessionlessContext(caller));
             void fire({ type: 'tool_call', tool: definition.name, ok: true, ...(person === undefined ? {} : { person }) });
             return answer;
@@ -2903,11 +3353,19 @@ export function createTooling(ctx: HostContext): Tooling {
         },
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
+        ...(one.display === undefined ? {} : { display: (input: Record<string, unknown>): ToolDisplay | undefined => {
+          try {
+            return one.display?.(input);
+          }
+          catch {
+            return undefined;
+          }
+        } }),
         ...(one.deferLoading !== undefined ? { deferLoading: one.deferLoading } : {}),
         // What the tool touches, carried here as it is for a session's tools:
         // without it a bounded caller is refused every sessionless tool as
         // undeclared, which is what `/mcp` did before this (#39713).
-        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
+        ...(resourceInputs === undefined ? {} : { resourceInputs: [...resourceInputs] }),
       }];
     });
 
@@ -3056,6 +3514,8 @@ export function createTooling(ctx: HostContext): Tooling {
       // Deferred as the session asks, where it asks, as VS Code's
       // `getDefinitionForSession` answers a definition's `deferLoading`.
       const deferLoading = one.forSession?.(toolSession(uri, provider))?.deferLoading ?? one.deferLoading;
+      const paths = one.paths ?? one.resourceInputs;
+      const resourceInputs = one.resourceInputs ?? one.paths;
       return {
         /*
          * A frozen copy: this one leaves the host with the backend, and a
@@ -3068,6 +3528,21 @@ export function createTooling(ctx: HostContext): Tooling {
         // ran. Raising it before would report an attempt as a result.
         run: async (input: Record<string, unknown>, call?: ToolCallFacts): Promise<string> => {
           try {
+            /*
+             * Held to the session owner's folders before it runs: the
+             * agent acts for the person who owns the session, so it reaches
+             * what they reach. A session no person owns, or one owned by
+             * the host itself or a plugin, is not bounded.
+             */
+            if (paths !== undefined) {
+              const owner = kept.owner(idOf(uri));
+              const who = await actingFor(owner);
+              if (who !== undefined) await holdCallToFolders(options, who, definition.name, paths, input, ctx.log, one.namesFolders);
+              else if (bounded(options, {}) && pathsOfCall(paths, input).length > 0) {
+                accessLine(ctx.log, 'deny', actorOfConnection(undefined), { action: 'folder', tool: definition.name, owner: owner ?? 'nobody', rule: 'folders', reason: 'owner-not-in-users-file' });
+                throw new Error(`${definition.name} acts for ${owner ?? 'nobody'}, whom this host's users file does not name, so it reaches no folder.`);
+              }
+            }
             const answer = await one.run(input, toolContext(uri, chatUri, provider, call));
             void fire({ type: 'tool_call', session: uri, chat: chatUri, tool: definition.name, ok: true });
             return answer;
@@ -3086,9 +3561,18 @@ export function createTooling(ctx: HostContext): Tooling {
         },
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
+        ...(paths === undefined ? {} : { paths: [...paths] }),
+        ...(one.display === undefined ? {} : { display: (input: Record<string, unknown>): ToolDisplay | undefined => {
+          try {
+            return one.display?.(input);
+          }
+          catch {
+            return undefined;
+          }
+        } }),
         ...(deferLoading !== undefined ? { deferLoading } : {}),
         ...(one.overridesBuiltInTool !== undefined ? { overridesBuiltInTool: one.overridesBuiltInTool } : {}),
-        ...(one.resourceInputs === undefined ? {} : { resourceInputs: [...one.resourceInputs] }),
+        ...(resourceInputs === undefined ? {} : { resourceInputs: [...resourceInputs] }),
       };
     }),
   ];
@@ -3143,6 +3627,77 @@ export function createTooling(ctx: HostContext): Tooling {
   ];
 
   /**
+   * The folder list each chat's agent was last told, by the chat, so that a
+   * list is said once and again only when it changes. The record is in memory:
+   * a host that starts again has told nobody anything.
+   */
+  const toldWorkingDirectories = new Map<string, string>();
+
+  /** Drop what a chat was told, for a truncation that may have taken it from the agent's history. */
+  const forgetWorkingDirectories = (chatUri: string): void => { toldWorkingDirectories.delete(chatUri); };
+
+  /** A folder's path as the block shows it: the path for a file, the URI itself for anything else. */
+  const displayPath = (uri: string): string => (uri.startsWith('file:') ? localPath(uri) : uri);
+
+  /**
+   * The Git facts of a folder: its repository root, exact and read by the
+   * worktrees port, and the GitHub repository the directories port notes.
+   *
+   * At most four roots are read at once, so a chat of many cold folders does
+   * not flood Git. A folder whose root cannot be read is not in a repository,
+   * as the reference's contribution treats a failed lookup.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/workingDirectoriesContext/workingDirectoriesContextContribution.ts#L98-L106
+   */
+  const repositoryFactsOf = async (folders: readonly string[]): Promise<{ root: string | undefined; gitHub: string | undefined }[]> => {
+    const facts = folders.map((uri) => {
+      const git = (options.directories?.meta(displayPath(uri)) as { git?: Bag } | undefined)?.git;
+      const owner = typeof git?.githubOwner === 'string' ? git.githubOwner : undefined;
+      const repository = typeof git?.githubRepo === 'string' ? git.githubRepo : undefined;
+      return { root: undefined as string | undefined, gitHub: owner === undefined || repository === undefined ? undefined : `${owner}/${repository}` };
+    });
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < folders.length) {
+        const index = next++;
+        const folder = folders[index];
+        if (folder === undefined) continue;
+        const dir = displayPath(folder);
+        try { facts[index]!.root = await options.worktrees?.repository(dir); }
+        catch (error) { log.warn(`could not read the repository of ${dir}: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, folders.length) }, worker));
+    return facts;
+  };
+
+  /**
+   * A chat's folders as the agent is told them, in VS Code's `<working_directories>` block.
+   *
+   * The primary folder first, then each other one. Paths are JSON-quoted with
+   * `<` and `>` escaped, so no folder name can end the block or add a line to
+   * it.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/workingDirectoriesContext/workingDirectoriesContextContribution.ts#L178-L201
+   */
+  const workingDirectoriesBlock = async (folders: readonly string[]): Promise<string> => {
+    const facts = await repositoryFactsOf(folders);
+    const quote = (path: string): string => JSON.stringify(path).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+    const describe = (index: number): string => {
+      const root = facts[index]?.root;
+      if (root === undefined) return 'Not a Git repository.';
+      const gitHub = facts[index]?.gitHub;
+      return `Git repository root: ${quote(root)}${gitHub === undefined ? '' : ` (GitHub: ${gitHub})`}.`;
+    };
+    const primary = folders[0] ?? '';
+    return [
+      '<working_directories>',
+      'You have read and write access to all of the following folders. Use absolute paths to work in a folder other than the current working directory.',
+      `* Primary folder: ${quote(displayPath(primary))} (the current working directory). ${describe(0)}`,
+      ...folders.slice(1).map((folder, offset) => `* Additional folder: ${quote(displayPath(folder))}. ${describe(offset + 1)}`),
+      '</working_directories>',
+    ].join('\n');
+  };
+
+  /**
    * What a turn of a session is told.
    *
    * What its clients undid of its agent's edits since the turn before, told
@@ -3153,17 +3708,53 @@ export function createTooling(ctx: HostContext): Tooling {
    * begins rather than as the words themselves, because neither can be
    * settled once: an undo meanwhile, or a client that joins or leaves,
    * reaches the next turn and not the one already running.
+   *
+   * A chat of more than one folder is also told the folders it works in, once,
+   * and again after the list changes or its history was truncated. The list
+   * counts as told only when the backend reads it for a turn, which is the
+   * `instructions` callback below: a turn that never reached the agent leaves
+   * it for the next one.
    */
-  const turnInstructions = (uri: string): TurnOptions => ({
-    instructions: () => {
-      const undone = discardedNotes.get(uri) ?? [];
-      discardedNotes.delete(uri);
-      return [
-        ...undone,
-        ...(kept.remoteOrigin?.(idOf(uri)) === undefined || !offersSendRemoteMessage(uri) ? [] : [REMOTE_SESSION_ORIGIN_INSTRUCTION]),
-      ];
-    },
-  });
+  const turnInstructions = (uri: string, chatUri: string): TurnOptions | Promise<TurnOptions> => {
+    const said = (block: string | undefined, key: string): TurnOptions => ({
+      instructions: () => {
+        const undone = discardedNotes.get(uri) ?? [];
+        discardedNotes.delete(uri);
+        // The pointer-file note waits one turn: the turn that made the tree is
+        // the person's own, and the next one is where the agent works with the
+        // files. `pending` becomes `due`, and `due` is said once.
+        const pointers = gitLfsPointerFiles.get(uri) === 'due';
+        if (gitLfsPointerFiles.get(uri) === 'pending') gitLfsPointerFiles.set(uri, 'due');
+        if (pointers) gitLfsPointerFiles.delete(uri);
+        // Read for a turn that is now the agent's, which is what being told means.
+        if (block !== undefined) toldWorkingDirectories.set(chatUri, key);
+        return [
+          ...undone,
+          ...(pointers ? [GIT_LFS_POINTER_INSTRUCTION] : []),
+          ...(kept.remoteOrigin?.(idOf(uri)) === undefined || !offersSendRemoteMessage(uri) ? [] : [REMOTE_SESSION_ORIGIN_INSTRUCTION]),
+          ...(block === undefined ? [] : [block]),
+        ];
+      },
+    });
+    const folders = sessions.get(uri)?.chats.get(chatUri)?.workingDirectories() ?? [];
+    // One folder is what every backend already knows: the process it runs in.
+    // A chat left with one is told nothing, and holds no list for one it may
+    // be given back later.
+    if (folders.length < 2) {
+      toldWorkingDirectories.delete(chatUri);
+      return said(undefined, '');
+    }
+    const key = folders.join('\n');
+    if (toldWorkingDirectories.get(chatUri) === key) return said(undefined, key);
+    return workingDirectoriesBlock(folders).then((block) => said(block, key), (error: unknown) => {
+      log.warn(`could not read the folders of ${chatUri} for its turn: ${error instanceof Error ? error.message : String(error)}`);
+      return said(undefined, key);
+    });
+  };
+
+  /** Sessions whose tree was cut with Git LFS pointer files, owed one note on their next turn. */
+  const gitLfsPointerFiles = new Map<string, 'pending' | 'due'>();
+  const noteGitLfsPointerFiles = (uri: string): void => { gitLfsPointerFiles.set(uri, 'pending'); };
 
   /*
    * What a session's clients undid of its agent's edits, kept until the
@@ -3191,7 +3782,7 @@ export function createTooling(ctx: HostContext): Tooling {
     clientTools, clientPluginsOf, toggleClientPlugin, customizationUnder, workingDirectoryOf, withEntries, tellOff, forgetTold, recordCustomizationEnablement, publishSessionCustomizations,
     retool, pluginsSettled, chatMeant, renameChat, renameSession, snapshotDefaultChatTitle, toolContext, sessionlessContext,
     pluginsFor, pluginsMoved, mcpFor, deniedMcpServers,
-    toolsServersGone, boundTools, sessionlessTools, instructions, turnInstructions, reportDiscarded, openChat, chatConfigOf,
-    moving, served,
+    toolsServersGone, boundTools, sessionlessTools, instructions, turnInstructions, forgetWorkingDirectories, reportDiscarded, noteGitLfsPointerFiles, openChat, chatConfigOf,
+    moving, served, orchestrationLimitsOff,
   };
 }

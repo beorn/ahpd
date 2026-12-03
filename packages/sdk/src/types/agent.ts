@@ -12,7 +12,7 @@ import type { Principal } from './users.js';
 import type { Owner } from './usage.js';
 import type { CommandTerminal, StartTerminals, OutputTerminals, TerminalOutputs } from './terminals.js';
 import type { BackgroundTasks, MovableCalls } from './background.js';
-import type { MayRunTool, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
+import type { MayRunTool, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
 import type { ComputerPort } from './computers.js';
 import type { MachineNeed } from './machine.js';
 import type { ShellEnv } from '../machines/shellenv.js';
@@ -67,6 +67,15 @@ export interface HttpMcpServer {
    */
   headers?: Record<string, string | SecretRef>;
   requiresClientToken?: boolean;
+  /**
+   * How long one request that carries a body may wait for the answer, and
+   * between two events of a stream, in milliseconds.
+   *
+   * Unset is the host's `clientToolTimeoutMs`; zero is no bound.
+   */
+  timeoutMs?: number;
+  /** The most one event-stream answer may run in total, in milliseconds: zero is no maximum. */
+  streamMaxMs?: number;
 }
 
 /**
@@ -89,10 +98,34 @@ export interface ConfiguredHttpMcpServer {
   type: 'http';
   url: string;
   headers?: Record<string, string | SecretRef>;
+  /**
+   * How long one request that carries a body may wait for the answer, and
+   * between two events of a stream, in milliseconds.
+   *
+   * Unset is the host's `clientToolTimeoutMs`; zero is no bound.
+   */
+  timeoutMs?: number;
+  /** The most one event-stream answer may run in total, in milliseconds: zero is no maximum. */
+  streamMaxMs?: number;
+}
+
+/**
+ * A `stdio` MCP server as the host is configured with it.
+ *
+ * An `env` value may be the name of a vault secret rather than its value, which
+ * the host reads when a session opens: the server a session is handed carries
+ * the value, and the configuration that names it never does.
+ */
+export interface ConfiguredStdioMcpServer {
+  type: 'stdio';
+  command: string;
+  args?: string[];
+  env?: Record<string, string | SecretRef>;
+  cwd?: string;
 }
 
 /** One of the host's own MCP servers, as it is configured rather than as a session is handed it. */
-export type ConfiguredMcpServer = StdioMcpServer | ConfiguredHttpMcpServer;
+export type ConfiguredMcpServer = ConfiguredStdioMcpServer | ConfiguredHttpMcpServer;
 
 /**
  * What running a tool does to the world.
@@ -133,6 +166,31 @@ export interface ToolCallFacts {
 }
 
 /**
+ * The wording of the question a person is asked before a host tool runs.
+ *
+ * VS Code's `IServerToolDisplay`, which a host tool answers from the call's
+ * input. Every backend that asks about the tool reads it: `confirmationTitle`
+ * is the card's title, `confirmationMessage` its sentence, and
+ * `hideConfirmationInput` drops the raw input from the card. The other three
+ * are the fields VS Code carries for its own activity, kept here so a tool's
+ * display is one shape whichever backend reads it.
+ */
+export interface ToolDisplay {
+  /** The name a person reads for the tool, when the question's title is not enough. */
+  displayName?: string;
+  /** What the tool is about to do, as a sentence. */
+  invocationMessage?: string;
+  /** What the tool did, once it is done. */
+  pastTenseMessage?: string;
+  /** The title of the question card. */
+  confirmationTitle?: string;
+  /** The sentence the question reads. */
+  confirmationMessage?: string;
+  /** Whether the raw input stays off the question, when the sentence already names it. */
+  hideConfirmationInput?: boolean;
+}
+
+/**
  * A tool the host contributes, with the session it was contributed to
  * already bound.
  *
@@ -165,6 +223,20 @@ export interface BoundTool {
    * backend's own policy in force. A deny list still wins over it.
    */
   confirm?: boolean;
+  /**
+   * The inputs that hold a path, carried from the `HostTool` that contributed
+   * it. The host holds a call to its session owner's folders by these, and a
+   * path under one of the owner's ask rules makes the call a managed ask.
+   */
+  paths?: readonly string[];
+  /**
+   * The wording of the question asked before this tool runs, carried from the
+   * `HostTool` that contributed it and wrapped so that a throw answers nothing.
+   *
+   * A backend reads it to word its question, instead of its own generic words.
+   * Absent leaves the backend's words as they are.
+   */
+  display?(input: Record<string, unknown>): ToolDisplay | undefined;
   /**
    * The client that runs this one, when it is a client's rather than the host's.
    *
@@ -470,11 +542,21 @@ export interface Start {
    * backend that is asked for nothing rather than one asked for an empty list.
    *
    * The Claude backend declares them to its CLI, and an agent that speaks ACP
-   * is handed the list on its `session/new`. A backend that cannot take MCP
-   * servers ignores them, as pi and cofold do: they reach the same servers
-   * through their own configuration.
+   * is handed the list on its `session/new`. The pi backend connects each
+   * server itself and offers its tools to pi's model. A backend that cannot take
+   * MCP servers ignores them, as cofold does: it reaches the same servers
+   * through its own configuration.
    */
   mcpServers?: Record<string, McpServer>;
+  /**
+   * Write one record to an MCP server's log, by the name a person gave it.
+   *
+   * The record reaches the connections subscribed to that server's channel,
+   * and nothing else. A backend that learns something about a server it runs
+   * writes it here; absent on a host that keeps no server logs, and then a
+   * backend writes none.
+   */
+  mcpServerLog?(server: string, line: McpTrafficLine): void;
   /**
    * The client plugins this session runs with, by the directory each was copied to.
    *
@@ -536,6 +618,26 @@ export interface Start {
    */
   terminals?: StartTerminals;
   /**
+   * The directory the session's shell is in now, as its shell integration last
+   * reported it, in the path syntax of the machine the shell runs in.
+   *
+   * A function because a shell moves while a session runs: a question about a
+   * command reads the directory at the moment it asks, so the command is shown
+   * in the folder it would actually run in. Absent where the host holds no
+   * shells, and for a shell in a machine, which has no integration and whose
+   * host path names nothing there.
+   */
+  shellDirectory?(): string | undefined;
+  /**
+   * The name of the machine this session runs in, when it is not the host's
+   * own: the `<id>` of the session's `computer://<id>`.
+   *
+   * A backend says it on a command's question as
+   * `vscode.terminalEnvironment`, so a person reads where the command runs.
+   * Absent for a session on the host, which is what that key's absence says.
+   */
+  computerName?: string;
+  /**
    * The host's output terminals, for a backend that has text to show.
    *
    * A terminal a backend writes into rather than a process it starts: the
@@ -576,11 +678,16 @@ export interface Start {
    * to the next `tools/list` - and leaving it out is `list`. `mayRun` is asked
    * before a call is run, which is how a backend that is not in the path of a
    * call still puts a question to a person.
+   *
+   * `name` is what this server is called as one of the session's MCP servers:
+   * it is the name the server's log channel carries, and traffic is recorded
+   * only where a name is given.
    */
   toolsServer?(options?: {
     runClient?: RunClientTool;
     toolsChanged?: ToolsChanged;
     mayRun?: MayRunTool;
+    name?: string;
   }): ToolsEndpoint | undefined;
   /**
    * Open a pass-through on the host's listener to one upstream MCP server,
@@ -615,6 +722,17 @@ export interface Start {
    * a variable in one session sets `shellInitScripts`, the session's own.
    */
   shellEnv?: ShellEnv;
+  /**
+   * The environment a backend spawns its agent program from.
+   *
+   * The host builds it once from its own environment: an allowlist of names
+   * a program needs to run, with the operator's `childEnvPass` over it. A
+   * backend spawns with `{ ...childEnv, ...the record's env }` and never from
+   * `process.env`, so a key the daemon holds does not reach a program whose
+   * tool calls can print it. Absent where a caller built no base, which a
+   * backend treats as an empty one.
+   */
+  childEnv?: Readonly<Record<string, string>>;
   /**
    * How to run a process in a machine, when the host holds a computer plugin.
    *
@@ -896,6 +1014,12 @@ export interface RestoredSubagent {
   description?: string;
   /** The worker's own conversation, in the protocol's shape. */
   turns: Bag[];
+  /**
+   * The other calls of the same chat that ran this worker again, such as
+   * Claude's `SendMessage` to it, each linked to the worker's chat as the
+   * spawning call is.
+   */
+  resumedBy?: string[];
 }
 
 /**

@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
+import { SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from '@ahpd/sdk';
 import type { ProviderConfiguration, SandboxConfigValue, Spawn, SpawnOptions } from '@ahpd/sdk';
 
 /*
@@ -86,8 +87,24 @@ export const SANDBOX_PROPERTY = {
 } as const;
 
 /**
+ * VS Code's root `sandboxProfile` property: the profile a client assigned to
+ * this host, a copy of its settings laid over the root `sandbox`. No property
+ * is required, so `{}` is how a client clears the assignment.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sandboxConfigSchema.ts#L211-L221
+ */
+export const SANDBOX_PROFILE_PROPERTY = {
+  type: 'object',
+  title: 'Sandbox Profile',
+  properties: {
+    id: { type: 'string', title: 'ID' },
+    name: { type: 'string', title: 'Name' },
+    sandbox: SANDBOX_PROPERTY,
+  },
+} as const;
+
+/**
  * The plugin's provider configuration: the root `sandbox` property and the
- * entry a client draws its page from, the one sandbox setting the plugin
+ * entry a client draws its page from, the sandbox settings the plugin
  * declares. A chat's switch is the SDK's `SANDBOX_ENABLED_PROPERTY`, which a
  * backend whose commands start through `Start.computers.sandboxed` declares.
  */
@@ -95,8 +112,11 @@ export const sandboxConfiguration: ProviderConfiguration = {
   provider: 'sandbox',
   title: 'Agent Sandbox',
   description: 'The sandbox an agent\'s commands and MCP servers run in, wherever its session runs.',
-  settings: [{ key: 'sandbox', group: 'Agent Sandbox' }],
-  properties: { sandbox: SANDBOX_PROPERTY },
+  settings: [
+    { key: SANDBOX_ROOT_KEY, group: 'Agent Sandbox' },
+    { key: SANDBOX_PROFILE_KEY, group: 'Agent Sandbox' },
+  ],
+  properties: { [SANDBOX_ROOT_KEY]: SANDBOX_PROPERTY, [SANDBOX_PROFILE_KEY]: SANDBOX_PROFILE_PROPERTY },
 };
 
 /**

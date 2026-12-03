@@ -1,14 +1,21 @@
 import { compareProtocolVersions, negotiateProtocolVersion, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from '@microsoft/agent-host-protocol';
 import { RUN_HISTORY_LIMIT } from '../automations/automations.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
-import { multipleChatProvidersOn } from '../vscoderootconfig.js';
+import { MULTIPLE_CHAT_PROVIDERS, multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { uriOf } from '../resources/fileuri.js';
 import { bag, str } from '../utils/values.js';
 import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
+import { SCHEDULED_CHAT_EXISTING_CONVERSATION } from '../vscode/scheduledchat.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
+import { CLIENT_FORWARDING_CAPABILITY } from './forwarding.js';
+import { dispatchNeeds, heldToGrants } from './gate.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
+import { acceptFlowControl, createWindow, deliver, hold, release } from './windowed.js';
+import type { FlowControl, Window } from './windowed.js';
 import { BANG } from './common.js';
+import { bounded } from './reach.js';
 import type { Bag } from '../types/common.js';
+import type { Defer } from '../types/rpc.js';
 import type { ConnectionContext, HostContext } from './context.js';
 import type { Held } from './state.js';
 
@@ -23,7 +30,7 @@ import type { Held } from './state.js';
 export interface Handshake {
   initialize: (params: Record<string, unknown>) => Promise<unknown>;
   ping: () => Promise<unknown>;
-  reconnect: (params: Record<string, unknown>) => Promise<unknown>;
+  reconnect: (params: Record<string, unknown>, defer?: Defer) => Promise<unknown>;
   authenticate: (params: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -113,6 +120,21 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
     const declared = bag(meta);
     connection.legacySessionUris = window && declared['vscode.ahpSessionUris'] !== true;
     connection.legacyChatUris = window && declared['vscode.ahpChatUris'] !== true;
+  };
+
+  /**
+   * Whether this connection's `initialize` may turn the chats-on-several-agents
+   * gate on, under the rules of a root push of the key: a host with no users
+   * trusts the connection, and one with users asks its principal for the grant
+   * a push of `multipleChatProviders.enabled` needs.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1086-L1100
+   */
+  const mayEnableMultipleChatProviders = (): boolean => {
+    if (!heldToGrants(connection, options.users !== undefined)) return true;
+    const who = connection.principal;
+    if (who === undefined || (who.standing !== undefined && !who.standing())) return false;
+    const needed = dispatchNeeds(ROOT, 'other', { type: 'root/configChanged', config: { [MULTIPLE_CHAT_PROVIDERS]: true } });
+    return needed === undefined || who.can(needed);
   };
 
   /**
@@ -365,12 +387,39 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        */
       connection.clientId = typeof params.clientId === 'string' ? params.clientId : '';
       /*
+       * Whether this client serves the Git credentials and agents a process
+       * here may ask it for. Kept against the connection, because a request
+       * goes to it, and read again on a `reconnect`, which carries no
+       * capabilities of its own.
+       */
+      const saidForwarding = bag(params._meta)[CLIENT_FORWARDING_CAPABILITY] === true;
+      ctx.forwarding.clientArrived(connection, saidForwarding);
+      /*
        * What this connection agreed to, kept for every later delivery: an
        * action introduced after this version is not sent to it, live or in a
        * replay. Read before the snapshots below, which are answered whole.
        */
       connection.protocolVersion = agreed;
       connection.arrival = 'initialize';
+      /*
+       * A window that asks for chats on several agents before the answer that
+       * says whether it has them: VS Code turns its gate on here, so a client
+       * with the setting on is spared a re-initialize after mirroring it into
+       * the root config. This host sets the same key, said on the root as any
+       * change of it is.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostMultipleChatProvidersMeta.ts#L8-L17
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1161-L1164
+       */
+      if (bag(params._meta)['vscode.multipleChatProviders'] === true
+        && !multipleChatProvidersOn(ctx.rootConfig) && mayEnableMultipleChatProviders()) {
+        ctx.rootConfig[MULTIPLE_CHAT_PROVIDERS] = true;
+        ctx.dispatch(ROOT, { type: 'root/configChanged', config: { [MULTIPLE_CHAT_PROVIDERS]: true } });
+        ctx.persistRootConfig();
+        // The two effects a push of the key has.
+        for (const chat of ctx.byChat.keys()) ctx.updateChatMovability(chat);
+        for (const uri of ctx.sessions.keys()) ctx.changesetsAndMetaChanged(uri);
+      }
+      // A hub that offers the standing check is one a node may ask before relayed work starts.
       const standingCheck = rememberStandingCapability(connection, params._meta);
       clientVersions.set(connection.clientId, agreed);
       // Met, so a later `reconnect` under this id is answerable.
@@ -476,13 +525,31 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
       // between two of its subscribes.
       ctx.reconcile();
       log(`${connection.clientId} connected, speaking ${agreed}`);
+      // A hub that answers the check reached this node again: work it held is asked about once more.
       if (standingCheck) queueMicrotask(() => { ctx.standingHubInitialized(connection); });
+      /*
+       * Where a window's folder dialog opens.
+       *
+       * Under `controlled`, a person starts at the first folder they reach -
+       * the daemon's first `path` when they name none - so a member is not
+       * shown a folder the rest of their commands would refuse. Root, a
+       * plugin, `full` and a host with no users file start where every
+       * connection started before `fileAccess`.
+       */
+      const start = bounded(options, connection) ? connection.principal?.folders?.[0] ?? dir : dir;
       return {
         protocolVersion: agreed,
         serverSeq: ctx.serverSeq,
         serverInfo: { name: 'ahpd', version: options.diagnostics?.version ?? '0.0.1' },
         snapshots,
-        defaultDirectory: uriOf(dir),
+        defaultDirectory: uriOf(start),
+        /*
+         * Outbound TCP channels, which every direct connection to this host
+         * may open. Presence is what permits `createTcpConnection` (AHP
+         * 1.1.0): the destination resolves on this host's network, and the
+         * bytes travel on a windowed channel of this connection alone.
+         */
+        tcpConnections: {},
         /*
          * The path style of the process this host runs in, as VS Code's host
          * says it at every start: a client joins and splits this host's paths
@@ -576,6 +643,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
          * worktree five are its dev container flow.
          */
         _meta: {
+          // The node answers this check, and says so, so a hub knows it can relay work that depends on a person.
           ...(standingCheck ? { [STANDING_CHECK]: true } : {}),
           'vscode.removeSessionArtifact': true,
           'vscode.detachedWorktrees': true,
@@ -604,6 +672,12 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           ...([...agents.values()].some((one) => one.importConversation !== undefined)
             ? { 'vscode.createSessionImport': true }
             : {}),
+          // A side chat may leave out the text of the turn it was made from,
+          // where an agent of this host can start one at all.
+          // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostSideChatMeta.ts#L9-L24
+          ...([...agents.values()].some((one) => one.chats?.sideChat === true)
+            ? { 'vscode.sideChatWithoutContext': true }
+            : {}),
           'vscode.getAgentHostSessionStateFile.chat': true,
           // A debug-log collection its window follows may be called off.
           'vscode.debugLogsCancellation': true,
@@ -618,6 +692,15 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
             'vscode.agentHostTiming': true,
             'vscode.chatUserInteractionTiming': true,
           } : {}),
+          /*
+           * The client's Git credentials and agents, answered only to a client
+           * that said the capability, and only while the root key that opens
+           * the sockets is on. A window that reads none serves none.
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostClientForwardingMeta.ts#L8-L17
+           */
+          ...(saidForwarding && ctx.rootConfig.clientForwarding === true
+            ? { [CLIENT_FORWARDING_CAPABILITY]: true }
+            : {}),
           // A run of this host's automations needs no client connected. The
           // reference client offers a host's automations only where it says
           // so, so it goes with the `automations` capability above.
@@ -633,6 +716,9 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
             'vscode.automationHistory': true,
             'vscode.automationHistoryReceipts': true,
             'vscode.automationHistoryDeletionState': true,
+            // A scheduled chat may be delivered into a chat that already exists.
+            // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts#L84-L104
+            [SCHEDULED_CHAT_EXISTING_CONVERSATION]: true,
           } : {}),
           /*
            * The automations catalogue narrowed to one owner, as an RFC 6570
@@ -666,6 +752,12 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // Docker, or no Dev Container CLI, omits it and is never asked -
           // decision `a-dev-container-is-reached-by-docker-exec`.
           ...(containersReady ? { 'vscode.devContainers': true } : {}),
+          // The folders that have a container, so a window offers one to
+          // reconnect to rather than only a folder to make one from.
+          ...(containersReady ? { 'vscode.devContainerFolderContainers': true } : {}),
+          // Which engines a container can be made in, so a client asks before
+          // it offers a source the host cannot make one for.
+          ...(containersReady ? { 'vscode.devContainerEngines': true } : {}),
           // The environments the same launcher makes, which a client reads
           // before it offers New Dev Container: a container made from an image
           // rather than from a folder's `devcontainer.json`.
@@ -714,7 +806,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
      * the buffer. Replay is cheap and exact; a snapshot is neither, and
      * is what an hour-long disconnection gets.
      */
-    reconnect: async (params) => {
+    reconnect: async (params, defer) => {
       const clientId = typeof params.clientId === 'string' ? params.clientId : connection.clientId;
       /*
        * A client this host has never met, refused - and refused with this
@@ -760,6 +852,8 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
       }
       connection.clientId = clientId;
       attached(clientId);
+      // The capability it said at `initialize` is not said again here.
+      ctx.forwarding.clientResumed(connection, bag(params._meta)[CLIENT_FORWARDING_CAPABILITY] === true);
       // Held to the version this client agreed at `initialize`, which a
       // `reconnect` offers none of, live and in its replay.
       const agreed = clientVersions.get(clientId);
@@ -835,10 +929,56 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // A session whose agent has gone, or one this client may no
           // longer see. Named, so the client drops it rather than waiting
           // on a channel that will never speak again, and owed nothing.
+          //
+          // A TCP channel is here for a different reason: it belongs to the
+          // transport that made it and is never restored on reconnect, so a
+          // client that asks for one back is told it is missing. Its snapshot
+          // is omitted for the same reason, since it was never resumed.
+          // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/LOCAL_ENDPOINT.md#L111
           missing.push(channel);
           ctx.clearBaselineDebt(clientId, meantBy(channel));
         }
       }
+      /*
+       * The windowed subscriptions a reconnect asks to keep, accepted where the
+       * channel was resumed. Each is answered with its accepted limits and a
+       * snapshot recovery: the client replaces its state with a fresh
+       * `channel/snapshot` sent through its window.
+       */
+      const windowed: { meant: string; channel: string; flow: FlowControl; window: Window }[] = [];
+      const windowedMeans = new Set<string>();
+      const offered = (params.windows as { items?: unknown } | undefined)?.items;
+      if (Array.isArray(offered)) {
+        for (const item of offered) {
+          if (typeof item !== 'object' || item === null) continue;
+          const one = item as Record<string, unknown>;
+          const channel = String(one.channel ?? '');
+          const meant = meantBy(channel);
+          if (!resumed.has(meant)) continue;
+          const flow = acceptFlowControl(meant, one);
+          if (flow === undefined) continue;
+          const window = createWindow(meant, flow, connection.peer);
+          hold(window);
+          conn.windows.set(meant, window);
+          windowedMeans.add(meant);
+          windowed.push({ meant, channel: resumed.get(meant) as string, flow, window });
+        }
+      }
+      /*
+       * Each windowed subscription's snapshot is queued, held, before the
+       * connection joins the watch list, so an action said while a later
+       * channel is read cannot overtake it. The windows are released once the
+       * reconnect's result is written, as `subscribe` releases its window.
+       */
+      for (const one of windowed) {
+        const snapshot = await snapshotOf(one.meant, connection);
+        if (snapshot === undefined) continue;
+        projectSnapshot(connection, one.channel, snapshot);
+        ctx.clearBaselineDebt(clientId, one.meant);
+        deliver(one.window, 'channel/snapshot', { channel: one.meant, snapshot });
+      }
+      if (defer === undefined) for (const one of windowed) release(one.window);
+      else defer(() => { for (const one of windowed) release(one.window); });
       /*
        * Every channel it came back for joins at once, once each is read, so
        * no action reaches it both live and in the replay below, as the
@@ -880,22 +1020,33 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           type: 'replay',
           // Each under the held name, the automations catalogue among them.
           actions: replayable.flatMap((held) => {
-            if (held.serverSeq <= since || !resumed.has(held.channel)) return [];
+            if (held.serverSeq <= since || !resumed.has(held.channel) || windowedMeans.has(held.channel)) return [];
             const envelope = projectActionForClient(connection, held);
             return envelope === undefined ? [] : [envelope];
           }),
           missing,
+          ...(windowed.length > 0
+            ? { windows: { items: windowed.map((one) => ({ channel: one.channel, flowControl: one.flow, recovery: 'snapshot' })) } }
+            : {}),
         };
       }
       log(`${clientId} came back at ${since}, ${owes ? 'owed a baseline' : `behind ${oldest}`} - snapshotting`);
       const snapshots = [];
       for (const channel of resumed.values()) {
+        // A windowed subscription's snapshot already went out, held, above.
+        if (windowedMeans.has(meantBy(channel))) continue;
         const snapshot = await snapshotOf(meantBy(channel), connection);
         if (snapshot === undefined) continue;
         ctx.clearBaselineDebt(clientId, projectSnapshot(connection, channel, snapshot));
         snapshots.push(snapshot);
       }
-      return { type: 'snapshot', snapshots };
+      return {
+        type: 'snapshot',
+        snapshots,
+        ...(windowed.length > 0
+          ? { windows: { items: windowed.map((one) => ({ channel: one.channel, flowControl: one.flow, recovery: 'snapshot' })) } }
+          : {}),
+      };
     },
     /**
      * A token for something this host advertised.
@@ -938,6 +1089,17 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         throw new RpcError(INVALID_PARAMS, 'accountId must be a nonempty string');
       const accountId = params.accountId as string | undefined;
       /*
+       * The client's OpenID Connect ID token, read from the request as it
+       * arrives because the installed protocol package has no field for it.
+       * It is refused when it is there and empty, as `accountId` is, and kept
+       * with the token otherwise. The specification calls it account
+       * information rather than a credential, so nothing here spends it.
+       * https://github.com/microsoft/agent-host-protocol/blob/c6388ccc/docs/specification/authentication.md#L175-L195
+       */
+      if (params.idToken !== undefined && (typeof params.idToken !== 'string' || params.idToken.length === 0))
+        throw new RpcError(INVALID_PARAMS, 'idToken must be a nonempty string');
+      const idToken = params.idToken as string | undefined;
+      /*
        * A backend's own resource, or one of its MCP servers'.
        *
        * The second kind is advertised on a server's `authRequired` state
@@ -973,17 +1135,20 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        * to revoke authentication" - and the reference host deletes what
        * it held on one. This answered `-32602`, which left a client that
        * had signed out with no way to say so: its next session here would
-       * have started on a credential it no longer meant to lend. Nothing
-       * running on a backend credential can give it back: it was spent at
-       * start and is already in that backend's environment.
+       * have started on a credential it no longer meant to lend.
        *
-       * A targeted MCP server sends its credential on each request. It drops
-       * its copy as well, so a turn's credential stops reaching the server
-       * when the client revokes it.
+       * With a target, the token kept for that server is the one that goes:
+       * the protocol limits a revocation to its target. The session's backend
+       * is told, as it is told of an expiry, so it drops its copy and draws
+       * the server needing a sign-in again. A revoke with no target tells
+       * nothing running: a backend's own credential was spent at start, and
+       * what is already running has it in its environment and no way to give
+       * it back.
        */
       if (token === '') {
         const had = connection.tokens.delete(key);
         forgetExpiry(key);
+        // A client revoking its own token already knows why it went away.
         if (had && target !== undefined) await expiredOnServer(resource, target);
         const signedOut = target === undefined && options.users !== undefined && resource === authenticationResource()
           && connection.principal !== undefined && connection.root !== true;
@@ -1110,6 +1275,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         scopes,
         ...(target === undefined ? {} : { target }),
         ...(accountId === undefined ? {} : { accountId }),
+        ...(idToken === undefined ? {} : { idToken }),
         ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1000 } : {}),
       });
       void fire({ type: 'authenticated', client: connection.clientId || 'anonymous', resource });

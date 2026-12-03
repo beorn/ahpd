@@ -12,10 +12,11 @@
  * reported - so the commands, and what they answer, belong to the Docker fixture.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'jsonc-parser';
+import { makeFolder, replaceFile, takeLock } from './lock.mjs';
 
 const state = process.env.DEVCONTAINER_FAKE_STATE;
 if (state === undefined) {
@@ -37,39 +38,11 @@ const locked = (write) => {
   const docker = process.env.DOCKER_FAKE_STATE;
   if (docker === undefined) return write();
   const lock = `${docker}.lock`;
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
-    try { mkdirSync(lock); break; }
-    catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      try { if (Date.now() - statSync(lock).mtimeMs > 10_000) rmdirSync(lock); }
-      catch {}
-      Atomics.wait(pause, 0, 0, 2);
-    }
-  }
+  takeLock(lock, 10_000);
   try { return write(); }
   finally {
     try { rmdirSync(lock); }
     catch {}
-  }
-};
-
-/**
- * Rename over a file, again on a refusal: Windows will not rename over a file
- * another process has open, and a test reading the state between calls is one.
- * Linux never refuses, so this loop runs once there.
- */
-const replace = (from, to) => {
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (let tries = 0; ; tries++) {
-    try {
-      renameSync(from, to);
-      return;
-    }
-    catch (error) {
-      if ((error.code !== 'EPERM' && error.code !== 'EBUSY' && error.code !== 'EACCES') || tries >= 100) throw error;
-      Atomics.wait(pause, 0, 0, 10);
-    }
   }
 };
 
@@ -82,7 +55,7 @@ held.calls.push(args);
 // it half written.
 const keep = () => {
   writeFileSync(`${state}.${process.pid}`, JSON.stringify(held));
-  replace(`${state}.${process.pid}`, state);
+  replaceFile(`${state}.${process.pid}`, state);
 };
 
 if (args.includes('--version')) {
@@ -142,13 +115,8 @@ if (verb === 'up') {
    * overlapped, said by a file beside the state that nothing else writes.
    */
   const running = `${state}.up`;
-  let alone = true;
-  try { mkdirSync(running); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    alone = false;
-    writeFileSync(`${state}.overlapped`, '');
-  }
+  const alone = makeFolder(running);
+  if (!alone) writeFileSync(`${state}.overlapped`, '');
   process.on('exit', () => {
     if (!alone) return;
     try { rmdirSync(running); }
@@ -415,7 +383,7 @@ if (verb === 'up') {
         made.containerId = known.id ?? known.name;
       }
       writeFileSync(`${docker}.${process.pid}.tmp`, JSON.stringify(record));
-      replace(`${docker}.${process.pid}.tmp`, docker);
+      replaceFile(`${docker}.${process.pid}.tmp`, docker);
     });
     if (missing !== undefined) {
       failed(`Error response from daemon: pull access denied for vsc-${base}, repository does not exist or may require 'docker login'`);

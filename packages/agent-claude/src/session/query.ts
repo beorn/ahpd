@@ -1,6 +1,6 @@
 import { getSessionInfo, startup } from '@anthropic-ai/claude-agent-sdk';
 import type { Query as SdkQuery } from '@anthropic-ai/claude-agent-sdk';
-import { idOf, mergeLogicalTurnUsage, reason, steerPart } from '@ahpd/sdk';
+import { childEnvironment, heldBackLog, idOf, mergeLogicalTurnUsage, reason, steerPart } from '@ahpd/sdk';
 import type { Bag } from '@ahpd/sdk';
 import type { HookCallback, Options, query, SDKUserMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import { clearFor } from '../catalog.js';
@@ -9,6 +9,7 @@ import { clisOn, closeCli, forgetCli, isClosed, keepCli, ownedBy, processOf, sto
 import { bag, list, str, UUID } from './common.js';
 import type { PendingSdkMessage, SessionContext } from './context.js';
 import { contextOf } from './contextusage.js';
+import { createHookNotices } from './hooknotices.js';
 import { ownSpawn, withStderr } from './ownspawn.js';
 import type { SpawnedProcess } from '../spawn.js';
 import type { OwnCli, SpawnAsked } from './ownspawn.js';
@@ -150,6 +151,19 @@ export function createQuery(ctx: SessionContext): Query {
    * turn and the CLI is restarted onto whatever they say now.
    */
   const fromPreset = (): Bag => queryOptionsOf(ctx.values);
+  /**
+   * The environment the CLI starts from: the host's base with the record's own
+   * `env` over it, `null` removing a name. Never `process.env`, which the SDK
+   * gives a CLI that is handed no `env`.
+   */
+  const cliBase = (): Bag => {
+    const out: Bag = { ...(ctx.options.childEnv ?? childEnvironment(process.env).env) };
+    for (const [name, one] of Object.entries(ownEnvOf(ctx.values))) {
+      if (one === null) delete out[name];
+      else out[name] = one;
+    }
+    return out;
+  };
 
   /**
    * The tools taken from the model: `TodoWrite`, `TaskCreate`, `TaskUpdate`,
@@ -174,6 +188,7 @@ export function createQuery(ctx: SessionContext): Query {
     };
   };
 
+  const hookNotices = createHookNotices();
   const stopped: Query['stopped'] = { backgroundTasks: [], sessionCrons: [] };
   const keepStopped: HookCallback = async (input) => {
     if (input.hook_event_name !== 'Stop') return {};
@@ -322,7 +337,7 @@ export function createQuery(ctx: SessionContext): Query {
   const taskToolsEnv = (): Bag => {
     if (ctx.values['enableTasks'] !== false || hostHoldsTasks(ctx.values, ctx.offering)) return {};
     const env = ctx.options.spawn === undefined
-      ? signedIn(fromPreset().env as Bag | undefined ?? process.env)
+      ? signedIn(cliBase())
       : inMachine();
     if (env.CLAUDE_CODE_ENABLE_TASKS !== undefined) return {};
     return { env: { ...env, CLAUDE_CODE_ENABLE_TASKS: '0' } };
@@ -463,7 +478,7 @@ export function createQuery(ctx: SessionContext): Query {
       out.settings = { ...settings, env: { ...bag(settings.env), ...set } };
     }
     if (removed.length > 0) {
-      const env: Bag = { ...bag(options.env ?? process.env) };
+      const env: Bag = { ...bag(options.env ?? cliBase()) };
       for (const name of removed) delete env[name];
       out.env = env;
     }
@@ -546,6 +561,15 @@ export function createQuery(ctx: SessionContext): Query {
       systemPrompt: { type: 'preset' as const, preset: 'claude_code' as const },
       includePartialMessages: true,
       /*
+       * What the person's hooks did, which the CLI reports only when asked.
+       *
+       * A `hook_response` says a hook failed and whether it wrote a warning,
+       * and an `informational` says a prompt was blocked. SessionStart and
+       * Setup are sent either way; every other hook event is not. ahpd's own
+       * callback hooks end in `:Callback`, and `hooknotices.ts` leaves them out.
+       */
+      includeHookEvents: true,
+      /*
        * Which of the CLI's settings files this session loads.
        *
        * A project's settings declare hooks, which are commands this host runs,
@@ -576,14 +600,13 @@ export function createQuery(ctx: SessionContext): Query {
        * The SDK's `env` *replaces* the subprocess environment rather than
        * merging with it, so handing it a lone credential is a subprocess with
        * no `PATH` and no `HOME` - which fails as something that has nothing to
-       * do with authentication. Absent when the record names no variable, the
-       * turn runs on no login and nobody pushed a token: the subprocess then
-       * inherits the daemon's environment, as an automation's does.
+       * do with authentication. Always set, from the host's base: a query with
+       * no `env` gives the CLI the daemon's whole environment.
        */
       ...fromPreset(),
       ...settingsOption(),
       ...(managed === undefined ? {} : { managedSettings: managed }),
-      ...(ctx.login !== undefined || ctx.options.env ? { env: signedIn(fromPreset().env as Bag | undefined ?? process.env) } : {}),
+      env: signedIn(cliBase()),
       // In a machine, the env above is replaced by the variant's own alone.
       ...(ctx.options.spawn === undefined ? {} : { env: inMachine() }),
       // The switch for the task tools Claude keeps to itself.
@@ -753,7 +776,12 @@ export function createQuery(ctx: SessionContext): Query {
       if (ctx.unwritten) ctx.sdkSessionId = undefined;
     }
     const options = optionsFor(agent, first, cut);
-    ctx.cliEnv = options.env ?? process.env;
+    ctx.cliEnv = (options.env ?? cliBase()) as NodeJS.ProcessEnv;
+    heldBackLog(
+      'claude',
+      Object.keys(process.env).filter((name) => ctx.cliEnv?.[name] === undefined).sort(),
+      (line, level) => { ctx.options.log?.(line, level); },
+    );
     // The CLI is spawned through this host's hook, so a later start can wait
     // for its process to exit (`ownSpawn`).
     let own: OwnCli | undefined;
@@ -1098,6 +1126,11 @@ export function createQuery(ctx: SessionContext): Query {
   };
 
   const consume = async (mine: ReturnType<typeof query>): Promise<void> => {
+    // Whether the command being answered named its prompts, as its `status`
+    // frame or first message said; unknown until one says.
+    let commandNamed: boolean | undefined;
+    // Whether any command of this CLI has named its prompts.
+    let namesPrompts = false;
     try {
       for await (const raw of mine) {
         // A CLI put away for the next send to start again is read no further,
@@ -1106,6 +1139,10 @@ export function createQuery(ctx: SessionContext): Query {
         if (ctx.rebind === mine || ctx.query !== mine || isClosed(mine)) break;
         const message = bag(raw as unknown);
         const type = str(message.type);
+        if ((type === 'system' && str(message.subtype) === 'status') || (type === 'stream_event' && str(bag(message.event).type) === 'message_start')) {
+          commandNamed = list(message.user_message_uuids).length > 0 || str(message.user_message_uuid) !== undefined;
+          if (commandNamed) namesPrompts = true;
+        }
         // Every message carries it, so this needs no particular one to arrive.
         // The CLI is kept under the id it writes as well, which a CLI that
         // named its own conversation says here first.
@@ -1131,6 +1168,31 @@ export function createQuery(ctx: SessionContext): Query {
             ctx.stopAnswers = undefined;
             void mine.interrupt().catch(() => {});
           }
+        }
+
+        /*
+         * What a person's hook did, in the turn it ran in.
+         *
+         * A hook's response and the line that shows it carry no turn of their
+         * own, so they go to the chat of the agent they ran for: the worker a
+         * `parent_tool_use_id` names, the agent that made the call a
+         * `tool_use_id` names, or the lead. A notice with no turn open, such
+         * as a SessionStart hook's, has nowhere to show and is dropped.
+         */
+        if (type === 'system' && (str(message.subtype) === 'hook_response' || str(message.subtype) === 'informational')) {
+          const part = str(message.subtype) === 'hook_response'
+            ? hookNotices.response(message)
+            : hookNotices.informational(message);
+          if (part !== undefined) {
+            const parent = str(message.parent_tool_use_id) ?? '';
+            const call = str(message.tool_use_id);
+            const scope = parent !== ''
+              ? ctx.scopeFor(parent)
+              : call === undefined ? ctx.mainScope : ctx.scopeOfCall(call) ?? ctx.mainScope;
+            ctx.openTurn(scope);
+            ctx.addPart(scope, part);
+          }
+          continue;
         }
 
         // The message stream's own init. Capabilities come from the control
@@ -1280,8 +1342,14 @@ export function createQuery(ctx: SessionContext): Query {
          * and the second finds it ended.
          */
         if (type === 'system' && str(message.subtype) === 'task_started') {
-          const id = str(message.tool_use_id);
+          /*
+           * A subagent run again is named by the call that ran it first,
+           * whichever call this frame names: its chat, its row and its end are
+           * that call's.
+           */
+          ctx.resumeRun(message);
           const task = str(message.task_id);
+          const id = (task === undefined ? undefined : ctx.agentOfTask.get(task)) ?? str(message.tool_use_id);
           if (id !== undefined) ctx.background.add(id);
           if (id !== undefined && task !== undefined && !ctx.completed.has(id)) ctx.tasks.set(id, task);
           /*
@@ -1319,8 +1387,8 @@ export function createQuery(ctx: SessionContext): Query {
           continue;
         }
         if (type === 'system' && str(message.subtype) === 'task_notification') {
-          const id = str(message.tool_use_id);
           const task = str(message.task_id);
+          const id = (task === undefined ? undefined : ctx.agentOfTask.get(task)) ?? str(message.tool_use_id);
           const status = str(message.status);
           if (status === 'completed' || status === 'failed' || status === 'stopped') {
             if (task !== undefined) ctx.dropTask(task);
@@ -1366,7 +1434,21 @@ export function createQuery(ctx: SessionContext): Query {
         // The status of a request the CLI retries, which says whether the API
         // answered it at all.
         if (type === 'system' && str(message.subtype) === 'api_retry') ctx.retried(message);
-        if (type === 'stream_event') { ctx.streamed(bag(message.event), str(message.parent_tool_use_id) ?? ''); continue; }
+        if (type === 'stream_event') {
+          /*
+           * The frame's own fields, which the API event inside it lacks: the
+           * ids a model call's record is read by, and how long its first token
+           * took.
+           */
+          const sessionId = str(message.session_id);
+          const uuid = str(message.uuid);
+          ctx.streamed(bag(message.event), str(message.parent_tool_use_id) ?? '', {
+            ...(sessionId === undefined ? {} : { sessionId }),
+            ...(uuid === undefined ? {} : { uuid }),
+            ...(typeof message.ttft_ms === 'number' ? { ttftMs: message.ttft_ms } : {}),
+          });
+          continue;
+        }
         if (type === 'assistant') {
           // A failure of the turn's login that the turn does not show.
           if (ctx.refused(message)) continue;
@@ -1424,7 +1506,24 @@ export function createQuery(ctx: SessionContext): Query {
            * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeMapSessionEvents.ts#L568-L577
            */
           const subtype = str(message.subtype);
-          const errorText = subtype === 'success'
+          /*
+           * The abort of a steering preempt, which is not a failure.
+           *
+           * A steering message sent at `priority: 'now'` aborts the request in
+           * flight, and a request aborted before the model wrote anything ends
+           * in an `error_during_execution` that names the turn's prompt. While a
+           * steering message of that turn is with the CLI, such a result ends
+           * nothing and shows nothing, as the `success` result of the same
+           * abort already does: the turn ends at the result that names the
+           * steering message. Any other error still fails the turn.
+           */
+          const named = list(message.user_message_uuids).map(String);
+          if (str(message.user_message_uuid) !== undefined) named.push(String(message.user_message_uuid));
+          const owners = named.map((uuid) => ctx.yielded.get(uuid)?.turnId);
+          const preempted = subtype === 'error_during_execution' && message.terminal_reason === 'aborted_streaming'
+            && running !== undefined && owners.includes(running)
+            && [...ctx.toYield, ...ctx.yielded.values()].some((pending) => pending.turnId === running && pending.steeringPendingId !== undefined);
+          const errorText = preempted ? undefined : subtype === 'success'
             ? (message.is_error === true ? str(message.result) ?? '' : undefined)
             : subtype === 'error_during_execution' ? list(message.errors).map(String).join('\n') : undefined;
           /*
@@ -1445,9 +1544,17 @@ export function createQuery(ctx: SessionContext): Query {
            * result that names none comes from a CLI that names nothing, and
            * answers every yielded entry.
            */
-          const named = list(message.user_message_uuids).map(String);
-          if (str(message.user_message_uuid) !== undefined) named.push(String(message.user_message_uuid));
-          const owners = named.map((uuid) => ctx.yielded.get(uuid)?.turnId);
+          /*
+           * A result that names no prompt, for a command whose own frames named
+           * none while the CLI names the prompts of the others, is a command of
+           * the CLI's own, such as the answer to a background
+           * task's notification. It answers no prompt of this host's, so it
+           * ends no turn and clears no yielded entry: a turn it ended while the
+           * CLI went on would leave steering declined until the CLI's real end.
+           */
+          const own = named.length === 0 && namesPrompts && commandNamed === false;
+          commandNamed = undefined;
+          if (own) continue;
           if (named.length === 0) ctx.yielded.clear();
           for (const uuid of named) ctx.yielded.delete(uuid);
           ctx.parentSdkUuid = undefined;
@@ -1519,7 +1626,9 @@ export function createQuery(ctx: SessionContext): Query {
               // same place cache writes go, rather than beside them as fields
               // of their own.
               const total: Bag = used ?? {};
-              const meta: Bag = { ...bag(ctx.withLogin(total)._meta) };
+              // The login and the last model call ride the tokens' `_meta`, as
+              // the streaming usage's do.
+              const meta: Bag = { ...bag(ctx.withModelCall(ctx.withLogin(total))._meta) };
               if (cost !== undefined) meta['ahpd.cost'] = cost;
               if (figure !== undefined) {
                 meta.contextAttribution = figure.attribution;
@@ -1580,7 +1689,7 @@ export function createQuery(ctx: SessionContext): Query {
           ctx.interrupted = false;
           // About the session rather than the turn: it reads into
           // `Status.Error` and into the summary, and the next turn clears it.
-          if (message.is_error === true && !stopped) ctx.failed = wrong ?? 'The turn failed';
+          if (message.is_error === true && !stopped && !preempted) ctx.failed = wrong ?? 'The turn failed';
           /*
            * The account's own answer for every window, asked once the turn has
            * ended and at most once a minute for each login. It is not awaited:

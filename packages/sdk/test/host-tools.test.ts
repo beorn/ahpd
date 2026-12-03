@@ -1,7 +1,6 @@
 import { loggerOf } from '../src/log.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -33,6 +32,7 @@ import {
 } from './support/host.js';
 import { WORK, WORK_URI } from './support/work.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
 
@@ -175,7 +175,7 @@ describe('tools the host contributes', () => {
     const dirs: string[] = [];
     // Awaited, with retries: on Windows a process the case started can hold the folder a moment longer.
     afterEach(async () => {
-      for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      for (const dir of dirs.splice(0)) await clearFolderSoon(dir);
     });
     /** A folder that is not a git repository, made fresh for one case. */
     const plainFolder = (): string => {
@@ -341,7 +341,7 @@ describe('tools the host contributes', () => {
       expect(added[0]).toMatch(/^claude:\/[0-9a-f-]+$/);
     });
 
-    it('creates a chat in the current session for currentSession work, and refuses a workspace with it', async () => {
+    it('creates a chat in the current session for currentSession work, and refuses a workspace that is no folder URI', async () => {
       const { client, peer: p, uri } = await withTools();
       await client.handle({ method: 'subscribe', params: { channel: uri } });
       const said = await call('create_session', { relationship: 'currentSession', title: 'Tests', prompt: 'write the tests' }, 0);
@@ -349,7 +349,8 @@ describe('tools the host contributes', () => {
       await settle();
       const added = actions(p, uri).find((one) => one.action.type === 'session/chatAdded');
       expect((added?.action.summary as { title?: string } | undefined)?.title).toBe('Tests');
-      expect(await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', workspace: '/tmp' }, 0)).toContain('only valid with relationship "independent"');
+      expect(await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', workspace: '/tmp' }, 0))
+        .toContain('must be an absolute file URI with no query or fragment');
       expect(await call('create_session', { relationship: 'sideways', title: 'x', prompt: 'y' }, 0)).toContain('relationship must be');
     });
 
@@ -787,15 +788,17 @@ describe('tools the host contributes', () => {
       // A first turn, ended, so the session's backend is up and it is at rest.
       await atRest(client, uri);
       await settle(8);
-      // No turn, and any argument at all, are VS Code's refusals.
-      expect(await call('isolate_session', {})).toContain('requires an active turn');
+      // No turn, and any other argument, are VS Code's refusals.
+      expect(await call('isolate_session', { folders: [repo] })).toContain('requires an active turn');
       client.handle({
         method: 'dispatchAction',
         params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'continue this task without changing the checkout' } } },
       });
       await settle();
-      expect(await call('isolate_session', { workspaceFolder: repo })).toBe('isolate_session takes no arguments.');
-      expect(await call('isolate_session', {}))
+      const refusal = `isolate_session takes 'folders': the absolute paths, each once, of folders of this chat that are local Git checkouts not in a worktree yet, and no other arguments. Folders you can pass: ${JSON.stringify(repo)}.`;
+      expect(await call('isolate_session', {})).toBe(refusal);
+      expect(await call('isolate_session', { folders: [repo], workspaceFolder: repo })).toBe(refusal);
+      expect(await call('isolate_session', { folders: [repo] }))
         .toBe('Moving this chat to a new worktree is scheduled. End this turn now without calling more tools or replying. The host will move only this chat to a new worktree, update the session workspace, and continue the original task automatically. Other chats remain unchanged.');
       // Nothing is cut while the turn runs.
       expect(actions(p, uri).some((one) => one.action.type === 'session/workingDirectorySet')).toBe(false);
@@ -1139,6 +1142,70 @@ describe('tools the host contributes', () => {
     expect(await sessionless({ principal: ana })).toBe('crew,ops');
     expect(await sessionless({ root: true })).toBe('');
   });
+
+  it('hands a backend the tool\'s display, and none for one without it or whose display throws', async () => {
+    const display = (input: Record<string, unknown>) => ({
+      displayName: 'Move the folder',
+      invocationMessage: `Move ${String(input.name)}`,
+      pastTenseMessage: 'Moved the folder',
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: `Move ${String(input.name)} to a worktree?`,
+      hideConfirmationInput: true,
+    });
+    const base = echo({ path: WORK, pace: 0 });
+    const seen: Start[] = [];
+    const agent: Agent = {
+      ...base,
+      create: (start: Start) => {
+        seen.push(start);
+        return base.create(start);
+      },
+    };
+    const host = createHost({
+      path: WORK,
+      agents: [agent],
+      ...machine(),
+      tools: [
+        { definition: { name: 'move_folder', description: 'move', inputSchema: { type: 'object' as const, properties: {} } }, display, run: () => 'moved' },
+        { definition: { name: 'throws', description: 'throws', inputSchema: { type: 'object' as const, properties: {} } }, display: () => { throw new Error('boom'); }, run: () => 'threw' },
+        { definition: { name: 'plain', description: 'plain', inputSchema: { type: 'object' as const, properties: {} } }, run: () => 'plain' },
+      ],
+    });
+    const client = host.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/shown', provider: 'echo' } });
+    const bound = (name: string): BoundTool | undefined => (seen.at(0)?.tools ?? []).find((one) => one.definition.name === name);
+    expect(bound('move_folder')?.display?.({ name: 'proj' })).toEqual({
+      displayName: 'Move the folder',
+      invocationMessage: 'Move proj',
+      pastTenseMessage: 'Moved the folder',
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: 'Move proj to a worktree?',
+      hideConfirmationInput: true,
+    });
+    expect(bound('throws')?.display?.({})).toBeUndefined();
+    expect(bound('plain')?.display).toBeUndefined();
+  });
+
+  it('wraps a sessionless tool\'s display the same way', async () => {
+    const host = createHost({
+      path: WORK,
+      agents: [claude({ paths: [WORK] })],
+      ...machine(),
+      tools: [
+        {
+          definition: { name: 'sessionless_move', description: 'move', inputSchema: { type: 'object' as const, properties: {} } },
+          sessionless: true,
+          display: () => ({ confirmationTitle: 'Move the folder?', confirmationMessage: 'Move it to a worktree?', hideConfirmationInput: true }),
+          run: () => 'moved',
+        },
+        { definition: { name: 'sessionless_throws', description: 'throws', inputSchema: { type: 'object' as const, properties: {} } }, sessionless: true, display: () => { throw new Error('boom'); }, run: () => 'threw' },
+      ],
+    });
+    const bound = (name: string): BoundTool | undefined => host.sessionlessTools({ root: true }).find((one) => one.definition.name === name);
+    expect(bound('sessionless_move')?.display?.({})).toEqual({ confirmationTitle: 'Move the folder?', confirmationMessage: 'Move it to a worktree?', hideConfirmationInput: true });
+    expect(bound('sessionless_throws')?.display?.({})).toBeUndefined();
+  });
 });
 
 /*
@@ -1463,7 +1530,7 @@ describe('the MCP servers a session is offered', () => {
   const dirs: string[] = [];
   // Awaited, with retries: on Windows a process the case started can hold the folder a moment longer.
   afterEach(async () => {
-    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    for (const dir of dirs.splice(0)) await clearFolderSoon(dir);
   });
 
   /** Settle until something is true, giving it real time to happen, and fail when it never is. */
@@ -3234,7 +3301,7 @@ describe('a customization switched for every session or a folder', () => {
   const dirs: string[] = [];
   // Awaited, with retries: on Windows a process the case started can hold the folder a moment longer.
   afterEach(async () => {
-    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    for (const dir of dirs.splice(0)) await clearFolderSoon(dir);
   });
 
   /** Settle until something is true, giving it real time to happen, and fail when it never is. */
@@ -3702,7 +3769,7 @@ describe('a customization switched for one session', () => {
   const dirs: string[] = [];
   // Awaited, with retries: on Windows a process the case started can hold the folder a moment longer.
   afterEach(async () => {
-    for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    for (const dir of dirs.splice(0)) await clearFolderSoon(dir);
   });
 
   /**
@@ -3984,6 +4051,19 @@ describe('a harness list handed to the host', () => {
       method: 'dispatchAction',
       params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'plan it' } } },
     });
+    /*
+     * Waited for, by the clock, until the chat holds the turn, running or
+     * ended: the host records the turn's sender as it takes the turn, and a
+     * count of ticks ran out on a Windows runner before it did, so the list
+     * was heard with no sender.
+     */
+    for (const end = Date.now() + WAIT_MS; Date.now() < end;) {
+      const state = (await client.handle({ method: 'subscribe', params: { channel: chat } }) as {
+        snapshot: { state: { activeTurn?: { id?: unknown }; turns?: { id?: unknown }[] } };
+      }).snapshot.state;
+      if (state.activeTurn?.id === 't1' || (state.turns ?? []).some((one) => one.id === 't1')) break;
+      await new Promise((done) => { setTimeout(done, 20); });
+    }
     await settle();
     return { heard, say, chat: backendChat() };
   };
@@ -4010,7 +4090,7 @@ describe('a harness list handed to the host', () => {
     say({ turn: 't1', tool: 'TodoWrite', entries: [{ text: 'Read the plan', status: 'in_progress' }] });
     const ended = (): boolean => p.notes.some((n) => n.method === 'action'
       && (n.params as { action: { type: string } }).action.type === 'chat/turnComplete');
-    for (let i = 0; i < 150 && !ended(); i++) await new Promise((done) => { setTimeout(done, 10); });
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && !ended();) await new Promise((done) => { setTimeout(done, 10); });
     expect(ended()).toBe(true);
   });
 

@@ -1,6 +1,6 @@
 ---
 title: An ACP agent uses the pass-through
-status: implemented
+status: done
 depends: [task-03-the-tools-listener-has-a-pass-through.md]
 layer: "agent-acp"
 refs:

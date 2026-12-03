@@ -2,6 +2,7 @@
 title: Check the dev container route in VS Code on Windows
 plans:
   - plans/container/02-vscode-offers-our-dev-container/plan.md
+  - plans/container/20261202-0142-a-dev-containers-user-state-is-layout-2/plan.md
 ---
 
 # Check the dev container route in VS Code on Windows
@@ -45,6 +46,13 @@ devcontainer --version && docker ps
 
 1. Stop the idle dev container from VS Code, and check on the Linux host that `docker ps` no longer shows it. If VS Code asks whether you trust the folder, trust it.
 2. Remove it from VS Code, and check that `docker ps -a` no longer shows it.
+
+## A volume a 1.148 window made links on this host
+
+1. With VS Code 1.148, open a dev container with user state, so its state volume is in layout 1. Close the window, but keep the volume: do not remove the container's volumes.
+2. On this host, connect to the same folder from ahpd with user state on. Do not remove the volume first.
+3. In the container, check that the volume moved to layout 2. `docker exec <container> sh -c 'cat /vscode-state/.layout; stat -c "%u %g %a" /vscode-state /vscode-state/$(id -u); readlink ~/.claude'` reads `2`, `0 <gid> 711` for `/vscode-state`, `0 <gid> 750` for the user's folder, and a link to `/vscode-state/<uid>/.claude`.
+4. Check that the files the 1.148 window left in `~/.claude` are in `/vscode-state/<uid>/.claude`, and that a send still answers.
 
 ## If a step fails
 

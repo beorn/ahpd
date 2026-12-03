@@ -1,7 +1,7 @@
 ---
 title: A host can keep a silent client
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-11-28
 revalidated: 2026-11-28

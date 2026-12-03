@@ -1,4 +1,5 @@
 import { idOf } from '../sessions/catalog.js';
+import type { Bag } from '../types/common.js';
 import type { MessageFrom } from '../types/session.js';
 import type { StoredChat } from '../types/sessions.js';
 import type { Owner } from '../types/usage.js';
@@ -27,11 +28,12 @@ export interface Wakes {
    * Start a turn on a chat as a wake does: held, queued behind a turn that is
    * running, and acting as `sender`.
    *
-   * The wake clock is not touched. The end of an async command begins a turn
-   * the same way and must leave the chat's wake where the model set it, so
-   * this is what a wake and a command's end both call.
+   * `meta` is the message's `_meta`, such as the mark an Agent Merge repair
+   * turn carries. The wake clock is not touched. The end of an async command
+   * begins a turn the same way and must leave the chat's wake where the model
+   * set it, so this is what a wake and a command's end both call.
    */
-  beginWakeTurn(session: string, chat: string, prompt: string, sender: Owner | undefined): Promise<void>;
+  beginWakeTurn(session: string, chat: string, prompt: string, sender: Owner | undefined, meta?: Bag): Promise<void>;
 }
 
 /** `setTimeout` will not wait longer than this, so a longer wait is done in instalments. */
@@ -104,7 +106,7 @@ export function createWakes(ctx: HostContext): Wakes {
    * The body of a wake and of an async command's end, which differ only in
    * whether a stored wake is cleared afterwards.
    */
-  const beginWakeTurn = async (id: string, chat: string, prompt: string, sender: Owner | undefined): Promise<void> => {
+  const beginWakeTurn = async (id: string, chat: string, prompt: string, sender: Owner | undefined, meta?: Bag): Promise<void> => {
     const name = byChat.get(chat)?.uri ?? ctx.nameOf(id);
     const release = ctx.hold(name);
     try {
@@ -115,9 +117,13 @@ export function createWakes(ctx: HostContext): Wakes {
       /*
        * The host started this turn, so its message is a system notification:
        * a client draws it as the host's line, not as the person's message or
-       * one sent from another chat.
+       * one sent from another chat. An Agent Merge repair turn marks the
+       * message, so the session summary can name it while it runs.
        */
-      const from: MessageFrom = { origin: { kind: 'systemNotification' } };
+      const from: MessageFrom = {
+        origin: { kind: 'systemNotification' },
+        ...(meta === undefined ? {} : { _meta: meta }),
+      };
       const provider = sessions.get(woken.uri)?.agent.provider ?? owners.get(woken.uri)?.provider ?? '';
       const turnId = crypto.randomUUID();
       /*

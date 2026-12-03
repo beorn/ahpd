@@ -4,9 +4,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { daemonRootConfig } from '../src/rootconfig.js';
 import { loadPlugins, optionsSchemaLoaded, pluginIdOf } from '../src/plugins.js';
+import { fileRootConfigStore } from '../src/rootconfigstore.js';
 import { optionsFrom } from '../src/commands/options.js';
 import { echo } from '../../../examples/echo/agent.js';
-import type { PluginSpec } from '@ahpd/sdk';
+import type { PluginHost, PluginSpec, RootConfigStore } from '@ahpd/sdk';
 import type { RootConfigPort } from '@ahpd/sdk';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -66,10 +67,18 @@ const keySchema = (root: RootConfigPort, key: string): Record<string, unknown> =
   ((root.schema() as { properties: Record<string, { properties: Record<string, unknown> }> }).properties[key] ?? { properties: {} }).properties;
 
 describe('the daemon keys root config carries', () => {
-  it('are the twenty-five of them, and none of the others', () => {
+  it('reads an explicit queue policy at startup and leaves the fork default untouched when absent', () => {
+    put({});
+    expect(optionsFrom({ configFile: config }).queueAfterOwnCancel).toBeUndefined();
+    put({ queueAfterOwnCancel: 'start' });
+    expect(optionsFrom({ configFile: config }).queueAfterOwnCancel).toBe('start');
+    expect(optionsFrom({ configFile: config, queueAfterOwnCancel: 'wait' }).queueAfterOwnCancel).toBe('wait');
+  });
+
+  it('are the thirty of them, and none of the others', () => {
     const { schema } = port();
     const properties = (schema() as { properties: Record<string, unknown> }).properties;
-    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'wire', 'mcpServers']);
+    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'turnWrites', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
     for (const key of ['stdio', 'configFile', 'connectionToken', 'connectionTokenFile', 'requireIssuer', 'issuer', 'resource', 'users', 'automations', 'sessions']) {
       expect(Object.keys(properties)).not.toContain(key);
     }
@@ -107,9 +116,13 @@ describe('the schema a client reads', () => {
     expect(written['sessionToolsProviders']).not.toHaveProperty('default');
     expect(written['closedChats']).toMatchObject({ type: 'string', title: 'Closed Chats', enum: ['hidden', 'delete'] });
     expect(written['archiveDirtyWorktree']).toMatchObject({ type: 'string', enum: ['keep', 'commit'] });
+    expect(written['branchChangesBase']).toMatchObject({ type: 'string', enum: ['ref', 'cut'] });
     expect(written['pullRequestLookup']).toMatchObject({ type: 'string', enum: ['url', 'branch'] });
     expect(written['silentClients']).toMatchObject({ type: 'string', enum: ['close', 'keep'] });
     expect(written['agentOffSessions']).toMatchObject({ type: 'string', enum: ['sleep', 'finish'] });
+    expect(written['sideChatSelection']).toMatchObject({ type: 'string', enum: ['send', 'omit'] });
+    expect(written['orphanSessions']).toMatchObject({ type: 'string', enum: ['refuse', 'dispose'] });
+    expect(written['queueAfterOwnCancel']).toMatchObject({ type: 'string', enum: ['wait', 'start'] });
     expect(written['wire']).toMatchObject({ type: 'string', title: 'Wire capture' });
     expect(written['mcpServers']).toMatchObject({ type: 'object', title: 'MCP servers' });
   });
@@ -347,15 +360,19 @@ describe('the keys that apply while this daemon runs', () => {
     expect(await port().write({ host: '127.0.0.2' })).toEqual({ restartNeeded: true });
   });
 
-  it('answers no restart for the tool keys, closedChats, archiveDirtyWorktree, pullRequestLookup, silentClients and agentOffSessions, which apply here', async () => {
+  it('answers no restart for the tool keys, closedChats, archiveDirtyWorktree, branchChangesBase, pullRequestLookup, silentClients, agentOffSessions and sideChatSelection, which apply here', async () => {
     expect(await port().write({ advancedTools: true })).toEqual({ restartNeeded: false });
     expect(await port().write({ sessionTools: false })).toEqual({ restartNeeded: false });
     expect(await port().write({ sessionToolsProviders: ['claude'] })).toEqual({ restartNeeded: false });
     expect(await port().write({ closedChats: 'delete' })).toEqual({ restartNeeded: false });
     expect(await port().write({ archiveDirtyWorktree: 'commit' })).toEqual({ restartNeeded: false });
+    expect(await port().write({ branchChangesBase: 'cut' })).toEqual({ restartNeeded: false });
     expect(await port().write({ pullRequestLookup: 'branch' })).toEqual({ restartNeeded: false });
     expect(await port().write({ silentClients: 'keep' })).toEqual({ restartNeeded: false });
     expect(await port().write({ agentOffSessions: 'finish' })).toEqual({ restartNeeded: false });
+    expect(await port().write({ sideChatSelection: 'omit' })).toEqual({ restartNeeded: false });
+    expect(await port().write({ orphanSessions: 'dispose' })).toEqual({ restartNeeded: false });
+    expect(await port().write({ queueAfterOwnCancel: 'start' })).toEqual({ restartNeeded: false });
   });
 });
 
@@ -524,6 +541,43 @@ describe('a credential in a plugin key', () => {
       source: COFOLD,
       options: { tools: { web: { search: { tavily: { apiKey: 'tv-1' }, duckduckgo: false } } } },
     }]);
+  });
+});
+
+describe('the client forwarding key a plugin reads', () => {
+  /** The host the last `AFTER` load kept, which is where a case reads the value from. */
+  const keptHost = (): PluginHost => {
+    const host = (globalThis as Record<string, unknown>).__pluginAfterHost;
+    expect(host).toBeDefined();
+    return host as PluginHost;
+  };
+
+  const loadAfter = async (store?: RootConfigStore): Promise<void> => {
+    delete (globalThis as Record<string, unknown>).__pluginAfterHost;
+    const { problems } = await loadPlugins([AFTER], {
+      base: { path: home, agents: [echo({ path: home })], ...(store === undefined ? {} : { rootConfigStore: store }) },
+      configDir: import.meta.dirname,
+      cwd: import.meta.dirname,
+      log: () => {},
+    });
+    expect(problems).toEqual([]);
+  };
+
+  it('answers the live value, and follows a change', async () => {
+    const store = fileRootConfigStore({ file: join(home, 'root-config.json') });
+    store.write({ clientForwarding: false });
+    await loadAfter(store);
+    const host = keptHost();
+    expect(host.clientForwarding?.()).toBe(false);
+    store.write({ clientForwarding: true });
+    expect(host.clientForwarding?.()).toBe(true);
+    store.write({ clientForwarding: false });
+    expect(host.clientForwarding?.()).toBe(false);
+  });
+
+  it('answers off when the host keeps no root config', async () => {
+    await loadAfter();
+    expect(keptHost().clientForwarding?.()).toBe(false);
   });
 });
 

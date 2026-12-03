@@ -27,6 +27,7 @@ import type { TurnEndEvent } from '../types/events.js';
 import type { Principal } from '../types/users.js';
 import type { HostContext } from './context.js';
 import type { Connection } from '../types/host.js';
+import { accessLine, actorOf } from './accesslines.js';
 import type { MessageFrom } from '../types/session.js';
 import { mayTrust } from './trust.js';
 
@@ -307,6 +308,17 @@ export function createAutomations(ctx: HostContext): Automations {
   } = ctx;
 
   /**
+   * A refusal of a run, written to the host log as one access line before it is thrown.
+   *
+   * The actor is the person the run acts for, since nobody sits at the keyboard of an automation to be the one refused.
+   */
+  const refusedRun = (acting: Owner | undefined, action: string, message: string, extra: Record<string, string> = {}): RpcError => {
+    const person = principalFor(acting);
+    accessLine(log, 'deny', person === undefined ? actorOf(acting ?? 'nobody') : actorOf(person.id, { principal: person }), { action, rule: 'owner', reason: message, ...extra });
+    return new RpcError(-32009, message, {});
+  };
+
+  /**
    * Each run as its channel last said it, by run URI: its lifecycle, its
    * sessions and its primary session, which the next move is said against.
    */
@@ -399,10 +411,13 @@ export function createAutomations(ctx: HostContext): Automations {
    * has none, as one between turns has none.
    */
   const stopTurn = (session: string): boolean => {
-    const chat = byChat.get(ctx.defaultChatFor(session))?.chat;
+    const chatUri = ctx.defaultChatFor(session);
+    const chat = byChat.get(chatUri)?.chat;
     if (chat === undefined) return false;
     const active = (chat.chatState() as { activeTurn?: { id?: unknown } }).activeTurn;
     if (typeof active?.id !== 'string') return false;
+    // A stop this host asked for, so the backend's own cancel starts nothing.
+    ctx.askStop(chatUri, active.id);
     void chat.abort();
     return true;
   };
@@ -939,7 +954,7 @@ export function createAutomations(ctx: HostContext): Automations {
     // not the backend's to read, and a worktree is made at the first send,
     // which a run makes at once.
     const where = wanted.workingDirectory ?? await scratchFolder(uri);
-    await resolveCreatedSessionConfig(uri, where, config);
+    await resolveCreatedSessionConfig(uri, where, config, undefined, false, 1);
     /*
      * The two checks a client's `createSession` makes, asked here too and before
      * anything runs in the machine - an automation is nobody at the keyboard to
@@ -975,15 +990,15 @@ export function createAutomations(ctx: HostContext): Automations {
      */
     if (options.users !== undefined && computerSource(config.computer) !== undefined && owner?.startsWith('user:') === true) {
       if (person === undefined) {
-        throw new RpcError(-32009, `${owner} has not signed in since this daemon started, so this run cannot make a machine for itself; sign in on this host, or start it without a computer`);
+        throw refusedRun(owner, 'computer:write', `${owner} has not signed in since this daemon started, so this run cannot make a machine for itself; sign in on this host, or start it without a computer`, { resource: uri });
       }
-      if (!person.can('computer:write')) throw new RpcError(-32009, refusalReason(person.id, 'computer:write'), {});
+      if (!person.can('computer:write')) throw refusedRun(owner, 'computer:write', refusalReason(person.id, 'computer:write'), { resource: uri, rule: 'grant', grant: 'computer:write' });
     }
     if (owner?.startsWith('user:') === true && person === undefined) {
-      throw new RpcError(-32009, `${owner.slice('user:'.length)} has to sign in once before an automation of theirs may run`);
+      throw refusedRun(owner, 'automation:run', `${owner.slice('user:'.length)} has to sign in once before an automation of theirs may run`, { resource: uri });
     }
     const wrong = await admitted(person, charged.get(uri)?.scope, config, provider, uri, owner);
-    if (wrong !== undefined) throw new RpcError(-32009, wrong);
+    if (wrong !== undefined) throw refusedRun(owner, 'automation:run', wrong, { resource: uri, rule: 'admission' });
     if (recovering) {
       ctx.checkSessionProvider(provider, config, forWhom(owner));
       if (sessions.has(uri)) return uri;
@@ -1125,8 +1140,10 @@ export function createAutomations(ctx: HostContext): Automations {
       throw new RpcError(-32009, `This automation's chat no longer exists: ${chat}`);
     const owner = wanted.owner;
     if (owner !== undefined && kept.owner(idOf(session)) !== owner)
-      throw new RpcError(-32009, 'This automation is set to run in a chat that belongs to somebody else');
-    const startedBy = { kind: 'automation', automation, run: String(bag(wanted.origin)['run'] ?? '') } as const;
+      throw refusedRun(owner, 'automation:run', 'This automation is set to run in a chat that belongs to somebody else', { resource: chat });
+    const startedBy = { kind: 'automation' as const, automation, run: String(bag(wanted.origin)['run'] ?? ''),
+      ...(bag(wanted.origin)['purpose'] === 'scheduledChat' ? { purpose: 'scheduledChat' as const } : {}),
+    };
     const release = ctx.hold(session);
     try {
       if (!sessions.has(session)) await ctx.wake(session);
@@ -1184,7 +1201,7 @@ export function createAutomations(ctx: HostContext): Automations {
        */
       const owner = wanted.owner;
       if (owner !== undefined && kept.owner(idOf(pin)) !== owner) {
-        throw new RpcError(-32009, 'This automation is set to run in a chat that belongs to somebody else');
+        throw refusedRun(owner, 'automation:run', 'This automation is set to run in a chat that belongs to somebody else', { resource: pin });
       }
       /*
        * And who the run is: the same two questions an ordinary run is asked,
@@ -1198,10 +1215,10 @@ export function createAutomations(ctx: HostContext): Automations {
        */
       const person = principalFor(owner);
       if (owner?.startsWith('user:') === true && person === undefined) {
-        throw new RpcError(-32009, `${owner.slice('user:'.length)} has to sign in once before an automation of theirs may run`);
+        throw refusedRun(owner, 'automation:run', `${owner.slice('user:'.length)} has to sign in once before an automation of theirs may run`, { resource: pin });
       }
       if (person !== undefined && owner?.startsWith('user:') === true && !person.can('session:read')) {
-        throw new RpcError(-32009, refusalReason(person.id, 'session:read'), {});
+        throw refusedRun(owner, 'automation:run', refusalReason(person.id, 'session:read'), { resource: pin, rule: 'grant', grant: 'session:read' });
       }
       /*
        * A sleeping session is asked about with what it comes back with: the
@@ -1213,7 +1230,7 @@ export function createAutomations(ctx: HostContext): Automations {
       const config = live?.config ?? ctx.storedConfig(agent, idOf(pin));
       const scope = charged.has(pin) ? charged.get(pin)?.scope : kept.scope(idOf(pin)) ?? undefined;
       const notAdmitted = await admitted(person, scope, config, agent.provider, pin, owner);
-      if (notAdmitted !== undefined) throw new RpcError(-32009, notAdmitted);
+      if (notAdmitted !== undefined) throw refusedRun(owner, 'automation:run', notAdmitted, { resource: pin, rule: 'admission' });
       /*
        * And the chat has to be free.
        *
@@ -1224,7 +1241,9 @@ export function createAutomations(ctx: HostContext): Automations {
        * is a person pressing Run: they are owed a reason rather than a second
        * turn in a chat that is busy.
        */
-      const startedBy = { kind: 'automation', automation, run: String(bag(wanted.origin)['run'] ?? '') } as const;
+      const startedBy = { kind: 'automation' as const, automation, run: String(bag(wanted.origin)['run'] ?? ''),
+        ...(bag(wanted.origin)['purpose'] === 'scheduledChat' ? { purpose: 'scheduledChat' as const } : {}),
+      };
       if (pinBusy(pin) || heldBy(automation, pin) !== undefined) {
         // Busy: the message waits in the chat's queue, and the run is pending until a turn takes it.
         return await queueIn(pin, ctx.defaultChatFor(pin), wanted, () => {
@@ -1299,13 +1318,15 @@ export function createAutomations(ctx: HostContext): Automations {
    */
   const beginPluginSession = async (wanted: StartSession, who?: PluginStarts, named?: (uri: string) => void | Promise<void>): Promise<string> => {
     if (wanted.trusted === true && (wanted.workingDirectory === undefined ? who?.can?.('session:trust') !== true : !mayTrust(who, wanted.workingDirectory))) {
-      throw new RpcError(-32009, refusalReason(`plugin:${who?.by ?? 'unknown'}`, 'session:trust'), {});
+      const by = `plugin:${who?.by ?? 'unknown'}`;
+      accessLine(log, 'deny', actorOf(by, { kind: 'plugin' }), { action: 'session:trust', rule: 'grant', grant: 'session:trust', reason: refusalReason(by, 'session:trust') });
+      throw new RpcError(-32009, refusalReason(by, 'session:trust'), {});
     }
     const owner = wanted.owner;
     if (options.users !== undefined && owner?.startsWith('user:') === true) {
       const person = principalFor(owner);
       if (person !== undefined && !person.can('session:create')) {
-        throw new RpcError(-32009, refusalReason(person.id, 'session:create'), {});
+        throw refusedRun(owner, 'session:create', refusalReason(person.id, 'session:create'), { rule: 'grant', grant: 'session:create' });
       }
     }
     return await beginSession(wanted, named, who);
@@ -1349,7 +1370,7 @@ export function createAutomations(ctx: HostContext): Automations {
     if (options.users !== undefined && owner?.startsWith('user:') === true) {
       const person = principalFor(owner);
       if (person !== undefined && !person.can('chat:create')) {
-        throw new RpcError(-32009, refusalReason(person.id, 'chat:create'), {});
+        throw refusedRun(owner, 'chat:create', refusalReason(person.id, 'chat:create'), { resource: at, rule: 'grant', grant: 'chat:create' });
       }
     }
     return (await ctx.openChat(at, { ...wanted, ...(by === undefined ? {} : { by }) })).chat;

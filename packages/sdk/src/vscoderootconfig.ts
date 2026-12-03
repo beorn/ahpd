@@ -15,7 +15,7 @@ import type { ConfigPropertySchema } from '@microsoft/agent-host-protocol';
  * contributes the literal it resolves to. The two keys whose default comes
  * from `src/vs/platform/chat/common/chatSettings.ts` name that file as a URL.
  *
- * This host acts on twelve of them, each one setting for every connection:
+ * This host acts on thirteen of them, each one setting for every connection:
  * `globalAutoApproveEnabled`, `autoApprovePolicyRestricted` and
  * `permissions`, which a tool question is decided by,
  * `terminalAutoApproveEnabled`, `terminalAutoApproveRules` and
@@ -25,8 +25,10 @@ import type { ConfigPropertySchema } from '@microsoft/agent-host-protocol';
  * reach the store, `chatMoves.enabled`, which a chat's move is offered and
  * made by, `enableCustomTerminalTool`, which decides whether a session is
  * offered the host's own shell tools, and `artifactTools`, which decides
- * whether it is offered the artifact tools, and `shellAuthentication`, which
- * decides whether a process is given the helper a prompt comes through, and
+ * whether it is offered the artifact tools, `shellAuthentication`, which
+ * decides whether a process is given the helper a prompt comes through,
+ * `clientForwarding`, which decides whether a process is given the sockets a
+ * client's Git credentials and agents are reached through, and
  * `diagnosticTiming`, which decides whether a window's timing records are
  * taken and exported as spans. The
  * rest are declared so that a client
@@ -52,10 +54,12 @@ export const MULTIPLE_CHAT_PROVIDERS = 'multipleChatProviders.enabled';
  * `host/catalogue.ts` asks before it offers a move and
  * `host/sessionmethods.ts` before it makes one; and `enableCustomTerminalTool`
  * and `artifactTools`, which `host/tooling.ts` asks when it lists a session's
- * tools; and `shellAuthentication`, which `host/shellauth.ts` follows: on, a
+ * tools; `shellAuthentication`, which `host/shellauth.ts` follows: on, a
  * process gets the helper's variables and the chat's token, and off, nothing
- * is listening; and `diagnosticTiming`, which `host/vscodemethods.ts` asks
- * before it takes a window's timing record.
+ * is listening; `clientForwarding`, which `host/forwarding.ts` follows the
+ * same way for the client's Git credentials and agents; and
+ * `diagnosticTiming`, which `host/vscodemethods.ts` asks before it takes a
+ * window's timing record.
  *
  * `workspaceTrust` is not here: it is declared beside `defaultShell` in
  * `host/root.ts`.
@@ -107,13 +111,6 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     title: 'Edit Telemetry',
     description: 'Whether edit attribution telemetry is enabled for Agent Host sessions.',
     default: true,
-  },
-  // `platformRootSchema`, `agentHostSchema.ts:828`.
-  sessionSyncEnabled: {
-    type: 'boolean',
-    title: 'Session Sync',
-    description: 'Whether remote session sync is enabled for the copilot-sdk CLI.',
-    default: false,
   },
   // `platformRootSchema`, `agentHostSchema.ts:840`.
   codexAgentEnabled: {
@@ -288,6 +285,19 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     default: false,
   },
   /*
+   * This host's own key: while it is on, `initialize` answers
+   * `vscode.clientForwarding` to a client that said it, and `host/forwarding.ts`
+   * gives the processes of that client's sessions the sockets its Git
+   * credentials and SSH and GPG agents are reached through. Off, nothing is
+   * listening.
+   */
+  clientForwarding: {
+    type: 'boolean',
+    title: 'Client Forwarding',
+    description: 'Whether a process an agent runs may use the window\'s Git credentials and SSH and GPG agents. While it is on, a process in the container can read a password the window forwards.',
+    default: false,
+  },
+  /*
    * The host's own key: while it is on, the two timing methods take a window's
    * records and export them as diagnostic spans, and `initialize` advertises
    * the `_meta` capabilities that offer those methods.
@@ -303,6 +313,42 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     type: 'boolean',
     title: 'Automatic Pull Request Association',
     description: 'Whether the Agent Host automatically discovers and associates a pull request for the currently checked-out branch. When disabled, only pull requests recorded as artifacts or explicitly associated by session actions are considered.',
+    default: true,
+  },
+  // `platformRootSchema`, `agentHostSchema.ts:1162` at `9f04a0193e28`.
+  githubArtifactMarkReadyIgnoredChecks: {
+    type: 'array',
+    title: 'Checks Excluded from Automatic Mark Ready',
+    description: 'Check-name patterns that do not need to pass before a pull request artifact is automatically marked ready.',
+    items: { type: 'string', title: 'Check Name Pattern' },
+    default: [],
+  },
+  // `platformRootSchema`, `agentHostSchema.ts:1181` at `9f04a0193e28`.
+  gitCoalesceReads: {
+    type: 'boolean',
+    title: 'Share Git Reads',
+    description: 'Whether the Agent Host shares one process between identical read-only git commands that run at the same time, and limits how many read-only git commands run at once.',
+    default: false,
+  },
+  // `platformRootSchema`, `agentHostSchema.ts:1187` at `9f04a0193e28`.
+  'modelRouter.enabled': {
+    type: 'boolean',
+    title: 'Model Routers',
+    description: 'Whether model routers from ~/.agents/model-routers are offered as Copilot models.',
+    default: false,
+  },
+  // `platformRootSchema`, `agentHostSchema.ts:1193` at `9f04a0193e28`.
+  'modelRouter.decisionModel': {
+    type: 'string',
+    title: 'Model Router Decision Model',
+    description: 'The id of the decision model that picks a model router\'s route for each turn. Empty uses the default decision model.',
+    default: 'gpt-6-luna-decisions',
+  },
+  // `platformRootSchema`, `agentHostSchema.ts:1205` at `9f04a0193e28`.
+  prewarmSessions: {
+    type: 'boolean',
+    title: 'Prewarm Sessions',
+    description: 'Whether new Copilot chats start their runtime and MCP servers before the first message.',
     default: true,
   },
   // `platformRootSchema`, `agentHostSchema.ts:949`.
@@ -351,6 +397,14 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     description: 'Whether Copilot agent sessions discover and use skills served by MCP servers. Changes apply to new sessions.',
     default: true,
   },
+  // `platformRootSchema`, `agentHostSchema.ts:1052` at `9f04a0193e28`.
+  mcpSamplingAllowedServers: {
+    type: 'array',
+    title: 'MCP Sampling Allowed Servers',
+    description: 'MCP server identities whose sampling requests are automatically approved in all sessions on this agent host. Approvals include known configuration and source identity, or the exact server name when no other identity is available. Remove an entry to require confirmation again. This does not approve its tool calls.',
+    items: { type: 'string', title: 'MCP Server Identity' },
+    default: [],
+  },
   // `platformRootSchema`, `agentHostSchema.ts:1053` at `ddbdd50a9ed1`.
   mcpSkillsServerApprovals: {
     type: 'object',
@@ -374,6 +428,13 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     description: 'The MCP Gallery service URL configured in VS Code. The agent host downloads MCP server details for installation from this gallery itself, including when it is on a private network. Empty when no gallery is configured.',
     default: '',
   },
+  // `platformRootSchema`, `agentHostSchema.ts:1028` at `9f04a0193e28`.
+  computerUseEnabled: {
+    type: 'boolean',
+    title: 'Computer Use',
+    description: 'Whether Copilot agent sessions on macOS and Windows offer GitHub\'s Computer Use plugin to operate desktop applications on the machine running the agent host.',
+    default: false,
+  },
   // `platformRootSchema`, `agentHostSchema.ts:1028` at `ddbdd50a9ed1`.
   browserUseEnabled: {
     type: 'boolean',
@@ -387,13 +448,6 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     title: 'Assisted Permissions Instructions',
     description: 'User-authored instructions for the reviewer that decides which tool calls run without confirmation under Assisted permissions. Empty uses the default guidance.',
     default: '',
-  },
-  // `platformRootSchema`, `agentHostSchema.ts:961`.
-  sessionCatalogEnabled: {
-    type: 'boolean',
-    title: 'Session Catalog',
-    description: 'Whether the session list is served from the central catalog. When disabled, sessions are listed from provider metadata and per-session storage instead.',
-    default: true,
   },
   /*
    * `platformRootSchema`, `agentHostSchema.ts:967`.
@@ -428,27 +482,6 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     title: 'Auto-Delete Archived Merged Sessions',
     description: 'Number of days after automatic archival before a session with a merged pull request is permanently deleted. Zero disables permanent deletion.',
     default: 0,
-  },
-  // `platformRootSchema`, `agentHostSchema.ts:993`.
-  copilotMultiRootEnabled: {
-    type: 'boolean',
-    title: 'Copilot Multiple Working Directories',
-    description: 'Whether the Copilot provider advertises support for multiple working directories, letting a session span every folder of a multi-root workspace.',
-    default: false,
-  },
-  // `platformRootSchema`, `agentHostSchema.ts:999`.
-  claudeMultiRootEnabled: {
-    type: 'boolean',
-    title: 'Claude Multiple Working Directories',
-    description: 'Whether the Claude provider advertises support for multiple working directories, letting a session span every folder of a multi-root workspace.',
-    default: false,
-  },
-  // `platformRootSchema`, `agentHostSchema.ts:1005`.
-  codexMultiRootEnabled: {
-    type: 'boolean',
-    title: 'Codex Multiple Working Directories',
-    description: 'Whether the Codex provider advertises support for multiple working directories, letting a session span every folder of a multi-root workspace.',
-    default: false,
   },
   /*
    * `platformRootSchema`, `agentHostSchema.ts:1011`.
@@ -487,7 +520,12 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
       '**/.codex/hooks.json': false,
     },
   },
-  // `platformRootSchema`, `agentHostSchema.ts:1017`.
+  /*
+   * VS Code no longer declares this key: at 1.148 (`661626d0e72f`) no window
+   * pushes `terminalAutoApproveRules` to any host. ahpd keeps it declared and
+   * read because host/100, ahpw's form and the person rules read it, and a
+   * window older than 1.148 still pushes it.
+   */
   terminalAutoApproveRules: {
     type: 'object',
     title: 'Terminal Auto Approve Rules',

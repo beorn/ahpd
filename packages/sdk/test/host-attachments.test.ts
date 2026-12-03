@@ -23,6 +23,7 @@ import { afterEach, expect, it } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { createHost } from '../src/host.js';
+import { filesOf } from '../src/host/attachments.js';
 import { uriOf } from '../src/resources/fileuri.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { fileSessions } from './support/restart-stores.js';
@@ -389,6 +390,39 @@ it('tags a copy from the session\'s own folder where it stands, and leaves a tag
     { ...untagged, _meta: { [TAG]: { isSnapshot: true, contentType: 'image/png' } } },
     tagged,
   ]);
+});
+
+/*
+ * A skill completion is a resource attachment whose `displayKind` says it is a
+ * skill. It is the window's link to the skill's file, not a file the message
+ * attaches: the message keeps it as it was sent, no client is asked to read it,
+ * and no copy is written - even on a scheme this host would otherwise snapshot
+ * through the client.
+ */
+it('keeps a skill resource as it came, without reading or writing its file', async () => {
+  const said = saidNothing();
+  const { dir, turn, peer: p } = await serving(said);
+  const skill = {
+    type: 'resource',
+    label: '/writing',
+    uri: 'vscode-remote://box/home/a/.claude/skills/writing/SKILL.md',
+    displayKind: 'skill',
+    _meta: { description: 'How to write' },
+  };
+  await turn({ type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: '/writing', attachments: [skill] } });
+  await until(() => said.begun.length > 0);
+
+  expect(p.asked).toEqual([]);
+  expect(sent(first(said.begun))).toEqual([skill]);
+  // The session's folder holds no copy of it.
+  expect(written(dir).names).toEqual([]);
+});
+
+it('hands a computer no file for a skill resource', () => {
+  const dir = temp();
+  const skill = { type: 'resource', label: '/writing', uri: uriOf(join(dir, 'SKILL.md')), displayKind: 'skill' };
+  const note = { type: 'resource', label: 'notes.txt', uri: uriOf(join(dir, 'notes.txt')) };
+  expect(filesOf({ attachments: [skill, note] }, dir)).toEqual([join(dir, 'notes.txt')]);
 });
 
 /*

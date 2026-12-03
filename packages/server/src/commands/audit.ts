@@ -24,7 +24,7 @@ import {
   resolveTarget,
   selectorCovers,
 } from '@ahpd/sdk';
-import type { AccessRecord, ResourceSelector } from '@ahpd/sdk';
+import type { AccessDecision, AccessRecord, ResourceSelector } from '@ahpd/sdk';
 import { daemonLog } from '../config.js';
 import { conflict, stop } from './options.js';
 
@@ -36,6 +36,7 @@ type ResourceQuery =
 /** What one read was given, after the flags were read as their own shapes. */
 interface Filters {
   readonly actor: string | undefined;
+  readonly decision: AccessDecision | undefined;
   readonly resource: ResourceQuery | undefined;
   readonly since: Date | undefined;
   readonly limit: number | undefined;
@@ -127,6 +128,7 @@ const filePathOf = (uri: string): string => {
 const filtersSaid = (filters: Filters): string => {
   const said = [
     ...(filters.actor === undefined ? [] : [`actor=${filters.actor}`]),
+    ...(filters.decision === undefined ? [] : [`decision=${filters.decision}`]),
     ...(filters.resource === undefined ? []
       : [filters.resource.kind === 'text' ? `resource=${filters.resource.text}` : `resource=${filters.resource.selector.kind}:${filters.resource.selector.realpath}`]),
     ...(filters.since === undefined ? [] : [`since=${filters.since.toISOString()}`]),
@@ -226,6 +228,10 @@ const readAudit = (filters: Filters, now: number): AuditRead => {
         filteredOut += 1;
         continue;
       }
+      if (filters.decision !== undefined && record.decision !== filters.decision) {
+        filteredOut += 1;
+        continue;
+      }
       if (filters.resource !== undefined && !reaches(record.fields, filters.resource)) {
         filteredOut += 1;
         continue;
@@ -277,6 +283,7 @@ export const declareAudit = (registry: Registry<object>): Command => registry.ac
   scopes: ['config:read'],
   input: {
     actor: { type: 'string', description: 'Only decisions about this principal, by the id the line names. `unknown` answers the lines written before the field existed.' },
+    decision: { type: 'string', description: 'Only `allow` or only `deny` decisions.' },
     resource: { type: 'string', description: 'Only decisions about this path or URI. A folder:/file: selector covers what a rule covers; an absolute path covers itself and what is under it; any other URI matches exactly as written.' },
     since: { type: 'string', description: 'Only decisions at or after this moment: 10m, 2h, 1d, or an ISO date like 2026-12-01T00:00:00Z.' },
     limit: { type: 'integer', description: 'Only the newest N decisions that matched.' },
@@ -285,9 +292,12 @@ export const declareAudit = (registry: Registry<object>): Command => registry.ac
     const now = Date.now();
     const since = context.optional<string>('since');
     const limit = context.optional<number>('limit');
+    const decision = context.optional<string>('decision');
+    if (decision !== undefined && decision !== 'allow' && decision !== 'deny') stop('--decision takes allow or deny');
     if (limit !== undefined && limit <= 0) stop(`--limit takes a positive count of decisions; it was given ${String(limit)}`);
     const filters: Filters = {
       actor: context.optional<string>('actor'),
+      decision,
       resource: (() => { const said = context.optional<string>('resource'); return said === undefined ? undefined : resourceOf(said, now); })(),
       since: since === undefined ? undefined : sinceOf(since, now),
       limit,

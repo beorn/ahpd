@@ -14,9 +14,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Whether the run has code to test. A pull request that changes only
+  # `.project/` (plans, briefs, decisions, the handoff) holds none, so every
+  # test job is skipped and `check` and `check-windows` pass at once; no test
+  # reads `.project/`. A push to `main` reaches here only with code, through the
+  # `paths-ignore` above.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != pull_request ]; then
+            echo code=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(gh api --paginate "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --jq '.[].filename')
+          if [ -n "$files" ] && ! printf '%s\n' "$files" | grep -qv '^\.project/'; then
+            echo "Only .project/ changed:"; printf '%s\n' "$files"
+            echo code=false >> "$GITHUB_OUTPUT"
+          else
+            echo code=true >> "$GITHUB_OUTPUT"
+          fi
+
   # The unit tests are split over two runners, because one runner took from
   # 223 s to 293 s for the same commit as runners vary, against the bound of 300.
   linux:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     # A hung test should fail the run rather than sit on a runner for six hours,
     # which is the default.
@@ -84,18 +113,20 @@ jobs:
   # The check the `main` ruleset requires by this name: green only when every
   # Linux shard is, and red when one failed, was cancelled or never ran.
   check:
-    needs: linux
+    needs: [changes, linux]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "${{ needs.linux.result }}" = success
+      - run: test "${{ needs.changes.outputs.code }}" = false || test "${{ needs.linux.result }}" = success
 
   # The same checks on Windows. Every step runs under bash, so this is the same
   # commands as `linux` rather than a second version of them. The tests are split
   # over four runners, because the whole run takes from 390 s to 590 s on one
   # as runners vary, and a bound it runs into reports no failures at all.
   windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
@@ -123,21 +154,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
         shell: bash
 
-      # On one shard, because they do not depend on which tests it runs.
-      - name: The packages import only what they declare
-        if: matrix.shard == 1
-        run: pnpm boundary
-        shell: bash
-
-      - name: Each plugin names the sdk range of this release
-        if: matrix.shard == 1
-        run: pnpm sdk-range
-        shell: bash
-
-      - run: pnpm typecheck
-        if: matrix.shard == 1
-        shell: bash
-
       # A git call over 2 s is written to stderr, so a case that stalls on this
       # runner names the call in its log.
       - name: Tests
@@ -154,22 +170,55 @@ jobs:
         run: timeout 450 node tools/test-run.mjs packages/computer/ --shard=${{ matrix.shard }}/4
         shell: bash
 
-      # Last, because it is the slowest and the only one that writes anything.
-      # `linux` packs each package after this step and this job does not: what a
+  # What does not depend on which tests a shard runs, on Windows, beside the
+  # four test shards rather than on the first of them: on shard 1 it made that
+  # shard take 8 to 10 minutes against the others' 5 to 7.
+  windows-build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - run: git config --global core.longpaths true
+        shell: bash
+
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+        shell: bash
+
+      - name: The packages import only what they declare
+        run: pnpm boundary
+        shell: bash
+
+      - name: Each plugin names the sdk range of this release
+        run: pnpm sdk-range
+        shell: bash
+
+      - run: pnpm typecheck
+        shell: bash
+
+      # `linux` packs each package after its build and this job does not: what a
       # package would publish is one answer, and Linux's is it.
       - run: pnpm build
-        if: matrix.shard == 1
         shell: bash
 
   # The check the `main` ruleset requires by this name: green only when every
   # Windows shard is, and red when one failed, was cancelled or never ran.
   check-windows:
-    needs: windows
+    needs: [changes, windows, windows-build]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "${{ needs.windows.result }}" = success
+      - run: test "${{ needs.changes.outputs.code }}" = false || { test "${{ needs.windows.result }}" = success && test "${{ needs.windows-build.result }}" = success; }
 
   # The cases that start real processes and Docker containers: the daemon's
   # command line, the HTTP server, the computer plugin and a nested host. They
@@ -177,6 +226,8 @@ jobs:
   # own, under the same bound, split over two because one runner took from 208 s
   # to past 300 s for the same commit.
   processes:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -222,6 +273,8 @@ jobs:
   # a behavioural divergence, but not a case added on one side and never copied
   # to the other. This is what catches that.
   fixture:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -250,6 +303,8 @@ jobs:
   # two without a new enough Node must stop and print the nvm command instead of
   # installing something the daemon cannot run on.
   install:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -311,6 +366,8 @@ jobs:
   # restart, a new container and an image swap. The build is cached by buildx,
   # so a run that changed nothing outside the image packs nothing again.
   image:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -347,6 +404,8 @@ jobs:
   # no Node on the PATH at all, where it must stop with the winget command
   # rather than install something the daemon cannot run on.
   install-windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:

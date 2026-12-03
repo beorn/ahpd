@@ -1,16 +1,16 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, watch as watchPath } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { readFileSync, realpathSync, watch as watchPath } from 'node:fs';
+import { basename, dirname, isAbsolute } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { same } from '../listen.js';
 import { issuerFrom, jwtIssuer, sameIssuer } from './issuers.js';
 import { checkKeyLimits } from './policies.js';
 import { checkMeta } from './meta.js';
-import { parseResourceSelector, resolveSelector, selectorCovers } from './resourcerules.js';
+import { asksFor, parseResourceSelector, resolveSelector, selectorText } from './resourcerules.js';
 import { covers, membership, scopeFor } from '../usage/scopes.js';
 import type { PolicyLimit } from '../types/policies.js';
 import type {
-  DirectoryPrincipal, Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, RoleRules, TokenRecord, UserFile, UserRecord, Users,
+  DirectoryPrincipal, Grant, Issuer, IssuerVerify, MintedToken, Named, Principal, ResourceRuleAnswer, ResourceSelector, Role, RoleRules, TokenRecord, UserFile, UserRecord, Users,
 } from '../types/users.js';
 import { strings } from '../utils/values.js';
 
@@ -34,9 +34,10 @@ const BUILT_IN: Record<string, Grant[]> = {
   // a scheme-scoped grant was for.
   admin: ['*:*'],
   // Works on this machine: files, sessions, a shell, the models the proxy
-  // serves, the trust a window answers a folder with, and their own push
-  // devices, which the push plugin keeps to their owner. No automations.
-  member: ['file:read', 'file:write', 'session:read', 'session:write', 'terminal:read', 'terminal:write', 'gateway:read', 'gateway:write', 'mcp:call', 'trust:write', 'push:write'],
+  // serves, the trust a window answers a folder with, a destination socket on
+  // this machine's network, and their own push devices, which the push plugin
+  // keeps to their owner. No automations.
+  member: ['file:read', 'file:write', 'session:read', 'session:write', 'terminal:read', 'terminal:write', 'gateway:read', 'gateway:write', 'mcp:call', 'trust:write', 'push:write', 'tcp:connect'],
   // Looks and does not touch: what the sessions and the automations are, and
   // neither a file nor a shell nor a session of their own, nor the tools at
   // `/mcp`.
@@ -44,8 +45,8 @@ const BUILT_IN: Record<string, Grant[]> = {
 };
 
 /** Every role name a host defines: the file's own and the built-in ones, sorted. */
-const definedRoles = (roles: Readonly<Record<string, unknown>> | undefined): string[] =>
-  [...new Set([...Object.keys(roles ?? {}), ...Object.keys(BUILT_IN)])].sort();
+const definedRoles = (roles: readonly Role[] | undefined): string[] =>
+  [...new Set([...(roles ?? []).map((one) => one.id), ...Object.keys(BUILT_IN)])].sort();
 
 /**
  * How a token is checked, as a configuration or a record spells it.
@@ -61,6 +62,12 @@ export const issuerVerifyOf = (value: unknown): IssuerVerify | undefined =>
 /** A role by name from a table of roles, reading only the table's own keys, so `constructor` names no role. */
 const roleIn = <T>(table: Record<string, T> | undefined, name: string): T | undefined =>
   table !== undefined && Object.hasOwn(table, name) ? table[name] : undefined;
+
+/** A role by name from the file's list, so `constructor` names no role. */
+const fileRole = (roles: readonly Role[] | undefined, name: string): Role | undefined =>
+  roles?.find((one) => one.id === name);
+
+const builtInRole = (name: string): Grant[] | undefined => roleIn(BUILT_IN, name);
 
 /** The subjects the host itself answers to, beside any plugin's scheme. */
 export const SUBJECTS = [
@@ -146,9 +153,9 @@ export const OPERATIONS: Record<string, SubjectOperations> = {
     operations: [
       'list', 'state',
       'create', 'dispose', 'rename', 'configure', 'folders', 'attach', 'mark', 'review', 'changes', 'worktree', 'artifacts', 'trust',
-      // Reading, stating or disposing a session somebody else owns (#39713
-      // row 4). In neither group on purpose: session:read and session:write
-      // are each held by every member, and neither may carry this.
+      // Reading, changing or ending a session somebody else owns. In neither
+      // group on purpose: `session:read` and `session:write` are each held by
+      // every member, and neither may carry this.
       'others',
     ],
     groups: {
@@ -228,6 +235,12 @@ export const OPERATIONS: Record<string, SubjectOperations> = {
     description: 'Connecting to dev containers.',
     operations: ['connect', 'disconnect', 'relay', 'stop', 'remove'],
     groups: { read: [], write: ['connect', 'disconnect', 'relay', 'stop', 'remove'] },
+  },
+  tcp: {
+    title: 'Network connections',
+    description: 'Outbound TCP connections from this host\'s network, which a session browser reaches a dev server through.',
+    operations: ['connect'],
+    groups: { read: [], write: ['connect'] },
   },
   node: {
     title: 'Joined hosts',
@@ -450,6 +463,15 @@ export const signInRecord = (
 /** What `fileUsers` is given. */
 export interface FileUserOptions {
   /**
+   * The folders this host serves, which every person reaches in addition to
+   * the folders their records name.
+   *
+   * The daemon's `paths`, with the start folder when none is named. Resolved
+   * and reported by the principal's `folders` question, as a record's own
+   * folders are. Absent, a person reaches only what their records name.
+   */
+  paths?: readonly string[];
+  /**
    * The file.
    *
    * Absent and empty both read as nobody, which is a host with no people in it
@@ -631,16 +653,73 @@ export function fileUsers(options: FileUserOptions): FileUsers {
   /** Whether a name is one this directory can resolve, saying nothing. */
   const knows = (name: string): boolean => (options.issuerFor ?? issuerFrom)(name) !== undefined;
 
+  /** The `folders` of one record, as written: the plan that bounds file access resolves and reports them. */
+  const readFolders = (value: unknown): string[] | undefined => {
+    const held = strings(value);
+    return held.length === 0 ? undefined : held;
+  };
+
+  /**
+   * The `ask` rules of one record, each `folder:<path>` or `file:<path>` with
+   * an absolute path; an entry of another shape is said once and dropped, as a
+   * bad grant is.
+   */
+  const readAsk = (who: string, value: unknown): string[] | undefined => {
+    const held: string[] = [];
+    for (const one of strings(value)) {
+      const parsed = parseResourceSelector(one);
+      if (parsed.ok && !parsed.ask) held.push(one);
+      else once(`${options.path}: ${who} has ask rule ${one}, which is not folder:<absolute path> or file:<absolute path>`);
+    }
+    return held.length === 0 ? undefined : held;
+  };
+
+  /**
+   * The `folders` of one record, resolved by realpath.
+   *
+   * A folder that resolves is the target, so a link behind it is what the host
+   * compares against. A folder that does not is kept as written and said once,
+   * with the record that names it, rather than dropped from what the person
+   * reaches.
+   */
+  const resolvedFolders = (who: string, folders: readonly string[]): string[] => {
+    const held: string[] = [];
+    for (const folder of folders) {
+      try {
+        held.push(realpathSync(folder));
+      }
+      catch {
+        once(`${options.path}: ${who} names folder ${folder}, which does not resolve`);
+        held.push(folder);
+      }
+    }
+    return held;
+  };
+
   /**
    * One of the file's `teams` or `projects`, kept as it was written.
    *
    * Nothing is dropped from an entry, because the file is written back from
    * what was read and this install's own file is the only one that will ever
-   * carry fields this version does not know.
+   * carry fields this version does not know. The `folders` and `ask` it holds
+   * are read beside the id and the title.
    */
-  const entries = (value: unknown): Named[] => (Array.isArray(value) ? value : [])
-    .filter((one): one is Named => typeof one === 'object' && one !== null
-      && typeof (one as Named).id === 'string' && (one as Named).id !== '');
+  const entries = (value: unknown, what?: 'team' | 'project'): Named[] => (Array.isArray(value) ? value : [])
+    .flatMap((one): Named[] => {
+      if (typeof one !== 'object' || one === null || Array.isArray(one)) return [];
+      const raw = one as Record<string, unknown>;
+      const id = raw['id'];
+      if (typeof id !== 'string' || id === '') return [];
+      const folders = readFolders(raw['folders']);
+      const ask = readAsk(what === undefined ? `team or project ${id}` : `${what} ${id}`, raw['ask']);
+      const entry: Record<string, unknown> = { ...raw };
+      entry['id'] = id;
+      if (folders === undefined) delete entry['folders'];
+      else entry['folders'] = folders;
+      if (ask === undefined) delete entry['ask'];
+      else entry['ask'] = ask;
+      return [entry as unknown as Named];
+    });
 
   /** What an entry list spells, which is what a membership is checked against. */
   const names = (list: Named[]): Set<string> => new Set(list.map((one) => one.id));
@@ -733,13 +812,32 @@ export function fileUsers(options: FileUserOptions): FileUsers {
   /**
    * One entry with an id, in the order the file lists the others.
    *
-   * Naming one that is already there sets its title when one is given, and moves nothing.
+   * Naming one that is already there sets its title when one is given, and
+   * moves nothing. The `folders` and `ask` options replace what the entry
+   * holds, and name none when they are not given.
    */
-  const withEntry = (list: Named[], id: string, title?: string): Named[] => {
+  const withEntry = (list: Named[], id: string, title?: string, options?: { folders?: string[]; ask?: string[] }): Named[] => {
     if (!SPELLABLE.test(id)) throw new Error(`${id} cannot name a team or a project: it may not hold a space, a colon or a star`);
+    const folders = options?.folders;
+    const ask = options?.ask;
     const at = list.findIndex((one) => one.id === id);
-    if (at === -1) return [...list, { id, ...(title === undefined ? {} : { title }) }];
-    return list.map((one, index) => (index === at && title !== undefined ? { ...one, title } : one));
+    if (at === -1) {
+      return [...list, {
+        id,
+        ...(title === undefined ? {} : { title }),
+        ...(folders === undefined ? {} : { folders: [...folders] }),
+        ...(ask === undefined ? {} : { ask: [...ask] }),
+      }];
+    }
+    return list.map((one, index) => {
+      if (index !== at) return one;
+      return {
+        ...one,
+        ...(title === undefined ? {} : { title }),
+        ...(folders === undefined ? {} : { folders: [...folders] }),
+        ...(ask === undefined ? {} : { ask: [...ask] }),
+      };
+    });
   };
 
   /**
@@ -756,6 +854,49 @@ export function fileUsers(options: FileUserOptions): FileUsers {
         return parsed !== undefined && (what === 'team' ? parsed.team === id : parsed.project === id);
       }))
       .map((one) => one.id);
+
+  /** The grants and selectors specified together in a role's grant list. */
+  const parseGrants = (name: string, value: unknown): { grants: Grant[]; rules: RoleRules | undefined } => {
+    const grants: Grant[] = [];
+    const selectors: ResourceSelector[] = [];
+    const asked: ResourceSelector[] = [];
+    const spelledSelectors: string[] = [];
+    let broken: string | undefined;
+    for (const one of strings(value)) {
+      const spelled = parseResourceSelector(one);
+      if (spelled.ok) {
+        spelledSelectors.push(one);
+        const resolved = resolveSelector(spelled.selector);
+        if (resolved.ok) (spelled.ask ? asked : selectors).push(resolved.value);
+        else {
+          broken ??= resolved.problem;
+          once(`${options.path}: role ${name} names ${resolved.problem}; every file action of that role is refused until it is fixed`);
+        }
+        continue;
+      }
+      /*
+       * A grant written before the split, read as the one subject it did
+       * name, and said once per role: a role that edited teams through
+       * `users:write` loses that here, and an operator who never reads the
+       * log would have a daemon that quietly answers `-32009` instead.
+       */
+      const legacy = LEGACY[one];
+      if (legacy !== undefined) {
+        grants.push(legacy);
+        once(`${options.path}: role ${name} holds ${one}, which this host reads as ${legacy}; teams, projects and roles need a grant of their own`);
+        continue;
+      }
+      // A grant that is not `<subject>:<operation>` matches nothing, so it
+      // is reported and dropped rather than left looking like a permission.
+      const why = grantProblem(one);
+      if (why === undefined) grants.push(one as Grant);
+      else once(`${options.path}: role ${name} ${why}`);
+    }
+    const rules = spelledSelectors.length === 0
+      ? undefined
+      : { selectors, asked, spelled: spelledSelectors, ...(broken === undefined ? {} : { broken }) };
+    return { grants, rules };
+  };
 
   /** What the file says, and whether it said nothing because it is broken. */
   const read = (): { file: UserFile; broken: boolean } => {
@@ -784,69 +925,37 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       const parsed = outcome.value;
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) throw new Error('not an object');
       const held = parsed as UserFile;
-      // No prototype, so a role the file names `__proto__` is an own key: on a
-      // plain object that assignment would set the table's prototype and the
-      // role would resolve to nothing.
-      const roles: Record<string, Grant[]> = Object.create(null) as Record<string, Grant[]>;
-      // The resource half, by role, in the same array the grants are written in:
-      // `folder:/a/b` beside `file:get` bounds what the role conferred. A role
-      // that names none reaches everything its grants say, which is said once
-      // below rather than read as a silent yes.
-      const roleRules: Record<string, RoleRules> = Object.create(null) as Record<string, RoleRules>;
-      for (const [name, grants] of Object.entries(held.roles ?? {})) {
-        if (!Array.isArray(grants)) continue;
-        const kept: Grant[] = [];
-        const selectors: ResourceSelector[] = [];
-        const asked: ResourceSelector[] = [];
-        const spelledSelectors: string[] = [];
-        let broken: string | undefined;
-        for (const one of strings(grants)) {
-          /*
-           * A selector is the resource half of the role, not a grant: it is
-           * resolved here, once, and a rule that does not resolve is kept as
-           * the role's refusal rather than dropped - dropping it would leave
-           * the role's file grants unbounded, which is the widening #39713
-           * exists to end.
-           */
-          const spelled = parseResourceSelector(one);
-          if (spelled.ok) {
-            spelledSelectors.push(one);
-            const resolved = resolveSelector(spelled.selector);
-            if (resolved.ok) (spelled.ask ? asked : selectors).push(resolved.value);
-            else {
-              broken ??= resolved.problem;
-              once(`${options.path}: role ${name} names ${resolved.problem}; every file action of that role is refused until it is fixed`);
-            }
-            continue;
-          }
-          /*
-           * A grant written before the split, read as the one subject it did
-           * name, and said once per role: a role that edited teams through
-           * `users:write` loses that here, and an operator who never reads the
-           * log would have a daemon that quietly answers `-32009` instead.
-           */
-          const legacy = LEGACY[one];
-          if (legacy !== undefined) {
-            kept.push(legacy);
-            once(`${options.path}: role ${name} holds ${one}, which this host reads as ${legacy}; teams, projects and roles need a grant of their own`);
-            continue;
-          }
-          // A grant that is not `<subject>:<operation>` matches nothing, so it
-          // is reported and dropped rather than left looking like a permission.
-          const why = grantProblem(one);
-          if (why === undefined) kept.push(one as Grant);
-          else once(`${options.path}: role ${name} ${why}`);
+      // Both stored role formats use the same grant and selector reader.
+      const roles: Role[] = [];
+      const roleRules = Object.create(null) as Record<string, RoleRules>;
+      const roleIds = new Set<string>();
+      const readRole = (id: string, value: unknown, rawFolders?: unknown, rawAsk?: unknown): void => {
+        if (roleIds.has(id)) {
+          once(`${options.path}: role ${id} is listed more than once; the first record applies`);
+          return;
         }
-        roles[name] = kept;
-        if (selectors.length > 0 || asked.length > 0 || broken !== undefined) {
-          roleRules[name] = { selectors, asked, spelled: spelledSelectors, ...(broken === undefined ? {} : { broken }) };
+        roleIds.add(id);
+        const { grants, rules } = parseGrants(id, value);
+        const folders = readFolders(rawFolders);
+        const ask = readAsk(`role ${id}`, rawAsk);
+        roles.push({ id, grants, ...(folders === undefined ? {} : { folders }), ...(ask === undefined ? {} : { ask }) });
+        if (rules !== undefined) roleRules[id] = rules;
+      };
+      const rawRoles = (parsed as { roles?: unknown }).roles;
+      if (Array.isArray(rawRoles)) {
+        for (const one of rawRoles) {
+          if (typeof one !== 'object' || one === null || Array.isArray(one)) continue;
+          const role = one as { id?: unknown; grants?: unknown; folders?: unknown; ask?: unknown };
+          if (typeof role.id !== 'string' || role.id === '') continue;
+          readRole(role.id, role.grants, role.folders, role.ask);
         }
       }
-      // A file that defines roles and bounds none of them says so once: silent
-      // trust is the state #39713 was written to end, and this is the line that
-      // makes a host which names no rule distinguishable from one that declared
-      // reach on purpose.
-      if (Object.keys(roles).length > 0 && Object.keys(roleRules).length === 0) {
+      else if (typeof rawRoles === 'object' && rawRoles !== null) {
+        for (const [name, grants] of Object.entries(rawRoles as Record<string, unknown>)) {
+          if (Array.isArray(grants)) readRole(name, grants);
+        }
+      }
+      if (roles.length > 0 && Object.keys(roleRules).length === 0) {
         once(`${options.path}: no folder or file rule is declared on any role, so every file grant reaches the whole disk; write folder:/abs/path or file:/abs/path beside a role's grants to bound it`);
       }
       /*
@@ -858,8 +967,8 @@ export function fileUsers(options: FileUserOptions): FileUsers {
        * is reported and none of them is held - which is what a file written
        * before teams existed should say rather than quietly mean something else.
        */
-      const teams = entries(held.teams);
-      const projects = entries(held.projects);
+      const teams = entries(held.teams, 'team');
+      const projects = entries(held.projects, 'project');
       const { teams: teamNames, projects: projectNames } = spellingOf(held);
       return {
         file: {
@@ -893,6 +1002,8 @@ export function fileUsers(options: FileUserOptions): FileUsers {
               if (legacyTrust !== undefined) {
                 once(`${options.path}: user ${one.id} sets trustToken, which this host no longer reads; a local token names them at the door`);
               }
+              const folders = readFolders(one.folders);
+              const ask = readAsk(`user ${one.id}`, one.ask);
               const record: UserRecord = {
                 id: one.id,
                 roles: strings(one.roles),
@@ -903,6 +1014,8 @@ export function fileUsers(options: FileUserOptions): FileUsers {
                 ...(typeof one.rolesFrom === 'string' && one.rolesFrom !== '' ? { rolesFrom: one.rolesFrom } : {}),
                 ...(verify === undefined ? {} : { issuerVerify: verify }),
                 ...(typeof one.requireIssuer === 'boolean' ? { requireIssuer: one.requireIssuer } : {}),
+                ...(folders === undefined ? {} : { folders }),
+                ...(ask === undefined ? {} : { ask }),
                 // And these two, as the file spelled them. Checked below and
                 // held as written, because the file is written back from what
                 // was read: dropping an entry here would lose a membership
@@ -1005,10 +1118,10 @@ export function fileUsers(options: FileUserOptions): FileUsers {
      * bounds away at the first `user add`, leaving the role host-wide - the
      * exact widening #39713 exists to end, done by this directory's own write.
      */
-    const roles: Record<string, string[]> = {};
-    for (const [name, grants] of Object.entries(file.roles ?? {})) {
-      roles[name] = [...grants, ...(file.roleRules?.[name]?.spelled ?? [])];
-    }
+    const roles = (file.roles ?? []).map((role) => ({
+      ...role,
+      grants: [...role.grants, ...(roleIn(file.roleRules, role.id)?.spelled ?? [])],
+    }));
     // Owner-only: the file holds hashes rather than secrets, and who may read
     // it is still nobody but the account the daemon runs as.
     writeJsonAtomic(options.path, {
@@ -1153,12 +1266,12 @@ export function fileUsers(options: FileUserOptions): FileUsers {
   const grantsOf = (roles: readonly string[], file: UserFile, complainFor?: string): Set<string> => {
     const held = new Set<string>();
     for (const role of roles) {
-      const defined = roleIn(file.roles, role);
+      const defined = fileRole(file.roles, role);
       if (defined !== undefined) {
-        for (const one of defined) held.add(one);
+        for (const one of defined.grants) held.add(one);
         continue;
       }
-      const built = roleIn(BUILT_IN, role);
+      const built = builtInRole(role);
       if (built !== undefined) {
         for (const one of built) held.add(one);
         continue;
@@ -1185,7 +1298,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
     const selectors: ResourceSelector[] = [];
     let answered = false;
     for (const role of roles) {
-      const grants = roleIn(file.roles, role) ?? roleIn(BUILT_IN, role) ?? [];
+      const grants = fileRole(file.roles, role)?.grants ?? builtInRole(role) ?? [];
       if (!holds(new Set<string>(grants), grant)) continue;
       answered = true;
       const rules = roleIn(file.roleRules, role);
@@ -1218,7 +1331,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
   const fileReachOf = (roles: readonly string[], file: UserFile): ResourceRuleAnswer => {
     const selectors: ResourceSelector[] = [];
     for (const role of roles) {
-      const grants = roleIn(file.roles, role) ?? roleIn(BUILT_IN, role) ?? [];
+      const grants = fileRole(file.roles, role)?.grants ?? builtInRole(role) ?? [];
       const rules = roleIn(file.roleRules, role);
       if (rules?.broken !== undefined) return { kind: 'broken', problem: rules.broken };
       if (rules === undefined) {
@@ -1236,6 +1349,30 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       selectors.push(...rules.selectors);
     }
     return selectors.length === 0 ? { kind: 'unbounded' } : { kind: 'bounded', selectors };
+  };
+
+  /** Ask rules from the person's current record and resolved memberships. */
+  const askRulesOf = (record: UserRecord, file: UserFile): string[] => {
+    const { teams, projects } = spellingOf(file);
+    const { memberships } = settledOf(record, teams, projects);
+    const held: string[] = [];
+    for (const role of record.roles) {
+      const rules = roleIn(file.roleRules, role);
+      if (rules?.broken !== undefined) continue;
+      held.push(...(fileRole(file.roles, role)?.ask ?? []), ...(rules?.asked.map(selectorText) ?? []));
+    }
+    held.push(...(record.ask ?? []));
+    for (const written of memberships) {
+      const parsed = membership(written);
+      if (parsed === undefined) continue;
+      const team = (file.teams ?? []).find((each) => each.id === parsed.team);
+      held.push(...(team?.ask ?? []));
+      if (parsed.project !== undefined && parsed.project !== '*') {
+        const project = (file.projects ?? []).find((each) => each.id === parsed.project);
+        held.push(...(project?.ask ?? []));
+      }
+    }
+    return held;
   };
 
   /**
@@ -1332,6 +1469,60 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       // teams they are written out of.
       get projects(): readonly Named[] { return read().file.projects ?? []; },
       get teams(): readonly Named[] { return read().file.teams ?? []; },
+      /*
+       * The ask rules the person's roles, teams, projects and own record hold,
+       * read on every question as `can` reads the file. A team and a project
+       * are resolved through the memberships, as the charge scopes read them.
+       */
+      get askRules(): readonly string[] {
+        const { file } = read();
+        const one = (file.users ?? []).find((now) => now.id === record.id);
+        return one === undefined ? [] : askRulesOf(one, file);
+      },
+      /*
+       * The folders this person reaches: the folders of their own record,
+       * roles, teams and projects, then the daemon's paths, resolved by
+       * realpath and without a repeat.
+       *
+       * The person's own record comes first, so the first folder is theirs:
+       * a window's folder dialog and a new terminal start there.
+       *
+       * Read on every question, as `askRules` reads the file, so a folder
+       * written on the file is in force at the next command. A team and a
+       * project are resolved through the memberships, as the ask rules read
+       * them.
+       */
+      get folders(): readonly string[] | undefined {
+        const { file } = read();
+        const one = (file.users ?? []).find((now) => now.id === record.id);
+        if (one === undefined) return [];
+        const { teams, projects } = spellingOf(file);
+        const { memberships } = settledOf(one, teams, projects);
+        let held: string[] | undefined;
+        const add = (source: string, folders: readonly string[] | undefined): void => {
+          if (folders !== undefined) (held ??= []).push(...resolvedFolders(source, folders));
+        };
+        add(`user ${one.id}`, one.folders);
+        for (const role of one.roles) {
+          const defined = fileRole(file.roles, role);
+          add(`role ${role}`, defined?.folders);
+        }
+        for (const written of memberships) {
+          const parsed = membership(written);
+          if (parsed === undefined) continue;
+          const team = (file.teams ?? []).find((each) => each.id === parsed.team);
+          if (team !== undefined) add(`team ${team.id}`, team.folders);
+          if (parsed.project !== undefined && parsed.project !== '*') {
+            const project = (file.projects ?? []).find((each) => each.id === parsed.project);
+            if (project !== undefined) add(`project ${project.id}`, project.folders);
+          }
+        }
+        add('the host', options.paths);
+        if (held !== undefined) return [...new Set(held)];
+        const declared = [file.users, file.roles, file.teams, file.projects]
+          .some((rows) => rows?.some((row) => row.folders !== undefined) === true);
+        return declared ? [] : undefined;
+      },
       /*
        * The team and project the key signed in with is charged to.
        *
@@ -1445,12 +1636,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       asksAbout: (realpath: string): boolean => {
         const { file } = read();
         const now = (file.users ?? []).find((one) => one.id === record.id);
-        if (now === undefined) return false;
-        return now.roles.some((role) => {
-          const rules = roleIn(file.roleRules, role);
-          return rules !== undefined && rules.broken === undefined
-            && rules.asked.some((selector) => selectorCovers(selector, realpath));
-        });
+        return now !== undefined && asksFor(askRulesOf(now, file), realpath);
       },
     });
   };
@@ -1733,6 +1919,10 @@ export function fileUsers(options: FileUserOptions): FileUsers {
           // asked beside one rather than through `can`.
           ...(one.memberships === undefined ? {} : { memberships: [...one.memberships] }),
           ...(one.primary === undefined ? {} : { primary: one.primary }),
+          // The folders and ask rules, so the `user:` scheme serves the whole
+          // record rather than the parts `user list` prints.
+          ...(one.folders === undefined ? {} : { folders: [...one.folders] }),
+          ...(one.ask === undefined ? {} : { ask: [...one.ask] }),
         };
       });
     },
@@ -1753,6 +1943,8 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       const rolesFrom = options?.rolesFrom;
       const memberships = options?.memberships;
       const primary = options?.primary;
+      const folders = options?.folders;
+      const ask = options?.ask;
       const { file, broken } = read();
       const users = file.users ?? [];
       const held = users.find((one) => one.id === id);
@@ -1771,7 +1963,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       if (!broken) {
         const was = new Set(held?.roles ?? []);
         const unknown = roles.find((role) => !was.has(role)
-          && roleIn(file.roles, role) === undefined && roleIn(BUILT_IN, role) === undefined);
+          && fileRole(file.roles, role) === undefined && builtInRole(role) === undefined);
         if (unknown !== undefined) {
           throw new Error(`no role called ${unknown}; this host has ${definedRoles(file.roles).join(', ')}`);
         }
@@ -1807,16 +1999,22 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       // quietly move somebody off their team.
       const membershipFields = memberships === undefined ? {} : { memberships: [...memberships] };
       const primaryField = typeof primary === 'string' ? { primary } : {};
+      const folderFields = folders === undefined ? {} : { folders: [...folders] };
+      const askFields = ask === undefined ? {} : { ask: [...ask] };
       const issuerFields = {
         ...(typeof issuer === 'string' ? { issuer } : {}),
         ...(typeof rolesFrom === 'string' ? { rolesFrom } : {}),
       };
-      if (held === undefined) users.push({ id, roles: [...roles], token: '', ...issuerFields, ...membershipFields, ...primaryField });
+      if (held === undefined) {
+        users.push({ id, roles: [...roles], token: '', ...issuerFields, ...membershipFields, ...primaryField, ...folderFields, ...askFields });
+      }
       else {
         held.roles = [...roles];
         Object.assign(held, issuerFields);
         Object.assign(held, membershipFields);
         Object.assign(held, primaryField);
+        Object.assign(held, folderFields);
+        Object.assign(held, askFields);
         // `null` is how an issuer, a roles-from and a primary are taken away,
         // which leaving a team is not: that goes with the memberships below.
         if (issuer === null) delete held.issuer;
@@ -1838,7 +2036,12 @@ export function fileUsers(options: FileUserOptions): FileUsers {
 
     roleNames: async () => definedRoles(read().file.roles),
 
-    roles: async () => Object.entries(read().file.roles ?? {}).map(([id, grants]) => ({ id, grants: [...grants] })),
+    roles: async () => (read().file.roles ?? []).map((one) => ({
+      id: one.id,
+      grants: [...one.grants],
+      ...(one.folders === undefined ? {} : { folders: [...one.folders] }),
+      ...(one.ask === undefined ? {} : { ask: [...one.ask] }),
+    })),
 
     /*
      * The rules the file wrote that cannot stand, for the daemon's start
@@ -1850,7 +2053,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
         ? []
         : [{ role, spelled: [...rules.spelled], problem: rules.broken }])),
 
-    addRole: async (id, grants) => {
+    addRole: async (id, grants, options) => {
       if (!SPELLABLE.test(id)) throw new Error(`${id} cannot name a role: it may not hold a space, a colon or a star`);
       /*
        * A grant that is not `<subject>:<operation>` is refused rather than dropped.
@@ -1867,23 +2070,26 @@ export function fileUsers(options: FileUserOptions): FileUsers {
         kept.push(one);
       }
       const { file } = read();
-      // No prototype, for the reason the read has one: a role named `__proto__`
-      // is an own key, or that assignment would set the table's prototype.
-      const roles: Record<string, Grant[]> = Object.create(null) as Record<string, Grant[]>;
-      for (const [name, held] of Object.entries(file.roles ?? {})) roles[name] = [...held];
-      roles[id] = kept;
+      const folders = options?.folders;
+      const ask = options?.ask;
+      const at = (file.roles ?? []).findIndex((one) => one.id === id);
+      const made: Role = {
+        id,
+        grants: kept,
+        ...(folders === undefined ? {} : { folders: [...folders] }),
+        ...(ask === undefined ? {} : { ask: [...ask] }),
+      };
+      const roles = at === -1 ? [...(file.roles ?? []), made] : (file.roles ?? []).map((one, index) => (index === at ? made : one));
       write({ ...file, roles });
     },
 
     removeRole: async (id) => {
       const { file } = read();
-      const roles = file.roles ?? {};
-      if (!Object.hasOwn(roles, id)) return false;
+      const roles = file.roles ?? [];
+      if (!roles.some((one) => one.id === id)) return false;
       const who = (file.users ?? []).filter((one) => strings(one.roles).includes(id)).map((one) => one.id);
       if (who.length > 0) throw new Error(`${id} is still a role of ${who.join(', ')}; take them out of it first`);
-      const left: Record<string, Grant[]> = { ...roles };
-      delete left[id];
-      write({ ...file, roles: left });
+      write({ ...file, roles: roles.filter((one) => one.id !== id) });
       return true;
     },
 
@@ -1891,14 +2097,14 @@ export function fileUsers(options: FileUserOptions): FileUsers {
 
     projects: async () => [...entries(read().file.projects)],
 
-    addTeam: async (id, title) => {
+    addTeam: async (id, title, options) => {
       const { file } = read();
-      write({ ...file, teams: withEntry(entries(file.teams), id, title) });
+      write({ ...file, teams: withEntry(entries(file.teams), id, title, options) });
     },
 
-    addProject: async (id, title) => {
+    addProject: async (id, title, options) => {
       const { file } = read();
-      write({ ...file, projects: withEntry(entries(file.projects), id, title) });
+      write({ ...file, projects: withEntry(entries(file.projects), id, title, options) });
     },
 
     removeTeam: async (id) => {

@@ -62,3 +62,35 @@ it('says nothing about a file that is not there, which is a first start', () => 
   expect(open().read()).toEqual({});
   expect(problems).toEqual([]);
 });
+
+it('answers a held key without writing it to the file', () => {
+  const store = fileRootConfigStore({ file, held: { clientForwarding: true } });
+  expect(store.read()).toEqual({ clientForwarding: true });
+  expect(() => readFileSync(file, 'utf8')).toThrow();
+
+  // A push that leaves it as held does not write it either.
+  store.write({ clientForwarding: true, defaultShell: '/bin/zsh' });
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { defaultShell: '/bin/zsh' } });
+  expect(store.read()).toEqual({ clientForwarding: true, defaultShell: '/bin/zsh' });
+});
+
+it('answers off when no start holds the key', () => {
+  open().write({ defaultShell: '/bin/zsh' });
+  expect(open().read()).not.toHaveProperty('clientForwarding');
+});
+
+it('writes a push that changes a held key, and holds it no more', () => {
+  const store = fileRootConfigStore({ file, held: { clientForwarding: true } });
+  store.write({ clientForwarding: false });
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { clientForwarding: false } });
+  // A later push that says true is a client's choice now, and is written.
+  store.write({ clientForwarding: true });
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { clientForwarding: true } });
+});
+
+it('keeps a held key the file already held when a push leaves it as it was', () => {
+  writeFileSync(file, JSON.stringify({ version: 1, values: { clientForwarding: true, defaultShell: 'bash' } }));
+  const store = fileRootConfigStore({ file, held: { clientForwarding: true } });
+  store.write({ clientForwarding: true, defaultShell: 'zsh' });
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { clientForwarding: true, defaultShell: 'zsh' } });
+});

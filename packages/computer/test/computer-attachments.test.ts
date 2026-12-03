@@ -1,5 +1,5 @@
 import { hostPathOf, machinePathOf } from '@ahpd/sdk';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +49,7 @@ const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000
 /** Temporary directories, removed after the test that made them. */
 const loose: string[] = [];
 afterEach(async () => {
+  logged.length = 0;
   // Real timers first: a close waits for work that a faked clock would never
   // let finish.
   vi.useRealTimers();
@@ -95,14 +96,67 @@ const devHeld = (state: string): DevHeld => (existsSync(state)
 /** Real milliseconds, even under a faked clock, which the removal case moves. */
 const realSetTimeout = setTimeout;
 
-/** Yield for real milliseconds until the check holds, counted rather than timed. */
-const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {
-  const times = Math.ceil(ms / 5);
-  for (let i = 0; i < times; i++) {
+/**
+ * What the scripted CLIs held, for a wait that ran out: per state file, its
+ * last calls, its machines, how many commands it ran, and the lock a call
+ * holds on it. Never throws, so it cannot hide the wait's own error.
+ */
+const account = (states: readonly string[]): string => states.map((state) => {
+  const lines = [`${state}:`];
+  try {
+    if (!existsSync(state)) lines.push('  missing');
+    else {
+      const seen = JSON.parse(readFileSync(state, 'utf8')) as Partial<Held>;
+      lines.push(`  last calls: ${JSON.stringify((seen.calls ?? []).slice(-10))}`);
+      lines.push(`  machines: ${JSON.stringify((seen.machines ?? []).map((one) => one.name))}`);
+      lines.push(`  commands: ${(seen.commands ?? []).length}`);
+    }
+  }
+  catch (error) {
+    lines.push(`  unread: ${(error as Error).message}`);
+  }
+  try {
+    const lock = `${state}.lock`;
+    lines.push(existsSync(lock) ? `  lock held for ${Date.now() - statSync(lock).mtimeMs} ms` : '  no lock');
+  }
+  catch (error) {
+    lines.push(`  lock unread: ${(error as Error).message}`);
+  }
+  return lines.join('\n');
+}).join('\n');
+
+/**
+ * Every line the host and the plugin said in the case that is running.
+ *
+ * Kept for a wait that runs out: a write into a machine that failed, or that
+ * was never asked, is said in the host's log and nowhere else, and the CLI's
+ * state alone could not say which (#647's run on Windows).
+ */
+const logged: string[] = [];
+
+/** The error of a wait that ran out, naming what it waited for, what the CLIs held and what the host said. */
+const ranOut = (ms: number, what: string, states: readonly string[]): Error =>
+  new Error([
+    `still waiting after ${ms} ms for ${what}`,
+    ...(states.length === 0 ? [] : [account(states)]),
+    `host said (${logged.length} lines, the last 30):`,
+    ...logged.slice(-30).map((line) => `  ${line}`),
+  ].join('\n'));
+
+/**
+ * Yield for real milliseconds until the check holds, for `ms` by the clock.
+ *
+ * Timed rather than counted: a Windows timer of 5 ms fires at about 15.6 ms,
+ * so a count of tries outlasted the case and vitest ended it with no word of
+ * what it waited for.
+ */
+const until = async (check: () => boolean, what: string, states: readonly string[] = [], ms = WAIT_MS): Promise<void> => {
+  const end = Date.now() + ms;
+  for (;;) {
     if (check()) return;
+    if (Date.now() >= end) throw ranOut(ms, what, states);
     await new Promise((r) => { realSetTimeout(r, 5); });
   }
-  throw new Error(`still waiting after ${ms} ms`);
 };
 
 /** Let everything waiting on the event loop run, for work a clock has no say over. */
@@ -118,14 +172,15 @@ const settle = async (times = 30): Promise<void> => {
  * land before the timer it is meant to fire exists, so the two are spent
  * together: real milliseconds for the work, then the clock.
  */
-const advanceUntil = async (check: () => boolean, times = 400): Promise<void> => {
-  for (let i = 0; i < times; i++) {
+const advanceUntil = async (check: () => boolean, what: string, states: readonly string[] = []): Promise<void> => {
+  // `Date.now` stays real here: the case fakes only `setTimeout` and `clearTimeout`.
+  const end = Date.now() + WAIT_MS;
+  for (;;) {
     if (check()) return;
+    if (Date.now() >= end) throw ranOut(WAIT_MS, what, states);
     await new Promise((resolve) => { realSetTimeout(resolve, 5); });
     await vi.advanceTimersByTimeAsync(1000);
   }
-  if (check()) return;
-  throw new Error(`still waiting after ${times * 1000} ms of clock`);
 };
 
 /** The one a case waited for, which nothing hands back without one. */
@@ -149,13 +204,13 @@ const removals = (state: string): NonNullable<Held['commands']> =>
 
 /** The machine the scripted Docker holds, once the session has made one. */
 const machine = async (state: string): Promise<Held['machines'][number]> => {
-  await until(() => held(state).machines.length > 0);
+  await until(() => held(state).machines.length > 0, 'a machine', [state]);
   return first(held(state).machines);
 };
 
 /** The machine a session's message was written into, once it has been. */
-const written = async (state: string): Promise<NonNullable<Held['commands']>[number]> => {
-  await until(() => writes(state).length > 0);
+const written = async (state: string, also: readonly string[] = []): Promise<NonNullable<Held['commands']>[number]> => {
+  await until(() => writes(state).length > 0, 'a file written into the machine', [state, ...also]);
   return first(writes(state));
 };
 
@@ -198,11 +253,15 @@ const load = async (
   const result = await loadPlugins(
     [{ name: SOURCE, options: pluginOptions }],
     {
-      base: { path: '/tmp/ahpd-attachments-computer', agents, resources: fileResources(), sessions },
+      base: {
+        path: '/tmp/ahpd-attachments-computer', agents, resources: fileResources(), sessions,
+        // The host's own lines, which a wait that runs out prints.
+        onEvent: (line: string, level?: string) => { logged.push(`[${level ?? 'info'}] ${line}`); },
+      },
       configDir: temp(),
       cwd: REPO,
       // Every line the plugin says, which is where a refusal is read from.
-      log: (line: string) => { lines.push(line); },
+      log: (line: string) => { lines.push(line); logged.push(`[plugin] ${line}`); },
     },
   );
   keeping(result.options);
@@ -327,7 +386,7 @@ it('writes each session\'s own file into the machine the two share', async () =>
   await open('ahp-session:/two', { computer: `computer://${made.name}` }, folder);
   await send('ahp-session:/one', 'one.png');
   await send('ahp-session:/two', 'two.png');
-  await until(() => writes(dockerState).length === 2);
+  await until(() => writes(dockerState).length === 2, 'two files written into the machine', [dockerState]);
 
   const paths = writes(dockerState).map((one) => one.command[one.command.length - 1] as string);
   // Each under its own session's folder, and both into the one machine: a
@@ -355,7 +414,7 @@ it('writes it into a dev container the same way', async () => {
 
   // The CLI's container is reached by the name its own labels give it, which
   // is the one road every command in a machine goes through.
-  const copy = await written(dockerState);
+  const copy = await written(dockerState, [devState]);
   const path = copy.command[copy.command.length - 1] as string;
   expect(copy.user).toBe('0');
   expect(underFolder(path, machinePathOf(folderOf(sessions, 'one')))).toBe(true);
@@ -394,7 +453,7 @@ it('removes a disposable machine without taking its copies out first', async () 
    * taken back out before it. The plugin's own line is what says the removal is
    * finished, since the `rm` below is the machine and not a command run in it.
    */
-  await advanceUntil(() => lines.some((one) => one.includes('removed the disposable machine')));
+  await advanceUntil(() => lines.some((one) => one.includes('removed the disposable machine')), 'the line "removed the disposable machine"', [dockerState]);
   await settle();
 
   // The line names the machine by its `computer://` id; the container is
@@ -424,11 +483,11 @@ it('takes back out only the paths it copied into a machine that stays', async ()
   const copy = await written(dockerState);
   const copied = copy.command[copy.command.length - 1] as string;
   await send('ahp-session:/two');
-  await until(() => writes(dockerState).length === 2);
+  await until(() => writes(dockerState).length === 2, 'two files written into the machine', [dockerState]);
   await settle();
 
   await client.handle({ method: 'disposeSession', params: { channel: 'ahp-session:/one' } });
-  await until(() => removals(dockerState).length > 0);
+  await until(() => removals(dockerState).length > 0, 'a removal of the copied paths', [dockerState]);
   /*
    * The path the machine was handed, and not the session's whole folder: the
    * machine outlives the session for the other one, and keeps nothing of the
@@ -524,6 +583,6 @@ it('writes nothing into a machine for a store that keeps no files', async () => 
   // A host that keeps its sessions in memory has no attachments folder, so
   // there is nothing written here and nothing to write into the machine. The
   // message goes as it arrived, as it did before any of this.
-  await until(() => held(dockerState).calls.length > 0);
+  await until(() => held(dockerState).calls.length > 0, 'a call to the scripted Docker', [dockerState]);
   expect(writes(dockerState)).toEqual([]);
 });

@@ -1,7 +1,7 @@
 ---
 title: A renewed token is not said expired
 domain: claude
-status: planned
+status: active
 priority: medium
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -39,7 +39,7 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-expiry-checks-for-a-renewal](task-01-an-expiry-checks-for-a-renewal.md) | implemented | - |
+| [01 - an-expiry-checks-for-a-renewal](task-01-an-expiry-checks-for-a-renewal.md) | done | - |
 
 ## Risks and tradeoffs
 

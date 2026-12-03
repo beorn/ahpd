@@ -94,14 +94,20 @@ export interface ComputerProvider extends ResourceProvider {
   resolve(uri: string, followSymlinks?: boolean): Promise<Metadata>;
   read(uri: string, wanted?: string): Promise<Read>;
   write(uri: string, content: Write, owner?: Owner): Promise<void>;
-  delete(uri: string, recursive?: boolean): Promise<void>;
+  /**
+   * Destroy a machine, as the connection that asked for it.
+   *
+   * `owner` is whose delete it is, which a runtime whose machine is an
+   * environment uses to authorise the removal against the volume's owner.
+   */
+  delete(uri: string, recursive?: boolean, owner?: Owner): Promise<void>;
   describe(): SchemeDescription;
   /** Make a machine under this name from a manifest body, owned by `owner`. */
   create(name: string, manifest: Write, owner?: Owner): Promise<void>;
   /** Put a machine in `running`, `stopped` or `restarted`. */
   setState(name: string, state: string): Promise<void>;
-  /** Destroy a machine. */
-  destroy(name: string): Promise<void>;
+  /** Destroy a machine, as `owner` asked. */
+  destroy(name: string, owner?: Owner): Promise<void>;
 }
 
 /** A URI, split into the machine it names and the leaf under it. */
@@ -390,11 +396,11 @@ export function computerProvider(runtime: ComputerRuntime, options: ProviderOpti
     else await runtime.restart(name);
   };
 
-  /** A machine destroyed, by name. */
-  const destroy = async (name: string): Promise<void> => {
+  /** A machine destroyed, by name, as the principal whose delete it is. */
+  const destroy = async (name: string, owner?: Owner): Promise<void> => {
     if (await runtime.inspect(name) === undefined) throw absentResource('computer', `computer://${name}`);
     try {
-      await runtime.remove(name);
+      await runtime.remove(name, owner);
     }
     catch (error) {
       throw new RpcError(-32603, error instanceof Error ? error.message : String(error));
@@ -516,12 +522,12 @@ export function computerProvider(runtime: ComputerRuntime, options: ProviderOpti
      * A leaf under a machine is not a thing to delete, and the root is a
      * listing: both are refused rather than passed to the runtime as a name.
      */
-    delete: async (uri) => {
+    delete: async (uri, _recursive, owner) => {
       const held = at(uri);
       if (held.id === '' || !isDirectory(held)) {
         throw new RpcError(-32602, `${uri} is not a computer to destroy; delete computer://<name>`);
       }
-      return destroy(held.id);
+      return destroy(held.id, owner);
     },
 
     create,
@@ -586,8 +592,8 @@ export const computerMethods = (provider: ComputerProvider, refresh: () => Promi
     'x-ahpd/computers/remove': {
       grant: 'computer:delete',
       describe: () => ({ title: 'Remove a computer', description: 'Destroys one computer.' }),
-      handle: async (params) => {
-        await provider.destroy(nameParam('x-ahpd/computers/remove', params));
+      handle: async (params, _reader, _client, owner) => {
+        await provider.destroy(nameParam('x-ahpd/computers/remove', params), owner);
         await refresh();
         return {};
       },

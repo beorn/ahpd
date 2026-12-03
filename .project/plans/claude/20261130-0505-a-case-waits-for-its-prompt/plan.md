@@ -1,7 +1,7 @@
 ---
 title: A case waits for its prompt
 domain: claude
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -44,8 +44,8 @@ The facts were checked at `deeb58eac`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-attachments-cases-wait](task-01-the-attachments-cases-wait.md) | implemented | - |
-| [02 - the-other-mocks-wait](task-02-the-other-mocks-wait.md) | implemented | - |
+| [01 - the-attachments-cases-wait](task-01-the-attachments-cases-wait.md) | done | - |
+| [02 - the-other-mocks-wait](task-02-the-other-mocks-wait.md) | done | - |
 
 ## Risks and tradeoffs
 

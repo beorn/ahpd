@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { createQueueDrain } from '../src/host/queuedrain.js';
-import { checkPendingStanding, rememberStandingCapability, STANDING_CHECK } from '../src/queued-standing.js';
+import { checkPendingStanding, rememberStandingCapability, STANDING_CHECK, standingTimesOf } from '../src/queued-standing.js';
 import type { StandingFailure } from '../src/queued-standing.js';
 import type { HostContext } from '../src/host/context.js';
 import type { Bag } from '../src/types/common.js';
@@ -84,6 +84,15 @@ it("a person's stop still starts nothing", async () => {
   expect(started).toHaveLength(0);
 });
 
+it('keeps a marked host stop pending when the backend stamped it as cancelled', async () => {
+  const { state, drain, started } = fixture();
+  state.activeTurn = undefined;
+  drain.askStop('chat-1', 't1');
+  drain.turnEnded('chat-1', { type: 'chat/turnCancelled', turnId: 't1', duration: 5, reason: 'cancelled' });
+  await settle();
+  expect(started).toHaveLength(0);
+});
+
 it('refuses unclassified queued work on an older nested hub connection', async () => {
   const { state, drain, dispatched, started } = fixture();
   const nested = { root: true, clientId: 'ahpd-nested-fixture' } as Connection;
@@ -100,8 +109,7 @@ it('refuses unclassified queued work on an older nested hub connection', async (
   }));
 });
 
-it('reports an invalid standing reply by name and waits for a valid admission', async () => {
-  let attempts = 0;
+const standingHub = (request: Connection['peer']['request']): Connection => {
   const hub: Connection = {
     root: true,
     clientId: 'ahpd-nested-fixture',
@@ -109,7 +117,7 @@ it('reports an invalid standing reply by name and waits for a valid admission', 
     activeSubscriptions: new Set(),
     tokens: new Map(),
     peer: {
-      request: async () => ++attempts === 1 ? { admit: false, reason: 'unexpected' } : { admit: true },
+      request,
       send: () => {},
       notify: () => {},
       answered: () => {},
@@ -117,11 +125,25 @@ it('reports an invalid standing reply by name and waits for a valid admission', 
     },
   };
   rememberStandingCapability(hub, { [STANDING_CHECK]: true });
+  return hub;
+};
+
+it('reports an invalid standing reply by name and waits for a valid admission', async () => {
+  let attempts = 0;
+  const hub = standingHub(async () => ++attempts === 1 ? { admit: false, reason: 'unexpected' } : { admit: true });
   const reports: StandingFailure[] = [];
 
-  await expect(checkPendingStanding(hub, 'session-1', 'q1', () => true, (failure) => { reports.push(failure); })).resolves.toBeUndefined();
+  await expect(checkPendingStanding(hub, 'session-1', 'q1', standingTimesOf(undefined), () => true,
+    (failure) => { reports.push(failure); })).resolves.toBeUndefined();
   expect(reports).toEqual([{ reason: 'hub-answer-invalid', detail: expect.stringContaining('unexpected') }]);
   expect(attempts).toBe(2);
+});
+
+it('checks standing even when the node configures no retries', async () => {
+  const hub = standingHub(async () => ({ admit: false, reason: 'principal-removed' }));
+
+  await expect(checkPendingStanding(hub, 'session-1', 'q1', standingTimesOf({ askAfterMs: [] }), () => true, () => {}))
+    .resolves.toEqual({ reason: 'principal-removed' });
 });
 
 it('refuses the revoked principal’s queued turn and drains the next message', async () => {

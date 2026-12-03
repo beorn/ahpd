@@ -1,4 +1,4 @@
-import { createPeer, receive, withRemovedClose } from './rpc.js';
+import { createPeer, receive } from './rpc.js';
 import { watchClient } from './liveness.js';
 import type {
   Admission, Bounds, Connected, Door, DoorOptions, Listener, ListenOptions, NodeRequestListener, OnConnect, Opened, Raw, RequestHandler, RequestsListener, RequestsOptions, Runtime, Silent, StdioOptions, Tap,
@@ -50,20 +50,17 @@ interface Bound {
  */
 const take = (held: Connected | Raw, peer: Peer, text: string): void => {
   if ('raw' in held) held.raw(text);
-  else receive(text, peer, (request) => held.handle(request));
+  else receive(text, peer, (request, _peer, defer) => held.handle(request, defer));
 };
 
 /** What the host said becomes of a silent client: a raw connection says nothing, and is closed. */
 const silentOf = (held: Connected | Raw): Silent | undefined => ('raw' in held ? undefined : held.silent);
 
-const closeRemovedSocket = (socket: { close(code?: number, reason?: string): void }): void => {
-  socket.close(4403, 'principal-removed');
-};
-
 /** Where a connection came in, what it is and which node it is, as the connection handler is told it. */
 const openedOf = (seen: {
   url?: string | undefined;
   node?: string | undefined;
+  relayed?: boolean | undefined;
   socket?: number | undefined;
   address?: string | undefined;
   forwardedFor?: string | undefined;
@@ -75,6 +72,7 @@ const openedOf = (seen: {
     ...(seen.url === undefined ? {} : { url: seen.url }),
     ...(path === '' ? {} : { path }),
     ...(seen.node === undefined ? {} : { node: seen.node }),
+    ...(seen.relayed === undefined ? {} : { relayed: seen.relayed }),
     ...(seen.socket === undefined ? {} : { socket: seen.socket }),
     ...(seen.address === undefined ? {} : { address: seen.address }),
     ...(seen.forwardedFor === undefined ? {} : { forwardedFor: seen.forwardedFor }),
@@ -232,7 +230,7 @@ export const FOREIGN_ORIGIN_GATE = '@gate/ws-foreign-origin';
 
 /** The origins a handshake may carry, read per request where a deployment names them. */
 const allowedOrigins = (options: ListenOptions, port: number): readonly string[] => {
-  if (typeof options.origins === 'function') return options.origins();
+  if (typeof options.origins === 'function') return options.origins(port);
   if (options.origins !== undefined) return options.origins;
   // A page this host served itself is the one browser origin it must answer, and it is a loopback name at the
   // port this listener bound.
@@ -273,7 +271,7 @@ const challengeFor = (url: string | undefined, authorization: string | null): st
 const SPEAKS_AHP = 'ahpd speaks the Agent Host Protocol over WebSocket';
 
 /**
- * The headers of a plain request's answer.
+ * The headers of a plain answer, and of the 403 that refuses a foreign origin.
  *
  * No `access-control-allow-origin`: a page served from anywhere could otherwise
  * fingerprint a local host by reading a 401, a 426 or a refusal.
@@ -361,12 +359,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
         open(ws: BunSocket) {
           const number = ++accepted;
           const seen = tapping(options.tap, number);
-          const peer = createPeer(withRemovedClose({
+          const peer = createPeer({
             send: (text) => { seen.out(text); ws.send(text); },
-            close: () => ws.close(),
+            close: (code, reason) => ws.close(code, reason),
             isOpen: () => ws.readyState === 1,
             buffered: () => ws.getBufferedAmount(),
-          }, () => closeRemovedSocket(ws)), bounding);
+          }, bounding);
           const arrival = ws.data as {
             principal?: Principal; root?: boolean; node?: string; url?: string; address?: string; forwardedFor?: string;
             userAgent?: string; origin?: string;
@@ -455,12 +453,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       socket.onopen = () => {
         const number = ++accepted;
         const seen = tapping(options.tap, number);
-        const peer = createPeer(withRemovedClose({
+        const peer = createPeer({
           send: (text) => { seen.out(text); socket.send(text); },
-          close: () => socket.close(),
+          close: (code, reason) => socket.close(code, reason),
           isOpen: () => socket.readyState === 1,
           buffered: () => socket.bufferedAmount,
-        }, () => closeRemovedSocket(socket)), bounding);
+        }, bounding);
         // Closed over rather than carried on the socket: this handler already
         // has the answer the upgrade was decided on.
         const connected = onConnect(peer, identity.principal, identity.root, openedOf({
@@ -529,7 +527,7 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
     const port = typeof bound === 'object' && bound !== null ? bound.port : options.port;
     const page = foreignOrigin(info.req.headers.origin, allowedOrigins(options, port));
     if (page !== undefined) {
-      accept(false, 403, page);
+      accept(false, 403, page, { 'Content-Type': 'text/plain' });
       return;
     }
     void identityOf(info.req.url, info.req.headers.authorization ?? null).then((identity) => {
@@ -568,12 +566,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
   server.on('connection', (socket, request) => {
     const number = ++accepted;
     const seen = tapping(options.tap, number);
-    const peer = createPeer(withRemovedClose({
+    const peer = createPeer({
       send: (text) => { seen.out(text); socket.send(text); },
-      close: () => socket.close(),
+      close: (code, reason) => socket.close(code, reason),
       isOpen: () => socket.readyState === 1,
       buffered: () => socket.bufferedAmount,
-    }, () => closeRemovedSocket(socket)), bounding);
+    }, bounding);
     const arrival = decided.get(request);
     const connected = onConnect(peer, arrival?.principal, arrival?.root, openedOf({
       url: request.url,
@@ -592,7 +590,19 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       alive.heard(text);
       take(connected, peer, text);
     });
-    socket.on('close', () => { alive.stop(); peer.close(); connected.close(); });
+    let ended = false;
+    const end = (): void => {
+      if (ended) return;
+      ended = true;
+      alive.stop();
+      peer.close();
+      connected.close();
+    };
+    socket.on('close', end);
+    // A frame the receiver cannot take, such as a bad UTF-8 text frame, is an
+    // `error` with no listener, which ends the process. This closes that socket
+    // alone, and the daemon goes on.
+    socket.on('error', end);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -777,7 +787,9 @@ export async function overStdio(options: StdioOptions, onConnect: OnConnect): Pr
   }, boundingOf(options));
   // Never raw: there is no join path over a pipe, so nothing here is a node's.
   // The one pipe is socket one, which is the number its frames are tapped under.
-  const connected = onConnect(peer, undefined, options.root !== false, openedOf({ socket: 1 }));
+  // Relayed, because a process holding both ends of this pipe is an outer host
+  // carrying the frames, which is why this transport exists.
+  const connected = onConnect(peer, undefined, options.root !== false, openedOf({ socket: 1, relayed: true }));
 
   /** The one ending, so a close and an end cannot both release the connection. */
   const finish = (): void => {
@@ -887,4 +899,5 @@ interface NodeSocket {
   bufferedAmount: number;
   on(event: 'message', handler: (raw: string | Buffer) => void): void;
   on(event: 'close', handler: () => void): void;
+  on(event: 'error', handler: (error: Error) => void): void;
 }

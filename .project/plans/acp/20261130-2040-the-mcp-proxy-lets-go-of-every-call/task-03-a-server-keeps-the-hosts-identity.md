@@ -1,6 +1,6 @@
 ---
 title: A server keeps the host's identity
-status: implemented
+status: done
 depends: []
 layer: "sdk tools"
 refs:

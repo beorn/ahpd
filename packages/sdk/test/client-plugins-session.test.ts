@@ -310,6 +310,34 @@ it('lists what a plugin holds, each part named by the file it was read from', as
   expect(children[2]?.id).toBe(`${children[2]?.uri}#mcp=two`);
 });
 
+it('names the client\'s own file for every child of a synced plugin, but a server', async () => {
+  const tree: Record<string, string> = {
+    [`${PLUGIN}/.claude-plugin/plugin.json`]: '{"name":"one"}',
+    [`${PLUGIN}/agents/reviewer.md`]: '---\nname: reviewer\nmodel: [a, b]\n---\n',
+    [`${PLUGIN}/skills/triage/SKILL.md`]: '---\nname: triage\n---\n',
+    [`${PLUGIN}/commands/review.md`]: '---\ndescription: Review the diff\n---\n',
+    [`${PLUGIN}/rules/style.mdc`]: '',
+    [`${PLUGIN}/hooks/hooks.json`]: JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'echo hi' }] }] } }),
+    [`${PLUGIN}/.mcp.json`]: JSON.stringify({ mcpServers: { notes: { type: 'stdio', command: 'bin/notes' } } }),
+  };
+  const a = await withPlugin(tree);
+  const children = published(a.peer)[0]?.children as Record<string, unknown>[];
+  const metaOf = (name: string) => children.find((one) => one.name === name)?._meta as Record<string, unknown> | undefined;
+
+  // The client's file is the same path under the URI it announced, so a client
+  // that opens one opens the file it wrote rather than this host's copy.
+  expect(metaOf('reviewer')).toEqual({
+    'vscode.models': ['a', 'b'],
+    'vscode.sourceUri': `${PLUGIN}/agents/reviewer.md`,
+  });
+  expect(metaOf('triage')?.['vscode.sourceUri']).toBe(`${PLUGIN}/skills/triage/SKILL.md`);
+  expect(metaOf('review')?.['vscode.sourceUri']).toBe(`${PLUGIN}/commands/review.md`);
+  expect(metaOf('style')?.['vscode.sourceUri']).toBe(`${PLUGIN}/rules/style.mdc`);
+  expect(metaOf('hooks.json')?.['vscode.sourceUri']).toBe(`${PLUGIN}/hooks/hooks.json`);
+  // A server has no file of its own, so it names none.
+  expect(metaOf('notes')).toBeUndefined();
+});
+
 it('lists no parts for a plugin whose format this host does not read', async () => {
   const a = await withPlugin(TREE);
   const entries = published(a.peer);

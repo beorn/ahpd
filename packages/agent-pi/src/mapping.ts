@@ -25,6 +25,18 @@ import type { Bag } from '@ahpd/sdk';
 import { appendEscapedMarkdownInlineCode, bag, toolCallDurationMs, truncate, withToolCallDuration } from '@ahpd/sdk';
 import type { PiCall, PiTurn } from './types.js';
 
+/**
+ * How much of a shell command's output a change sends: the newest characters,
+ * counted in UTF-16 code units, as VS Code's Codex mapping sends a command's
+ * live output. The whole output stays for the result.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/codex/codexTerminalOutput.ts#L8-L19
+ */
+const COMMAND_OUTPUT_INLINE_CHAR_LIMIT = 80_000;
+
+/** The newest {@link COMMAND_OUTPUT_INLINE_CHAR_LIMIT} characters of `output`. */
+const inlineCommandOutput = (output: string): string =>
+  output.length > COMMAND_OUTPUT_INLINE_CHAR_LIMIT ? output.slice(-COMMAND_OUTPUT_INLINE_CHAR_LIMIT) : output;
+
 /** The prose part this turn already holds under its id. */
 const partOf = (turn: PiTurn, id: string): Bag | undefined =>
   turn.parts.find((held) => held.kind !== 'toolCall' && held.id === id);
@@ -533,17 +545,20 @@ export function mapEvent(turn: PiTurn, event: AgentSessionEvent, at?: number): B
      * A shell command's output, arriving on its own event rather than on the
      * tool's. pi raises this for the bash tool while it runs, and the id is
      * the tool call's, so it lands on the row that call already opened. Each
-     * chunk is added to the output the call holds and the whole of it is said,
-     * since a content change replaces what a call shows, as VS Code's Codex
-     * mapping says a command's output.
-     * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts#L971-L986
+     * chunk is added to the output the call holds, but only the newest
+     * characters are said, since a call's traffic would otherwise grow with
+     * the square of its output. The live text is built from the bounded
+     * previous text, and the whole output stays for the result, as VS Code's
+     * Codex mapping appends a command's streamed output.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts#L1021-L1033
      */
     case 'bash_execution_update': {
       if (event.id === undefined || event.delta === '') return [];
       const call = turn.calls.get(event.id);
       if (call === undefined) return [];
+      call.liveOutput = inlineCommandOutput((call.liveOutput ?? inlineCommandOutput(call.output ?? '')) + event.delta);
       call.output = (call.output ?? '') + event.delta;
-      const content = [{ type: 'text', text: call.output }];
+      const content = [{ type: 'text', text: call.liveOutput }];
       const row = rowOf(turn, call.toolCallId);
       if (row?.status === 'running') row.content = content;
       return [{

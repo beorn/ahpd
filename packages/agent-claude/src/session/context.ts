@@ -1,5 +1,5 @@
 import type { query, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import type { BackgroundTasks, Bag, MovableCalls, BoundTool, LogLevel, OutputTerminals, Session, SessionOptions, ShellEnv, Start, SubagentChat, SubagentRequest, TerminalOutputs } from '@ahpd/sdk';
+import type { BackgroundTasks, Bag, MovableCalls, BoundTool, LogLevel, McpTrafficLine, OutputTerminals, Session, SessionOptions, ShellEnv, Start, SubagentChat, SubagentRequest, TerminalOutputs } from '@ahpd/sdk';
 import type { AgentLogins } from '../logins.js';
 import type { OfferedModel } from '../models.js';
 import type { Asked, SpawnedProcess } from '../spawn.js';
@@ -79,6 +79,21 @@ export interface ClaudeSessionOptions extends SessionOptions {
    * environment the CLI is spawned with.
    */
   shellEnv?: ShellEnv;
+  /**
+   * The base the CLI's environment starts from, carried from `Start.childEnv`:
+   * the host's allowlist and `childEnvPass`, never the daemon's whole environment.
+   */
+  childEnv?: Readonly<Record<string, string>>;
+  /**
+   * The directory the session's shell is in now, carried from
+   * `Start.shellDirectory`.
+   *
+   * Read when a command's question is asked, so the card names the folder the
+   * command would run in. Absent where the host holds no shells.
+   */
+  shellDirectory?: Start['shellDirectory'];
+  /** The name of the machine this session runs in, carried from `Start.computerName`. */
+  computerName?: Start['computerName'];
   /**
    * How long the CLI has to answer its handshake: the bound the SDK's
    * `startup` is handed, past which the CLI did not start.
@@ -215,6 +230,14 @@ export interface ClaudeSessionOptions extends SessionOptions {
    * keeps Claude's notice alone.
    */
   terminalOutputs?: TerminalOutputs;
+  /**
+   * The host's seam for an MCP server's log, carried from `Start`.
+   *
+   * The CLI reports a server's status and error and never its traffic, so
+   * this is what this backend writes to the server's channel. Absent only
+   * where a session is built by hand, and then no server's log is written.
+   */
+  mcpServerLog?: (server: string, line: McpTrafficLine) => void;
 }
 
 /**

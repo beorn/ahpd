@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { basename, win32 } from 'node:path';
 import { terminalReducer, type TerminalContentPart } from '@microsoft/agent-host-protocol';
 import { localPath, uriOf } from '../resources/fileuri.js';
+import { childEnvironment } from './childenv.js';
 import { shellEnvOf, type ShellEnv } from './shellenv.js';
 import { osc633Of } from './osc633.js';
 import type { Pty, Screen, ShellIntegration, SpawnPty, SpawnScreen, Terminal, TerminalOptions, TerminalStore } from '../types/terminals.js';
@@ -300,6 +301,7 @@ export function createTerminal(
   start: SpawnShell = shells,
   shellIntegration?: ShellIntegration,
   spawnScreen?: SpawnScreen,
+  childEnv?: Readonly<Record<string, string>>,
 ): Terminal {
   const { uri, cwd, emit } = options;
   /** Windows, where a shell is started without `detached` and ended by pid. */
@@ -418,7 +420,7 @@ export function createTerminal(
   const environment: Record<string, string | undefined> = {
     // The operator's map over the daemon's own environment, which is what
     // makes a service unit with a private `XDG_CONFIG_HOME` reach its shells.
-    ...shellEnvOf(process.env, shellEnv),
+    ...shellEnvOf(childEnv ?? childEnvironment(process.env).env, shellEnv),
     // Asked for last, because the caller's variables sit over the host's and
     // these three over the caller's: a terminal's own size and kind are not
     // something a command may disagree with.
@@ -438,8 +440,8 @@ export function createTerminal(
     if (value === undefined) delete environment[name];
   }
   /*
-   * The two flags a caller opens a shell with, set the way VS Code's agent
-   * host sets them
+   * The flags a caller opens a shell with, set the way VS Code's agent host
+   * sets them
    * (https://github.com/microsoft/vscode/blob/122ec4fe4431e8435c42e9b609e3a43a60877383/src/vs/platform/agentHost/node/agentHostTerminalManager.ts#L332-L355).
    *
    * Asked last, over the caller's own variables: a shell nobody is watching is
@@ -447,15 +449,11 @@ export function createTerminal(
    * would wait for an answer that never comes. `PROMPT_EOL_MARK` is zsh's
    * partial-line marker - a `%` after output with no newline - and an empty
    * one is what keeps a `%` out of what an agent reads back.
+   * `VSCODE_AGENT_ZSH_FIXUPS` is VS Code's switch for a session's zsh, so `!`
+   * does not open a history expansion and `#` starts a comment
+   * (https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostTerminalManager.ts#L339-L343).
    */
   if (options.preventShellHistory === true) environment.VSCODE_PREVENT_SHELL_HISTORY = '1';
-  /*
-   * zsh's two fixups for a terminal an agent session holds, which the shipped
-   * shellIntegration-rc.zsh applies only when asked: no bang history, so a `!`
-   * in double quotes neither expands nor waits at `dquote>`, and inline `#`
-   * comments. VS Code's agent host sets this for a session claim on zsh, apart
-   * from the history flag (agentHostTerminalManager.ts, createTerminal).
-   */
   if (claim?.kind === 'session' && (file === 'zsh' || file === 'zsh.exe')) environment.VSCODE_AGENT_ZSH_FIXUPS = '1';
   if (options.nonInteractive === true) {
     environment.LC_ALL = 'C.UTF-8';
@@ -829,8 +827,9 @@ export function createTerminal(
       title,
       // Encoded, because a client reads this the way it read the one it sent:
       // `file://` and a raw path is a different folder the moment the path
-      // holds a space or a `#`.
-      cwd: uriOf(cwd),
+      // holds a space or a `#`. The shell's own, once its integration has said
+      // where it moved.
+      cwd: uriOf(where),
       cols,
       rows,
       // The parts a client watching from the start built: one `unclassified`
@@ -988,9 +987,13 @@ export function createTerminal(
  * createHost({ path, agents, terminals: shellTerminals({ pty: spawn }) });
  * ```
  *
+ * `childEnv` is the base every shell starts from: the allowlist and the
+ * operator's pass entries, never the daemon's whole environment. A store given
+ * none builds the allowlist alone.
+ *
  * `shellEnv` is the environment the operator names for every shell this store
- * opens: each name in it is set, and a name set to `null` is removed from what
- * the daemon itself runs with. A caller asking for one terminal still wins
+ * opens: each name in it is set, and a name set to `null` is removed from the
+ * base. A caller asking for one terminal still wins
  * over it, because a terminal somebody opened is theirs.
  *
  * `shellIntegration` is VS Code's shell integration, put into a shell opened
@@ -1013,6 +1016,7 @@ export const shellTerminals = (
   options: {
     pty?: SpawnPty;
     shellEnv?: ShellEnv;
+    childEnv?: Readonly<Record<string, string>>;
     platform?: string;
     run?: RunQuietly;
     spawn?: SpawnShell;
@@ -1029,5 +1033,6 @@ export const shellTerminals = (
     options.spawn,
     options.shellIntegration,
     options.screen,
+    options.childEnv,
   ),
 });

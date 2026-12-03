@@ -182,6 +182,19 @@ AND work from a signed-in person is `user:<id>`, and work from a root connection
 AND every `root:` owner is this host, whatever host name it carries
 AND a host with no users file records no owner.
 
+### A client grants a plugin what it asks for
+
+WHEN a client sends `x-ahpd/plugins/grant` with a plugin's `id`
+AND the caller holds `plugin:install` and every grant the entry lacks
+THEN the host writes those grants into the plugin's entry, keeps the ones it has, and applies the plugin
+AND it answers `{ id, granted, restart }`.
+
+WHEN the caller lacks one of the grants
+THEN the host refuses with -32009 and writes none.
+
+A plugin's row says what to ask: its manifest's `grants`, and `ungranted`, the ones the entry does not hold.
+The install and the reload answers carry `ungranted` too.
+
 ### Shutdown, status and the plugin list
 
 WHEN a person who is not root asks the host to shut down

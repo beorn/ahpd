@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionUpdate } from '@agentclientprotocol/sdk';
-import { uriOf } from '@ahpd/sdk';
+import { MCP_SERVER_LOGS_META_KEY, mcpServerLogsTemplate, uriOf } from '@ahpd/sdk';
 import type { Agent, Bag, BoundTool, ComputerPort, Emit, McpServer, MessageAttachment, Session, SessionMachine, Start } from '@ahpd/sdk';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { loadPlugins } from '../../server/src/plugins.js';
@@ -18,6 +18,7 @@ import { MACHINE_KEYS } from '../src/plugin.js';
 import { toolsReachable } from '../src/session/opening.js';
 import { replayedTurns, turnsOf } from '../src/transcript.js';
 import type { AcpOptions, AcpTurn, WatchedSession } from '../src/types.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * The catalogue, the config schema and a resumed session.
@@ -48,7 +49,7 @@ const started: Session[] = [];
 // A server that has just closed may still hold its folder, which Windows will not remove until it exits.
 afterEach(async () => {
   for (const session of started.splice(0)) session.close();
-  for (const path of made.splice(0)) await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const path of made.splice(0)) await clearFolderSoon(path);
 });
 
 /** A fresh directory under the system temp root, kept for cleanup. */
@@ -270,6 +271,7 @@ it('puts the host-tools answer beside the server\'s own opening _meta, never int
   const opened = await start(agent, 'meta-tools', { toolsServer: () => tools });
   expect(opened.session.sessionState()._meta).toEqual({
     fixture: { answered: 'session/new' },
+    'ahpd.hostTools': { available: true },
     'ahpd/hostTools': { available: true },
     'ahpd/unshownUpdateCount': 0,
   });
@@ -660,12 +662,14 @@ describe('the MCP servers a session is opened with', () => {
     await runTurn(session, watch, 't1', 'hi');
 
     // What a targeted token names: the id the host looks a target up by.
-    expect(published(session)).toEqual({
-      files: { type: 'mcpServer', id: 'acp-internal:/mcp/files#mcp=files', name: 'files', uri: 'acp-internal:/mcp/files', state: { kind: 'ready' } },
-      api: { type: 'mcpServer', id: 'acp-internal:/mcp/api#mcp=api', name: 'api', uri: 'acp-internal:/mcp/api', state: { kind: 'ready' } },
-    });
-    // The host's own tools are not a server a client signs in to.
-    expect(Object.keys(published(session))).not.toContain('host');
+    const offered = published(session);
+    expect(Object.keys(offered)).toEqual(['files', 'api', 'host']);
+    for (const name of ['files', 'api', 'host']) {
+      expect(offered[name]).toEqual({
+        type: 'mcpServer', id: `acp-internal:/mcp/${name}#mcp=${name}`, name, uri: `acp-internal:/mcp/${name}`,
+        state: { kind: 'ready' }, _meta: { [MCP_SERVER_LOGS_META_KEY]: mcpServerLogsTemplate(session.uri, name) },
+      });
+    }
     // Collapsed, because a commands update says the whole list again unchanged.
     expect(statesSaid(watch, 'api').filter((kind, at, all) => all[at - 1] !== kind)).toEqual(['starting', 'ready']);
   });

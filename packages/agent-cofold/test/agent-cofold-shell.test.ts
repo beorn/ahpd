@@ -7,7 +7,7 @@ import { DEFAULT_SHELL } from '@cofold/tools';
 import type { AgentView, Bag, Engine, PluginHost, Session, Start } from '@ahpd/sdk';
 import { cofoldAgent } from '../src/index.js';
 import type { CofoldOptions, ShellSpec } from '../src/index.js';
-import { assignmentsFor, shellFamilyOf, shellLanguageOf } from '../src/capabilities.js';
+import { shellFamilyOf, shellLanguageOf } from '../src/capabilities.js';
 import { apply } from '../src/plugin.js';
 import { startedNow } from '../../sdk/test/support/started.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
@@ -49,7 +49,7 @@ const SHELL_CALL = [
 ];
 
 /** One session of `agent` in a folder of its own, with what it emitted. */
-function open(agent: ReturnType<typeof cofoldAgent>, settings: Record<string, unknown>) {
+function open(agent: ReturnType<typeof cofoldAgent>, settings: Record<string, unknown>, extra: Partial<Start> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ahpd-cofold-shell-'));
   folders.push(dir);
   const notes: Note[] = [];
@@ -60,6 +60,7 @@ function open(agent: ReturnType<typeof cofoldAgent>, settings: Record<string, un
     workingDirectory: dir,
     schema: () => agent.schema(),
     emit: (channel: string, action: Bag) => { notes.push({ channel, action }); },
+    ...extra,
   } as unknown as Start));
   return { session, notes };
 }
@@ -81,15 +82,6 @@ it('names a question\'s language for powershell and bash only', () => {
   expect(shellLanguageOf({ command: 'sh', args: [] })).toBe('bash');
   expect(shellLanguageOf({ command: 'cmd.exe', args: [] })).toBeUndefined();
   expect(shellLanguageOf(DEFAULT_SHELL)).toBe(shellLanguageOf());
-});
-
-it('writes the environment in the syntax of each family', () => {
-  const env = { A: "it's" };
-  expect(assignmentsFor(env, 'powershell')).toBe("$env:A='it''s';");
-  expect(assignmentsFor(env, 'bash')).toBe("export A='it'\\''s';");
-  expect(assignmentsFor(env, 'cmd')).toBe('set "A=it\'s" &&');
-  // A program of no known family gets the POSIX syntax.
-  expect(assignmentsFor(env, undefined)).toBe(assignmentsFor(env, 'bash'));
 });
 
 it('runs a shell call through the program code names, and names no language it does not know', async () => {
@@ -140,4 +132,47 @@ it('leaves out a shell the plugin\'s options name', async () => {
   expect(ready).toMatchObject({ shellLanguage: shellLanguageOf() });
   session.confirm('c1', false);
   await when(() => ended(notes));
+});
+
+/** A program that prints the three test variables as JSON, whatever the command it is given. */
+const PRINTING: ShellSpec = {
+  command: process.execPath,
+  args: ['-e', 'process.stdout.write("env:" + JSON.stringify([process.env.AHPD_TEST_DAEMON, process.env.AHPD_TEST_BASE, process.env.AHPD_TEST_RECORD]))'],
+};
+
+/** What PRINTING wrote for one shell call of a session started with `extra`. */
+const printed = async (extra: Partial<Start>): Promise<unknown> => {
+  const model = createFakeModel({ script: SHELL_CALL, stream: true });
+  const { session, notes } = open(cofoldAgent({ adapter: model, memory: true, shell: PRINTING }), { permissionMode: 'default' }, extra);
+  session.sendMessage('t1', 'run it');
+  await when(() => of(notes, 'session/inputNeededSet').length > 0);
+  session.confirm('c1', true, 'allow-once');
+  await when(() => ended(notes));
+  const done = of(notes, 'chat/toolCallComplete').find((action) => action.toolCallId === 'c1');
+  const said = (((done?.result as Bag).content as { text?: string }[]) ?? []).map((one) => one.text ?? '').join('');
+  return JSON.parse(said.slice(said.indexOf('env:') + 4).split('\n')[0] ?? 'null');
+};
+
+it('runs a command from the base with the record\'s variables over it, and no daemon variable outside them', async () => {
+  const before = process.env.AHPD_TEST_DAEMON;
+  process.env.AHPD_TEST_DAEMON = 'secret';
+  try {
+    const system = process.env.SystemRoot === undefined ? {} : { SystemRoot: process.env.SystemRoot };
+    const seen = await printed({
+      childEnv: { ...system, AHPD_TEST_BASE: 'base' },
+      env: { AHPD_TEST_RECORD: 'record' },
+    } as Partial<Start>);
+    // The daemon's variable is not in the base, so the command does not see it.
+    expect(seen).toEqual([null, 'base', 'record']);
+
+    const over = await printed({
+      childEnv: { ...system, AHPD_TEST_BASE: 'base' },
+      env: { AHPD_TEST_BASE: 'record' },
+    } as Partial<Start>);
+    expect(over).toEqual([null, 'record', null]);
+  }
+  finally {
+    if (before === undefined) delete process.env.AHPD_TEST_DAEMON;
+    else process.env.AHPD_TEST_DAEMON = before;
+  }
 });

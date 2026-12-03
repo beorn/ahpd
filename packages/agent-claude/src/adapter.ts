@@ -107,6 +107,8 @@ export interface LoginAdapterOptions {
   fetch?: typeof fetch;
   /** What reads a token's usage report without a session: a one-shot `/usage` query when absent. */
   usage?: (token: string, scopes: string) => Promise<SDKUsageReport | undefined>;
+  /** The base the usage read's CLI starts from; the default list of names when absent. */
+  childEnv?: () => Readonly<Record<string, string>>;
 }
 
 /** The token a connector holds, which the form requires and a record written by hand may not. */
@@ -134,7 +136,7 @@ const pastedOf = (pasted: string): { code: string; state: string } => {
 /** The `claude-login` adapter, over the logins one load keeps. */
 export function loginAdapter(logins: OpenLogins, options: LoginAdapterOptions = {}): Adapter {
   const fetcher = options.fetch ?? globalThis.fetch;
-  const readUsage = options.usage ?? usageOf;
+  const readUsage = options.usage ?? ((token: string, scopes: string) => usageOf(token, scopes, undefined, options.childEnv?.()));
   /**
    * Read one open login's usage without a session, and set it on its view.
    * Only a token whose profile answered has the scopes a report needs, and a

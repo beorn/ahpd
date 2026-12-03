@@ -136,7 +136,8 @@ it('turns them off in a machine too', async () => {
 
 it('sets no variable when the host holds the list', async () => {
   const options = await queried({ tools: [taskAdd()] });
-  expect(options.env).toBeUndefined();
+  // The CLI always gets the allowlisted base now, with no task switch in it.
+  expect((options.env as Bag | undefined)?.CLAUDE_CODE_ENABLE_TASKS).toBeUndefined();
 });
 
 it('selects TodoWrite when enableTasks is off', async () => {

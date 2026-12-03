@@ -112,6 +112,8 @@ export interface Shells {
   list(): ManagedShell[];
   /** Everything the shell's terminal holds, as a client reading it late would. */
   content(shell: ManagedShell): string;
+  /** The directory the shell is in now, as its shell integration last said. */
+  directory(shell: ManagedShell): string | undefined;
   /** Whether the shell still runs, and what it exited with. */
   lifecycle(shell: ManagedShell): { status: 'running' } | { status: 'exited'; exitCode?: number };
   /** Write text to the shell without running it, as a person typing would. */

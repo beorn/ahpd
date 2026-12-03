@@ -8,6 +8,7 @@
  */
 import { TARGET_KINDS } from '../types/automations-next.js';
 import type { AutomationTarget } from '../types/automations-next.js';
+import { scheduledChatOf } from '../vscode/scheduledchat.js';
 
 const recordOf = (value: unknown): Record<string, unknown> =>
   (typeof value === 'object' && value !== null && !Array.isArray(value) ? value : {}) as Record<string, unknown>;
@@ -15,6 +16,14 @@ const recordOf = (value: unknown): Record<string, unknown> =>
 /** Where a definition's runs go. */
 export const targetOf = (definition: unknown): AutomationTarget => {
   const held = recordOf(definition);
+  /*
+   * A scheduled chat names the chat it was written in, and runs there. A
+   * marker with no conversation, or one this host does not read, is no marker:
+   * the definition runs as its own target says.
+   */
+  const scheduled = scheduledChatOf(held);
+  if (scheduled?.conversation !== undefined)
+    return { kind: 'chat', session: scheduled.conversation.session, chat: scheduled.conversation.chat };
   const target = recordOf(held['target']);
   if (target['kind'] === 'chat' && typeof target['chat'] === 'string')
     return { kind: 'chat', chat: target['chat'], session: typeof target['session'] === 'string' ? target['session'] : '' };

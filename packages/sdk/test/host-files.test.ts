@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse, resolve as resolvePath } from 'node:path';
 import { echo } from '../../../examples/echo/agent.js';
 import { uriOf } from '../src/resources/resources.js';
+import { removeScratchFolder } from '../src/host/chatworkspace.js';
 import type { Start } from '../src/types/agent.js';
 import type { ComputerPort, MachineSource } from '../src/types/computers.js';
 import type { GitDir, Worktrees } from '../src/types/worktrees.js';
@@ -15,6 +16,7 @@ import {
   peer, read, resolve, sendAnswered, serving, sessionQueries, settle, running, wrote,
 } from './support/host.js';
 import { WORK, REPOSITORY as REPO } from './support/work.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
 
@@ -35,7 +37,7 @@ describe('where the agent works', () => {
     vi.stubEnv('USERPROFILE', home);
     onTestFinished(async () => {
       vi.unstubAllEnvs();
-      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(home);
     });
     return home;
   };
@@ -138,6 +140,31 @@ describe('where the agent works', () => {
   });
 
   /*
+   * Windows keeps a file another process holds, and its folder with it, until
+   * the handle closes; Node's `rm` tries again through that moment.
+   * https://nodejs.org/api/fs.html#fspromisesrmpath-options
+   */
+  it.runIf(process.platform === 'win32')('removes a scratch folder whose file is held open for a moment', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'ahpd-scratch-'));
+    const file = join(folder, 'held.txt');
+    writeFileSync(file, 'held');
+    const handle = openSync(file, 'r');
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      closeSync(handle);
+    };
+    setTimeout(close, 300);
+    onTestFinished(async () => {
+      close();
+      await clearFolderSoon(folder);
+    });
+    await removeScratchFolder(folder);
+    expect(existsSync(folder)).toBe(false);
+  });
+
+  /*
    * A session working in its scratch folder is VS Code's workspace-less
    * session: marked on its `_meta`, its agent told last that it works in a
    * scratch folder, and `set_workspace` offered to it up front; a session in
@@ -188,7 +215,7 @@ describe('where the agent works', () => {
     const folder = join(home, '.copilot', 'chats', 'a');
     // With retries, as the folders a teardown removes: the host reads the folder
     // as the session starts, and Windows holds one a process is working in.
-    await rm(folder, { recursive: true, maxRetries: 5, retryDelay: 100 });
+    await clearFolderSoon(folder);
 
     await client.handle({ method: 'createChat', params: { channel: 'ahp-session:/a', chat: 'ahp-chat:/side' } });
     await settle();
@@ -295,7 +322,7 @@ describe('the host\'s filesystem, as far as a client may see it', () => {
       expect(found.encoding).toBe('base64');
       expect(Buffer.from(found.data, 'base64')).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0xff]));
     } finally {
-      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(root);
     }
   });
 
@@ -356,7 +383,7 @@ describe('the host\'s filesystem, as far as a client may see it', () => {
       })).resolves.toEqual({});
       expect(readFileSync(join(where, 'written.txt'), 'utf8')).toBe('x');
     } finally {
-      await rm(where, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(where);
     }
   });
 
@@ -454,7 +481,7 @@ describe('completing an at-sign', () => {
       // it back: unencoded, the attachment reads as a file called `ahpd%20files`.
       expect(found.find((i) => i.insertText === '@notes.txt')?.attachment.uri).toBe(uriOf(join(dir, 'notes.txt')));
     } finally {
-      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(dir);
     }
   });
 
@@ -856,8 +883,10 @@ describe('more than one directory', () => {
   it('takes a folder change from an editor window, on the session channel, for a session made from a multi-root workspace', async () => {
     const { host, client, uri, chatUri, peer: p } = await windowed([ONE]);
     const before = sessionQueries().length;
-    // A client that is no editor window.
+    // A client that is no editor window, on a session that has a workspace:
+    // the Agents window's rule, which is any session with a workspace.
     const other = peer();
+    other.request = async () => ({ trusted: true });
     const plain = host.accept(other);
     await plain.handle(hello(['0.9.0'], { clientId: 'plain' }));
     await plain.handle({ method: 'subscribe', params: { channel: uri } });
@@ -865,7 +894,11 @@ describe('more than one directory', () => {
     // The editor window, on the chat's channel.
     await client.handle({ method: 'dispatchAction', params: { channel: chatUri, clientSeq: 4, action: { type: 'session/workingDirectorySet', directory: uriOf(EXTRA) } } });
     await settle(8);
-    expect(folderActions(other, uri)).toEqual([['session/workingDirectorySet', 3, 'Session working-directory actions require an Editor Window client.']]);
+    expect(folderActions(other, uri)).toEqual([['session/workingDirectorySet', 3, undefined]]);
+    const state = (await plain.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { workingDirectories: string[] } };
+    }).snapshot.state;
+    expect(state.workingDirectories).toEqual([ONE, EXTRA].map(uriOf));
     expect(folderActions(p, chatUri)).toEqual([['session/workingDirectorySet', 4, 'Session working-directory actions require a session channel.']]);
 
     // A session the window made from no multi-root workspace.
@@ -889,7 +922,7 @@ describe('more than one directory', () => {
     vi.stubEnv('USERPROFILE', home);
     onTestFinished(async () => {
       vi.unstubAllEnvs();
-      await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      await clearFolderSoon(home);
     });
     const scratch = await windowed([], true, { workspacelessFolder: 'scratch' });
     await scratch.client.handle({ method: 'dispatchAction', params: { channel: scratch.uri, clientSeq: 1, action: { type: 'session/workingDirectorySet', directory: uriOf(EXTRA) } } });
@@ -951,12 +984,13 @@ describe('more than one directory', () => {
   });
 
   /*
-   * A chat's own folder actions are refused in VS Code's words, whatever they
-   * name, and start nothing: VS Code's host serves neither.
-   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L139-L142
-   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2813-L2815
+   * A chat's own folder actions change that chat's subset of the session's
+   * folders: a folder the session has may be added and one the chat holds may
+   * be taken away, and the chat's CLI starts again in the new set at its next
+   * turn. Its first folder and its last are pinned, which the cases in
+   * `chat-folders.test.ts` cover.
    */
-  it('refuses a chat\'s own folder actions, as VS Code does, starting nothing', async () => {
+  it('applies a chat\'s own folder actions to that chat, and starts it again in them', async () => {
     const { client, peer: p, uri } = await wide();
     const chat = 'ahp-chat:/narrow';
     await client.handle({
@@ -964,6 +998,7 @@ describe('more than one directory', () => {
       params: { channel: uri, chat, workingDirectories: [uriOf(ONE), uriOf(THREE)] },
     });
     await client.handle({ method: 'subscribe', params: { channel: chat } });
+    await spoken(client, chat);
     const before = sessionQueries().length;
     await send(client, chat, 12, { type: 'chat/workingDirectorySet', directory: uriOf(TWO) });
     await send(client, chat, 13, { type: 'chat/workingDirectoryRemoved', directory: uriOf(THREE) });
@@ -971,10 +1006,28 @@ describe('more than one directory', () => {
 
     const answered = actions(p, chat).filter((one) => String(one.action.type).startsWith('chat/workingDirectory'));
     expect(answered.map((one) => [one.action.type, one.origin?.clientSeq, one.rejectionReason])).toEqual([
-      ['chat/workingDirectorySet', 12, 'Unsupported action: chat/workingDirectorySet'],
-      ['chat/workingDirectoryRemoved', 13, 'Unsupported action: chat/workingDirectoryRemoved'],
+      ['chat/workingDirectorySet', 12, undefined],
+      ['chat/workingDirectoryRemoved', 13, undefined],
     ]);
+    // Said at once, with nothing started yet.
+    expect(await foldersOf(client, chat)).toEqual([uriOf(ONE), uriOf(TWO)]);
     expect(sessionQueries().length).toBe(before);
+
+    // The chat's next turn is its next start, in the set it now works in.
+    await client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chat,
+        action: {
+          type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(),
+          message: { origin: { kind: 'user' }, text: 'go on' },
+        },
+      },
+    });
+    await settle(8);
+    expect(sessionQueries().length).toBe(before + 1);
+    expect(sessionQueries().at(-1)?.options.cwd).toBe(ONE);
+    expect(sessionQueries().at(-1)?.options.additionalDirectories).toEqual([TWO]);
   });
 
   /*
@@ -1098,7 +1151,7 @@ describe('the repository a session\'s machine is handed', () => {
     // Awaited rather than sync: on Windows a folder stays held until what the
     // test opened there is let go, which happens on the event loop a sync
     // retry blocks.
-    for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    for (const dir of dirs) await clearFolderSoon(dir);
     dirs = [];
   });
 
@@ -1203,7 +1256,7 @@ describe('a session entering a folder nobody vouched for', () => {
     // Awaited rather than sync: on Windows a folder stays held until what the
     // test opened there is let go, which happens on the event loop a sync
     // retry blocks.
-    for (const dir of dirs) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    for (const dir of dirs) await clearFolderSoon(dir);
     dirs = [];
   });
 

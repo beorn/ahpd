@@ -114,7 +114,7 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
     description: "How to install this agent, by system, as the vendor's own docs give it. A system's key wins over all, and a system with no line is left to page.",
   },
   page: { type: 'string', description: "The vendor's install page, for a system the install lines do not cover." },
-  env: { type: 'object', additionalProperties: envValue, description: "Environment variables merged over the daemon's own for the child, by variable name. A variable is a credential wherever the server keeps one, so each answers <set>; a value written { \"$secret\": \"host:<name>\" } is read from the vault for this agent's owner." },
+  env: { type: 'object', additionalProperties: envValue, description: "Environment variables merged over the base the host gives an agent for the child, by variable name. The base is an allowlist of the daemon's names plus its `childEnvPass`, not its whole environment: a key the daemon holds reaches the server only as { \"fromEnv\": \"NAME\" } here. A variable is a credential wherever the server keeps one, so each answers <set>; a value written { \"$secret\": \"host:<name>\" } is read from the vault for this agent's owner." },
   cwd: { type: 'string', description: "The directory the server runs in; the session's working directory when absent." },
   sessionIdEnv: { type: 'string', description: 'Host-only environment variable supported by this server for its forced conversation UUID.' },
   spawnGuard: { type: 'string', enum: ['inherited-fd-v1'], description: 'Qualified bridge capability: retain the inherited child guard until OS exit.' },
@@ -269,6 +269,8 @@ interface Shared {
   log: (line: string, level?: LogLevel) => void;
   hostTools?: boolean;
   toolsChanged?: ToolsChanged;
+  /** The base an agent program starts from, for a read with no session. */
+  childEnv?: () => Readonly<Record<string, string>>;
 }
 
 /** The plugin's own options, read out of the values one load was given. */
@@ -277,6 +279,7 @@ const defaultsOf = (host: PluginHost, values: Record<string, unknown>): Shared =
   const toolsChanged = changedOf(values.toolsChanged);
   return {
     log: (line, level) => host.log(line, level),
+    ...(host.childEnv === undefined ? {} : { childEnv: host.childEnv }),
     ...(hostTools === undefined ? {} : { hostTools }),
     ...(toolsChanged === undefined ? {} : { toolsChanged }),
   };
@@ -438,7 +441,7 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
    * written as a `$secret` is only a variable once it has been read.
    */
   const wanted = row?.authenticate;
-  const signedIn = authenticate ?? (wanted !== undefined && wanted.fromEnv.some((one) => process.env[one] !== undefined || env[one] !== undefined)
+  const signedIn = authenticate ?? (wanted !== undefined && wanted.fromEnv.some((one) => env[one] !== undefined)
     ? { methodId: wanted.methodId }
     : undefined);
   const cwd = typeof config['cwd'] === 'string' && config['cwd'] !== '' ? config['cwd'] : undefined;
@@ -478,6 +481,7 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     provider: record.id,
     displayName: record.name,
     log: shared.log,
+    ...(shared.childEnv === undefined ? {} : { childEnv: shared.childEnv }),
     ...(Object.keys(env).length === 0 ? {} : { env }),
     ...(args === undefined ? {} : { args }),
     ...(cwd === undefined ? {} : { cwd }),

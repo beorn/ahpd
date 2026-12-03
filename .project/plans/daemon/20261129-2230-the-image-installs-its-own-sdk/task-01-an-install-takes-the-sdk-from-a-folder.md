@@ -1,6 +1,6 @@
 ---
 title: An install takes the sdk from a folder
-status: implemented
+status: done
 depends: []
 layer: "server"
 refs:

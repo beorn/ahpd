@@ -65,14 +65,34 @@ Upstream status is one of:
   (plugin channel operations, ahpio/ahpd#474, which upstream carries under its own hash). A row naming a PR merge commit
   counts that merge's `^1..^2` commits as rowed.
 
+### Re-measured 2026-12-03 (#40063)
+
+- Fork `main` at `586b8b455` and upstream `main` at `3e0571ea7` share the `v0.16.0` release
+  commit `ed9ca3252`. Git counts 392 upstream-only commits and 747 fork-only commits, including
+  merges. `git cherry` finds 504 fork-only non-merge commits with one exact patch-id match.
+- The first integration checkpoint takes upstream through `d64804043`, including
+  [PR #563](https://github.com/ahpio/ahpd/pull/563) at `ad79ec294`. Its commit `e52ddb49b` matches
+  fork `f5643b378` and supplies the same ACP image-reference diagnostics. The original fork commit
+  remains in history.
+- Upstream advanced during integration to `8f79f6f90` with two documentation commits in
+  [PR #661](https://github.com/ahpio/ahpd/pull/661). The integration includes all 394 commits
+  past the common release and preserves the prior fork tip in its first-parent history.
+
+Small changes to verify on an upstream-only checkout before proposing:
+
+- Pass the startup `queueAfterOwnCancel` setting to the SDK host. Use the daemon startup and
+  cancellation-policy tests. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601)
+- Keep the review snapshot's temporary Git index beside its staging directory. Use the
+  staged-subdirectory review acceptance test. [Upstream PR #604](https://github.com/ahpio/ahpd/pull/604)
+- Apply the credential-name filter to inherited names from both the direct SDK call and the
+  default child environment families. Use the environment and shell fixtures. [Upstream PR #596](https://github.com/ahpio/ahpd/pull/596)
+- Keep folder declarations out of `askRules` and use the authorized path for the final
+  no-follow read. Check the users-file, full read and ranged read paths. [Upstream PR #637](https://github.com/ahpio/ahpd/pull/637)
+
 ## Patches
 
-### ACP: explain why an image was sent as a reference
-
-- `f5643b378` · log `IMAGE_UNSUPPORTED` or `OVER_SIZE_CAP` when ACP sends an image as a reference. The warning names the attachment ID when supplied, otherwise the label, and reports the existing size limit when exceeded. · #39931 · [upstream PR #563 merged](https://github.com/ahpio/ahpd/pull/563) as `ad79ec294`; carry the exact source delta until the fork takes that merge.
-
 ### SDK: changeset reads preserve the checkout index
-- (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
+- #39705 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) supplies `diff.autoRefreshIndex=false` and omits stat-only changes from changesets. The changeset still reports real edits and leaves the index untouched.
 
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
@@ -83,18 +103,21 @@ Upstream status is one of:
 - `7bdfe45e` · an authenticated Hab steward client retains the watches of its resident sessions during the existing disconnect grace. Its replacement takes each watch when subscribed, and expiry releases it with the affected session and elapsed gap in the log. · #39851 · fork-only while identified by Hab's managed client ID. Remove when upstream can express and preserve the same residency across an authenticated maintenance reconnect.
 
 ### Listener: a web page this host does not serve cannot open the socket
-- `999769418`, `e4e77eedc` · the WebSocket handshake now refuses an `Origin` this host does not answer to, before the token is looked at: 403 `@gate/ws-foreign-origin: this host does not answer a web page at <origin>`. The origins answered are the loopback names at the bound port, the deployment's own `resource` name, and each `--origin`, read per request from the same `apiOrigins` the HTTP API mount uses. A client that sends no `Origin` (every program) is unaffected. Measured before the change on a tokenless host: a page origin opened the socket and answered `resourceRead file:///etc/hostname` and `resourceWrite`; with a token the same page was 401, so the origin gate is the defence that holds when a token leaks. The plain answers (401, 426, and the 403 refusal) no longer send `access-control-allow-origin: *`, so a page served anywhere cannot fingerprint a local host by reading a status · #39719 · upstream ask not written (upstream `main` captures `Origin` and never compares it, and its plain answers send `access-control-allow-origin: *`)
+- `999769418`, `e4e77eedc` · #39719 · [upstream PR #574](https://github.com/ahpio/ahpd/pull/574) supplies the same pre-token origin refusal and removes cross-origin access to plain responses. The integration shares one configured origin policy across the HTTP API and WebSocket, including upstream's desktop-client origins and opt-in tunnel origins. The fork keeps its exported gate diagnostic.
 
 ### Server: a declared users file that is not there stops the start
 - `221f1c704` · a start whose `--users` flag or configured users path does not read as an object stops before the directory is built: `@gate/host-users-missing: <path>` plus the remedy (`{"users": []}` is a valid directory that names nobody). Missing (`ENOENT`), unreadable, empty, non-JSON, array and scalar each refuse; `{"roles":{},"users":[]}` starts · #39719 · not upstreamable (the users file is our join shape, not upstream's)
 
 ### SDK: revoked principals lose live access
-- `04aa08292`, `c3b258baf`, `331c13ae0` · close a removed principal’s WebSocket with `principal-removed`, release its subscriptions, and recheck the queued principal before dispatching a turn. Shared host turns already running continue. A removed principal’s client-owned relays end with its connection, as on disconnect. `ahpd users remove` says whether the person's credentials were revoked. Upstream `people-roles-and-grants.md` keeps the socket open · #39634 · upstream ask not written
-- `159ecd2ad`, `fb2e8b6fc`, `0c4810bb4`, `c144eb6de` · check standing at the hub before queued work or steering reaches its backend on a joined node. The reverse request carries only the nested session and queued item ID. Unconfirmed work stays pending with a visible waiting status and bounded retries. Revoked work is refused by name. · #39712 · upstream ask not written
+- `04aa08292`, `c3b258baf`, `331c13ae0` · #39634 · [upstream PR #580](https://github.com/ahpio/ahpd/pull/580) closes removed principals' WebSockets with `4403 principal-removed` and rechecks a queued principal before dispatch. Shared host turns already running continue. The integration uses upstream's socket close API and retains the fork's relayed-client cleanup and checks for joined work.
+- `159ecd2ad`, `fb2e8b6fc`, `0c4810bb4`, `c144eb6de` · #39712 · [upstream PR #588](https://github.com/ahpio/ahpd/pull/588) uses the same standing-check request and adds configurable retries and reconnection. The integration retains the fork's backend-handoff check. It refuses an explicitly unknown sender and holds work pending when the hub cannot answer. An empty retry schedule still makes one standing check.
 
 ### SDK: one access model — actor, resource, rule, one checkpoint, one audit
-- `7bc3dbe29` (PR #187), `16f258dbe`, `5939fe76f` · a role bounds its file grants with `folder:` and `file:` selectors in the same array; an `ask:` before a selector makes that place a question for a person and outranks Allow All; a rule that does not resolve keeps the host up, refuses that role's file actions by name and says so at start · #39713 · upstream ask not written (open overlap with upstream's brief *File access is full or controlled*, which proposes a `folders` field)
-- `3555afd4e` … `951a7280b` (12 commits, PRs #188–#197) · one actor record with provenance (`actor.ts`: person, agent instance, plugin; proven or claimed, never a boolean), typed resources with a parent chain, `allow|deny` rules carrying a resource selector beside a role's existing grants (`resourceRules` in `access/users.ts` and `types/users.ts`, realpath containment so a symlink or `..` escape is refused by name), one `authorize(actor, action, resource)` checkpoint in `admission.ts` beside `accessLine`, one written audit row per decision shared by writer and reader (`access/auditline.ts`) and read back by `ahpd audit`, `resourceReach` with a test asserting it equals enforcement over a sampled set, and one loud trust-everyone line for a host that declares no policy. 41 files, +2700/−219 · #39713 · upstream ask not written (upstream's `admission.ts` has no resource-scoped checkpoint and no `accessLine`, `types/users.ts` has no `resourceRules`, and `packages/server/src/commands/audit.ts` is absent; the ask is drafted and awaiting the operator's card)
+- `7bc3dbe29` (PR #187), `16f258dbe`, `5939fe76f` · a role bounds its file grants with `folder:` and `file:` selectors in the same array; an `ask:` before a selector makes that place a question for a person and outranks Allow All; a rule that does not resolve keeps the host up, refuses that role's file actions by name and says so at start · #39713 · [upstream PR #637](https://github.com/ahpio/ahpd/pull/637) adds a person's folder scope. The fork applies it alongside deployment roots and per-action rules and reads with the authorized path. Folder entries do not enter tool confirmation rules.
+- [Upstream PR #573](https://github.com/ahpio/ahpd/pull/573) adds `ask` to roles, people, teams and projects. The integration uses the existing path and approval checks for both spellings. The reader accepts role maps and role lists. A write emits a role list and preserves the inline selectors. Keep a compatible users-file snapshot when rolling back to a build that reads only role maps.
+- `51bfc29dc` (PR #190) · #39713 · [upstream PR #587](https://github.com/ahpio/ahpd/pull/587) adds `session:others` checks to session listing, changes and tools. The integration shares the ownership check across these paths, retains authorization audit lines, and verifies that a plugin and a person with the same ID have distinct ownership.
+- `3555afd4e` … `951a7280b` (12 commits, PRs #188–#197) · one actor record with provenance, per-action resource selectors, realpath containment, `resourceReach`, one audit line format, and a startup warning for a host with no access policy · #39713 · [upstream PR #644](https://github.com/ahpio/ahpd/pull/644) carries the fork's audit format and adds decision filtering and more call sites. [Upstream PR #645](https://github.com/ahpio/ahpd/pull/645) carries the startup warning and adds status readback. The fork preserves its member and Hab provenance, per-action selectors, scoped audit queries and one allow after a successful resource write.
+- [Upstream PR #642](https://github.com/ahpio/ahpd/pull/642) lets host tools declare path inputs. The fork's existing `resourceInputs` and upstream `paths` both contribute to folder and per-action checks. Tool confirmation considers named paths alongside paths the backend supplies.
 
 ### Release: the pack step lists every package the pin names
 - `a6005e837` · `scripts/pack-fork-release.mjs` packs `@ahpd/agent-claude` too: the list it packed from left that package out, so the `hh-39719-f61a2cfe` tag answered 404 for `ahpd-agent-claude-0.16.0-beorn.f61a2cfe.tgz` while hightea pinned it, and a consumer bumping to the new tag could not install. A test now names agent-claude beside services, the two packages hightea pins that the list once missed · #39829 · not upstreamable (the fork release builder is ours, not upstream’s)
@@ -103,7 +126,7 @@ Upstream status is one of:
 - `356bd7779` · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
 
 ### Host: a cancelled turn drains the chat's queue
-- `0b23f7638`, `51feab04a` · a cancelled turn ends as `chat/turnCancelled` with `reason: 'cancelled'` unless a person's stop asked for it (`reason: 'interrupted'`), and the queue drain starts the head after the first and nothing after the second; before, only `chat/turnComplete` drained, so a wake queued behind a cancelled turn waited for a turn nothing would start · #39357 · upstream ask not written (the reference host's queueDrainContribution has no cancel branch either; the ask needs the reason field first)
+- `0b23f7638`, `51feab04a` · a backend cancel advances the queue when it carries `reason: 'cancelled'`. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601) adds `queueAfterOwnCancel` and tracks stops by the client or host. The fork preserves its stamped-cancel behavior when unset and forwards explicit startup settings to the host. · #39357
 
 ### SDK: idle WebSocket client liveness
 - `ac2ff15b4` · keep clients that answer WebSocket Ping connected and give a real heartbeat timeout a close reason · #39178 · upstream ask not written (upstream `2dda46a83` still sends a reverse JSON-RPC ping from the listener)
@@ -115,20 +138,21 @@ Upstream status is one of:
 - `660c4e2` · an agent record may carry `mcpServers`, the names in the host's catalog that its sessions are offered; absent inherits the whole map, present is exactly those on create, load and resume, and an unknown name fails the session by name · #39079 · upstream ask not written (the field is generic; no ask prepared). Upstream `0f9ce0e39` now does the same, with four matching cases; ours still pass at `9686f56a`. Drop candidate on the next rebase once upstream's cases pass on the fork (#40086)
 
 ### ACP: a spawned server gets an allowlisted environment
-- `bcdbf7af3`, `891ec1d90` · an ACP server is spawned with a portable allowlist (PATH and HOME, user, temp and terminal variables, `LANG`, `LANGUAGE` and seven named `LC_` variables, proxy and certificate variables) plus its record's own `env`, never the host's whole environment; a pass-list prefix never selects a credential name (`looksLikeCredentialName` in the sdk) · #39633 · upstream ask not written
+- `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633
 
 ### ACP: session status reports unshown updates
-- `47af0c017` · report the bridge's count of unshown ACP updates in session subscription snapshots · #38163 · upstream ask not written (uses the bridge counter carried by the agent-started turn patch)
+- `47af0c017` · report updates received outside a turn under `ahpd/unshownUpdateCount`. [Upstream PR #621](https://github.com/ahpio/ahpd/pull/621) adds `ahpd.droppedUpdates` for updates from a superseded connection or from another conversation. The counters describe different cases. · #38163
 
 ### MCP credential lifetime
-- `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers · #39198 · upstream #557 and upstream ACP both passed the first protected call to the Hightea HTTP fixture at `3f3f4f80`. Keep the declaration for fork Pi and the managed Hightea path: upstream Pi delegates MCP to extensions, and the fleet prepare code declares `requiresClientToken` and `Hightea-Host` together to select delivery-scoped credentials in fork ACP and Pi. The distinct delivery scope is recorded in `1b3f2981c`.
+- `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers · #39198 · upstream #557 and upstream ACP both passed the first protected call to the Hightea HTTP fixture at `3f3f4f80`. [Upstream PR #643](https://github.com/ahpio/ahpd/pull/643) adds host-connected MCP servers to Pi. The fleet still declares `requiresClientToken` and `Hightea-Host` together to select the delivery-scoped credential contract in ACP and Pi. The distinct delivery scope is recorded in `1b3f2981c`.
 - `52ddd2bba`, `08ee423a2` · targeted revocation drops the backend's copy. The HTTP proxy reads the current credential after the request body arrives · #39554 · upstream ask not written (both changes use the existing MCP credential hooks)
 - `1b3f2981c` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
 
-- `f22959b41` · a targeted MCP token is also revoked at its backend from the handshake (`host/handshake.ts`) · no issue named in the commit (the #39554 work) · upstream ask not written
+- `f22959b41` · a targeted MCP token is also revoked at its backend from the handshake (`host/handshake.ts`) · #39554 · [upstream PR #571](https://github.com/ahpio/ahpd/pull/571) calls the same expiry hook in the background. The fork still waits for that call before acknowledging revocation. The merged test checks one backend call and no extra sign-in notification.
+- [Upstream PR #631](https://github.com/ahpio/ahpd/pull/631) adds per-server MCP logs. The fork keeps the existing caller rules on host endpoints and the named refusals for batched calls, and checks log subscriptions against the encoded session's grants and owner.
 
 ### Host: chat binding and conversation provenance
-- `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · upstream ask not written (generic host ordering bug; no ask prepared)
+- `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · [upstream PR #635](https://github.com/ahpio/ahpd/pull/635) starts persisting native ids even on failed first turns and restores a missing legacy placeholder. The fork still commits the eager handshake and gates the first prompt on persistence. ACP only treats missing host ids as placeholders when the record lacks conversation provenance.
 - `daa329f08`, `46db0cb63`, `5e9bb697c` · chat conversation provenance is persisted with the session, projected by the host at startup, and preserved across the chat lifecycle · #32996 (context; no issue names this patch) · upstream ask not written (the `sessionConversation` type is generic)
 
 ### Host: session store, owned creation and reservations
@@ -144,7 +168,7 @@ Upstream status is one of:
 - `9f1716148`, `8c1632147`, `e1b7097f2`, `078786736`, `c7148ced8` · sleep an archived or never-spoken chat whose session is not resumable, and ask for the sleep on every archive offer. `078786736` restores it on the 0.16-rc2 rebase (`c7148ced8` restores its tests) as a `stop` sleep reason plus the watcher-naming refusal: that rebase dropped `8c1632147`'s hunk AND its three tests silently, so **a rebase must check `packages/sdk/test/session-sleep.test.ts` row `#37426:*`** (#37426, hh #39561) · #37426 · upstream ask not written. On 0.16.0 final an `archive` sleep follows upstream #548 too: a never-spoken chat that cannot be resumed sleeps for it, and one with turns stays awake (upstream tests restored, the 0.15-form `#37426` archive test retired; #40063)
 - `e6ed9944d` · name a failed sleep instead of swallowing it · #37577 · upstream ask not written
 - `2dae899b5` · an unlist drops the row and preserves the provider conversation · #37603 · upstream ask not written
-- `0a4e5e621`, `2bd750451` · a row whose recorded agent is not loaded is disposed as `{ kind: 'disposed-orphan', … }`: row and chats forgotten, unlisted mark written under the host's id and the conversation's own, no backend delete · #39031 · upstream ask not written
+- `0a4e5e621`, `2bd750451` · a row whose recorded agent is not loaded is disposed as `{ kind: 'disposed-orphan', … }`: row and chats forgotten, unlisted mark written under the host's id and the conversation's own, no backend delete · #39031 · [upstream PR #593](https://github.com/ahpio/ahpd/pull/593) adds configurable refusal and cleans up local attachments, checkpoints and scratch state. This fork retains disposal by default and its structured response, and shares one persisted unlisted marker set between both APIs.
 - `7e3d57f33` · an unlisted id is answered from its mark in `catalogueRow`, before any backend `find` or listing, so a subscribe to a disposed or unlisted session says -32001 at once · #39031 · upstream ask not written
 - `26303059d` · a throwing close still releases the session folder; restart cases release the old store · #37472 · upstream ask not written
 - `39f5cc389` · turning an agent off sleeps each of its sessions (`stopWhenQuiet`; a running turn finishes first), never removes them · no issue · upstream ask not written (`stopWhenQuiet` absent upstream; upstream's disable writes `mode: disabled`, and since `ac6d69fe6` a session of a turned-off agent is not woken, but its live sessions are not slept)
@@ -175,8 +199,8 @@ Upstream status is one of:
 - `accd216d6`, `e9a357c66`, `109fb842c`, `11d020247` · a host-owned custody record kept through the child's end under one per-seat lock, carrying the verified host service identity · #34599 · not upstreamable as written: `HAB_ACP_*` lock and `HAB_ACP_HOST_SERVICE_IDENTITY`; the per-seat lock is hab's seat model
 - `bdfc82e75` (merge; hh/integration `4ba34f69e`) · the custody record carries `spawnedAt` and the spawning turn id from its `spawning` write through `ended`, so hab fences a hosted child's turn events without the file's mtime · #38456 · not upstreamable as written: same `HAB_ACP_*` custody record
 - `9063cd7ae`, `0321cd8b1`, `ce669d44b` · retain inherited occurrence custody across host crashes, reject guard overrides and verify escaped child custody, and keep retained plugin resumes off probe authority · #34599 · not upstreamable as written: the spawn guard is `HAB_ACP_SPAWN_GUARD`, a hab-launched child protocol upstream does not have
-- `861b34309` · pass the server's opening `_meta` through on the session state · #37272 · upstream ask not written (`openedMeta` absent upstream)
-- `8d79ff977` · a session's summary says whether it was offered the host's tools, and why not, as `ahpd/hostTools` · #38499 · upstream ask not written (`ahpd/hostTools` absent upstream)
+- `861b34309` · [upstream PR #621](https://github.com/ahpio/ahpd/pull/621) now publishes the server's opening `_meta` and notifies subscribers when it changes. The fork keeps metadata from the latest successful opening. · #37272
+- `8d79ff977` · [upstream PR #621](https://github.com/ahpio/ahpd/pull/621) publishes the host-tools decision as `ahpd.hostTools`. The fork supplies the existing `ahpd/hostTools` key from the same decision. · #38499
 
 ### acp / server: failure handling and retries
 - `7ee8395a9`, `863a43a85` · preserve records read failures across open and watch, and keep unknown and spoken no-rollout errors · #35127 · upstream ask not written
@@ -199,16 +223,16 @@ Upstream status is one of:
 - `429ab9a43`, `c09b3c80d` · an expired server token reads as that server's `authRequired` state (`Session.expired`), and stays `auth/required` on the session when the backend will not or cannot say it · #38500 · PR pending card: text and tests ready on `upstream/38500-expiry-state` = `e1a23f511`, stacked on the row above; root `tsc` 29 lines unchanged and the two touched suites 12/12
 - `0dd84de8d`, `83c7da1b4`, `4d12e6f76` · one sdk builder for an MCP server's customization and id, and agent-acp publishes its configured MCP servers as customizations, so a targeted token can name one · #38500 · present upstream at `aae039fab`. Upstream #553 and the fork both keep server identity fixed when extra fields are supplied. Drop decision awaits the final-tag replay.
 - `abfb33748`, `46fa719e9`, `41bf02a30` · a pass-through to an upstream MCP server on the tools listener (`openProxy`, `Start.proxyServer`), RFC 9728 `protectedResource` moved to the sdk with the named metadata URL, and agent-acp reaches configured HTTP MCP servers through it so a renewal arrives · #38500 · these interfaces are present upstream at `aae039fab`. Keep the fork's terminal JSON-RPC refusal and separately tracked Hightea token scope and answer budget.
-- `c52d49dc1` · bound an MCP tool response through the body, including after headers arrive, and return a named JSON-RPC error to the waiting call on silence · #39585 · carried. Upstream #553 bounds receipt of headers and leaves the response body unbounded. The fork also keeps ordinary GET streams open across the tool answer budget.
+- `c52d49dc1` · #39585 · [upstream PR #586](https://github.com/ahpio/ahpd/pull/586) bounds the response through its last byte and adds a configurable event-stream limit. The integration keeps the fork's named JSON-RPC errors and batch request IDs. Ordinary GET streams wait for headers under the timeout and can stay open afterward.
 
 ### Host: plugin starts, plugin sessions and permission rules
-- `e6dd2d9b5`, `d8b973dfc`, `f12b2c11e` · a start that skipped a plugin is written to `plugin-failures.json` beside `daemon.json`, which `ahpd doctor` and `ahpd status` report, with the plugin's credentials cleared from the line · #38645, #38646 · upstream ask not written (`plugin-failures.json` absent upstream). The 0.16.0-rc.2 merge `a4dd02297` dropped doctor's read of the record, and `f12b2c11e` restores it (#40086)
+- `e6dd2d9b5`, `d8b973dfc`, `f12b2c11e` · #38645, #38646, #40086 · [upstream PR #585](https://github.com/ahpio/ahpd/pull/585) records skipped plugins and reports them in `doctor` and `status`. The integration masks schema-marked credentials at load time and applies the fork's additional credential scrubbing to new and previously stored failure lines.
 - `3939d48c6`, `f62d06fd8`, `5b52f027f` · restore what the 0.16.0-rc.2 replay lost (the plugin line's `withoutMarkedSecrets` and `secretsIn`, the update's own manifest check, the service identity); clear a marked secret at every alert level, not only `error`; keep one URL redaction marker across repeated passes · #38500, #39791 · not upstreamable as written (restores fork rows above)
 - `b4bcefbca` · a plugin session without `close()` is logged once and treated as closed, so dispose and stop no longer break · #38506 · upstream ask not written
 - `86d8dd111` · a permission rule that can match nothing (unparsable, or a bare MCP tool glob) is warned once by name · #38499 · upstream ask not written
 
 ### agent-pi: Streamable HTTP MCP and per-turn auth
-- `073976a5a`, `a37e97a74`, `383873685`, `ba60537b5` · agent-pi gets a Streamable HTTP MCP client with per-turn auth; a malformed MCP reply throws; vault header secrets are redacted through one credential-header predicate in `access/vault.ts`; its test fixtures clear through the shared helper · no issue named in the first three commits (`ba60537b5`: #39788) · upstream ask not written
+- `073976a5a`, `a37e97a74`, `383873685`, `ba60537b5` · agent-pi gets a Streamable HTTP MCP client with per-turn auth; a malformed MCP reply throws; vault header secrets are redacted through one credential-header predicate in `access/vault.ts`; its test fixtures clear through the shared helper · no issue named in the first three commits (`ba60537b5`: #39788) · [upstream PR #643](https://github.com/ahpio/ahpd/pull/643) adds standard I/O, start/stop and log customizations. Both transports share the upstream lifecycle. The fork uses its existing HTTP client for secret redaction, typed content and stable HTTP tool names.
 
 ### Plugins: channel operations
 - `682418ef5` · `invokeOperation` tells a channel's `run` who sent the command (`caller: { client, owner }`) · #38277 · upstream ask not written (`OperationCaller` absent upstream)
@@ -220,7 +244,7 @@ Upstream status is one of:
 - `88f113085`, `379acf190` · delegate plugin service identity to exact source bindings, and prove record refs cannot recover the startup credential · #35090 · not upstreamable: reads `HAB_ID_TOKEN_FILE`/`AHPD_SERVICE_TOKEN_FILE`, the token files hab writes; `serviceIdentityEnvironment` does not exist upstream
 
 ### Host: agent terminals
-- `3816350c8` · an agent session's zsh gets the reference's fixups: `VSCODE_AGENT_ZSH_FIXUPS=1` for a session claim on zsh, so the shipped `shellIntegration-rc.zsh` turns off bang history and turns on inline `#` comments, as VS Code's agent host does (`agentHostTerminalManager.ts`, `createTerminal`) · #38983 · upstream ask not written (checked: upstream main `3bbd6d5f6` sets no `VSCODE_AGENT_ZSH_FIXUPS`; its `shell-tools.test.ts` zsh case is red wherever zsh is installed)
+- `3816350c8` · #38983 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) sets `VSCODE_AGENT_ZSH_FIXUPS=1` on zsh session terminals. The fork also accepts terminals without a session claim.
 
 ### Test infrastructure
 - `080627f51` · `users-gate-sessions.test.ts` reads an automation run once it has left `pending`: `runAutomation` answers before the run's checks settle it · #38983 · upstream ask not written (upstream's test reads the run at once)
@@ -302,11 +326,13 @@ Upstream status is one of:
 
 ### Rebase repairs and test-only fixups
 - `8240385ba` · classify the existing queued-relay grant check in the exact SDK users-read census · #39787 · not upstreamable: records the fork's joined-node relay change `159ecd2ad`.
-- `37a0595ae` · include `builtinTools` in the exact agent-pi manifest loader assertion · #39783 · not upstreamable: checks the option declared by the fork's agent-pi manifest change `492047737`.
+- `492047737`, `37a0595ae` · [upstream PR #622](https://github.com/ahpio/ahpd/pull/622) now declares `builtinTools` and tests it in the manifest and at startup. The fork retains its exact active-tool allowlist and existing configured MCP tooling, and applies upstream's rule for a host tool that replaces a built-in name. · #39783
 - `dae7f13d4` (PR #24; hh/integration `173a6ff76`, `c24cccacf`) · `@bearly/durable-file` from the registry, and each plugin-route daemon with its own `XDG_CONFIG_HOME` so the store's one-writer fence does not refuse the other three · #38185 · upstream ask not written (test-only; the durable-file change is a rebase repair named under Rebase below)
 
 ### Superseded
 - `d17130bbf` · remove per-turn git checkpoint capture, keeping `removeCheckpoints` · #35139 (@cto ruling C 1e5710d0) · superseded by `535303cf5` (#38158, PR pending card: an unreferenced in-memory baseline tree; no baseline reads unknown, never 0); on `main` through `bdfc82e75` (hh/integration `535303cf5`). Upstream's test "shows a file a shell command wrote in the session's own changeset" (packages/sdk/test/changes-refresh.test.ts) needs these checkpoints and is skipped on `main` with this reason (#463 sync, `0f92e1c41`), so the next sync shows it again
+- [Upstream PR #604](https://github.com/ahpio/ahpd/pull/604) adds Working Set operations and one repository ref for the contents a person expressly accepts. The fork continues to hold the baseline and latest turn trees in memory without creating per-turn refs. A restart keeps the accepted text and loses the transient checkpoint pair. The accepted-content writer keeps its temporary index outside the staged tree, so the ref contains only the accepted files.
+- [Upstream PR #630](https://github.com/ahpio/ahpd/pull/630) adds submodule changes to the session and branch views. The fork captures each submodule with a separate temporary index and keeps its tree names in memory. The view updates when only a submodule's tree changes, and turn capture leaves both repositories' refs untouched.
 
 ## Not carried from the 0.16.0-rc.2 merge (2026-11-29, @dev/7, #38500)
 

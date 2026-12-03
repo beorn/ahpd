@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import {
-  readChatSandboxState, readSessionSandboxPolicy, resolveSandboxEnabled, sandboxResolution, sessionSandboxConfig,
-  withChatSandboxState, withSessionSandboxPolicy,
+  getSandboxProfileAssignment, readChatSandboxState, readSessionSandboxPolicy, resolveSandboxEnabled, rootSandboxConfig, sandboxResolution,
+  sessionSandboxConfig, withChatSandboxState, withSessionSandboxPolicy,
 } from '../src/sandbox.js';
 
 /*
@@ -98,6 +98,37 @@ it('resolves a chat\'s sandbox from the root settings, its selection over them, 
   // And each path the executing OS's: a Windows host writes its own separators.
   expect(sessionSandboxConfig({ 'fileSystem.windows': { allowWrite: ['C:/work'] } }, 'on', undefined, undefined, 'win32')['fileSystem.windows'])
     .toEqual({ allowWrite: ['C:\\work'] });
+});
+
+/*
+ * The root `sandbox` with the assigned sandbox profile laid over it, as VS
+ * Code's `resolveRootSandboxConfig` merges one: the profile's keys replace the
+ * root's, the keys it omits keep the root's, and `{}` clears it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sandboxConfigSchema.ts#L224-L238
+ */
+it('lays an assigned profile over the root sandbox, the root alone for none and for `{}`', () => {
+  const root = { enabled: 'off' as const, allowNetwork: true, 'fileSystem.linux': { allowWrite: ['/a/b'] } };
+  expect(rootSandboxConfig({
+    sandbox: root,
+    sandboxProfile: { id: 'p1', name: 'Strict', sandbox: { allowNetwork: false, allowedNetworkDomains: ['allowed.test'] } },
+  })).toEqual({ enabled: 'off', allowNetwork: false, 'fileSystem.linux': { allowWrite: ['/a/b'] }, allowedNetworkDomains: ['allowed.test'] });
+  // `{}` clears the profile, and the root is what is left.
+  expect(rootSandboxConfig({ sandbox: root, sandboxProfile: {} })).toEqual(root);
+  // A value with no id, no name or no sandbox is no profile.
+  expect(getSandboxProfileAssignment({ id: 'p1', name: 'Strict' })).toBeUndefined();
+  expect(getSandboxProfileAssignment({ id: 'p1', sandbox: { allowNetwork: false } })).toBeUndefined();
+  expect(getSandboxProfileAssignment({ name: 'Strict', sandbox: {} })).toBeUndefined();
+  expect(rootSandboxConfig({ sandbox: root, sandboxProfile: { id: 'p1', name: 'Strict' } })).toEqual(root);
+  // A host that set no root sandbox has none, profile or not.
+  expect(rootSandboxConfig({})).toBeUndefined();
+  // The chat's selection applies after the merge, as the floor does.
+  expect(sessionSandboxConfig(
+    rootSandboxConfig({ sandbox: root, sandboxProfile: { id: 'p1', name: 'Strict', sandbox: { allowNetwork: false } } }),
+    'on',
+    undefined,
+    undefined,
+    'linux',
+  )).toMatchObject({ enabled: 'on', allowNetwork: false });
 });
 
 it('reads back the floor and a chat\'s state it writes into a session\'s _meta, and drops the older host\'s slot', () => {

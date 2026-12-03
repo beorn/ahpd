@@ -278,6 +278,21 @@ export interface ChangesetOperationContext {
    * about the diff alone.
    */
   conversation?: string;
+  /**
+   * The branch checked out in the directory, as the directory's Git facts say
+   * it, for the Commit-on-Branch check: a local base is the checked-out branch.
+   */
+  branchName?: string;
+  /**
+   * The checked-out branch's upstream, short, for the Commit-on-Branch check:
+   * a remote base is the branch's upstream.
+   */
+  upstreamBranchName?: string;
+  /**
+   * Commits ahead of the base, for the Commit-on-Branch check: nothing
+   * outgoing is what qualifies a remote base.
+   */
+  outgoingChanges?: number;
 }
 
 /** One invocation, as the host hands it to the source. */
@@ -333,6 +348,13 @@ export interface ChangesetOperationResult {
    * watch should start on, which the host takes from `pullRequest` beside this.
    */
   agentMerge?: true;
+  /**
+   * The base branch the operation chose, as a full ref, so the host records it
+   * with the session (or the chat that owns the changeset) and re-reads the
+   * rows and the Git state against it. `set-base-branch` is the case: the
+   * source validates the ref, and the host is the one that holds the store.
+   */
+  baseBranchRef?: string;
   /**
    * The agent's changes to files that the operation undid, so the session's
    * agent is told before it edits them again, as VS Code's host reports the
@@ -401,6 +423,16 @@ export type ChangesetWatch = (() => void) & { ready?: Promise<void> };
 export const BASELINE_TURN = '0';
 
 /**
+ * The scope a peer chat's own Session Changes is read under.
+ *
+ * The protocol names that catalogue entry `session`. For the session itself
+ * that is its cumulative work; for a chat other than the default it is the
+ * edits tracked in that chat, and the chat's id follows this prefix so a
+ * source can tell the two apart.
+ */
+export const CHAT_SESSION_SCOPE = 'chat-session/';
+
+/**
  * Where a host's file changes come from.
  *
  * A port, like the filesystem and the shell, and for the sharpest version of
@@ -414,6 +446,23 @@ export const BASELINE_TURN = '0';
  * and a source that keeps what a session's tools wrote keys it the same way,
  * so the two halves of a session's changes are found under one name.
  */
+/**
+ * The host's store for a keep in a folder with no git.
+ *
+ * A repository keeps the contents a person kept under the session's own ref,
+ * beside its checkpoints. A folder with no repository has no ref to write, so
+ * the host holds them on the session's own row instead: `read` answers what
+ * the session kept, and `write` records it, or forgets it with an empty map.
+ *
+ * The keys are paths from the session's folder, so a session that moves keeps
+ * them. The host owns the store and the session's lifetime; the source owns
+ * nothing here beyond asking.
+ */
+export interface ChangesetKeeps {
+  read(session: string): Record<string, string> | undefined;
+  write(session: string, value: Record<string, string>): void;
+}
+
 export interface ChangesetSource {
   /**
    * Which scopes can be answered here. Empty for a directory that has none.
@@ -537,6 +586,18 @@ export interface ChangesetSource {
    */
   watch?(dir: string, onChange: () => void): ChangesetWatch | undefined;
   /**
+   * Watch a working tree for the files a command writes there.
+   *
+   * Recursive, because a command writes anywhere under the folder, unlike the
+   * Git-directory watch above. `onChange` is called after the source has
+   * debounced its own events, and the returned function stops the watch. A
+   * path under `.git/refs/agents` is left out: those are the host's own
+   * checkpoints, and they change no file a changeset lists. `undefined` is a
+   * watch the source could not open, which leaves the turn's end to read the
+   * folder.
+   */
+  watchTree?(dir: string, onChange: () => void): ChangesetWatch | undefined;
+  /**
    * Mark files reviewed, or clear them.
    *
    * A person's bookkeeping about a diff they are reading, not a change to
@@ -561,8 +622,21 @@ export interface ChangesetSource {
    * a file the agent says it changed has already been written, and what it
    * held before is only in the diff the agent sent. The promise is what a
    * caller waits for, so a `before` is read before the write that follows it.
+   *
+   * `chat` is the id of the chat whose tool made the edit, when it is not the
+   * session's default chat. A source that answers a chat's own Session Changes
+   * records the turn under that id as well, which is how the two chats of one
+   * session keep their edits apart.
    */
-  observe?(dir: string, session: string, turnId: string, path: string, phase: 'before' | 'after', text?: string): Promise<void> | void;
+  observe?(dir: string, session: string, turnId: string, path: string, phase: 'before' | 'after', text?: string, chat?: string): Promise<void> | void;
+  /**
+   * The host's store for a keep, where the folder is not a repository.
+   *
+   * The host calls this once, when it builds its changesets, if it has a
+   * session store. A source that does not need it ignores it; a source that
+   * keeps contents under a git ref uses it only where there is no git.
+   */
+  useKeeps?(keeps: ChangesetKeeps): void;
   /** Whether an agent is editing a file: {@link observe} was told `before` and not yet `after`. */
   editing?(path: string): boolean;
   /** A turn ended: what it left being edited is let go of, and those paths are answered. */

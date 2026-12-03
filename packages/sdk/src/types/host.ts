@@ -4,7 +4,7 @@ import type { ServedList } from './lists.js';
 import type { AnnotationsAction, AnnotationsState, ProjectInfo, ToolDefinition, ToolResultContent } from '@microsoft/agent-host-protocol';
 import type { LogLevel } from '../log.js';
 import type { OnWire } from './wire.js';
-import type { Agent, BoundTool, ConfiguredMcpServer, ToolEffects } from './agent.js';
+import type { Agent, BoundTool, ConfiguredMcpServer, ToolDisplay, ToolEffects } from './agent.js';
 import type { ToolsServers } from '../tools/server.js';
 import type { HostHandlers } from './events.js';
 import type { ResourceProvider, ResourceStore } from './resources.js';
@@ -36,7 +36,8 @@ import type { Policies } from './policies.js';
 import type { PayOrder } from '../usage/charge.js';
 import type { RecordStore } from './records.js';
 import type { Vault } from './vault.js';
-import type { Peer, Request } from './rpc.js';
+import type { ChatWorkspace } from '../host/chatworkspace.js';
+import type { Peer, Request, Defer } from './rpc.js';
 import type { ManagedSettingsPermissions } from './permissions.js';
 import type { SessionSandboxPolicy } from './sandbox.js';
 import type { Opened, Silent } from './listen.js';
@@ -93,9 +94,30 @@ export interface DirectoryFacts {
    *
    * Asked once per served directory at startup and again whenever a turn
    * ends. Only a true answer reaches a client, so a directory that has not
-   * changed costs nothing but the look.
+   * changed costs nothing but the look. A `baseRef` is the full ref a
+   * session's Branch Changes compares against, handed over so commits ahead
+   * are counted against it rather than the branch's upstream.
    */
-  refresh?(dir: string): Promise<boolean>;
+  refresh?(dir: string, baseRef?: string): Promise<boolean>;
+  /**
+   * The repository roots of the immediate subfolders of `dir`, at most
+   * `limit`, or none where `dir` is itself in a repository.
+   *
+   * One level only: a folder that is not a repository is looked into as VS
+   * Code's host looks into it, and nothing deeper.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L876-L890
+   */
+  nestedRepositories?(dir: string, limit: number): Promise<string[]>;
+  /**
+   * The root of the repository `dir` is in - `dir` itself where it is the
+   * root, or the folder above it where `dir` is inside one - or nothing where
+   * it is in no repository.
+   *
+   * Asked once for each folder of a session, so a window can name the folder's
+   * repository, and so a folder whose root is above it is known for one.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133
+   */
+  repositoryRoot?(dir: string): Promise<string | undefined>;
 }
 
 /** The files under a working directory, as a listing answers them. */
@@ -261,6 +283,22 @@ export interface ClientRegistry {
    * row, because a row's id is the socket's number and not its client id.
    */
   drop(socket: number): boolean;
+}
+
+/**
+ * How a node asks its hub whether the sender of relayed work still stands.
+ *
+ * A node cannot read the person behind a queued or steering message the hub
+ * relayed, because the sender it sees is the hub itself. It asks the hub
+ * before the message starts, and holds the message while no answer comes.
+ */
+export interface StandingCheck {
+  /** Delays before each ask. An empty list checks once immediately. Default [0, 250, 1000]. */
+  askAfterMs?: readonly number[] | undefined;
+  /** How long one ask may take before the hub is taken as silent. Default 2000. */
+  askLimitMs?: number | undefined;
+  /** When a held message is drained again. Default [30000, 120000]. */
+  drainAfterMs?: readonly number[] | undefined;
 }
 
 /** How to construct a host. */
@@ -580,6 +618,14 @@ export interface HostOptions {
    */
   users?: Users;
   /**
+   * How much of the disk an admitted connection reaches.
+   *
+   * `full` is the whole disk for every connection. `controlled`, the default,
+   * bounds a person to the folders their records name; root, a plugin and a
+   * host with no `users` keep the whole disk.
+   */
+  fileAccess?: 'full' | 'controlled';
+  /**
    * The automations this host offers.
    *
    * Left out, no `ahp-automations://` channel is advertised and all three
@@ -644,6 +690,16 @@ export interface HostOptions {
    * comes back.
    */
   nodeRestart?: 'end' | 'reconnect';
+  /**
+   * How a node asks its hub whether the sender of a relayed queued or
+   * steering message still stands.
+   *
+   * Left out, the defaults are the ones the daemon uses: ask at 0, 250 and
+   * 1000 ms and take up to 2 s for each, and drain held work again after 30 s
+   * and 120 s. A hub and its nodes update together: a node refuses work from
+   * a hub that does not answer the check.
+   */
+  standingCheck?: StandingCheck;
   /**
    * How this host runs another host inside a container, and carries its frames.
    *
@@ -983,6 +1039,25 @@ export interface HostOptions {
    */
   archiveDirtyWorktree?: 'keep' | 'commit';
   /**
+   * How a file a command writes during a turn shows before the turn ends.
+   *
+   * `poll`, which is the default, reads every folder of the session again
+   * every 2 s while its turn runs, skipping a tick while a read is still
+   * running. `watch` opens a recursive watch on each working tree instead, and
+   * a failed watch falls back to the turn-end read. Under either, a path under
+   * `.git/refs/agents` causes no read.
+   */
+  turnWrites?: 'poll' | 'watch';
+  /**
+   * Which base Branch Changes diffs against when nobody set one.
+   *
+   * `ref`, the default, diffs against the full ref recorded when the session's
+   * tree was cut, as VS Code does. `cut` diffs against the commit the tree was
+   * cut from, which is what this host did before a base could be picked. A
+   * base a person set wins over both.
+   */
+  branchChangesBase?: 'ref' | 'cut';
+  /**
    * How the pass that archives and deletes merged sessions learns the state
    * of a pull request.
    *
@@ -991,6 +1066,16 @@ export interface HostOptions {
    * `byUrl`. `branch` asks `PullRequests.forBranch` for the session's branch.
    */
   pullRequestLookup?: 'url' | 'branch';
+  /**
+   * What a backend's own cancel does to the chat's queue.
+   *
+   * `wait` keeps the queue pending. `start` starts its head once the chat is
+   * idle and its agent is on. When unset, only a backend cancel stamped as
+   * `cancelled` advances the queue. A person or host stop keeps it pending.
+   *
+   * Read at each turn's end, so a change applies to a running host.
+   */
+  queueAfterOwnCancel?: 'wait' | 'start';
   /**
    * What becomes of a client that stays silent after a ping.
    *
@@ -1010,6 +1095,27 @@ export interface HostOptions {
    * wakes the session into its conversation.
    */
   agentOffSessions?: 'sleep' | 'finish';
+  /**
+   * Whether a side chat's first prompt carries the text of the selection it
+   * was made with.
+   *
+   * `send`, which is the default, adds the selection under a "Selected text:"
+   * line, as VS Code's `injectSideChatContext` does, and a chat asked to
+   * leave the source turn's text out still carries it. `omit` adds nothing
+   * for the selection.
+   */
+  sideChatSelection?: 'send' | 'omit';
+  /**
+   * What disposing a session whose recorded agent this host is not serving
+   * does.
+   *
+   * `dispose`, the fork default, removes the row and its host resources.
+   * The conversation stays in the agent's own store. Set `refuse` for
+   * VS Code's `No agent for session` behavior.
+   *
+   * Read at each dispose, so a change applies to a running daemon.
+   */
+  orphanSessions?: 'refuse' | 'dispose';
   /**
    * How long a call a client runs may wait before the host calls it failed.
    *
@@ -1048,22 +1154,16 @@ export interface HostOptions {
    */
   shellEnv?: ShellEnv;
   /**
-   * The names of this host's own environment that every server it spawns is
-   * given, as exact names or a trailing-`*` prefix (#39633).
+   * What the operator adds to, and removes from, the names an agent program
+   * inherits from this host's environment.
    *
-   * A spawn no longer hands a server this host's whole environment: a program
-   * whose tool calls can print their environment must not be handed a
-   * credential this host holds. What a server still needs beyond the portable
-   * set - where a deployment keeps configuration, state, sockets and its own
-   * toolchain - is named here by the deployment, in one list, rather than
-   * discovered by a break.
-   *
-   * A credential never belongs on this list, and a deployment that puts one
-   * here is refused at the start (`childEnvPassProblems`): a credential travels
-   * through a vault entry or a record's own reference, so that the one program
-   * that needs it holds it and no other program does.
+   * An entry is `NAME`, `NAME*` or `!NAME`: the first two pass a name or a
+   * family of names, and `!NAME` removes a name of the default list. A name a
+   * prefix selects is skipped when it looks like a credential. The host builds
+   * the base once with `childEnvironment` and hands it to each backend as
+   * `Start.childEnv`.
    */
-  childEnvPass?: string[];
+  childEnvPass?: readonly string[];
   /**
    * The rules a session's shell commands are matched against when its owner's
    * window pushed none.
@@ -1515,6 +1615,37 @@ interface HostToolCommon {
    */
   confirm?: boolean;
   /**
+   * The inputs of this tool that hold a path or a `file:` URI.
+   *
+   * What a call is held to: before the tool runs, each one named here must be
+   * a place the session's owner reaches, and a path under one of their ask
+   * rules makes the call a question for a person. A name with a dot reads
+   * into an object input, as `scope.folder` does. An input that is absent or
+   * not a string is skipped, and a URI of another scheme than `file:` names
+   * no local path and is left alone. A tool that takes a path and does not
+   * name it here runs with the host's reach, whatever its caller may reach.
+   */
+  paths?: string[];
+  /**
+   * The inputs of `paths` whose relative value is a name the tool resolves to
+   * a folder itself, such as `create_session`'s `workspace`, which takes a
+   * project name. A relative value of one of these is not refused before the
+   * tool runs: the tool holds the folder it resolves with `ToolCall.reach`.
+   */
+  namesFolders?: string[];
+  /**
+   * The wording of the question a person is asked before this tool runs,
+   * computed from the call's input, as VS Code's `IServerToolDisplay` words one.
+   *
+   * A backend that asks about the tool reads it in place of its own generic
+   * words: `confirmationTitle` is the card's title, `confirmationMessage` its
+   * sentence, and `hideConfirmationInput` leaves the raw input off the card
+   * when the sentence already names what it holds. Absent leaves the backend's
+   * words as they are, and a display that throws is ignored, so a wording bug
+   * never costs the question.
+   */
+  display?(input: Record<string, unknown>): ToolDisplay | undefined;
+  /**
    * Whether this tool does more than a session's ordinary work.
    *
    * The tool's own claim, and the host's permission decides: a tool that sets
@@ -1696,6 +1827,8 @@ export interface AskedOption {
   label: string;
   /** What choosing it means. */
   description?: string;
+  /** Whether a client draws it as the one to pick. */
+  recommended?: boolean;
 }
 
 /** What `ToolCall.ask` answers: what the person did, and what they said. */
@@ -1774,6 +1907,12 @@ export interface SendMessageRequest {
  * call named. This is the part the host knows, which is what the chat's queue
  * and its running turn hold.
  */
+/** What a call says when a person allowed it more room than the budget held. */
+export interface AllowedMore {
+  /** A sentence saying what the person allowed; absent when they allowed nothing. */
+  userAllowedMore?: string;
+}
+
 export type SendMessageAnswer =
   | { action: 'started' | 'queued'; messageId: string; revision: number; status: 'pending' | 'processing' }
   | { action: 'steered'; messageId: string; revision: number; status: 'processing' }
@@ -1862,6 +2001,13 @@ export interface ToolCall {
    */
   refusal(grant: Grant): string;
   /**
+   * Refuse a path the person this call acts for does not reach, under
+   * `fileAccess: controlled`, as a declared path input is refused before the
+   * tool runs. For a folder the tool resolved itself, from a name that
+   * `namesFolders` let through. Absent on a call no host builds.
+   */
+  reach?(path: string): Promise<void>;
+  /**
    * The teams the person behind this call is on.
    *
    * The person is the one `may` answers for, and they are on each team one of
@@ -1882,8 +2028,24 @@ export interface ToolCall {
    * listing a tool answers is the listing its own session's person is shown.
    */
   sessions(): Promise<Summary[]>;
+  /**
+   * Whether the person behind this call may open this session: their own
+   * `user:`, a covered `team:` or `project:`, any `root:` session, or anything
+   * `session:others` opens. True for a call nobody is behind - which holds the
+   * read half - and for a turn the host's own root connection sent, or on a
+   * host with no users directory, where there is nobody to ask.
+   */
+  mayOpen(session: string): boolean;
   /** The chats of a running session, the default first. Empty for one that is not running. */
   chats(session: string): { resource: string; title: string }[];
+  /**
+   * Whether the calling session's agent works in more than one folder.
+   *
+   * A chat of such a session may keep a folder of its own while the session
+   * holds the set, which is what a tool giving one chat a workspace asks
+   * before it offers the choice. False for a call with no session.
+   */
+  multipleDirectories(): boolean;
   /** Models any session here can run on, each with the provider it belongs to. */
   models(): { id: string; name: string; provider: string; configSchema?: Record<string, unknown> }[];
   /**
@@ -1936,7 +2098,7 @@ export interface ToolCall {
    * where from (`_meta`), and rides on the message so a client can draw it as
    * delegated rather than typed. Answers in the reference host's own terms.
    */
-  send(session: string, chatId: string | undefined, request: SendMessageRequest, from: Bag): Promise<SendMessageAnswer>;
+  send(session: string, chatId: string | undefined, request: SendMessageRequest, from: Bag): Promise<SendMessageAnswer & AllowedMore>;
   /**
    * A new session, started with its first message.
    *
@@ -1962,7 +2124,7 @@ export interface ToolCall {
     title: string;
     prompt: string;
     from: Bag;
-  }): Promise<{ session: string; chat: string }>;
+  }): Promise<{ session: string; chat: string } & AllowedMore>;
   /**
    * The isolation a directory takes: `'worktree'` where this host can cut a
    * tree from it, and `'folder'` where it cannot.
@@ -1973,6 +2135,15 @@ export interface ToolCall {
    * when it runs no worktrees port.
    */
   isolation(directory: string): Promise<'folder' | 'worktree' | undefined>;
+  /**
+   * The folders of the calling chat that `isolate_session` can move.
+   *
+   * Each is a local Git checkout that is not in a worktree of the session
+   * yet, as a local path. `primary` is the chat's first folder when it is one
+   * of them, so a call that passes it moves the chat; absent otherwise, and a
+   * call then moves the other folders alone.
+   */
+  isolatableFolders(): Promise<{ folders: string[]; primary?: string }>;
   /**
    * A second chat in a running session, started with its first message.
    *
@@ -1985,6 +2156,11 @@ export interface ToolCall {
    * `config` is that backend's settings for this chat, checked against its
    * schema. Absent, the chat runs on what the session was given, less what its
    * backend does not own.
+   *
+   * `workspace` gives the new chat a folder of its own, through the same path a
+   * client's `createChat` with `vscode.chatWorkspace` takes: the folder joins
+   * the session and only this chat works in it. The agent has to keep a folder
+   * per chat.
    */
   createChat(session: string, options: {
     title?: string;
@@ -1993,9 +2169,11 @@ export interface ToolCall {
     modelOptions?: CreatedModelOptions;
     provider?: string;
     config?: Record<string, unknown>;
+    /** The folder the new chat works in, and only it. */
+    workspace?: ChatWorkspace;
     prompt: string;
     from: Bag;
-  }): Promise<{ chat: string }>;
+  }): Promise<{ chat: string } & AllowedMore>;
   /** A chat's title. On the default chat it is the session's title too. */
   rename(session: string, chat: string, title: string): void;
   /** A session gone, with its chats, terminals and a clean worktree. */
@@ -2015,11 +2193,15 @@ export interface ToolCall {
    * Move the calling session to a directory once the running turn ends.
    *
    * `isolation` asks for a worktree made from the directory rather than the
-   * directory itself. Held until the turn is over, because the agent is
-   * restarted in the new place and a restart mid-turn would lose the turn;
-   * the host then continues the conversation there with a notice turn.
+   * directory itself. `folders` names the chat's other folders to give
+   * worktrees of their own once the turn is over, each path being one of
+   * `isolatableFolders`; an empty array keeps the chat's folders it did not
+   * name, while leaving it out makes `directory` the whole of where the chat
+   * works. Held until the turn is over, because the agent is restarted in the
+   * new place and a restart mid-turn would lose the turn; the host then
+   * continues the conversation there with a notice turn.
    */
-  setWorkspace(directory: string, isolation: boolean): void;
+  setWorkspace(directory: string, isolation: boolean, folders?: string[]): void;
   /**
    * The folders the calling chat works in, as `file://` URIs.
    *
@@ -2230,6 +2412,15 @@ export interface Credential {
   target?: { session: string; customizationId: string };
   /** The client's own hint of the account the token is for, kept as it sent it; nothing here reads it yet. */
   accountId?: string;
+  /**
+   * The account's OpenID Connect ID token, kept as the client sent it.
+   *
+   * It describes the account the token was issued for, so it is account
+   * information rather than a credential: kept with the token for the client
+   * that sent it, and read by nothing here.
+   * https://github.com/microsoft/agent-host-protocol/blob/c6388ccc/docs/specification/authentication.md#L175-L195
+   */
+  idToken?: string;
 }
 
 /** One connected client and what it is watching. */
@@ -2260,6 +2451,13 @@ export interface Connection {
   path?: string;
   /** The node whose own token admitted it, on the join path. */
   node?: string;
+  /**
+   * Whether this connection is carried over stdio by an outer host.
+   *
+   * True on the pipe a nested host serves. A node's socket is relayed too, and
+   * says so with `node`. Set from `Opened.relayed`.
+   */
+  relayed?: boolean;
   /** When the connection was accepted, as a wall-clock millisecond. */
   connectedAt: number;
   /** When the client last sent `ping`, as a wall-clock millisecond. */
@@ -2427,8 +2625,8 @@ export interface Host {
    * none, and the row says nothing about where it came from.
    */
   accept(peer: Peer, principal?: Principal, root?: boolean, opened?: Opened): {
-    /** Answer one request from this client. */
-    handle(request: Request): Promise<unknown>;
+    /** Answer one request from this client, with the hook for work after its response is written. */
+    handle(request: Request, defer?: Defer): Promise<unknown>;
     /** Drop this client's subscriptions and state. */
     close(): void;
     /** What becomes of this client when it stays silent after a ping, by `silentClients`. */

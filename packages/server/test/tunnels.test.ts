@@ -60,11 +60,11 @@ interface Daemon {
  * the tunnels the start added, so a case that reads the list here reads what
  * the start left.
  */
-const daemon = (value: unknown): Promise<Daemon> => new Promise((resolve, reject) => {
+const daemon = (value: unknown, args: string[] = []): Promise<Daemon> => new Promise((resolve, reject) => {
   put(value);
   const child = spawn(
     process.execPath,
-    [MAIN, '--config-file', config, '--port', '0', '--no-update-check'],
+    [MAIN, '--config-file', config, '--port', '0', '--no-update-check', ...args],
     {
       cwd: REPO,
       env: daemonEnv({ AHPD_TUNNEL_LOG: join(home, 'tunnel-calls.log') }),
@@ -135,6 +135,32 @@ const api = (port: number, path: string, host: string): Promise<string> => new P
   socket.setTimeout(5000, () => { socket.destroy(); resolve(text); });
 });
 
+/**
+ * The status a WebSocket handshake with this `Origin` is answered with: 101
+ * when the socket opens, 403 when the origin is refused. The socket is closed
+ * at once either way.
+ */
+const handshake = (port: number, origin: string): Promise<number> => new Promise((resolve) => {
+  const socket = connect(port, '127.0.0.1', () => {
+    socket.write([
+      `GET /?tkn=${TOKEN} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      'Sec-WebSocket-Version: 13',
+      'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+      `Origin: ${origin}`,
+      '', '',
+    ].join('\r\n'));
+  });
+  let text = '';
+  const done = (): void => { socket.destroy(); resolve(Number(/^HTTP\/1\.1 (\d+)/u.exec(text)?.[1] ?? 0)); };
+  socket.on('data', (chunk: Buffer) => { text += String(chunk); if (text.includes('\r\n\r\n')) done(); });
+  socket.on('end', done);
+  socket.on('error', done);
+  socket.setTimeout(5000, done);
+});
+
 /** The status a written request was answered with. */
 const status = (text: string): number => Number(/^HTTP\/1\.1 (\d+)/u.exec(text)?.[1] ?? 0);
 
@@ -202,6 +228,20 @@ it('answers the API a tunnel\'s URL with tunnelHosts on', async () => {
   const host = new URL(String(system['url'])).hostname;
 
   expect(status(await api(one.port, '/api/cli-manifest', host))).toBe(200);
+});
+
+it('refuses a socket from a tunnel\'s page with tunnelHosts off', async () => {
+  const one = await daemon({ plugins: [FIXTURE], connectionToken: TOKEN, sessions: 'memory', automations: 'memory' });
+  const system = systemOf(await stateOf(one, TOKEN));
+
+  expect(await handshake(one.port, new URL(String(system['url'])).origin)).toBe(403);
+});
+
+it('opens a socket from a tunnel\'s page with tunnelHosts on', async () => {
+  const one = await daemon({ plugins: [FIXTURE], tunnelHosts: true, connectionToken: TOKEN, sessions: 'memory', automations: 'memory' });
+  const system = systemOf(await stateOf(one, TOKEN));
+
+  expect(await handshake(one.port, new URL(String(system['url'])).origin)).toBe(101);
 });
 
 // Sends SIGTERM, which Windows delivers as a kill: the daemon never runs its stop.

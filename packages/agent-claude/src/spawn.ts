@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { PassThrough } from 'node:stream';
+import { machineBase } from '@ahpd/sdk';
 import type { ChildProcess } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 
@@ -144,6 +145,7 @@ export const spawnInside = (
   how: (asked: Asked) => Promise<{ command: string; args?: string[]; env?: Record<string, string> } | undefined>,
   where: string,
   failures: 'spawn' | 'message' = 'spawn',
+  base?: Readonly<Record<string, string>>,
 ): SpawnedProcess => {
   const held = new Deferred();
   void how(asked).then(
@@ -153,9 +155,10 @@ export const spawnInside = (
         return;
       }
       held.settle(spawn(moved.command, moved.args ?? [], {
-        // The docker program's own environment, not the machine's: what the
-        // session is to see travelled in the descriptor as `-e` flags.
-        ...(moved.env === undefined ? {} : { env: { ...process.env, ...moved.env } }),
+        // The docker program's own environment, not the machine's: the base,
+        // `DOCKER_*` and `SSH_AUTH_SOCK`, never the daemon's whole environment.
+        // What the session is to see travelled in the descriptor as `-e` flags.
+        env: { ...machineBase(base), ...moved.env },
         stdio: ['pipe', 'pipe', 'inherit'],
         // No console window on Windows: the daemon has no console for one to
         // belong to, and without this each session opens its own.

@@ -1,7 +1,7 @@
 ---
 title: A host tool call has a time limit
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-11-28
 revalidated: 2026-11-28

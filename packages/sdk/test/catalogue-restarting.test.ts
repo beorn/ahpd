@@ -1,5 +1,4 @@
 import { mkdtempSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,6 +8,7 @@ import { uriOf } from '../src/resources/fileuri.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import type { Agent } from '@ahpd/sdk';
 import { WAIT_MS } from '../../../tools/wait.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A session in the middle of a restart.
@@ -27,7 +27,7 @@ beforeEach(resetSdk);
 let folder = '';
 beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'ahpd-restarting-')); });
 // Awaited, with retries: on Windows the host can hold the folder a moment longer.
-afterEach(async () => { await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); });
+afterEach(async () => { await clearFolderSoon(folder); });
 
 /** Ticks until this is true, or long enough that it plainly is not. */
 const until = async (wanted: () => boolean, ms = WAIT_MS): Promise<void> => {

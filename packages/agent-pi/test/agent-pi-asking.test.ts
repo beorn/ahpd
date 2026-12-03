@@ -209,6 +209,64 @@ it('draws an asked call by what it runs on, and keeps the tool in its question',
   await waiting;
 });
 
+it('asks about a host tool in its own words', async () => {
+  const bound: BoundTool = {
+    definition: { name: 'move_folder' },
+    run: async () => 'moved',
+    effects: { writes: true },
+    display: (input) => ({
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: `Move ${String(input.name)} to a worktree?`,
+    }),
+  };
+  const { session, pi, last } = opened({ tools: [bound], settings: { permissionMode: 'default' } } as Partial<Start>);
+  pi.hold();
+  session.sendMessage('t1', 'hello');
+  await settled();
+  const waiting = driveCall(pi, 'c1', 'move_folder', { name: 'proj' });
+  await settled();
+  expect(last('chat/toolCallReady')).toMatchObject({
+    confirmationTitle: 'Move this folder?',
+    invocationMessage: 'Move proj to a worktree?',
+  });
+  expect(last('chat/toolCallReady')).toHaveProperty('toolInput');
+  const parts = (session.chatState().activeTurn as Bag).responseParts as Bag[];
+  expect(callIn(parts, 'c1')).toMatchObject({
+    confirmationTitle: 'Move this folder?',
+    invocationMessage: 'Move proj to a worktree?',
+  });
+  session.confirm('c1', false);
+  await waiting;
+});
+
+it('leaves the raw input off a host tool\'s question when the tool hides it', async () => {
+  const bound: BoundTool = {
+    definition: { name: 'move_folder' },
+    run: async () => 'moved',
+    effects: { writes: true },
+    display: () => ({
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: 'Move it to a worktree?',
+      hideConfirmationInput: true,
+    }),
+  };
+  const { session, pi, last } = opened({ tools: [bound], settings: { permissionMode: 'default' } } as Partial<Start>);
+  pi.hold();
+  session.sendMessage('t1', 'hello');
+  await settled();
+  const waiting = driveCall(pi, 'c1', 'move_folder', { name: 'proj' });
+  await settled();
+  expect(last('chat/toolCallReady')).toMatchObject({
+    confirmationTitle: 'Move this folder?',
+    invocationMessage: 'Move it to a worktree?',
+  });
+  expect(last('chat/toolCallReady')).not.toHaveProperty('toolInput');
+  const parts = (session.chatState().activeTurn as Bag).responseParts as Bag[];
+  expect(callIn(parts, 'c1')).not.toHaveProperty('toolInput');
+  session.confirm('c1', false);
+  await waiting;
+});
+
 it('opens one row for an asked call, starts it once and readies it once', async () => {
   const { session, pi, sent } = opened({ settings: { permissionMode: 'default' } } as Partial<Start>);
   pi.hold();

@@ -1,7 +1,7 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { RpcError } from '@ahpd/sdk';
-import { covers, ownerFilter } from '@ahpd/sdk';
+import { covers, ownerFilter, ownsSession } from '@ahpd/sdk';
 import { instructionsProblem } from './agents.js';
 import { AGENTS_FILE, fromAgents, makeFolder, partsOf, readAgentsFile, writeAgentsFile } from './folder.js';
 import { CHAT_PROVIDER, NOT_ITS_OWN_FRONT } from './names.js';
@@ -290,17 +290,14 @@ const manifest = (hostName: string) => ({
 /**
  * Whether this reader may see this bot.
  *
- * Three ways in, and no others: it is theirs, they belong to the team or
- * project it belongs to, or they hold the grant that reads every bot - which is
- * what makes a scheme the host's rather than each maker's.
+ * Two ways in, and no others: they hold the grant that reads every bot - which
+ * is what makes a scheme the host's rather than each maker's - or they own the
+ * bot, as `ownsSession` answers for a session: their own `user:<id>`, a member
+ * of its `team:` or `project:`, and anybody for the host's own `root:` bot.
  */
 export const mayRead = (bot: BotRecord, reader: Principal): boolean => {
   if (reader.can('bot:get')) return true;
-  if (bot.owner === `user:${reader.id}`) return true;
-  const memberships = reader.memberships ?? [];
-  if (bot.owner.startsWith('team:')) return covers(memberships, bot.owner.slice('team:'.length));
-  if (bot.owner.startsWith('project:')) return covers(memberships, bot.owner.slice('project:'.length));
-  return false;
+  return ownsSession(bot.owner, reader);
 };
 
 /**

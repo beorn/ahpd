@@ -1,6 +1,6 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
-import { highteaTools, machineAsked, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef } from '@ahpd/sdk';
+import { childEnvironment, highteaTools, idOf, machineAsked, machineBase, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef, withMcpServerLogs } from '@ahpd/sdk';
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
@@ -11,7 +11,7 @@ import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
 import type { HostToolsAnswer, SessionContext } from './context.js';
 import { resolveManagedBundleSpawn } from './managed-bundle.js';
-import type { Bag, LogLevel } from '@ahpd/sdk';
+import type { Bag, HttpMcpServer, LogLevel } from '@ahpd/sdk';
 
 /** Spawning the server, signing in and opening the one session on it. */
 export interface Opening {
@@ -36,6 +36,15 @@ export interface Opening {
    */
   toolsEndpoint(): ToolsEndpoint | undefined;
 }
+
+/** The reason the deployment's `hostTools: false` leaves the host's tools out. */
+const HOST_TOOLS_OFF = 'Host tools are turned off for this agent.';
+
+/** The reason an ACP server that takes no MCP server over HTTP leaves them out. */
+const HOST_TOOLS_NO_HTTP = 'This ACP server takes no MCP server over HTTP.';
+
+/** The reason a host that opened no tools endpoint leaves them out. */
+const HOST_TOOLS_NO_ENDPOINT = 'The host opened no tools endpoint for this session.';
 
 /**
  * The options a spawned server is built from, which an edit is compared on.
@@ -129,10 +138,17 @@ const addressOf = (url: string): string => {
  */
 export const publishServers = (ctx: SessionContext, names: readonly string[], stateOf: (name: string, was: Bag) => Bag): void => {
   const before = new Map(ctx.servers.map((one) => [String(one.name), (one.state ?? { kind: 'starting' }) as Bag]));
-  ctx.servers = names.map((name) => mcpServerCustomization(
-    `acp-internal:/mcp/${encodeURIComponent(name)}`,
+  // The name goes on the customization as its log channel, because a client
+  // needs it to subscribe to what this server did - and this bridge is where
+  // the name is known.
+  ctx.servers = names.map((name) => withMcpServerLogs(
+    mcpServerCustomization(
+      `acp-internal:/mcp/${encodeURIComponent(name)}`,
+      name,
+      stateOf(name, before.get(name) ?? { kind: 'starting' }),
+    ),
+    ctx.start.uri,
     name,
-    stateOf(name, before.get(name) ?? { kind: 'starting' }),
   ));
   ctx.emit('session', { type: 'session/customizationsChanged', customizations: ctx.published() });
 };
@@ -278,6 +294,8 @@ const holdCall = async (
   }
 };
 
+type CarriedHttpServer = Pick<HttpMcpServer, 'url' | 'timeoutMs' | 'streamMaxMs'> & { headers?: Record<string, string> };
+
 /**
  * The pass-through one configured HTTP server is reached by, opened the first
  * time and kept: a server that died is reopened with the same URL and token.
@@ -285,7 +303,7 @@ const holdCall = async (
  * a server, so it is said as `authRequired`: `insufficientScope` for a 403
  * that named a scope, `required` otherwise.
  */
-const proxyOf = (ctx: SessionContext, name: string, server: { url: string; headers?: Record<string, string>; answerBudgetMs?: number }): ProxyEndpoint | undefined => {
+const proxyOf = (ctx: SessionContext, name: string, server: CarriedHttpServer): ProxyEndpoint | undefined => {
   const held = ctx.proxies.get(name);
   if (held !== undefined) return held;
   const managed = highteaTools(ctx.start.mcpServers?.[name]);
@@ -294,7 +312,8 @@ const proxyOf = (ctx: SessionContext, name: string, server: { url: string; heade
     url: server.url,
     name,
     ...(server.headers === undefined ? {} : { headers: server.headers }),
-    ...(server.answerBudgetMs === undefined ? {} : { answerBudgetMs: server.answerBudgetMs }),
+    ...(server.timeoutMs === undefined ? {} : { timeoutMs: server.timeoutMs }),
+    ...(server.streamMaxMs === undefined ? {} : { streamMaxMs: server.streamMaxMs }),
     tokenNow: () => {
       if (!managed) return ctx.serverTokens.get(name);
       if (!ctx.promptBegun || ctx.cancelRequested || typeof ctx.active?.id !== 'string') return undefined;
@@ -397,7 +416,7 @@ const serversFor = async (
   machine: string | undefined,
   say: (line: string) => void,
   leftOut: (name: string, why: string) => void = () => {},
-  proxied: (name: string, server: { url: string; headers?: Record<string, string> }) => ProxyEndpoint | undefined = () => undefined,
+  proxied: (name: string, server: CarriedHttpServer) => ProxyEndpoint | undefined = () => undefined,
   toolsAnswer: (answer: HostToolsAnswer) => void = () => {},
   unreached: (name: string) => void = () => {},
   read: ((name: string) => Promise<string>) | undefined = undefined,
@@ -435,7 +454,12 @@ const serversFor = async (
        * host. A machine that cannot reach the daemon gets the server direct,
        * and is told a renewal will not reach it.
        */
-      const through = proxied(name, headers === undefined ? { url: one.url } : { url: one.url, headers });
+      const through = proxied(name, {
+        url: one.url,
+        ...(headers === undefined ? {} : { headers }),
+        ...(one.timeoutMs === undefined ? {} : { timeoutMs: one.timeoutMs }),
+        ...(one.streamMaxMs === undefined ? {} : { streamMaxMs: one.streamMaxMs }),
+      });
       const at = through === undefined ? undefined : await reachedFrom(through.url);
       if (through !== undefined && at === undefined) {
         say(`${name}: computer://${String(machine)} cannot reach the daemon at ${addressOf(through.url)}, so it gets this server direct and a renewed token will not reach it`);
@@ -483,19 +507,20 @@ const serversFor = async (
   }
   if (!hostTools) {
     if (declared > 0) sayLeftOut('this agent runs with hostTools off');
-    toolsAnswer({ available: false, reason: 'Host tools are turned off for this agent.' });
+    toolsAnswer({ available: false, reason: HOST_TOOLS_OFF });
     return taken;
   }
   // The host's own tools are one HTTP server among the rest, so a server that
   // takes none over HTTP is not told about this one either.
   if (mcp?.http !== true) {
     say(`${HOST_TOOLS}: this ACP server takes no MCP server over HTTP, so it was left out`);
-    toolsAnswer({ available: false, reason: 'This ACP server takes no MCP server over HTTP.' });
+    toolsAnswer({ available: false, reason: HOST_TOOLS_NO_HTTP });
     return taken;
   }
   const endpoint = own();
   if (endpoint === undefined) {
-    toolsAnswer({ available: false, reason: 'The host opened no tools endpoint for this session.' });
+    if (declared > 0) sayLeftOut('the host opened no tools endpoint for this session');
+    toolsAnswer({ available: false, reason: HOST_TOOLS_NO_ENDPOINT });
     return taken;
   }
   /*
@@ -580,9 +605,19 @@ const AUTH_REQUIRED = RequestError.authRequired().code;
 
 /** How long past the kill grace an opening waits for a predecessor's custody before refusing (#34599). */
 const ADMIT_MARGIN_MS = 2000;
+/**
+ * The code ACP answers a load or a resume of a session the server does not hold
+ * with, read off the SDK for the same reason as `AUTH_REQUIRED`.
+ */
+const NOT_FOUND = RequestError.resourceNotFound().code;
 
 export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions): Opening {
   const { options, provider, start, cwd, replay } = ctx;
+  /** Say the session's `_meta` moved, to a client that already reads it. */
+  const saidMeta = (): void => {
+    if (ctx.record !== undefined) ctx.emit('session', { type: 'session/metaChanged' });
+  };
+
 
   /**
    * The host's own tools, as the one HTTP server this session hands its agent.
@@ -610,6 +645,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       endpoint = start.toolsServer?.({
         runClient: ctx.ranByClient,
         toolsChanged: options.toolsChanged ?? 'notify',
+        // The name the server is published under, so its log is the channel a
+        // client subscribes to when it opens that server's output channel.
+        name: HOST_TOOLS,
       });
       asked = true;
     }
@@ -842,7 +880,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
          */
         ...(moved !== undefined
           ? (moved.env === undefined ? {} : { env: moved.env })
-          : (options.env === undefined && start.env === undefined
+          : (options.env === undefined && start.env === undefined && custody?.spawnGuard === undefined
             ? {}
             : { env: {
               ...(options.env ?? {}),
@@ -851,10 +889,20 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
                 ...custody.spawnGuard, fd: 3, opening: custody.opening,
               }) }),
             } })),
+        base: moved === undefined ? (start.childEnv ?? options.childEnv?.() ?? childEnvironment(process.env).env) : machineBase(start.childEnv ?? options.childEnv?.()),
         ...(moved?.cwd !== undefined ? { cwd: moved.cwd } : moved === undefined ? { cwd } : {}),
         handlers: {
           update: (sessionId, update) => {
-            if (made === undefined || ctx.live === made) ctx.sessionUpdate(sessionId, update);
+            if (made !== undefined && ctx.live !== made) {
+              // A disposed session has no client to tell, so its last updates
+              // are neither drawn nor counted.
+              if (!ctx.disposed) {
+                ctx.droppedUpdates += 1;
+                saidMeta();
+              }
+              return;
+            }
+            ctx.sessionUpdate(sessionId, update);
           },
           permission: ctx.requestPermission,
           // A question needs nothing but a chat to put it on, so both of these
@@ -919,6 +967,14 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       const assertCurrent = (): void => {
         if (ctx.opening !== pending || ctx.live !== connection || ctx.disposed) throw new Error(`${provider}: opening was superseded`);
       };
+      /*
+       * A new server process starts the count again: what was dropped belonged
+       * to the server this session no longer has.
+       */
+      if (ctx.droppedUpdates > 0) {
+        ctx.droppedUpdates = 0;
+        saidMeta();
+      }
       // A server that dies between turns is let go, so the next turn spawns
       // another rather than prompting a process that is no longer there.
       // The child as stamped once it has a live identity; until then, an end records no child.
@@ -988,7 +1044,13 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         (line: string, level?: LogLevel) => options.log?.(line, level),
         (name, why) => left.set(name, why),
         (name, server) => proxyOf(ctx, name, server),
-        (answer) => { ctx.hostTools = answer; },
+        (answer) => {
+          const before = ctx.hostTools;
+          if (before !== undefined && before.available === answer.available
+            && (before.available || (!answer.available && before.reason === answer.reason))) return;
+          ctx.hostTools = answer;
+          saidMeta();
+        },
         (name) => {
           const held = ctx.proxies.get(name);
           if (held === undefined) return;
@@ -1001,7 +1063,8 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        * The configured servers as customizations, so a targeted token can name
        * one (the host looks a target up among them). `starting` until the
        * server answers the open, `error` for one this server could not take.
-       * The host's own tools are not among them: their token is the host's.
+       * The host's own tools are listed when offered so a client can read
+       * their server log.
        *
        * An entry a record marks `requiresClientToken` starts `authRequired`
        * instead (#39198, option A of @cto b8fa5918): the pipe's tools server
@@ -1011,7 +1074,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        * spec names; a challenge that names RFC 9728 metadata replaces it when
        * the server refuses a call. A token handed before the open clears it.
        */
-      publishServers(ctx, Object.keys(offeredServers(start.mcpServers, options.mcpServers, who)), (name) => {
+      const configured = Object.keys(offeredServers(start.mcpServers, options.mcpServers, who));
+      const published = ctx.hostTools?.available === true && !configured.includes(HOST_TOOLS) ? [...configured, HOST_TOOLS] : configured;
+      publishServers(ctx, published, (name) => {
         if (left.has(name)) return { kind: 'error', error: { errorType: 'mcpServerFailed', message: left.get(name) } };
         const declared = start.mcpServers?.[name];
         if (declared?.type === 'http' && declared.requiresClientToken === true && !ctx.serverTokens.has(name)) {
@@ -1030,6 +1095,29 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       const died = ctx.acpSessionId !== undefined;
       const reopen = ctx.acpSessionId ?? start.resume;
+      /*
+       * A conversation this server starts rather than one it is handed.
+       *
+       * Two places want one: a session with none to continue, and a session
+       * whose legacy placeholder id the server does not hold. The second keeps the host's
+       * turns on screen, because they are this bridge's record and the new
+       * conversation is what the turns from here on are said into.
+       */
+      let openingMeta: Record<string, unknown> | undefined;
+      const startConversation = async (): Promise<void> => {
+        const created = await connection.newSession({
+          cwd: told,
+          mcpServers: servers,
+          ...extra,
+        });
+        assertCurrent();
+        ctx.acpSessionId = created.sessionId;
+        openingMeta = openedMetaOf(created);
+        ctx.learnModes(created.modes);
+        ctx.learnConfigOptions(created.configOptions);
+        ctx.learnModels(created);
+        await ctx.sendAsked({ connection, sessionId: created.sessionId }, values);
+      };
       /*
        * A fork copies the conversation into a new one of its own.
        *
@@ -1064,7 +1152,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = copied.sessionId;
-        ctx.openedMeta = openedMetaOf(copied);
+        openingMeta = openedMetaOf(copied);
         ctx.learnModes(copied.modes);
         ctx.learnConfigOptions(copied.configOptions);
         ctx.learnModels(copied);
@@ -1097,35 +1185,42 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           mcpServers: servers,
           ...extra,
         };
-        let sessionId = reopen;
-        const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch(async (why: unknown) => {
-          if (!ctx.neverSpoken || held.length > 0 || ctx.turns.length > 0 || replay.length > 0 || !isNoRollout(why, reopen)) throw why;
-          const created = await connection.newSession({ cwd: told, mcpServers: servers, ...extra });
-          sessionId = created.sessionId;
-          return created;
+        /*
+         * A record written before this backend named its own conversation holds
+         * the host's session id, and a server answering a load or a resume with
+         * "no such session" for that id is answering for a name this bridge
+         * derived rather than one a person chose. Opening a new conversation
+         * keeps the host's turns on screen, and the new id goes into the record
+         * at the handshake. Every other missing id stays the failure it was:
+         * a native id that names nothing is a conversation lost, and a new one
+         * would hide it.
+         */
+        const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch((why: unknown) => {
+          const neverUsed = ctx.neverSpoken && held.length === 0 && ctx.turns.length === 0 && replay.length === 0 && isNoRollout(why, reopen);
+          if (neverUsed) return undefined;
+          const legacy = start.sessionConversation === undefined && !died && reopen === idOf(start.uri);
+          if (!legacy || bag(why).code !== NOT_FOUND) throw why;
+          options.log?.(`${provider}: this server holds no conversation named "${reopen}", which is the host's own id for this session, so a new conversation is opened and the host's turns stay on screen`, 'warn');
+          return undefined;
         });
         assertCurrent();
-        ctx.acpSessionId = sessionId;
-        ctx.openedMeta = openedMetaOf(taken);
-        ctx.learnModes(taken.modes);
-        ctx.learnConfigOptions(taken.configOptions);
-        ctx.learnModels(taken);
-        await ctx.sendAsked({ connection, sessionId }, values);
+        if (taken === undefined) {
+          await startConversation();
+        }
+        else {
+          ctx.acpSessionId = reopen;
+          openingMeta = openedMetaOf(taken);
+          ctx.learnModes(taken.modes);
+          ctx.learnConfigOptions(taken.configOptions);
+          ctx.learnModels(taken);
+          await ctx.sendAsked({ connection, sessionId: reopen }, values);
+        }
       }
       else {
-        const created = await connection.newSession({
-          cwd: told,
-          mcpServers: servers,
-          ...extra,
-        });
-        assertCurrent();
-        ctx.acpSessionId = created.sessionId;
-        ctx.openedMeta = openedMetaOf(created);
-        ctx.learnModes(created.modes);
-        ctx.learnConfigOptions(created.configOptions);
-        ctx.learnModels(created);
-        await ctx.sendAsked({ connection, sessionId: created.sessionId }, values);
+        await startConversation();
       }
+      const nativeId = ctx.acpSessionId;
+      if (nativeId === undefined) throw new Error(`${provider}: ACP opened a conversation without a session id`);
       /*
        * The server has now said what it serves, so the host can read
        * `Session.models` and put the list on the agent, as agent-claude and
@@ -1153,9 +1248,13 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       await ctx.keeping;
       assertCurrent();
+      if (JSON.stringify(ctx.openedMeta) !== JSON.stringify(openingMeta)) {
+        ctx.openedMeta = openingMeta;
+        saidMeta();
+      }
       ctx.record = watchSession({
         provider,
-        id: ctx.acpSessionId,
+        id: nativeId,
         cwd,
         additional: start.additional ?? [],
         title: ctx.title,
@@ -1170,7 +1269,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       replay.length = 0;
       if (ctx.watchedTurn !== undefined && !ctx.record.turns.includes(ctx.watchedTurn)) ctx.record.turns.push(ctx.watchedTurn);
-      return { connection, sessionId: ctx.acpSessionId };
+      return { connection, sessionId: nativeId };
     });
     ctx.opening = pending;
     /*

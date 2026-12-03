@@ -12,7 +12,7 @@
  * have.
  */
 
-import { INVALID_PARAMS, RpcError } from '../rpc.js';
+import { INVALID_PARAMS, ownerRefusal, RpcError } from '../rpc.js';
 import { sameOwnerOrHost } from './fields.js';
 import { isRecordSlug } from '../resources/records.js';
 import type { ConnectorRef } from '../types/connectors.js';
@@ -100,7 +100,7 @@ export const checkBindings = (
       throw new RpcError(INVALID_PARAMS, `${alias} names ${target.id}, and this host serves no ${target.adapter} connector with that id`);
     }
     if (!sameOwnerOrHost(found.owner, owner)) {
-      throw new RpcError(INVALID_PARAMS, `${alias} names ${target.id}, which belongs to ${found.owner ?? 'nobody'}, so this session may not use it`);
+      throw ownerRefusal(`${alias} names ${target.id}, which belongs to ${found.owner ?? 'nobody'}, so this session may not use it`, target.id);
     }
   }
 };

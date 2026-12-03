@@ -285,11 +285,6 @@ const BROKEN = {
     row: 'H1-0025',
     by: 'none, VS Code\'s host drains an idle chat\'s queue on every change to its pending messages and starts the head (queueDrainContribution.ts L71-L90 and L245-L326 at 6b68d3fe)',
   },
-  chatFolders: {
-    breaks: 'types/channels-chat/actions.ts: chat/workingDirectorySet and chat/workingDirectoryRemoved are @clientDispatchable and reduce into the chat\'s workingDirectories',
-    row: 'A-0034',
-    by: 'none, VS Code\'s host refuses both: "Unsupported action: <type>" (protocolServerHandler.ts L139-L142 and L2813-L2815 at 6b68d3fe)',
-  },
 } satisfies Record<string, Broken>;
 
 /** The rows this host answers otherwise than the protocol, and what it answers. */
@@ -408,12 +403,6 @@ const DIVERGES: Record<string, (Differs & Broken)[]> = {
   '127-root-configchanged-merges-into-config-values': rootMetaPerConnection,
   '128-root-configchanged-noops-when-config-undefined': rootConfigPerConnection,
   '130-root-configchanged-replace-replaces-all-values': rootMetaPerConnection,
-  '247-chat-workingdirectoryset-adds-to-empty-set': [{ refused: ['Unsupported action: chat/workingDirectorySet'], ...BROKEN.chatFolders }],
-  '248-chat-workingdirectoryset-appends-to-existing-set': [{ refused: ['Unsupported action: chat/workingDirectorySet'], ...BROKEN.chatFolders }],
-  '249-chat-workingdirectoryset-no-op-when-already-present': [{ refused: ['Unsupported action: chat/workingDirectorySet'], ...BROKEN.chatFolders }],
-  '250-chat-workingdirectoryremoved-removes-existing': [{ refused: ['Unsupported action: chat/workingDirectoryRemoved'], ...BROKEN.chatFolders }],
-  '251-chat-workingdirectoryremoved-no-op-when-not-in-set': [{ refused: ['Unsupported action: chat/workingDirectoryRemoved'], ...BROKEN.chatFolders }],
-  '252-chat-workingdirectoryremoved-no-op-when-set-absent': [{ refused: ['Unsupported action: chat/workingDirectoryRemoved'], ...BROKEN.chatFolders }],
 };
 
 const CUSTOMIZED = 'types/channels-session/actions.ts, session/customizationsChanged: "The session\'s customizations have changed. Full-replacement semantics: the `customizations` array replaces the previous `customizations` entirely."';
@@ -559,16 +548,33 @@ const REFUSALS: Record<string, {
   'root/nonExistentAction': [{ said: (action) => `Server-only action: ${String(action.type)}`, source: MAY_NOT_ORIGINATE }],
   'session/nonExistentAction': [{ said: (action) => `Server-only action: ${String(action.type)}`, source: MAY_NOT_ORIGINATE }],
   'session/workingDirectorySet': [{
-    said: () => 'Session working-directory actions require an Editor Window client.',
-    source: 'VS Code host, agentService.ts L13634-L13640 at 6b68d3fe: a session working-directory action is taken only from an editor window',
+    said: (_action, where) => `Session is not ready for working-directory changes: ${where.session}`,
+    source: 'host policy, host/chatactions.ts: a session\'s folders change against the session state, which a session that has not run does not have',
   }, {
     // The folder as it resolves, which on Windows is on the daemon's drive.
     said: (action) => `Workspace trust was not granted for '${resolve(localPath(String(action.directory)))}'`,
     source: 'host policy, host/chatactions.ts: a folder joins a session only once the window trusts it',
   }],
   'session/workingDirectoryRemoved': [{
-    said: () => 'Session working-directory actions require an Editor Window client.',
-    source: 'VS Code host, agentService.ts L13634-L13640 at 6b68d3fe: a session working-directory action is taken only from an editor window',
+    said: (_action, where) => `Session is not ready for working-directory changes: ${where.session}`,
+    source: 'host policy, host/chatactions.ts: a session\'s folders change against the session state, which a session that has not run does not have',
+  }, {
+    said: () => 'The primary working directory cannot be removed.',
+    source: 'host policy, host/chatactions.ts: index 0 is the process root, which this host pins with `immutablePrimary`',
+  }],
+  /*
+   * A chat's folders are a subset of its session's, so they change once the
+   * session has run and its state says which folders those are. These cases
+   * drive a chat of a session that was never sent a turn; the session's own
+   * folder actions are refused for the same reason, before the words above.
+   */
+  'chat/workingDirectorySet': [{
+    said: (_action, where) => `Session is not ready for working-directory changes: ${where.session}`,
+    source: 'host policy, host/chatactions.ts: a chat\'s folders change against the session state, which a session that has not run does not have',
+  }],
+  'chat/workingDirectoryRemoved': [{
+    said: (_action, where) => `Session is not ready for working-directory changes: ${where.session}`,
+    source: 'host policy, host/chatactions.ts: a chat\'s folders change against the session state, which a session that has not run does not have',
   }],
 };
 
@@ -579,9 +585,24 @@ const stateOf = async (client: { handle(r: { method: string; params: unknown }):
 };
 
 /** Every key either state holds where the two differ, compared the protocol's way. */
+/*
+ * A session's state less the `_meta` key this host says of every session with
+ * a folder, which no case's `initial` or `expected` holds: `SessionState._meta`
+ * is "Additional provider-specific metadata for this session"
+ * (types/channels-session/state.ts), and the key is VS Code's own,
+ * `vscode.workingDirectoryKeyPolicy`. A `_meta` left empty goes too.
+ */
+const withoutKeyPolicy = (state: Record<string, unknown>): Record<string, unknown> => {
+  const meta = state._meta;
+  if (typeof meta !== 'object' || meta === null || !Object.hasOwn(meta, 'vscode.workingDirectoryKeyPolicy')) return state;
+  const { 'vscode.workingDirectoryKeyPolicy': _policy, ...rest } = meta as Record<string, unknown>;
+  const { _meta: _dropped, ...others } = state;
+  return Object.keys(rest).length === 0 ? others : { ...others, _meta: rest };
+};
+
 const parted = (a: Record<string, unknown>, b: Record<string, unknown>): string[] => {
-  const left = canonical(a) as Record<string, unknown>;
-  const right = canonical(b) as Record<string, unknown>;
+  const left = canonical(withoutKeyPolicy(a)) as Record<string, unknown>;
+  const right = canonical(withoutKeyPolicy(b)) as Record<string, unknown>;
   return [...new Set([...Object.keys(left), ...Object.keys(right)])].sort()
     .filter((key) => !isDeepStrictEqual(left[key], right[key]));
 };

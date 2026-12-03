@@ -152,13 +152,57 @@ export interface PullRequestCheck {
   required?: boolean;
   /** Where GitHub draws the check, which names the workflow run it belongs to. */
   detailsUrl?: string;
+  /**
+   * The required checks that wait for this one through their workflow's
+   * `needs:`, directly or through other jobs.
+   */
+  requiredBy?: string[];
 }
 
-/** Every check on a head, and whether the required ones could be told apart. */
+/** One check suite GitHub expects to report on a head. */
+export interface PullRequestCheckSuite {
+  id: string;
+  name: string;
+  status?: string;
+  conclusion?: string;
+  /** Whether the suite has reported a check run yet. */
+  checkRunsReported: boolean;
+}
+
+/** Every check on a head, and the contexts the base branch requires. */
 export interface PullRequestChecks {
   checks: PullRequestCheck[];
   requirednessComplete: boolean;
+  /**
+   * The contexts the base branch's protection and rulesets require, including
+   * those that have not reported yet. Absent when they could not be read.
+   */
+  requiredContexts?: string[];
+  /** The check suites expected to report on the head. */
+  expectedSuites: PullRequestCheckSuite[];
+  /** Whether GitHub answered the expected check suites read. */
+  expectedSuitesComplete: boolean;
 }
+
+/** How one check stands: passed, still running, or failed. */
+export type PullRequestCheckState = 'passed' | 'pending' | 'failed';
+
+const PASSED_CONCLUSIONS = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
+
+/**
+ * How a check stands, by the one rule every pull request surface judges a
+ * check by. A status context that has not reported, or says it is pending or
+ * expected, is pending; a check run is pending until it has completed and has
+ * a conclusion.
+ */
+export const pullRequestCheckState = (check: Pick<PullRequestCheck, 'type' | 'status' | 'conclusion'>): PullRequestCheckState => {
+  const status = check.status?.toUpperCase();
+  if (check.type === 'statusContext') {
+    return !status || status === 'PENDING' || status === 'EXPECTED' ? 'pending' : status === 'SUCCESS' ? 'passed' : 'failed';
+  }
+  if (status !== 'COMPLETED' || !check.conclusion) return 'pending';
+  return PASSED_CONCLUSIONS.has(check.conclusion.toUpperCase()) ? 'passed' : 'failed';
+};
 
 /** One of the ways GitHub will merge a pull request, as it spells them. */
 export type PullRequestMergeMethod = 'MERGE' | 'SQUASH' | 'REBASE';

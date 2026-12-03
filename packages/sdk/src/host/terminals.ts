@@ -5,6 +5,7 @@ import { commandTurnKey } from './chatactions.js';
 import { localPath } from '../resources/fileuri.js';
 import { INTERNAL_ERROR, RpcError } from '../rpc.js';
 import { BANG, CLOSING, need } from './common.js';
+import { mustReach } from './reach.js';
 import { textOf } from './outputs.js';
 import { toolCallDurationMs, withToolCallDuration } from '../utils/timing.js';
 import { DEFAULT_SHELL_COMMAND_TIMEOUT_MS, executeShellCommand, shellTypeForExecutable } from '../machines/shellcommand.js';
@@ -732,7 +733,7 @@ export interface TerminalMethods {
   disposeTerminal: (params: Record<string, unknown>) => Promise<unknown>;
 }
 
-export function createTerminalMethods(ctx: HostContext, _conn: ConnectionContext): TerminalMethods {
+export function createTerminalMethods(ctx: HostContext, conn: ConnectionContext): TerminalMethods {
   const {
     claimable, dirOfFile, dispatch, fire, log, options, refreshWatched, terminalInfo, terminals,
   } = ctx;
@@ -769,8 +770,24 @@ export function createTerminalMethods(ctx: HostContext, _conn: ConnectionContext
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostTerminalManager.ts#L962-L992
        */
       const given = typeof params.cwd === 'string' ? localPath(params.cwd) : '';
+      /*
+       * Under `controlled`, the folder is the person's as well: a `cwd` they
+       * name is checked before it is opened, and a shell with none starts in
+       * their first folder where the daemon's home is not one of theirs. `/`
+       * is read as no folder here, as it always was, and is not asked about.
+       */
+      const reach = mustReach(options, conn.connection, ctx.log);
+      if (given !== '' && given !== '/') await reach(given);
       const folder = given !== '' && given !== '/' && await stat(given).then((found) => found.isDirectory(), () => false);
-      const asked = folder ? given : process.env.HOME || process.env.USERPROFILE || process.cwd();
+      const home = process.env.HOME || process.env.USERPROFILE || process.cwd();
+      let asked = folder ? given : home;
+      if (!folder) {
+        const first = conn.connection.principal?.folders?.[0];
+        await reach(home).catch((error: unknown) => {
+          if (first === undefined) throw error;
+          asked = first;
+        });
+      }
       if (!folder && given !== '') log.warn(`${uri}: ${given} is not a folder here, so it opens in ${asked}`);
       /*
        * The host's `defaultShell` where a client pushed one this machine can

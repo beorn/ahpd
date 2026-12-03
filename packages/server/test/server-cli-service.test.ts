@@ -13,6 +13,10 @@ import { join, relative } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { alive, BACKEND, cli, config, fakeSystemctl, gone, home, MAIN, put, recordOf, recordWithin, REPO, spawned, systemctlAsked } from './cli.js';
 
+// An install starts the daemon from this file, so every case here names the
+// explicit open host unless its own configuration names a token instead.
+beforeEach(() => { put({ withoutConnectionToken: true }); });
+
 /** Where a unit goes, under the configuration home a case is given: the plain one unless another is named. */
 const unitPath = (unit = 'ahpd'): string => join(home, 'systemd', 'user', `${unit}.service`);
 /**

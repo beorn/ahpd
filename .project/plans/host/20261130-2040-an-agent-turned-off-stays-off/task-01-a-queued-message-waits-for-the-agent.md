@@ -1,6 +1,6 @@
 ---
 title: A queued message waits for the agent
-status: implemented
+status: done
 depends: []
 layer: "sdk host"
 refs:

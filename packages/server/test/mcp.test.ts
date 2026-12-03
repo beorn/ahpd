@@ -36,7 +36,9 @@ let gus: string;
 
 beforeEach(async () => {
   home = mkdtempSync(join(tmpdir(), 'ahpd-mcp-'));
-  users = fileUsers({ path: join(home, 'users.json') });
+  // The folder this host serves, as the daemon hands its `paths` to the users
+  // file, so a member reaches it under the default `controlled` access.
+  users = fileUsers({ path: join(home, 'users.json'), paths: [home] });
   await users.addTeam('backend');
   await users.add('ana', ['member'], { memberships: ['backend'], primary: 'backend' });
   // A role that reads sessions and may knock, and no more.

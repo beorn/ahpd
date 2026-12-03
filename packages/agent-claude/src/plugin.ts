@@ -223,6 +223,6 @@ export const apply: Plugin['apply'] = (host, options) => {
   const { paths, shared, hostTools, model } = defaultsOf(host, options);
   const logins = new OpenLogins();
   Object.assign(logins, throughHost(host));
-  host.registerAdapter(loginAdapter(logins));
+  host.registerAdapter(loginAdapter(logins, host.childEnv === undefined ? {} : { childEnv: host.childEnv }));
   host.registerEngine(engineOf(paths, shared, hostTools, model, logins));
 };

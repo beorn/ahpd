@@ -8,32 +8,34 @@ import { deleteNested } from '../sessions/nested.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
 import { joinedSessionId } from '../sessions/sessions.js';
-import { mkdir, rm, stat } from 'node:fs/promises';
+import { mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { worktreeFor, worktreesOf } from '../repo/worktrees.js';
 import { ROOT, chatIdFor, named } from './channels.js';
 import { mintDefaultChatUri } from '../vscode/chatminting.js';
 import { filterChatConfigValues } from './chatconfig.js';
 import type { ConfigSchema } from './chatconfig.js';
+import { removeScratchFolder } from './chatworkspace.js';
 import { mayUseAgent, mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import { keepChatAttachment, resolveChatAttachment } from './chatattachment.js';
 import { openLink } from '../tools/session.js';
 import { readCreatedBy, readMultiRoot, readOrigin } from '../sessions/remotesession.js';
-import { agentRefusal, HOSTS_OWN, bangCommand, noProvider, REMOVED_TURN } from './common.js';
+import { agentRefusal, HOSTS_OWN, bangCommand, mapAtMost, noProvider, pathKey, REMOVED_TURN } from './common.js';
 import { BINDINGS_KEY, checkBindings } from '../connectors/bindings.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import type { Bag } from '../types/common.js';
-import type { Chosen, Session, MessageAttachment, MessageFrom } from '../types/session.js';
+import type { Chosen, Session, MessageAttachment, MessageFrom, TurnOptions } from '../types/session.js';
 import type { MessageChatAttachment } from '@microsoft/agent-host-protocol';
 import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
 import type { Connection } from '../types/host.js';
+import { accessLine, actorOf } from './accesslines.js';
 import type { Agent, SessionMachine } from '../types/agent.js';
 import type { StoredWorktree } from '../types/sessions.js';
 import type { Worktrees } from '../types/worktrees.js';
-import { heldToGrants } from './gate.js';
+import { heldToGrants, ownsSession } from './gate.js';
 import type { Held } from './state.js';
 import type { HostContext } from './context.js';
 import { refusalsOf } from './refusals.js';
@@ -46,6 +48,14 @@ export interface Move {
   directory: string;
   /** Whether a worktree is made from it rather than working in it directly. */
   isolation: boolean;
+  /**
+   * The chat's other folders to give worktrees of their own, as local paths.
+   *
+   * Absent where the move names none. Each is a folder the chat already works
+   * in, and one of `isolatableFolders`; a folder that is the chat's own is
+   * never named here, since `isolation` says whether the chat moves.
+   */
+  folders?: string[];
   /**
    * The window whose turn asked for it, which is the one to ask about trust.
    *
@@ -367,6 +377,16 @@ export const symlinkFolders = (config: Record<string, unknown>): string[] => {
 export const ARCHIVE_COMMIT_MESSAGE = 'Saving uncommitted changes before archiving session';
 
 /**
+ * The notice a tree with pointer files puts in the chat that started it, as a
+ * `systemNotification` part, in VS Code's words and under its `_meta` kind.
+ */
+const gitLfsNotice = (): Bag => ({
+  kind: 'systemNotification',
+  content: "Git LFS isn't installed or can't be found on the PATH, so files stored with Git LFS are pointer files in this worktree. Changes to those files can't be committed. Install Git LFS, then run `git lfs pull` in the worktree to get their contents.",
+  _meta: { kind: 'worktreeGitLfsUnavailable', severity: 'warning' },
+});
+
+/**
  * A session's scratch folder, `<home>/.copilot/chats/<session id>`, as VS Code
  * names a workspace-less session's, or nothing for a session id that names no
  * folder of its own under the chats folder, so what is made, made again or
@@ -415,6 +435,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
   } = ctx;
 
   const respawning = new Map<string, Held>();
+
+  /** Sessions whose tree was cut with pointer files, owed one notice part in the chat that started it. */
+  const lfsNotices = new Set<string>();
 
   // What a turn naming a model its agent does not offer does, from the host's
   // own option: read here because this is where a turn is sent.
@@ -496,6 +519,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       byChat.delete(chatUri);
       ctx.chatRelaunches.delete(chatUri);
       madeFrom.delete(chatUri);
+      ctx.withoutSourceContext.delete(chatUri);
       ctx.chatInteractivity.delete(chatUri);
       ctx.chatTools.delete(chatUri);
       ctx.links.forgetChat(chatUri);
@@ -829,11 +853,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * without this a member of a shared host could end somebody else's
    * conversation - which is a different thing from writing in it.
    *
-   * Two callers are let through: the session's owner, and anybody holding
-   * `session:*`, which is the wildcard an administrator's role resolves to.
-   * The owner's own reference is `user:<id>`, the same spelling `ownerFor`
-   * writes, so a person signed in on two connections is one owner and either
-   * connection may delete.
+   * Three callers are let through: the session's owner, anybody holding
+   * `session:*`, and anybody holding `session:others` - the wildcard an
+   * administrator's role resolves to, and the grant for acting on a session
+   * that is not yours. The owner is `ownsSession`'s answer: a person's own
+   * `user:<id>`, a member of the session's `team:` or `project:`, and anybody
+   * for the host's own `root:` session. The owner's own reference is
+   * `user:<id>`, the same spelling `ownerFor` writes, so a person signed in on
+   * two connections is one owner and either connection may delete.
    *
    * No principal is no decision: a host with no users directory has nobody to
    * name, and so has every connection to it - including the root one. Nothing
@@ -850,11 +877,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     if (typeof acting === 'string') {
       if (acting.startsWith('root:') || kept.owner(idOf(uri)) === acting) return;
       log.warn(`${acting} tried to delete ${uri}, which is not theirs`);
+      accessLine(log, 'deny', actorOf(acting), { action: 'session:delete', resource: uri, rule: 'owner', reason: 'not-owner' });
       throw new RpcError(-32009, "Only the session's owner can delete it.");
     }
-    if (kept.owner(idOf(uri)) === `user:${acting.id}`) return;
-    if (acting.can('session:*')) return;
+    const owner = kept.owner(idOf(uri));
+    if (ownsSession(owner, acting)) return;
+    if (acting.can('session:others') || acting.can('session:*')) return;
     log.warn(`${acting.id} tried to delete ${uri}, which is not theirs`);
+    accessLine(log, 'deny', actorOf(acting.id, { principal: acting }), { action: 'session:delete', resource: uri, rule: 'owner', reason: 'not-owner' });
     throw new RpcError(-32009, "Only the session's owner can delete it.");
   };
 
@@ -895,55 +925,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       return;
     }
     /*
-     * A row recorded for an agent this host is not serving, which the
-     * catalogue lists as waiting for it (`listSessions`): another harness
-     * still reads its transcript. Nothing runs it, so there is nothing to tear
-     * down, and only the agent it was recorded for may delete its
-     * conversation (#38259). So the row goes and the conversation stays, under
-     * the mark that keeps the reader's listing from bringing it back - for a
-     * delete as for an unlist, since without it the next listing is the same
-     * row again and nothing could ever retire it (#39031).
+     * An orphan can lose its host row and the resources it kept. The conversation stays in its agent store.
      */
-    const waitingFor = !held && !owner ? kept.provider(id) : undefined;
-    if (waitingFor !== undefined && !ctx.agents.has(waitingFor)) {
-      const providerSessionId = ctx.sessionBackendId(id);
-      const expected = removal?.expectProviderSessionId;
-      if (expected !== undefined && expected !== providerSessionId)
-        throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${providerSessionId}, not ${expected}`);
-      flushDeltas();
-      const directory = kept.workingDirectory?.(id) ?? kept.workingDirectory?.(providerSessionId);
-      const chats = ctx.heldChats(id);
-      const config = kept.config(id);
-      forgetChats(id);
-      kept.forget(id);
-      ctx.leaveForgotten(uri, config);
-      /*
-       * Both names. The reader lists the conversation under the backend's own
-       * id, and with the row's chats forgotten nothing claims that id any
-       * more: marked under the host's id alone, it comes back as a fresh row
-       * on the next listing. The answer's `providerSessionId` is that id.
-       */
-      kept.setUnlisted?.(id, true);
-      if (providerSessionId !== id) kept.setUnlisted?.(providerSessionId, true);
-      ctx.removeListedSession(uri);
-      removeNotifiedSummary(uri);
-      for (const [channel, open] of ctx.heldStates) {
-        if (channel === uri || (open.kind === 'chat' && ctx.sessionFor(channel) === uri)) ctx.closeState(channel);
-      }
-      activeSessionsChanged();
-      if (!provisional(uri)) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
-      log(`disposed ${uri}, whose agent ${waitingFor} is not loaded here; its conversation ${providerSessionId} is left where it is`);
-      return {
-        kind: 'disposed-orphan',
-        provider: waitingFor,
-        providerSessionId,
-        ...(directory === undefined ? {} : { directory }),
-        chatsRemoved: chats.length,
-      };
-    }
-    if (!held && !owner)
+    const waiting = !held && !owner ? ctx.unavailableProvider(id) : undefined;
+    const preserving = removal?.preserveProviderSession === true;
+    if (!held && !owner && (waiting === undefined || (!preserving && ctx.orphanSessions === "refuse")))
       throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${uri}`);
-    const agent = held?.agent ?? (owner as Agent);
+    const agent = held?.agent ?? owner;
+    const providerSessionId = ctx.sessionBackendId(id);
     /*
      * An unlist keeps the conversation, so it is not a disposal that cleans up
      * after itself: what the backend holds is the thing the caller wants back.
@@ -955,7 +944,6 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * running names itself; a session merely held here - a child still alive,
      * a restart under way - is a stop this host was told nothing about.
      */
-    const preserving = removal?.preserveProviderSession === true;
     if (preserving) {
       if (held !== undefined || ctx.restarting.has(uri)) {
         const running = held === undefined
@@ -967,9 +955,20 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         }
         throw new RpcError(AhpErrorCodes.Conflict, `stop-unproven: ${uri} is still running on this host, and this call does not stop it; stop it first`);
       }
-      const expected = removal.expectProviderSessionId;
-      if (expected !== undefined && expected !== ctx.sessionBackendId(id))
-        throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${ctx.sessionBackendId(id)}, not ${expected}`);
+    }
+    const expected = removal?.expectProviderSessionId;
+    if ((preserving || waiting !== undefined) && expected !== undefined && expected !== providerSessionId)
+      throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${providerSessionId}, not ${expected}`);
+    const chats = ctx.heldChats(id);
+    if (preserving || waiting !== undefined) {
+      // Mark the ids before forgetting the host row, so a provider listing cannot restore it.
+      const gone = new Set([id]);
+      if (waiting !== undefined) {
+        gone.add(providerSessionId);
+        for (const chat of chats) if (chat.backendId !== '') gone.add(chat.backendId);
+      }
+      if (kept.mark !== undefined) kept.mark([...gone]);
+      else for (const marked of gone) kept.setUnlisted?.(marked, true);
     }
     /*
      * The turn's last words before the session that said them goes.
@@ -1001,15 +1000,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * below drops the record they are read from. So does the machine, which is
      * read off the config the teardown forgets.
      */
-    const directory = dirOf(uri) ?? (recorded === undefined ? undefined : kept.workingDirectory?.(id));
+    const directory = dirOf(uri) ?? (recorded === undefined && waiting === undefined ? undefined : kept.workingDirectory?.(id));
     /*
      * Where an unlist says the conversation ran, read here rather than at the
      * answer: the row that holds it is forgotten below, and a caller that only
      * kept a record of the session never had it live here for `dirOf` to
      * answer from.
      */
-    const resumeAt = directory ?? kept.workingDirectory?.(ctx.sessionBackendId(id)) ?? kept.workingDirectory?.(id);
-    const chats = ctx.heldChats(id);
+    const resumeAt = directory ?? kept.workingDirectory?.(providerSessionId) ?? kept.workingDirectory?.(id);
     const ran = ranIn(uri);
     /*
      * And the checkpoints its turns left in that folder, which are commits
@@ -1023,33 +1021,33 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       try { await options.changes?.removeCheckpoints?.(directory, idOf(uri)); }
       catch { /* the session goes either way */ }
     }
-    if (held !== undefined) await teardown(held, uri);
-    else if (!preserving) await deletedInside(uri);
-    // The two backend deletes, and the only steps an unlist leaves out: what
-    // they remove is the conversation the caller is keeping.
-    let failure = preserving ? undefined : await deleted(uri, agent, directory, ran);
-    /*
-     * And every chat of it, each a conversation of its own that the backend
-     * keeps under an id of its own. Closed ones included: their conversation
-     * is still in the backend, and it is this session's rather than a row of
-     * its own. Each stays claimed until this runs, so nothing lists one
-     * between the session going and its conversation following it.
-     */
-    for (const chat of chats) {
-      if (chat.backendId === '' || chat.backendId === idOf(uri)) continue;
-      if (preserving) continue;
+    let failure: unknown;
+    if (agent !== undefined && !preserving) {
+      if (held !== undefined) await teardown(held, uri);
+      else await deletedInside(uri);
+      failure = await deleted(uri, agent, directory, ran);
       /*
-       * The backend that holds this chat's conversation, which is the chat's
-       * own where it ran on one - a transcript belongs to the harness that
-       * wrote it, and a delete handed to another is a delete of nothing. A
-       * session this host is not holding answers it from the record, which is
-       * where it says which backend the chat belonged to.
+       * And every chat of it, each a conversation of its own that the backend
+       * keeps under an id of its own. Closed ones included: their conversation
+       * is still in the backend, and it is this session's rather than a row of
+       * its own. Each stays claimed until this runs, so nothing lists one
+       * between the session going and its conversation following it.
        */
-      const served = chat.provider !== undefined
-        ? ctx.agents.get(chat.provider) ?? agent
-        : held === undefined ? agent : getProviderForChat(held, chat.uri);
-      const gone = await disposeProviderChat(chat.backendId, served, directory, ran);
-      if (failure === undefined) failure = gone;
+      for (const chat of chats) {
+        if (chat.backendId === '' || chat.backendId === idOf(uri)) continue;
+        /*
+         * The backend that holds this chat's conversation, which is the chat's
+         * own where it ran on one - a transcript belongs to the harness that
+         * wrote it, and a delete handed to another is a delete of nothing. A
+         * session this host is not holding answers it from the record, which is
+         * where it says which backend the chat belonged to.
+         */
+        const served = chat.provider !== undefined
+          ? ctx.agents.get(chat.provider) ?? agent
+          : held === undefined ? agent : getProviderForChat(held, chat.uri);
+        const gone = await disposeProviderChat(chat.backendId, served, directory, ran);
+        if (failure === undefined) failure = gone;
+      }
     }
     if (held === undefined) {
       // Nothing was held, so nothing was torn down and what this host kept
@@ -1072,7 +1070,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      */
     const scratch = workspacelessScratchDir(uri);
     if (scratch !== undefined && directory === scratch) {
-      await rm(scratch, { recursive: true, force: true })
+      await removeScratchFolder(scratch)
         .catch((error: unknown) => log.warn(`${uri}: its scratch folder ${scratch} was not removed: ${error instanceof Error ? error.message : String(error)}`));
     }
     // Every other client is told, because the session was theirs too.
@@ -1100,21 +1098,22 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       if (channel === uri || (open.kind === 'chat' && ctx.sessionFor(channel) === uri)) ctx.closeState(channel);
     }
     activeSessionsChanged();
-    /*
-     * The mark that keeps the row from coming back, written before the
-     * broadcast so a listing a client starts on being told the session is gone
-     * already knows it. It outlives the row: the backend still lists the
-     * conversation, and merging that row back in is the resurrection this
-     * exists to prevent.
-     */
-    if (preserving) kept.setUnlisted?.(id, true);
     if (announced) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
-    log(preserving ? `unlisted ${uri}, keeping the ${agent.provider} conversation ${ctx.sessionBackendId(id)}` : `disposed ${uri}`);
+    if (waiting !== undefined) log(`disposed ${uri}: its agent ${waiting} is not loaded`);
+    else if (preserving) log(`unlisted ${uri}, keeping the conversation ${providerSessionId}`);
+    else log(`disposed ${uri}`);
     if (failure !== undefined) throw failure;
-    if (!preserving) return undefined;
+    if (waiting !== undefined) return {
+      kind: 'disposed-orphan',
+      provider: waiting,
+      providerSessionId,
+      ...(resumeAt === undefined ? {} : { directory: resumeAt }),
+      chatsRemoved: chats.length,
+    };
+    if (!preserving || agent === undefined) return undefined;
     return {
       provider: agent.provider,
-      providerSessionId: ctx.sessionBackendId(id),
+      providerSessionId,
       ...(resumeAt === undefined ? {} : { directory: resumeAt }),
       chatsRemoved: chats.length,
     };
@@ -1148,6 +1147,96 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     activeSessionsChanged();
     if (announced) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
     log(`ended ${uri}: its chat moved under another session`);
+  };
+
+  /**
+   * A tree for every other Git checkout a session starts with, when its config
+   * asked for all of them.
+   *
+   * The session's own tree is cut before this, and a folder of that checkout
+   * moves into it rather than into a second tree. The other checkouts are
+   * looked up five at a time and cut one at a time, as VS Code's host runs
+   * them, and each is recorded among the session's additional worktrees so it
+   * is removed with the session. A folder that is not in a Git repository, or
+   * whose tree cannot be cut, stays where it is.
+   *
+   * The folders that changed are returned as the folder each was and the
+   * folder it is, and `held.additional` is replaced: the chats this restart
+   * starts are handed the new set, which is what the session works in from
+   * here. The caller says the replacements after the session is back.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2051-L2178
+   */
+  const isolateOtherFolders = async (
+    uri: string,
+    held: Held,
+    config: Record<string, unknown>,
+  ): Promise<[string, string][]> => {
+    const port = options.worktrees;
+    if (port === undefined) return [];
+    const folders = [...new Set(held.additional ?? [])];
+    if (folders.length === 0) return [];
+    const id = idOf(uri);
+    /*
+     * The trees the session already has, by the checkout each was cut from:
+     * its own, just cut, and any a move left it. A folder of one of those
+     * checkouts moves into that tree rather than a second one being made.
+     */
+    const treesByCheckout = new Map<string, string>();
+    for (const tree of treesOf(uri)) treesByCheckout.set(pathKey(tree.repository), tree.path);
+    const roots = await mapAtMost(folders, 5, (folder) => port.repository(folder).catch((error: unknown) => {
+      log.warn(`could not find the Git repository of ${folder} of ${uri}: ${error instanceof Error ? error.message : String(error)}; it stays in place`);
+      return undefined;
+    }));
+    // One group per checkout, in the order the folders are in.
+    const groups = new Map<string, { root: string; folders: string[] }>();
+    folders.forEach((folder, index) => {
+      const root = roots[index];
+      if (root === undefined) return;
+      const key = pathKey(root);
+      const group = groups.get(key);
+      if (group === undefined) groups.set(key, { root, folders: [folder] });
+      else group.folders.push(folder);
+    });
+    const toCut = [...groups.keys()].filter((key) => !treesByCheckout.has(key)).length;
+    if (toCut === 0) return [];
+    const replaced: [string, string][] = [];
+    let made = 0;
+    try {
+      for (const [key, group] of groups) {
+        let treePath = treesByCheckout.get(key);
+        if (treePath === undefined) {
+          made++;
+          dispatch(held.defaultChat, {
+            type: 'chat/activityChanged',
+            activity: `Creating a worktree for ${basename(group.root)} (${made} of ${toCut})`,
+          });
+          try {
+            // Cut from that checkout's own HEAD: the session's branch belongs
+            // to the repository it was chosen in.
+            const tree = await cutTree(port, id, { ...config, branch: undefined }, group.root);
+            kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), tree]);
+            log(`made ${tree.path} on ${tree.branch ?? tree.base} for ${uri}`);
+            treesByCheckout.set(key, tree.path);
+            treePath = tree.path;
+          }
+          catch (error) {
+            log.warn(`could not make a worktree for ${group.folders.join(', ')} of ${uri}: ${error instanceof Error ? error.message : String(error)}; they stay in place`);
+            continue;
+          }
+        }
+        for (const folder of group.folders) {
+          const inside = relative(group.root, folder);
+          replaced.push([folder, inside === '' ? treePath : join(treePath, inside)]);
+        }
+      }
+    }
+    finally {
+      if (made > 0) dispatch(held.defaultChat, { type: 'chat/activityChanged' });
+    }
+    if (replaced.length === 0) return [];
+    const byFolder = new Map(replaced);
+    held.additional = folders.map((folder) => byFolder.get(folder) ?? folder);
+    return replaced;
   };
 
   const restart = async (
@@ -1206,6 +1295,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         });
     }
     const to = await isolated(uri, mine, from, before);
+    /*
+     * Every other Git checkout, when the session asked for a tree for all of
+     * them: its own was just cut, and the first send is what makes the rest.
+     * A folder whose tree fails stays where it is.
+     */
+    const besideTrees = was === undefined && mine.isolation === 'worktree' && mine.worktreeFolders === 'all'
+      ? await isolateOtherFolders(uri, held, mine)
+      : [];
     const wasAt = held.workingDirectory;
     // The first folder every client holds the session at, as its backend reports it.
     const shown = leadOf(held)?.workingDirectories()[0];
@@ -1295,6 +1392,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       }
       // The last thing before the new backend: the old one's process is gone.
       await Promise.all(stopping);
+      /*
+       * The folders each chat comes back in: its own where its record keeps a
+       * subset, which a session's folder change does not widen. Only the
+       * session's default chat is handed the session's set the restart was
+       * for.
+       */
+      const leadFolders = ctx.recordedChat(idOf(uri), held.defaultChat)?.workingDirectories;
+      const sessionBeside = keeping?.additional ?? held.additional;
       await spawn(
         getProviderForChat(held, held.defaultChat),
         uri,
@@ -1302,12 +1407,17 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         chatIdOf(uri, held.defaultChat, lead?.agentId()),
         backendsOwn(chatConfig(uri, held, held.defaultChat)),
         talking,
-        to,
+        leadFolders?.[0] ?? to,
         credentialsOf(held.defaultChat),
-        keeping?.additional ?? held.additional,
+        leadFolders === undefined ? sessionBeside : leadFolders.slice(1),
         undefined,
         undefined,
-        { agent: held.agent, config: backendsOwn(held.config) },
+        {
+          agent: held.agent,
+          config: backendsOwn(held.config),
+          ...(to === undefined ? {} : { workingDirectory: to }),
+          ...(sessionBeside === undefined ? {} : { additional: sessionBeside }),
+        },
       );
       /*
        * And every other chat of the session, which comes back with it.
@@ -1326,6 +1436,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       for (const [chatUri, chat] of held.chats) {
         if (chatUri === held.defaultChat) continue;
         const own = chat.agentId();
+        const ownFolders = ctx.recordedChat(idOf(uri), chatUri)?.workingDirectories;
         await spawn(
           getProviderForChat(held, chatUri),
           uri,
@@ -1336,9 +1447,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
           chatIdOf(uri, chatUri, own),
           backendsOwn(chatConfig(uri, held, chatUri)),
           own === undefined ? undefined : { resume: own, seed: chat.allTurns() },
-          to,
+          ownFolders?.[0] ?? to,
           credentialsOf(chatUri),
-          beside.get(chatUri) ?? keeping?.additional ?? held.additional,
+          ownFolders === undefined ? beside.get(chatUri) ?? sessionBeside : ownFolders.slice(1),
         );
       }
     }
@@ -1376,6 +1487,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     }
     finally {
       respawning.delete(uri);
+    }
+    /*
+     * Each other folder whose place changed, said with the protocol's action
+     * for a folder put in place of one, so a client that held the session
+     * before its first send draws the workspace it now has.
+     */
+    for (const [folder, tree] of besideTrees) {
+      dispatch(uri, { type: 'session/workingDirectoryReplaced', directory: uriOf(folder), replacement: uriOf(tree) });
     }
     log(`restarted ${uri}${to === undefined ? '' : ` in ${to}`}`);
     /*
@@ -1503,8 +1622,18 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // written from local paths as every other move's are.
     const was = (held.chats.get(chatUri)?.workingDirectories() ?? []).map(localPath);
     const besideWas = beside.get(chatUri);
+    /*
+     * A folder move names the chat's other folders; without one, the folder
+     * it was sent to is the whole of where it works, as `set_workspace`
+     * asks. `folders: []` is a move that names none and keeps the rest.
+     */
+    const folderMove = move.folders !== undefined;
+    const id = idOf(uri);
     let at = move.directory;
     let inTree = false;
+    // The folders the chat will work in, and each other folder replaced.
+    let next: string[] = [];
+    const replaced = new Map<string, string>();
     try {
       /*
        * The window that asked is asked about the folder, before anything is
@@ -1513,34 +1642,107 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
        */
       const vouched = move.trust !== false;
       if (vouched) await requireTrust({ folder: move.directory, sender: move.sender, autoApproved: auto });
+      const config = {
+        ...(decided.get(uri) ?? {}),
+        isolation: 'worktree',
+        ...(move.baseBranch === undefined ? {} : { branch: move.baseBranch }),
+      };
+      const port = options.worktrees;
+      /*
+       * The session's trees by the checkout each was cut from, so a folder of
+       * a checkout that already has one moves into that tree rather than a
+       * second one being made from the same place.
+       */
+      const treesByCheckout = new Map<string, string>();
+      for (const tree of treesOf(uri)) treesByCheckout.set(pathKey(tree.repository), tree.path);
       /*
        * The tree the chat works in from here, cut from the folder it was asked
        * for and kept with the session's trees: a chat's worktree is the
        * session's in everything but the chat it serves, and the session is what
        * a person disposes of, which is what removes it.
        */
-      if (move.isolation && options.worktrees !== undefined) {
-        const config = {
-          ...(decided.get(uri) ?? {}),
-          isolation: 'worktree',
-          ...(move.baseBranch === undefined ? {} : { branch: move.baseBranch }),
-        };
-        const made = await cutTree(options.worktrees, idOf(chatUri), config, move.directory, vouched
+      if (move.isolation && port !== undefined) {
+        const made = await cutTree(port, idOf(chatUri), config, move.directory, vouched
           ? (repository, path) => requireWorktreeTrust({ folder: move.directory, repository, path, sender: move.sender, autoApproved: auto })
           : undefined);
-        const id = idOf(uri);
-        kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), made]);
+        kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), { ...made, chat: chatUri }]);
         log(`made ${made.path} on ${made.branch ?? made.base} for ${chatUri}`);
-        at = made.path;
         inTree = true;
+        treesByCheckout.set(pathKey(made.repository), made.path);
+        // The chat's folder inside the tree, which is the tree itself when the
+        // folder is the checkout.
+        const inside = relative(made.repository, move.directory);
+        at = inside === '' ? made.path : join(made.path, inside);
       }
       /*
-       * The folder it was sent to is the whole of where it works, as a moved
-       * chat of the reference host takes the one folder it chose, and the
-       * session's folders are not beside it.
+       * Each other folder the call named, one tree per checkout and one at a
+       * time as the trees are written down. A folder whose checkout has a tree
+       * already moves into it; a folder whose tree fails stays in place.
        */
-      beside.set(chatUri, []);
-      await relaunchChat(uri, chatUri, {}, at);
+      const asked = folderMove
+        ? [...new Set((move.folders ?? []).filter((folder) => folder !== move.directory && was.includes(folder)))]
+        : [];
+      if (asked.length > 0 && port !== undefined) {
+        const roots = await mapAtMost(asked, 5, (folder) => port.repository(folder).catch(() => undefined));
+        // One group per checkout, in the order the folders were asked for.
+        const groups = new Map<string, { root: string; folders: string[] }>();
+        asked.forEach((folder, index) => {
+          const root = roots[index];
+          if (root === undefined) return;
+          const key = pathKey(root);
+          const group = groups.get(key);
+          if (group === undefined) groups.set(key, { root, folders: [folder] });
+          else group.folders.push(folder);
+        });
+        const toCut = [...groups.keys()].filter((key) => !treesByCheckout.has(key)).length;
+        let made = 0;
+        try {
+          for (const [key, group] of groups) {
+            let treePath = treesByCheckout.get(key);
+            if (treePath === undefined) {
+              made++;
+              dispatch(chatUri, {
+                type: 'chat/activityChanged',
+                activity: `Creating a worktree for ${basename(group.root)} (${made} of ${toCut})`,
+              });
+              try {
+                // Cut from that checkout's own HEAD: the session's branch
+                // belongs to the repository it was chosen in.
+                const tree = await cutTree(port, idOf(chatUri), { ...config, branch: undefined }, group.root, vouched
+                  ? (repository, path) => requireWorktreeTrust({ folder: group.root, repository, path, sender: move.sender, autoApproved: auto })
+                  : undefined);
+                kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), { ...tree, chat: chatUri }]);
+                log(`made ${tree.path} on ${tree.branch ?? tree.base} for ${chatUri}`);
+                treesByCheckout.set(key, tree.path);
+                treePath = tree.path;
+              } catch (error) {
+                log.warn(`could not make a worktree for ${group.folders.join(', ')} of ${chatUri}: ${error instanceof Error ? error.message : String(error)}; they stay in place`);
+                continue;
+              }
+            }
+            for (const folder of group.folders) {
+              const inside = relative(group.root, folder);
+              replaced.set(folder, inside === '' ? treePath : join(treePath, inside));
+            }
+          }
+        } finally {
+          if (made > 0) dispatch(chatUri, { type: 'chat/activityChanged' });
+        }
+      }
+      /*
+       * The chat's folders once it is in its new place: the folder it moved
+       * for, each other folder in the tree its checkout was given, and every
+       * folder it did not name where it was.
+       */
+      const base = move.isolation ? [move.directory, ...was.filter((folder) => folder !== move.directory)] : was;
+      next = folderMove
+        ? base.map((folder) => {
+          if (move.isolation && folder === move.directory) return at;
+          return replaced.get(folder) ?? folder;
+        })
+        : [at];
+      beside.set(chatUri, next.slice(1));
+      await relaunchChat(uri, chatUri, {}, next[0] ?? at);
     }
     catch (error) {
       if (besideWas === undefined) beside.delete(chatUri);
@@ -1575,30 +1777,55 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     /*
      * Said after the chat is held in its new place, so a client that hears of
      * the folder has a chat to draw in it. The session's set first, which the
-     * chat's is a subset of, then the chat's own: every folder it had leaves
-     * it, and the one it moved for enters it.
+     * chat's is a subset of, then the chat's own: every folder it left is
+     * removed and every folder it entered is set.
      */
     const known = [held.workingDirectory, ...(held.additional ?? [])].filter((one): one is string => one !== undefined);
-    if (!known.includes(at)) {
-      held.additional = [...(held.additional ?? []), at];
-      dispatch(uri, { type: 'session/workingDirectorySet', directory: uriOf(at) });
+    if (folderMove) {
+      for (const one of next) {
+        if (known.includes(one)) continue;
+        held.additional = [...(held.additional ?? []), one];
+        known.push(one);
+        dispatch(uri, { type: 'session/workingDirectorySet', directory: uriOf(one) });
+      }
+      for (const one of was) {
+        if (!next.includes(one)) dispatch(chatUri, { type: 'chat/workingDirectoryRemoved', directory: uriOf(one) });
+      }
+      for (const one of next) {
+        if (!was.includes(one)) dispatch(chatUri, { type: 'chat/workingDirectorySet', directory: uriOf(one) });
+      }
+      dispatch(uri, { type: 'session/chatUpdated', chat: chatUri, changes: { workingDirectories: next.map(uriOf) } });
     }
-    for (const one of was) dispatch(chatUri, { type: 'chat/workingDirectoryRemoved', directory: uriOf(one) });
-    dispatch(chatUri, { type: 'chat/workingDirectorySet', directory: uriOf(at) });
-    dispatch(uri, { type: 'session/chatUpdated', chat: chatUri, changes: { workingDirectories: [uriOf(at)] } });
+    else {
+      if (!known.includes(at)) {
+        held.additional = [...(held.additional ?? []), at];
+        dispatch(uri, { type: 'session/workingDirectorySet', directory: uriOf(at) });
+      }
+      for (const one of was) dispatch(chatUri, { type: 'chat/workingDirectoryRemoved', directory: uriOf(one) });
+      dispatch(chatUri, { type: 'chat/workingDirectorySet', directory: uriOf(at) });
+      dispatch(uri, { type: 'session/chatUpdated', chat: chatUri, changes: { workingDirectories: [uriOf(at)] } });
+    }
     const lead = byChat.get(chatUri);
     if (lead === undefined || move.continuation === false) return;
+    const moved = [...replaced].map(([from, to]) => `${from} at ${to}`);
     /*
-     * The continuation in VS Code's words and under its label, the chat alone
-     * moved.
+     * The continuation in VS Code's words and under its label: the chat alone
+     * moved, and the folders whose checkouts were given trees are named with
+     * their new paths.
      * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/chatContributions/sessionWorkspaceConversion/sessionWorkspaceConversionService.ts#L1107-L1116
      */
     void startTurn(
       lead.chat,
       crypto.randomUUID(),
-      inTree
-        ? `Only this chat now uses the worktree at ${at}. Other chats and their folders are unchanged. The session workspace includes this worktree. Continue the user's original task here without requesting another worktree.`
-        : `Only this chat now uses the workspace at ${at}. Other chats and their folders are unchanged. Continue the user's original task here. Do not change this workspace again unless the user explicitly asks.`,
+      folderMove && !move.isolation
+        ? moved.length > 0
+          ? `The folders now have worktrees of their own: ${moved.join('; ')}. Other chats and their folders are unchanged. The session workspace includes their worktrees. Continue the user's original task there, and make every change to those folders in their worktrees.`
+          : 'No folder could be given a worktree of its own, so they stay where they were. Continue the user\'s original task here.'
+        : inTree
+          ? moved.length > 0
+            ? `Only this chat now uses the worktree at ${at}; the other folders now have worktrees of their own: ${moved.join('; ')}. Other chats and their folders are unchanged. The session workspace includes these worktrees. Continue the user's original task here without requesting another worktree.`
+            : `Only this chat now uses the worktree at ${at}. Other chats and their folders are unchanged. The session workspace includes this worktree. Continue the user's original task here without requesting another worktree.`
+          : `Only this chat now uses the workspace at ${at}. Other chats and their folders are unchanged. Continue the user's original task here. Do not change this workspace again unless the user explicitly asks.`,
       undefined,
       {
         origin: { kind: 'systemNotification' },
@@ -1871,7 +2098,31 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // be given, and a folder that does not exist yet is vouched for by the
     // repository it is cut from.
     await before?.(repository, path);
-    await port.create({
+    /*
+     * A remote base is fetched before the tree is cut from it, so the tree
+     * starts from what the remote holds now rather than from the last fetch.
+     * A local branch and `HEAD` are cut as they stand. A fetch that fails is
+     * said once and the cut goes on from the ref as it is: a session whose
+     * remote cannot be reached still has a tree to work in.
+     */
+    if (port.fetchBranch !== undefined) {
+      await port.fetchBranch(repository, base).catch((error: unknown) => {
+        log.warn(`could not fetch ${base} before cutting ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
+    /*
+     * The full ref the base names, recorded beside the short name so a later
+     * read can compare against it exactly. A session that named no base gets
+     * the default branch's remote branch, else the default branch. The short
+     * name above stays as the client sent it: `fetchBranch` read it, and
+     * `config.branch` is what a restart resolves the picker from.
+     */
+    const baseRef = port.baseRefOf === undefined
+      ? undefined
+      : typeof config.branch === 'string'
+        ? await port.baseRefOf(repository, config.branch)
+        : await port.baseRefOf(repository, await port.defaultBranch?.(repository) ?? 'HEAD');
+    const made = await port.create({
       repository,
       base,
       ...(branch !== undefined ? { branch } : {}),
@@ -1884,13 +2135,29 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // changes the name, and guessing it wrong at removal time either deletes
     // nothing or names somebody else's. The commit it was cut from is
     // remembered for the same reason: the tree moves on, and what it started
-    // from is only knowable while it is still that.
+    // from is only knowable while it is still that. A tree checked out with
+    // the LFS filters off carries the flag, so the host can say its LFS files
+    // are pointer files.
     const commit = await port.commitOf?.(path);
     return {
       repository, path, base,
       ...(branch !== undefined ? { branch } : {}),
       ...(commit !== undefined ? { commit } : {}),
+      ...(baseRef !== undefined ? { baseRef } : {}),
+      ...(made?.gitLfsPointerFiles === true ? { gitLfsPointerFiles: true } : {}),
     };
+  };
+
+  /**
+   * The base ref a folder session records, which is what its Branch Changes
+   * compares against: the default branch's remote branch, else the default
+   * branch. The same fallback a worktree session gets when it names no base.
+   */
+  const recordFolderBase = async (uri: string, port: Worktrees, where: string): Promise<void> => {
+    const repository = await port.repository(where);
+    if (repository === undefined || port.baseRefOf === undefined) return;
+    const baseRef = await port.baseRefOf(repository, await port.defaultBranch?.(repository) ?? 'HEAD');
+    if (baseRef !== undefined) kept.setBaseRef?.(idOf(uri), undefined, baseRef);
   };
 
   /**
@@ -1908,8 +2175,22 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     before?: BeforeWorktree,
   ): Promise<string | undefined> => {
     const port = options.worktrees;
-    if (!port || config.isolation !== 'worktree' || where === undefined) return where;
+    if (!port || config.isolation !== 'worktree' || where === undefined) {
+      // A folder session records its base once, so a base a person set later
+      // is kept across a restart.
+      if (port !== undefined && where !== undefined && config.isolation !== 'worktree'
+        && kept.baseRef?.(idOf(uri)) === undefined) {
+        await recordFolderBase(uri, port, where).catch(() => undefined);
+      }
+      return where;
+    }
     const made = await cutTree(port, idOf(uri), config, where, before);
+    if (made.gitLfsPointerFiles === true) {
+      // Said in the chat that started it, and told to the agent on its next
+      // turn, once each.
+      lfsNotices.add(uri);
+      ctx.noteGitLfsPointerFiles(uri);
+    }
     worktrees.set(uri, made);
     kept.setWorktree?.(idOf(uri), made);
     log(`made ${made.path} on ${made.branch ?? made.base} for ${uri}`);
@@ -1961,6 +2242,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
   // What archive does with a dirty tree, from the host's own option: set here
   // because `requestSessionWorktreeRemoval` is where it is read.
   ctx.archiveDirtyWorktree = options.archiveDirtyWorktree ?? 'keep';
+  // And which base Branch Changes diffs against when nobody set one, read as
+  // each changeset is composed.
+  ctx.branchChangesBase = options.branchChangesBase ?? 'ref';
 
   /** One step on a session's chain, run once the step before it has settled. */
   const runExclusive = <T,>(uri: string, step: () => Promise<T>): Promise<T> => {
@@ -2293,6 +2577,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     queuedAdmission?: { allow(): Promise<boolean>; failed(errorType: string, why: string): void },
   ): Promise<void> | undefined => {
     const since = Date.now();
+    /*
+     * The tree a relaunch just made is behind this turn, so the notice it owes
+     * is said now, once, on the turn that started it. The turn is already
+     * active, so the part joins its response parts before the send.
+     */
+    if (lfsNotices.delete(session.uri)) {
+      dispatch(session.chatUri, { type: 'chat/responsePart', turnId, part: gitLfsNotice() });
+    }
     const ended = (errorType: string, error: unknown): void => {
       // A turn its backend was never sent ends here, and what was held against it with it.
       forgetSender(turnId);
@@ -2372,42 +2664,48 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       if (held !== undefined && String(held.id ?? '') === turnId) {
         byChat.get(session.chatUri)?.say({ type: 'chat/turnStarted', turnId, startedAt: held.startedAt, message: held.message });
       }
-      let sending: void | Promise<void>;
-      try { sending = session.sendMessage(turnId, text, from === undefined ? undefined : sent, attachments, ctx.turnInstructions(session.uri)); }
-      catch (error) {
-        ended('sendFailed', error);
-        return undefined;
-      }
-      if (!deferred) return sending instanceof Promise ? sending.catch((error: unknown) => { ended('sendFailed', error); }) : undefined;
-      if (!(sending instanceof Promise)) {
-        ctx.materialized(session.uri);
-        return undefined;
-      }
-      return sending.then(
-        // Brought up, whether or not its turn was stopped meanwhile.
-        () => { ctx.materialized(session.uri); },
-        (error: unknown) => {
-          /*
-           * A backend that ended the turn with its own error has said it
-           * already, and that error failed the creation; the rejection says
-           * nothing twice. A turn stopped before its backend could not start
-           * has said no error, and the rejection fails the creation itself.
-           */
-          const active = ctx.stateOf(session.chatUri)?.activeTurn as Bag | undefined;
-          if (active === undefined || String(active.id ?? '') !== turnId) {
-            forgetSender(turnId);
-            forgetKeys(turnId);
-            // With another turn running, that turn's send says whether the session is up.
-            if (active === undefined) {
-              ctx.failSessionCreationIfStillCreating(session.uri, {
-                errorType: 'sendFailed', message: error instanceof Error ? error.message : String(error),
-              });
-            }
-            return;
-          }
+      const hand = (options: TurnOptions): Promise<void> | undefined => {
+        // A turn stopped while its folders were read never reaches its backend.
+        if (stopped?.() === true) return undefined;
+        let sending: void | Promise<void>;
+        try { sending = session.sendMessage(turnId, text, from === undefined ? undefined : sent, attachments, options); }
+        catch (error) {
           ended('sendFailed', error);
-        },
-      );
+          return undefined;
+        }
+        if (!deferred) return sending instanceof Promise ? sending.catch((error: unknown) => { ended('sendFailed', error); }) : undefined;
+        if (!(sending instanceof Promise)) {
+          ctx.materialized(session.uri);
+          return undefined;
+        }
+        return sending.then(
+          // Brought up, whether or not its turn was stopped meanwhile.
+          () => { ctx.materialized(session.uri); },
+          (error: unknown) => {
+            /*
+             * A backend that ended the turn with its own error has said it
+             * already, and that error failed the creation; the rejection says
+             * nothing twice. A turn stopped before its backend could not start
+             * has said no error, and the rejection fails the creation itself.
+             */
+            const active = ctx.stateOf(session.chatUri)?.activeTurn as Bag | undefined;
+            if (active === undefined || String(active.id ?? '') !== turnId) {
+              forgetSender(turnId);
+              forgetKeys(turnId);
+              // With another turn running, that turn's send says whether the session is up.
+              if (active === undefined) {
+                ctx.failSessionCreationIfStillCreating(session.uri, {
+                  errorType: 'sendFailed', message: error instanceof Error ? error.message : String(error),
+                });
+              }
+              return;
+            }
+            ended('sendFailed', error);
+          },
+        );
+      };
+      const options = ctx.turnInstructions(session.uri, session.chatUri);
+      return options instanceof Promise ? options.then(hand) : hand(options);
     };
     let modelChanged: void | Promise<void>;
     try { modelChanged = applicable === undefined ? undefined : session.changeModel(applicable); }
@@ -2521,6 +2819,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * to the host that runs the session, which runs a command as much as a
    * question and says the start itself: nothing is said or sent here.
    *
+   * `queuedPrincipal` is the person kept with a message the queue drain took
+   * up. Its standing is read when the turn begins and again before the
+   * backend is handed the message, so a person removed while their message
+   * waited starts nothing.
+   *
    * A promise only for a turn that had to be asked about, or one in a machine:
    * everything else is answered here and now, which is what keeps the actions of
    * a turn in the order they were already written in.
@@ -2551,6 +2854,12 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * stop, rather than only saying so.
      */
     if (ctx.refusing !== undefined) return ctx.refusing;
+    /*
+     * Whose standing this turn depends on: the person kept with a queued
+     * message, or the one on the connection that asked. Root stands for the
+     * host itself and a plugin has no standing, so a principal that answers
+     * no such question is nobody this check can refuse.
+     */
     const admittedAs = queuedPrincipal ?? (sender?.root === true ? undefined : sender?.principal);
     const removed = (): boolean => admittedAs?.standing?.() === false;
     if (removed()) return REMOVED_TURN;
@@ -2636,6 +2945,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const run = (): string | undefined => {
       // A turn stopped while it was prepared is never handed to the backend.
       if (stopped?.() === true) return undefined;
+      // Nor is one whose person was removed while it was prepared.
       if (removed()) return REMOVED_TURN;
       /*
        * A turn asked for while one runs is begun all the same, with no refusal
@@ -3146,6 +3456,16 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     }
     // Its row goes out whole once it is added, and moves from then on.
     markSessionProvisional(uri);
+    /*
+     * A folder session records its base once, as a worktree session's tree
+     * records its own: the default branch's remote ref, else the default
+     * branch. Written before the backend starts, and only where none is set,
+     * so a base a person picked later is kept across a restart.
+     */
+    if (where !== undefined && config.isolation !== 'worktree' && options.worktrees !== undefined
+      && kept.baseRef?.(idOf(uri)) === undefined) {
+      await recordFolderBase(uri, options.worktrees, where).catch(() => undefined);
+    }
     try {
       /*
        * The backend is handed everything but this host's own keys, and the

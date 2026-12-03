@@ -1,11 +1,10 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
-import { uriOf } from '@ahpd/sdk';
+import { bag, uriOf } from '@ahpd/sdk';
 import { createHost } from '../../sdk/src/host.js';
 import { fileResources } from '../../sdk/src/resources/resources.js';
 import { shellTerminals } from '../../sdk/src/machines/terminals.js';
@@ -21,6 +20,7 @@ import { checker } from '../../../tools/wire.mjs';
 import { undeclaredIn } from '../../sdk/test/support/wire.js';
 import { callsIn, openedFrom, replayed } from '../../sdk/test/support/replay.js';
 import type { Bag } from '@ahpd/sdk';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /** The space a command is typed after, which keeps it out of a POSIX shell's history; PowerShell, Windows' shell here, keeps none. */
 const HISTORY_SPACE = process.platform === 'win32' ? '' : ' ';
@@ -106,7 +106,7 @@ afterEach(async () => {
     // Awaited rather than sync: on Windows the folder is held until the host
     // has let go of what it opened there, which happens on the event loop a
     // sync retry blocks.
-    await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await clearFolderSoon(path);
   }
 });
 
@@ -849,7 +849,7 @@ it('says what the host decides a question by on its ready, and offers no options
   const ctx = {
     emit: (_channel: string, action: Bag) => { said.push(action); },
     provider: 'acp',
-    start: { chatUri: 'ahp-chat:/fields' },
+    start: { chatUri: 'ahp-chat:/fields', computerName: 'box' },
     cwd: tmpdir(),
     seeds: [],
     replay: [],
@@ -870,6 +870,8 @@ it('says what the host decides a question by on its ready, and offers no options
   const ask = (toolCall: Bag, options: Bag[] = once): Promise<unknown> =>
     handlers.requestPermission({ sessionId: 's', toolCall, options } as never);
   const shell = ask({ toolCallId: 'c-shell', title: 'Run', kind: 'execute', rawInput: { command: 'make test', cwd: '/work' } });
+  // A command whose server names no folder of its own.
+  const bare = ask({ toolCallId: 'c-bare', title: 'Run', kind: 'execute', rawInput: { command: 'ls' } });
   const read = ask({ toolCallId: 'c-read', title: 'Read', kind: 'read', locations: [{ path: '/work/a.txt' }] });
   const edit = ask({ toolCallId: 'c-edit', title: 'Edit', kind: 'edit', locations: [{ path: '/work/b.txt', line: 3 }] });
   const fetch = ask({ toolCallId: 'c-url', title: 'Fetch', kind: 'fetch', rawInput: { url: 'https://example.com/x' } });
@@ -881,9 +883,17 @@ it('says what the host decides a question by on its ready, and offers no options
   ]);
   const readyOf = (id: string): Bag | undefined => said.find((one) => one.type === 'chat/toolCallReady' && one.toolCallId === id);
   // A command's question waits on the window's rules before it is said.
-  await until(() => readyOf('c-shell') !== undefined);
+  await until(() => readyOf('c-shell') !== undefined && readyOf('c-bare') !== undefined);
 
   expect(readyOf('c-shell')).toMatchObject({ permissionKind: 'shell', shellCommand: 'make test', shellLanguage: 'bash' });
+  // Where the command runs, where the server says, and the machine it runs in.
+  expect(bag(readyOf('c-shell')?._meta)).toMatchObject({
+    'vscode.terminalWorkingDirectory': '/work',
+    'vscode.terminalEnvironment': 'box',
+  });
+  // A command with no folder of its own names none, and the machine is still said.
+  expect(bag(readyOf('c-bare')?._meta)).toMatchObject({ 'vscode.terminalEnvironment': 'box' });
+  expect(bag(readyOf('c-bare')?._meta)).not.toHaveProperty('vscode.terminalWorkingDirectory');
   expect(readyOf('c-read')).toMatchObject({ permissionKind: 'read', permissionPath: '/work/a.txt' });
   expect(readyOf('c-edit')).toMatchObject({ permissionKind: 'write', permissionPath: '/work/b.txt' });
   expect(readyOf('c-url')).toMatchObject({ permissionKind: 'url', permissionUrl: 'https://example.com/x' });
@@ -904,8 +914,8 @@ it('says what the host decides a question by on its ready, and offers no options
   expect(await shell).toEqual({ optionId: 'yes' });
   expect(await read).toEqual({ optionId: 'no' });
   expect(await plan).toEqual({ optionId: 'auto' });
-  for (const id of ['c-edit', 'c-url', 'c-mcp']) handlers.confirm(id, false);
-  await Promise.all([edit, fetch, mcp]);
+  for (const id of ['c-edit', 'c-url', 'c-mcp', 'c-bare']) handlers.confirm(id, false);
+  await Promise.all([edit, fetch, mcp, bare]);
 });
 
 /** One question the server asked, out of the chat's own actions. */

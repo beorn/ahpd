@@ -295,29 +295,21 @@ it('deletes a session in the machine it ran in, rather than on this host', async
 
 it('refuses a machine that is not there rather than running on the host', async () => {
   const computers: ComputerPort = { how: async () => undefined };
-  const { client, peer: p, chatUri } = await talking({
-    command: process.execPath, args: [FIXTURE], computers, computer: 'computer://nope',
-  });
-  begin(client, chatUri);
-  await until(() => settled(p, chatUri));
-
-  const failure = actions(p, chatUri).find((one) => one.action.type === 'chat/error');
-  const part = failure?.action.part as { error?: { message?: string } } | undefined;
-  expect(part?.error?.message).toContain('There is no computer called nope');
-  expect(types(p, chatUri)).not.toContain('chat/turnComplete');
+  const room = await probe({ command: process.execPath, args: [FIXTURE], computers });
+  const refused = await refusalOf(room.client.handle({
+    method: 'createSession',
+    params: { channel: room.uri, provider: 'acp', config: { computer: 'computer://nope' } },
+  }));
+  expect(refused.message).toContain('There is no computer called nope');
 });
 
 it('refuses a named machine on a host with no computer plugin', async () => {
-  const { client, peer: p, chatUri } = await talking({
-    command: process.execPath, args: [FIXTURE], computer: 'computer://box',
-  });
-  begin(client, chatUri);
-  await until(() => settled(p, chatUri));
-
-  const failure = actions(p, chatUri).find((one) => one.action.type === 'chat/error');
-  const part = failure?.action.part as { error?: { message?: string } } | undefined;
-  expect(part?.error?.message).toContain('no computer plugin');
-  expect(types(p, chatUri)).not.toContain('chat/turnComplete');
+  const room = await probe({ command: process.execPath, args: [FIXTURE] });
+  const refused = await refusalOf(room.client.handle({
+    method: 'createSession',
+    params: { channel: room.uri, provider: 'acp', config: { computer: 'computer://box' } },
+  }));
+  expect(refused.message).toContain('no computer plugin');
 });
 
 it('spawns its own command when the session names no machine', async () => {

@@ -89,6 +89,13 @@ export interface Running {
    */
   skipped?: string[];
   /**
+   * What the announcement said of a host with no users file, which admits
+   * every connection that passes its door with the whole of root's reach.
+   * Absent when a users file declares who may connect, and from a record an
+   * older daemon wrote.
+   */
+  noAccessPolicy?: string;
+  /**
    * Where a stop and a restart reach this daemon, on a platform whose signals
    * do not. Absent on Linux and macOS, where the terminal still sends signals,
    * and from a record an older daemon wrote.
@@ -383,6 +390,15 @@ export function readyUrl(origin: string, token?: string): string {
  * `serviceName` is the name its configuration gives that service, kept only
  * beside a `service`.
  */
+/**
+ * The words that start the line a host with no users file announces.
+ *
+ * beorn's, from `0e696139c`. They start with a word no other line of the
+ * announcement starts with, and hold no `ws://` and no `sessions in`, which
+ * the record reads out of the whole announcement.
+ */
+export const NO_ACCESS_POLICY = 'no access policy declared';
+
 export function recordOf(
   announced: string,
   pid: number,
@@ -397,6 +413,7 @@ export function recordOf(
   const api = apiOf(announced);
   const skipped = skippedOf(announced);
   const startFolder = /^start folder (.+)$/m.exec(announced)?.[1]?.trim();
+  const noAccessPolicy = new RegExp(`^${NO_ACCESS_POLICY}: (.+)$`, 'm').exec(announced)?.[1]?.trim();
   return {
     schemaVersion: RECORD_SCHEMA_VERSION,
     pid,
@@ -410,6 +427,7 @@ export function recordOf(
     ...(automations !== undefined ? { automations } : {}),
     ...(argv !== undefined ? { argv } : {}),
     ...(skipped.length > 0 ? { skipped } : {}),
+    ...(noAccessPolicy === undefined ? {} : { noAccessPolicy }),
     ...(control === undefined ? {} : { control }),
     ...(service === undefined ? {} : { service }),
     ...(service === undefined || serviceName === undefined ? {} : { serviceName }),

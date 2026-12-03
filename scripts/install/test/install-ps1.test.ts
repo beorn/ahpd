@@ -11,7 +11,7 @@
  * The cases skip unless a PowerShell 7 is here and this is Windows: the script
  * writes the user PATH, and .NET has no user target outside Windows.
  */
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -192,21 +192,37 @@ interface Result {
   stderr: string;
 }
 
-function run(box: Box, extra: Record<string, string> = {}): Result {
-  const result = spawnSync('pwsh', ['-NoProfile', '-Command', '. $env:AHPD_SCRIPT; Invoke-AhpdInstall'], {
-    env: { ...inherited(), ...box.env, ...extra },
-    encoding: 'utf8',
+/*
+ * Runs `pwsh` as a child and answers what it exited with. A synchronous run
+ * holds the worker's event loop, and a file whose runs add up past a minute
+ * stops answering vitest while they do.
+ */
+async function pwsh(args: string[], env?: NodeJS.ProcessEnv): Promise<Result> {
+  const options = env === undefined ? { encoding: 'utf8' as const } : { encoding: 'utf8' as const, env };
+  return await new Promise((resolve) => {
+    execFile('pwsh', args, options, (error, stdout, stderr) => {
+      const code = error === null ? 0 : typeof error.code === 'number' ? error.code : null;
+      resolve({ code, stdout, stderr });
+    });
   });
-  return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
-function runFile(box: Box, args: string[], extra: Record<string, string> = {}): Result {
-  const result = spawnSync('pwsh', ['-NoProfile', '-File', script, ...args], {
-    // The gate would otherwise skip the run the case is asking for.
-    env: { ...inherited(), ...box.env, AHPD_INSTALL_NO_RUN: '0', ...extra },
-    encoding: 'utf8',
+async function run(box: Box, extra: Record<string, string> = {}): Promise<Result> {
+  return await pwsh(['-NoProfile', '-Command', '. $env:AHPD_SCRIPT; Invoke-AhpdInstall'], {
+    ...inherited(),
+    ...box.env,
+    ...extra,
   });
-  return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+}
+
+async function runFile(box: Box, args: string[], extra: Record<string, string> = {}): Promise<Result> {
+  return await pwsh(['-NoProfile', '-File', script, ...args], {
+    // The gate would otherwise skip the run the case is asking for.
+    ...inherited(),
+    ...box.env,
+    AHPD_INSTALL_NO_RUN: '0',
+    ...extra,
+  });
 }
 
 function calls(box: Box): string[] {
@@ -218,13 +234,9 @@ function calls(box: Box): string[] {
     .filter((line) => line !== '');
 }
 
-function userPath(): string {
-  const result = spawnSync(
-    'pwsh',
-    ['-NoProfile', '-Command', "[Environment]::GetEnvironmentVariable('Path', 'User')"],
-    { encoding: 'utf8' },
-  );
-  return (result.stdout ?? '').trim();
+async function userPath(): Promise<string> {
+  const result = await pwsh(['-NoProfile', '-Command', "[Environment]::GetEnvironmentVariable('Path', 'User')"]);
+  return result.stdout.trim();
 }
 
 function countEntry(value: string, folder: string): number {
@@ -238,14 +250,11 @@ function countEntry(value: string, folder: string): number {
 // The script is for Windows, but its syntax is the same everywhere, so a
 // machine with a PowerShell parses it even when the cases below cannot run.
 describe.skipIf(!pwshHere)('install.ps1 syntax', () => {
-  it('parses', () => {
+  it('parses', async () => {
     const command =
       '$tokens = $null; $errors = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($env:AHPD_SCRIPT, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }';
-    const result = spawnSync('pwsh', ['-NoProfile', '-Command', command], {
-      env: { ...process.env, AHPD_SCRIPT: script },
-      encoding: 'utf8',
-    });
-    expect(result.status).toBe(0);
+    const result = await pwsh(['-NoProfile', '-Command', command], { ...process.env, AHPD_SCRIPT: script });
+    expect(result.code).toBe(0);
   });
 });
 
@@ -255,27 +264,26 @@ describe.skipIf(!canRun)('install.ps1', () => {
   // temporary folder behind on a machine that runs this suite by hand.
   let originalUserPath = '';
 
-  beforeAll(() => {
-    originalUserPath = userPath();
+  beforeAll(async () => {
+    originalUserPath = await userPath();
   });
 
-  afterAll(() => {
-    spawnSync(
-      'pwsh',
+  afterAll(async () => {
+    await pwsh(
       [
         '-NoProfile',
         '-Command',
         "[Environment]::SetEnvironmentVariable('Path', $env:AHPD_ORIGINAL_USER_PATH, 'User')",
       ],
-      { env: { ...process.env, AHPD_ORIGINAL_USER_PATH: originalUserPath }, encoding: 'utf8' },
+      { ...process.env, AHPD_ORIGINAL_USER_PATH: originalUserPath },
     );
   });
 
-  it('prints one runtime line each for Node, Bun and Deno, in that order', () => {
+  it('prints one runtime line each for Node, Bun and Deno, in that order', async () => {
     const box = makeBox();
     writeDeno(box);
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1' });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1' });
 
     expect(result.code).toBe(0);
     const lines = result.stdout.split(/\r?\n/);
@@ -287,28 +295,28 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(deno).toBeGreaterThan(bun);
   });
 
-  it('says a runtime it did not find is not found', () => {
+  it('says a runtime it did not find is not found', async () => {
     const box = makeBox();
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1' });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1' });
 
     expect(result.stdout).toContain('Deno not found');
   });
 
-  it('says Node below 22.18 is too old, and names the floor', () => {
+  it('says Node below 22.18 is too old, and names the floor', async () => {
     const box = makeBox({ node: '22.17.0' });
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1' });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1' });
 
     expect(result.code).not.toBe(0);
     expect(result.stdout).toContain('Node v22.17.0 (ahpd does not run on it; it needs Node 22.18 or newer)');
   });
 
-  it('prints the runtime lines under -DryRun', () => {
+  it('prints the runtime lines under -DryRun', async () => {
     const box = makeBox();
     writeDeno(box);
 
-    const result = run(box, { AHPD_DRY_RUN: '1', AHPD_NO_ONBOARD: '1' });
+    const result = await run(box, { AHPD_DRY_RUN: '1', AHPD_NO_ONBOARD: '1' });
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('Node v22.18.0 (runs ahpd)');
@@ -316,24 +324,24 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(result.stdout).toContain('Deno 2.0.0 (runs ahpd; each plugin it loads needs an npm: spec)');
   });
 
-  it('installs the package and adds the npm folder to the user PATH once', () => {
+  it('installs the package and adds the npm folder to the user PATH once', async () => {
     const box = makeBox();
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1' });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1' });
 
     expect(result.code).toBe(0);
     expect(calls(box)).toContain(
       `npm install -g --prefix ${box.folder} --no-fund --no-audit --allow-scripts=node-pty @ahpd/server`,
     );
-    expect(countEntry(userPath(), box.folder)).toBe(1);
+    expect(countEntry(await userPath(), box.folder)).toBe(1);
   });
 
-  it('updates the ahpd it finds, in the folder that holds it', () => {
+  it('updates the ahpd it finds, in the folder that holds it', async () => {
     const box = makeBox();
-    run(box, { AHPD_NO_ONBOARD: '1' });
+    await run(box, { AHPD_NO_ONBOARD: '1' });
     installAhpd(box, '0.12.0');
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1', PATH: withFolder(box) });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1', PATH: withFolder(box) });
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain(`ahpd 0.12.0 is installed at ${box.folder}.`);
@@ -342,14 +350,14 @@ describe.skipIf(!canRun)('install.ps1', () => {
     );
     expect(calls(box)).toContain('ahpd plugin update all');
     expect(result.stdout).toContain('ahpd restart');
-    expect(countEntry(userPath(), box.folder)).toBe(1);
+    expect(countEntry(await userPath(), box.folder)).toBe(1);
   });
 
-  it('stops when the ahpd it finds is already the target version', () => {
+  it('stops when the ahpd it finds is already the target version', async () => {
     const box = makeBox();
     installAhpd(box, '0.13.0');
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1', PATH: withFolder(box) });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1', PATH: withFolder(box) });
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain(
@@ -358,10 +366,10 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(calls(box).some((line) => line.startsWith('npm install '))).toBe(false);
   });
 
-  it('stops and names the folder when the ahpd is not in an npm prefix', () => {
+  it('stops and names the folder when the ahpd is not in an npm prefix', async () => {
     const box = makeBox({ ahpd: true });
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1' });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1' });
 
     expect(result.code).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain(`${box.bin}\\ahpd.cmd`);
@@ -369,11 +377,11 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(calls(box).some((line) => line.startsWith('npm install '))).toBe(false);
   });
 
-  it('stops without a terminal when the answer is not -Yes', () => {
+  it('stops without a terminal when the answer is not -Yes', async () => {
     const box = makeBox();
     installAhpd(box, '0.12.0');
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1', PATH: withFolder(box) });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1', PATH: withFolder(box) });
 
     expect(result.code).not.toBe(0);
     expect(result.stdout).toContain(`ahpd 0.12.0 is installed at ${box.folder}.`);
@@ -382,11 +390,11 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(calls(box).some((line) => line.startsWith('npm install '))).toBe(false);
   });
 
-  it('fails when npm fails, even though an ahpd is installed', () => {
+  it('fails when npm fails, even though an ahpd is installed', async () => {
     const box = makeBox();
     installAhpd(box, '0.12.0');
 
-    const result = run(box, {
+    const result = await run(box, {
       AHPD_NO_ONBOARD: '1',
       AHPD_YES: '1',
       PATH: withFolder(box),
@@ -398,11 +406,11 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(`${result.stdout}${result.stderr}`).not.toContain('carrying on');
   });
 
-  it('fails when the ahpd on the PATH still prints the old version', () => {
+  it('fails when the ahpd on the PATH still prints the old version', async () => {
     const box = makeBox();
     const shim = installAhpd(box, '0.12.0');
 
-    const result = run(box, {
+    const result = await run(box, {
       AHPD_NO_ONBOARD: '1',
       AHPD_YES: '1',
       PATH: withFolder(box),
@@ -416,11 +424,11 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(`${result.stdout}${result.stderr}`).toContain('0.13.0');
   });
 
-  it('prints the question and the folder under -DryRun', () => {
+  it('prints the question and the folder under -DryRun', async () => {
     const box = makeBox();
     installAhpd(box, '0.12.0');
 
-    const result = run(box, {
+    const result = await run(box, {
       AHPD_NO_ONBOARD: '1',
       AHPD_DRY_RUN: '1',
       PATH: withFolder(box),
@@ -432,39 +440,39 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(result.stdout).toContain(`would run: npm install -g --prefix ${box.folder}`);
   });
 
-  it('throws on an unknown runtime instead of exiting the session', () => {
+  it('throws on an unknown runtime instead of exiting the session', async () => {
     const box = makeBox();
 
-    const result = run(box, { AHPD_RUNTIME: 'deno' });
+    const result = await run(box, { AHPD_RUNTIME: 'deno' });
 
     expect(result.code).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('Unknown runtime: deno');
   });
 
-  it('throws on an unknown -Runtime flag too', () => {
+  it('throws on an unknown -Runtime flag too', async () => {
     const box = makeBox();
 
-    const result = runFile(box, ['-Runtime', 'deno']);
+    const result = await runFile(box, ['-Runtime', 'deno']);
 
     expect(result.code).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('Unknown runtime: deno');
   });
 
-  it('skips ahpd configure when AHPD_NO_ONBOARD is set', () => {
+  it('skips ahpd configure when AHPD_NO_ONBOARD is set', async () => {
     const box = makeBox();
     installAhpd(box, '0.12.0');
 
-    const result = run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1', PATH: withFolder(box) });
+    const result = await run(box, { AHPD_NO_ONBOARD: '1', AHPD_YES: '1', PATH: withFolder(box) });
 
     expect(result.code).toBe(0);
     expect(calls(box)).not.toContain('ahpd configure');
   });
 
-  it('takes -Yes as the answer to the question', () => {
+  it('takes -Yes as the answer to the question', async () => {
     const box = makeBox();
     installAhpd(box, '0.12.0');
 
-    const result = runFile(box, ['-Yes'], { AHPD_NO_ONBOARD: '1', PATH: withFolder(box) });
+    const result = await runFile(box, ['-Yes'], { AHPD_NO_ONBOARD: '1', PATH: withFolder(box) });
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain(`ahpd 0.12.0 is installed at ${box.folder}.`);
@@ -473,47 +481,47 @@ describe.skipIf(!canRun)('install.ps1', () => {
     );
   });
 
-  it('changes nothing under -DryRun', () => {
+  it('changes nothing under -DryRun', async () => {
     const box = makeBox();
-    const before = countEntry(userPath(), box.folder);
+    const before = countEntry(await userPath(), box.folder);
 
-    const result = run(box, { AHPD_DRY_RUN: '1', AHPD_NO_ONBOARD: '1' });
+    const result = await run(box, { AHPD_DRY_RUN: '1', AHPD_NO_ONBOARD: '1' });
 
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('would run: npm install');
     expect(calls(box).some((line) => line.startsWith('npm install '))).toBe(false);
-    expect(countEntry(userPath(), box.folder)).toBe(before);
+    expect(countEntry(await userPath(), box.folder)).toBe(before);
   });
 
-  it('installs with bun under -Runtime bun', () => {
+  it('installs with bun under -Runtime bun', async () => {
     const box = makeBox();
     const bunHome = join(box.root, 'bun');
     mkdirSync(join(bunHome, 'bin'), { recursive: true });
 
-    const result = run(box, { AHPD_RUNTIME: 'bun', AHPD_NO_ONBOARD: '1', BUN_INSTALL: bunHome });
+    const result = await run(box, { AHPD_RUNTIME: 'bun', AHPD_NO_ONBOARD: '1', BUN_INSTALL: bunHome });
 
     expect(result.code).toBe(0);
     expect(calls(box)).toContain('bun add -g @ahpd/server');
-    expect(countEntry(userPath(), join(bunHome, 'bin'))).toBe(1);
+    expect(countEntry(await userPath(), join(bunHome, 'bin'))).toBe(1);
   });
 
-  it('removes the package and the PATH entry under -Uninstall', () => {
+  it('removes the package and the PATH entry under -Uninstall', async () => {
     const box = makeBox();
-    run(box, { AHPD_NO_ONBOARD: '1' });
-    expect(countEntry(userPath(), box.folder)).toBe(1);
+    await run(box, { AHPD_NO_ONBOARD: '1' });
+    expect(countEntry(await userPath(), box.folder)).toBe(1);
     writeAhpd(box);
 
-    const result = run(box, { AHPD_UNINSTALL: '1' });
+    const result = await run(box, { AHPD_UNINSTALL: '1' });
 
     expect(result.code).toBe(0);
     expect(calls(box)).toContain('npm uninstall -g @ahpd/server');
-    expect(countEntry(userPath(), box.folder)).toBe(0);
+    expect(countEntry(await userPath(), box.folder)).toBe(0);
   });
 
-  it('stops the daemon before removing the package', () => {
+  it('stops the daemon before removing the package', async () => {
     const box = makeBox({ ahpd: true });
 
-    const result = run(box, { AHPD_UNINSTALL: '1', STUB_AHPD_RUNNING: '1' });
+    const result = await run(box, { AHPD_UNINSTALL: '1', STUB_AHPD_RUNNING: '1' });
 
     expect(result.code).toBe(0);
     const lines = calls(box);
@@ -523,12 +531,12 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(removed).toBeGreaterThan(stopped);
   });
 
-  it('keeps the configuration without -Purge and removes it with -Purge', () => {
+  it('keeps the configuration without -Purge and removes it with -Purge', async () => {
     const kept = makeBox({ ahpd: true });
     const keptDir = join(kept.root, 'config', 'ahpd');
     mkdirSync(keptDir, { recursive: true });
     writeFileSync(join(keptDir, 'config.json'), '{}');
-    const keptRun = run(kept, { AHPD_UNINSTALL: '1' });
+    const keptRun = await run(kept, { AHPD_UNINSTALL: '1' });
     expect(keptRun.code).toBe(0);
     expect(existsSync(join(keptDir, 'config.json'))).toBe(true);
 
@@ -536,29 +544,29 @@ describe.skipIf(!canRun)('install.ps1', () => {
     const purgedDir = join(purged.root, 'config', 'ahpd');
     mkdirSync(purgedDir, { recursive: true });
     writeFileSync(join(purgedDir, 'config.json'), '{}');
-    const purgedRun = run(purged, { AHPD_UNINSTALL: '1', AHPD_PURGE: '1' });
+    const purgedRun = await run(purged, { AHPD_UNINSTALL: '1', AHPD_PURGE: '1' });
     expect(purgedRun.code).toBe(0);
     expect(existsSync(purgedDir)).toBe(false);
   });
 
-  it('throws for -Purge without -Uninstall', () => {
+  it('throws for -Purge without -Uninstall', async () => {
     const box = makeBox();
 
-    const result = run(box, { AHPD_PURGE: '1' });
+    const result = await run(box, { AHPD_PURGE: '1' });
 
     expect(result.code).not.toBe(0);
     expect(`${result.stdout}${result.stderr}`).toContain('Purge needs Uninstall');
   });
 
-  it('removes nothing under -DryRun', () => {
+  it('removes nothing under -DryRun', async () => {
     const box = makeBox({ ahpd: true });
-    run(box, { AHPD_NO_ONBOARD: '1' });
+    await run(box, { AHPD_NO_ONBOARD: '1' });
     const dir = join(box.root, 'config', 'ahpd');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'config.json'), '{}');
-    const before = countEntry(userPath(), box.folder);
+    const before = countEntry(await userPath(), box.folder);
 
-    const result = run(box, {
+    const result = await run(box, {
       AHPD_UNINSTALL: '1',
       AHPD_PURGE: '1',
       AHPD_DRY_RUN: '1',
@@ -568,7 +576,7 @@ describe.skipIf(!canRun)('install.ps1', () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain('would run: npm uninstall');
     expect(calls(box)).not.toContain('npm uninstall -g @ahpd/server');
-    expect(countEntry(userPath(), box.folder)).toBe(before);
+    expect(countEntry(await userPath(), box.folder)).toBe(before);
     expect(existsSync(join(dir, 'config.json'))).toBe(true);
   });
 });

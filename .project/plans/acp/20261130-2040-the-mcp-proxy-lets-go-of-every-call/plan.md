@@ -1,7 +1,7 @@
 ---
 title: The MCP proxy lets go of every call
 domain: acp
-status: planned
+status: active
 priority: medium
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -44,9 +44,9 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-proxied-call-ends-on-any-end](task-01-a-proxied-call-ends-on-any-end.md) | implemented | - |
-| [02 - a-lapsed-sign-in-leaves-the-call](task-02-a-lapsed-sign-in-leaves-the-call.md) | implemented | - |
-| [03 - a-server-keeps-the-hosts-identity](task-03-a-server-keeps-the-hosts-identity.md) | implemented | - |
+| [01 - a-proxied-call-ends-on-any-end](task-01-a-proxied-call-ends-on-any-end.md) | done | - |
+| [02 - a-lapsed-sign-in-leaves-the-call](task-02-a-lapsed-sign-in-leaves-the-call.md) | done | - |
+| [03 - a-server-keeps-the-hosts-identity](task-03-a-server-keeps-the-hosts-identity.md) | done | - |
 
 ## Risks and tradeoffs
 

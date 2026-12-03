@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
-import { INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, RpcError, optionalStringParam, stringParam } from '../rpc.js';
+import { INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, RpcError, optionalStringParam, stringParam } from '../rpc.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { isWorktreeUnderRepository, worktreeFor, worktreesOf } from '../repo/worktrees.js';
 import { DiskUsageCancelled, identityOf, measureDiskUsage } from '../repo/diskusage.js';
@@ -15,10 +15,11 @@ import { ROOT, spaceOf } from './channels.js';
 import { need, reason } from './common.js';
 import { ARCHIVE_COMMIT_MESSAGE, symlinkFolders } from './lifecycle.js';
 import {
-  isChatScratchFolder, newChatScratchFolder, readChatWorkspaceValue, removeChatScratchFolder,
+  isChatScratchFolder, newChatScratchFolder, readChatWorkspaceValue, removeScratchFolder,
   requireChatForWorkspace, requireNonScratchChatFolder, requireWorkspaceAuthority,
 } from './chatworkspace.js';
 import { createSessionMover } from './sessionmethods.js';
+import { mustReach } from './reach.js';
 import { stageImportChunk } from './sessionimport.js';
 import { requireTrust } from './trust.js';
 import {
@@ -27,7 +28,7 @@ import {
 } from './timing.js';
 import type { LogFile } from '../sessions/debuglogs.js';
 import type { Bag } from '../types/common.js';
-import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerConnect, type ContainerConnectResult, type ContainerEnvironmentConnect, type ContainerSink, type ContainerUserState } from '../types/containers.js';
+import { DEV_CONTAINER_ENVIRONMENT_IMAGES, isDevContainerEnvironmentId, type ContainerConnect, type ContainerConnectResult, type ContainerConnectStage, type ContainerEnvironmentConnect, type ContainerSink, type ContainerUserState } from '../types/containers.js';
 import type { Owner } from '../types/usage.js';
 import type { ConnectionContext, DetachedWorktree, HostContext } from './context.js';
 
@@ -163,6 +164,7 @@ export interface VscodeMethods {
   'vscode/moveSession': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/importSession': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/setChatWorkspace': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/detachSessionsFromWorkspace': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/deleteAutomation': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/acknowledgeAutomationDeletion': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/stageCreateSessionImportChunk': (params: Record<string, unknown>) => Promise<unknown>;
@@ -181,6 +183,8 @@ export interface VscodeMethods {
   'vscode/reportAgentHostFirstResponse': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/reportChatUserInteraction': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/isDockerAvailable': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/devContainers/listFolderContainers': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/devContainers/getEngines': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/connect': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/connectEnvironment': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/devContainers/removeEnvironment': (params: Record<string, unknown>) => Promise<unknown>;
@@ -269,6 +273,13 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     mine.set(requestId, scan);
     ctx.diskUsage.scans.set(connection, mine);
     try {
+      /*
+       * A folder a person asks the size of is one they reach, as every other
+       * path they name is: the scan reads every file under it. Asked once the
+       * scan is registered, so a cancel that arrives while the path is being
+       * resolved still stops it.
+       */
+      await mustReach(options, connection, log)(root);
       // Two asks of one worktree for a session wait one behind the other, so the second reads what the first kept.
       const run = (): Promise<number | undefined> => measureFor(root, scan.signal, session);
       let bytes: number | undefined;
@@ -456,6 +467,8 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     const resume = resumeOf(params);
     const persistUserState = optionOf(params, 'persistUserState');
     const sandboxEnabled = optionOf(params, 'sandboxEnabled');
+    const requireRunning = optionOf(params, 'requireRunning');
+    const engine = typeof params.engine === 'string' ? params.engine : undefined;
     if (!isAbsolute(folder) || folder.includes('\0') || name.trim() === '' || name.includes('\0')) {
       throw new RpcError(INVALID_PARAMS, 'workspaceFolder must be an absolute host path and name must be non-empty');
     }
@@ -466,6 +479,8 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       ...(resume === undefined ? {} : { resume }),
       ...(persistUserState === undefined ? {} : { persistUserState }),
       ...(sandboxEnabled === undefined ? {} : { sandboxEnabled }),
+      ...(requireRunning === undefined ? {} : { requireRunning }),
+      ...(engine === undefined ? {} : { engine }),
     };
   };
 
@@ -486,6 +501,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     const resume = resumeOf(params);
     const persistUserState = optionOf(params, 'persistUserState');
     const sandboxEnabled = optionOf(params, 'sandboxEnabled');
+    const engine = typeof params.engine === 'string' ? params.engine : undefined;
     if (
       !isDevContainerEnvironmentId(environmentId)
       || !DEV_CONTAINER_ENVIRONMENT_IMAGES.includes(image)
@@ -502,6 +518,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       ...(resume === undefined ? {} : { resume }),
       ...(persistUserState === undefined ? {} : { persistUserState }),
       ...(sandboxEnabled === undefined ? {} : { sandboxEnabled }),
+      ...(engine === undefined ? {} : { engine }),
     };
   };
 
@@ -732,6 +749,16 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       userState: (notice: ContainerUserState) => {
         connection.peer.notify('vscode/devContainers/userState', { connectionId: one.connectionId, ...notice });
       },
+      /*
+       * The stage a failed connect stopped at, unless the client ended the
+       * connection while it was starting: that client is not waiting for an
+       * answer, and its connection is no longer in the map the notice is
+       * about.
+       */
+      connectFailure: (stage: ContainerConnectStage) => {
+        if (!conn.containers.has(one.connectionId)) return;
+        connection.peer.notify('vscode/devContainers/connectFailure', { connectionId: one.connectionId, stage });
+      },
       sandboxSupport: (supported: boolean) => {
         connection.peer.notify('vscode/devContainers/sandboxSupport', { connectionId: one.connectionId, supported });
       },
@@ -859,6 +886,60 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     },
     'vscode/moveSession': async (params) => await moveSession(connection, conn.tokensFor, params),
     /*
+     * The workspaces a window removed: every loaded and stored session that
+     * recorded one of these files stops naming it, and keeps its folders. A
+     * loaded session is told with `session/metaChanged`; a stored one changes
+     * in the store alone, and the next listing has no workspace on its row.
+     *
+     * A connection a hub or an outer host carries is refused, because it
+     * changes every session of the host and not only those the relayed client
+     * can see. A session that fails keeps its record, so the call goes on and
+     * then rejects naming the ones it could not detach.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4412-L4417
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2629-L2660
+     */
+    'vscode/detachSessionsFromWorkspace': async (params) => {
+      const files = params.workspaceFiles;
+      if (!Array.isArray(files) || files.some((one) => typeof one !== 'string'))
+        throw new RpcError(INVALID_PARAMS, 'workspaceFiles must be an array of strings');
+      if (connection.relayed === true || connection.node !== undefined)
+        throw new RpcError(INVALID_REQUEST, 'Detaching sessions from a workspace is not available over a relayed connection.');
+      // The paths as this host's file system compares them, which is how a
+      // workspace file with another casing on a case-insensitive system matches.
+      const wanted = new Set((files as string[]).map((one) => atPath(localPath(one))));
+      /*
+       * The loaded sessions by the id the store keeps them under, so a session
+       * a listing named another way is still notified under the name its
+       * clients watch. Every other row the store holds is a stored session.
+       */
+      const loaded = new Map<string, string>();
+      for (const uri of sessions.keys()) loaded.set(idOf(uri), uri);
+      const detached: string[] = [];
+      const failed: string[] = [];
+      for (const id of new Set([...kept.sessions(), ...loaded.keys()])) {
+        const multiRoot = kept.multiRoot?.(id);
+        if (multiRoot === undefined || !wanted.has(atPath(localPath(multiRoot.workspaceFile)))) continue;
+        const uri = loaded.get(id) ?? ctx.nameOf(id);
+        try {
+          kept.setMultiRoot?.(id, undefined);
+          if (loaded.has(id)) ctx.sessionMetaChanged(uri);
+          detached.push(uri);
+        }
+        catch (error) {
+          // The record goes back, so a session that failed can be detached again.
+          try { kept.setMultiRoot?.(id, multiRoot); } catch { /* the store refused both writes, and the record is as it was */ }
+          log(`Failed to detach ${uri} from its workspace: ${reason(error)}`);
+          failed.push(uri);
+        }
+      }
+      if (failed.length > 0) {
+        // The others stay detached; a failed session keeps its workspace, so
+        // detaching again retries it.
+        throw new RpcError(INTERNAL_ERROR, `Failed to detach ${failed.length} of ${failed.length + detached.length} sessions from their workspace: ${failed.join(', ')}`);
+      }
+      return { sessions: detached };
+    },
+    /*
      * An external session made this host's own without a turn, as VS Code's
      * host imports one a window opens to continue: restored, its turns read
      * again where the host had already loaded it, its draft given the model
@@ -903,6 +984,9 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         kept.setOwner(id, who);
         if (connection.principal !== undefined) principals.set(who, connection.principal);
       }
+      // A conversation imported as this host's own is one a mark may have
+      // kept out of every listing, and the import makes it a session again.
+      kept.unmark?.(id);
       ctx.adoptExternalSession(name);
       return { session: name };
     },
@@ -927,7 +1011,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         owner: ctx.kept.owner(idOf(session)),
         principal: connection.principal,
         root: connection.root === true,
-      });
+      }, ctx.log);
       const state = ctx.stateOf(chat);
       const queued = Array.isArray(state?.queuedMessages) ? state.queuedMessages.length : 0;
       requireChatForWorkspace({
@@ -988,7 +1072,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
             ctx.dispatch(session, { type: 'session/workingDirectoryRemoved', directory: uriOf(folder) });
             released = true;
           }
-          if (isChatScratchFolder(folder)) await removeChatScratchFolder(folder);
+          if (isChatScratchFolder(folder)) await removeScratchFolder(folder);
         }
         if (released) {
           // The session's backend starts again in its folders at the next turn
@@ -1003,7 +1087,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         }
       }
       catch (error) {
-        if (made !== undefined) await removeChatScratchFolder(made);
+        if (made !== undefined) await removeScratchFolder(made);
         throw error;
       }
       finally { ctx.chatWorkspaceMoves.delete(chat); }
@@ -1469,7 +1553,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     /*
      * The dev container surface, name for name.
      *
-     * The reference client asks these four, and it reads the capability key
+     * The reference client asks these, and it reads the capability key
      * on `initialize` before it offers the flow at all, so the names and
      * the shapes are another program's on purpose. What crosses here is a
      * nested host's own frames: this host carries them and does not read
@@ -1478,6 +1562,46 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
      */
     'vscode/devContainers/isDockerAvailable': async () =>
       need(options.containers, 'vscode/devContainers/isDockerAvailable').docker(),
+    /*
+     * The folders a client offers as somewhere to reconnect to.
+     *
+     * A launcher that keeps no listing is refused as an absent one is, rather
+     * than answered an empty list: an empty answer would say the host looked
+     * and found nothing, which is a different fact from a host that cannot
+     * look at all.
+     */
+    'vscode/devContainers/listFolderContainers': async () => {
+      const port = need(options.containers, 'vscode/devContainers/listFolderContainers');
+      const list = port.listFolderContainers;
+      if (list === undefined) {
+        throw new RpcError(METHOD_NOT_FOUND, 'Method not found: vscode/devContainers/listFolderContainers');
+      }
+      return await list.call(port);
+    },
+    /*
+     * The engines a container can be made in, and the one a source has.
+     *
+     * The question is ungated and read-only, as `isDockerAvailable` is, and a
+     * launcher that runs no engine of its own is refused as an absent one is.
+     */
+    'vscode/devContainers/getEngines': async (params) => {
+      const port = need(options.containers, 'vscode/devContainers/getEngines');
+      const engines = port.engines;
+      if (engines === undefined) {
+        throw new RpcError(METHOD_NOT_FOUND, 'Method not found: vscode/devContainers/getEngines');
+      }
+      const workspaceFolder = typeof params.workspaceFolder === 'string'
+        ? normalizeDevContainerWorkspaceFolder(params.workspaceFolder, process.platform)
+        : undefined;
+      const environmentId = typeof params.environmentId === 'string' ? params.environmentId : '';
+      if (environmentId !== '' && !isDevContainerEnvironmentId(environmentId)) {
+        throw new RpcError(INVALID_PARAMS, 'environmentId must be a valid identifier');
+      }
+      return await engines.call(port, {
+        ...(workspaceFolder === undefined ? {} : { workspaceFolder }),
+        ...(environmentId === '' ? {} : { environmentId }),
+      });
+    },
     'vscode/devContainers/connect': async (params) => {
       const launcher = need(options.containers, 'vscode/devContainers/connect');
       const one = containerAsk(params);

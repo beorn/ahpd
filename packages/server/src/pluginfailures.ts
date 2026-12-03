@@ -19,7 +19,8 @@ import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 
 import { join } from 'node:path';
 import { reason } from '@ahpd/sdk';
 import type { Alert } from '@ahpd/sdk';
-import { redactSecretsInText } from './redaction.js';
+import { configDir } from './config.js';
+import { redactSecretsInText, redactToken } from './redaction.js';
 
 /** The file, beside `daemon.json` in the configuration directory. */
 export const PLUGIN_FAILURES_FILE = 'plugin-failures.json';
@@ -53,10 +54,10 @@ const BEARER_CREDENTIAL = /\b(Bearer\s+)\S+/gi;
  * so a keyed token, a bearer value and a URL that carries a secret are removed
  * wherever a line holds one. What a plugin's own schema marks `writeOnly` or
  * `secret` is taken out where the loader still has the schema (in `plugins.ts`,
- * `withoutMarkedSecrets`); this is the part every record and every reader can
+ * `loadProblemOf`); this is the part every record and every reader can
  * do without it, the record a build before this one wrote included.
  */
-export const redactFailurePatterns = (line: string): string => redactSecretsInText(line)
+export const redactFailurePatterns = (line: string): string => redactToken(redactSecretsInText(line))
   .replace(KEYED_CREDENTIAL, `$1${REDACTED}`)
   .replace(BEARER_CREDENTIAL, `$1${REDACTED}`);
 
@@ -69,22 +70,19 @@ export interface PluginFailures {
 }
 
 /** Where the record of one configuration directory lives. */
-export const pluginFailuresPath = (configDir: string): string => join(configDir, PLUGIN_FAILURES_FILE);
+export const pluginFailuresPath = (directory = configDir()): string => join(directory, PLUGIN_FAILURES_FILE);
 
 /**
- * The failures an applied fold carries: one per plugin whose row holds an
- * error, with the last error that row holds as its line.
- *
- * The loader gives a plugin that did not load an `error` alert and gives the
- * ones it did load only warnings, so the level is the whole test. A reload
- * replaces the row's alerts, which is why the current fold's are read here
- * rather than any a plugin raised earlier.
+ * One failure per skipped plugin. The last error describes the refusal, with
+ * the final alert as a fallback. Loaded plugins report their own alerts.
  */
-export function pluginFailuresOf(alerts: Readonly<Record<string, readonly Alert[]>>): PluginFailure[] {
+export function pluginFailuresOf(alerts: Readonly<Record<string, readonly Alert[]>>, loaded: readonly string[]): PluginFailure[] {
+  const running = new Set(loaded);
   const found: PluginFailure[] = [];
   for (const [plugin, list] of Object.entries(alerts)) {
+    if (running.has(plugin)) continue;
     const errors = list.filter((alert) => alert.level === 'error');
-    const last = errors[errors.length - 1];
+    const last = errors.at(-1) ?? list.at(-1);
     if (last !== undefined) found.push({ plugin, line: redactFailurePatterns(last.text) });
   }
   return found.sort((left, right) => left.plugin.localeCompare(right.plugin));
@@ -99,12 +97,13 @@ export function pluginFailuresOf(alerts: Readonly<Record<string, readonly Alert[
  * could not say so beside its configuration.
  */
 export function writePluginFailures(
-  configDir: string,
+  directory: string,
   alerts: Readonly<Record<string, readonly Alert[]>>,
+  loaded: readonly string[],
   now: Date = new Date(),
 ): string | undefined {
-  const file = pluginFailuresPath(configDir);
-  const failures = pluginFailuresOf(alerts);
+  const file = pluginFailuresPath(directory);
+  const failures = pluginFailuresOf(alerts, loaded);
   if (failures.length === 0) {
     try { unlinkSync(file); }
     catch (error) {
@@ -135,8 +134,8 @@ export function writePluginFailures(
  * running host, and answering `undefined` would be the same false green the
  * record exists to end.
  */
-export function readPluginFailures(configDir: string): PluginFailures | undefined {
-  const file = pluginFailuresPath(configDir);
+export function readPluginFailures(directory = configDir()): PluginFailures | undefined {
+  const file = pluginFailuresPath(directory);
   if (!existsSync(file)) return undefined;
   let parsed: unknown;
   try { parsed = JSON.parse(readFileSync(file, 'utf8')); }

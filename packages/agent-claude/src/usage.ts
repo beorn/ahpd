@@ -11,6 +11,7 @@
 import { tmpdir } from 'node:os';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKUsageReport } from '@anthropic-ai/claude-agent-sdk';
+import { childEnvironment } from '@ahpd/sdk';
 import type { QuotaSnapshot, QuotaSnapshots } from '@ahpd/sdk';
 import { BEFORE_TOKEN } from './logins.js';
 
@@ -23,14 +24,19 @@ export type UsageQuery = (params: { prompt: string; options: Record<string, unkn
 /**
  * The usage report of one token, or nothing when the CLI gave none.
  *
- * The CLI runs on the token and the scopes alone: the daemon's keys and cloud
- * switches are taken out, as a session on a login takes them out, and no
+ * The CLI runs on the token and the scopes alone, from the host's base: the
+ * keys and cloud switches the base holds are taken out, as a session on a login takes them out, and no
  * settings file is read. It keeps no transcript, so no session is left behind.
  * A report is there only for a token whose profile answers, which the scopes
  * say. A CLI that fails, or takes longer than `USAGE_READ_MS`, gives nothing.
  */
-export const usageOf = async (token: string, scopes: string, run: UsageQuery = query as unknown as UsageQuery): Promise<SDKUsageReport | undefined> => {
-  const env: Record<string, string | undefined> = { ...process.env, CLAUDE_CODE_OAUTH_TOKEN: token, CLAUDE_CODE_OAUTH_SCOPES: scopes };
+export const usageOf = async (
+  token: string,
+  scopes: string,
+  run: UsageQuery = query as unknown as UsageQuery,
+  base: Readonly<Record<string, string>> = childEnvironment(process.env).env,
+): Promise<SDKUsageReport | undefined> => {
+  const env: Record<string, string | undefined> = { ...base, CLAUDE_CODE_OAUTH_TOKEN: token, CLAUDE_CODE_OAUTH_SCOPES: scopes };
   for (const name of BEFORE_TOKEN) delete env[name];
   const abortController = new AbortController();
   const timer = setTimeout(() => { abortController.abort(); }, USAGE_READ_MS);

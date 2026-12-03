@@ -430,9 +430,10 @@ const ENV_VALUE: Bag = {
  * Variables for the CLI's own process.
  *
  * The SDK's `env` *replaces* the subprocess environment rather than adding to
- * it, so a lone entry is a CLI with no `PATH` and no `HOME`. The daemon's own
- * environment is the base and these are laid over it, which is also what a
- * credential pushed by a client is layered over.
+ * it, so a lone entry is a CLI with no `PATH` and no `HOME`. The host's base
+ * (an allowlist of the daemon's names and its `childEnvPass`) is the base and
+ * these are laid over it, which is also what a credential pushed by a client
+ * is layered over.
  *
  * A value is a string, `null` to unset the variable, `{ "fromEnv": "<VAR>" }`
  * for the daemon's own value of another variable, or `{ "$secret": "<name>" }`
@@ -447,18 +448,10 @@ export const env: Declaration = {
     additionalProperties: ENV_VALUE,
     fromEnv: true,
     secretAtUse: true,
-    description: "Variables for the CLI's process, over the daemon's own environment. null unsets one; { fromEnv: NAME } reads the daemon's NAME; { \"$secret\": \"host:NAME\" } reads the vault.",
+    description: "Variables for the CLI's process, over the base the host gives an agent (an allowlist of the daemon's names and its childEnvPass, not its whole environment). null unsets one; { fromEnv: NAME } reads the daemon's NAME; { \"$secret\": \"host:NAME\" } reads the vault.",
   },
-  toQuery: (value) => {
-    const held = variablesOf(value, true);
-    if (Object.keys(held).length === 0) return {};
-    const out: Record<string, string | undefined> = { ...process.env };
-    for (const [name, one] of Object.entries(held)) {
-      if (one === null) delete out[name];
-      else out[name] = one;
-    }
-    return { env: out };
-  },
+  // The record's variables go over the host's base where the CLI's environment is built (`session/query.ts`), which is where the base is known.
+  toQuery: () => ({}),
 };
 
 /**

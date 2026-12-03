@@ -1,6 +1,6 @@
 ---
 title: Agent off stops a nested chat
-status: implemented
+status: done
 depends: []
 layer: "sdk host"
 refs:

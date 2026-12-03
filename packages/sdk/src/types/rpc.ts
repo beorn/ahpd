@@ -18,8 +18,15 @@ export interface Request {
 export interface Wire {
   /** Write one frame. */
   send(text: string): void;
-  /** Close the connection. */
-  close(): void;
+  /**
+   * Close the connection, with the code and reason it goes out as where the
+   * socket takes them.
+   *
+   * A WebSocket carries both to its client, which is how a socket closed by
+   * this host rather than by its own peer says why. A transport with no such
+   * frame, such as a pipe, closes as it always did and reads neither.
+   */
+  close(code?: number, reason?: string): void;
   /** Whether a `send` would still reach the client. */
   isOpen(): boolean;
   /**
@@ -71,6 +78,15 @@ export interface Bounding {
 export interface Peer {
   /** Send a complete JSON-RPC message. Dropped if the connection has closed. */
   send(message: Record<string, unknown>): void;
+  /**
+   * Send a complete JSON-RPC message without the queue bound.
+   *
+   * A windowed channel's messages are held to their credit rather than to the
+   * queue, so they are written to the wire without the `behind` check and
+   * without counting against it. Absent on a peer built by a caller that has
+   * no such distinction, which then sends everything through `send`.
+   */
+  unbounded?(message: Record<string, unknown>): void;
   /** Send a server-to-client notification, which carries no id and gets no reply. */
   notify(method: string, params: unknown): void;
   /**
@@ -100,8 +116,14 @@ export interface Peer {
    * request, and answering one is the violation this exists to stop.
    */
   answered(message: Record<string, unknown>): void;
-  /** Close the connection, rejecting every question still unanswered. */
-  close(): void;
+  /**
+   * Close the connection, rejecting every question still unanswered.
+   *
+   * `code` and `reason` are passed to the transport where it takes a close
+   * frame, so the client reads why this end closed rather than only that it
+   * did. Absent, the transport closes as it always did.
+   */
+  close(code?: number, reason?: string): void;
   /**
    * The bytes this connection's wire is still holding for its client, or
    * nothing where the wire cannot say.
@@ -124,10 +146,24 @@ export interface Peer {
 }
 
 /**
+ * Registers work that runs once the request's response frame has been written.
+ *
+ * The one thing a handler cannot do on its own: it answers a request by
+ * returning, and the frame carrying that answer is written by `receive` after
+ * the return. A handler that has to send nothing until the answer is out -
+ * a windowed subscribe, whose snapshot must follow its result - hands that
+ * work here instead.
+ */
+export type Defer = (after: () => void) => void;
+
+/**
  * Answers one request.
  *
  * The resolved value becomes the JSON-RPC `result`. Throwing an `RpcError`
  * produces that error's code; any other throw becomes an internal error.
  * Returning nothing for a notification is correct - notifications get no reply.
+ *
+ * `defer` is the hook above: work a handler registers through it runs after
+ * the response frame is written, and never before.
  */
-export type Handler = (request: Request, peer: Peer) => Promise<unknown> | unknown;
+export type Handler = (request: Request, peer: Peer, defer: Defer) => Promise<unknown> | unknown;

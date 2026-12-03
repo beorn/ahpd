@@ -1,3 +1,6 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { clearFolder } from '../../../tools/holders.ts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { sessionReducer } from '@microsoft/agent-host-protocol';
 import type { SessionState } from '@microsoft/agent-host-protocol';
@@ -532,6 +535,74 @@ describe('what the harness offers', () => {
     }) as { items: { insertText: string; attachment: Record<string, unknown> }[] };
     expect(found.items.map((one) => one.insertText)).toEqual(['/writing ']);
     expect(found.items[0]?.attachment._meta).toMatchObject({ command: 'writing', isSkill: true, argumentHint: '<topic>' });
+  });
+
+  /*
+   * A skill whose leaf names a file is a link to that file, as VS Code's
+   * completion provider answers one: the window draws a link that opens the
+   * skill's `SKILL.md`. A skill with no file, and every other command, keeps
+   * the command shape that ahpw reads.
+   */
+  it('offers a skill with a file as a resource link, and one with none as a command', async () => {
+    sdk.init = {
+      models: [],
+      commands: [
+        { name: 'compact', description: 'Compact the conversation' },
+        { name: 'writing', description: 'How to write', argumentHint: '<topic>' },
+        { name: 'builtin', description: 'A skill the CLI ships' },
+        { name: 'bare' },
+      ],
+      agents: [],
+    };
+    // A skill on disk is a leaf whose `uri` is its `SKILL.md`; one the CLI
+    // ships has no file, and its uri is `agent-builtin:`.
+    const config = process.env.CLAUDE_CONFIG_DIR as string;
+    const folder = join(config, 'skills', 'writing');
+    const path = join(folder, 'SKILL.md');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(path, '---\nname: writing\ndescription: How to write\n---\n');
+    const bareFolder = join(config, 'skills', 'bare');
+    const barePath = join(bareFolder, 'SKILL.md');
+    mkdirSync(bareFolder, { recursive: true });
+    writeFileSync(barePath, '---\nname: bare\n---\n');
+    sdk.skills.push({ name: 'writing', description: 'How to write', argumentHint: '<topic>' });
+    sdk.skills.push({ name: 'builtin', description: 'A skill the CLI ships' });
+    sdk.skills.push({ name: 'bare' });
+    try {
+      const { client, chatUri } = await running();
+      await settle(8);
+      const found = await client.handle({
+        method: 'completions',
+        params: { channel: chatUri, kind: 'userMessage', text: '/', offset: 1 },
+      }) as { items: { insertText: string; rangeStart: number; rangeEnd: number; attachment: Record<string, unknown> }[] };
+      const byLabel = Object.fromEntries(found.items.map((one) => [String(one.attachment.label), one]));
+
+      expect(byLabel['/writing']?.attachment).toEqual({
+        type: 'resource',
+        uri: uriOf(path),
+        label: '/writing',
+        displayKind: 'skill',
+        _meta: { description: 'How to write', argumentHint: '<topic>' },
+      });
+      // The insert text and the range stay as they were for a command.
+      expect(byLabel['/writing']?.insertText).toBe('/writing ');
+      expect(byLabel['/writing']?.rangeStart).toBe(0);
+      expect(byLabel['/writing']?.rangeEnd).toBe(1);
+      // A skill link with neither field carries no `_meta`, and its insert
+      // text ends in a space as VS Code's does.
+      expect(byLabel['/bare']?.attachment).toEqual({ type: 'resource', uri: uriOf(barePath), label: '/bare', displayKind: 'skill' });
+      expect(byLabel['/bare']?.insertText).toBe('/bare ');
+      // A skill with no file keeps the command shape: there is nothing to link.
+      expect(byLabel['/builtin']?.attachment).toMatchObject({
+        type: 'simple', label: '/builtin', _meta: { command: 'builtin', isSkill: true },
+      });
+      expect(byLabel['/compact']?.attachment).toMatchObject({
+        type: 'simple', label: '/compact', _meta: { command: 'compact' },
+      });
+    } finally {
+      clearFolder(folder);
+      clearFolder(bareFolder);
+    }
   });
 
   it('knows a skill from a command on the harness-wide list too', async () => {

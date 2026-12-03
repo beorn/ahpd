@@ -9,6 +9,35 @@ import type { LogLevel, Logger } from '../log.js';
 /** A span's attributes, as the signal carries them: no nested values. */
 export type TimingAttributes = Record<string, string | number | boolean>;
 
+/**
+ * One record as an `ExportLogsServiceRequest`, with the resource it belongs to.
+ *
+ * OTLP/JSON, verbatim, because the protocol says so: the payload is an
+ * `ExportLogsServiceRequest` and AHP deliberately does not redeclare the
+ * OpenTelemetry type system, so a client parses it with an OTel schema.
+ * Building it by hand here is a dozen lines and saves a dependency that would
+ * exist only to serialise one shape. A server's own log sends the same shape
+ * from `mcplogs.ts`, so the two cannot drift apart.
+ */
+export const exportLogs = (message: string, level: LogLevel, resource: Bag, scope = 'ahpd'): Bag => {
+  const at = String(Date.now() * 1_000_000);
+  return {
+    resourceLogs: [{
+      resource,
+      scopeLogs: [{
+        scope: { name: scope },
+        logRecords: [{
+          timeUnixNano: at,
+          observedTimeUnixNano: at,
+          severityNumber: LOG_SEVERITY[level],
+          severityText: level.toUpperCase(),
+          body: { stringValue: message },
+        }],
+      }],
+    }],
+  };
+};
+
 /** What the host says about itself: its own log, and turns as spans and histograms. */
 export interface Telemetry {
   LOGS: string;
@@ -123,39 +152,20 @@ export function createTelemetry(ctx: HostContext): Telemetry {
         logging = false;
       }
     }
-    /*
-     * OTLP/JSON, verbatim, because the protocol says so: the payload is an
-     * `ExportLogsServiceRequest` and AHP deliberately does not redeclare the
-     * OpenTelemetry type system, so a client parses it with an OTel schema.
-     * Building it by hand here is a dozen lines and saves a dependency that
-     * would exist only to serialise one shape.
-     */
-    const at = String(Date.now() * 1_000_000);
-    const payload = {
-      resourceLogs: [{
-        resource: {
-          attributes: [
-            { key: 'service.name', value: { stringValue: 'ahpd' } },
-            { key: 'service.start_time', value: { stringValue: startedAt } },
-          ],
-        },
-        scopeLogs: [{
-          scope: { name: 'ahpd' },
-          logRecords: [{
-            timeUnixNano: at,
-            observedTimeUnixNano: at,
-            severityNumber: LOG_SEVERITY[level],
-            severityText: level.toUpperCase(),
-            body: { stringValue: message },
-          }],
-        }],
-      }],
-    };
+    const payload = exportLogs(message, level, {
+      attributes: [
+        { key: 'service.name', value: { stringValue: 'ahpd' } },
+        { key: 'service.start_time', value: { stringValue: startedAt } },
+      ],
+    });
     /*
      * To every logs channel a connection watches whose level the record
      * reaches, the level read case-blind, under the channel's own name, as VS
      * Code's host fans a record out to each subscription whose band includes
-     * its severity: a WARN line reaches `trace` to `warn`, and not `error`.
+     * its severity: an INFO line reaches `trace` to `info`, and not `warn`.
+     * A server's own log is a channel of the same scheme but a different
+     * name, `ahp-otlp://mcp-logs/...`, and is served by `mcplogs.ts` alone:
+     * nothing this function writes is ever sent to one.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4529-L4558
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/otlp/otlpLogEmitter.ts#L28-L61
      */

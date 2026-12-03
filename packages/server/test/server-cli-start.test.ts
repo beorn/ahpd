@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { alive, BACKEND, cli, config, daemonEnv, ENV, gone, home, INITIALIZE, knock, MAIN, MULTILINE, recordOf, REPO, rpc, SKIPS, SLOW_START, spawned, THROWS } from './cli.js';
+import { alive, BACKEND, cli, config, daemonEnv, ENV, gone, home, INITIALIZE, knock, MAIN, MULTILINE, recordOf, REPO, rpc, SKIPS, SLOW_START, spawned, THROWS, users } from './cli.js';
 
 describe('start, stop and status', () => {
   it('serves authenticated files inside the declared folder and refuses its sibling', async () => {
@@ -99,6 +99,31 @@ describe('start, stop and status', () => {
     spawned.push(recordOf().pid);
     expect(readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8')).toContain(`sessions in ${folder}`);
   }, 40000);
+
+  it('says a host with no users file admits everyone, in its start and its status, and a host with one does not', async () => {
+    const line = 'no access policy declared: every local connection has admin reach';
+    const began = await cli([
+      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check', '--without-connection-token',
+    ]);
+    expect(began.code).toBe(0);
+    spawned.push(recordOf().pid);
+    expect(readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8')).toContain(line);
+    expect((await cli(['status'])).stdout).toContain(line);
+    expect((await cli(['stop'])).code).toBe(0);
+
+    // A users file says who may connect in its sign-in line, so the start says nothing of this.
+    expect((await cli(['user', 'add', 'ada', '--users', users, '--role', 'admin'])).code).toBe(0);
+    const signed = await cli([
+      'start', '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check', '--users', users,
+    ]);
+    expect(signed.code).toBe(0);
+    spawned.push(recordOf().pid);
+    const log = readFileSync(join(home, 'ahpd', 'daemon.log'), 'utf8');
+    const last = log.slice(log.lastIndexOf('ahpd on ws://'));
+    expect(last).toContain('sign-in ');
+    expect(last).not.toContain(line);
+    expect((await cli(['status'])).stdout).not.toContain(line);
+  }, 80000);
 
   it('records the start folder of a daemon that names none, and the first `paths add` keeps it', async () => {
     const began = await cli([

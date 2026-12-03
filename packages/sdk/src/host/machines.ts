@@ -3,9 +3,8 @@ import { realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { computerId, computerSource, machineRefusal, openComputer } from '../machines/computers.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
-import { sessionSandboxConfig } from '../sandbox.js';
-import { SANDBOX_ENABLED_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
-import type { SandboxConfigValue } from '../types/sandbox.js';
+import { rootSandboxConfig, sessionSandboxConfig } from '../sandbox.js';
+import { SANDBOX_ENABLED_KEY } from '../types/sandbox.js';
 import type { Scope } from '../usage/scopes.js';
 import type { BroughtBack } from '../types/computers.js';
 import type { Principal } from '../types/users.js';
@@ -233,7 +232,21 @@ export function createMachines(ctx: HostContext): Machines {
   const putIn = async (named: string, paths: string[]): Promise<void> => {
     const id = enteredIn.get(named);
     const into = options.computers?.putIn;
-    if (id === undefined || into === undefined || paths.length === 0) return;
+    if (into === undefined || paths.length === 0) return;
+    if (id === undefined) {
+      /*
+       * A session set to run in a machine that has entered none here yet: its
+       * files are not written into one, and the model's next turn will not
+       * find them at the path the message names. Said, because a write that
+       * silently did not happen is a file a person sees attached and the agent
+       * never reads.
+       */
+      const configured = ctx.sessions.get(named)?.config.computer;
+      if (typeof configured === 'string' && configured !== '' && configured !== 'host') {
+        ctx.log.warn(`computers: ${named} names the machine ${configured} but has entered none yet, so ${String(paths.length)} attached file(s) were not written into it`);
+      }
+      return;
+    }
     try {
       await into.call(options.computers, id, paths);
     }
@@ -565,7 +578,7 @@ export function createMachines(ctx: HostContext): Machines {
     // to host it, as VS Code prepares a dev container it starts with the
     // sandbox enabled.
     const sandbox = sessionSandboxConfig(
-      ctx.rootConfig[SANDBOX_ROOT_KEY] as SandboxConfigValue | undefined,
+      rootSandboxConfig(ctx.rootConfig),
       config[SANDBOX_ENABLED_KEY],
       options.managedSettingsSandbox,
       undefined,

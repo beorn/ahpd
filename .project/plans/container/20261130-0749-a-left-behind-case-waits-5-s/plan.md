@@ -1,7 +1,7 @@
 ---
 title: A left-behind case waits 5 s
 domain: container
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -38,7 +38,7 @@ The facts were checked at `cd74fcd35`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-waits-take-the-default](task-01-the-waits-take-the-default.md) | implemented | - |
+| [01 - the-waits-take-the-default](task-01-the-waits-take-the-default.md) | done | - |
 
 ## Risks and tradeoffs
 

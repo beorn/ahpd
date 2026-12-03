@@ -22,6 +22,7 @@ import type { ChatRecord } from './chatrecord.js';
 import type { Routing } from './routing.js';
 import type { Changesets } from './changesets.js';
 import type { Facts } from './facts.js';
+import type { McpLogs } from './mcplogs.js';
 import type { Telemetry } from './telemetry.js';
 import type { Auth } from './auth.js';
 import type { Owners } from './owners.js';
@@ -49,7 +50,9 @@ import type { SessionLifecycle } from './sessionlifecycle.js';
 import type { Canvases } from './canvases.js';
 import type { Sandbox } from './sandbox.js';
 import type { Asking } from './asking.js';
+import type { ClientForwarding } from './forwarding.js';
 import type { ShellAuthentication } from './shellauth.js';
+import type { PendingCheck } from './pendingcheck.js';
 import type { Logger } from '../log.js';
 
 /**
@@ -97,6 +100,8 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   shells: HostShells;
   /** Each chat's sandbox: its selection, the floor it is resolved within, and what was applied. */
   sandbox: Sandbox;
+  /** The check that answers a waiting question a grant, Allow All or a config change now allows. */
+  pendingCheck: PendingCheck;
   /** The hold on the machine's idle sleep while a chat works. */
   keepAwake: { update(): void; stop(): void };
   /** The content backends hand this host to keep, and the provider a client reads it back through. */
@@ -113,6 +118,8 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   first: Agent | undefined;
   /** Every connection the host is serving right now. */
   connections: Set<Connection>;
+  /** Each MCP server's own log, written for the connections subscribed to it. */
+  mcpLogs: McpLogs;
   /**
    * Tell the client registry's watchers that a connection joined or left.
    *
@@ -134,6 +141,22 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * back when a relay ends.
    */
   relays: Map<Connection, Map<string, { name: string; folder?: string; environment?: string; tail: string[] }>>;
+  /**
+   * The window of each windowed subscription a live connection holds, by the
+   * connection and then by the host's own channel: what `ConnectionContext.windows`
+   * holds, reached from the broadcast path that reads connections rather than
+   * their contexts.
+   */
+  windows: Map<Connection, Map<string, import('./windowed.js').Window>>;
+  /**
+   * The TCP connections open across every connection, and how many each person
+   * holds.
+   *
+   * The per-connection count is each `TcpConnections` own map, but the host and
+   * person limits are asked across connections, and the socket is counted from
+   * the create until it closes.
+   */
+  tcpOpen: { total: number; people: Map<string, number> };
   /**
    * The disk usage scans: those in flight by connection and request id, the
    * two slots every connection shares, and the measures kept by session and
@@ -294,6 +317,8 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   sessionEvents: SessionEvents;
   /** The chats made out of another, by URI, naming the source chat as this host holds it. */
   madeFrom: Map<string, Bag>;
+  /** The side chats asked to leave the source turn's text out of their first prompt, by URI. */
+  withoutSourceContext: Set<string>;
   /** How a person may use each chat whose maker said, by URI. A chat with no entry is `full`. */
   chatInteractivity: Map<string, 'full' | 'read-only' | 'hidden'>;
   /** The opt-in host tools each chat was asked to be offered beside its session's, by URI. */
@@ -450,6 +475,20 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    */
   archiveDirtyWorktree: 'keep' | 'commit';
   /**
+   * How a running turn's writes are seen before the turn ends: `poll` reads
+   * every folder of the session every 2 s, `watch` watches each working tree
+   * recursively. A daemon key that takes hold while the daemon runs, read as
+   * each turn starts.
+   */
+  turnWrites: 'poll' | 'watch';
+  /**
+   * The base Branch Changes diffs against when nobody set one: the recorded
+   * full `ref`, or the `cut` commit the tree was cut from, as ahpd did before
+   * a base could be picked. A daemon key that takes hold while the daemon
+   * runs, read as each changeset is composed.
+   */
+  branchChangesBase: 'ref' | 'cut';
+  /**
    * How the merged sessions pass learns the state of a pull request: `url`
    * asks for each related pull request by its page, `branch` asks for the
    * session's branch. A daemon key that takes hold while the daemon runs.
@@ -467,6 +506,25 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * read at each agent turned off.
    */
   agentOffSessions: 'sleep' | 'finish';
+  /**
+   * Whether a side chat's first prompt carries the text of the selection it
+   * was made with: `send`, VS Code's, under a "Selected text:" line, or
+   * `omit`. A daemon key that takes hold while the daemon runs, read as each
+   * side chat is made.
+   */
+  sideChatSelection: 'send' | 'omit';
+  /**
+   * What a backend's own cancel does to the chat's queue: `wait` starts
+   * nothing behind it, or `start` starts its head. A daemon key that takes
+   * hold while the daemon runs, read at each turn's end.
+   */
+  queueAfterOwnCancel: 'wait' | 'start' | undefined;
+  /**
+   * What disposing a session whose agent is not loaded does: `refuse` it, as
+   * VS Code's host does, or `dispose` the row with what this host made for it.
+   * A daemon key that takes hold while the daemon runs, read at each dispose.
+   */
+  orphanSessions: 'refuse' | 'dispose';
   /** Every tool the host was given, before the permission was applied. */
   contributed: readonly HostTool[];
   /**
@@ -571,10 +629,11 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   markRestart: () => void;
   /** What this host has learned about a backend, made on first asking. */
   about: (provider: string) => Learned;
-  /** The isolation schema and defaults for a session created in a directory. */
+  /** The isolation schema and defaults for a session created in a directory, and how many folders it starts with. */
   isolating: (
     where: string | undefined,
     chosen?: string,
+    folderCount?: number,
   ) => Promise<{ schema: Bag; defaults: Record<string, unknown>; repository?: string }>;
   /** A token any connected client authenticated for a resource and the scopes asked for, unexpired, for the host's own work. */
   getAuthToken: (resource: string, scopes?: readonly string[]) => string | undefined;
@@ -628,6 +687,11 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * each chat's processes carry, and the helper's files.
    */
   shellAuth: ShellAuthentication;
+  /**
+   * The folder, sockets and helper a client's Git credentials and SSH and GPG
+   * agents are forwarded through, and the clients that offer them.
+   */
+  forwarding: ClientForwarding;
   /**
    * Let the state this host holds of a session go, its own and its chats',
    * for a session the residency lets go.
@@ -720,6 +784,18 @@ export interface ConnectionContext {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2163-L2199
    */
   subscriptions: Map<string, object>;
+  /**
+   * The window of each channel this connection subscribed to with an accepted
+   * `flowControl`, by the host's own channel: the scheduler and the
+   * reassembly, dropped at unsubscribe and at close.
+   */
+  windows: Map<string, import('./windowed.js').Window>;
+  /**
+   * The TCP channels this connection opened, and the subscriptions that read
+   * them. A destination socket belongs to the connection that made it and
+   * ends with it.
+   */
+  tcp: import('./tcp.js').TcpConnections;
   /**
    * The dev containers this connection opened, by the client's own name.
    *

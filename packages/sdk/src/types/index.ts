@@ -17,7 +17,7 @@ export type { OnWire, WireTurn } from './wire.js';
 export type { Request, Wire, Peer, Handler } from './rpc.js';
 export type { Summary } from './catalog.js';
 export type { Emit, SessionOptions, Session, Chosen, ConfigTaken, MessageFrom, MessageAttachment, SteeringMessage, SubagentChat, SubagentRequest, HarnessPlanEntry, HarnessPlanChange, PlanUpdate, TurnOptions } from './session.js';
-export type { HostOptions, Connection, ConnectedClient, ClientChange, ClientRegistry, Credential, Host, Diagnostics, HostTool, ToolSession, SessionlessToolCall, ToolCall, ToolCaller, AskedQuestion, AskedOption, AskedAnswers, RootConfigPort, RootConfigAnswer, RootConfigStore, ResourceAnnotationsStore, JoinedNode, NodeChange, NodeRegistry, WorkspaceFiles, WorkspaceFilesResult } from './host.js';
+export type { HostOptions, StandingCheck, Connection, ConnectedClient, ClientChange, ClientRegistry, Credential, Host, Diagnostics, HostTool, ToolSession, SessionlessToolCall, ToolCall, ToolCaller, AskedQuestion, AskedOption, AskedAnswers, RootConfigPort, RootConfigAnswer, RootConfigStore, ResourceAnnotationsStore, JoinedNode, NodeChange, NodeRegistry, WorkspaceFiles, WorkspaceFilesResult } from './host.js';
 export type { AnnouncedPlugin, CapturedPlugin, ClientPlugins, HeldCopies, SyncedPlugin, TemplatePlugin } from './clientplugins.js';
 export type { Alert, GrantEntry, InstallAnswer, ChannelHandle, ChatRequest, ChannelSubscriber, ChatPreamble, OpenedChat, Loaded, LoaderContext, Plugin, PluginChannel, PluginConnects, PluginContext, PluginContracts, PluginHost, PluginLink, PluginManifest, PluginMethod, PluginPeer, PluginSpec, PluginStarts, ProviderConfiguration, Contribution, PortContribution, PortKey, PortOf, PublishOptions, Route, ServedChannel, ServedMethod, SessionRequest, TriggerTypeDefinition } from './plugin.js';
 export type {
@@ -32,16 +32,16 @@ export type {
   Admission, Connected, Door, DoorOptions, NodeDoor, OnConnect, Opened, Raw, Runtime, Listener, Silent, ListenOptions, NodeRequestListener, RequestHandler, RequestsListener, RequestsOptions, StdioOptions, Tap,
 } from './listen.js';
 export type { Account, Offered } from './probe.js';
-export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ConfiguredMcpServer, ConfiguredHttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
+export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, ToolDisplay, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ConfiguredMcpServer, ConfiguredStdioMcpServer, ConfiguredHttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
 export type { ManagedSettingsPermissions, PermissionKind } from './permissions.js';
 export type {
-  SandboxConfigValue, SandboxEnabledValue, SandboxFileSystemSetting, SandboxMaskedCredentials, SandboxUserConfiguredPaths,
+  SandboxConfigValue, SandboxEnabledValue, SandboxFileSystemSetting, SandboxMaskedCredentials, SandboxProfile, SandboxUserConfiguredPaths,
   SessionSandboxEnabled, SessionSandboxPolicy, SessionSandboxState,
 } from './sandbox.js';
 export type { DirectoryNeed, FileNeed, EnvNeed, CopyNeed, PartNeed, StateNeed, Seed, ResolvedSeed, StateMode, MachineNeed, NeedKind, ResolvedNeed } from './machine.js';
 export type { Entry, Metadata, Read, ResourceChange, ResourceProvider, ResourceStore, SchemeDescription, Watcher, WatchOptions, Write } from './resources.js';
 export type { BroughtBack, ComputerPort, HandedAgent, HandedRecord, MachineSource, NestedSpawn, SandboxedSpawn, Spawn, SpawnOptions } from './computers.js';
-export type { ContainerConnect, ContainerConnectResult, ContainerEnvironmentConnect, ContainerPort, ContainerSink, ContainerUserState, ContainerUserStateStage } from './containers.js';
+export type { ContainerConnect, ContainerConnectResult, ContainerConnectStage, ContainerEngineAsk, ContainerEngines, ContainerEnvironmentConnect, ContainerFolderContainer, ContainerPort, ContainerSink, ContainerUserState, ContainerUserStateStage } from './containers.js';
 export type { SessionConfigAnswerer, SessionConfigAsk } from './completions.js';
 export type { Claim, CommandTerminal, Terminal, TerminalOptions, SpawnPty, TerminalStore, OpenTerminal, OpenedTerminal, StartTerminals, OutputTerminal, OutputTerminals, TerminalOutputs, ShellIntegration, ShellIntegrationAnswer, Screen, ScreenOptions, SpawnScreen } from './terminals.js';
 export type { GoingOn, HeldShell, ManagedShell, ShellClaim, ShellCommandResult, ShellCommandStatus, Shells, ShellType } from './shells.js';

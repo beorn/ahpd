@@ -320,7 +320,7 @@ A `sync` call waits for `syncTimeoutSeconds`: the endpoint's field, or the plugi
 ```json
 {
   "plugins": [
-    { "name": "@ahpd/webhook", "options": { "syncTimeoutSeconds": 30, "maxBodyBytes": 1048576, "threadSessions": false }, "grants": ["session:read", "session:create", "session:write", "chat:create"] }
+    { "name": "@ahpd/webhook", "options": { "syncTimeoutSeconds": 30, "maxBodyBytes": 1048576, "threadSessions": false }, "grants": ["session:create", "session:write", "session:state", "chat:create", "chat:turns", "chat:send"] }
   ]
 }
 ```
@@ -333,14 +333,16 @@ A `sync` call waits for `syncTimeoutSeconds`: the endpoint's field, or the plugi
 
 ### The grants
 
-The plugin acts as `plugin:webhook`, with the grants of its entry, whether or not the host has a users directory (#38446):
+The plugin acts as `plugin:webhook` with its entry's grants, including on hosts without a users directory (#38446). Its manifest asks for the grants below. A client can display them and, with the required authority, write them using `x-ahpd/plugins/grant`.
 
 | Grant | What it is for |
 | --- | --- |
-| `session:read` | Read the session's state, which names the chat, and the turn's text |
 | `session:create` | Make the plugin's own session with the bot |
-| `session:write` | Queue the message |
+| `session:write` | Run the session on a host agent, the bot's |
+| `session:state` | Read the session's state, which names the chat |
 | `chat:create` | Open a thread's chat in the session |
+| `chat:turns` | Read the turn's text |
+| `chat:send` | Queue the message |
 
 The session is the plugin's own, owned by `plugin:webhook`, and its work is the bot's: the bot plugin's own entry needs what a wake needs - [BOTS.md](BOTS.md).
 

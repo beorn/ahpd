@@ -9,8 +9,8 @@ requires:
   - plans/host/20261117-2149-the-windows-git-cases-stop-flaking/plan.md
 problems:
   - problems/git-cases-time-out-on-windows.md
-  - problems/a-disposable-machine-case-fails-at-random.md
 refs:
+  - git://7d7140c21 - the last commit that holds the problem file `a-disposable-machine-case-fails-at-random.md`, deleted on Softov's word of 2026-12-01
   - "[code://packages/sdk/test/worktrees.test.ts#L54-L81](../../../../packages/sdk/test/worktrees.test.ts#L54-L81) - `repository`, seven `execFileSync` git calls before the case's first `await`"
   - "[code://packages/sdk/test/worktrees.test.ts#L839](../../../../packages/sdk/test/worktrees.test.ts#L839) - \"answers the branches a client types for\", three more `git branch` calls before its first `await`"
   - "[code://packages/sdk/test/changes-refresh.test.ts#L76-L84](../../../../packages/sdk/test/changes-refresh.test.ts#L76-L84) - `git` and `repository`, the same synchronous setup, and the `git add` of the changes-refresh case"

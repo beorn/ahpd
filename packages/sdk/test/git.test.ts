@@ -85,6 +85,26 @@ describe('what git can say about a served directory', () => {
     expect(meta.git.incomingChanges).toBe(0);
   });
 
+  it('counts commits ahead against a base ref when one is given, even without an upstream', async () => {
+    const facts = gitBranches();
+    const dir = repository();
+    const run = (...args: string[]) => gitSync(['-C', dir, ...args]);
+    writeFileSync(join(dir, 'second.txt'), 'two\n');
+    run('add', '-A');
+    run('commit', '-qm', 'second');
+    // A branch of its own, which tracks nothing, one commit ahead of `main`.
+    run('checkout', '-q', '-b', 'work');
+    writeFileSync(join(dir, 'third.txt'), 'three\n');
+    run('add', '-A');
+    run('commit', '-qm', 'third');
+    await facts.refresh?.(dir, 'refs/heads/main');
+    const meta = facts.meta(dir) as { git: Record<string, unknown> };
+    expect(meta.git.branchName).toBe('work');
+    expect(meta.git.outgoingChanges).toBe(1);
+    expect(meta.git.incomingChanges).toBeUndefined();
+    expect(meta.git.upstreamBranchName).toBeUndefined();
+  });
+
   it('says whether the remote is a GitHub one, and whose', async () => {
     const facts = gitBranches();
     const ssh = repository('git@github.com:softov/ahpd.git');

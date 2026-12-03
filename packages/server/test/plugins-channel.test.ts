@@ -40,8 +40,15 @@ const DECLARED = './fixtures/plugin-declared';
 const SECRET = './fixtures/plugin-secret/index.ts';
 /** The plugin whose `apply` throws, quoting its write-only option. */
 const THROWS = './fixtures/plugin-throws-secret/index.ts';
+/** The plugin that says a warning and logs a line, both quoting its credential options. */
+const WARNS = './fixtures/plugin-warns-secret/index.ts';
+/** The plugin that logs what its options arrived as, references and all. */
+const REF = './fixtures/plugin-secret-ref/index.ts';
 /** The plugin whose module leaves a file behind when it is imported. */
 const MARKER_OFF = './fixtures/plugin-marker-off';
+/** The package whose manifest asks its entry for `session:create`, `session:read` and `chat:send`. */
+const ASKS = './fixtures/plugin-asks';
+const ASKED = ['session:create', 'session:read', 'chat:send'];
 
 type Bag = Record<string, any>;
 
@@ -72,6 +79,8 @@ beforeEach(() => {
       writer: ['plugin:read', 'plugin:write'],
       enabler: ['plugin:enable'],
       installer: ['plugin:read', 'plugin:install'],
+      // May install, and holds what the grant cases give a plugin.
+      granter: ['plugin:read', 'plugin:write', 'plugin:install', 'session:*', 'chat:*'],
       'config-reader': ['config:read'],
       'config-writer': ['config:write'],
     },
@@ -85,6 +94,7 @@ beforeEach(() => {
       { id: 'jo', roles: ['installer'] },
       { id: 'ka', roles: ['member'] },
       { id: 'lu', roles: ['installer'] },
+      { id: 'mo', roles: ['granter'] },
     ],
   }));
 });
@@ -1060,6 +1070,78 @@ it('serves a load problem without a value its schema marks secret', async () => 
   await close();
 });
 
+it('masks its credential options in the answer\'s problems, where the line is made', async () => {
+  const { problems } = await loadPlugins([{
+    name: THROWS,
+    options: { apiKey: 'sk-live-3', token: 'tk-live-4', region: 'eu' },
+  }], {
+    base: { path: home, agents: [echo({ path: home })] },
+    configDir: fixtures,
+    cwd: here,
+    log: () => {},
+  });
+
+  // The answer is what `run.ts` stamps and announces, so it carries the same
+  // masked text the row does, and the option that is not a credential stays.
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toContain('the secret fixture threw');
+  expect(problems[0]).toContain('in eu');
+  expect(problems[0]).toContain(SET);
+  expect(problems.join('\n')).not.toContain('sk-live-3');
+  expect(problems.join('\n')).not.toContain('tk-live-4');
+});
+
+it('masks a warning alert and an info log line, at every level', async () => {
+  const said: string[] = [];
+  const result = await loadPlugins([{
+    name: WARNS,
+    options: { apiKey: 'sk-live-5', token: 'tk-live-6', region: 'eu' },
+  }], {
+    base: { path: home, agents: [echo({ path: home })] },
+    configDir: fixtures,
+    cwd: here,
+    log: (line) => { said.push(line); },
+  });
+
+  // The plugin said the warning through `problem`, so it is one alert on the
+  // row and one line in the answer rather than two.
+  const alerts = result.alerts['warns-secret'] ?? [];
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]?.level).toBe('warning');
+  expect(alerts[0]?.text).toContain('the warns fixture carries');
+  expect(alerts[0]?.text).toContain('in eu');
+  expect(alerts[0]?.text).toContain(SET);
+
+  // An `info` log line is a line the plugin wrote, and the mask covers it too.
+  const logged = said.filter((line) => line.startsWith('the warns fixture logged'));
+  expect(logged).toHaveLength(1);
+  expect(logged[0]).toContain('in eu');
+  expect(logged[0]).toContain(SET);
+
+  const everything = JSON.stringify({ problems: result.problems, alerts: result.alerts, said });
+  expect(everything).not.toContain('sk-live-5');
+  expect(everything).not.toContain('tk-live-6');
+});
+
+it('leaves a `$secret` reference as written in a plugin\'s log line', async () => {
+  const said: string[] = [];
+  await loadPlugins([{
+    name: REF,
+    // `later` is `secretAtUse`, so the reference is what the plugin is handed
+    // and what it logs: a name rather than a value, and not the mask's to take.
+    options: { later: { $secret: 'host:probe' } },
+  }], {
+    base: { path: home, agents: [echo({ path: home })] },
+    configDir: fixtures,
+    cwd: here,
+    log: (line) => { said.push(line); },
+  });
+
+  const logged = said.find((line) => line.startsWith('arrived '));
+  expect(logged).toContain('{"$secret":"host:probe"}');
+  expect(logged).not.toContain(SET);
+});
+
 it('lists what a plugin said in apply as a warning alert, and loads it all the same', async () => {
   writeFileSync(config, JSON.stringify({ plugins: ['./fixtures/plugin-skips/index.ts'] }));
   const { host, users, close } = await served();
@@ -1712,5 +1794,90 @@ it('answers an installed plugin\'s own files with installed: true, and refuses a
   // The fixture's package has no README, changelog or license, so the answer is its id alone.
   expect(await ana.call('x-ahpd/plugins/details', { id: 'declared', installed: true })).toEqual({ result: { id: 'declared' } });
   expect(await ana.call('x-ahpd/plugins/details', { id: 'nowhere', installed: true })).toMatchObject({ code: -32602, message: 'nowhere is not a configured plugin' });
+  await close();
+});
+
+it('lists what a plugin asks for, and which of it its entry does not grant', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [ASKS, DECLARED] }));
+  const { host, users, close } = await served();
+  const ana = await as(host, users, 'ana');
+
+  let rows = await ana.rows();
+  expect((rows['asks'] as Bag)['manifest']['grants']).toEqual(ASKED);
+  expect((rows['asks'] as Bag)['ungranted']).toEqual(ASKED);
+  expect(((rows['asks'] as Bag)['alerts'] as Bag[]).map((one) => one.text).join('\n')).toMatch(/its manifest asks for session:create, session:read, chat:send/);
+  // A plugin that asks for nothing has nothing ungranted.
+  expect((rows['declared'] as Bag)['ungranted']).toBeUndefined();
+
+  // A wildcard the entry gives holds each operation it covers.
+  writeFileSync(config, JSON.stringify({ plugins: [{ name: ASKS, grants: ['session:*'] }, DECLARED] }));
+  rows = await ana.rows();
+  expect((rows['asks'] as Bag)['ungranted']).toEqual(['chat:send']);
+
+  writeFileSync(config, JSON.stringify({ plugins: [{ name: ASKS, grants: ['session:*', 'chat:send'] }, DECLARED] }));
+  rows = await ana.rows();
+  expect((rows['asks'] as Bag)['ungranted']).toBeUndefined();
+  await close();
+});
+
+it('grants a plugin what its entry lacks, as a caller that holds it, and applies it', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [{ name: ASKS, grants: ['session:read'] }] }));
+  const { host, users, close } = await live();
+  const mo = await as(host, users, 'mo');
+
+  expect(await mo.call('x-ahpd/plugins/grant', { id: 'asks' })).toEqual({
+    result: { id: 'asks', granted: ['session:create', 'chat:send'], restart: false },
+  });
+  // Only what the entry lacked is added, and what it had stays. The writer
+  // names the entry by `source`, as an install's grant does.
+  expect(held().plugins).toEqual([{ source: ASKS, grants: ['session:read', 'session:create', 'chat:send'] }]);
+  const rows = await mo.rows();
+  expect((rows['asks'] as Bag)['ungranted']).toBeUndefined();
+  // The plugin applied again with them, so its row no longer says they are missing.
+  expect(((rows['asks'] as Bag)['alerts'] as Bag[]).map((one) => one.text).join('\n')).not.toMatch(/asks for/);
+
+  // A second grant has nothing left to write.
+  expect(await mo.call('x-ahpd/plugins/grant', { id: 'asks' })).toEqual({ result: { id: 'asks', granted: [], restart: false } });
+  await close();
+});
+
+it('refuses a grant the caller does not hold, a caller without plugin:install, and an id the file lacks', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [ASKS] }));
+  const { host, users, close } = await live();
+
+  // jo may install, but holds none of what the plugin asks for, so nothing is written.
+  const jo = await as(host, users, 'jo');
+  const refused = await jo.call('x-ahpd/plugins/grant', { id: 'asks' });
+  expect(refused).toMatchObject({ code: -32009 });
+  expect((refused as Bag)['message']).toMatch(/Nothing was granted: the caller does not hold session:create, session:read, chat:send/);
+  expect(held().plugins).toEqual([ASKS]);
+
+  // cy may change plugins, and not grant them.
+  const cy = await as(host, users, 'cy');
+  expect(await cy.call('x-ahpd/plugins/grant', { id: 'asks' })).toMatchObject({ code: -32009 });
+
+  const mo = await as(host, users, 'mo');
+  expect(await mo.call('x-ahpd/plugins/grant', { id: 'nothing-here' })).toMatchObject({ code: -32602 });
+  expect(held().plugins).toEqual([ASKS]);
+  await close();
+});
+
+it('answers a reload and an install with what the plugin asks for and its entry lacks', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [ASKS] }));
+  const { runner } = fakeNpm({ asker: '1.0.0' }, {
+    esm: true,
+    manifests: { asker: { ahpd: { entry: './index.mjs', title: 'asker', contracts: {}, grants: ['chat:send'] } } },
+  });
+  const { host, users, close } = await live({ run: runner });
+  const mo = await as(host, users, 'mo');
+
+  expect(await mo.call('x-ahpd/plugins/reload', { id: 'asks' })).toEqual({
+    result: { id: 'asks', restart: false, ungranted: ASKED },
+  });
+  // A served install writes no grants: the answer says what to ask the person.
+  expect(await mo.call('x-ahpd/plugins/install', { source: 'github:someone/asker' })).toEqual({
+    result: { id: 'asker', restart: false, ungranted: ['chat:send'] },
+  });
+  expect(held().plugins).toEqual([ASKS, 'asker']);
   await close();
 });

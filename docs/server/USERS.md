@@ -77,6 +77,26 @@ At a terminal `--user <id>` names whose tokens they are, and `--team <team>` nam
 
 `ahpd token list` shows the id, the label, the team for a team key, the grants, the scope, the meta, the creation date, the expiry and the limits of each token, and never a secret or a hash.
 
+## The access log
+
+Each access decision the host makes is one line in `daemon.log`, with the actor who asked: a refused grant, a path outside a person's folders, a session that is somebody else's, a host tool path outside the folders, and each write that is let through. A refusal is written at `warn`, a write at `info`, so a log level of `warn` keeps the refusals and drops the writes. A line holds ids, paths and the names of rules and grants, never a token, a secret or a file's contents, and a turn's start is one line too, with the actor it runs for.
+
+```
+2026-12-02 10:14:03.221 [warning] access deny actor=ana principal=ana principal-proof=proven:ahpd-auth member=absent member-proof=absent action=file:get method=resourceRead resource=/srv/other/a.txt rule=folders reason=outside-folders
+```
+
+`ahpd audit` reads those lines back from `daemon.log` and the file a start moved aside, oldest first. It reads the file and needs no running daemon.
+
+| Flag | Keeps |
+| --- | --- |
+| `--actor <id>` | Decisions about that actor. `unknown` is a line that names none |
+| `--decision allow\|deny` | Only one way the decision went |
+| `--resource <path or uri>` | An absolute path covers itself and what is under it; any other value matches as written |
+| `--since <span or date>` | Decisions at or after `10m`, `2h`, `1d` or an ISO date |
+| `--limit <n>` | The newest `n` that matched |
+
+`--json` prints one object per line. What `audit` did not show, and the files it read, is said on stderr.
+
 ## Roles
 
 | Role | Can |
@@ -88,6 +108,75 @@ At a terminal `--user <id>` names whose tokens they are, and `--team <team>` nam
 `mcp:call` is the door at `/mcp`, which serves the host's tools that need no session to a person's MCP client. `member` holds it, and `admin` holds everything, which includes it. Each tool checks its own grants again, so a caller may list only what they may run. A team key cannot hold it. See [MCP](MCP.md).
 
 You can define your own roles in the file. See [sdk/USERS.md](../sdk/USERS.md).
+
+## Whose session it is
+
+A session belongs to the person who started it (`user:<id>`), to the members of the team or project its work is charged to (`team:<name>` or `project:<name>:<project>`), or to the host itself for one the deployment's own token started (`root:<host>`). A `root:` session is the host's own and open to anybody.
+
+`session:others` reads, changes or ends a session somebody else owns, and it is in neither of the `session` groups, so a `member` does not hold it with `session:read` and `session:write`. Every command and every action on a session the caller does not own needs it: subscribing to it, fetching its turns, sending into it, changing it and deleting it. `admin` holds it through `*:*`, and `session:*` holds it too.
+
+The listing follows the same owner. `listSessions`, the root channel's session rows and the `list_sessions` tool show a person only the sessions they may open - their own, their team's, their project's and the host's - unless they hold `session:others`. A host with no users file, and the deployment's own connection, check nothing.
+
+The grant's place in the table of operations, and the refusal a caller reads, are [sdk/USERS.md](../sdk/USERS.md#whose-session-it-is).
+
+## What a person reaches
+
+`folders` on a role, a team, a project or a person's own record names a folder that person reaches, and the daemon's `paths` is reached by everyone. The union is the person's folders, each resolved by realpath and counted once; a folder a record names that does not resolve is kept as written and said once in the log.
+
+```json
+{
+  "roles": [
+    { "id": "editor", "grants": ["file:read", "file:put"], "folders": ["/srv/app"] }
+  ],
+  "users": [
+    { "id": "ana", "roles": ["editor"], "folders": ["/srv/ana"] }
+  ]
+}
+```
+
+Under `fileAccess: controlled`, the default on a host with a users file, a person reaches nothing but those folders: the `file:` resource commands, the working folders of a session they start, a terminal's `cwd`, a file attached to a message, and a worktree whose disk usage is asked for are all held to them. A path is resolved through links and `..` before it is compared, so a link out is refused and one that lands back inside is served. A parent of an allowed folder lists only the entries on the way down to it, so a window's folder dialog can walk up to the root. A refusal is `-32009` and names the path. [RESOURCES.md](../sdk/RESOURCES.md#what-file-serves) has the commands and the way-down listing.
+
+Root, a plugin's own connection and a host with no users file reach the whole disk. `fileAccess: full` turns the question off for every admitted connection, which is what a host without users always did. The mode is set at start with `--file-access` or the `fileAccess` key, and the start line says which one is in force.
+
+A host with no users file admits every connection that passes its door as root. Its start says so in one line, `no access policy declared: every local connection has admin reach`, and `ahpd status` says it again.
+
+A shell or an agent runs as the daemon's user and reads what that user can. The folders bound the paths a person names to the host, not what a process they started opens.
+
+## Ask rules on a folder or a file
+
+A `folder:` or a `file:` entry on a role, a team, a project or a person's own
+record makes every tool call there a question for a person:
+
+```json
+{
+  "roles": [
+    { "id": "editor", "grants": ["file:read", "file:put"], "ask": ["folder:/srv/app", "file:/srv/app/secret.txt"] }
+  ],
+  "users": [
+    { "id": "ana", "roles": ["editor"], "token": "sha256:…", "ask": ["folder:/srv/ana"] }
+  ]
+}
+```
+
+`folder:/srv/app` asks for a read or a write of anything under `/srv/app`, and
+`file:/srv/app/secret.txt` asks for that file. A path is under a rule by its
+real path, so a link or a `..` that leaves the folder is outside it, and one
+that enters is inside.
+
+The question offers Allow Once and Skip alone. Allow All and the session's
+`autoApprove` cannot answer it, and a deny rule on the same path still refuses
+the call first. The rules are the session owner's: the ones on their roles,
+their teams, their projects and their own record.
+
+Rules that hold for everyone stay where they always were, in the
+configuration's `managedSettingsPermissions.ask`. See [Configure](CONFIGURE.md).
+
+A Claude session asks for a read or a write there even inside its working
+folder. An ACP, pi or cofold agent asks the host only when it chooses to, so an
+ask rule covers what that agent asks about and nothing more.
+
+An older users file writes `roles` as a map of grants; the host reads it, and
+the next `ahpd` command that writes the file turns it into a list.
 
 ## Whose turns are approved
 
@@ -113,7 +202,7 @@ A host with no users file offers VS Code's options: the session's level and the 
 
 ## Whose approval settings apply
 
-VS Code pushes four settings from the window at every connect: `terminalAutoApproveRules`, `terminalAutoApproveEnabled`, `editAutoApprovePatterns` and `autoApprovePolicyRestricted`. The first three decide which commands run and which files are written without a question. The window pushes `autoApprovePolicyRestricted` from its policy, and where it is `true` a session's auto-approve and Allow All are off. On a host with users each person's push of them is their own, kept in `permissions/<person>.json` beside their "for Me" rules, and the root config keeps the host's value. Each person's window reads their own values back in the root config, in place of the host's, and the schema it reads marks the four keys `x-ahpd-scope: "person"`. A person's push of only these settings is not said on the root, so their other windows read it at their next connect.
+VS Code pushes three settings from the window at every connect: `terminalAutoApproveEnabled`, `editAutoApprovePatterns` and `autoApprovePolicyRestricted`. ahpw, and a VS Code window before 1.148, push `terminalAutoApproveRules` as well. Together they decide which commands run and which files are written without a question. The window pushes `autoApprovePolicyRestricted` from its policy, and where it is `true` a session's auto-approve and Allow All are off. On a host with users each person's push of them is their own, kept in `permissions/<person>.json` beside their "for Me" rules, and the root config keeps the host's value. Each person's window reads their own values back in the root config, in place of the host's, and the schema it reads marks the four keys `x-ahpd-scope: "person"`. A person's push of only these settings is not said on the root, so their other windows read it at their next connect.
 
 A question in a session reads the session owner's value of each setting, and the host's where the owner keeps none. A session with no owner, or one the host's own connection made, reads the host's. So an admin's window changes the admin's own sessions and nobody else's, and a member's window applies to the member's sessions.
 

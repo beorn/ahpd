@@ -52,7 +52,7 @@ export interface ShellAuthentication {
    * The variables a process of `chat` is started with, or nothing while the
    * setting is off. A chat's first process is what mints its token.
    */
-  envFor(chat: string): Record<string, string>;
+  envFor(chat: string, base?: Readonly<Record<string, string | undefined>>): Record<string, string>;
   /** Forget a session's tokens and end the prompts its chats have in flight. */
   forgetSession(session: string): void;
   /** Cancel the prompt `id` because a client completed it; `false` when no helper waits on it. */
@@ -247,7 +247,7 @@ const runningCommand = (ctx: HostContext, chat: string): string | undefined => {
  * prompt would wait for nobody; the same setting VS Code's host reads before
  * it asks one.
  */
-const unattended = (ctx: HostContext, chat: string): boolean => {
+export const unattended = (ctx: HostContext, chat: string): boolean => {
   if (ctx.rootConfig.autoReplyEnabled === true || ctx.rootConfig.globalAutoApproveEnabled === true) return true;
   const session = ctx.byChat.get(chat)?.uri;
   return session !== undefined && ctx.rootConfig.autoApprovePolicyRestricted !== true
@@ -505,17 +505,19 @@ export function createShellAuthentication(
     });
   };
 
-  const envFor = (chat: string): Record<string, string> => {
+  const envFor = (chat: string, base: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> => {
     if (!enabled() || files === undefined || socketPath === undefined) return {};
     const token = tokens.get(chat) ?? mint(chat);
     const wrapper = files.wrapper;
     return {
       SUDO_ASKPASS: wrapper,
-      // A person's own helper wins: theirs is the one they configured, and
-      // this host cannot know what it asks.
-      ...(process.env.SSH_ASKPASS === undefined ? { SSH_ASKPASS: wrapper } : {}),
+      // A person's own helper wins when the child's base holds it: theirs is
+      // the one they configured, and this host cannot know what it asks. A
+      // name the base does not pass never reaches the child, so it is no reason
+      // to go without.
+      ...(base.SSH_ASKPASS === undefined ? { SSH_ASKPASS: wrapper } : {}),
       SSH_ASKPASS_REQUIRE: 'force',
-      ...(process.env.GIT_ASKPASS === undefined ? { GIT_ASKPASS: wrapper } : {}),
+      ...(base.GIT_ASKPASS === undefined ? { GIT_ASKPASS: wrapper } : {}),
       [SHELL_AUTH_SOCKET]: socketPath,
       [SHELL_AUTH_TOKEN]: token,
     };

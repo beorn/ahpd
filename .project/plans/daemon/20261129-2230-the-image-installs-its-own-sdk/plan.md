@@ -1,7 +1,7 @@
 ---
 title: The image installs its own sdk
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -55,9 +55,9 @@ The facts were checked at `fa2f9b40b`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-install-takes-the-sdk-from-a-folder](task-01-an-install-takes-the-sdk-from-a-folder.md) | implemented | - |
-| [02 - the-image-keeps-its-sdk-file](task-02-the-image-keeps-its-sdk-file.md) | implemented | task-01-an-install-takes-the-sdk-from-a-folder.md |
-| [03 - a-start-clears-the-old-daemon-record](task-03-a-start-clears-the-old-daemon-record.md) | implemented | - |
+| [01 - an-install-takes-the-sdk-from-a-folder](task-01-an-install-takes-the-sdk-from-a-folder.md) | done | - |
+| [02 - the-image-keeps-its-sdk-file](task-02-the-image-keeps-its-sdk-file.md) | done | task-01-an-install-takes-the-sdk-from-a-folder.md |
+| [03 - a-start-clears-the-old-daemon-record](task-03-a-start-clears-the-old-daemon-record.md) | done | - |
 
 ## Risks and tradeoffs
 

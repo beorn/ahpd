@@ -322,8 +322,8 @@ it('offers none of its own options, the host putting VS Code\'s', async () => {
   await until(() => needed(p, uri, 'toolConfirmation') !== undefined);
 
   const offered = [
-    { id: 'allow-session', label: 'Allow in this Session', kind: 'approve', group: 1 },
     { id: 'allow-once', label: 'Allow Once', kind: 'approve' },
+    { id: 'allow-session', label: 'Allow in this Session', kind: 'approve', group: 1 },
     { id: 'skip', label: 'Skip', kind: 'deny', group: 2 },
   ];
   const ready = p.notes.find((n) => n.method === 'action' && (n.params as Note).action.type === 'chat/toolCallReady');
@@ -783,6 +783,67 @@ it('runs a host tool that says nothing about itself', async () => {
 
   expect(needed(p, uri, 'toolConfirmation')).toBeUndefined();
   expect(ran).toEqual(['plain']);
+});
+
+/** A host tool named `move`, so a display's wording has a name to answer for. */
+const mover = (ran: string[]): HostTool => ({
+  definition: {
+    name: 'move',
+    title: 'Move a note',
+    description: 'Moves a note somewhere.',
+    inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  },
+  run: (input) => {
+    ran.push(String(input.name));
+    return `moved ${String(input.name)}`;
+  },
+});
+
+/** A script that calls the `move` tool once. */
+const moveScript = (callId: string, name: string) => [
+  { toolCalls: [{ name: 'move', input: { name }, callId }] },
+  { text: 'done' },
+];
+
+it('asks about a host tool in its own words', async () => {
+  const ran: string[] = [];
+  const model = createFakeModel({ script: moveScript('call-a', 'proj'), stream: true });
+  const tool: HostTool = {
+    ...mover(ran),
+    display: (input) => ({
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: `Move ${String(input.name)} to a worktree?`,
+    }),
+  };
+  const { client, peer: p } = await talking(model, [tool], asksFor(['move']));
+  const { uri, chatUri } = await open(client, 'words');
+  begin(client, chatUri, 't1', 'move proj');
+  await until(() => needed(p, uri, 'toolConfirmation') !== undefined);
+
+  const ready = actions(p, chatUri).find((e) => e.action.type === 'chat/toolCallReady');
+  expect(ready?.action).toMatchObject({ confirmationTitle: 'Move this folder?', invocationMessage: 'Move proj to a worktree?' });
+  expect(ready?.action).toHaveProperty('toolInput');
+});
+
+it('leaves the raw input off a host tool\'s question when the tool hides it', async () => {
+  const ran: string[] = [];
+  const model = createFakeModel({ script: moveScript('call-a', 'proj'), stream: true });
+  const tool: HostTool = {
+    ...mover(ran),
+    display: () => ({
+      confirmationTitle: 'Move this folder?',
+      confirmationMessage: 'Move it to a worktree?',
+      hideConfirmationInput: true,
+    }),
+  };
+  const { client, peer: p } = await talking(model, [tool], asksFor(['move']));
+  const { uri, chatUri } = await open(client, 'hidden');
+  begin(client, chatUri, 't1', 'move proj');
+  await until(() => needed(p, uri, 'toolConfirmation') !== undefined);
+
+  const ready = actions(p, chatUri).find((e) => e.action.type === 'chat/toolCallReady');
+  expect(ready?.action).toMatchObject({ confirmationTitle: 'Move this folder?', invocationMessage: 'Move it to a worktree?' });
+  expect(ready?.action).not.toHaveProperty('toolInput');
 });
 
 /*

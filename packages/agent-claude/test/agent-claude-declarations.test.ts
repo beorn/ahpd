@@ -111,8 +111,10 @@ it('turns a thinking value into the query option the SDK takes', () => {
   expect(thinking.toQuery?.('sideways')).toEqual({});
 });
 
-it('lays env over the daemon own, and adds the extra CLI arguments as they were written', () => {
-  expect(env.toQuery?.({ ANTHROPIC_MODEL: 'claude-opus-5' })).toEqual({ env: { ...process.env, ANTHROPIC_MODEL: 'claude-opus-5' } });
+it('lays env over the base the host gives an agent, not in the query, and adds the extra CLI arguments as they were written', () => {
+  // The CLI's env is built from the allowlisted base with the record's own
+  // laid over it, where the query is made, so the declaration adds nothing.
+  expect(env.toQuery?.({ ANTHROPIC_MODEL: 'claude-opus-5' })).toEqual({});
   expect(env.toQuery?.({})).toEqual({});
   expect(extraArgs.toQuery?.({ 'permission-prompt-tool': null, 'settings': '{"a":1}' }))
     .toEqual({ extraArgs: { 'permission-prompt-tool': null, settings: '{"a":1}' } });

@@ -40,7 +40,26 @@ ahpc --host ws://127.0.0.1:9187 --token <token>
 
 :::
 
-In VS Code, `address` may be `127.0.0.1:9187` or a full `ws://` or `wss://` URL. A host on loopback with no token needs no `connectionToken`.
+In VS Code, `address` may be `127.0.0.1:9187` or a full `ws://` or `wss://` URL. A client passes its `connectionToken` on every bind, loopback included, unless the host was started with `--without-connection-token`.
+
+## The origin rule
+
+A web page may open the socket only from an origin this host serves. The host admits:
+
+- the loopback names at its port over `http`,
+- the `resource` origin, when one is set,
+- a tunnel's URL, when `tunnelHosts` is on, as for the API,
+- the windows of its own clients: VS Code's `vscode-file://vscode-app`, and ahp-desk's `ahpw://localhost` and `http://ahpw.localhost`.
+
+A client outside a browser, such as ahpc, sends no `Origin`, and goes on to the token check.
+
+A page from any other origin is refused before the token is read:
+
+```
+@gate/ws-foreign-origin: this host does not answer a web page at http://evil.example
+```
+
+Name another origin with `--origin <origin>` to admit it: ahpw served on its own, such as the dev server at `http://127.0.0.1:5190`, or ahpapp reaching a `0.0.0.0` host by its address.
 
 ## How the token is sent
 

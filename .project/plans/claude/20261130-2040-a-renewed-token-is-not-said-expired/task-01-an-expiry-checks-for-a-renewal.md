@@ -1,6 +1,6 @@
 ---
 title: An expiry checks for a renewal
-status: implemented
+status: done
 depends: []
 layer: "sdk host"
 refs:

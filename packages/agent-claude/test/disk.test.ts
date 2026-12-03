@@ -50,7 +50,7 @@ describe('the files of each scope', () => {
   it('reads the managed agents from the managed directory', () => {
     const root = tree({ 'managed/.claude/agents/auditor.md': named('auditor') });
     expect(filesOf({ configDir: join(root, 'config'), managedDir: join(root, 'managed') })).toEqual([
-      { kind: 'agent', name: 'auditor', scope: 'managed', path: join(root, 'managed', '.claude', 'agents', 'auditor.md') },
+      { kind: 'agent', name: 'auditor', fields: { name: 'auditor' }, scope: 'managed', path: join(root, 'managed', '.claude', 'agents', 'auditor.md') },
     ]);
   });
 
@@ -65,7 +65,7 @@ describe('the files of each scope', () => {
     expect(filesOf({ configDir: root })).toEqual([
       { kind: 'skill', name: 'writing', scope: 'user', path: join(root, 'skills', 'writing', 'SKILL.md') },
       { kind: 'skill', name: 'review', scope: 'user', path: join(root, 'commands', 'review.md') },
-      { kind: 'agent', name: 'scout', scope: 'user', path: join(root, 'agents', 'scout.md') },
+      { kind: 'agent', name: 'scout', fields: { name: 'scout' }, scope: 'user', path: join(root, 'agents', 'scout.md') },
       { kind: 'rule', name: 'CLAUDE.md', scope: 'user', path: join(root, 'CLAUDE.md') },
       { kind: 'rule', name: 'style.md', scope: 'user', path: join(root, 'rules', 'style.md') },
     ]);
@@ -85,7 +85,7 @@ describe('the files of each scope', () => {
     expect(filesOf({ configDir: join(root, 'config'), cwd: work })).toEqual([
       { kind: 'skill', name: 'build', scope: 'project', path: join(work, '.claude', 'skills', 'build', 'SKILL.md') },
       { kind: 'skill', name: 'ship', scope: 'project', path: join(work, '.claude', 'commands', 'ship.md') },
-      { kind: 'agent', name: 'tester', scope: 'project', path: join(work, '.claude', 'agents', 'tester.md') },
+      { kind: 'agent', name: 'tester', fields: { name: 'tester' }, scope: 'project', path: join(work, '.claude', 'agents', 'tester.md') },
       { kind: 'rule', name: 'CLAUDE.md', scope: 'project', path: join(work, 'CLAUDE.md') },
       { kind: 'rule', name: 'CLAUDE.md', scope: 'project', path: join(work, '.claude', 'CLAUDE.md') },
       { kind: 'rule', name: 'CLAUDE.local.md', scope: 'project', path: join(work, 'CLAUDE.local.md') },

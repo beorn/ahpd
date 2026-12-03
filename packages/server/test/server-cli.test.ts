@@ -268,10 +268,10 @@ describe('the flags of a run', () => {
     expect(said.code).toBe(2);
   });
 
-  it('refuses a bind address that exposes it with no token', async () => {
-    const said = await cli(['--stdio', '--host', '0.0.0.0', '--config-file', config]);
+  it('refuses a bind address that listens with no credential', async () => {
+    const said = await cli(['--host', '0.0.0.0', '--config-file', config]);
     expect(said.code).toBe(2);
-    expect(said.stderr).toContain('exposes this host');
+    expect(said.stderr).toContain('Network startup requires --connection-token');
   });
 
   it('refuses a --resource that is not the identifier the record wants', async () => {

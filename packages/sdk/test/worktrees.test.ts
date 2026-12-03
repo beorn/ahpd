@@ -1,12 +1,12 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { cpSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { chmodSync, cpSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHost as openHost } from '../src/host.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { gitWorktrees, worktreesOf } from '../src/repo/worktrees.js';
+import { gitBranches } from '../src/repo/git.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { fileResources } from '../src/resources/resources.js';
 import { localPath, uriOf } from '../src/resources/fileuri.js';
@@ -16,6 +16,7 @@ import type { GitDir, Worktrees } from '../src/types/worktrees.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { HostOptions } from '../src/types/host.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A working tree of a session's own.
@@ -51,7 +52,7 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
   // Awaited, with retries: on Windows a git a case started can hold a folder
   // for a moment after the case is over.
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
   vi.unstubAllEnvs();
 });
@@ -75,7 +76,7 @@ function repository(): string {
 }
 
 afterAll(async () => {
-  if (template !== undefined) await rm(template, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  if (template !== undefined) await clearFolderSoon(template);
   template = undefined;
 });
 
@@ -1214,7 +1215,7 @@ describe('a session with a working tree of its own', () => {
     // The commit it was cut from, which is where this session's work counts
     // from: the record keeps it so the counts survive a restart too.
     const commit = gitSync(['-C', where, 'rev-parse', 'HEAD']).trim();
-    expect(store.worktree?.('restarted')).toEqual({ repository: project(root), path: where, base: 'main', branch, commit });
+    expect(store.worktree?.('restarted')).toEqual({ repository: project(root), path: where, base: 'main', branch, commit, baseRef: 'refs/heads/main' });
 
     // A second host over the same store knows the tree only from the record.
     const second = host().accept(peer());
@@ -1225,6 +1226,77 @@ describe('a session with a working tree of its own', () => {
     await cleared(project(root), branch);
     expect(existsSync(where)).toBe(false);
     expect(store.worktree?.('restarted')).toBeUndefined();
+  });
+
+  it('records the full ref a session was cut from, and reads it back after a restart', async () => {
+    const root = repository();
+    const run = (...args: string[]): void => { gitSync(['-C', project(root), ...args]); };
+    // A remote whose `main` is fetched, so `origin/main` is a ref that resolves.
+    run('clone', '-q', '--bare', project(root), join(root, 'remote.git'));
+    run('remote', 'add', 'origin', join(root, 'remote.git'));
+    run('fetch', '-q', 'origin');
+    run('remote', 'set-head', 'origin', 'main');
+
+    const store = memorySessions();
+    const agent = echo({ path: project(root), pace: 0 });
+    const first = createHost({ path: root, agents: [agent], worktrees: gitWorktrees(), sessions: store });
+    const a = first.accept(peer());
+    await a.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
+    await a.handle({
+      method: 'createSession',
+      params: {
+        channel: 'ahp-session:/remote', provider: 'echo',
+        workingDirectories: [uriOf(project(root))],
+        config: { isolation: 'worktree', branch: 'origin/main' },
+      },
+    });
+    await firstSent(a, 'ahp-session:/remote');
+    const rows = await a.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } }) as {
+      items: { resource: string }[];
+    };
+    const id = rows.items[0]?.resource.replace('ahp-session:/', '') ?? '';
+    expect(store.worktree?.(id)).toMatchObject({ base: 'origin/main', baseRef: 'refs/remotes/origin/main' });
+
+    // A second host over the same store is what a restart is, and it reads the same record.
+    const second = createHost({ path: root, agents: [agent], worktrees: gitWorktrees(), sessions: store });
+    const b = second.accept(peer());
+    await b.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
+    await b.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } });
+    expect(store.worktree?.(id)).toMatchObject({ baseRef: 'refs/remotes/origin/main' });
+  });
+
+  it('reports the recorded base in the Git state as the full ref, the full name and the bare name', async () => {
+    const root = repository();
+    const run = (...args: string[]): void => { gitSync(['-C', project(root), ...args]); };
+    run('clone', '-q', '--bare', project(root), join(root, 'remote.git'));
+    run('remote', 'add', 'origin', join(root, 'remote.git'));
+    run('fetch', '-q', 'origin');
+    run('remote', 'set-head', 'origin', 'main');
+
+    const host = createHost({
+      path: root,
+      agents: [echo({ path: project(root), pace: 0 })],
+      worktrees: gitWorktrees(),
+      // The directory facts the host overlays the recorded base on: the branch
+      // name is the tree's own, and the base names are this host's answer.
+      directories: { meta: () => ({ git: { branchName: 'agents/named', hasGitHubRemote: false } }), refresh: async () => false },
+    });
+    const client = host.accept(peer());
+    await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
+    const uri = 'ahp-session:/named';
+    await client.handle({
+      method: 'createSession',
+      params: { channel: uri, provider: 'echo', workingDirectories: [uriOf(project(root))], config: { isolation: 'worktree', branch: 'origin/main' } },
+    });
+    await firstSent(client, uri);
+    const state = (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { _meta?: { git?: Record<string, unknown> } } };
+    }).snapshot.state;
+    expect(state._meta?.git).toMatchObject({
+      baseBranchRef: 'refs/remotes/origin/main',
+      baseBranchFullName: 'origin/main',
+      baseBranchName: 'main',
+    });
   });
 
   it('isolates a session whose host serves only the project itself', async () => {
@@ -1921,5 +1993,94 @@ describe('the git directory a machine for an isolated session is handed', () => 
     expect(asked[0]?.folder).toBeDefined();
     expect(asked[0]?.gitDir).toBeUndefined();
     expect(lines.filter((line) => line.includes(join(root, 'elsewhere', '.git')))).toHaveLength(1);
+  });
+});
+
+describe('a kept commit', () => {
+  /** A repository with one commit and a person's identity, the `commit` port run against. */
+  const repo = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-commit-'));
+    made.push(dir);
+    const run = (...args: string[]): void => { gitSync(['-C', dir, ...args]); };
+    run('init', '-q', '-b', 'main');
+    run('config', 'user.email', 'test@example.com');
+    run('config', 'user.name', 'Test');
+    writeFileSync(join(dir, 'tracked.txt'), 'tracked\n');
+    run('add', '-A');
+    run('commit', '-q', '-m', 'first');
+    return dir;
+  };
+
+  it('commits with the person\'s identity where one is configured', async () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'saved.txt'), 'kept\n');
+    await gitWorktrees().commit!(dir, 'kept work');
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%s']).trim()).toBe('kept work');
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%an <%ae>']).trim()).toBe('Test <test@example.com>');
+  });
+
+  it('commits as ahpd <ahpd@localhost> where git has no identity', async () => {
+    const dir = repo();
+    const run = (...args: string[]): void => { gitSync(['-C', dir, ...args]); };
+    run('config', '--unset', 'user.email');
+    run('config', '--unset', 'user.name');
+    // Git would otherwise make one up from the machine's name.
+    run('config', 'user.useConfigOnly', 'true');
+    writeFileSync(join(dir, 'saved.txt'), 'kept\n');
+    // No identity from the global or system config either, so the first run
+    // fails and the second commits as the host.
+    const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
+    process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    try {
+      await gitWorktrees().commit!(dir, 'kept work');
+    }
+    finally {
+      if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved.global;
+      if (saved.system === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+      else process.env.GIT_CONFIG_NOSYSTEM = saved.system;
+    }
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%an <%ae>']).trim()).toBe('ahpd <ahpd@localhost>');
+  });
+
+  it('commits a repository with signing on and a failing pre-commit hook, running neither', async () => {
+    const dir = repo();
+    const run = (...args: string[]): void => { gitSync(['-C', dir, ...args]); };
+    run('config', 'commit.gpgsign', 'true');
+    // A hook that would stop the commit, and mark that it ran.
+    const hook = join(dir, '.git', 'hooks', 'pre-commit');
+    writeFileSync(hook, '#!/bin/sh\necho ran > ran-by-hook\nexit 1\n');
+    chmodSync(hook, 0o755);
+    writeFileSync(join(dir, 'saved.txt'), 'kept\n');
+    await gitWorktrees().commit!(dir, 'kept work');
+    expect(gitSync(['-C', dir, 'log', '-1', '--format=%s']).trim()).toBe('kept work');
+    expect(existsSync(join(dir, 'ran-by-hook'))).toBe(false);
+  });
+});
+
+describe('the full ref a base names', () => {
+  it('answers a local branch, a remote branch, a remote with a slash and a local branch named like a remote one', async () => {
+    const root = repository();
+    const repo = project(root);
+    const run = (...args: string[]): void => { gitSync(['-C', repo, ...args]); };
+    run('remote', 'add', 'origin', 'https://example.com/origin.git');
+    run('remote', 'add', 'up/stream', 'https://example.com/up.git');
+    const head = gitSync(['-C', repo, 'rev-parse', 'HEAD']).trim();
+    run('update-ref', 'refs/remotes/origin/main', head);
+    run('update-ref', 'refs/remotes/up/stream/x', head);
+    // A local branch named like a remote one, which git reads before the remote.
+    run('branch', 'origin/x');
+    const port = gitWorktrees();
+    // `main` is a local branch; `origin/main` is the branch `main` of `origin`.
+    expect(await port.baseRefOf?.(repo, 'main')).toBe('refs/heads/main');
+    expect(await port.baseRefOf?.(repo, 'origin/main')).toBe('refs/remotes/origin/main');
+    // A full ref is taken as it is where it resolves, however its remote is spelt.
+    expect(await port.baseRefOf?.(repo, 'refs/remotes/up/stream/x')).toBe('refs/remotes/up/stream/x');
+    // The local `origin/x` wins over the remote of the same spelling.
+    expect(await port.baseRefOf?.(repo, 'origin/x')).toBe('refs/heads/origin/x');
+    // A base that names no ref is no answer, and `HEAD` names none of its own.
+    expect(await port.baseRefOf?.(repo, 'no-such-branch')).toBeUndefined();
+    expect(await port.baseRefOf?.(repo, 'HEAD')).toBeUndefined();
   });
 });

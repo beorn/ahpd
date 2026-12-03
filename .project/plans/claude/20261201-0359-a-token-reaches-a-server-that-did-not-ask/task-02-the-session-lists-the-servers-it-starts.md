@@ -1,6 +1,6 @@
 ---
 title: The session lists the servers it starts
-status: implemented
+status: done
 depends: []
 layer: "agent-claude"
 refs:

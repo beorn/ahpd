@@ -12,14 +12,17 @@ import { configOf } from '../sessions/remotesession.js';
 import { agentRefusal, CLOSING, noProvider } from './common.js';
 import { defaultAgentFor } from './defaultagent.js';
 import { heldToGrants, refusalReason } from './gate.js';
+import { mustReach } from './reach.js';
+import { accessLine, actorOf, actorOfConnection } from './accesslines.js';
 import {
-  newChatScratchFolder, readCreateChatWorkspaceMeta, removeChatScratchFolder, requireNonScratchChatFolder,
+  newChatScratchFolder, readCreateChatWorkspaceMeta, removeScratchFolder, requireNonScratchChatFolder,
   requireWorkspaceAuthority,
 } from './chatworkspace.js';
 import { mayUseAgent, ownershipOf } from '../agents/usable.js';
 import { multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { freshTurnIds, readCreateSessionImportMeta, takeImport } from './sessionimport.js';
 import { chatIdFor, named, ROOT, schemeOf, spaceOf } from './channels.js';
+import { acceptFlowControl, createWindow, deliver, hold as holdWindow, release } from './windowed.js';
 import { getAgentHostChatId } from '../vscode/chatid.js';
 import { chatUriFormatOf, isShapedChatUri } from '../vscode/chatminting.js';
 import { preambleOf, withPreamble } from './preamble.js';
@@ -32,6 +35,7 @@ import { readSkillArgumentHint } from '../vscode/skillcustomizationmeta.js';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import type { ChatOrigin, ChatSummary, SubscribeView } from '@microsoft/agent-host-protocol';
 import type { Bag } from '../types/common.js';
+import type { Defer } from '../types/rpc.js';
 import type { Agent } from '../types/agent.js';
 import type { Session } from '../types/session.js';
 import type { Claimed, Held, LiveSubagent } from './state.js';
@@ -58,7 +62,7 @@ const walked = new WeakSet<Agent>();
  * exists.
  */
 export interface SessionMethods {
-  subscribe: (params: Record<string, unknown>) => Promise<unknown>;
+  subscribe: (params: Record<string, unknown>, defer?: Defer) => Promise<unknown>;
   fetchTurns: (params: Record<string, unknown>) => Promise<unknown>;
   completions: (params: Record<string, unknown>) => Promise<unknown>;
   listSessions: (params: Record<string, unknown>) => Promise<unknown>;
@@ -247,6 +251,20 @@ export function createChatMover(ctx: HostContext): (
     ctx.keepChatOwnConfigValues(into, chatUri, ownValues);
     // The peers it works beside, which are the chat's own from here on.
     if (folders !== undefined) beside.set(chatUri, folders);
+    /*
+     * The trees the chat's own move made go with it: a tree left with the
+     * session the chat left would keep the one it joined from offering it as
+     * a folder, and would be removed with a session nobody works in it from.
+     * A chat moved back keeps the record it already has once.
+     */
+    const sourceTrees = kept.additionalWorktrees?.(idOf(found.uri)) ?? [];
+    const carriedTrees = sourceTrees.filter((one) => one.chat === chatUri);
+    if (carriedTrees.length > 0) {
+      kept.setAdditionalWorktrees?.(idOf(found.uri), sourceTrees.filter((one) => one.chat !== chatUri));
+      const destinationTrees = kept.additionalWorktrees?.(idOf(into)) ?? [];
+      const knownTrees = new Set(destinationTrees.map((one) => one.path));
+      kept.setAdditionalWorktrees?.(idOf(into), [...destinationTrees, ...carriedTrees.filter((one) => !knownTrees.has(one.path))]);
+    }
     ctx.chatRelaunches.set(chatUri, {
       credentials: tokensFor(serving.provider),
       directory: ctx.chatRelaunches.get(chatUri)?.directory ?? held.workingDirectory,
@@ -544,7 +562,10 @@ export function createChatMover(ctx: HostContext): (
       const owner = kept.owner(idOf(to));
       const refusal = await ctx.admitted(connection?.principal ?? (owner === undefined ? undefined : ctx.principalFor(owner)),
         ctx.charged.get(to)?.scope, dest.config, serving.provider, to, owner);
-      if (refusal !== undefined) throw new RpcError(-32009, refusal);
+      if (refusal !== undefined) {
+        accessLine(log, 'deny', actorOfConnection(connection), { action: 'chat:move', resource: to, rule: 'admission', reason: refusal });
+        throw new RpcError(-32009, refusal);
+      }
       if (byChat.get(chatUri)?.uri !== found.uri || sessions.get(found.uri) !== held)
         throw refused('notMovable', `Chat ${chatUri} can't be moved.`);
       if (sessions.get(to) !== dest) throw refused('destinationNotFound', `Session ${to} is not available.`);
@@ -556,6 +577,22 @@ export function createChatMover(ctx: HostContext): (
     return await movedTo(chatUri, found, held, to, anchor, tokensFor);
   };
 }
+
+/**
+ * The hidden context of a side chat: the person's selection under its own
+ * line, then the source turn's text, each where there is one.
+ *
+ * The selection is put under "Selected text:", and before the source, as VS
+ * Code's `injectSideChatContext` puts it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/sideChat/sideChatContext.ts#L82-L111
+ */
+const sideChatContext = (source: string | undefined, selection: string | undefined): string | undefined => {
+  const parts = [
+    selection === undefined ? undefined : `Selected text:\n\n${selection}`,
+    source === undefined || source === '' ? undefined : source,
+  ].filter((one): one is string => one !== undefined);
+  return parts.length === 0 ? undefined : parts.join('\n\n');
+};
 
 export function createSessionMethods(ctx: HostContext, conn: ConnectionContext): SessionMethods {
   const { connection } = conn;
@@ -754,7 +791,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
      * one and answers it `-32001` naming a channel it is actively serving,
      * which reads like a session that does not exist.
      */
-    subscribe: async (params) => {
+    subscribe: async (params, defer) => {
       const channel = String(params.channel ?? '');
       /*
        * Text still in the window goes out before the snapshot is read.
@@ -777,6 +814,14 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       const meant = meantBy(channel);
       if (!visible(connection, meant)) throw new RpcError(-32001, `Resource not available to this client: ${channel}`);
       /*
+       * A TCP channel is this connection's own socket rather than state this
+       * host holds: its subscribe answers the accepted limits and an empty
+       * snapshot, and its bytes travel through the window that subscription
+       * makes. Only the connection that opened the channel has it, so any
+       * other connection's subscribe is answered `NotFound` there.
+       */
+      if (schemeOf(meant) === 'ahp-tcp') return conn.tcp.subscribe(meant, params, defer);
+      /*
        * The view, read here because the snapshot is what it shapes.
        *
        * A subscribe that names none is owed every turn a chat retains, so the
@@ -796,6 +841,12 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2130-L2199
        */
       const placed = schemeOf(channel) !== 'ahp-otlp' && schemeOf(channel) !== 'ahp-resource-watch';
+      /*
+       * The accepted flow control, for a non-root placed channel that offered
+       * one. Read before the snapshot: a bad offer is refused before anything
+       * is read for the channel, and the answer's shape is decided by it.
+       */
+      const flow = placed ? acceptFlowControl(meant, params) : undefined;
       const watched = connection.activeSubscriptions.has(meant);
       const place = (watched ? conn.subscriptions.get(meant) : undefined) ?? {};
       if (placed) conn.subscriptions.set(meant, place);
@@ -812,6 +863,45 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       }
       if (!kept()) throw overtaken();
       if (placed) conn.subscriptions.set(meant, {});
+      /*
+       * A windowed channel is answered with the accepted limits rather than a
+       * snapshot, and its snapshot is sent on the channel, in pieces where the
+       * credit asks for them. The window takes the place for the life of the
+       * subscription, and everything sent for the channel goes through it.
+       */
+      if (flow !== undefined) {
+        const window = createWindow(meant, flow, connection.peer);
+        holdWindow(window);
+        conn.windows.set(meant, window);
+        connection.activeSubscriptions.add(meant);
+        ctx.clearBaselineDebt(connection.clientId, meant);
+        openedBy(meant, connection.clientId, ownerFor(connection));
+        ctx.touch(meant);
+        ctx.reconcile();
+        if (snapshot !== undefined) {
+          projectSnapshot(connection, channel, snapshot);
+          deliver(window, 'channel/snapshot', { channel: meant, snapshot });
+          // What was dispatched while the snapshot was taken goes after it,
+          // through the window like every other message on the channel.
+          const at = typeof snapshot.fromSeq === 'number' ? snapshot.fromSeq : 0;
+          for (const held of replayable) {
+            if (held.channel === meant && held.serverSeq > at) {
+              const envelope = projectActionForClient(connection, held);
+              if (envelope !== undefined) deliver(window, 'action', envelope);
+            }
+          }
+        }
+        /*
+         * The result answers before any data message for the subscription, so
+         * the window is released only once the result has been written. Where
+         * the handler is called without the wire's hook - a test reading the
+         * result directly - there is no result write to wait for, and the
+         * snapshot goes out now.
+         */
+        if (defer === undefined) release(window);
+        else defer(() => release(window));
+        return { flowControl: flow };
+      }
       // A stateless channel is watched from here on and answered with no
       // snapshot, and nothing of it is held to replay.
       if (snapshot === undefined) {
@@ -1103,6 +1193,9 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           // declares one.
           argumentHint: readSkillArgumentHint(entry as { _meta?: Record<string, unknown> }),
           isSkill: entry.type === 'skill',
+          // A skill's `SKILL.md`, or an `agent-builtin:` uri for one with no
+          // file. The answer below links only a `file:` one.
+          ...(typeof entry.uri === 'string' ? { uri: entry.uri } : {}),
         }));
       /*
        * Which of the backend-wide commands are skills.
@@ -1112,19 +1205,25 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * customizations can, and a skill is a leaf of one of them. Read
        * once per answer rather than per item.
        */
-      const skillsOf = (provider: string): Set<string> => {
-        const out = new Set<string>();
+      const skillsOf = (provider: string): Map<string, string | undefined> => {
+        const out = new Map<string, string | undefined>();
         for (const entry of about(provider).customizations) {
           const children = Array.isArray(entry.children) ? entry.children as Bag[] : [];
           for (const leaf of children.length > 0 ? children : [entry]) {
-            if (leaf.type === 'skill' && typeof leaf.name === 'string') out.add(leaf.name);
+            if (leaf.type === 'skill' && typeof leaf.name === 'string') {
+              out.set(leaf.name, typeof leaf.uri === 'string' ? leaf.uri : undefined);
+            }
           }
         }
         return out;
       };
       const skilled = (provider: string) => {
         const skills = skillsOf(provider);
-        return about(provider).commands.map((command) => ({ ...command, isSkill: skills.has(command.name) }));
+        return about(provider).commands.map((command) => ({
+          ...command,
+          isSkill: skills.has(command.name),
+          uri: skills.get(command.name),
+        }));
       };
       /*
        * ...but an empty list means *not known yet*, not *none*.
@@ -1186,42 +1285,77 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
          */
         .slice(0, typed === '' ? 500 : 50);
       return {
-        items: matches.map((command) => ({
-          // The space only when it takes an argument: a trailing space on
-          // a command that takes none is a character somebody deletes.
-          insertText: command.argumentHint ? `/${command.name} ` : `/${command.name}`,
-          rangeStart: start,
-          rangeEnd: offset,
-          attachment: {
-            type: 'simple',
-            label: `/${command.name}`,
-            ...(command.description ? { modelRepresentation: command.description } : {}),
-            /*
-             * What makes it a *command* rather than a line of text.
-             *
-             * The protocol declares `SimpleMessageAttachment` with a label
-             * and no notion of a slash command, so the reference client
-             * reads one out of `_meta`: a bag carrying `command` is a
-             * slash command, one carrying `uri` is a skill, and a bag
-             * carrying neither is dropped without a word. That is the
-             * whole reason a menu can come back full and draw empty -
-             * every item was answered and none was a command.
-             *
-             * `description` is the second column and `argumentHint` is
-             * the ghost text after an accepted one.
-             */
-            _meta: {
-              command: command.name,
-              // A skill, said so: the reference client keeps a runtime
-              // skill in an automation's text only when the flag is
-              // there, and drops it as a command it cannot find a file
-              // for otherwise. `true` or absent, the way it is read.
-              ...(command.isSkill ? { isSkill: true } : {}),
-              ...(command.description ? { description: command.description } : {}),
-              ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
-            },
-          },
-        })),
+        items: matches.map((command) => {
+          /*
+           * Where a skill's file is, when it has one.
+           *
+           * A leaf's `uri` is its `SKILL.md` for a skill on disk and an
+           * `agent-builtin:` uri for one the CLI ships, or no uri at all on a
+           * backend-wide list that names none. Only a `file:` uri is a file a
+           * window can open, so anything else keeps the command shape.
+           */
+          const file = command.isSkill && typeof command.uri === 'string' && command.uri.startsWith('file:')
+            ? command.uri
+            : undefined;
+          return {
+            // The space only when it takes an argument: a trailing space on
+            // a command that takes none is a character somebody deletes. A
+            // skill's link always has one, as VS Code's skill completion does.
+            insertText: file !== undefined || command.argumentHint ? `/${command.name} ` : `/${command.name}`,
+            rangeStart: start,
+            rangeEnd: offset,
+            attachment: file === undefined
+              ? {
+                /*
+                 * What makes it a *command* rather than a line of text.
+                 *
+                 * The protocol declares `SimpleMessageAttachment` with a label
+                 * and no notion of a slash command, so the reference client
+                 * reads one out of `_meta`: a bag carrying `command` is a
+                 * slash command, and a bag carrying neither that nor the
+                 * deprecated `uri` is dropped without a word. That is the
+                 * whole reason a menu can come back full and draw empty -
+                 * every item was answered and none was a command.
+                 *
+                 * `description` is the second column and `argumentHint` is
+                 * the ghost text after an accepted one.
+                 */
+                type: 'simple',
+                label: `/${command.name}`,
+                ...(command.description ? { modelRepresentation: command.description } : {}),
+                _meta: {
+                  command: command.name,
+                  // A skill, said so: the reference client keeps a runtime
+                  // skill in an automation's text only when the flag is
+                  // there, and drops it as a command it cannot find a file
+                  // for otherwise. `true` or absent, the way it is read.
+                  ...(command.isSkill ? { isSkill: true } : {}),
+                  ...(command.description ? { description: command.description } : {}),
+                  ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+                },
+              }
+              : {
+                /*
+                 * VS Code's resource shape for a skill's file: the window draws
+                 * a link that opens it. `displayKind` says it is a skill, so ahpd
+                 * and a backend skip it rather than read it as an attachment,
+                 * and `_meta` carries only the menu's two fields, and is left
+                 * out when it would hold neither.
+                 * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostSkillCompletionProvider.ts#L71-L87
+                 */
+                type: 'resource',
+                uri: file,
+                label: `/${command.name}`,
+                displayKind: 'skill',
+                ...(command.description || command.argumentHint ? {
+                  _meta: {
+                    ...(command.description ? { description: command.description } : {}),
+                    ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+                  },
+                } : {}),
+              },
+          };
+        }),
       };
     },
     /**
@@ -1441,8 +1575,11 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           if (placed?.trusted === true) {
             const plugin = options.agentStarts?.[provider];
             const folder = placed.workingDirectory ?? (Array.isArray(params.workingDirectories) && typeof params.workingDirectories[0] === 'string' ? params.workingDirectories[0] : undefined);
-            if (folder === undefined ? plugin?.can?.('session:trust') !== true : !mayTrust(plugin, folder))
-              throw new RpcError(-32009, refusalReason(`plugin:${plugin?.by ?? 'unknown'}`, 'session:trust'), {});
+            if (folder === undefined ? plugin?.can?.('session:trust') !== true : !mayTrust(plugin, folder)) {
+              const by = `plugin:${plugin?.by ?? 'unknown'}`;
+              accessLine(log, 'deny', actorOf(by, { kind: 'plugin' }), { action: 'session:trust', method: 'createSession', provider, rule: 'grant', grant: 'session:trust', reason: refusalReason(by, 'session:trust') });
+              throw new RpcError(-32009, refusalReason(by, 'session:trust'), {});
+            }
           }
           if (placed?.computer !== undefined) {
             /*
@@ -1453,8 +1590,10 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
              */
             const who = connection.principal;
             if (heldToGrants(connection, options.users !== undefined) && computerSource(placed.computer) !== undefined
-              && who !== undefined && !who.can('computer:write'))
+              && who !== undefined && !who.can('computer:write')) {
+              accessLine(log, 'deny', actorOfConnection(connection), { action: 'computer:write', method: 'createSession', provider, rule: 'grant', grant: 'computer:write', reason: refusalReason(who.id, 'computer:write') });
               throw new RpcError(-32009, refusalReason(who.id, 'computer:write'), {});
+            }
             config.computer = placed.computer;
           }
           /*
@@ -1468,6 +1607,15 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           const wanted = (Array.isArray(params.workingDirectories) ? params.workingDirectories : [])
             .filter((entry): entry is string => typeof entry === 'string')
             .map((entry) => localPath(entry));
+          /*
+           * A session works where the person reaches. Every folder the client
+           * named is checked before the session is made, and one outside the
+           * folders refuses the request rather than being dropped: a session
+           * quietly working somewhere else would answer for a folder it was
+           * never given.
+           */
+          const reach = mustReach(options, connection, log);
+          for (const folder of wanted) await reach(folder);
           const asked = placed?.workingDirectory !== undefined ? localPath(placed.workingDirectory) : wanted[0];
           // None named, the daemon's `workspacelessFolder` says where it works.
           const where = asked ?? await scratchFolder(uri);
@@ -1479,14 +1627,17 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           // The folder an agent trusted, kept before the backend starts, as a
           // plugin's trusted start keeps it, so a restart trusts it again.
           if (placed?.trusted === true) kept.setTrustedFolder?.(idOf(uri), where);
-          await resolveCreatedSessionConfig(uri, where, config, connection.principal);
+          await resolveCreatedSessionConfig(uri, where, config, connection.principal, false, peers.length + 1);
           /*
            * Checked before the machine is made, so a refused session makes
            * none, against the computer the client asked for and the scope the
            * session is charged to.
            */
           const refused = await admitted(connection.principal, charged.get(uri)?.scope, config, provider, uri, ownerFor(connection));
-          if (refused !== undefined) throw new RpcError(-32009, refused);
+          if (refused !== undefined) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', resource: uri, rule: 'admission', reason: refused });
+            throw new RpcError(-32009, refused);
+          }
           /*
            * A worktree session runs in the folder the client picked until its
            * first send, which makes the tree and starts the session again in
@@ -1571,6 +1722,12 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
             if (here?.size === 0) presence.delete(idOf(uri));
             throw error;
           }
+          /*
+           * A session made on a marked id is the conversation this host let
+           * go, made its own again: the mark goes with it, so the next
+           * listing offers it as any other session of this host's.
+           */
+          kept.unmark?.(idOf(uri));
           // The tree its first send makes, owed as the start again that send
           // runs - unless the session was made from a conversation, whose tree
           // was cut before it started.
@@ -1647,7 +1804,10 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           throw new RpcError(INVALID_PARAMS, 'The default chat uses its session\'s agent.');
         if (requested !== held.agent) {
           const refused = await admitted(connection.principal, charged.get(uri)?.scope, held.config, named, uri, kept.owner(idOf(uri)) ?? ownerFor(connection));
-          if (refused !== undefined) throw new RpcError(-32009, refused);
+          if (refused !== undefined) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'chat:agent', resource: uri, rule: 'admission', reason: refused });
+            throw new RpcError(-32009, refused);
+          }
           if (sessions.get(uri) !== held)
             throw new RpcError(AhpErrorCodes.SessionNotFound, `Session not found: ${uri}`);
         }
@@ -1659,6 +1819,18 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * here; one that is well formed is checked against what the session and
        * the request allow before a chat exists to put in it.
        */
+      /*
+       * Whether a side chat is asked to leave out the text of the turn it was
+       * made from. Read before the source, and refused when the value is not
+       * a boolean or the source is not a side chat, in VS Code's words.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2613-L2616
+       */
+      const withoutSourceContextFlag = bag(params._meta)['vscode.sideChatWithoutContext'];
+      if (withoutSourceContextFlag !== undefined && typeof withoutSourceContextFlag !== 'boolean')
+        throw new RpcError(INVALID_PARAMS, 'Invalid createChat side-chat context metadata');
+      if (withoutSourceContextFlag !== undefined && bag(params.source).kind !== 'sideChat')
+        throw new RpcError(INVALID_PARAMS, 'Invalid createChat side-chat context metadata');
+      const withoutSourceContext = withoutSourceContextFlag === true;
       const askedWorkspace = readCreateChatWorkspaceMeta(bag(params._meta));
       if (askedWorkspace === 'invalid') throw new RpcError(INVALID_PARAMS, 'Invalid chat workspace');
       const workspace = askedWorkspace;
@@ -1667,7 +1839,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           owner: kept.owner(idOf(uri)),
           principal: connection.principal,
           root: connection.root === true,
-        });
+        }, log);
         const sourceKind = bag(params.source).kind;
         if (params.workingDirectories !== undefined || sourceKind === 'fork' || sourceKind === 'sideChat')
           throw new RpcError(INVALID_PARAMS, 'A chat workspace cannot be combined with working directories, a fork or a side chat.');
@@ -1808,6 +1980,18 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
            * backend has never seen it.
            */
           const sourceAgent = getProviderForChat(held, from.chat.chatUri);
+          /*
+           * What the new chat says it was made from, kept for as long as it
+           * is: the summary is re-sent whole on every change, so an origin
+           * given only on `session/chatAdded` would be said once and then
+           * overwritten with `user`. A selection is kept as the protocol
+           * declares it, and only when it has text.
+           */
+          const picked = (source as { selection?: unknown }).selection as { text?: unknown; responsePartId?: unknown } | undefined;
+          const selection = kind === 'sideChat' && typeof picked === 'object' && picked !== null
+            && typeof picked.text === 'string' && picked.text !== ''
+            ? { text: picked.text, ...(typeof picked.responsePartId === 'string' ? { responsePartId: picked.responsePartId } : {}) }
+            : undefined;
           if (kind === 'fork') {
             if (sourceAgent.chats?.fork !== true)
               throw new RpcError(INVALID_PARAMS, `${sourceAgent.provider} cannot fork a chat from a turn`);
@@ -1840,20 +2024,14 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
             const said = typeof message === 'object' && message !== null
               ? (message as { text?: unknown }).text
               : undefined;
-            made = { context: typeof said === 'string' ? said : '' };
+            // The source turn's text, and the selection under `send`, each
+            // where there is one: a flagged chat takes only the selection.
+            const context = sideChatContext(
+              withoutSourceContext ? undefined : typeof said === 'string' ? said : '',
+              ctx.sideChatSelection === 'send' ? selection?.text : undefined,
+            );
+            made = context === undefined ? undefined : { context };
           }
-          /*
-           * What the new chat says it was made from, kept for as long as it
-           * is: the summary is re-sent whole on every change, so an origin
-           * given only on `session/chatAdded` would be said once and then
-           * overwritten with `user`. A selection is kept as the protocol
-           * declares it, and only when it has text.
-           */
-          const picked = (source as { selection?: unknown }).selection as { text?: unknown; responsePartId?: unknown } | undefined;
-          const selection = kind === 'sideChat' && typeof picked === 'object' && picked !== null
-            && typeof picked.text === 'string' && picked.text !== ''
-            ? { text: picked.text, ...(typeof picked.responsePartId === 'string' ? { responsePartId: picked.responsePartId } : {}) }
-            : undefined;
           origin = { kind, chat: String(source.chat ?? ''), turnId, ...(selection !== undefined ? { selection } : {}) };
         }
       }
@@ -1911,6 +2089,9 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * it on the next write.
        */
       if (origin !== undefined) madeFrom.set(chatUri, origin);
+      // And whether it leaves the source turn's text out, read by the record
+      // `spawn` writes as the origin is.
+      if (withoutSourceContext) ctx.withoutSourceContext.add(chatUri);
       /*
        * A fork's copied local turns, kept for the new chat before it opens, as
        * the reference records the forked ones before it creates the chat.
@@ -1959,6 +2140,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       }
       catch (error) {
         madeFrom.delete(chatUri);
+        ctx.withoutSourceContext.delete(chatUri);
         if (asked.length > 0) beside.delete(chatUri);
         if (fromChat !== undefined && made?.seed !== undefined) ctx.deleteLocalTurns(uri, chatUri, made.seed);
         kept.setChatFlags(idOf(uri), chatUri, 0);
@@ -1998,7 +2180,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           });
         }
         catch (error) {
-          if (workspace.kind === 'scratch') await removeChatScratchFolder(directory);
+          if (workspace.kind === 'scratch') await removeScratchFolder(directory);
           await methods.disposeChat({ channel: chatUri });
           throw error;
         }
@@ -2038,6 +2220,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       byChat.delete(chatUri);
       ctx.chatRelaunches.delete(chatUri);
       madeFrom.delete(chatUri);
+      ctx.withoutSourceContext.delete(chatUri);
       ctx.chatInteractivity.delete(chatUri);
       ctx.chatTools.delete(chatUri);
       ctx.links.forgetChat(chatUri);
@@ -2156,9 +2339,20 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       const asked = one ?? (Array.isArray(params.workingDirectories)
         ? params.workingDirectories.find((entry) => typeof entry === 'string')
         : undefined);
+      /*
+       * How many folders the session will start with, when this form names
+       * them: `worktreeFolders` is offered unless that is fewer than two. A
+       * form that names no folder leaves the count out, as a session not yet
+       * created does not know its other folders.
+       */
+      const named = Array.isArray(params.workingDirectories)
+        ? params.workingDirectories.filter((entry) => typeof entry === 'string').length
+        : undefined;
+      const folderCount = named ?? (typeof one === 'string' ? 1 : undefined);
       const mine = await isolating(
         typeof asked === 'string' ? localPath(asked) : dir,
         typeof answered.isolation === 'string' ? answered.isolation : undefined,
+        folderCount,
       );
       /*
        * The same picker a session of this host's own is created with, asked

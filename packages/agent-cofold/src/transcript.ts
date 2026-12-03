@@ -55,6 +55,16 @@ const INTERRUPTED: Bag = {
 };
 
 /**
+ * The error a turn ends with when its run was left `running` by a process that
+ * went away. It is the same error as `INTERRUPTED`, without the resume: no
+ * pending question is what a resume would continue.
+ */
+const CUT_OFF: Bag = {
+  kind: 'error',
+  error: { errorType: 'executionInterrupted', message: 'The agent was interrupted before this request finished.' },
+};
+
+/**
  * When a part ran, from the times cofold 0.4.1 writes on each part; a
  * conversation written before has none, and its message's own time is the end
  * of the reply, which says neither.
@@ -247,6 +257,8 @@ export async function turnsOf(
   const waiting = new Map<string, Waiting>();
   /** The turns whose run a restart left paused, by their message's id. */
   const interrupted = new Set<string>();
+  /** The turns whose run a process left `running`, by their message's id. */
+  const cutOff = new Set<string>();
   /**
    * The error part each failed run ended its turn with, by its message's id,
    * from the outcome its `run.finished` event keeps: the failure a client was
@@ -290,13 +302,18 @@ export async function turnsOf(
       /*
        * A run a restart left paused reads back as VS Code reads a turn still
        * running when its agent went away: interrupted, an error a client may
-       * resume, which continues the run on its question.
+       * resume, which continues the run on its question. A run a process left
+       * `running` reads back as the same error, and cannot be resumed: there is
+       * no question to continue it on.
        */
       ending.set(
         run.inputMessageId,
-        run.status === 'failed' || run.status === 'awaiting' ? 'error' : run.status === 'cancelled' ? 'cancelled' : 'complete',
+        run.status === 'failed' || run.status === 'awaiting' || run.status === 'running'
+          ? 'error'
+          : run.status === 'cancelled' ? 'cancelled' : 'complete',
       );
       if (run.status === 'awaiting') interrupted.add(run.inputMessageId);
+      if (run.status === 'running') cutOff.add(run.inputMessageId);
       const spent = Date.parse(run.updatedAt) - Date.parse(run.createdAt);
       if (Number.isFinite(spent) && spent >= 0) duration.set(run.inputMessageId, spent);
     }
@@ -336,7 +353,8 @@ export async function turnsOf(
    * The turn as the contract wants it, so a half-built one never leaves.
    *
    * A paused run's turn ends with VS Code's error for a turn cut off, after its
-   * parts, marked resumable, since a resume continues the run.
+   * parts, marked resumable, since a resume continues the run. A run left
+   * `running` ends with the same error, unmarked: no question continues it.
    * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/actions.ts#L499-L500
    */
   /*
@@ -351,7 +369,11 @@ export async function turnsOf(
     message: turn.message,
     responseParts: interrupted.has(turn.id)
       ? [...turn.parts, { ...INTERRUPTED }]
-      : [...endedParts(turn.parts), ...(failure.has(turn.id) ? [{ ...failure.get(turn.id) }] : [])],
+      : [
+        ...endedParts(turn.parts),
+        ...(failure.has(turn.id) ? [{ ...failure.get(turn.id) }] : []),
+        ...(cutOff.has(turn.id) ? [{ ...CUT_OFF }] : []),
+      ],
     usage: turn.usage,
     state: turn.state,
     ...(turn.duration !== undefined ? { duration: turn.duration } : {}),

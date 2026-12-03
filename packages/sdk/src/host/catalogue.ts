@@ -15,6 +15,7 @@ import type { Session } from '../types/session.js';
 import type { WireTurn } from '../types/wire.js';
 import type { Held, LiveSubagent } from './state.js';
 import type { HostContext } from './context.js';
+import { AGENT_MERGE_META_KEY, agentMergeActivity } from './systemturnactivity.js';
 import type { Turn } from '@microsoft/agent-host-protocol';
 
 /**
@@ -254,6 +255,26 @@ export function createCatalogue(ctx: HostContext): Catalogue {
    */
   const getChatOrigin = (chat?: string): Bag => (chat === undefined ? undefined : madeFrom.get(chat)) ?? { kind: 'user' };
   /**
+   * The later of two ISO times, as the later one is spelled, and the one that
+   * reads as a time where the other does not.
+   */
+  const laterOf = (one: string | undefined, other: string | undefined): string | undefined => {
+    const at = one === undefined ? Number.NaN : Date.parse(one);
+    const bt = other === undefined ? Number.NaN : Date.parse(other);
+    if (!Number.isFinite(bt)) return one;
+    if (!Number.isFinite(at)) return other;
+    return bt > at ? other : one;
+  };
+  /**
+   * The time a chat's last archive or restore moved it to, where this host
+   * kept one: a chat's row is read from its state, which no archive action
+   * carries a time in, so this is where the new `modifiedAt` is read.
+   */
+  const chatArchivedAt = (uri: string): string | undefined => {
+    const session = sessionHolding(uri);
+    return session === undefined ? undefined : kept.archivedAt?.(idOf(session), uri);
+  };
+  /**
    * One chat, as its session's catalogue lists it: the summary fields of the
    * state the chat holds.
    *
@@ -286,7 +307,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       // chat marked read is read whatever the backend says next, and the flags
       // are this host's to remember - no backend has heard of them.
       status: chat.status() | kept.chatFlags(idOf(session), uri),
-      modifiedAt: chat.modifiedAt(),
+      modifiedAt: laterOf(chat.modifiedAt(), kept.archivedAt?.(idOf(session), uri)) ?? chat.modifiedAt(),
       ...(chat.activity() !== undefined ? { activity: chat.activity() } : {}),
       // The same answer the chat's own state gives. A summary that left it out
       // while the state carried it would be two answers to one question.
@@ -306,9 +327,12 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     ...(state.provider !== undefined ? { provider: state.provider } : {}),
     title: String(state.title ?? ''),
     status: Number(state.status ?? Status.Idle),
-    modifiedAt: String(state.modifiedAt ?? ''),
+    modifiedAt: laterOf(String(state.modifiedAt ?? ''), chatArchivedAt(uri)) ?? '',
     ...(state.activity !== undefined ? { activity: state.activity } : {}),
     interactivity: state.interactivity ?? 'full',
+    ...(Array.isArray(state.workingDirectories)
+      ? { workingDirectories: (state.workingDirectories as unknown[]).map(String) }
+      : {}),
     ...(state.movable === true ? { movable: true } : {}),
   });
 
@@ -610,6 +634,25 @@ export function createCatalogue(ctx: HostContext): Catalogue {
   };
   /** The activity bits of a status, without the session's own two flags. */
   const activityBits = (status: number): number => status & (Status.IsRead - 1);
+  /** The repairs an Agent Merge repair turn's message marks, when its `_meta` names them. */
+  const agentMergeActionsOf = (state: Bag | undefined): readonly string[] | undefined => {
+    const turn = state?.activeTurn;
+    if (typeof turn !== 'object' || turn === null) return undefined;
+    const message = (turn as Bag).message;
+    if (typeof message !== 'object' || message === null) return undefined;
+    const meta = (message as Bag)._meta;
+    if (typeof meta !== 'object' || meta === null) return undefined;
+    const marked = (meta as Bag)[AGENT_MERGE_META_KEY];
+    if (typeof marked !== 'object' || marked === null) return undefined;
+    const actions = (marked as Bag).actions;
+    return Array.isArray(actions) ? actions.filter((one): one is string => typeof one === 'string') : undefined;
+  };
+  /** A chat's activity for its session's summary: the agent's own, else the repair turn's label. */
+  const chatActivityOf = (state: Bag | undefined): string | undefined => {
+    if (state !== undefined && typeof state.activity === 'string') return state.activity;
+    const actions = agentMergeActionsOf(state);
+    return actions === undefined ? undefined : agentMergeActivity(actions);
+  };
   /**
    * Every chat of a running session, worker chats included, each with what
    * its state says: its status, activity and last change. A chat whose state
@@ -620,12 +663,12 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     ...[...held.chats].map(([uri, chat]) => {
       const state = ctx.stateOf(uri);
       return state === undefined
-        ? { uri, status: chat.status(), activity: chat.activity(), modifiedAt: chat.modifiedAt() }
+        ? { uri, status: chat.status(), activity: chat.activity(), modifiedAt: laterOf(chat.modifiedAt(), chatArchivedAt(uri)) ?? chat.modifiedAt() }
         : {
           uri,
           status: Number(state.status ?? Status.Idle),
-          activity: typeof state.activity === 'string' ? state.activity : undefined,
-          modifiedAt: String(state.modifiedAt ?? ''),
+          activity: chatActivityOf(state),
+          modifiedAt: laterOf(String(state.modifiedAt ?? ''), chatArchivedAt(uri)) ?? '',
         };
     }),
     ...[...subagents].filter(([, ref]) => sessions.get(ref.session) === held).map(([uri]) => {
@@ -676,10 +719,17 @@ export function createCatalogue(ctx: HostContext): Catalogue {
    * forward only, so a chat that goes takes nothing back with it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostStateManager.ts#L3325-L3332
    */
-  const modifiedOf = (held: Held): string => {
+  const modifiedOf = (uri: string, held: Held): string => {
     const latest = aggregateChatSummaries(held).modifiedAt;
     const current = Date.parse(held.modifiedAt);
     if (latest !== undefined && (!Number.isFinite(current) || latest > current)) held.modifiedAt = new Date(latest).toISOString();
+    /*
+     * The time an archive or a restore moved the session to, which its chats
+     * and its backend know nothing of: kept in the store, so a session listed
+     * after a restart answers it too.
+     */
+    const moved = laterOf(held.modifiedAt, kept.archivedAt?.(idOf(uri)));
+    if (moved !== undefined) held.modifiedAt = moved;
     return held.modifiedAt;
   };
   /** What a session is doing: the activity of the chat that drives it. */
@@ -800,7 +850,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       status: statusOf(uri),
       ...(activity !== undefined ? { activity } : {}),
       createdAt: held.createdAt,
-      modifiedAt: modifiedOf(held),
+      modifiedAt: modifiedOf(uri, held),
       // The folders as recorded, one that has gone among them, as the
       // reference host's listing carries a session's recorded folders.
       // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L14736
@@ -996,7 +1046,14 @@ export function createCatalogue(ctx: HostContext): Catalogue {
   const rowOf = (uri: string): Bag => {
     const summary = summaryOf(uri);
     const counts = { changes: NO_CHANGES, ...changesOf(uri) };
-    if (summary === undefined) return { status: statusOf(uri), ...counts, ...metaOf(uri, undefined) };
+    if (summary === undefined) {
+      // The time an archive or a restore moved a session nothing runs to,
+      // which the row it slept with does not hold: a change a client has to
+      // see. A row with no such time says nothing here, as it always has.
+      const archivedAt = kept.archivedAt?.(idOf(uri));
+      const modifiedAt = archivedAt === undefined ? undefined : laterOf(moves.get(uri), archivedAt);
+      return { status: statusOf(uri), ...(modifiedAt === undefined ? {} : { modifiedAt }), ...counts, ...metaOf(uri, undefined) };
+    }
     const { resource: _resource, provider: _provider, createdAt: _createdAt, ...mutable } = summary;
     return { ...mutable, ...counts };
   };
@@ -1152,7 +1209,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
         try {
           const tree = ctx.worktreeOf(uri);
           read = branch
-            ? await source?.branchSummary?.(dir, tree?.commit ?? tree?.base)
+            ? await source?.branchSummary?.(dir, ctx.changesBaseOf(uri) ?? tree?.commit ?? tree?.base)
             : await source?.sessionSummary?.(dir, idOf(uri), whileRunning);
         }
         catch { /* a count that could not be read is the count that was there */ }
@@ -1378,6 +1435,13 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       spoken.add(agent.provider);
       for (const dir_ of agent.directories?.() ?? []) read.add(dir_);
       for (const row of rows) {
+        /*
+         * A conversation this host disposed with no agent to delete it. The
+         * transcript is still in the agent's store, so a loaded agent lists it
+         * again; the mark is what says this host already let the row go, and
+         * it is read before the id can be claimed as a chat's either.
+         */
+        if (kept.marked?.(row.id)) continue;
         const both = offered.get(row.id);
         if (both === undefined) offered.set(row.id, [{ agent, row }]);
         else both.push({ agent, row });
@@ -1673,9 +1737,9 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       id,
       title: named ?? normalizeTitle(typeof said === 'string' ? said : ''),
       createdAt: first === undefined ? epoch : new Date(startOf(first)).toISOString(),
-      modifiedAt: last === undefined
+      modifiedAt: laterOf(last === undefined
         ? epoch
-        : new Date(startOf(last) + (typeof last.duration === 'number' ? last.duration : 0)).toISOString(),
+        : new Date(startOf(last) + (typeof last.duration === 'number' ? last.duration : 0)).toISOString(), kept.archivedAt?.(id)) ?? epoch,
       workingDirectories: [uriOf(folder)],
     };
   };
@@ -1710,7 +1774,10 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       if (path !== '') kept.setWorkingDirectory?.(row.id, path);
     }
     births.set(resource, row.createdAt);
-    moves.set(resource, row.modifiedAt);
+    // A listing that answers again after an archive in this host says the
+    // archive's time, which the backend's own row knows nothing of.
+    const modifiedAt = laterOf(row.modifiedAt, kept.archivedAt?.(row.id)) ?? row.modifiedAt;
+    moves.set(resource, modifiedAt);
     // Kept whole, as the row said it: the row that is answered later is built
     // here and `describes` reads this map. Removed when the row has none, so a
     // backend that dropped its keys stops being answered with them.
@@ -1733,7 +1800,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       // only bits set are the client's own.
       status: Status.Idle | kept.flags(row.id),
       createdAt: row.createdAt,
-      modifiedAt: row.modifiedAt,
+      modifiedAt,
       workingDirectories: row.workingDirectories,
       ...storedChatsOf(row.id, row.title),
       ...changesOf(resource),
@@ -2080,7 +2147,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       provider: row.provider,
       title: row.title,
       createdAt: row.createdAt,
-      modifiedAt: row.modifiedAt,
+      modifiedAt: laterOf(row.modifiedAt, kept.archivedAt?.(idFor(row.resource))) ?? row.modifiedAt,
       workingDirectories: row.workingDirectories,
       // Nothing this host started is running yet, so activity is idle and the
       // only bits set are this host's own and the client's.

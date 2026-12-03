@@ -1,12 +1,17 @@
+import { join } from 'node:path';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
-import { FileRootError, notServed } from '../resources/resources.js';
+import { coveringSelector, resolveTarget, selectorText } from '../access/resourcerules.js';
+import { allowed, FileRootError, notServed, pathOf, uriOf, writable } from '../resources/resources.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { need, served } from './common.js';
+import { NEEDS, ownIn } from './gate.js';
 import { buildResourceWatchChannelUri, schemeOf } from './channels.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
 import { TOOL_RESULT_RESOURCE_SCHEME } from '../resources/toolresults.js';
-import type { WriteMode } from '../types/resources.js';
+import { bounded, outsideFolders, reaches, wayDown } from './reach.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
+import type { Entry, WriteMode } from '../types/resources.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
 /**
@@ -75,14 +80,101 @@ const CONFLICT = -32011;
     return provider;
   };
 
+  /**
+   * Whether this connection's file paths are held to a person's folders.
+   *
+   * Read on every command, as the directory is: a change to the users file is
+   * in force at the next one.
+   */
+  const limited = (): boolean => bounded(options, connection);
+
+  /** Whether a URI is one this host's file store answers. */
+  const fileUri = (uri: string): boolean => {
+    const scheme = schemeOf(uri);
+    return scheme === '' || scheme === 'file';
+  };
+
+  /**
+   * A file path this connection may touch, or the refusal.
+   *
+   * A write resolves the parent and leaves the final entry as it was asked
+   * for, so a link at the end is checked as itself and refused when opened.
+   * Everything else resolves the whole path, links and `..` included, before
+   * the comparison.
+   */
+  const reachable = async (uri: string, mode: 'read' | 'write', method: string): Promise<string> => {
+    const path = mode === 'write' ? await writable(uri) : await allowed(uri);
+    if (!reaches(connection.principal, path)) throw refusedOutside(path, method);
+    return path;
+  };
+
+  /** The refusal for a path outside the folders, with its line in the log. */
+  const refusedOutside = (path: string, method: string): RpcError => {
+    accessLine(log, 'deny', actorOfConnection(connection), { action: ownIn(NEEDS, method), method, resource: path, rule: 'folders', reason: 'outside-folders' });
+    return outsideFolders(path, connection.principal);
+  };
+
+  /** One line for a write the store accepted, naming any selector that admitted the target. */
+  const mayWrite = (method: string, uri: string): void => {
+    const action = ownIn(NEEDS, method);
+    const isFile = fileUri(uri);
+    const rules = isFile && typeof action === 'string' ? connection.principal?.resourceRules?.(action) : undefined;
+    const resolved = rules?.kind === 'bounded' ? resolveTarget(pathOf(uri)) : undefined;
+    const selected = rules?.kind === 'bounded' && resolved?.ok ? coveringSelector(rules.selectors, resolved.value) : undefined;
+    const rule = selected === undefined ? (limited() && isFile ? 'folders' : 'open') : selectorText(selected);
+    accessLine(log, 'allow', actorOfConnection(connection), { action, method, resource: selected !== undefined && resolved?.ok ? resolved.value : uri, rule });
+  };
+
+  /**
+   * Whether a folder may be listed, and whether only the way down to a folder
+   * of the person's may show.
+   *
+   * A parent of an allowed folder is the one place a person sees a name that
+   * is not theirs: the folder dialog walks up from where it opened, so the
+   * parents answer with the one child each that leads back down.
+   */
+  const listing = async (uri: string): Promise<'all' | 'way-down'> => {
+    const path = await allowed(uri);
+    if (reaches(connection.principal, path)) return 'all';
+    if (wayDown(connection.principal, path)) return 'way-down';
+    throw refusedOutside(path, 'resourceList');
+  };
+
+  /**
+   * Whether an entry of a way-down folder is one the person may see.
+   *
+   * Read by the entry's own path under the resolved folder, not by where a
+   * link of that name points: the person's folders are resolved paths, and the
+   * folder dialog walks those names. A link that leads to a folder on the way,
+   * such as Windows' `Documents and Settings` junction to `Users`, is a second
+   * name for it, and shows nothing more of the disk by being left out.
+   */
+  const onTheWay = (folder: string, name: string): boolean => {
+    const path = join(folder, name);
+    return reaches(connection.principal, path) || wayDown(connection.principal, path);
+  };
+
   return { storeFor, methods: {
     resourceList: async (params) => {
       const uri = String(params.uri ?? '');
+      const held = limited() && fileUri(uri) ? await listing(uri) : 'all';
       const store = storeFor(uri);
-      return { entries: await served(need(store, 'resourceList').list, 'list', uri)(uri, connection.principal) };
+      const entries: Entry[] = await served(need(store, 'resourceList').list, 'list', uri)(uri, connection.principal);
+      if (held === 'all') return { entries };
+      // The folder is resolved already, so the entries are joined to what the
+      // store listed rather than to the text the client sent.
+      const folder = await allowed(uri);
+      const shown: Entry[] = [];
+      for (const entry of entries) {
+        if (onTheWay(folder, entry.name)) shown.push(entry);
+      }
+      return { entries: shown };
     },
     resourceRead: async (params) => {
       const uri = String(params.uri ?? '');
+      const file = fileUri(uri);
+      const held = limited() && file;
+      const checked = held ? uriOf(await reachable(uri, 'read', 'resourceRead')) : uri;
       // The `before` side of an edit is not a file on disk - it is what a
       // file used to be - so the changeset source is asked before the
       // scheme is: it answers only for the URIs it minted, and a scheme a
@@ -109,7 +201,14 @@ const CONFLICT = -32011;
           ...(params.length !== undefined ? { length: params.length as number } : {}),
         };
         const encoding = typeof params.encoding === 'string' ? params.encoding : undefined;
-        return await served(store.readRange.bind(store), 'read', uri)(uri, encoding, range);
+        // A bounded read opens the final entry as itself: what the path named
+        // was checked, and a link put in its place must not be followed.
+        return await served(store.readRange.bind(store), 'read', uri)(checked, encoding, range, held);
+      }
+      if (file) {
+        const fileStore = need(options.resources, 'resourceRead');
+        const read = held && fileStore.readNoFollow !== undefined ? fileStore.readNoFollow : fileStore.read;
+        return await served(read, 'read', uri)(checked, typeof params.encoding === 'string' ? params.encoding : undefined);
       }
       return await served(need(store, 'resourceRead').read, 'read', uri)(
         uri,
@@ -133,6 +232,8 @@ const CONFLICT = -32011;
      */
     createResourceWatch: async (params) => {
       const uri = String(params.uri ?? '');
+      // A watch is a read, and the folder it names is bounded as one.
+      if (limited() && fileUri(uri)) await reachable(uri, 'read', 'createResourceWatch');
       const store = need(storeFor(uri), 'createResourceWatch');
       need(store.watch, 'createResourceWatch');
       const items = (value: unknown): string[] => {
@@ -172,6 +273,9 @@ const CONFLICT = -32011;
      */
     resourceWrite: async (params) => {
       const uri = String(params.uri ?? '');
+      // The final entry is checked as itself, without following it: the store
+      // is what refuses to open a link there.
+      if (limited() && fileUri(uri)) await reachable(uri, 'write', 'resourceWrite');
       const encoding = params.encoding === 'base64' ? 'base64' as const : 'utf-8' as const;
       /*
        * Whose the write is, handed on to the store, and who is asking.
@@ -211,6 +315,7 @@ const CONFLICT = -32011;
         ...(params.createOnly === true ? { createOnly: true } : {}),
         ...(typeof params.ifMatch === 'string' ? { ifMatch: params.ifMatch } : {}),
       }, owner, writer === '' ? undefined : writer, connection.principal);
+      mayWrite('resourceWrite', uri);
       void fire({ type: 'resource_write', uri });
       log.debug(`${connection.clientId} wrote ${uri}`);
       wroteThrough(uri);
@@ -220,6 +325,7 @@ const CONFLICT = -32011;
     },
     resourceDelete: async (params) => {
       const uri = String(params.uri ?? '');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write', 'resourceDelete');
       /*
        * Whose the delete is, and who is asking, the pair a write carries.
        *
@@ -232,13 +338,16 @@ const CONFLICT = -32011;
       await served(need(storeFor(uri), 'resourceDelete').delete, 'delete', uri)(
         uri, params.recursive === true, owner, connection.principal,
       );
+      mayWrite('resourceDelete', uri);
       log.debug(`${connection.clientId} deleted ${uri}`);
       wroteThrough(uri);
       return {};
     },
     resourceMkdir: async (params) => {
       const uri = String(params.uri ?? '');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write', 'resourceMkdir');
       await served(need(storeFor(uri), 'resourceMkdir').mkdir, 'mkdir', uri)(uri);
+      mayWrite('resourceMkdir', uri);
       wroteThrough(uri);
       return {};
     },
@@ -253,10 +362,15 @@ const CONFLICT = -32011;
     resourceMove: async (params) => {
       const source = String(params.source ?? '');
       const destination = String(params.destination ?? '');
+      if (limited()) {
+        if (fileUri(source)) await reachable(source, 'read', 'resourceMove');
+        if (fileUri(destination)) await reachable(destination, 'write', 'resourceMove');
+      }
       const held = storeFor(source);
       await served(need(held, 'resourceMove').move, 'move', source)(
         source, destination, params.failIfExists === true,
       );
+      mayWrite('resourceMove', destination);
       log.debug(`${connection.clientId} moved ${source} to ${destination}`);
       wroteThrough(source);
       wroteThrough(destination);
@@ -265,10 +379,15 @@ const CONFLICT = -32011;
     resourceCopy: async (params) => {
       const source = String(params.source ?? '');
       const destination = String(params.destination ?? '');
+      if (limited()) {
+        if (fileUri(source)) await reachable(source, 'read', 'resourceCopy');
+        if (fileUri(destination)) await reachable(destination, 'write', 'resourceCopy');
+      }
       const held = storeFor(source);
       await served(need(held, 'resourceCopy').copy, 'copy', source)(
         source, destination, params.failIfExists === true,
       );
+      mayWrite('resourceCopy', destination);
       wroteThrough(destination);
       return {};
     },
@@ -331,7 +450,6 @@ const CONFLICT = -32011;
       if (!at || ctx.relaysChangesets(at.owner)) throw new RpcError(-32001, `Changeset not found: ${channel}`);
       const source = need(options.changes, 'invokeChangesetOperation');
       const operationId = String(params.operationId ?? '');
-      const context = operationContext(at.owner, at.dir);
       const offered = ctx.operationsOf(channel).find((one) => one.id === operationId);
       if (!offered)
         throw new RpcError(INVALID_PARAMS, `Unknown operation '${operationId}' on changeset ${channel}`);
@@ -339,8 +457,10 @@ const CONFLICT = -32011;
         throw new RpcError(INVALID_PARAMS, `Operation '${operationId}' is disabled on changeset ${channel}`);
       // The agent is writing to this tree while a turn runs, and an operation
       // that rewrote a file underneath it would race the work the changeset
-      // is about.
-      if ((statusOf(at.owner) & Status.InProgress) !== 0)
+      // is about. The base-branch pair changes only what the rows compare
+      // against, so they run during a turn.
+      if ((statusOf(at.owner) & Status.InProgress) !== 0
+        && operationId !== 'list-base-branches' && operationId !== 'set-base-branch')
         throw new RpcError(INVALID_PARAMS, `Operation '${operationId}' is disabled while a turn is active on changeset ${channel}`);
 
       const raw = params.target as Record<string, unknown> | undefined;
@@ -361,6 +481,17 @@ const CONFLICT = -32011;
       const scopes = Array.isArray(offered.scopes) ? offered.scopes as string[] : [];
       if (!scopes.includes(kind))
         throw new RpcError(INVALID_PARAMS, `Operation '${operationId}' does not support scope '${kind}' (allowed: ${scopes.join(', ')})`);
+
+      /*
+       * A row is a file, and a session of several folders has repositories
+       * beyond its first: an operation on a row runs in the repository the
+       * row came from, as VS Code runs one in the folder its row is in. No
+       * target is the changeset itself, read in the session's first folder.
+       */
+      const dir = target?.resource !== undefined
+        ? await ctx.repositoryOfRow(at.owner, target.resource) ?? at.dir
+        : at.dir;
+      const context = operationContext(at.owner, dir);
 
       /*
        * An identical invocation in flight is shared, and any other waits for
@@ -392,7 +523,7 @@ const CONFLICT = -32011;
          */
         const brought = await bringBackOf(at.owner);
         if (brought?.waiting !== undefined) {
-          throw new RpcError(CONFLICT, `the work of ${at.owner} waits in ${brought.waiting}: nothing acts on ${at.dir} until it is on the branch`);
+          throw new RpcError(CONFLICT, `the work of ${at.owner} waits in ${brought.waiting}: nothing acts on ${dir} until it is on the branch`);
         }
 
         /*
@@ -403,8 +534,8 @@ const CONFLICT = -32011;
          * https://github.com/microsoft/agent-host-protocol/blob/v1.1.0/types/channels-changeset/commands.ts#L32-L41
          */
         if (target?.nonce !== undefined) {
-          await source.refresh?.(at.dir).catch(() => false);
-          const row = (await source.state(at.dir, idOf(at.owner), at.scope, at.base))?.files.find((one) => one.id === target.resource);
+          await source.refresh?.(dir).catch(() => false);
+          const row = (await source.state(dir, idOf(at.owner), at.scope, at.base))?.files.find((one) => one.id === target.resource);
           if (row === undefined || (row.nonce !== undefined && row.nonce !== target.nonce)) {
             await contentMoved(at.owner);
             throw new RpcError(CONFLICT, `The changes to ${target.resource.slice(target.resource.lastIndexOf('/') + 1)} changed since they were shown.`);
@@ -416,7 +547,7 @@ const CONFLICT = -32011;
           const meta = typeof params._meta === 'object' && params._meta !== null ? params._meta as Record<string, unknown> : undefined;
           const request = {
             ...context,
-            dir: at.dir,
+            dir,
             session: at.owner,
             scope: at.scope,
             operationId,
@@ -429,9 +560,9 @@ const CONFLICT = -32011;
            * VS Code invokes the handler registered for an operation's id.
            * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostChangesetOperationService.ts#L424
            */
-          const own = (source.operations?.(at.dir, idOf(at.owner), at.scope, context) ?? []).some((one) => one.id === operationId);
+          const own = (source.operations?.(dir, idOf(at.owner), at.scope, context) ?? []).some((one) => one.id === operationId);
           const handler = own ? undefined : (options.changesetOperations ?? [])
-            .find((one) => (one.operations(at.dir, at.owner, at.scope, context) ?? []).some((offer) => offer.id === operationId))
+            .find((one) => (one.operations(dir, at.owner, at.scope, context) ?? []).some((offer) => offer.id === operationId))
             ?.handlers[operationId];
           const result = handler !== undefined
             ? await handler(request)
@@ -440,7 +571,10 @@ const CONFLICT = -32011;
             : await need(source.invoke, 'invokeChangesetOperation').call(source, { ...request, session: idOf(at.owner) });
           ctx.operationStatusSaid(channel, { type: 'changeset/operationStatusChanged', operationId, status: 'idle' });
           // Before the refresh, so GitHub's later answer is what survives.
-          if (result.pullRequest !== undefined) recordPullRequest(at.owner, at.dir, result.pullRequest);
+          if (result.pullRequest !== undefined) recordPullRequest(at.owner, dir, result.pullRequest);
+          // The base the operation chose, recorded before the Git state and
+          // the rows are read again below.
+          if (result.baseBranchRef !== undefined) ctx.baseSet(channel, result.baseBranchRef);
           /*
            * And Agent Merge, where the create asked for it.
            *
@@ -456,6 +590,7 @@ const CONFLICT = -32011;
               ctx.agentMerge.enableFor(lead.chatUri, {
                 branchName: result.pullRequest.branch,
                 pullRequestUrl: result.pullRequest.url,
+                folder: dir,
               });
             }
           }
@@ -469,7 +604,7 @@ const CONFLICT = -32011;
           // is now describing a directory that has moved. The catalogue
           // first, because `refresh` is what makes the next read fresh.
           refreshFacts(at.dir);
-          await options.changes?.refresh?.(at.dir).catch(() => false);
+          await options.changes?.refresh?.(dir).catch(() => false);
           await contentMoved(at.owner);
           /*
            * And where the operation left the branch, the machine is handed it.
@@ -529,6 +664,13 @@ const CONFLICT = -32011;
     },
     resourceResolve: async (params) => {
       const uri = String(params.uri ?? '');
+      if (limited() && fileUri(uri)) {
+        // A resolve answers for the parents a folder dialog walks up through,
+        // and for nothing else outside the folders.
+        const path = await allowed(uri);
+        if (!reaches(connection.principal, path) && !wayDown(connection.principal, path))
+          throw refusedOutside(path, 'resourceResolve');
+      }
       return await served(need(storeFor(uri), 'resourceResolve').resolve, 'resolve', uri)(
         uri,
         params.followSymlinks !== false,
