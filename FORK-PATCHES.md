@@ -123,7 +123,7 @@ Upstream status is one of:
 - `660c4e2` · an agent record may carry `mcpServers`, the names in the host's catalog that its sessions are offered; absent inherits the whole map, present is exactly those on create, load and resume, and an unknown name fails the session by name · #39079 · upstream ask not written (the field is generic; no ask prepared). Upstream `0f9ce0e39` now does the same, with four matching cases; ours still pass at `9686f56a`. Drop candidate on the next rebase once upstream's cases pass on the fork (#40086)
 
 ### ACP: a spawned server gets an allowlisted environment
-- `bcdbf7af3`, `891ec1d90` · an ACP server is spawned with a portable allowlist (PATH and HOME, user, temp and terminal variables, `LANG`, `LANGUAGE` and seven named `LC_` variables, proxy and certificate variables) plus its record's own `env`, never the host's whole environment; a pass-list prefix never selects a credential name (`looksLikeCredentialName` in the sdk) · #39633 · upstream ask not written
+- `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633
 
 ### ACP: session status reports unshown updates
 - `47af0c017` · report the bridge's count of unshown ACP updates in session subscription snapshots · #38163 · upstream ask not written (uses the bridge counter carried by the agent-started turn patch)

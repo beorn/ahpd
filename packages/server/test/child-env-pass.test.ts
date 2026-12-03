@@ -1,69 +1,149 @@
 /*
- * #39633: the names a deployment hands down to a spawned server.
+ * The pass list of the environment an agent program starts with.
  *
- * A spawn gets a portable set of names and nothing else, so a deployment's own
- * pointers travel only because it names them. One list, refused at startup when
- * an entry is not a name or when an entry is a credential in disguise.
+ * `childEnvPass` is read from the configuration file and checked at the start;
+ * the host builds the base from it and hands it to each backend on `Start`, and
+ * the start names each agent record whose key the base no longer carries.
  */
 
-import { describe, expect, it } from 'vitest';
-import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, childEnvPassProblems } from '../src/config.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { checkConfig } from '../src/commands/options.js';
+import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, childEnvWarnings } from '../src/config.js';
+import { childEnvPassProblems } from '../../sdk/src/machines/childenv.js';
+import { createHost, ROOT } from '../../sdk/src/host.js';
+import { Status } from '../../sdk/src/sessions/catalog.js';
+import type { Agent, Start } from '../../sdk/src/types/agent.js';
+import type { Host } from '../../sdk/src/types/host.js';
+import type { Peer } from '../../sdk/src/types/rpc.js';
+import type { Session } from '../../sdk/src/types/session.js';
 
-describe('the pass list as a deployment spells it', () => {
-  it('reads names separated by whitespace or commas, each once, in order', () => {
+const source = (key: string): string => `config.json: ${key}`;
+
+afterEach(() => { vi.unstubAllEnvs(); });
+
+describe('the deployment environment pass list', () => {
+  it('reads names separated by whitespace or commas, each once and in order', () => {
+    expect(CHILD_ENV_PASS_VARIABLE).toBe('AHPD_CHILD_ENV_PASS');
     expect(childEnvPassOf(' HAB_*  XDG_*, NIX_*\tHAB_* ')).toEqual(['HAB_*', 'XDG_*', 'NIX_*']);
+    expect(childEnvPassOf(undefined)).toEqual([]);
+    expect(childEnvPassOf('  ,  ')).toEqual([]);
   });
 
-  it('reads nothing from a variable that is not set or is empty', () => {
-    expect(childEnvPassOf(undefined)).toEqual([]);
-    expect(childEnvPassOf('')).toEqual([]);
-    expect(childEnvPassOf('  ,  ')).toEqual([]);
+  it('accepts the deployment families and keeps the credential refusal identifiable', () => {
+    expect(childEnvPassProblems(childEnvPassOf('HAB_* XDG_* NIX_* AHPD_* CODEX_* TRIBE_* KM_* YRD_* GITOMIC_* GIT_AUTHOR_* GIT_COMMITTER_* RECALL_* HERDR_SOCKET_PATH'))).toEqual([]);
+    const problems = childEnvPassProblems(childEnvPassOf('ANTHROPIC_API_KEY LUNAROUTE_*'));
+    expect(problems).toHaveLength(2);
+    expect(problems.every((problem) => problem.includes('@gate/child-env-pass-credential'))).toBe(true);
   });
 });
 
-describe('what a pass list may not name', () => {
-  it('accepts the list this deployment needs', () => {
-    // Measured on ahpd-codex-trial at 19:22 PST: the 66 names a hosted seat's
-    // child holds that the portable allowlist does not carry, grouped as the
-    // deployment declares them. `PWD`, `OLDPWD`, `SHLVL` and `_` are the
-    // shell's own and are not passed.
-    expect(childEnvPassProblems([
-      'HAB_*', 'XDG_*', 'NIX_*', 'AHPD_*', 'CODEX_*', 'TRIBE_*', 'KM_*', 'YRD_*', 'GITOMIC_*',
-      'GIT_AUTHOR_*', 'GIT_COMMITTER_*', 'RECALL_*',
-      'AG_HOST_LAUNCH_GENERATION', 'HERDR_SOCKET_PATH', 'GH_CONFIG_DIR', 'GH_PAGER', 'GIT_PAGER',
-      'PAGER', 'RUST_LOG', 'SILVERCODE_ROSTER_ENRICHMENT', 'INITIAL_AGENT_MODE',
-      'CLAUDE_CODE_AUTO_COMPACT_WINDOW', '__ETC_PROFILE_NIX_SOURCED',
-    ])).toEqual([]);
+describe('the start checks childEnvPass', () => {
+  it('stops on a credential and on a name a shell cannot read, naming the entry', () => {
+    expect(() => checkConfig({ childEnvPass: ['GITHUB_TOKEN'] }, source)).toThrow(/childEnvPass.*"GITHUB_TOKEN"/u);
+    expect(() => checkConfig({ childEnvPass: ['2FA'] }, source)).toThrow(/childEnvPass.*"2FA"/u);
   });
 
-  it('keeps every TRIBE_* name this host holds out of the credential rule', () => {
-    const measured = [
-      'TRIBE_NAME', 'TRIBE_ACCOUNT', 'TRIBE_DELIVERY', 'TRIBE_DELIVERY_FALLBACKS', 'TRIBE_FILTER_MODE',
-      'TRIBE_HOSTED_WAKE_ARGV', 'TRIBE_LLM_DIR', 'TRIBE_REQUIRE_JOIN', 'TRIBE_TAKEOVER',
-    ];
-    expect(childEnvPassProblems(measured)).toEqual([]);
+  it('starts on a socket and a removal', () => {
+    expect(() => checkConfig({ childEnvPass: ['SSH_AUTH_SOCK', '!TZ'] }, source)).not.toThrow();
+  });
+});
+
+/** A backend that keeps the `Start` it was handed. */
+const holding = (): { agent: Agent; start: () => Start } => {
+  let started: Start | undefined;
+  const agent: Agent = {
+    provider: 'fake',
+    displayName: 'Fake',
+    schema: () => ({ type: 'object', properties: {} }),
+    defaults: () => ({}),
+    list: async () => [],
+    create: (start: Start): Session => {
+      started = start;
+      return {
+        uri: start.uri,
+        chatUri: start.chatUri,
+        models: () => [],
+        agentId: () => start.uri,
+        customizations: () => [],
+        allTurns: () => [],
+        activity: () => undefined,
+        status: () => Status.Idle,
+        title: () => 'Held',
+        modifiedAt: () => new Date().toISOString(),
+        workingDirectories: () => [],
+        settings: () => ({}),
+        sessionState: () => ({
+          provider: 'fake', title: 'Held', status: Status.Idle,
+          lifecycle: 'ready', defaultChat: start.chatUri, chats: [{ resource: start.chatUri, title: 'Held' }],
+          workingDirectories: [], customizations: [], config: { schema: start.schema(), values: {} },
+        }),
+        chatState: () => ({
+          resource: start.chatUri, title: 'Held', status: Status.Idle,
+          modifiedAt: new Date().toISOString(), turns: [], queuedMessages: [], interactivity: 'full',
+        }),
+        sendMessage: () => {},
+        changeModel: () => {},
+        changeAgent: () => {},
+        abort: () => {},
+        setDraft: () => {},
+        confirm: () => false,
+        answer: () => false,
+        setCustomizationEnabled: async () => false,
+        startMcpServer: async () => false,
+        stopMcpServer: async () => false,
+        close: () => {},
+      } as unknown as Session;
+    },
+  };
+  return { agent, start: () => started as Start };
+};
+
+const quiet: Peer = { send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} };
+
+describe('a session starts from the base', () => {
+  const opened: Host[] = [];
+  afterEach(async () => { await Promise.all(opened.splice(0).map(async (host) => { await host.close(); })); });
+
+  it('holds the passed socket and not the removed name', async () => {
+    vi.stubEnv('SSH_AUTH_SOCK', '/tmp/agent');
+    vi.stubEnv('TZ', 'UTC');
+    vi.stubEnv('PATH', '/usr/bin');
+    vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
+    const { agent, start } = holding();
+    const host = createHost({ path: '/', agents: [agent], childEnvPass: ['SSH_AUTH_SOCK', '!TZ'] });
+    opened.push(host);
+    const client = host.accept(quiet);
+    await client.handle({ method: 'initialize', params: { channel: ROOT, clientId: 'env', protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT] } });
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/env', provider: 'fake' } });
+    const env = start().childEnv ?? {};
+    expect(env['SSH_AUTH_SOCK']).toBe('/tmp/agent');
+    expect(env['PATH']).toBe('/usr/bin');
+    expect(env).not.toHaveProperty('TZ');
+    expect(env).not.toHaveProperty('ANTHROPIC_API_KEY');
+  });
+});
+
+describe('the start warning', () => {
+  it('names a codex record that relied on a key the daemon holds, once, without the value', () => {
+    const lines = childEnvWarnings(
+      [{ id: 'codex', engine: 'acp', config: {} }],
+      { OPENAI_API_KEY: 'sk-secret', PATH: '/bin' },
+      { PATH: '/bin' },
+    );
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('codex');
+    expect(lines[0]).toContain('OPENAI_API_KEY');
+    expect(lines[0]).toContain('fromEnv');
+    expect(lines[0]).not.toContain('sk-secret');
   });
 
-  it('refuses a provider key by name, under the gate that says why', () => {
-    const problems = childEnvPassProblems(['ANTHROPIC_API_KEY', 'LUNAROUTE_*']);
-    expect(problems).toHaveLength(2);
-    expect(problems[0]).toContain('@gate/child-env-pass-credential');
-    expect(problems[0]).toContain('ANTHROPIC_API_KEY');
-    expect(problems[1]).toContain('@gate/child-env-pass-credential');
+  it('says nothing for a record that names the key itself, or for a key the base carries', () => {
+    expect(childEnvWarnings([{ id: 'codex', engine: 'acp', config: { env: { OPENAI_API_KEY: { fromEnv: 'OPENAI_API_KEY' } } } }], { OPENAI_API_KEY: 'x' }, {})).toEqual([]);
+    expect(childEnvWarnings([{ id: 'codex', engine: 'acp', config: {} }], { OPENAI_API_KEY: 'x' }, { OPENAI_API_KEY: 'x' })).toEqual([]);
   });
 
-  it('refuses a name whose last word is a credential, whatever namespace it is in', () => {
-    for (const entry of ['DEPLOY_TOKEN', 'SERVICE_SECRET', 'DB_PASSWORD', 'APP_CREDENTIALS', 'MY_APIKEY']) {
-      const problems = childEnvPassProblems([entry]);
-      expect(problems).toHaveLength(1);
-      expect(problems[0]).toContain('@gate/child-env-pass-credential');
-    }
-  });
-
-  it('refuses an entry that is neither a name nor a prefix, because nothing could read it', () => {
-    const problems = childEnvPassProblems(['not-a-name*', '*']);
-    expect(problems).toHaveLength(2);
-    expect(problems[0]).toContain(CHILD_ENV_PASS_VARIABLE);
-    expect(problems[0]).not.toContain('@gate/child-env-pass-credential');
+  it('takes ANTHROPIC_API_KEY for a Claude record', () => {
+    const lines = childEnvWarnings([{ id: 'work', engine: 'claude', config: {} }], { ANTHROPIC_API_KEY: 'x' }, {});
+    expect(lines[0]).toContain('ANTHROPIC_API_KEY');
   });
 });

@@ -1,6 +1,6 @@
 ---
 title: The dropped keys are not declared
-status: todo
+status: done
 depends: []
 layer: "sdk, docs"
 refs:
@@ -41,3 +41,9 @@ The schema no longer declares the five keys VS Code dropped, and the docs say wh
 
 ## Resume
 
+The build removed `sessionSyncEnabled`, `sessionCatalogEnabled`, `copilotMultiRootEnabled`, `claudeMultiRootEnabled` and `codexMultiRootEnabled` from `vscoderootconfig.ts`.
+The comment of `terminalAutoApproveRules` says VS Code dropped it at 1.148 (`661626d0e72f`) and why ahpd keeps it.
+`USERS.md` and `CONFIGURE.md` say a window before 1.148 and ahpw push the terminal rules.
+`root-config.test.ts` no longer lists the five and has a case that pushes all five and reads them back undeclared.
+`wire.test.ts` counts them among the keys VS Code dropped, and `UPSTREAM.md` ticks both boxes.
+`pnpm exec tsc -p tsconfig.json --noEmit`, `root-config.test.ts` (41 tests) and `wire.test.ts` (17 tests) pass.

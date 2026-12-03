@@ -1,6 +1,6 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
-import { highteaTools, machineAsked, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef } from '@ahpd/sdk';
+import { childEnvironment, highteaTools, machineAsked, machineBase, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef } from '@ahpd/sdk';
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
@@ -850,7 +850,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
          */
         ...(moved !== undefined
           ? (moved.env === undefined ? {} : { env: moved.env })
-          : (options.env === undefined && start.env === undefined
+          : (options.env === undefined && start.env === undefined && custody?.spawnGuard === undefined
             ? {}
             : { env: {
               ...(options.env ?? {}),
@@ -859,6 +859,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
                 ...custody.spawnGuard, fd: 3, opening: custody.opening,
               }) }),
             } })),
+        base: moved === undefined ? (start.childEnv ?? options.childEnv?.() ?? childEnvironment(process.env).env) : machineBase(start.childEnv ?? options.childEnv?.()),
         ...(moved?.cwd !== undefined ? { cwd: moved.cwd } : moved === undefined ? { cwd } : {}),
         handlers: {
           update: (sessionId, update) => {

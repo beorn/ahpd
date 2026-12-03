@@ -1,81 +1,73 @@
-import { expect, it } from 'vitest';
-import { childEnvironment, connectAcp, withheldNames } from '../src/connection.js';
+import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { clearFolder } from '../../../tools/holders.ts';
+import { connectAcp } from '../src/connection.js';
+import { machineBase } from '@ahpd/sdk';
 
-/* #39633: a spawned server's environment is an allowlist, not this host's own. */
+/*
+ * The environment an ACP server is spawned with.
+ *
+ * The server here is a script that writes its own environment to a file and
+ * exits: the handshake that follows fails, which is this test's own noise.
+ */
 
-const host = {
-  PATH: '/usr/bin',
-  HOME: '/home/hh',
-  LANG: 'en_US.UTF-8',
-  TMPDIR: '/tmp',
-  HTTPS_PROXY: 'http://proxy:3128',
-  LUNAROUTE_API_KEY: 'sk-test-provider-key',
-  ANTHROPIC_API_KEY: 'sk-ant-test-provider-key',
+let dir: string | undefined;
+afterEach(() => {
+  if (dir !== undefined) clearFolder(dir);
+  dir = undefined;
+  vi.unstubAllEnvs();
+});
+
+/** What a spawned server saw as its environment. */
+const envSeenBy = async (options: { base?: Record<string, string>; env?: Record<string, string> }, log?: (line: string) => void): Promise<Record<string, string>> => {
+  dir = mkdtempSync(join(tmpdir(), 'acp-child-env-'));
+  const out = join(dir, 'env.json');
+  const connection = connectAcp({
+    command: process.execPath,
+    args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.env))`],
+    handlers: { update: () => {} },
+    ...options,
+    ...(log === undefined ? {} : { log }),
+  });
+  for (let i = 0; i < 3000 && !existsSync(out); i++) await new Promise((resolve) => { setTimeout(resolve, 2); });
+  connection.close();
+  return JSON.parse(readFileSync(out, 'utf8')) as Record<string, string>;
 };
 
-it('hands a server the names a program runs with', () => {
-  const env = childEnvironment(host);
-  expect(env.PATH).toBe('/usr/bin');
-  expect(env.HOME).toBe('/home/hh');
-  expect(env.LANG).toBe('en_US.UTF-8');
-  expect(env.TMPDIR).toBe('/tmp');
-  expect(env.HTTPS_PROXY).toBe('http://proxy:3128');
+it('sees PATH and its record\'s variable, and not a key the test process holds', async () => {
+  vi.stubEnv('ANTHROPIC_API_KEY', 'sk-secret');
+  const seen = await envSeenBy({ env: { RECORD_VARIABLE: 'one' } });
+  expect(seen['PATH']).toBe(process.env['PATH']);
+  expect(seen['RECORD_VARIABLE']).toBe('one');
+  expect(seen).not.toHaveProperty('ANTHROPIC_API_KEY');
 });
 
-it('withholds a provider key this host holds, so printenv in a tool call cannot read it', () => {
-  const env = childEnvironment(host);
-  expect(env).not.toHaveProperty('LUNAROUTE_API_KEY');
-  expect(env).not.toHaveProperty('ANTHROPIC_API_KEY');
-  expect(Object.values(env)).not.toContain('sk-test-provider-key');
-  expect(Object.values(env)).not.toContain('sk-ant-test-provider-key');
+it('takes the base it is handed, with the record over it', async () => {
+  const seen = await envSeenBy({ base: { PATH: process.env['PATH'] ?? '', FROM_BASE: 'b', BOTH: 'base' }, env: { BOTH: 'record' } });
+  expect(seen['FROM_BASE']).toBe('b');
+  expect(seen['BOTH']).toBe('record');
 });
 
-it('hands the record its own references, over this host where both name one', () => {
-  const env = childEnvironment(host, { CODEX_HOME: '/hh/var/@dev11/codex', PATH: '/record/bin' });
-  expect(env.CODEX_HOME).toBe('/hh/var/@dev11/codex');
-  expect(env.PATH).toBe('/record/bin');
-});
-
-it('leaves a name absent rather than set to nothing', () => {
-  const env = childEnvironment({ PATH: '/usr/bin' });
-  expect(env).not.toHaveProperty('TMPDIR');
-  expect(env).not.toHaveProperty('HOME');
-});
-
-it('names what it held back, and never prints the value it held back', () => {
-  const env = childEnvironment(host);
-  const withheld = withheldNames(host, env);
-  expect(withheld).toEqual(['ANTHROPIC_API_KEY', 'LUNAROUTE_API_KEY']);
-  expect(withheld.join(' ')).not.toContain('sk-test-provider-key');
-  expect(withheld.join(' ')).not.toContain('sk-ant-test-provider-key');
-});
-
-it('names a credential a prefix selected but the spawn skipped, without its value', () => {
-  // What the host hands a spawn after a `HAB_*` entry skipped the token
-  // (#39633): the pointer is there, the credential is not, and the withheld
-  // line is what tells a person which name to look at.
-  const parent = { PATH: '/usr/bin', HAB_CLI_BIN: '/hh/dev/bin/hab', HAB_GH_TOKEN: 'ghp-secret-value' };
-  const env = childEnvironment(parent, { HAB_CLI_BIN: '/hh/dev/bin/hab' });
-  const withheld = withheldNames(parent, env);
-  expect(withheld).toEqual(['HAB_GH_TOKEN']);
-  expect(withheld.join(' ')).not.toContain('ghp-secret-value');
-});
-
-it('says the withheld names once for a server, so a program that stopped finding one is read, not guessed at', async () => {
-  process.env.HH_39633_POINTER_DROPPED = 'withheld-secret-value';
+it('logs the names it held back and never a value', async () => {
+  vi.stubEnv('HELD_BACK_PROBE_KEY', 'sk-never-printed');
   const lines: string[] = [];
-  const connection = connectAcp({
-    command: '/nonexistent/hh-39633-withheld-log-probe',
-    handlers: { update: () => {} },
-    log: (line: string) => lines.push(line),
-  });
-  // The log line is written before the spawn; the spawn itself then fails, which
-  // is this test's own noise and not what it is asking about.
-  await connection.initialize().catch(() => undefined);
-  connection.close();
-  delete process.env.HH_39633_POINTER_DROPPED;
-  const told = lines.filter((line) => line.includes('variables held back from this server'));
-  expect(told).toHaveLength(1);
-  expect(told[0]).toContain('HH_39633_POINTER_DROPPED');
-  expect(told[0]).not.toContain('withheld-secret-value');
+  await envSeenBy({}, (line) => lines.push(line));
+  const told = lines.filter((line) => line.includes('held back'));
+  expect(told.join('\n')).toContain('HELD_BACK_PROBE_KEY');
+  expect(told.join('\n')).not.toContain('sk-never-printed');
+});
+
+it('gives the program that reaches a machine DOCKER_* and SSH_AUTH_SOCK, and the machine\'s own env over it', async () => {
+  vi.stubEnv('DOCKER_HOST', 'unix:///run/docker.sock');
+  vi.stubEnv('SSH_AUTH_SOCK', '/tmp/agent');
+  vi.stubEnv('OPENAI_API_KEY', 'sk-secret');
+  const base = machineBase(undefined);
+  expect(base['DOCKER_HOST']).toBe('unix:///run/docker.sock');
+  expect(base['SSH_AUTH_SOCK']).toBe('/tmp/agent');
+  expect(base).not.toHaveProperty('OPENAI_API_KEY');
+  const seen = await envSeenBy({ base, env: { DOCKER_HOST: 'tcp://machine:2375' } });
+  expect(seen['DOCKER_HOST']).toBe('tcp://machine:2375');
+  expect(seen['SSH_AUTH_SOCK']).toBe('/tmp/agent');
 });

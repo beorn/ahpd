@@ -131,7 +131,7 @@ Before a container is started, stopped or removed, the window asking vouches for
 | `vscode/devContainers/output` | `{ connectionId, data }`: the CLI's and the container's own output, which is what a person watches while an image builds |
 | `vscode/devContainers/relayClose` | `{ connectionId }`: the relay ended, and it was not this client that ended it |
 | `vscode/devContainers/closeConnection` | `{ connectionId }`: the connection is gone; forget it |
-| `vscode/devContainers/userState` | `{ connectionId, stage, outcome, ... }`: one stage of a connect that keeps the user's state |
+| `vscode/devContainers/userState` | `{ connectionId, stage, outcome, ... }`: one stage of a connect that keeps the user's state on its volume, in VS Code's layout 2. The link stage carries the folder counts (`restoredFolders`, `movedFolders`, `createdFolders`, `existingFolders`, `skippedFolders`), the script's user, capabilities and owners, and, where the container cannot keep its state safely, `outcome: 'skipped'` with VS Code's reason: `missingCapabilities`, `readOnlyRootfs`, `homeInaccessible`, `stateNotRootOwned` or `untrustedState` |
 | `vscode/devContainers/sandboxSupport` | `{ connectionId, supported }`: whether the running container can run the command sandbox |
 
 `connectionId` is the client's own name for the connection and is namespaced per connection: nothing one client can spell reaches another's container, and a socket that drops stops the relays it opened.

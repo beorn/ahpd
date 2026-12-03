@@ -1,6 +1,6 @@
 ---
 title: An ACP server gets the allowlist
-status: todo
+status: done
 depends: [task-02-a-pass-list-is-read-and-checked.md]
 layer: "agent-acp"
 refs:

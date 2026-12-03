@@ -1,6 +1,6 @@
 ---
 title: A pass list is read and checked
-status: todo
+status: done
 depends: [task-01-the-sdk-builds-an-allowlisted-env.md]
 layer: "server, sdk, docs"
 refs:

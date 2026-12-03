@@ -1128,7 +1128,8 @@ export const devContainer = (options: DevContainerOptions = {}): ContainerPort =
       }
       sink.userState?.({
         stage: 'link',
-        outcome: progress.homeFound ? 'linked' : 'homeNotFound',
+        outcome: progress.skipped === undefined ? (progress.homeFound ? 'linked' : 'homeNotFound') : 'skipped',
+        ...(progress.skipped === undefined ? {} : { reason: progress.skipped }),
         target,
         ...linkCounts(progress),
       });

@@ -1,7 +1,7 @@
 ---
 title: A spawned agent gets an allowlisted environment
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -109,12 +109,12 @@ config.json childEnvPass -> start check -> host option -> one sdk function build
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-sdk-builds-an-allowlisted-env](task-01-the-sdk-builds-an-allowlisted-env.md) | todo | - |
-| [02 - a-pass-list-is-read-and-checked](task-02-a-pass-list-is-read-and-checked.md) | todo | 01 |
-| [03 - an-acp-server-gets-the-allowlist](task-03-an-acp-server-gets-the-allowlist.md) | todo | 02 |
-| [04 - the-claude-cli-gets-the-allowlist](task-04-the-claude-cli-gets-the-allowlist.md) | todo | 02 |
-| [05 - pi-shell-and-terminals-get-the-allowlist](task-05-pi-shell-and-terminals-get-the-allowlist.md) | todo | 02 |
-| [06 - a-joined-host-gets-the-allowlist](task-06-a-joined-host-gets-the-allowlist.md) | todo | 02 |
+| [01 - the-sdk-builds-an-allowlisted-env](task-01-the-sdk-builds-an-allowlisted-env.md) | done | - |
+| [02 - a-pass-list-is-read-and-checked](task-02-a-pass-list-is-read-and-checked.md) | done | 01 |
+| [03 - an-acp-server-gets-the-allowlist](task-03-an-acp-server-gets-the-allowlist.md) | done | 02 |
+| [04 - the-claude-cli-gets-the-allowlist](task-04-the-claude-cli-gets-the-allowlist.md) | done | 02 |
+| [05 - pi-shell-and-terminals-get-the-allowlist](task-05-pi-shell-and-terminals-get-the-allowlist.md) | done | 02 |
+| [06 - a-joined-host-gets-the-allowlist](task-06-a-joined-host-gets-the-allowlist.md) | done | 02 |
 | [07 - cofolds-shell-gets-the-allowlist](task-07-cofolds-shell-gets-the-allowlist.md) | todo | 02 |
 
 ## Risks and tradeoffs
@@ -128,8 +128,8 @@ config.json childEnvPass -> start check -> host option -> one sdk function build
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-sdk-builds-an-allowlisted-env.md](task-01-the-sdk-builds-an-allowlisted-env.md).
+- **Done so far:** task 01 (`machines/childenv.ts`, `Start.childEnv`, `childenv.test.ts`), task 03 (ACP spawns take `Start.childEnv`, `machinebase.ts`, sign-in reads the record's `env` only, `PluginContext.childEnv` is a function read at spawn), task 06 (a joined host starts from `hostEnvOf`: the allowlist, `childEnvPass` read from the config the host loads itself, `NODE_OPTIONS` and `AHPD_*` except the hub token, and the session's `env`; held-back names logged once), task 05 (pi's shell tool is rebuilt every session from `Start.childEnv` with the session's variables over it, `shellTerminals({ childEnv })`, `envFor(chat, base)` reads the askpass names from the child's base, `agent-pi-shell-env.test.ts`), task 04 (the Claude CLI, its usage read and a machine's docker program take `Start.childEnv` with the record's `env` over it, `machineBase` in the sdk, `agent-claude-child-env.test.ts`), task 02 (`childEnvPass` key and check, `childEnv` on `Start` and `PluginContext`, start warning `childEnvWarnings`, docs and notes).
+- **Next action:** task 07 waits on a `@cofold/tools` release whose shell takes `env`; npm has 0.4.2 as its newest, so the build stops there.
 - **Open questions:** none.
 - **Watch out for:** `options.ts` and `query.ts` in agent-claude each spread `process.env` in more than one place (`query.ts` L325, L466, L586, L756); change them all.
 

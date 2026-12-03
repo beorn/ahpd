@@ -129,7 +129,7 @@ export type ContainerUserStateStage = 'mount' | 'up' | 'link' | 'userCommands';
  * one; `up` and `userCommands` say whether the CLI stage succeeded; `link` says
  * what became of the folders and carries their counts. The fields are VS
  * Code's, so a client reads them the same way.
- * https://github.com/microsoft/vscode/blob/ddbdd50a9ed1/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentHostExtensionProtocol.ts
  */
 export interface ContainerUserState {
   /** The stage this report is about. */
@@ -139,10 +139,10 @@ export interface ContainerUserState {
    *
    * `mount`: `added`, `existingContainer` or `failed`.
    * `up` and `userCommands`: `succeeded` or `failed`.
-   * `link`: `linked`, `homeNotFound`, `noMount` or `failed`.
+   * `link`: `linked`, `skipped`, `homeNotFound`, `noMount` or `failed`.
    */
   outcome: string;
-  /** Which step failed, when the outcome is `failed`. */
+  /** Which step failed, when the outcome is `failed`, or which skip outcome stopped the link. */
   reason?: string;
   /** The link script's last step, when it failed. */
   step?: string;
@@ -162,6 +162,30 @@ export interface ContainerUserState {
   skippedFolders?: number;
   /** The sorted, comma-separated reasons the folders were not linked. */
   skipReasons?: string;
+  /** Whether the link script ran as root. */
+  scriptUser?: 'root' | 'other';
+  /** Whether the link script had `CAP_CHOWN`, when it read its capabilities. */
+  capChown?: boolean;
+  /** Whether the link script had `CAP_DAC_OVERRIDE`, when it read its capabilities. */
+  capDacOverride?: boolean;
+  /** Whether the link script had `CAP_DAC_READ_SEARCH`, when it read its capabilities. */
+  capDacReadSearch?: boolean;
+  /** Whether the link script had `CAP_FOWNER`, when it read its capabilities. */
+  capFowner?: boolean;
+  /** Who owns the state folder. */
+  stateOwner?: 'root' | 'user' | 'other';
+  /** Who owns the volume's root folder, which can replace the state folder. */
+  volumeOwner?: 'root' | 'user' | 'other';
+  /** Whether the container drops `CAP_CHOWN`, which the link script needs. */
+  capDropChown?: boolean;
+  /** Whether the container is privileged. */
+  privileged?: boolean;
+  /** Whether the container uses a user namespace, such as `host`. */
+  usernsMode?: boolean;
+  /** Whether the container's root file system is read-only. */
+  readonlyRootfs?: boolean;
+  /** The container's OCI runtime. */
+  runtime?: string;
   /** The stage's own sentence, when it failed. */
   errorMessage?: string;
 }

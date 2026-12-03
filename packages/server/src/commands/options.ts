@@ -17,7 +17,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { ArgumentError, CofoldError, check, type Field, type JsonSchema, type OptionSpec } from '@cofold/commands';
-import { habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
+import { childEnvPassProblems, habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
 import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv, StandingCheck } from '@ahpd/sdk';
 import type { Config, HttpSetting, RoutesSetting } from '../config.js';
 import { asSpec, configDir, configPath, eligibilityProblems, loadConfig, managedPermissionsProblems, shellEnvProblems } from '../config.js';
@@ -149,6 +149,8 @@ export interface Options {
   clientToolCallDisconnectTimeoutMs?: number;
   /** The environment every shell this host starts is given, absent when the deployment named none. */
   shellEnv?: ShellEnv;
+  /** What is added to and removed from the names an agent program inherits, absent when the deployment named none. */
+  childEnvPass?: string[];
   /** The rules a session's commands are matched against when no window pushed any. */
   terminalAutoApproveDefaults: 'vscode' | 'none';
   /** The managed permissions every session is held to, absent when the deployment set none. */
@@ -593,6 +595,13 @@ export const mcpServers = (
  * The value schema is what a client draws a row from. Each value is held by
  * `shellEnvProblems`, because `check` copies a map value without a check.
  */
+const childEnvPassField = {
+  type: 'array',
+  title: 'Agent environment',
+  items: { type: 'string' },
+  description: 'What is added to and removed from the environment names an agent program inherits from this host: NAME or NAME* passes a name or a family, !NAME removes a default name, such as ["SSH_AUTH_SOCK", "AMP_*", "!TZ"]. A name that looks like a credential is refused. Set in the configuration file only.',
+} as const;
+
 const shellEnvField: MapSchema = {
   type: 'object',
   title: 'Shell environment',
@@ -897,6 +906,7 @@ export const serverFields = {
     cli: { value: 'MS' },
   },
   shellEnv: asJsonSchema(shellEnvField),
+  childEnvPass: childEnvPassField,
   terminalAutoApproveDefaults: {
     type: 'string',
     enum: ['vscode', 'none'],
@@ -1126,7 +1136,7 @@ export const serverFields = {
 } satisfies Record<string, Field>;
 
 /** The fields only the configuration file sets, which have no flag. */
-const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs'] as const;
+const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'childEnvPass', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs'] as const;
 
 /** The flags that mean something only when typed, which the file does not set. */
 const TYPED_ONLY = ['stdio', 'configFile', 'noPlugins', 'noCwd', 'pluginOptions'] as const;
@@ -1402,6 +1412,8 @@ export function checkConfig(file: object, source: (key: string) => string): stri
   if (pluginsNamed.length > 0) stop(pluginsNamed.map((one) => `${source('plugins')}: ${one}`).join('\n'));
   const shellEnvBad = shellEnvProblems((file as Config).shellEnv);
   if (shellEnvBad.length > 0) stop(shellEnvBad.map((one) => `${source('shellEnv')}: ${one}`).join('\n'));
+  const passBad = childEnvPassProblems((file as Config).childEnvPass ?? []);
+  if (passBad.length > 0) stop(passBad.map((one) => `${source('childEnvPass')}: ${one}`).join('\n'));
   const managedBad = managedPermissionsProblems((file as Config).managedSettingsPermissions);
   if (managedBad.length > 0) stop(managedBad.map((one) => `${source('managedSettingsPermissions')}: ${one}`).join('\n'));
   const eligibleBad = eligibilityProblems((file as Config).eligibleForAutoApproval);
@@ -1600,6 +1612,7 @@ const noCwd = input['noCwd'] === true;
   const mcpStreamMaxMs = given('mcpStreamMaxMs');
   const clientToolCallDisconnectTimeoutMs = given('clientToolCallDisconnectTimeoutMs');
   const shellEnv = given('shellEnv');
+  const childEnvPass = given('childEnvPass');
   const managedSettingsPermissions = given('managedSettingsPermissions');
   const managedSettingsSandbox = given('managedSettingsSandbox');
   const standingCheck = given('standingCheck');
@@ -1680,6 +1693,7 @@ const noCwd = input['noCwd'] === true;
     ...(mcpStreamMaxMs === undefined ? {} : { mcpStreamMaxMs }),
     ...(clientToolCallDisconnectTimeoutMs === undefined ? {} : { clientToolCallDisconnectTimeoutMs }),
     ...(shellEnv === undefined ? {} : { shellEnv }),
+    ...(childEnvPass === undefined ? {} : { childEnvPass }),
     terminalAutoApproveDefaults: given('terminalAutoApproveDefaults') ?? 'vscode',
     ...(standingCheck === undefined ? {} : { standingCheck }),
     ...(managedSettingsPermissions === undefined ? {} : { managedSettingsPermissions }),

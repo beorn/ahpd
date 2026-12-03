@@ -806,6 +806,15 @@ export interface PluginContext {
    * `dev-containers-need-allowed-folders-on-a-host-with-users`.
    */
   readonly hasUsers?: boolean;
+  /**
+   * The environment an agent program this host spawns starts from: the
+   * allowlist and the operator's `childEnvPass`, built from the daemon's own.
+   *
+   * An agent plugin that spawns a program with no session to take it from - a
+   * catalog or a usage read - spawns from this, and never from `process.env`.
+   * A function, read when the spawn is made, so it holds the daemon's environment of that moment. Absent on a loader that built none, which is read as the default list.
+   */
+  readonly childEnv?: () => Readonly<Record<string, string>>;
   /** The daemon's log: called as a function it writes at info, and each method at its own level. */
   log: Logger;
   /**

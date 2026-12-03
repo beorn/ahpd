@@ -221,7 +221,7 @@ export function createServers(ctx: SessionContext): Servers {
     session: ctx.options.uri,
     cwd: ctx.options.cwd,
     here: ctx.options.spawn === undefined,
-    env: () => ctx.cliEnv ?? process.env,
+    env: () => ctx.cliEnv ?? {},
     version: sdkVersion(),
     warn: (said) => { ctx.options.log?.(said, 'warn'); },
   });

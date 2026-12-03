@@ -1,7 +1,7 @@
 ---
 title: A dev container's user state is layout 2
 domain: container
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -64,8 +64,8 @@ connect -> mount the state volume -> up -> linkUserState: [new] layout 2 script 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - The script moves to layout 2](task-01-the-script-moves-to-layout-2.md) | todo | container/20261201-2129 |
-| [02 - The notices carry the new fields](task-02-the-notices-carry-the-new-fields.md) | todo | 01 |
+| [01 - The script moves to layout 2](task-01-the-script-moves-to-layout-2.md) | done | container/20261201-2129 |
+| [02 - The notices carry the new fields](task-02-the-notices-carry-the-new-fields.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -74,10 +74,10 @@ connect -> mount the state volume -> up -> linkUserState: [new] layout 2 script 
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** wait for [container/20261201-2129](../20261201-2129-a-fake-cli-waits-out-a-pending-lock/plan.md), then [task-01-the-script-moves-to-layout-2.md](task-01-the-script-moves-to-layout-2.md).
+- **Done so far:** tasks 01 and 02 are done. `packages/computer/src/userstate.ts` writes VS Code's layout 2. It adds the capability and read-only root checks, `migrate_state`, the connected marker and `.layout` of `2`, with `/vscode-state/<uid>/` root-owned at 750 under `.vscode-state` at 711. Its tests run the script against a new volume, a layout 1 volume, a volume of both, and a running container. A link notice now carries layout 2's fields and sends `skipped` with VS Code's reason name. `.project/pending/devcontainer-checks.md` has the check with a 1.148 volume.
+- **Next action:** none for the builder. The reviewer runs the suites, then Softov runs the pending check with a 1.148 volume.
 - **Open questions:** none.
-- **Watch out for:** VS Code keeps two copies of the script, in `vscode` and `vscode-remote-containers`. ahpd's is a third, so the port names its commit.
+- **Watch out for:** the tests fake `stat` and `chown`; the pending check on a real 1.148 volume is still open. The container flags are on the notice type, but nothing reads a container's `HostConfig` yet, so they are absent for now. VS Code keeps two copies of the script, in `vscode` and `vscode-remote-containers`; ahpd's is a third, so the port names `9f04a0193e28`.
 
 ## Final verification checklist
 

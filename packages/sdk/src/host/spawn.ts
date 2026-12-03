@@ -5,10 +5,10 @@ import { homedir } from 'node:os';
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import type { ChatAction, ChatState } from '@microsoft/agent-host-protocol';
 import { CommandAutoApprover, DEFAULT_TERMINAL_AUTO_APPROVE_RULES, splitCommand } from '../access/commandautoapprover.js';
-import { looksLikeCredentialName } from '../access/vault.js';
 import type { CommandSplit, CommandSplitter, SensitiveEditLocation, TerminalAutoApprovePatterns, TerminalAutoApproveRules } from '../access/commandautoapprover.js';
 import { RpcError, INTERNAL_ERROR } from '../rpc.js';
 import { bag, isRecord, reason } from '../utils/values.js';
+import { childEnvironment } from '../machines/childenv.js';
 import { computerId, computersFor } from '../machines/computers.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { deepFreeze, frozenCopy } from '../utils/frozen.js';
@@ -163,39 +163,6 @@ export interface Spawn {
   /** Complete the Plan call the host drew in a chat's turn, before that turn's end is said. */
   completePlan(chat: string, turn: string): void;
 }
-
-/**
- * The names a deployment passes down to every server it spawns, read from this
- * host's own environment (#39633).
- *
- * An entry is an exact name, or a prefix followed by `*`, so a deployment names
- * a family once (`HAB_*`) instead of each member and every member it grows. A
- * name the list does not select is not passed: a server gets the portable set
- * and whatever its record names, and the rest stays with this host, where a
- * tool call cannot print it.
- */
-export const passedEnvironment = (
-  list: readonly string[] | undefined,
-  parent: Readonly<Record<string, string | undefined>>,
-): Record<string, string> => {
-  if (list === undefined || list.length === 0) return {};
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(parent)) {
-    if (value === undefined) continue;
-    const selected = list.some((entry) => (entry.endsWith('*') ? name.startsWith(entry.slice(0, -1)) : name === entry));
-    if (!selected) continue;
-    /*
-     * A prefix selects the names it matches, and a name it matches can be a
-     * credential: `HAB_*` reaches `HAB_GH_TOKEN` and `A*` reaches
-     * `ANTHROPIC_API_KEY`. The check is here, where the value crosses, and not
-     * only on the entries, so a name a deployment never meant to hand over is
-     * skipped and then named by the withheld log (#39633).
-     */
-    if (looksLikeCredentialName(name)) continue;
-    env[name] = value;
-  }
-  return env;
-};
 
 /** The operator's policy with the auto-approval restriction a session holds, which is its owner's own on a host with users. */
 const restrictedAt = (policy: SchemaPolicy, restricted: boolean): SchemaPolicy => {
@@ -1324,17 +1291,9 @@ export function createSpawn(ctx: HostContext): Spawn {
      * process in a machine cannot. A host inside a machine gives its own when
      * its own setting is on.
      */
-    const helperEnv = machine === undefined ? ctx.shellAuth.envFor(chatUri) : {};
-    /*
-     * The deployment's own pointers, as its pass list names them (#39633).
-     *
-     * A spawn hands a server a portable set of names and nothing else, so the
-     * names this deployment keeps its configuration, state, socket and
-     * toolchain under travel only because it named them here. The chat's
-     * helper variables go over the top: they are this host's per-chat secret
-     * and are not a deployment-wide pointer.
-     */
-    const servedEnv: Record<string, string> = { ...passedEnvironment(options.childEnvPass, process.env), ...helperEnv };
+    // The base an agent program is spawned from, built once for this session.
+    const childBase = childEnvironment(process.env, options.childEnvPass);
+    const helperEnv = machine === undefined ? ctx.shellAuth.envFor(chatUri, childBase.env) : {};
     /*
      * A machine whose port can hand over a socket, which is a node that dialled
      * this host: the host inside it is reached over that socket instead of a
@@ -1706,10 +1665,16 @@ export function createSpawn(ctx: HostContext): Spawn {
        */
       ...(options.shellEnv === undefined ? {} : { shellEnv: frozenCopy(options.shellEnv) }),
       /*
+       * The base an agent program is spawned from: the allowlist and the
+       * operator's pass entries. A backend lays its record's `env` over it and
+       * never reads `process.env`.
+       */
+      childEnv: frozenCopy(childBase.env),
+      /*
        * The helper's variables, on this host only, and only while the setting
        * is on: `envFor` answers nothing otherwise.
        */
-      ...(Object.keys(servedEnv).length === 0 ? {} : { env: frozenCopy(servedEnv) }),
+      ...(Object.keys(helperEnv).length === 0 ? {} : { env: frozenCopy(helperEnv) }),
       ...(credentials && Object.keys(credentials).length > 0 ? { credentials } : {}),
       ...(workingDirectory !== undefined ? { workingDirectory } : {}),
       ...(additional !== undefined && additional.length > 0 ? { additional: frozenCopy(additional) } : {}),

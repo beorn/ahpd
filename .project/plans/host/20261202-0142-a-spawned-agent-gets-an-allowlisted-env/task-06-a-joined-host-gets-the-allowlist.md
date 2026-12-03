@@ -1,6 +1,6 @@
 ---
 title: A joined host gets the allowlist
-status: todo
+status: done
 depends: [task-02-a-pass-list-is-read-and-checked.md]
 layer: "server"
 refs:

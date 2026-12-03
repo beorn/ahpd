@@ -292,10 +292,11 @@ it('lays a pushed credential over the record env in a machine, and leaves out an
   expect(env).toEqual({ ANTHROPIC_API_KEY: 'signed-in', CLAUDE_CONFIG_DIR: '/ahpd/claude' });
 });
 
-it('keeps the daemon environment under a record env off a machine', async () => {
+it('keeps the allowlisted daemon environment under a record env off a machine, and holds the daemon key back', async () => {
   const env = await withDaemon({ ANTHROPIC_API_KEY: 'sk-daemon' }, async () =>
     (await queried({ env: { ANTHROPIC_BASE_URL: 'https://x' } })).env as Record<string, string>);
-  expect(env.ANTHROPIC_API_KEY).toBe('sk-daemon');
+  expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+  expect(env.ANTHROPIC_BASE_URL).toBe('https://x');
   expect(env.PATH).toBe(process.env.PATH);
 });
 

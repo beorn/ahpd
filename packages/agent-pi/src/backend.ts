@@ -14,6 +14,7 @@
  */
 
 import { join } from 'node:path';
+import { childEnvironment } from '@ahpd/sdk';
 import type {
   AgentSession,
   AgentSessionEvent,
@@ -197,15 +198,19 @@ export interface BackendOptions {
   /** Whether pi's own built-in tools (read, bash, powershell, edit, write, grep, find, ls) are offered. On by default. */
   builtinTools?: boolean;
   /**
-   * Variables for the shells pi runs commands in, over the environment it
-   * would otherwise give them.
+   * Variables for the shells pi runs commands in, over the base.
    *
    * pi runs in this process, so there is no agent process to put them on: its
-   * own shell tool is rebuilt with a spawn hook that merges these into the
-   * environment of each command. A host tool already standing in for the
-   * shell - pi's custom tool of the same name - is left as it is.
+   * own shell tool is rebuilt with a spawn hook that sets the environment of
+   * each command to the base with these over it. A host tool already standing
+   * in for the shell - pi's custom tool of the same name - is left as it is.
    */
   env?: Record<string, string>;
+  /**
+   * The base a command's environment starts from: the host's allowlist and the
+   * operator's pass entries. Left out, the allowlist alone is built here.
+   */
+  childEnv?: Readonly<Record<string, string>>;
   /**
    * What the host wants the model told, appended to pi's own system prompt.
    *
@@ -318,19 +323,26 @@ export async function openPi(options: BackendOptions): Promise<PiBackend> {
     resourceLoaderOptions: loaderOptions,
   });
   /*
-   * pi's own shell tool, rebuilt when this session's commands need variables
-   * of their own.
+   * pi's own shell tool, rebuilt for every session so its commands run from
+   * the host's base and never from the daemon's whole environment.
    *
-   * pi runs here rather than as a process, so the variables cannot be put on
-   * an agent process: the tool's spawn hook merges them into each command's
-   * environment. A custom tool of the same name already stands in for pi's
-   * shell - the host's terminal tool does - and that one is left as it is.
+   * pi runs here rather than as a process, so the environment cannot be put on
+   * an agent process: the tool's spawn hook replaces each command's
+   * environment. It is the base, pi's own `PATH` entry, which pi puts its
+   * binaries first on, and then the variables this session names. A custom
+   * tool of the same name already stands in for pi's shell - the host's
+   * terminal tool does - and that one is left as it is.
    */
   const shellWithEnv = ((): ToolDefinition | undefined => {
-    if (options.builtinTools === false || options.env === undefined) return undefined;
+    if (options.builtinTools === false) return undefined;
+    const base = options.childEnv ?? childEnvironment(process.env).env;
     const spawnHook = (context: BashSpawnContext): BashSpawnContext => ({
       ...context,
-      env: { ...context.env, ...options.env },
+      env: {
+        ...base,
+        ...(context.env['PATH'] === undefined ? {} : { PATH: context.env['PATH'] }),
+        ...options.env,
+      },
     });
     const definition = process.platform === 'win32'
       ? sdk.createPowerShellToolDefinition(options.cwd, { spawnHook })

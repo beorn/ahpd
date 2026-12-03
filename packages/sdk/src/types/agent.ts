@@ -667,6 +667,17 @@ export interface Start {
    */
   shellEnv?: ShellEnv;
   /**
+   * The environment a backend spawns its agent program from.
+   *
+   * The host builds it once from its own environment: an allowlist of names
+   * a program needs to run, with the operator's `childEnvPass` over it. A
+   * backend spawns with `{ ...childEnv, ...the record's env }` and never from
+   * `process.env`, so a key the daemon holds does not reach a program whose
+   * tool calls can print it. Absent where a caller built no base, which a
+   * backend treats as an empty one.
+   */
+  childEnv?: Readonly<Record<string, string>>;
+  /**
    * How to run a process in a machine, when the host holds a computer plugin.
    *
    * Absent on a host with no `computer:` provider. A backend that was asked to

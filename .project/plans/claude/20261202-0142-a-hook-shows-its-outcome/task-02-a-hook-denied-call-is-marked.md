@@ -40,3 +40,16 @@ The one tool call a PreToolUse hook denied carries `_meta['vscode.deniedByHook']
 
 ## Resume
 
+The real CLI run at 0.3.325 on `haiku` found both denials, and no mark reaches a completed call.
+
+- A PreToolUse hook that denies `Read` sends `hook_response` with `hook_name: "PreToolUse:Read"` and `outcome: "success"`.
+- Its stdout carries `permissionDecision: "deny"`, and it names no `tool_use_id`.
+- It arrives before the call's `tool_result`, whose content is `"PreToolUse:Read hook error: Read denied by the test hook"` with `is_error: true`.
+- That `tool_result` also carries `tool_result_meta` with `permission_decision: { decision: "reject", source: "hook", reason_type: "hook" }`.
+- A `canUseTool` denial of `Write` gives a `tool_result` of `"Write denied by the host"`, with `source: "user_reject"`.
+- No `system/permission_denied` came for either call.
+- `result.permission_denials` lists both calls by `tool_use_id`, after both completed.
+- The AHP reducer ignores `chat/toolCallComplete` and `chat/toolCallContentChanged` for a completed call, so a mark set at `result` cannot reach the call.
+- Step 5 stops here, and Softov answered 2026-12-02: "Wait for the SDK".
+- The task stays `todo` until the SDK puts the call id on the hook's message or emits the denial before the call completes.
+

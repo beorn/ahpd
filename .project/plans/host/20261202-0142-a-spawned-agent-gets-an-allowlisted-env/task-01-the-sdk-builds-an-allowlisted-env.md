@@ -1,6 +1,6 @@
 ---
 title: The sdk builds an allowlisted environment
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:

@@ -17,9 +17,9 @@
 import { isAbsolute } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, SessionInfo, SessionUpdate } from '@agentclientprotocol/sdk';
-import { bag, uriOf } from '@ahpd/sdk';
+import { bag, childEnvironment, machineBase, uriOf } from '@ahpd/sdk';
 import type { Bag, Listed, SessionMachine } from '@ahpd/sdk';
-import { childEnvironment, connectAcp } from './connection.js';
+import { connectAcp } from './connection.js';
 import { replayedTurns } from './transcript.js';
 import type { AcpConnection, AcpHandlers, AcpOptions, WatchedSession } from './types.js';
 
@@ -104,7 +104,10 @@ const handshaken = new WeakSet<AcpConnection>();
 /** What a listing's server is spawned from, as one string to compare; never logged, since `env` may hold a secret. */
 const spawnInputsOf = (options: AcpOptions): string => JSON.stringify([
   options.command, options.args ?? [], options.cwd ?? process.cwd(), process.env.AHPD_PLUGIN_ROOT,
-  Object.entries(childEnvironment(process.env, catalogueEnvironment(options.env, options.sessionIdEnv).env)).sort(),
+  Object.entries({
+    ...(options.childEnv?.() ?? childEnvironment(process.env).env),
+    ...catalogueEnvironment(options.env, options.sessionIdEnv).env,
+  }).sort(),
 ]);
 
 /**
@@ -471,6 +474,7 @@ async function serverIn(options: AcpOptions, machine: SessionMachine, handlers: 
     command: spawn.command,
     args: spawn.args,
     ...catalogueEnvironment(spawn.env, options.sessionIdEnv),
+    base: machineBase(options.childEnv?.()),
     ...(spawn.cwd === undefined ? {} : { cwd: spawn.cwd }),
     handlers,
     ...(options.log === undefined ? {} : { log: options.log }),
@@ -533,6 +537,7 @@ const server = (options: AcpOptions, handlers: AcpHandlers): AcpConnection => co
   command: options.command,
   ...(options.args === undefined ? {} : { args: options.args }),
   ...catalogueEnvironment(options.env, options.sessionIdEnv),
+  ...(options.childEnv === undefined ? {} : { base: options.childEnv() }),
   ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
   handlers,
   ...(options.log === undefined ? {} : { log: options.log }),

@@ -99,6 +99,7 @@ export const knownAgents: Record<string, KnownAgent> = {
     install: { all: 'npm i -g @agentclientprotocol/codex-acp' },
     variables: [
       { name: 'CODEX_API_KEY', description: 'The API key, read before OPENAI_API_KEY', secret: true },
+      { name: 'OPENAI_API_KEY', description: 'The OpenAI API key, read after CODEX_API_KEY', secret: true },
       { name: 'CODEX_HOME', description: 'The folder for the config and the sessions; it must exist', secret: false },
     ],
   },

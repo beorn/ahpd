@@ -1,6 +1,6 @@
 ---
 title: The notices carry the new fields
-status: todo
+status: done
 depends: [task-01-the-script-moves-to-layout-2.md]
 layer: "sdk, computer"
 refs:
@@ -31,4 +31,9 @@ A `vscode/devContainers/userState` notice carries layout 2's fields and skip rea
 - `pnpm --filter @ahpd/computer test` and `pnpm --filter @ahpd/sdk test`, green.
 
 ## Resume
+
+- **Done so far:** `packages/sdk/src/types/containers.ts` has the folder counts, `scriptUser`, the capability flags, `stateOwner` and `volumeOwner`. It adds the container flags and `skipped` in the outcome note, all at `9f04a0193e28`. `packages/computer/src/userstate.ts` reads each progress line into those fields. `packages/computer/src/devcontainer.ts` and `packages/computer/src/environments.ts` send `skipped` with VS Code's reason name. The tests send each of the five skip outcomes and a move's counts in the notice.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** the container flags are on the type, but nothing reads a container's `HostConfig`, so they are absent from notices for now. `missingCapabilities` stays out of the notice because VS Code's validator does not name it.
 

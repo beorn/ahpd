@@ -1222,7 +1222,9 @@ export function piSession(
        * commands in: pi is in this process, so there is no agent process to
        * put them on.
        */
-      ...(start.env === undefined ? {} : { env: start.env }),
+      ...(start.childEnv === undefined ? {} : { childEnv: start.childEnv }),
+      // The shell's own variables over that base: the helper's, then the record's.
+      env: { ...start.env, ...options.env },
       ...(instructions.length > 0 ? { instructions } : {}),
       // The inline extension pi loads is this host's, and this is the handler
       // it calls before a tool runs.

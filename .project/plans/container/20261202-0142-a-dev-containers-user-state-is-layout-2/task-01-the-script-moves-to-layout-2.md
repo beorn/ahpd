@@ -1,6 +1,6 @@
 ---
 title: The script moves to layout 2
-status: todo
+status: done
 depends: []
 layer: "computer"
 refs:
@@ -36,4 +36,9 @@ refs:
 - `pnpm --filter @ahpd/computer test`, green.
 
 ## Resume
+
+- **Done so far:** `packages/computer/src/userstate.ts` ports VS Code's layout 2 at `9f04a0193e28`. It adds the capability and read-only root checks, `migrate_state` whole and the connected marker. `/vscode-state/<uid>/` is root-owned at 750 under `.vscode-state` at 711, and `.layout` reads `2`. The parser reads all of its progress lines. The tests run the script itself against a new volume, a layout 1 volume, a volume of both, and a running container. `.project/pending/devcontainer-checks.md` has the check with a 1.148 volume.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** the tests fake `stat` and `chown` because they cannot run as root. The pending check on a real 1.148 volume is the remaining verification. `linkUserState` passes the same options as before, because the script needs nothing new.
 

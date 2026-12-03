@@ -1,6 +1,6 @@
 ---
 title: A hook outcome is a notice
-status: todo
+status: done
 depends: []
 layer: "agent-claude"
 refs:
@@ -39,4 +39,16 @@ The Claude backend sends VS Code's hook notice for a hook that failed, a prompt 
 - The real run's findings are in this task's *Resume*.
 
 ## Resume
+
+The real CLI run at 0.3.325 on `haiku`, in streaming input, reached every outcome in a message ahpd can read. Step 3 does not stop.
+
+- A hook that exits 1 sends `hook_started`, then `hook_response` with `hook_name: "UserPromptSubmit"`, `exit_code: 1`, `outcome: "error"` and the error on `stderr`.
+- Single-prompt mode sent no `hook_response` at all, only `hook_started`.
+- A blocked prompt sends `informational` with `level: "warning"` and `prevent_continuation: true`.
+- Its `prompt_submit_outcome` is `{ kind: "blocked_by_hook", reason: ... }`, and its `hook_response` is `outcome: "success"`.
+- That turn ends with `num_turns: 0` and no assistant message.
+- A warning sends `hook_response` with its `systemMessage` on stdout.
+- An `informational` follows with `level: "notice"` and the text after `<event> says: `.
+
+The notice words come from the brief at `git://56177b1ec`, because `copilotHookNotices.ts` is not available. The reviewer checks them against VS Code.
 

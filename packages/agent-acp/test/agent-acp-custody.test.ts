@@ -258,7 +258,7 @@ it.skipIf(!linux).each(['before-spawn', 'after-spawn', 'replaced-inode'] as cons
   folders.push(folder);
   const prefix = join(folder, 'child');
   const log = join(folder, 'child.jsonl');
-  const host = spawn('bun', [fileURLToPath(new URL('./fixtures/custody-host.ts', import.meta.url)), prefix, log, mode, process.execPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const host = spawn('bun', ['--conditions=development', fileURLToPath(new URL('./fixtures/custody-host.ts', import.meta.url)), prefix, log, mode, process.execPath], { stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let diagnostic = '';
   let failure: Error | undefined;

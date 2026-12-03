@@ -15,6 +15,7 @@
  * holds that say which one a command may use.
  */
 
+import { childEnvironment } from '../machines/childenv.js';
 import { shellOf } from '../machines/terminals.js';
 import { computerId } from '../machines/computers.js';
 import { localPath } from '../resources/fileuri.js';
@@ -265,7 +266,7 @@ export function createShells(ctx: HostContext): HostShells {
        * A shell on this host reaches the host's socket; one in a machine does
        * not, and the host inside the machine gives its own.
        */
-      const helperEnv = machine === undefined ? ctx.shellAuth.envFor(claim.chat) : {};
+      const helperEnv = machine === undefined ? ctx.shellAuth.envFor(claim.chat, childEnvironment(process.env, options.childEnvPass).env) : {};
       let asked: HeldShellOptions = {
         uri: ctx.nonPtyShellTerminalUri(session, claim.chat, key),
         cwd: whereOf(session, chat),

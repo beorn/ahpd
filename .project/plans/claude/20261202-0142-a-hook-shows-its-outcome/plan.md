@@ -1,7 +1,7 @@
 ---
 title: A hook shows its outcome
 domain: claude
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -70,6 +70,7 @@ SDK result.permission_denials -> the hook's denied call -> _meta['vscode.deniedB
 | Task 02 runs a real CLI with a denying PreToolUse hook, and checks whether `result.permission_denials` names the call's `tool_use_id` | Softov, 2026-12-01 | 02 |
 | If it does, the call that is in `permission_denials` and not one of ahpd's own or a `permission_denied` denial carries `vscode.deniedByHook` | Softov, 2026-12-01 | 02 |
 | If no message carries the call's id, the task stops with the run's findings | Softov, 2026-12-01: "Stop and ask me" | 02 |
+| A hook-denied call waits until the SDK puts the call id on the hook's message or emits the denial before the call completes | Softov, 2026-12-02: "Wait for the SDK" | 02 |
 
 ## Proposed architecture
 
@@ -82,7 +83,7 @@ SDK result.permission_denials -> the hook's denied call -> _meta['vscode.deniedB
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-hook-outcome-is-a-notice](task-01-a-hook-outcome-is-a-notice.md) | todo | - |
+| [01 - a-hook-outcome-is-a-notice](task-01-a-hook-outcome-is-a-notice.md) | done | - |
 | [02 - a-hook-denied-call-is-marked](task-02-a-hook-denied-call-is-marked.md) | todo | 01 |
 
 ## Risks and tradeoffs
@@ -92,9 +93,9 @@ SDK result.permission_denials -> the hook's denied call -> _meta['vscode.deniedB
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-a-hook-outcome-is-a-notice.md](task-01-a-hook-outcome-is-a-notice.md), which starts with a real CLI run.
-- **Open questions:** none.
+- **Done so far:** task 01 is done from a real CLI run, and its findings are in its Resume.
+- **Next action:** [task-02-a-hook-denied-call-is-marked.md](task-02-a-hook-denied-call-is-marked.md), which waits for the SDK to put the call id on the hook's message, or emit the denial first.
+- **Open questions:** none; task 02 waits for the SDK.
 - **Watch out for:** `query.ts` is also changed by `claude/20261128-0534-one-cli-runs-a-conversation` and `claude/20261124-0943-an-mcp-servers-skills-show-and-load`, both in review.
 
 ## Final verification checklist

@@ -17,6 +17,7 @@ import { pathToFileURL } from 'node:url';
 import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-session.js';
 import { canonicalFromCli, check, createRegistry, optionTable, optionsOf, tokenize } from '@cofold/commands';
 import type { Command, JsonSchema, Registry } from '@cofold/commands';
+import { childEnvironment, childEnvPassProblems } from '@ahpd/sdk';
 import type { Agent, Alert, LogLevel, AutomationStore, AutomationsOptions, ClientCounts, ClientRegistry, CommandSplitter, Connected, Contribution, DoorOptions, HostEventOf, HostHandlers, HostOptions, Loaded, Opened, Peer, PluginContext, Principal, Raw, RequestHandler, Route, ServedAdapter, ServedEngine, ServedTunnelKind, OperationChannel, SessionStore, Tap, TunnelsChannel, Usage, Users, Vault } from '@ahpd/sdk';
 import { sweep } from '@ahpd/deploy';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
@@ -84,7 +85,7 @@ import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { CHILD_ENV_PASS_VARIABLE, agentPluginsDir, automationsDir, automationsPath, automationStatePath, childEnvPassOf, childEnvPassProblems, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, agentPluginsDir, automationsDir, automationsPath, automationStatePath, childEnvPassOf, childEnvWarnings, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
@@ -402,9 +403,12 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * program that will not start. A credential is refused by name: it belongs in
    * a vault entry or a record's own reference, not in an inheritance list.
    */
-  const childEnvPass = childEnvPassOf(process.env[CHILD_ENV_PASS_VARIABLE]);
-  const childEnvPassBad = childEnvPassProblems(childEnvPass);
-  if (childEnvPassBad.length > 0) stop(childEnvPassBad.join('\n'));
+  const deploymentChildEnvPass = childEnvPassOf(process.env[CHILD_ENV_PASS_VARIABLE]);
+  const childEnvPassBad = childEnvPassProblems(deploymentChildEnvPass);
+  if (childEnvPassBad.length > 0) {
+    stop(childEnvPassBad.map((problem) => `${CHILD_ENV_PASS_VARIABLE}: ${problem}`).join('\n'));
+  }
+  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass];
   delete process.env[JOINED_SESSION_ENV];
   if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
     stop('A joined session needs a persistent stdio host');
@@ -1443,6 +1447,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     configDir: configDir(),
     hostId: hostId(),
     ...(users === undefined ? {} : { hasUsers: true }),
+    childEnv: () => childEnvironment(process.env, childEnvPass).env,
     log: loggerOf(stamp),
     say: stamp,
     parseYaml: (text: string) => parseYaml(text),
@@ -1451,12 +1456,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
 
   const base: HostOptions = {
     path: options.paths[0] as string,
-    /*
-     * The names this deployment passes down to a spawned server, read once at
-     * the start (#39633). Absent when the deployment names none, which is the
-     * portable set alone.
-     */
-    ...(childEnvPass.length === 0 ? {} : { childEnvPass }),
     /*
      * The machine's name, which is what a root connection's work is charged to.
      *
@@ -1515,6 +1514,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     terminals: shellTerminals({
       ...terminalBinding,
       ...(options.shellEnv === undefined ? {} : { shellEnv: options.shellEnv }),
+      // The base a shell starts from: the allowlist and the operator's pass entries.
+      childEnv: childEnvironment(process.env, childEnvPass).env,
       /*
        * VS Code's scripts, beside the pseudoterminal they need: a shell under
        * pipes has no prompt to mark, and the store asks the port only for one
@@ -1717,6 +1718,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * `Start`, so an agent's own shell gets it too.
      */
     ...(options.shellEnv === undefined ? {} : { shellEnv: options.shellEnv }),
+    // What an agent program inherits beyond the default names; the host builds the base from it.
+    ...(childEnvPass.length === 0 ? {} : { childEnvPass }),
     /*
      * The rules a session's commands are matched against when its window
      * pushed none.
@@ -2384,6 +2387,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * turn finds the agent in the root list already.
    */
   await agentLists.openAll();
+  /*
+   * A record that signed in with a key the daemon holds is told here: the base
+   * an agent starts from no longer carries it, and the record has to name it.
+   */
+  for (const line of childEnvWarnings(await agentRecords.list(), process.env, childEnvironment(process.env, childEnvPass).env)) stamp(line);
   /*
    * Every stored connector of an adapter a plugin registered, opened before
    * the listener answers: a call that arrives in the first turn after the

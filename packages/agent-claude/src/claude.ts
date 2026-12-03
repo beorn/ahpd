@@ -502,7 +502,7 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       // This host's path; the port reads it through the machine's mounts and
       // falls back to the machine's own working directory.
       ...(start.workingDirectory === undefined ? {} : { cwd: start.workingDirectory }),
-    }), said, (options.presetOf?.() ?? options.preset ?? {})['portFailures'] === 'message' ? 'message' : 'spawn');
+    }), said, (options.presetOf?.() ?? options.preset ?? {})['portFailures'] === 'message' ? 'message' : 'spawn', start.childEnv);
   };
 
   return {
@@ -873,6 +873,7 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       // The operator's environment for this session's shells, carried as the
       // host resolved it, so the Bash hook writes the lines once.
       ...(start.shellEnv === undefined ? {} : { shellEnv: start.shellEnv }),
+      ...(start.childEnv === undefined ? {} : { childEnv: start.childEnv }),
       ...(Object.keys(cliEnv).length === 0 ? {} : { env: cliEnv }),
       // How long the CLI has to answer its handshake, which this variant's own
       // option decides and which the backend's default answers without one.

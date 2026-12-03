@@ -30,7 +30,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve, sep } from 'node
 import { pathToFileURL } from 'node:url';
 import { check, type JsonSchema } from '@cofold/commands';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
-import { alertList, checkIcons, holds, loggerOf, foldHostOptions, frozenCopy, gapLine, grantProblem, grantsRequiredBy, isRecord, isRecordSlug, pluginHost, readSecret, reason, RECORD_SLUG, runtime, schemaGaps, sdkVersion, secretRef, viewDataAt, withViewData } from '@ahpd/sdk';
+import { alertList, childEnvironment, checkIcons, holds, loggerOf, foldHostOptions, frozenCopy, gapLine, grantProblem, grantsRequiredBy, isRecord, isRecordSlug, pluginHost, readSecret, reason, RECORD_SLUG, runtime, schemaGaps, sdkVersion, secretRef, viewDataAt, withViewData } from '@ahpd/sdk';
 import type { Agent, AgentOwner, Alert, AlertList, Catalogs, InstallAnswer, Contribution, FoldedOptions, Grant, HostOptions, Icon, Loaded, LogLevel, NodeRegistry, Plugin, PluginContext, PluginContracts, PluginHost, PluginLink, PluginManifest, PluginSpec, PluginView, RecordStore, Route, SessionStore, Usage, Vault, ViewSurface } from '@ahpd/sdk';
 import { SET } from './commands/config.js';
 import { fetchIcons, ICON_LIMIT, resolveIcons } from './icons.js';
@@ -1019,6 +1019,8 @@ export interface LoadOneOptions {
    * configuration folder to keep it in and a loader in a test has none.
    */
   hostId?: string;
+  /** The base an agent program is spawned from, handed to each plugin's context. */
+  childEnv?: () => Readonly<Record<string, string>>;
   /**
    * Whether the host verifies people, read from the base's `users` port.
    *
@@ -1729,6 +1731,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     configDir: options.configDir,
     ...(options.users === true ? { hasUsers: true } : {}),
     ...(options.hostId === undefined ? {} : { hostId: options.hostId }),
+    ...(options.childEnv === undefined ? {} : { childEnv: options.childEnv }),
     log: loggerOf(options.log),
     say: options.say ?? (() => {}),
     // The host's own YAML subset, so a plugin needs no YAML dependency of its own.
@@ -2469,6 +2472,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       ...(options.base.agentOwners === undefined ? {} : { agentOwners: options.base.agentOwners }),
       ...(options.base.hostName === undefined ? {} : { hostName: options.base.hostName }),
       ...(options.hostId === undefined ? {} : { hostId: options.hostId }),
+      childEnv: () => childEnvironment(process.env, options.base.childEnvPass).env,
       ...(options.base.users === undefined ? {} : { users: true }),
       usage: () => reached?.usage,
       vault: vaultInForce,

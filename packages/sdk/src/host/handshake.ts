@@ -1,11 +1,12 @@
 import { compareProtocolVersions, negotiateProtocolVersion, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from '@microsoft/agent-host-protocol';
 import { RUN_HISTORY_LIMIT } from '../automations/automations.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
-import { multipleChatProvidersOn } from '../vscoderootconfig.js';
+import { MULTIPLE_CHAT_PROVIDERS, multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { uriOf } from '../resources/fileuri.js';
 import { bag, str } from '../utils/values.js';
 import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
+import { dispatchNeeds, heldToGrants } from './gate.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
 import { acceptFlowControl, createWindow, deliver, hold, release } from './windowed.js';
 import type { FlowControl, Window } from './windowed.js';
@@ -116,6 +117,21 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
     const declared = bag(meta);
     connection.legacySessionUris = window && declared['vscode.ahpSessionUris'] !== true;
     connection.legacyChatUris = window && declared['vscode.ahpChatUris'] !== true;
+  };
+
+  /**
+   * Whether this connection's `initialize` may turn the chats-on-several-agents
+   * gate on, under the rules of a root push of the key: a host with no users
+   * trusts the connection, and one with users asks its principal for the grant
+   * a push of `multipleChatProviders.enabled` needs.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1086-L1100
+   */
+  const mayEnableMultipleChatProviders = (): boolean => {
+    if (!heldToGrants(connection, options.users !== undefined)) return true;
+    const who = connection.principal;
+    if (who === undefined || (who.standing !== undefined && !who.standing())) return false;
+    const needed = dispatchNeeds(ROOT, 'other', { type: 'root/configChanged', config: { [MULTIPLE_CHAT_PROVIDERS]: true } });
+    return needed === undefined || who.can(needed);
   };
 
   /**
@@ -374,6 +390,24 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        */
       connection.protocolVersion = agreed;
       connection.arrival = 'initialize';
+      /*
+       * A window that asks for chats on several agents before the answer that
+       * says whether it has them: VS Code turns its gate on here, so a client
+       * with the setting on is spared a re-initialize after mirroring it into
+       * the root config. This host sets the same key, said on the root as any
+       * change of it is.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostMultipleChatProvidersMeta.ts#L8-L17
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1161-L1164
+       */
+      if (bag(params._meta)['vscode.multipleChatProviders'] === true
+        && !multipleChatProvidersOn(ctx.rootConfig) && mayEnableMultipleChatProviders()) {
+        ctx.rootConfig[MULTIPLE_CHAT_PROVIDERS] = true;
+        ctx.dispatch(ROOT, { type: 'root/configChanged', config: { [MULTIPLE_CHAT_PROVIDERS]: true } });
+        ctx.persistRootConfig();
+        // The two effects a push of the key has.
+        for (const chat of ctx.byChat.keys()) ctx.updateChatMovability(chat);
+        for (const uri of ctx.sessions.keys()) ctx.changesetsAndMetaChanged(uri);
+      }
       // A hub that offers the standing check is one a node may ask before relayed work starts.
       const standingCheck = rememberStandingCapability(connection, params._meta);
       clientVersions.set(connection.clientId, agreed);

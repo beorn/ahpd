@@ -88,10 +88,11 @@ ahpd serves 22 of the 42 `vscode/*` methods in `common/agentHostExtensionProtoco
 
 `platformRootSchema` adds `artifactIntegrations`, `computerUseEnabled`, `githubArtifactMarkReadyIgnoredChecks` and `terminalIgnoreDefaultAutoApproveRules`, and drops `sessionSyncEnabled` and `terminalAutoApproveRules`.
 
-- [ ] **Drop the keys upstream no longer declares**: `sessionSyncEnabled`, `terminalAutoApproveRules`, `sessionCatalogEnabled` and `claudeMultiRootEnabled` are still in `packages/sdk/src/vscoderootconfig.ts`. A pushed value is still kept, as any key is.
+- [x] **Declare the keys upstream adds**: `computerUseEnabled`, `githubArtifactMarkReadyIgnoredChecks`, `gitCoalesceReads`, `modelRouter.enabled`, `modelRouter.decisionModel`, `prewarmSessions` and `mcpSamplingAllowedServers`, as `platformRootSchema` declares them at `9f04a0193e28`. The three `http.*` settings sync with `Ambient` scope, which a remote host never gets, so no window pushes them.
+- [x] **Drop the keys upstream no longer declares**: `sessionSyncEnabled`, `sessionCatalogEnabled`, `copilotMultiRootEnabled`, `claudeMultiRootEnabled` and `codexMultiRootEnabled` are gone from `packages/sdk/src/vscoderootconfig.ts`. A pushed value is still kept, as any key is. `terminalAutoApproveRules` stays declared and read, on Softov's word (2026-12-01: "Keep declaring and reading").
 - [ ] **Declare `terminalIgnoreDefaultAutoApproveRules`**: when on, the default terminal rules stop applying and explicit permissions stay. `packages/sdk/src/vscoderootconfig.ts`, `packages/sdk/src/access/commandautoapprover.ts`.
 - [ ] **Title generation keys.** 1.145.2 declares `titleGeneration` (`utility`, `activeAgent`, `agentReview`, or `deferred`) and still declares `activeAgentTitleGeneration` and `deferredTitleGeneration` as legacy keys. `packages/sdk/test/root-config.test.ts` says VS Code 1.140 dropped the last two, which is not true at 1.145.2 or at `6b68d3fe7dd`. No fix for now (Softov, 2026-11-10); the facts are in [the brief](.project/briefs/the-root-config-declares-title-generation.md).
-- Not declared, and Copilot's or the window's: `byokModelsEnabled`, `byokUtilityModelDefault`, `utilitySmallModel`, `computerUseEnabled`, `mcpSamplingAllowedServers`, `prewarmSessions`, `ahpJsonlLoggingEnabled`. The session schema is unchanged.
+- Not declared, and Copilot's or the window's: `byokModelsEnabled`, `byokUtilityModelDefault`, `utilitySmallModel`, `ahpJsonlLoggingEnabled`. The session schema is unchanged.
 
 ### The window
 
@@ -166,7 +167,7 @@ Window-only (`sessions.chat.compareAgents.enabled`, `src/vs/sessions/SESSION_COM
 - [x] **New sessions use the protocol's `ahp-session:` scheme** (`bd64649be19`, 2026-10-05). The provider is on `SessionSummary.provider`, not in the URI, and a session made before this keeps its `<provider>:/<id>` name. `packages/sdk/src/host/sessionmethods.ts`, `packages/sdk/src/host/catalogue.ts`, `packages/sdk/src/host/spawn.ts`, `packages/sdk/src/sessions/sessions.ts`, `packages/sdk/src/sessions/nested.ts`, `packages/sdk/src/plugins/plugins.ts`. Built in `host/126` tasks 01 to 05.
 - [ ] **Named and prompted forks** (`80aa091c84c`). `packages/sdk/src/host/chatactions.ts`.
 - [ ] **Multi-root is on by default** (`1044782bfd8`), which makes Pass 5's multi-folder `create_session` boxes matter more.
-- [ ] **Root key `sessionCatalogEnabled` is removed** (`85e195f2594`). `packages/sdk/src/vscoderootconfig.ts`. Still declared at `packages/sdk/src/vscoderootconfig.ts`; Pass 8 carries it with the other stale keys.
+- [x] **Root key `sessionCatalogEnabled` is removed** (`85e195f2594`). `packages/sdk/src/vscoderootconfig.ts`. Done in Pass 8: the key is no longer declared, and a pushed value is still kept.
 - MCP sampling (`ec010535075`), title review settings (`58afa23a1cb`), on-device models, the sandbox CA trust `_meta` and the per-session sandbox toggle are Copilot's or the window's.
 
 ## Pass 6 - 2026-10-14, VS Code 1.141.1

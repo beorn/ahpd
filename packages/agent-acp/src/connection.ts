@@ -13,6 +13,7 @@ import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { Readable, Transform, Writable } from 'node:stream';
+import { childEnvironment, heldBackLog } from '@ahpd/sdk';
 import { PROTOCOL_VERSION, RequestError, client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import type {
   AuthenticateRequest,
@@ -275,99 +276,19 @@ const exited = (command: string, code: number | null, signal: NodeJS.Signals | n
   new Error(code !== null ? `${command} exited with code ${code}` : `${command} exited on ${signal ?? 'an unknown signal'}`);
 
 /**
- * The names a spawned ACP server inherits from this host's own environment.
- *
- * A server needs these to start at all: where its programs are, who it is,
- * where its temporary files go, which language it answers in, how to reach a
- * proxy, and where its certificates are. Everything else stays behind: a
- * provider key that reaches this host by `--env-file` belongs to the harness
- * that calls the model, and a program whose tool calls can print their
- * environment must not be handed it (#39633). A server that needs a variable
- * of its own names it in its record, whose references arrive in the
- * connection's own `env` and are laid over these.
- *
- * `PATH` is not a convenience here but the difference between a server that
- * starts and one the agent reports as missing, and on Windows the system
- * variables are what a console program and its sockets need.
- */
-const INHERITED_ENV = [
-  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'USERPROFILE',
-  'TMPDIR', 'TMP', 'TEMP',
-  'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'LC_NUMERIC', 'LC_TIME', 'LC_COLLATE', 'LC_MONETARY',
-  'TZ', 'TERM', 'COLORTERM', 'NO_COLOR', 'FORCE_COLOR',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
-  'http_proxy', 'https_proxy', 'no_proxy', 'all_proxy',
-  'NODE_USE_ENV_PROXY', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
-  'SystemRoot', 'SYSTEMROOT', 'SystemDrive', 'COMSPEC', 'PATHEXT', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA',
-] as const;
-
-/**
- * The environment a spawned server is given: this host's own, narrowed to the
- * names a program needs to run, then the server's own over the top.
- *
- * A name the record sets wins even where this host has it too, which is how a
- * record's `PATH` or `HOME` reaches the server. A name neither sets is not
- * handed over at all, never as an empty string: a program that finds
- * `SOME_KEY` set to nothing behaves differently from one that finds it absent.
- */
-export const childEnvironment = (
-  parent: Readonly<Record<string, string | undefined>>,
-  own?: Readonly<Record<string, string>>,
-): Record<string, string> => {
-  const env: Record<string, string> = {};
-  for (const name of INHERITED_ENV) {
-    const value = parent[name];
-    if (value !== undefined) env[name] = value;
-  }
-  return { ...env, ...own };
-};
-
-/**
- * The names this host holds that the child was not given: logged once for
- * each server, so a deployment whose program stops working because one of them
- * is gone reads the name instead of proving it (#39633).
- *
- * Names only, never values: the point of the allowlist is that a tool call
- * cannot print a credential, and a log that printed one to explain itself
- * would be the same leak with a smaller audience.
- */
-const toldWithheld = new Set<string>();
-/** The names this host holds that the child was not given, sorted - names only, never values. */
-export const withheldNames = (
-  parent: Readonly<Record<string, string | undefined>>,
-  env: Readonly<Record<string, string>>,
-): string[] => Object.keys(parent).filter((name) => env[name] === undefined).sort();
-
-const tellWithheld = (
-  command: string,
-  parent: Readonly<Record<string, string | undefined>>,
-  env: Readonly<Record<string, string>>,
-  log: AcpConnectionOptions['log'],
-): void => {
-  if (log === undefined || toldWithheld.has(command)) return;
-  toldWithheld.add(command);
-  const withheld = withheldNames(parent, env);
-  if (withheld.length === 0) return;
-  log(
-    `${command}: ${withheld.length} variables held back from this server (${withheld.join(', ')}); a server that needs one names it in its record`,
-    'info',
-  );
-};
-
-/**
  * Spawn one ACP server and speak the protocol to it.
  *
- * The environment is an allowlist of the names a program needs to run, with the
- * server's own over the top (#39633) - not this host's environment handed on
- * unchanged. A server still finds its own `PATH`, and a credential it needs is
- * named by its record or loaded by the deployment, so nothing has to be
- * repeated in a configuration; what it does not get is every other value this
- * host holds, which a tool call could print.
+ * The environment is the base the host built - an allowlist of the names a
+ * program needs to run, with the operator's `childEnvPass` over it - with the
+ * server's own over the top. It is never the daemon's whole environment: a
+ * provider key the daemon holds does not reach a server whose tool calls can
+ * print their environment, and a key the server needs is named by its record
+ * (`{ "fromEnv": "NAME" }` moves one). A connection handed no base takes the
+ * default list, so a caller that built none is held to the same rule. The names
+ * held back are logged once per command, names only.
  */
 export function connectAcp(options: AcpConnectionOptions): AcpConnection {
   const exitGraceMs = options.exitGraceMs ?? EXIT_GRACE_MS;
-  const environment = childEnvironment(process.env, options.env);
-  tellWithheld(options.command, process.env, environment, options.log);
   const stderrBytes = options.stderrBytes ?? STDERR_BYTES;
   const startAnswerMs = options.startAnswerMs ?? START_ANSWER_MS;
   const toolCallSilenceMs = options.toolCallSilenceMs ?? TOOL_CALL_SILENCE_MS;
@@ -377,6 +298,13 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
   // A second early, as a process's own start time is read back to the
   // millisecond and the two clocks need not agree on the last one.
   const spawnedAt = Date.now() - 1000;
+  const base = options.base ?? childEnvironment(process.env).env;
+  const environment = { ...base, ...options.env };
+  heldBackLog(
+    options.command,
+    Object.keys(process.env).filter((name) => environment[name] === undefined).sort(),
+    options.log,
+  );
   // The first three descriptors are always pipes, even with inherited extras.
   const child = spawn(options.command, options.args ?? [], {
     stdio: ['pipe', 'pipe', 'pipe', ...(options.extraStdio ?? [])] as const,

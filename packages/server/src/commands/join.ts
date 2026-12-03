@@ -26,8 +26,9 @@ import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '@microsoft/agent-host-protocol';
-import { JOIN_PATH } from '@ahpd/sdk';
+import { childEnvironment, heldBackLog, JOIN_PATH } from '@ahpd/sdk';
 import type { Command, Registry } from '@cofold/commands';
+import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, loadConfig } from '../config.js';
 import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-session.js';
 import { version } from '../version.js';
 import { conflict, stop } from './options.js';
@@ -195,6 +196,44 @@ const refusedSaid = (where: string): string =>
   `${where} answered and refused this node. Add the node on the hub with "ahpd node add <name>" and join with the token it prints.`;
 
 /**
+ * The names a joined host reads for itself, and so keeps from this process.
+ *
+ * The host is this program: `NODE_OPTIONS` is how it is run, and an `AHPD_*`
+ * name is one of its own settings, such as `AHPD_CONFIG`, the file it loads
+ * `childEnvPass` from. The token this node joined with is the one name left
+ * out, since a host serving a session never dials the hub. None of them
+ * reaches an agent: the host builds its agents' base from its own environment
+ * as any host does.
+ */
+const keptByHost = (name: string): boolean => name === 'NODE_OPTIONS' || (name.startsWith('AHPD_') && name !== 'AHPD_TOKEN');
+
+/**
+ * The environment a joined host starts with: the allowlist and the operator's
+ * `childEnvPass` entries, the names the host reads for itself, and the
+ * session's own `env` over all of it. Never this process's whole environment.
+ */
+export const hostEnvOf = (
+  parent: Readonly<Record<string, string | undefined>>,
+  pass: readonly string[] | undefined,
+  asked: Readonly<Record<string, string>> = {},
+): { env: Record<string, string>; heldBack: string[] } => {
+  const base = childEnvironment(parent, pass);
+  const env: Record<string, string> = { ...base.env };
+  for (const [name, value] of Object.entries(parent)) {
+    if (value !== undefined && keptByHost(name)) env[name] = value;
+  }
+  return { env: { ...env, ...asked }, heldBack: base.heldBack.filter((name) => env[name] === undefined) };
+};
+
+/** The `childEnvPass` the joined host will read from the same configuration, or none when there is none to read. */
+const passOf = (): string[] => {
+  const deployment = childEnvPassOf(process.env[CHILD_ENV_PASS_VARIABLE]);
+  try { return [...(loadConfig().values.childEnvPass ?? []), ...deployment]; }
+  // A configuration that cannot be read is the host's own error to report.
+  catch { return deployment; }
+};
+
+/**
  * One session: one data socket back to the hub, and one host of this node's own.
  *
  * The socket carries the same newline-delimited AHP a stdio host speaks, one
@@ -218,7 +257,8 @@ const serveSession = (options: {
   const { url, workdir, program, open: asked, say } = options;
   const at = new URL(url.href);
   at.searchParams.set('data', asked.id);
-  const env = { ...process.env, ...(asked.env ?? {}) };
+  const { env, heldBack } = hostEnvOf(process.env, passOf(), asked.env);
+  heldBackLog('ahpd join', heldBack, (line) => { say(line); });
   delete env[JOINED_SESSION_ENV];
   if (asked.scope !== undefined) {
     const scope = joinedSession(asked.scope);

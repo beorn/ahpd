@@ -80,6 +80,11 @@ export interface ClaudeSessionOptions extends SessionOptions {
    */
   shellEnv?: ShellEnv;
   /**
+   * The base the CLI's environment starts from, carried from `Start.childEnv`:
+   * the host's allowlist and `childEnvPass`, never the daemon's whole environment.
+   */
+  childEnv?: Readonly<Record<string, string>>;
+  /**
    * How long the CLI has to answer its handshake: the bound the SDK's
    * `startup` is handed, past which the CLI did not start.
    *

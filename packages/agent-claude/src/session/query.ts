@@ -1,6 +1,6 @@
 import { getSessionInfo, startup } from '@anthropic-ai/claude-agent-sdk';
 import type { Query as SdkQuery } from '@anthropic-ai/claude-agent-sdk';
-import { idOf, mergeLogicalTurnUsage, reason, steerPart } from '@ahpd/sdk';
+import { childEnvironment, heldBackLog, idOf, mergeLogicalTurnUsage, reason, steerPart } from '@ahpd/sdk';
 import type { Bag } from '@ahpd/sdk';
 import type { HookCallback, Options, query, SDKUserMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
 import { clearFor } from '../catalog.js';
@@ -9,6 +9,7 @@ import { clisOn, closeCli, forgetCli, isClosed, keepCli, ownedBy, processOf, sto
 import { bag, list, str, UUID } from './common.js';
 import type { PendingSdkMessage, SessionContext } from './context.js';
 import { contextOf } from './contextusage.js';
+import { createHookNotices } from './hooknotices.js';
 import { ownSpawn, withStderr } from './ownspawn.js';
 import type { SpawnedProcess } from '../spawn.js';
 import type { OwnCli, SpawnAsked } from './ownspawn.js';
@@ -150,6 +151,19 @@ export function createQuery(ctx: SessionContext): Query {
    * turn and the CLI is restarted onto whatever they say now.
    */
   const fromPreset = (): Bag => queryOptionsOf(ctx.values);
+  /**
+   * The environment the CLI starts from: the host's base with the record's own
+   * `env` over it, `null` removing a name. Never `process.env`, which the SDK
+   * gives a CLI that is handed no `env`.
+   */
+  const cliBase = (): Bag => {
+    const out: Bag = { ...(ctx.options.childEnv ?? childEnvironment(process.env).env) };
+    for (const [name, one] of Object.entries(ownEnvOf(ctx.values))) {
+      if (one === null) delete out[name];
+      else out[name] = one;
+    }
+    return out;
+  };
 
   /**
    * The tools taken from the model: `TodoWrite`, `TaskCreate`, `TaskUpdate`,
@@ -174,6 +188,7 @@ export function createQuery(ctx: SessionContext): Query {
     };
   };
 
+  const hookNotices = createHookNotices();
   const stopped: Query['stopped'] = { backgroundTasks: [], sessionCrons: [] };
   const keepStopped: HookCallback = async (input) => {
     if (input.hook_event_name !== 'Stop') return {};
@@ -322,7 +337,7 @@ export function createQuery(ctx: SessionContext): Query {
   const taskToolsEnv = (): Bag => {
     if (ctx.values['enableTasks'] !== false || hostHoldsTasks(ctx.values, ctx.offering)) return {};
     const env = ctx.options.spawn === undefined
-      ? signedIn(fromPreset().env as Bag | undefined ?? process.env)
+      ? signedIn(cliBase())
       : inMachine();
     if (env.CLAUDE_CODE_ENABLE_TASKS !== undefined) return {};
     return { env: { ...env, CLAUDE_CODE_ENABLE_TASKS: '0' } };
@@ -463,7 +478,7 @@ export function createQuery(ctx: SessionContext): Query {
       out.settings = { ...settings, env: { ...bag(settings.env), ...set } };
     }
     if (removed.length > 0) {
-      const env: Bag = { ...bag(options.env ?? process.env) };
+      const env: Bag = { ...bag(options.env ?? cliBase()) };
       for (const name of removed) delete env[name];
       out.env = env;
     }
@@ -546,6 +561,15 @@ export function createQuery(ctx: SessionContext): Query {
       systemPrompt: { type: 'preset' as const, preset: 'claude_code' as const },
       includePartialMessages: true,
       /*
+       * What the person's hooks did, which the CLI reports only when asked.
+       *
+       * A `hook_response` says a hook failed and whether it wrote a warning,
+       * and an `informational` says a prompt was blocked. SessionStart and
+       * Setup are sent either way; every other hook event is not. ahpd's own
+       * callback hooks end in `:Callback`, and `hooknotices.ts` leaves them out.
+       */
+      includeHookEvents: true,
+      /*
        * Which of the CLI's settings files this session loads.
        *
        * A project's settings declare hooks, which are commands this host runs,
@@ -576,14 +600,13 @@ export function createQuery(ctx: SessionContext): Query {
        * The SDK's `env` *replaces* the subprocess environment rather than
        * merging with it, so handing it a lone credential is a subprocess with
        * no `PATH` and no `HOME` - which fails as something that has nothing to
-       * do with authentication. Absent when the record names no variable, the
-       * turn runs on no login and nobody pushed a token: the subprocess then
-       * inherits the daemon's environment, as an automation's does.
+       * do with authentication. Always set, from the host's base: a query with
+       * no `env` gives the CLI the daemon's whole environment.
        */
       ...fromPreset(),
       ...settingsOption(),
       ...(managed === undefined ? {} : { managedSettings: managed }),
-      ...(ctx.login !== undefined || ctx.options.env ? { env: signedIn(fromPreset().env as Bag | undefined ?? process.env) } : {}),
+      env: signedIn(cliBase()),
       // In a machine, the env above is replaced by the variant's own alone.
       ...(ctx.options.spawn === undefined ? {} : { env: inMachine() }),
       // The switch for the task tools Claude keeps to itself.
@@ -753,7 +776,12 @@ export function createQuery(ctx: SessionContext): Query {
       if (ctx.unwritten) ctx.sdkSessionId = undefined;
     }
     const options = optionsFor(agent, first, cut);
-    ctx.cliEnv = options.env ?? process.env;
+    ctx.cliEnv = (options.env ?? cliBase()) as NodeJS.ProcessEnv;
+    heldBackLog(
+      'claude',
+      Object.keys(process.env).filter((name) => ctx.cliEnv?.[name] === undefined).sort(),
+      (line, level) => { ctx.options.log?.(line, level); },
+    );
     // The CLI is spawned through this host's hook, so a later start can wait
     // for its process to exit (`ownSpawn`).
     let own: OwnCli | undefined;
@@ -1131,6 +1159,31 @@ export function createQuery(ctx: SessionContext): Query {
             ctx.stopAnswers = undefined;
             void mine.interrupt().catch(() => {});
           }
+        }
+
+        /*
+         * What a person's hook did, in the turn it ran in.
+         *
+         * A hook's response and the line that shows it carry no turn of their
+         * own, so they go to the chat of the agent they ran for: the worker a
+         * `parent_tool_use_id` names, the agent that made the call a
+         * `tool_use_id` names, or the lead. A notice with no turn open, such
+         * as a SessionStart hook's, has nowhere to show and is dropped.
+         */
+        if (type === 'system' && (str(message.subtype) === 'hook_response' || str(message.subtype) === 'informational')) {
+          const part = str(message.subtype) === 'hook_response'
+            ? hookNotices.response(message)
+            : hookNotices.informational(message);
+          if (part !== undefined) {
+            const parent = str(message.parent_tool_use_id) ?? '';
+            const call = str(message.tool_use_id);
+            const scope = parent !== ''
+              ? ctx.scopeFor(parent)
+              : call === undefined ? ctx.mainScope : ctx.scopeOfCall(call) ?? ctx.mainScope;
+            ctx.openTurn(scope);
+            ctx.addPart(scope, part);
+          }
+          continue;
         }
 
         // The message stream's own init. Capabilities come from the control

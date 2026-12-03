@@ -230,6 +230,20 @@ describe('the helper\'s variables in a session\'s shells', () => {
     expect(env[SHELL_AUTH_TOKEN]).toBeUndefined();
   });
 
+  it('sets its own askpass when the child\'s base has none, whatever the process holds', async () => {
+    const made = await host();
+    const had = process.env.GIT_ASKPASS;
+    process.env.GIT_ASKPASS = '/home/example/my-git-askpass';
+    try {
+      expect(made.auth.envFor(CHAT, {}).GIT_ASKPASS).toBe(join(made.folder, WRAPPER));
+      expect(made.auth.envFor(CHAT, { GIT_ASKPASS: '/mine' }).GIT_ASKPASS).toBeUndefined();
+    }
+    finally {
+      if (had === undefined) delete process.env.GIT_ASKPASS;
+      else process.env.GIT_ASKPASS = had;
+    }
+  });
+
   it('keeps a helper the process\'s own environment already names', async () => {
     const made = await host();
     const had = { SSH_ASKPASS: process.env.SSH_ASKPASS, GIT_ASKPASS: process.env.GIT_ASKPASS };

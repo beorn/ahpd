@@ -1,7 +1,7 @@
 ---
 title: The root config catches up with VS Code
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -86,9 +86,9 @@ window -> initialize { _meta['vscode.multipleChatProviders'] } -> gate on -> ans
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-added-keys-are-declared](task-01-the-added-keys-are-declared.md) | todo | - |
-| [02 - the-dropped-keys-are-not-declared](task-02-the-dropped-keys-are-not-declared.md) | todo | - |
-| [03 - initialize-turns-on-chat-providers](task-03-initialize-turns-on-chat-providers.md) | todo | - |
+| [01 - the-added-keys-are-declared](task-01-the-added-keys-are-declared.md) | done | - |
+| [02 - the-dropped-keys-are-not-declared](task-02-the-dropped-keys-are-not-declared.md) | done | - |
+| [03 - initialize-turns-on-chat-providers](task-03-initialize-turns-on-chat-providers.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -97,13 +97,13 @@ window -> initialize { _meta['vscode.multipleChatProviders'] } -> gate on -> ans
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-the-added-keys-are-declared.md](task-01-the-added-keys-are-declared.md).
-- **Open questions:** none.
+- **Done so far:** planned 2026-12-02 from the brief. Task 01 answered the proxy check. The three `http.*` settings are `Ambient`, so no window pushes them to a Remote agent host and they are not declared. Task 01 is done: the six remote keys and `mcpSamplingAllowedServers` are declared at `9f04a0193e28`. Task 02 is done: the five dropped keys are no longer declared, and `terminalAutoApproveRules` stays declared with its reason. Task 03 is done: `initialize` reads `_meta['vscode.multipleChatProviders']` and turns the key on where the connection may push it.
+- **Next action:** none. Every task is done and the final checklist passes; the reviewer commits and closes the plan.
+- **Open questions:** none for Softov.
 - **Watch out for:** "pushed" means pushed to a remote host. A key VS Code mirrors only into its local host never reaches ahpd.
 
 ## Final verification checklist
 
-- [ ] The root schema has the six remote keys and `mcpSamplingAllowedServers`, with VS Code's properties.
-- [ ] The five dropped keys are gone from the schema, and a push of one is kept and read back.
-- [ ] A window that flags `vscode.multipleChatProviders` on a host where the gate is off gets `multipleChatProviders` in its `initialize` answer.
+- [x] The root schema has the six remote keys and `mcpSamplingAllowedServers`, with VS Code's properties.
+- [x] The five dropped keys are gone from the schema, and a push of one is kept and read back.
+- [x] A window that flags `vscode.multipleChatProviders` on a host where the gate is off gets `multipleChatProviders` in its `initialize` answer.

@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { MAIN, REPO, daemonEnv, gone, home, spawned } from './cli.js';
+import { hostEnvOf } from '../src/commands/join.js';
 
 interface Frame {
   id?: number;
@@ -378,4 +379,40 @@ afterEach(async () => {
     try { await one.close(); }
     catch { /* it was already closed by the case */ }
   }
+});
+
+/*
+ * The environment a joined host starts with: the allowlist, the operator's
+ * pass entries and the names the host reads for itself, with the session's own
+ * `env` over them, and none of this process's other names.
+ */
+
+const PARENT = {
+  PATH: '/usr/bin',
+  HOME: '/home/x',
+  ANTHROPIC_API_KEY: 'sk-held-back',
+  AHPD_TEST_HELD_BACK: 'held-back',
+  AHPD_CONFIG: '/etc/ahpd.json',
+  AHPD_TOKEN: 'the-hub-token',
+  NODE_OPTIONS: '--no-warnings',
+  AMP_HOME: '/amp',
+};
+
+it('starts a joined host from the allowlist and the names it reads for itself', () => {
+  const { env, heldBack } = hostEnvOf(PARENT, undefined);
+  expect(env).toMatchObject({ PATH: '/usr/bin', HOME: '/home/x', AHPD_CONFIG: '/etc/ahpd.json', NODE_OPTIONS: '--no-warnings' });
+  expect(env['ANTHROPIC_API_KEY']).toBeUndefined();
+  expect(env['AMP_HOME']).toBeUndefined();
+  // The hub's token is not one a host serving a session reads.
+  expect(env['AHPD_TOKEN']).toBeUndefined();
+  expect(heldBack).toContain('ANTHROPIC_API_KEY');
+  expect(heldBack).not.toContain('AHPD_CONFIG');
+});
+
+it('adds this host\'s pass entries to the joined host\'s environment, and lays the session\'s env over it', () => {
+  const { env } = hostEnvOf(PARENT, ['AMP_*'], { HOME: '/home/asked', EXTRA: 'e' });
+  expect(env['AMP_HOME']).toBe('/amp');
+  expect(env['HOME']).toBe('/home/asked');
+  expect(env['EXTRA']).toBe('e');
+  expect(env['ANTHROPIC_API_KEY']).toBeUndefined();
 });

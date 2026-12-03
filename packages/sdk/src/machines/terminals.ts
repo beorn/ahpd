@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { basename, win32 } from 'node:path';
 import { terminalReducer, type TerminalContentPart } from '@microsoft/agent-host-protocol';
 import { localPath, uriOf } from '../resources/fileuri.js';
+import { childEnvironment } from './childenv.js';
 import { shellEnvOf, type ShellEnv } from './shellenv.js';
 import { osc633Of } from './osc633.js';
 import type { Pty, Screen, ShellIntegration, SpawnPty, SpawnScreen, Terminal, TerminalOptions, TerminalStore } from '../types/terminals.js';
@@ -300,6 +301,7 @@ export function createTerminal(
   start: SpawnShell = shells,
   shellIntegration?: ShellIntegration,
   spawnScreen?: SpawnScreen,
+  childEnv?: Readonly<Record<string, string>>,
 ): Terminal {
   const { uri, cwd, emit } = options;
   /** Windows, where a shell is started without `detached` and ended by pid. */
@@ -418,7 +420,7 @@ export function createTerminal(
   const environment: Record<string, string | undefined> = {
     // The operator's map over the daemon's own environment, which is what
     // makes a service unit with a private `XDG_CONFIG_HOME` reach its shells.
-    ...shellEnvOf(process.env, shellEnv),
+    ...shellEnvOf(childEnv ?? childEnvironment(process.env).env, shellEnv),
     // Asked for last, because the caller's variables sit over the host's and
     // these three over the caller's: a terminal's own size and kind are not
     // something a command may disagree with.
@@ -984,9 +986,13 @@ export function createTerminal(
  * createHost({ path, agents, terminals: shellTerminals({ pty: spawn }) });
  * ```
  *
+ * `childEnv` is the base every shell starts from: the allowlist and the
+ * operator's pass entries, never the daemon's whole environment. A store given
+ * none builds the allowlist alone.
+ *
  * `shellEnv` is the environment the operator names for every shell this store
- * opens: each name in it is set, and a name set to `null` is removed from what
- * the daemon itself runs with. A caller asking for one terminal still wins
+ * opens: each name in it is set, and a name set to `null` is removed from the
+ * base. A caller asking for one terminal still wins
  * over it, because a terminal somebody opened is theirs.
  *
  * `shellIntegration` is VS Code's shell integration, put into a shell opened
@@ -1009,6 +1015,7 @@ export const shellTerminals = (
   options: {
     pty?: SpawnPty;
     shellEnv?: ShellEnv;
+    childEnv?: Readonly<Record<string, string>>;
     platform?: string;
     run?: RunQuietly;
     spawn?: SpawnShell;
@@ -1025,5 +1032,6 @@ export const shellTerminals = (
     options.spawn,
     options.shellIntegration,
     options.screen,
+    options.childEnv,
   ),
 });
