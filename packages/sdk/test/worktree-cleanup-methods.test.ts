@@ -1,6 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,6 +11,7 @@ import { localPath, uriOf } from '../src/resources/fileuri.js';
 import { gitSync } from '../../../tools/git.ts';
 import type { Peer } from '../src/types/rpc.js';
 import type { Worktrees } from '../src/types/worktrees.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * `vscode/sessionWorktreeCleanup` and `vscode/prepareSessionWorktreeCleanup`:
@@ -25,7 +25,7 @@ const hosts: ReturnType<typeof createHost>[] = [];
 
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
-  for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made.splice(0)) await clearFolderSoon(dir);
 });
 
 /** A repository with one commit, two levels down so its `.worktrees` sibling is under the root. */

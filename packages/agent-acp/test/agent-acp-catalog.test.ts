@@ -18,6 +18,7 @@ import { MACHINE_KEYS } from '../src/plugin.js';
 import { toolsReachable } from '../src/session/opening.js';
 import { replayedTurns, turnsOf } from '../src/transcript.js';
 import type { AcpOptions, AcpTurn, WatchedSession } from '../src/types.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * The catalogue, the config schema and a resumed session.
@@ -48,7 +49,7 @@ const started: Session[] = [];
 // A server that has just closed may still hold its folder, which Windows will not remove until it exits.
 afterEach(async () => {
   for (const session of started.splice(0)) session.close();
-  for (const path of made.splice(0)) await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const path of made.splice(0)) await clearFolderSoon(path);
 });
 
 /** A fresh directory under the system temp root, kept for cleanup. */

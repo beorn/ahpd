@@ -1,7 +1,6 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync, type FSWatcher } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -20,6 +19,7 @@ import type { ChangesetSource } from '../src/types/changes.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Session } from '../src/types/session.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * The source opens a real `fs.watch` handle, and one case below asks what it
@@ -81,7 +81,7 @@ afterEach(async () => {
   // Awaited rather than sync: on Windows a folder stays held until what the
   // test opened there is let go, which happens on the event loop a sync
   // retry blocks.
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
 });
 
@@ -876,7 +876,7 @@ it('ends quietly a re-read whose directory is removed while it runs', async () =
     calls.watched?.();
     // Awaited, with retries: on Windows the watcher can hold the folder a moment
     // longer. The re-read waits at its gate until the release below.
-    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await clearFolderSoon(dir);
     release(true);
     await waitFor(() => threw);
     // Node reports an unhandled rejection once the microtasks after it have run.

@@ -1,6 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdtempSync, realpathSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -10,6 +9,7 @@ import { echo } from '../../../examples/echo/agent.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { Session } from '../src/types/session.js';
 import type { Peer } from '../src/types/rpc.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A chat that moves to another session says where it went, AHP 1.1.0's
@@ -26,7 +26,7 @@ const made: string[] = [];
 const hosts: ReturnType<typeof createHost>[] = [];
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
-  for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made.splice(0)) await clearFolderSoon(dir);
 });
 
 /** An echo backend under a name of its own, with a key a chat may set, recording its starts. */

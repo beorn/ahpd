@@ -36,7 +36,7 @@ import type {
 } from '@ahpd/sdk';
 import type { AgentSessionEvent, ToolCallEvent, ToolCallEventResult, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { AssistantMessage, ImageContent } from '@earendil-works/pi-ai';
-import { openPi } from './backend.js';
+import { openPi, unexpectedTools } from './backend.js';
 import type { BackendOptions, PiBackend } from './backend.js';
 import { watch } from './catalog.js';
 import { piCustomizations, switchedOffPaths } from './customizations.js';
@@ -1216,6 +1216,8 @@ export function piSession(
       ...(options.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
       ...(options.apiKey !== undefined ? { apiKey: options.apiKey } : {}),
       ...(tools.length > 0 ? { tools } : {}),
+      // A record that turned pi's own tools off: the backend builds no
+      // built-ins and no shell tool of its own.
       ...(options.builtinTools === false ? { builtinTools: false } : {}),
       /*
        * The host's shell authentication variables, for the shell pi runs
@@ -1240,8 +1242,22 @@ export function piSession(
       // What this session switched off, left out of what pi loads.
       ...(found === undefined || off.size === 0 ? {} : { switchedOff: switchedOffPaths(found, off) }),
     });
-    live = backend;
+    /*
+     * A record that turned pi's own tools off is refused where one is still
+     * active: the model would be offered a tool the record said no to. The
+     * tools pi did offer are logged, so the line names what to fix; a host tool
+     * standing in for one of pi's own has that name and is not one of pi's.
+     */
     const activeTools = backend.activeTools?.();
+    if (options.builtinTools === false && activeTools !== undefined) {
+      const left = unexpectedTools(activeTools, tools);
+      if (left.length > 0) {
+        options.log?.(`${provider}: session ${backend.id} active tools: ${activeTools.join(', ') || '(none)'}`, 'warn');
+        backend.dispose();
+        throw new Error(`pi is built without its own tools, but ${left.join(', ')} ${left.length === 1 ? 'is' : 'are'} active`);
+      }
+    }
+    live = backend;
     if (activeTools !== undefined) {
       options.log?.(`${provider}: session ${backend.id} active tools: ${activeTools.join(', ') || '(none)'}`, 'info');
     }

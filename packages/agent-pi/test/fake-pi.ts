@@ -12,7 +12,6 @@
  */
 
 import { mkdtempSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach } from 'vitest';
@@ -27,6 +26,7 @@ import type { OpenPi } from '../src/session.js';
 import type { BackendOptions, PiBackend } from '../src/backend.js';
 import type { PiResources } from '../src/customizations.js';
 import type { PiOptions, PiTurn } from '../src/types.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 // pi's SDK, loaded before any case, so a case that builds pi tools does not
 // wait seconds for the import inside a few milliseconds of settling.
@@ -35,7 +35,7 @@ beforeAll(async () => { await loadPi(); }, 60_000);
 export let root: string;
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'ahpd-pi-')); });
 // A shell a case opened may still hold the folder, which Windows will not remove until it exits.
-afterEach(async () => { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); forget(); });
+afterEach(async () => { await clearFolderSoon(root); forget(); });
 
 /** The call some parts hold for a tool call id, found on the call, where the protocol puts the id. */
 export const callIn = (parts: Bag[], id: string): Bag | undefined =>
@@ -109,6 +109,8 @@ export function fakePi() {
   let steers: Error | undefined;
   /** What pi's loader found for the session. */
   let found: PiResources = { skills: [], prompts: [], extensions: [] };
+  /** The tools the fake reports as active, as pi's `getActiveToolNames` says. */
+  let active: string[] = [];
   const backend: PiBackend = {
     id: 'pi-session-1',
     file: '/tmp/pi/pi-session-1.jsonl',
@@ -166,6 +168,7 @@ export function fakePi() {
     useEnv: async (env) => { asked.push({ kind: 'useEnv', env: { ...env } }); },
     leaf: () => leaf,
     promptAfter: (entryId) => { asked.push({ kind: 'promptAfter', entryId }); return prompted; },
+    activeTools: () => [...active],
     dispose: () => { asked.push({ kind: 'dispose' }); },
   };
   return {
@@ -187,6 +190,8 @@ export function fakePi() {
     failSteer: (error: Error) => { steers = error; },
     /** What pi's loader finds for the session from here on. */
     find: (next: PiResources) => { found = next; },
+    /** The tools the fake reports as active, by name. */
+    keepsActive: (names: string[]) => { active = [...names]; },
     open: (async (options: BackendOptions) => { opens.push(options); return backend; }) as OpenPi,
   };
 }

@@ -1,5 +1,4 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,6 +11,7 @@ import { localPath, uriOf } from '../src/resources/fileuri.js';
 import type { HostOptions } from '../src/types/host.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Worktrees } from '../src/types/worktrees.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A remote base is fetched before the cut.
@@ -33,7 +33,7 @@ const createHost = (options: HostOptions): ReturnType<typeof openHost> => {
 
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
 });
 

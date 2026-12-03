@@ -8,11 +8,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer, type AddressInfo } from 'node:net';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach } from 'vitest';
 import { WebSocket } from 'ws';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 export const REPO = join(import.meta.dirname, '../../..');
 export const MAIN = 'packages/server/src/main.ts';
@@ -105,7 +105,7 @@ afterEach(async () => {
    * the removal answers with ENOTEMPTY.
    */
   for (const pid of pids) await gone(pid);
-  await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  await clearFolderSoon(home);
 });
 
 /**

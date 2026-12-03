@@ -1,6 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -10,6 +9,7 @@ import { uriOf } from '../src/resources/fileuri.js';
 import { createHost } from '../src/host.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A chat's own changesets, as VS Code main's host names This Turn under the
@@ -21,7 +21,7 @@ const made: string[] = [];
 const hosts: ReturnType<typeof createHost>[] = [];
 afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
-  for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made.splice(0)) await clearFolderSoon(dir);
 });
 
 const settle = () => new Promise((r) => { setTimeout(r, 50); });

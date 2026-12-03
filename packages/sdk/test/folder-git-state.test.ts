@@ -11,7 +11,6 @@
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -28,6 +27,7 @@ import { gitSync } from '../../../tools/git.ts';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import type { Agent } from '../src/types/agent.js';
 import type { Peer } from '../src/types/rpc.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 const SESSION = 'ahp-session:/folders';
 const CHANGESET = `${SESSION}/changeset/uncommitted`;
@@ -40,7 +40,7 @@ afterEach(async () => {
   // Windows refuses to remove a folder that is watched (EBUSY).
   for (const host of hosts) await host.close();
   hosts = [];
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
 });
 

@@ -142,6 +142,7 @@ const kindSchema = (): Record<string, unknown> => ({
     // the value is kept there and a record holds the reference to it.
     apiKey: { ...optionsSchema.properties.apiKey, secret: true },
     hostTools: { type: 'boolean', description: "Whether this agent's sessions are offered the host's own tools, over the plugin-wide setting." },
+    builtinTools: { type: 'boolean', description: "Whether this agent's sessions are offered pi's own tools, over the plugin-wide setting." },
     mcpServers: {
       type: 'array',
       items: { type: 'string' },

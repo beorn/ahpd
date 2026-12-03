@@ -1,6 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +20,7 @@ import { checker } from '../../../tools/wire.mjs';
 import { undeclaredIn } from '../../sdk/test/support/wire.js';
 import { callsIn, openedFrom, replayed } from '../../sdk/test/support/replay.js';
 import type { Bag } from '@ahpd/sdk';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /** The space a command is typed after, which keeps it out of a POSIX shell's history; PowerShell, Windows' shell here, keeps none. */
 const HISTORY_SPACE = process.platform === 'win32' ? '' : ' ';
@@ -106,7 +106,7 @@ afterEach(async () => {
     // Awaited rather than sync: on Windows the folder is held until the host
     // has let go of what it opened there, which happens on the event loop a
     // sync retry blocks.
-    await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await clearFolderSoon(path);
   }
 });
 

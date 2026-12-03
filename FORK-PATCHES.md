@@ -310,7 +310,7 @@ Upstream status is one of:
 
 ### Rebase repairs and test-only fixups
 - `8240385ba` · classify the existing queued-relay grant check in the exact SDK users-read census · #39787 · not upstreamable: records the fork's joined-node relay change `159ecd2ad`.
-- `37a0595ae` · include `builtinTools` in the exact agent-pi manifest loader assertion · #39783 · not upstreamable: checks the option declared by the fork's agent-pi manifest change `492047737`.
+- `492047737`, `37a0595ae` · [upstream PR #622](https://github.com/ahpio/ahpd/pull/622) now declares `builtinTools` and tests it in the manifest and at startup. The fork retains its exact active-tool allowlist and existing configured MCP tooling, and applies upstream's rule for a host tool that replaces a built-in name. · #39783
 - `dae7f13d4` (PR #24; hh/integration `173a6ff76`, `c24cccacf`) · `@bearly/durable-file` from the registry, and each plugin-route daemon with its own `XDG_CONFIG_HOME` so the store's one-writer fence does not refuse the other three · #38185 · upstream ask not written (test-only; the durable-file change is a rebase repair named under Rebase below)
 
 ### Superseded

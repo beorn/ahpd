@@ -1,5 +1,4 @@
 import { existsSync, mkdtempSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +8,7 @@ import { uriOf } from '@ahpd/sdk';
 import type { Agent, Session, Start, StartTerminals } from '@ahpd/sdk';
 import { createHost } from '../../sdk/src/host.js';
 import { acpAgent } from '../src/index.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * The ACP backend's identity, mostly without starting anything.
@@ -33,7 +33,7 @@ afterEach(async () => {
   // until the server in it is gone, and the release happens on the event loop
   // a sync retry blocks.
   for (const session of started.splice(0)) await session.close();
-  for (const path of made.splice(0)) await rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const path of made.splice(0)) await clearFolderSoon(path);
 });
 
 /** A fresh directory under the system temp root, kept for cleanup. */

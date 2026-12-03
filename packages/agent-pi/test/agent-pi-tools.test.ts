@@ -1,7 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createAgentSession, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { echo } from '../../../examples/echo/agent.js';
 import { loadPlugins } from '../../server/src/plugins.js';
@@ -14,7 +14,9 @@ import { mapEvent } from '../src/mapping.js';
 import { THINKING_KEY } from '../src/models.js';
 import { piSession } from '../src/session.js';
 import type { OpenPi } from '../src/session.js';
+import { openPi, PI_TOOLS } from '../src/backend.js';
 import type { BackendOptions } from '../src/backend.js';
+import { loadPi } from '../src/pi.js';
 import { toPiTool } from '../src/tools.js';
 import { callIn, driveCall, fakePi, opened, root, settled, turn } from './fake-pi.js';
 import { clearFolder } from '../../../tools/holders.ts';
@@ -186,6 +188,67 @@ it('drops the host\'s tools when the plugin turns them off', async () => {
 
 it('lets a record turn the host\'s tools off over the plugin\'s on', async () => {
   expect(await offeredBy({ hostTools: true }, () => ({ hostTools: false }))).toEqual(['review']);
+});
+
+it('opens pi with no built-in tools when the record turns them off', async () => {
+  const sdk = await loadPi();
+  const session = {
+    sessionId: 'pi-session-1',
+    sessionManager: { getSessionFile: () => undefined },
+    modelRuntime: {},
+    getActiveToolNames: () => ['mine'],
+    subscribe: () => () => {},
+    dispose: () => {},
+  };
+  const fromServices = vi.spyOn(sdk, 'createAgentSessionFromServices');
+  const services = vi.spyOn(sdk, 'createAgentSessionServices');
+  const bash = vi.spyOn(sdk, 'createBashToolDefinition');
+  const powershell = vi.spyOn(sdk, 'createPowerShellToolDefinition');
+  const seen: Record<string, unknown>[] = [];
+  services.mockResolvedValue({} as never);
+  fromServices.mockImplementation((async (options: Record<string, unknown>) => {
+    seen.push(options);
+    return { session } as never;
+  }) as never);
+  try {
+    const host = await toPiTool({ definition: { name: 'mine' }, run: async () => 'ok' }, noClient);
+    const backend = await openPi({
+      cwd: root,
+      builtinTools: false,
+      tools: host === undefined ? [] : [host],
+    });
+    // pi's own tools are off, and the host's stay as the only ones offered.
+    expect(seen[0]?.noTools).toBe('builtin');
+    expect(seen[0]?.excludeTools).toEqual([...PI_TOOLS]);
+    expect((seen[0]?.customTools as Bag[] | undefined)?.map((one) => one.name)).toEqual(['mine']);
+    // No shell tool is rebuilt to carry the record's variables.
+    expect(bash).not.toHaveBeenCalled();
+    expect(powershell).not.toHaveBeenCalled();
+    expect(backend.activeTools?.()).toEqual(['mine']);
+    backend.dispose();
+  } finally {
+    services.mockRestore();
+    fromServices.mockRestore();
+    bash.mockRestore();
+    powershell.mockRestore();
+  }
+});
+
+it('refuses a start that still finds one of pi\'s tools active, and logs them', async () => {
+  const pi = fakePi();
+  pi.keepsActive(['bash', 'mine']);
+  const { session, sent, logged } = opened(
+    { tools: [{ definition: { name: 'mine' }, run: async () => 'ok' }] } as Partial<Start>,
+    { builtinTools: false },
+    pi.open,
+  );
+  session.sendMessage('t1', 'hello');
+  await settled();
+
+  const failure = [...sent].reverse().find((one) => one.action.type === 'chat/error')?.action;
+  expect(((failure?.part as Bag).error as Bag).message).toContain('bash');
+  // The line names every tool pi had active, the host's among them.
+  expect(logged.some((line) => line.includes('bash') && line.includes('mine'))).toBe(true);
 });
 
 /** The client's tools one session offered pi, by the name the model calls them. */

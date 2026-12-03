@@ -1,6 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { chmodSync, cpSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +16,7 @@ import type { GitDir, Worktrees } from '../src/types/worktrees.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { HostOptions } from '../src/types/host.js';
 import { gitSync } from '../../../tools/git.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A working tree of a session's own.
@@ -52,7 +52,7 @@ afterEach(async () => {
   await Promise.all(hosts.splice(0).map((host) => host.close()));
   // Awaited, with retries: on Windows a git a case started can hold a folder
   // for a moment after the case is over.
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  for (const dir of made) await clearFolderSoon(dir);
   made = [];
   vi.unstubAllEnvs();
 });
@@ -76,7 +76,7 @@ function repository(): string {
 }
 
 afterAll(async () => {
-  if (template !== undefined) await rm(template, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  if (template !== undefined) await clearFolderSoon(template);
   template = undefined;
 });
 

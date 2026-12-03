@@ -3,7 +3,6 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +13,7 @@ import { toolServers } from '../../sdk/src/tools/server.js';
 import type { ToolsServers } from '../../sdk/src/tools/server.js';
 import { acpAgent } from '../src/index.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 
 /*
  * A token a client renews reaching an HTTP MCP server an ACP agent was handed
@@ -69,7 +69,7 @@ afterEach(async () => {
   for (const session of started.splice(0)) session.close();
   upstream.closeAllConnections();
   await new Promise<void>((resolve) => { upstream.close(() => { resolve(); }); });
-  for (const path of made.splice(0)) await rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  for (const path of made.splice(0)) await clearFolderSoon(path);
 });
 
 const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {

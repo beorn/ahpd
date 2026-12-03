@@ -1,6 +1,6 @@
 ---
 title: pi runs without its own tools
-status: todo
+status: done
 depends: []
 layer: "agent-pi"
 refs:

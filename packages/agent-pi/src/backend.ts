@@ -158,10 +158,14 @@ export interface PiBackend {
    * and retries nothing itself: what ends the turn is this promise settling.
    */
   resume(): Promise<boolean>;
+  /**
+   * The tools pi offers the model on this session, by name, as pi's own
+   * `getActiveToolNames` answers once it is built. A backend that cannot say
+   * leaves it out, and nothing checks its tools.
+   */
+  activeTools?(): string[] | undefined;
   /** Stop, and let go of what the session was holding: pi's own `dispose`. */
   dispose(): void;
-  /** The active tool names pi offers the model on this session, when available. */
-  activeTools?(): string[] | undefined;
 }
 
 /** How to build one. */
@@ -195,7 +199,11 @@ export interface BackendOptions {
   trustProject?: boolean;
   /** The custom tools pi offers the model, on top of its own. */
   tools?: ToolDefinition[];
-  /** Whether pi's own built-in tools (read, bash, powershell, edit, write, grep, find, ls) are offered. On by default. */
+  /**
+   * Whether pi is offered its own tools. On by default; off builds the
+   * session with `noTools: 'builtin'` and excludes pi's tools by name, and
+   * builds no shell tool for the record's variables.
+   */
   builtinTools?: boolean;
   /**
    * Variables for the shells pi runs commands in, over the base.
@@ -232,6 +240,21 @@ export interface BackendOptions {
    */
   switchedOff?: ReadonlySet<string>;
 }
+
+/**
+ * The tools pi registers by itself, which `noTools: 'builtin'` turns off and
+ * `excludeTools` keeps off when a record says `builtinTools: false`.
+ */
+export const PI_TOOLS = ['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls'] as const;
+
+/**
+ * The names in a list that no custom tool supplied. Pi registers a custom
+ * tool with a built-in's name in the built-in's place.
+ */
+export const unexpectedTools = (active: readonly string[], supplied: readonly { name: string }[]): string[] => {
+  const allowed = new Set(supplied.map((tool) => tool.name));
+  return active.filter((name) => !allowed.has(name));
+};
 
 /**
  * Open one.
@@ -332,6 +355,9 @@ export async function openPi(options: BackendOptions): Promise<PiBackend> {
    * binaries first on, and then the variables this session names. A custom
    * tool of the same name already stands in for pi's shell - the host's
    * terminal tool does - and that one is left as it is.
+   *
+   * A session built without pi's own tools has no shell tool to carry them:
+   * the host's tools are the only ones its model is offered.
    */
   const shellWithEnv = ((): ToolDefinition | undefined => {
     if (options.builtinTools === false) return undefined;
@@ -358,12 +384,18 @@ export async function openPi(options: BackendOptions): Promise<PiBackend> {
   const { session } = await sdk.createAgentSessionFromServices({
     services,
     sessionManager,
-    ...(disableBuiltins ? { noTools: 'builtin' as const, excludeTools: PI_BUILTIN_TOOLS } : {}),
+    /*
+     * `noTools` turns the built-ins off for the first list, and `excludeTools`
+     * keeps them off after it: a name one of the host's tools stands in for is
+     * left out of the exclusion, so that tool is not dropped with pi's.
+     */
+    ...(disableBuiltins
+      ? { noTools: 'builtin' as const, excludeTools: unexpectedTools(PI_TOOLS, customTools ?? []) }
+      : {}),
     ...(customTools !== undefined && customTools.length > 0 ? { customTools } : {}),
   });
   if (disableBuiltins) {
-    const allowed = new Set((customTools ?? []).map((one) => one.name));
-    const unexpected = session.getActiveToolNames().filter((name) => !allowed.has(name));
+    const unexpected = unexpectedTools(session.getActiveToolNames(), customTools ?? []);
     if (unexpected.length > 0) {
       session.dispose();
       throw new Error(`@ahpd/agent-pi: builtinTools=false refused unexpected active tools: ${unexpected.join(', ')}`);
@@ -373,8 +405,6 @@ export async function openPi(options: BackendOptions): Promise<PiBackend> {
   return wrap(sdk, session, found);
 }
 
-/** The built-in tools pi registers by default, excluded when `builtinTools` is false. */
-const PI_BUILTIN_TOOLS = ['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls'];
 
 /** How long an endpoint's model list may take before it is read as none. */
 const ENDPOINT_TIMEOUT_MS = 10_000;

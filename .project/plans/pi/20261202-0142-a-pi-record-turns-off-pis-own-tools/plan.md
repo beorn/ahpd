@@ -1,7 +1,7 @@
 ---
 title: A pi record turns off pi's own tools
 domain: pi
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -63,7 +63,7 @@ record builtinTools -> plugin.ts options -> backend.ts createAgentSessionFromSer
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - pi-runs-without-its-own-tools](task-01-pi-runs-without-its-own-tools.md) | todo | - |
+| [01 - pi-runs-without-its-own-tools](task-01-pi-runs-without-its-own-tools.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -72,8 +72,8 @@ record builtinTools -> plugin.ts options -> backend.ts createAgentSessionFromSer
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-pi-runs-without-its-own-tools.md](task-01-pi-runs-without-its-own-tools.md).
+- **Done so far:** task-01. The record field and the plugin option `builtinTools` exist, on by default. Off opens pi with `noTools: 'builtin'` and no shell tool, and leaves out a name a host tool stands in for. A start that still finds one of pi's tools active logs them and fails, naming it. The tests in *Validation* pass. `agent-pi-tools.test.ts` gives its mock session a `dispose`; `types.ts` and `session.ts` carry the field and the check.
+- **Next action:** none. The reviewer closes the plan.
 - **Open questions:** none.
 - **Watch out for:** a host tool of the same name as pi's shell tool still stands in for it; only pi's own tools go.
 

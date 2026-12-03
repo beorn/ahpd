@@ -164,3 +164,35 @@ export const clearFolder = (folder: string, about?: (path: string) => string | u
   endHoldersNow([folder]);
   removeFolder(folder, about);
 };
+
+/**
+ * Clear a temp folder a case made, as {@link clearFolder} does, but awaited:
+ * it yields between its tries, so a handle this process is still closing, such
+ * as a child's pipe or a watcher the case started, can let go of the folder.
+ * The synchronous one waits without yielding and cannot outlast such a handle.
+ * A folder still held after `ms` fails with {@link removeFolder}'s account.
+ */
+export const clearFolderSoon = async (
+  folder: string,
+  about?: (path: string) => string | undefined,
+  ms = 5_000,
+): Promise<void> => {
+  await endHolders([folder]);
+  const end = Date.now() + ms;
+  let wait = 50;
+  for (;;) {
+    try {
+      removeOnce(folder);
+      return;
+    }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const left = end - Date.now();
+      if (code === undefined || !BUSY.has(code) || left <= 0) break;
+      await new Promise((done) => { setTimeout(done, Math.min(wait, left)); });
+      wait *= 2;
+    }
+  }
+  // One last try, which names what is left and who holds it when it fails.
+  removeFolder(folder, about, { ms: 0 });
+};
