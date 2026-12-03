@@ -11,7 +11,7 @@ import type {
 import { CHAT_SESSION_SCOPE } from '../types/changes.js';
 import type { PullRequests } from '../types/github.js';
 import { commitPrompt, cutDiff, pullRequestPrompt, splitWords } from './changewords.js';
-import { keptTreeOf, removeAll, sessionTrees, writeKeptTree, type CheckpointEnds } from './checkpoints.js';
+import { keptTreeOf, removeAll, sessionTrees, submodulesOf, writeKeptTree, type CheckpointEnds } from './checkpoints.js';
 import { runGit } from '../repo/hardened.js';
 import { githubRemoteOf } from '../repo/git.js';
 import { baseCandidates } from '../repo/worktrees.js';
@@ -370,6 +370,34 @@ const pathIn = async (dir: string, uri: string): Promise<string | undefined> => 
   const written = relative(resolve(dir), asked);
   if (!within(written) || !within(relative(await settled(dir), await settled(asked)))) return undefined;
   return written === '' ? '.' : written;
+};
+
+/**
+ * The innermost checked-out submodule a path from a changeset's directory
+ * lives in, and the path inside it.
+ *
+ * `path` is relative to `dir`, as `pathIn` answers it. The walk goes down one
+ * repository at a time: each `.gitmodules` names its own submodules, and a
+ * file below a submodule of a submodule belongs to the innermost one. A path
+ * that is the submodule's own directory is not inside it.
+ * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L954-L975
+ */
+const submoduleAt = async (dir: string, path: string): Promise<{ dir: string; path: string } | undefined> => {
+  const prefix = (await git(dir, ['rev-parse', '--show-prefix']))?.trim() ?? '';
+  let where = dir;
+  let at = `${prefix}${path.split(sep).join('/')}`;
+  let found: { dir: string; path: string } | undefined;
+  for (;;) {
+    const one = (await submodulesOf(where)).find((sub) => at === sub.path || at.startsWith(`${sub.path}/`));
+    if (one === undefined) return found;
+    // The target is the submodule itself, which the repository that records
+    // it restores. The one that holds that repository is what answers.
+    if (at === one.path) return found === undefined ? undefined : { dir: where, path: at };
+    const inside = at.slice(one.path.length + 1);
+    found = { dir: one.root, path: inside };
+    where = one.root;
+    at = inside;
+  }
 };
 
 /**
@@ -1267,7 +1295,7 @@ export function gitChanges(): ChangesetSource {
    * The two commits it was computed from are held with it, so a later call
    * over the same pair is answered without reading any of it again.
    */
-  const fromCheckpoints = new Map<string, { from: string; to: string; files: Map<string, Captured> }>();
+  const fromCheckpoints = new Map<string, { key: string; files: Map<string, Captured> }>();
 
   /**
    * What a session did, as the difference between two of its checkpoints.
@@ -1281,25 +1309,28 @@ export function gitChanges(): ChangesetSource {
    */
   const inCheckpoints = async (dir: string, session: string, read?: CheckpointEnds): Promise<Map<string, Captured> | undefined> => {
     const ends = read ?? await trees.ends(dir, session);
-    const from = ends.kind === 'known' ? ends.baseline : undefined;
-    const to = ends.kind === 'known' ? ends.latest : undefined;
-    if (from === undefined || to === undefined) {
+    if (ends.kind !== 'known' || ends.latest === undefined) {
       fromCheckpoints.delete(session);
       return undefined;
     }
-    if (from === to) {
-      const none = new Map<string, Captured>();
-      fromCheckpoints.set(session, { from, to, files: none });
-      return none;
-    }
+    const { baseline: from, latest: to, submodules } = ends;
+    const key = JSON.stringify([dir, from, to, submodules]);
     const known = fromCheckpoints.get(session);
-    if (known !== undefined && known.from === from && known.to === to) return known.files;
-    const files = await sidesBetween(dir, from, to);
+    if (known !== undefined && known.key === key) return known.files;
+    const files = from === to ? new Map<string, Captured>() : await sidesBetween(dir, from, to);
     if (files === undefined) {
       fromCheckpoints.delete(session);
       return undefined;
     }
-    fromCheckpoints.set(session, { from, to, files });
+    for (const one of submodules) {
+      const inside = await sidesBetween(one.root, one.from, one.to);
+      if (inside === undefined) continue;
+      // Replace a parent's submodule entry with the files that changed inside.
+      const pointer = fileKey(one.root);
+      for (const path of files.keys()) if (fileKey(path) === pointer) files.delete(path);
+      for (const [path, sides] of inside) files.set(path, sides);
+    }
+    fromCheckpoints.set(session, { key, files });
     return files;
   };
 
@@ -1376,7 +1407,13 @@ export function gitChanges(): ChangesetSource {
    * survives a path somebody made on purpose.
    */
   const look = async (dir: string): Promise<{ files: ChangesetFile[]; summary: ChangesSummary } | undefined> => {
-    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    /*
+     * `--ignore-submodules=none` after the hardened `--ignore-submodules`:
+     * git keeps the last one, and the bare flag the hardening adds means
+     * `all`, which hides a changed submodule from `status` altogether. The
+     * rows taken from it are replaced below by the files inside it.
+     */
+    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']);
     if (status === undefined) return undefined;
     /*
      * Where the directory sits in its repository, as `sub/` or empty at the
@@ -1388,6 +1425,12 @@ export function gitChanges(): ChangesetSource {
 
     /** Line counts per path, for the files git can already diff. */
     const counts = numstatOf(await git(dir, ['diff', '--numstat', '-z', 'HEAD']) ?? '');
+
+    const head = (await git(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']))?.trim() ?? '';
+    /** The submodules this repository registers and has checked out, by the path status names them by. */
+    const submodules = new Map((await submodulesOf(dir)).map((one) => [one.path, one]));
+    /** The rows a submodule's own files replace, kept in case it cannot be read. */
+    const expanded: { root: string; base: string; row: ChangesetFile; count: { added: number; removed: number } }[] = [];
 
     const files: ChangesetFile[] = [];
     const summary: ChangesSummary = { files: 0, additions: 0, deletions: 0 };
@@ -1427,7 +1470,7 @@ export function gitChanges(): ChangesetSource {
         ? { added: await lines(`${dir}/${path}`), removed: 0 }
         : { added: 0, removed: 0 });
 
-      files.push({
+      const file: ChangesetFile = {
         id: uri,
         edit: {
           // Absent `before` is a creation and absent `after` a deletion. The
@@ -1446,13 +1489,56 @@ export function gitChanges(): ChangesetSource {
         // A file can be both (`MM`): staged, then changed again. Saying only one
         // of the two would hide half of what a commit form has to decide.
         _meta: { 'ahpd.staged': staged, 'ahpd.unstaged': unstaged },
-      });
+      };
+      /*
+       * A changed submodule is one row, and its own repository holds the files
+       * that changed inside it. Its baseline is the commit the outer
+       * repository records for it; a submodule new since HEAD has none and
+       * keeps the one row that says it is new. The rows the submodule answers
+       * name absolute paths under its root, which are under this directory.
+       *
+       * Their nonces are read from the submodule's own commits too, so the
+       * changeset's signature moves when a file inside it does - the reach
+       * VS Code's branch fingerprint has into the same submodules.
+       * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L891-L913
+       * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L1009-L1016
+       */
+      const submodule = submodules.get(fromRoot);
+      const subBase = submodule === undefined || head === ''
+        ? undefined
+        : (await git(dir, ['rev-parse', '--verify', '--quiet', `${head}:${fromRoot}`]))?.trim();
+      if (submodule !== undefined && subBase !== undefined && subBase !== '') {
+        expanded.push({ root: submodule.root, base: subBase, row: file, count });
+        continue;
+      }
+      files.push(file);
       summary.files = (summary.files ?? 0) + 1;
       summary.additions = (summary.additions ?? 0) + count.added;
       summary.deletions = (summary.deletions ?? 0) + count.removed;
     }
-    const head = (await git(dir, ['rev-parse', '--verify', '--quiet', 'HEAD']))?.trim() ?? '';
-    return { files: await withNonces(files, head), summary };
+
+    /** The rows the outer repository answered, with the submodules' own put in their place. */
+    const nonced = await withNonces(files, head);
+    for (const one of expanded) {
+      const inside = await branchLook(one.root, one.base);
+      if (inside === undefined) {
+        // The submodule is not readable, so the outer repository's one row is
+        // all there is to say about it.
+        nonced.push(...await withNonces([one.row], head));
+        summary.files = (summary.files ?? 0) + 1;
+        summary.additions = (summary.additions ?? 0) + one.count.added;
+        summary.deletions = (summary.deletions ?? 0) + one.count.removed;
+        continue;
+      }
+      nonced.push(...inside.files);
+      summary.files = (summary.files ?? 0) + (inside.summary.files ?? 0);
+      summary.additions = (summary.additions ?? 0) + (inside.summary.additions ?? 0);
+      summary.deletions = (summary.deletions ?? 0) + (inside.summary.deletions ?? 0);
+      // A submodule's `before` sides are read from its own commits, so `read`
+      // has to know the directory they are read in.
+      held.set(one.root, inside);
+    }
+    return { files: nonced, summary };
   };
 
   /**
@@ -1495,11 +1581,16 @@ export function gitChanges(): ChangesetSource {
    * without anything of this source's asking.
    */
   const branchLook = async (dir: string, against: string): Promise<{ files: ChangesetFile[]; summary: ChangesSummary } | undefined> => {
-    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all']);
+    // As in `look`: the last `--ignore-submodules` wins, and a changed
+    // submodule has to be in the list before its own files can replace it.
+    const status = await git(dir, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']);
     if (status === undefined) return undefined;
     const prefix = (await git(dir, ['rev-parse', '--show-prefix']))?.trim() ?? '';
-    const counts = numstatOf(await git(dir, ['diff', '--numstat', '-z', '--diff-filter=ADMR', against]) ?? '');
-    const statuses = statusesOf(await git(dir, ['diff', '--name-status', '-z', '--diff-filter=ADMR', against]) ?? '');
+    const counts = numstatOf(await git(dir, ['diff', '--numstat', '-z', '--diff-filter=ADMR', against, '--ignore-submodules=none']) ?? '');
+    const statuses = statusesOf(await git(dir, ['diff', '--name-status', '-z', '--diff-filter=ADMR', against, '--ignore-submodules=none']) ?? '');
+    const submodules = new Map((await submodulesOf(dir)).map((one) => [one.path, one]));
+    /** The submodule rows whose files are read below, by where the row sits. */
+    const expanded: { at: number; path: string; count: { added: number; removed: number } }[] = [];
 
     const files: ChangesetFile[] = [];
     const summary: ChangesSummary = { files: 0, additions: 0, deletions: 0 };
@@ -1555,6 +1646,9 @@ export function gitChanges(): ChangesetSource {
         ? one.movedFrom.slice(prefix.length)
         : undefined;
       const before = movedFrom ?? (one.status.startsWith('A') || one.status.startsWith('R') ? undefined : path);
+      // A submodule's own files replace the one row that stands for it, so
+      // where that row lands is remembered before it is written.
+      if (submodules.has(one.path)) expanded.push({ at: files.length, path: one.path, count });
       // And `D` is the one with no side on disk: the base's copy of it is the
       // whole of the difference.
       row(path, before, !one.status.startsWith('D'), count);
@@ -1571,7 +1665,33 @@ export function gitChanges(): ChangesetSource {
       // `lines` counts it that way.
       row(path, undefined, true, { added: await lines(`${dir}/${path}`), removed: 0 });
     }
-    return { files: await withNonces(files, against), summary };
+    /*
+     * A changed submodule is read from the commit this repository records for
+     * it, which is the baseline its one row stands for; a submodule new since
+     * the base has none and keeps that row. Its own rows are absolute paths
+     * under its root, so they are under this directory already.
+     * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L891-L913
+     */
+    const replaced = new Set<number>();
+    const inner: ChangesetFile[] = [];
+    for (const one of expanded) {
+      const base = (await git(dir, ['rev-parse', '--verify', '--quiet', `${against}:${one.path}`]))?.trim();
+      if (base === undefined || base === '') continue;
+      const root = submodules.get(one.path)?.root;
+      if (root === undefined) continue;
+      const inside = await branchLook(root, base);
+      if (inside === undefined) continue;
+      replaced.add(one.at);
+      summary.files = (summary.files ?? 0) - 1 + (inside.summary.files ?? 0);
+      summary.additions = (summary.additions ?? 0) - one.count.added + (inside.summary.additions ?? 0);
+      summary.deletions = (summary.deletions ?? 0) - one.count.removed + (inside.summary.deletions ?? 0);
+      inner.push(...inside.files);
+      // The submodule's `before` sides are read from its commits, so `read`
+      // has to know the directory they are read in.
+      held.set(root, inside);
+    }
+    const kept = files.filter((_, at) => !replaced.has(at));
+    return { files: [...await withNonces(kept, against), ...inner], summary };
   };
 
   /**
@@ -3022,10 +3142,15 @@ export function gitChanges(): ChangesetSource {
          * anywhere else, so putting it back means removing it. `restore` will
          * not do the second - it fails on a pathspec it has no record of - so
          * the failure is the signal to try the other one.
+         *
+         * A file inside a submodule is that repository's, not this one's: git
+         * does not walk into a gitlink, so the same undo runs there, under the
+         * path the file has inside it.
          */
-        const back = await run(dir, ['restore', '--staged', '--worktree', '--source=HEAD', '--', path]);
+        const undo = await submoduleAt(dir, path) ?? { dir, path };
+        const back = await run(undo.dir, ['restore', '--staged', '--worktree', '--source=HEAD', '--', undo.path]);
         if (!back.ok) {
-          const cleaned = await run(dir, ['clean', '-f', '--', path]);
+          const cleaned = await run(undo.dir, ['clean', '-f', '--', undo.path]);
           if (!cleaned.ok) throw new Error(`Could not discard: ${back.err || cleaned.err}`);
         }
         return { message: `Discarded ${named}` };

@@ -1,6 +1,6 @@
 ---
 title: tcp:connect is a grant
-status: todo
+status: done
 depends: [task-01-a-tcp-connection-opens.md]
 layer: "sdk, docs"
 refs:
@@ -37,4 +37,8 @@ refs:
 - `pnpm --filter @ahpd/sdk test`, green.
 
 ## Resume
+
+`createTcpConnection` asks `tcp:connect`: `gate.ts` maps it in `NEEDS`, with a comment saying why a network destination is not a file's grant. `users.ts` has the `tcp` subject, "Network connections", with `connect` alone in its write group and nothing in read, and the built-in `member` now holds `tcp:connect` beside its file, session, terminal and gateway grants because the session browser needs it to reach a dev server. `docs/sdk/USERS.md` has the row and says the grant reaches any host and port this machine can reach, a cloud metadata service included, because nothing narrows the destination. `host-tcp.test.ts` adds three cases: a signed-in principal without the grant is refused with `PermissionDenied` and the wording `reader may not tcp:connect here`; a principal whose only grant is `tcp:connect` opens a socket; and a person in a users file holding the built-in `member` role opens one, so the role's own list is what is tested rather than a copy of it. The three pass, with the eighteen from task-02, one file at a time. `users-gate-tables.test.ts` counts the served method (`SERVED` 70 to 71), and it and `users.test.ts` pass on their own; `tsc` and `pnpm boundary` are clean. The plan's `pnpm --filter @ahpd/sdk test` is left to the reviewer.
+
+A custom role holding only `tcp:connect` can open a connection but not subscribe to it: `subscribe` on an `ahp-tcp:` channel is still gated as `file:watch`, which this task did not change. The built-in `member` is unaffected because it holds `file:read`, which covers that watch. Narrowing the subscription to `tcp:connect` would be a change to the gate's `channelRead`, and is left for a decision.
 

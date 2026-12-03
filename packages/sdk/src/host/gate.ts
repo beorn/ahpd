@@ -136,6 +136,14 @@ export const NEEDS: Record<string, Grant> = {
   createTerminal: 'terminal:create',
   disposeTerminal: 'terminal:dispose',
 
+  /*
+   * A destination socket on this host's own network. The grant is its own
+   * rather than a file's, because what it reaches is a host and a port and
+   * not a folder: a role that may read files has not thereby agreed to let a
+   * client open a connection to anything this machine can reach.
+   */
+  createTcpConnection: 'tcp:connect',
+
   // automation
   listAutomationTriggerDefinitions: 'automation:list',
   fetchAutomationRuns: 'automation:list',

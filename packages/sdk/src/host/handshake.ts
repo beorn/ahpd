@@ -524,6 +524,13 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         snapshots,
         defaultDirectory: uriOf(dir),
         /*
+         * Outbound TCP channels, which every direct connection to this host
+         * may open. Presence is what permits `createTcpConnection` (AHP
+         * 1.1.0): the destination resolves on this host's network, and the
+         * bytes travel on a windowed channel of this connection alone.
+         */
+        tcpConnections: {},
+        /*
          * The path style of the process this host runs in, as VS Code's host
          * says it at every start: a client joins and splits this host's paths
          * by it.
@@ -891,6 +898,12 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // A session whose agent has gone, or one this client may no
           // longer see. Named, so the client drops it rather than waiting
           // on a channel that will never speak again, and owed nothing.
+          //
+          // A TCP channel is here for a different reason: it belongs to the
+          // transport that made it and is never restored on reconnect, so a
+          // client that asks for one back is told it is missing. Its snapshot
+          // is omitted for the same reason, since it was never resumed.
+          // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/LOCAL_ENDPOINT.md#L111
           missing.push(channel);
           ctx.clearBaselineDebt(clientId, meantBy(channel));
         }

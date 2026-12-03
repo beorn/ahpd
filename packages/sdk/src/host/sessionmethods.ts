@@ -795,6 +795,14 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       const meant = meantBy(channel);
       if (!visible(connection, meant)) throw new RpcError(-32001, `Resource not available to this client: ${channel}`);
       /*
+       * A TCP channel is this connection's own socket rather than state this
+       * host holds: its subscribe answers the accepted limits and an empty
+       * snapshot, and its bytes travel through the window that subscription
+       * makes. Only the connection that opened the channel has it, so any
+       * other connection's subscribe is answered `NotFound` there.
+       */
+      if (schemeOf(meant) === 'ahp-tcp') return conn.tcp.subscribe(meant, params, defer);
+      /*
        * The view, read here because the snapshot is what it shapes.
        *
        * A subscribe that names none is owed every turn a chat retains, so the

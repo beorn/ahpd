@@ -1,8 +1,8 @@
 /** A session's temporary checkpoints and the contents the person accepted. */
 
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { BASELINE_TURN } from '../types/changes.js';
 import { runGit } from '../repo/hardened.js';
 
@@ -52,6 +52,56 @@ const git = (dir: string, args: string[], env?: NodeJS.ProcessEnv): Promise<stri
     }, (error, out) => answer(error ? undefined : out));
   });
 
+/** A submodule `.gitmodules` registers and the working tree has checked out. */
+export interface Submodule {
+  /** Its path from the outer repository's root, as `.gitmodules` spells it. */
+  path: string;
+  /** Where it is on disk. */
+  root: string;
+}
+
+/**
+ * The submodules of the repository holding `dir` that are checked out.
+ *
+ * Read from the repository's own `.gitmodules`, so a directory that happens
+ * to hold a repository of its own is not one. A path is kept only when it
+ * stays inside the outer repository after its symlinks are followed, and only
+ * when it holds a `.git` of its own - a registered submodule that was never
+ * checked out has no files to read.
+ *
+ * Listed in the order `.gitmodules` gives them, which is the order a person
+ * wrote.
+ * https://github.com/microsoft/vscode/blob/db2dbefa9dbf/src/vs/platform/agentHost/node/agentHostGitService.ts#L920-L952
+ */
+export const submodulesOf = async (dir: string): Promise<Submodule[]> => {
+  const top = (await git(dir, ['rev-parse', '--show-toplevel']))?.trim();
+  if (top === undefined || top === '') return [];
+  if (await lstat(join(top, '.gitmodules')).catch(() => undefined) === undefined) return [];
+  const listed = await git(top, ['config', '-z', '--file', join(top, '.gitmodules'), '--get-regexp', '^submodule\\..*\\.path$']);
+  if (listed === undefined || listed === '') return [];
+  const real = await realpath(top).catch(() => undefined);
+  const found: Submodule[] = [];
+  for (const entry of listed.split('\0')) {
+    // `key\nvalue`, with each entry NUL-terminated by `-z`.
+    const newline = entry.indexOf('\n');
+    if (newline < 0) continue;
+    const path = entry.slice(newline + 1);
+    if (path === '') continue;
+    const root = resolve(top, path);
+    const fromTop = relative(top, root);
+    if (fromTop === '' || fromTop === '..' || fromTop.startsWith(`..${sep}`) || isAbsolute(fromTop)) continue;
+    if (real === undefined) continue;
+    // The place `.gitmodules` names, with the links followed: git checks a
+    // submodule out there and nowhere else, so a registered path that leads
+    // anywhere else is not one of this repository's.
+    const shown = await realpath(root).catch(() => undefined);
+    if (shown === undefined || relative(join(real, path), shown) !== '') continue;
+    if (await lstat(join(shown, '.git')).catch(() => undefined) === undefined) continue;
+    found.push({ path, root });
+  }
+  return found;
+};
+
 /**
  * The working tree, written as a tree object and nothing else.
  *
@@ -80,16 +130,40 @@ const writeTree = async (dir: string): Promise<string | undefined> => {
   }
 };
 
+interface Checkpoint {
+  tree: string;
+  submodules: Map<string, string>;
+}
+
+/** Capture each registered repository with an index of its own. */
+const checkpointAt = async (dir: string): Promise<Checkpoint | undefined> => {
+  const tree = await writeTree(dir);
+  if (tree === undefined) return undefined;
+  const submodules = new Map<string, string>();
+  const visit = async (root: string): Promise<void> => {
+    for (const sub of await submodulesOf(root)) {
+      const path = relative(dir, sub.root);
+      if (path === '' || path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path) || submodules.has(path)) continue;
+      const captured = await writeTree(sub.root);
+      if (captured === undefined) continue;
+      submodules.set(path, captured);
+      await visit(sub.root);
+    }
+  };
+  await visit(dir);
+  return { tree, submodules };
+};
+
 /** Whether a directory is in a work tree git will answer for. */
 const isRepository = async (dir: string): Promise<boolean> =>
-  (await git(dir, ["rev-parse", "--is-inside-work-tree"]))?.trim() === "true";
+  (await git(dir, ['rev-parse', '--is-inside-work-tree']))?.trim() === 'true';
 
 /** Whether the repository at `dir` still holds a tree of that name. */
 const hasTree = async (dir: string, tree: string): Promise<boolean> =>
-  await git(dir, ["cat-file", "-e", `${tree}^{tree}`]) !== undefined;
+  await git(dir, ['cat-file', '-e', `${tree}^{tree}`]) !== undefined;
 
 /** Where the contents a person accepted live, one tree per session. */
-const keptRefFor = (session: string): string => `refs/agents/${session.replace(/[^A-Za-z0-9._-]/g, "-")}/kept`;
+const keptRefFor = (session: string): string => `refs/agents/${session.replace(/[^A-Za-z0-9._-]/g, '-')}/kept`;
 
 /**
  * The contents a person kept, by path from the folder.
@@ -177,7 +251,7 @@ export const writeKeptTree = async (dir: string, session: string, keeps: Map<str
 export type CheckpointEnds =
   | { kind: 'none' }
   | { kind: 'unknown'; reason: string }
-  | { kind: 'known'; baseline: string; latest?: string };
+  | { kind: 'known'; baseline: string; latest?: string; submodules: { root: string; from: string; to: string }[] };
 
 /** One source's checkpoints, held per session. */
 export interface SessionTrees {
@@ -203,7 +277,7 @@ export interface SessionTrees {
  * finds it missing there and says so.
  */
 export const sessionTrees = (): SessionTrees => {
-  const held = new Map<string, { baseline?: string; latest?: string; failed?: string }>();
+  const held = new Map<string, { baseline?: Checkpoint; latest?: Checkpoint; failed?: string }>();
 
   /*
    * The captures of one session, one at a time.
@@ -235,9 +309,9 @@ export const sessionTrees = (): SessionTrees => {
         // The tree as the session found it, written once: a session started
         // again in this host keeps the one it began from.
         if (mine.baseline !== undefined) return;
-        const tree = await writeTree(dir);
-        if (tree !== undefined) {
-          held.set(session, { baseline: tree });
+        const baseline = await checkpointAt(dir);
+        if (baseline !== undefined) {
+          held.set(session, { baseline });
           return;
         }
         // A folder that is not a repository has no trees, and that is the
@@ -246,8 +320,8 @@ export const sessionTrees = (): SessionTrees => {
         return;
       }
       if (mine.baseline === undefined) return;
-      const tree = await writeTree(dir);
-      if (tree !== undefined) held.set(session, { ...mine, latest: tree });
+      const latest = await checkpointAt(dir);
+      if (latest !== undefined) held.set(session, { ...mine, latest });
     });
   };
 
@@ -264,7 +338,7 @@ export const sessionTrees = (): SessionTrees => {
           + 'because the session started before this host process did',
       };
     }
-    for (const [which, tree] of [['baseline', mine.baseline], ['last turn', mine.latest]] as const) {
+    for (const [which, tree] of [['baseline', mine.baseline.tree], ['last turn', mine.latest?.tree]] as const) {
       if (tree !== undefined && !await hasTree(dir, tree)) {
         return {
           kind: 'unknown',
@@ -273,7 +347,22 @@ export const sessionTrees = (): SessionTrees => {
         };
       }
     }
-    return { kind: 'known', baseline: mine.baseline, ...(mine.latest === undefined ? {} : { latest: mine.latest }) };
+    const submodules: { root: string; from: string; to: string }[] = [];
+    if (mine.latest !== undefined && mine.latest.submodules.size > 0) {
+      const real = await realpath(dir).catch(() => undefined);
+      if (real !== undefined) {
+        for (const [path, to] of mine.latest.submodules) {
+          const from = mine.baseline.submodules.get(path);
+          if (from === undefined || from === to) continue;
+          const root = resolve(dir, path);
+          const shown = await realpath(root).catch(() => undefined);
+          if (shown === undefined || relative(join(real, path), shown) !== '') continue;
+          if (await lstat(join(shown, '.git')).catch(() => undefined) === undefined) continue;
+          if (await hasTree(root, from) && await hasTree(root, to)) submodules.push({ root, from, to });
+        }
+      }
+    }
+    return { kind: 'known', baseline: mine.baseline.tree, ...(mine.latest === undefined ? {} : { latest: mine.latest.tree }), submodules };
   };
 
   return { capture, ends, forget: (session) => { held.delete(session); } };
@@ -283,11 +372,16 @@ export const sessionTrees = (): SessionTrees => {
 export const removeAll = async (dir: string, session: string): Promise<void> => {
   const segment = session.replace(/[^A-Za-z0-9._-]/g, '-');
   const said = await git(dir, ['for-each-ref', '--format=%(refname)', `refs/agents/${segment}/checkpoints/`]);
-  if (said === undefined) return;
-  for (const ref of said.split('\n').map((line) => line.trim()).filter((line) => line !== '')) {
-    await git(dir, ['update-ref', '-d', ref]);
+  if (said !== undefined) {
+    for (const ref of said.split('\n').map((line) => line.trim()).filter((line) => line !== '')) {
+      await git(dir, ['update-ref', '-d', ref]);
+    }
+    // The kept tree is beside the checkpoints rather than under their prefix,
+    // and it goes with them: no session, no contents to keep.
+    await git(dir, ['update-ref', '-d', keptRefFor(session)]);
   }
-  // The kept tree is beside the checkpoints rather than under their prefix,
-  // and it goes with them: no session, no contents to keep.
-  await git(dir, ['update-ref', '-d', keptRefFor(session)]);
+  // An older host may have written turn refs in the submodules too.
+  for (const sub of await submodulesOf(dir)) {
+    await removeAll(sub.root, session);
+  }
 };

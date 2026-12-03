@@ -116,6 +116,7 @@ import { createAdmission } from './host/admission.js';
 import { createHandshake } from './host/handshake.js';
 import { createResourceMethods } from './host/resourcemethods.js';
 import { createSessionMethods } from './host/sessionmethods.js';
+import { createTcpConnections } from './host/tcp.js';
 import { createAutomationMethods } from './host/automations.js';
 import { createVscodeMethods } from './host/vscodemethods.js';
 import { createActions } from './host/actions.js';
@@ -1850,7 +1851,7 @@ export function createHost(options: HostOptions): Host {
         : options.catalogs?.agents?.[provider],
       HOST_CATALOGS,
     ],
-    replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), windows: new Map(), diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
+    replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), windows: new Map(), tcpOpen: { total: 0, people: new Map() }, diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
     leadOf, wheres, worktrees, worktreeOf, githubFacts, kept, offered, decided, about, terminals,
     madeFrom, withoutSourceContext, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
     logs, detached, refuse,
@@ -2685,6 +2686,8 @@ export function createHost(options: HostOptions): Host {
       // this connection's own methods write.
       ctx.relays.set(connection, conn.containers);
       ctx.windows.set(connection, conn.windows);
+      const tcp = createTcpConnections(ctx, conn);
+      conn.tcp = tcp;
       const { storeFor, methods } = createResourceMethods(ctx, conn);
       conn.storeFor = storeFor;
       const { admit } = createAdmission(ctx, conn);
@@ -2703,6 +2706,7 @@ export function createHost(options: HostOptions): Host {
         ...terminalMethods,
         ...automationMethods,
         ...vscode,
+        ...tcp.methods,
       };
       /** The id this connection's dispatches wait under, with every other connection of its client. */
       const queuedAs = (): string => connection.clientId;
@@ -2757,6 +2761,9 @@ export function createHost(options: HostOptions): Host {
           conn.subscriptions.delete(channel);
           // And its window, if it had one: nothing more is sent or joined for it.
           conn.windows.delete(channel);
+          // A TCP channel is its socket: nobody is reading it any more, so it
+          // goes with the subscription.
+          conn.tcp.release(channel);
           // A channel it has let go of owes it nothing; a later subscribe
           // is answered with its own baseline.
           ctx.clearBaselineDebt(connection.clientId, channel);
@@ -2835,6 +2842,9 @@ export function createHost(options: HostOptions): Host {
          */
         'channel/frame': (params) => {
           const channel = meantBy(String(params.channel ?? ''));
+          // A TCP channel's pieces are joined where its socket is, so the
+          // credit that releases them goes back once the bytes are written.
+          if (conn.tcp.frame(channel, params)) return;
           const window = conn.windows.get(channel);
           if (window === undefined) return;
           const data = typeof params.data === 'string' ? params.data : '';
@@ -2853,7 +2863,17 @@ export function createHost(options: HostOptions): Host {
           const window = conn.windows.get(channel);
           if (window === undefined) return;
           credit(window, typeof params.consumedBytes === 'number' ? params.consumedBytes : 0);
+          // A TCP socket paused while the credit was spent starts reading
+          // again now there is room.
+          conn.tcp.credited(channel);
         },
+        /**
+         * A client's TCP bytes, an end or a reset: they belong to the channel's
+         * socket and not to a state channel, so `tcp.ts` takes them.
+         */
+        'tcp/data': (params) => { conn.tcp.received('tcp/data', params); },
+        'tcp/eof': (params) => { conn.tcp.received('tcp/eof', params); },
+        'tcp/reset': (params) => { conn.tcp.received('tcp/reset', params); },
       };
       const handle = async (request: Request, defer?: Defer): Promise<unknown> => {
           /*
@@ -2989,6 +3009,9 @@ export function createHost(options: HostOptions): Host {
           const was = [...connection.activeSubscriptions];
           // The window dies with the connection, as its subscriptions do.
           conn.windows.clear();
+          // And every destination socket it opened, which is nobody's without
+          // the connection that made it.
+          conn.tcp.close();
           // A container is this connection's own process, and a socket that
           // drops takes its relays with it rather than leaving a host running
           // in a container for nobody.

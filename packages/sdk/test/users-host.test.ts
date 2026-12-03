@@ -347,7 +347,7 @@ it('advertises the operations of every subject it gates, on both blocks', async 
   const grants = await grantsOf(client);
 
   expect(Object.keys(grants)).toEqual([
-    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'node',
+    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'tcp', 'node',
     'trust', 'gateway', 'mcp', 'account',
   ]);
   // The root snapshot says the same thing the handshake said, to a client that
@@ -427,7 +427,7 @@ it('advertises the schemes it serves beside the built-ins, so a role editor read
   // follows under its own name: `team:put` is written into a role the way
   // `file:put` is.
   expect(Object.keys(grants)).toEqual([
-    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'node',
+    'session', 'chat', 'terminal', 'automation', 'file', 'config', 'plugin', 'connector', 'agent', 'diagnostics', 'container', 'tcp', 'node',
     'trust', 'gateway', 'mcp', 'account', 'user', 'team', 'project', 'role',
   ]);
   // The root snapshot says the same thing the handshake said.

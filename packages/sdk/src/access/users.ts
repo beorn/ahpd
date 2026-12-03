@@ -34,9 +34,10 @@ const BUILT_IN: Record<string, Grant[]> = {
   // a scheme-scoped grant was for.
   admin: ['*:*'],
   // Works on this machine: files, sessions, a shell, the models the proxy
-  // serves, the trust a window answers a folder with, and their own push
-  // devices, which the push plugin keeps to their owner. No automations.
-  member: ['file:read', 'file:write', 'session:read', 'session:write', 'terminal:read', 'terminal:write', 'gateway:read', 'gateway:write', 'mcp:call', 'trust:write', 'push:write'],
+  // serves, the trust a window answers a folder with, a destination socket on
+  // this machine's network, and their own push devices, which the push plugin
+  // keeps to their owner. No automations.
+  member: ['file:read', 'file:write', 'session:read', 'session:write', 'terminal:read', 'terminal:write', 'gateway:read', 'gateway:write', 'mcp:call', 'trust:write', 'push:write', 'tcp:connect'],
   // Looks and does not touch: what the sessions and the automations are, and
   // neither a file nor a shell nor a session of their own, nor the tools at
   // `/mcp`.
@@ -234,6 +235,12 @@ export const OPERATIONS: Record<string, SubjectOperations> = {
     description: 'Connecting to dev containers.',
     operations: ['connect', 'disconnect', 'relay', 'stop', 'remove'],
     groups: { read: [], write: ['connect', 'disconnect', 'relay', 'stop', 'remove'] },
+  },
+  tcp: {
+    title: 'Network connections',
+    description: 'Outbound TCP connections from this host\'s network, which a session browser reaches a dev server through.',
+    operations: ['connect'],
+    groups: { read: [], write: ['connect'] },
   },
   node: {
     title: 'Joined hosts',

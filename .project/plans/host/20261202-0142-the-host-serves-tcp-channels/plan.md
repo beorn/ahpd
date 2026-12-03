@@ -1,7 +1,7 @@
 ---
 title: The host serves TCP channels
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -89,11 +89,11 @@ session browser -> local proxy -> createTcpConnection {channel, host, port} (tcp
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - A TCP connection opens](task-01-a-tcp-connection-opens.md) | todo | state-channels-take-windowed-delivery |
-| [02 - TCP data flows both ways](task-02-tcp-data-flows-both-ways.md) | todo | 01 |
-| [03 - tcp:connect is a grant](task-03-tcp-connect-is-a-grant.md) | todo | 01 |
-| [04 - TCP connections are capped](task-04-tcp-connections-are-capped.md) | todo | 01 |
-| [05 - The session browser is checked by hand](task-05-the-session-browser-checked-by-hand.md) | todo | 02, 03, 04 |
+| [01 - A TCP connection opens](task-01-a-tcp-connection-opens.md) | done | state-channels-take-windowed-delivery |
+| [02 - TCP data flows both ways](task-02-tcp-data-flows-both-ways.md) | done | 01 |
+| [03 - tcp:connect is a grant](task-03-tcp-connect-is-a-grant.md) | done | 01 |
+| [04 - TCP connections are capped](task-04-tcp-connections-are-capped.md) | done | 01 |
+| [05 - The session browser is checked by hand](task-05-the-session-browser-checked-by-hand.md) | done | 02, 03, 04 |
 
 ## Risks and tradeoffs
 
@@ -102,10 +102,10 @@ session browser -> local proxy -> createTcpConnection {channel, host, port} (tcp
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** wait for [state-channels-take-windowed-delivery](../20261202-0142-state-channels-take-windowed-delivery/plan.md), then [task-01-a-tcp-connection-opens.md](task-01-a-tcp-connection-opens.md).
+- **Done so far:** every task. task-01, a TCP connection opens; task-02, TCP data flows both ways; task-03, `tcp:connect` is a grant; task-04, TCP connections are capped; and task-05, the docs say the channel is served and `.project/pending/tcp-channel-checks.md` holds the 1.148 hand check. `host-tcp.test.ts` is at twenty-five passing cases.
+- **Next action:** the pending hand check, then the reviewer's `pnpm typecheck`, `pnpm boundary` and the sdk and server suites. Nothing in the plan is left to build.
 - **Open questions:** none.
-- **Watch out for:** [host/20261202-0142-a-folder-ask-rule-outranks-allow-all](../20261202-0142-a-folder-ask-rule-outranks-allow-all/plan.md) turns roles into a list. The new grant goes in whichever shape is on main. [host/20261202-0142-a-web-page-cannot-open-a-socket](../20261202-0142-a-web-page-cannot-open-a-socket/plan.md) checks `Origin`, which matters more once the host is a network proxy.
+- **Watch out for:** [host/20261202-0142-a-folder-ask-rule-outranks-allow-all](../20261202-0142-a-folder-ask-rule-outranks-allow-all/plan.md) turns roles into a list. The new grant goes in whichever shape is on main. [host/20261202-0142-a-web-page-cannot-open-a-socket](../20261202-0142-a-web-page-cannot-open-a-socket/plan.md) checks `Origin`, which matters more once the host is a network proxy. A subscription to an `ahp-tcp:` channel still asks `file:watch`; a role with only `tcp:connect` opens a connection but cannot subscribe, which is recorded in task-03.
 
 ## Final verification checklist
 

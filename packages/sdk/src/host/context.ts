@@ -148,6 +148,15 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    */
   windows: Map<Connection, Map<string, import('./windowed.js').Window>>;
   /**
+   * The TCP connections open across every connection, and how many each person
+   * holds.
+   *
+   * The per-connection count is each `TcpConnections` own map, but the host and
+   * person limits are asked across connections, and the socket is counted from
+   * the create until it closes.
+   */
+  tcpOpen: { total: number; people: Map<string, number> };
+  /**
    * The disk usage scans: those in flight by connection and request id, the
    * two slots every connection shares, and the measures kept by session and
    * worktree with the one ask at a time of each worktree.
@@ -774,6 +783,12 @@ export interface ConnectionContext {
    * reassembly, dropped at unsubscribe and at close.
    */
   windows: Map<string, import('./windowed.js').Window>;
+  /**
+   * The TCP channels this connection opened, and the subscriptions that read
+   * them. A destination socket belongs to the connection that made it and
+   * ends with it.
+   */
+  tcp: import('./tcp.js').TcpConnections;
   /**
    * The dev containers this connection opened, by the client's own name.
    *

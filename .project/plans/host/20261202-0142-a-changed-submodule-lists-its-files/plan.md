@@ -1,7 +1,7 @@
 ---
 title: A changed submodule lists its files
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -55,7 +55,7 @@ git status -> a row of type submodule -> git status inside it -> its files as ro
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-submodule-lists-its-own-files](task-01-a-submodule-lists-its-own-files.md) | todo | - |
+| [01 - a-submodule-lists-its-own-files](task-01-a-submodule-lists-its-own-files.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -63,10 +63,10 @@ git status -> a row of type submodule -> git status inside it -> its files as ro
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-submodule-lists-its-own-files.md](task-01-a-submodule-lists-its-own-files.md).
+- **Done so far:** [task-01-a-submodule-lists-its-own-files.md](task-01-a-submodule-lists-its-own-files.md) is done: a changed submodule's row is the files changed inside it, discard runs in the submodule, and checkpoints are written and read there.
+- **Next action:** none in this plan. The reviewer runs the sdk suite.
 - **Open questions:** none.
-- **Watch out for:** a submodule's checkpoints are in its own repository, not the outer one.
+- **Watch out for:** the hardened `--ignore-submodules` means `all`, which hides a changed submodule from `status`; the reads that need one append `--ignore-submodules=none` after it, because git keeps the last flag.
 
 ## Final verification checklist
 

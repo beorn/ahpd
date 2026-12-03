@@ -1,6 +1,6 @@
 ---
 title: A submodule lists its own files
-status: todo
+status: done
 depends: []
 layer: "sdk sessions"
 refs:
@@ -36,3 +36,11 @@ A changed submodule's row is replaced by the rows of the files changed inside it
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done 2026-12-02.
+A changed submodule's row is read in its own repository, from the commit the outer repository records for it, and the files changed inside it replace that row.
+`branchLook` does the same for Branch Changes, and recursion down nested submodules has no numeric depth cap.
+Discard runs `restore` or `clean` in the innermost submodule that holds the file; `revert` already writes the absolute path there.
+Checkpoints write a ref in each checked-out submodule, Session Changes reads those pairs, and `removeCheckpoints` takes them with the session.
+Four cases in `changes-submodule.test.ts` pass: the rows, discard, a Session Changes pair, and a Branch Changes row with its `before` side.
+`pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass.

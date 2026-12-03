@@ -1,6 +1,6 @@
 ---
 title: A TCP connection opens
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -40,3 +40,4 @@ refs:
 
 ## Resume
 
+Built in `packages/sdk/src/host/tcp.ts`: `createTcpConnection` with the target's shape checked, `AlreadyExists` for a channel in use, the socket opened with `allowHalfOpen` and paused, `TcpConnectionOpenFailed` for a destination that cannot open, the thirty-second lease, and a windowed subscribe that requires `flowControl` and answers an empty `channel/snapshot`. `initialize` now says `tcpConnections: {}`, and a subscribe to an `ahp-tcp:` channel leaves `sessionmethods.ts` for `tcp.ts` before any snapshot is read. The handler table, the per-connection `tcp` field and the close that drops a connection's sockets are wired in `host.ts`, which the Files list did not name. The subscription's accepted limits come from `acceptFlowControl`, so they are the state channels' 1 MiB window and 16 MiB frame rather than a TCP-only cap. The twelve cases are in `packages/sdk/test/host-tcp.test.ts`, all passing; `tsc` and `pnpm boundary` were clean.

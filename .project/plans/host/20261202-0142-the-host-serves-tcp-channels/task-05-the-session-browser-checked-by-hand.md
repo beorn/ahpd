@@ -1,6 +1,6 @@
 ---
 title: The session browser is checked by hand
-status: todo
+status: done
 depends: [task-02-tcp-data-flows-both-ways.md, task-03-tcp-connect-is-a-grant.md, task-04-tcp-connections-are-capped.md]
 layer: "docs"
 refs:
@@ -33,4 +33,8 @@ The docs say ahpd serves the TCP channel, and a pending file holds the hand chec
 - Every link in the changed docs resolves.
 
 ## Resume
+
+`docs/sdk/AHP.md` no longer says the TCP channel is not served. The sentence now says `createTcpConnection` opens a socket on the serving host's network under `tcp:connect`, that the bytes go both ways on a windowed `ahp-tcp:` channel, that a destination resolves where the host serves it - in the container, for a relayed dev container - and that the three root limits bound a host, with a link to the root config section of `HOST.md`. `UPSTREAM.md`'s windowed-delivery bullet under Pass 7 says the TCP channel is served too, with the same grant, window and limits. The only link added is `HOST.md#root-config`, whose heading is in that file; the pending file's frontmatter names this plan.
+
+`.project/pending/tcp-channel-checks.md` is the hand check. It sets up a 1.148 window against this daemon, has a server on the ahpd host answer `localhost:8765` in the session browser, then has a server inside a relayed dev container answer the same address through the nested host. Each section states its pass and its fail, and each fail says to stop and ask Softov rather than serve on another interface, use the window's machine or change the destination. It closes with the log lines to copy and what to reply. The run itself is Softov's, and is still pending; nothing here was run.
 

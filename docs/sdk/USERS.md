@@ -88,13 +88,13 @@ Every operation is in one of the two groups, with a few exceptions the table nam
 
 The host advertises every subject a grant may name in `_meta['ahpd.grants']` on
 the handshake and on the root state, so a client reads the operations from the
-wire rather than from this page. That map holds the nineteen the host decides and,
+wire rather than from this page. That map holds the twenty the host decides and,
 beside them, every scheme this host serves - `user`, `team`, `project`, `role`,
 `policy`, `usage` and any plugin's - each under its own name, with the
 operations its provider implements and the groups those fall into. A client
 drawing a role editor reads that one key and has every subject there is.
 
-The subjects the host decides are these nineteen:
+The subjects the host decides are these twenty:
 
 | Subject | Read group | Write group | What they cover |
 | --- | --- | --- | --- |
@@ -112,6 +112,7 @@ The subjects the host decides are these nineteen:
 | `agent` | `list`, `all` | `put`, `remove`, `host` | The engines plugins register, and the agents made from records of them. `list` reads the caller's own agents, their teams' and the host's; `all` reads every agent and lets a remove take any of them, whoever owns it; `host` lets a put or a remove change an agent owned by `host` |
 | `diagnostics` | `logs`, `network`, `fetch` | - | Logs and network details for troubleshooting |
 | `container` | - | `connect`, `disconnect`, `relay`, `stop`, `remove` | Connecting to dev containers, and stopping or removing one |
+| `tcp` | - | `connect` | Outbound TCP connections from this host's network. `tcp:connect` is what `createTcpConnection` asks; it opens a socket to any host and port this machine can reach, so it reaches anything on the host's network, a cloud metadata service included, and nothing narrows the destination |
 | `node` | `list` | `add`, `remove` | The hosts that joined this one. `node:read` lists them; `node:write` adds a node and mints its token, which is shown once, and takes one away, which refuses its token and drops its connection |
 | `gateway` | `models` | `call` | The model gateway under `/v1` ([GATEWAY.md](../server/GATEWAY.md)). `gateway:call` calls a model, which spends this host's provider keys; `gateway:models` lists the model names |
 | `mcp` | - | `call` | Running the host's tools from a person's MCP client at `/mcp` ([MCP.md](../server/MCP.md)). `mcp:call` is what the door asks; each tool checks its own grants again |

@@ -317,6 +317,7 @@ Upstream status is one of:
 ### Superseded
 - `d17130bbf` · remove per-turn git checkpoint capture, keeping `removeCheckpoints` · #35139 (@cto ruling C 1e5710d0) · superseded by `535303cf5` (#38158, PR pending card: an unreferenced in-memory baseline tree; no baseline reads unknown, never 0); on `main` through `bdfc82e75` (hh/integration `535303cf5`). Upstream's test "shows a file a shell command wrote in the session's own changeset" (packages/sdk/test/changes-refresh.test.ts) needs these checkpoints and is skipped on `main` with this reason (#463 sync, `0f92e1c41`), so the next sync shows it again
 - [Upstream PR #604](https://github.com/ahpio/ahpd/pull/604) adds Working Set operations and one repository ref for the contents a person expressly accepts. The fork continues to hold the baseline and latest turn trees in memory without creating per-turn refs. A restart keeps the accepted text and loses the transient checkpoint pair. The accepted-content writer keeps its temporary index outside the staged tree, so the ref contains only the accepted files.
+- [Upstream PR #630](https://github.com/ahpio/ahpd/pull/630) adds submodule changes to the session and branch views. The fork captures each submodule with a separate temporary index and keeps its tree names in memory. The view updates when only a submodule's tree changes, and turn capture leaves both repositories' refs untouched.
 
 ## Not carried from the 0.16.0-rc.2 merge (2026-11-29, @dev/7, #38500)
 
