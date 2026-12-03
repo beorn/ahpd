@@ -903,6 +903,9 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         kept.setOwner(id, who);
         if (connection.principal !== undefined) principals.set(who, connection.principal);
       }
+      // A conversation imported as this host's own is one a mark may have
+      // kept out of every listing, and the import makes it a session again.
+      kept.unmark?.(id);
       ctx.adoptExternalSession(name);
       return { session: name };
     },

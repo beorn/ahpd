@@ -402,6 +402,15 @@ export interface Config {
    */
   agentOffSessions?: 'sleep' | 'finish';
   /**
+   * What disposing a session whose recorded agent this host is not serving
+   * does.
+   *
+   * `dispose` removes the row and its host resources while keeping the
+   * conversation in the agent's own store. `refuse` gives VS Code's
+   * `No agent for session` response. The fork defaults to `dispose`.
+   */
+  orphanSessions?: 'refuse' | 'dispose';
+  /**
    * How the folder shell integration points zsh at is taken when it is there
    * already: `<tmp>/<user>-ahpd-zsh`, a name known in advance in a folder
    * every user can write.

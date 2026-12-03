@@ -477,6 +477,12 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * read at each agent turned off.
    */
   agentOffSessions: 'sleep' | 'finish';
+  /**
+   * What disposing a session whose agent is not loaded does: `refuse` it, as
+   * VS Code's host does, or `dispose` the row with what this host made for it.
+   * A daemon key that takes hold while the daemon runs, read at each dispose.
+   */
+  orphanSessions: 'refuse' | 'dispose';
   /** Every tool the host was given, before the permission was applied. */
   contributed: readonly HostTool[];
   /**

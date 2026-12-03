@@ -1,6 +1,6 @@
 ---
 title: A disposed orphan stays gone
-status: todo
+status: done
 depends: [task-01-a-setting-disposes-an-orphan-row.md]
 layer: "sdk session store, catalogue, subscribe"
 refs:
@@ -53,3 +53,12 @@ A session made again on a marked id clears the mark.
 - `node tools/test-run.mjs packages/sdk/test/session-delete.test.ts packages/sdk/test/sessions.test.ts` passes.
 
 ## Resume
+
+The mark is an optional `mark`, `marked` and `unmark` on `SessionStore`, held in a set by both stores.
+The file store writes `unlisted.json` at once, beside the rows, and skips it when it reads them.
+The orphan branch marks the session id, `sessionBackendId` and every chat `backendId` before the forget.
+The catalogue drops a marked offered row, and subscribe refuses one before `restoreSession`.
+`createSession` and `vscode/importSession` clear the mark where they make a session.
+Cases were added to `session-delete.test.ts` for the row, a peer chat, the subscribe and the import, and to `sessions.test.ts` for a reload.
+Both files pass, as do `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary`.
+`vscode/importSession` cannot make a session of an id the store no longer holds, so its unmark runs only where an import already succeeds.

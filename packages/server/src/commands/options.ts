@@ -125,6 +125,8 @@ export interface Options {
   silentClients: 'close' | 'keep';
   /** What turning an agent off does to the sessions running on it. */
   agentOffSessions: 'sleep' | 'finish';
+  /** What disposing a session whose recorded agent this host is not serving does. */
+  orphanSessions: 'refuse' | 'dispose';
   /** How the zsh folder shell integration points zsh at is taken when it is there already. */
   zshFolder: 'owned' | 'asFound';
   /** How a plugin whose entry points outside its own package is taken. */
@@ -815,6 +817,11 @@ export const serverFields = {
     type: 'string',
     enum: ['sleep', 'finish'],
     description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish, then puts the session to sleep. Either way a queued message waits, and runs when the agent is on again, which wakes the session into its conversation.',
+  },
+  orphanSessions: {
+    type: 'string',
+    enum: ['refuse', 'dispose'],
+    description: 'For a session whose recorded agent is unavailable, dispose removes its host row and resources while keeping the conversation. Refuse gives the VS Code refusal. The fork defaults to dispose.',
   },
   zshFolder: {
     type: 'string',
@@ -1654,6 +1661,7 @@ const noCwd = input['noCwd'] === true;
     pullRequestLookup: given('pullRequestLookup') ?? 'url',
     silentClients: given('silentClients') ?? 'close',
     agentOffSessions: given('agentOffSessions') ?? 'sleep',
+    orphanSessions: given('orphanSessions') ?? 'dispose',
     zshFolder: given('zshFolder') ?? 'owned',
     pluginEntryOutside: given('pluginEntryOutside') ?? 'refuse',
     rootConfigWrite: given('rootConfigWrite') ?? 'merged',

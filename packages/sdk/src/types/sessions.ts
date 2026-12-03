@@ -755,6 +755,24 @@ export interface SessionStore {
    */
   forget(id: string): void;
   /**
+   * Mark conversation ids as disposed here, so no listing offers them again.
+   *
+   * A row disposed as an orphan has no agent to delete its conversation: the
+   * transcript stays in the store that agent keeps, and a loaded agent that
+   * lists the same id would offer it again as a session this host never made.
+   * The mark is what keeps the row gone. Every id the conversation is known
+   * by is marked: the session's own, its default chat's backend id, and each
+   * chat's.
+   *
+   * Optional: a store that keeps nothing has nowhere to hold a mark, and a
+   * disposed row may be listed again.
+   */
+  mark?(ids: readonly string[]): void;
+  /** Whether this id was marked disposed. */
+  marked?(id: string): boolean;
+  /** Clear the mark, when a session is made on that id again. */
+  unmark?(id: string): void;
+  /**
    * Forget every session `gone` says is gone, and keep the rest.
    *
    * Called after a catalogue listing that every backend answered. A session no

@@ -10,14 +10,19 @@
  */
 
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createHost } from '../src/host.js';
 import { echo } from '../../../examples/echo/agent.js';
+import { uriOf } from '../src/resources/fileuri.js';
+import { memorySessions } from '../src/sessions/sessions.js';
+import { workspacelessScratchDir } from '../src/host/lifecycle.js';
 import type { Agent, Listed } from '../src/types/agent.js';
+import type { HostOptions } from '../src/types/host.js';
 import type { Peer } from '../src/types/rpc.js';
+import type { Principal, Users } from '../src/types/users.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 let dir: string;
@@ -76,11 +81,12 @@ const recording = (
 };
 
 /** A host on this directory, with the backend given, and a client connected. */
-const serving = async (agent: Agent, onEvent?: (line: string) => void) => {
+const serving = async (agent: Agent, onEvent?: (line: string) => void, extra: Partial<HostOptions> = {}) => {
   const host = createHost({
     path: dir,
     agents: [agent],
     ...(onEvent === undefined ? {} : { onEvent }),
+    ...extra,
   });
   const p = peer();
   const client = host.accept(p);
@@ -100,6 +106,71 @@ const listing = async (client: Awaited<ReturnType<typeof serving>>['client']): P
     items: { resource: string }[];
   };
   return rows.items.map((one) => one.resource);
+};
+
+/**
+ * A stored row whose recorded agent this host is not serving.
+ *
+ * The store is what says which agent the row belongs to, and `retired` is not
+ * one this host loads, so the row waits for the agent that can open it.
+ */
+const waitingRow = (id: string, workingDirectories: string[] = [`file://${dir}`]) => {
+  const store = memorySessions();
+  store.setProvider(id, 'retired');
+  const rows: Listed[] = [{
+    id,
+    title: 'Waiting',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    modifiedAt: '2026-01-01T00:00:00.000Z',
+    workingDirectories,
+  }];
+  return { store, rows };
+};
+
+const USERS = {
+  resource: 'ahpd://users',
+  resource_name: 'ahpd users',
+  authorization_servers: ['https://example.test/users'],
+  required: false,
+};
+
+/** A member who may dispose a session, and owns none of them. */
+const member: Principal = {
+  id: 'bob',
+  roles: ['session:write'],
+  // `session:write` is the group that holds `session:dispose`, as a role
+  // resolves it, and nothing here makes Bob the owner of a row.
+  can: (grant) => grant === 'session:dispose',
+};
+
+const directory = (): Users => ({
+  resource: USERS,
+  verify: async (token) => (token === 'bob' ? member : undefined),
+  list: async () => [],
+  grantsOfRoles: async () => [],
+  grantsOfPerson: async () => undefined,
+  add: async () => {},
+  roles: async () => [],
+  addRole: async () => {},
+  removeRole: async () => false,
+  teams: async () => [],
+  projects: async () => [],
+  addTeam: async () => {},
+  addProject: async () => {},
+  removeTeam: async () => false,
+  removeProject: async () => false,
+  remove: async () => false,
+  mint: async () => 'nonsense',
+});
+
+/** A host on this directory with a users directory, and a client signed in as Bob. */
+const signedInAsBob = async (agent: Agent, extra: Partial<HostOptions> = {}) => {
+  const host = createHost({ path: dir, agents: [agent], users: directory(), ...extra });
+  const p = peer();
+  const client = host.accept(p);
+  await client.handle({ method: 'initialize', params: { clientId: 'bob', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] } });
+  await client.handle({ method: 'authenticate', params: { channel: 'ahp-root://', resource: USERS.resource, token: 'bob' } });
+  return { host, client, peer: p };
 };
 
 it('asks the backend to delete a running session, once the chat has closed', async () => {
@@ -298,5 +369,188 @@ it('refuses a name it has never heard of, in either map', async () => {
   // Nothing was deleted, because nothing was found to ask about.
   expect(order).toEqual([]);
   expect(deleted).toEqual([]);
+  client.close();
+});
+
+it('keeps a row whose agent is not loaded when configured to refuse disposal', async () => {
+  const order: string[] = [];
+  const deleted: Deleted[] = [];
+  const { store, rows } = waitingRow('orphan');
+  const { client } = await serving(recording(order, deleted, rows), undefined, { sessions: store, orphanSessions: 'refuse' });
+  const shown = await listing(client);
+  const resource = shown.find((one) => one.endsWith('/orphan'));
+  expect(resource).toBeDefined();
+
+  await expect(dispose(client, resource!)).rejects.toThrow(`No agent for session: ${resource}`);
+
+  // The row waits exactly as it did: nothing was asked of the agent that is
+  // not here, and the store still says which one the row belongs to.
+  expect(order).toEqual([]);
+  expect(deleted).toEqual([]);
+  expect(await listing(client)).toContain(resource);
+  expect(store.provider('orphan')).toBe('retired');
+  client.close();
+});
+
+it('disposes a row whose agent is not loaded, when the setting says so', async () => {
+  const order: string[] = [];
+  const deleted: Deleted[] = [];
+  const { store, rows } = waitingRow('orphan');
+  const { client, peer: p } = await serving(recording(order, deleted, rows), undefined, { sessions: store, orphanSessions: 'dispose' });
+  const resource = (await listing(client)).find((one) => one.endsWith('/orphan'));
+  expect(resource).toBeDefined();
+
+  await expect(dispose(client, resource!)).resolves.toMatchObject({ kind: 'disposed-orphan', provider: 'retired' });
+
+  // No agent was asked to delete the conversation it can no longer reach.
+  expect(order).toEqual([]);
+  expect(deleted).toEqual([]);
+  // Every other client is told the row is gone, and what this host kept about
+  // it is forgotten.
+  expect(p.notes.some((one) => one.method === 'root/sessionRemoved'
+    && (one.params as { session?: string }).session === resource)).toBe(true);
+  expect(store.provider('orphan')).toBeUndefined();
+  expect(store.sessions()).not.toContain('orphan');
+  // A backend that still lists the conversation adds no row, because the id
+  // was marked before the row went.
+  expect((await listing(client)).some((one) => one.endsWith('/orphan'))).toBe(false);
+  client.close();
+});
+
+it('refuses a person who does not own a row whose agent is not loaded', async () => {
+  const order: string[] = [];
+  const deleted: Deleted[] = [];
+  const { store, rows } = waitingRow('orphan');
+  const { client } = await signedInAsBob(recording(order, deleted, rows), { sessions: store, orphanSessions: 'dispose' });
+
+  // Bob holds `session:write`, but the row is not his: an orphan records no
+  // owner, so ending it needs `session:others`, and the gate refuses him
+  // before anything is removed.
+  await expect(dispose(client, 'retired:/orphan')).rejects.toMatchObject({
+    code: -32009,
+    message: expect.stringMatching(/^@gate\/session-others This session is owned by .+; reading, changing or ending it needs session:others$/),
+  });
+
+  expect(order).toEqual([]);
+  expect(deleted).toEqual([]);
+  expect(store.provider('orphan')).toBe('retired');
+  client.close();
+});
+
+it('keeps a disposed row and its peer chats gone from every listing', async () => {
+  const order: string[] = [];
+  const deleted: Deleted[] = [];
+  const { store, rows } = waitingRow('orphan');
+  // A second conversation of the same session, kept by the backend under an id
+  // of its own, as a peer chat is.
+  store.setChats('orphan', [
+    { uri: 'ahp-chat:/orphan-default', backendId: 'orphan', default: true },
+    { uri: 'ahp-chat:/orphan-peer', backendId: 'peer-conv' },
+  ]);
+  rows.push({
+    id: 'peer-conv',
+    title: 'Peer',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    modifiedAt: '2026-01-01T00:00:00.000Z',
+    workingDirectories: [`file://${dir}`],
+  });
+  const { client } = await serving(recording(order, deleted, rows), undefined, { sessions: store, orphanSessions: 'dispose' });
+  const resource = (await listing(client)).find((one) => one.endsWith('/orphan'));
+  expect(resource).toBeDefined();
+  // While the session is here, the chat's own conversation is claimed, so it
+  // is not a row of its own.
+  expect((await listing(client)).some((one) => one.endsWith('/peer-conv'))).toBe(false);
+
+  await dispose(client, resource!);
+
+  // Once the row and its chats are forgotten, nothing claims the chat's
+  // conversation either, and the mark is the only thing that keeps it out.
+  const after = await listing(client);
+  expect(after.some((one) => one.endsWith('/orphan'))).toBe(false);
+  expect(after.some((one) => one.endsWith('/peer-conv'))).toBe(false);
+  client.close();
+});
+
+it('refuses a subscribe to a disposed row before any backend is asked', async () => {
+  const asked: string[] = [];
+  const { store, rows } = waitingRow('orphan');
+  const base = echo({ path: dir, pace: 0 });
+  const agent: Agent = {
+    ...base,
+    list: async () => rows,
+    find: async (id) => { asked.push(`find ${id}`); return undefined; },
+    transcript: async (id) => { asked.push(`transcript ${id}`); return undefined; },
+  };
+  const { client } = await serving(agent, undefined, { sessions: store, orphanSessions: 'dispose' });
+  const resource = (await listing(client)).find((one) => one.endsWith('/orphan'));
+  expect(resource).toBeDefined();
+  await dispose(client, resource!);
+  asked.length = 0;
+
+  await expect(client.handle({ method: 'subscribe', params: { channel: resource } }))
+    .rejects.toMatchObject({ code: -32001, message: `No agent for session: ${resource}` });
+
+  // The mark answered it: no backend was asked for a transcript or a row.
+  expect(asked).toEqual([]);
+  client.close();
+});
+
+it('makes a session on a marked id again, and clears the mark', async () => {
+  const store = memorySessions();
+  store.mark?.(['orphan']);
+  const base = echo({ path: dir, pace: 0 });
+  const agent: Agent = { ...base, importConversation: async () => {} };
+  const host = createHost({ path: dir, agents: [agent], sessions: store });
+  const client = host.accept(peer());
+  await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] } });
+
+  await client.handle({
+    method: 'createSession',
+    params: {
+      channel: 'ahp-session:/orphan',
+      provider: 'echo',
+      workingDirectories: [`file://${dir}`],
+      // The conversation a window sends to make this session from it.
+      _meta: {
+        'vscode.importConversation': {
+          turns: [{
+            id: 'old-1',
+            startedAt: new Date(0).toISOString(),
+            message: { text: 'hi', origin: { kind: 'user' } },
+            responseParts: [{ kind: 'markdown', id: 'part-1', content: 'hello' }],
+            state: 'complete',
+          }],
+          title: 'Imported',
+        },
+      },
+    },
+  });
+
+  // The mark is gone, and the id is one this host answers for again.
+  expect(store.marked?.('orphan')).toBe(false);
+  await expect(client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/orphan' } }))
+    .resolves.toBeTruthy();
+  client.close();
+});
+
+it('removes the scratch folder of a disposed row whose agent is not loaded', async () => {
+  const order: string[] = [];
+  const deleted: Deleted[] = [];
+  const id = `orphan-scratch-${Date.now()}`;
+  const scratch = workspacelessScratchDir(`retired:/${id}`);
+  expect(scratch).toBeDefined();
+  mkdirSync(scratch!, { recursive: true });
+  const { store, rows } = waitingRow(id, [uriOf(scratch!)]);
+  const { client } = await serving(recording(order, deleted, rows), undefined, { sessions: store, orphanSessions: 'dispose' });
+  const resource = (await listing(client)).find((one) => one.endsWith(`/${id}`));
+  expect(resource).toBeDefined();
+
+  await dispose(client, resource!);
+
+  // What this host made for the session goes with it, since no agent is here
+  // to take it.
+  expect(existsSync(scratch!)).toBe(false);
+  expect(deleted).toEqual([]);
+  rmSync(scratch!, { recursive: true, force: true });
   client.close();
 });

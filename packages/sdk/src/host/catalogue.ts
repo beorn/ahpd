@@ -1401,6 +1401,13 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       spoken.add(agent.provider);
       for (const dir_ of agent.directories?.() ?? []) read.add(dir_);
       for (const row of rows) {
+        /*
+         * A conversation this host disposed with no agent to delete it. The
+         * transcript is still in the agent's store, so a loaded agent lists it
+         * again; the mark is what says this host already let the row go, and
+         * it is read before the id can be claimed as a chat's either.
+         */
+        if (kept.marked?.(row.id)) continue;
         const both = offered.get(row.id);
         if (both === undefined) offered.set(row.id, [{ agent, row }]);
         else both.push({ agent, row });

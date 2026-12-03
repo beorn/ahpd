@@ -635,6 +635,33 @@ it('keeps one file per session, and writes only the one that changed', async () 
   expect(statSync(join(dir, 'b.json')).mtimeMs).toBe(before);
 });
 
+it('keeps a disposed mark across a reload, in one file beside the rows', async () => {
+  const dir = join(root, 'sessions');
+  const store = fileSessions({ dir });
+  store.mark?.(['gone', 'gone-peer']);
+  expect(store.marked?.('gone')).toBe(true);
+  // Written at once, beside the rows rather than in one, so a crash after the
+  // mark and before the row is forgotten cannot bring the row back.
+  expect(JSON.parse(readFileSync(join(dir, 'unlisted.json'), 'utf8'))).toEqual({ version: 1, ids: ['gone', 'gone-peer'] });
+
+  store.close?.();
+  const second = fileSessions({ dir });
+  expect(second.marked?.('gone')).toBe(true);
+  expect(second.marked?.('gone-peer')).toBe(true);
+  // The marks are not a session, and no listing reads them as one.
+  expect(second.sessions()).not.toContain('unlisted');
+
+  // A mark cleared is a mark gone from the file, and the file goes when the
+  // last one does.
+  second.unmark?.('gone');
+  second.close?.();
+  const third = fileSessions({ dir });
+  expect(third.marked?.('gone')).toBe(false);
+  expect(third.marked?.('gone-peer')).toBe(true);
+  third.unmark?.('gone-peer');
+  expect(existsSync(join(dir, 'unlisted.json'))).toBe(false);
+});
+
 it('reads back an id that is not a file name as it stands', async () => {
   const dir = join(root, 'sessions');
   const store = fileSessions({ dir });

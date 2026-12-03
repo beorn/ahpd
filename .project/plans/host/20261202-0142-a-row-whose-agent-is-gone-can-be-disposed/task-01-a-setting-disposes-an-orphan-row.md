@@ -1,6 +1,6 @@
 ---
 title: A setting disposes an orphan row
-status: todo
+status: done
 depends: []
 layer: "sdk host, server config, docs"
 refs:
@@ -55,3 +55,8 @@ Under `refuse`, the default, such a dispose is refused as today.
 - `pnpm typecheck` passes.
 
 ## Resume
+
+Four cases were added to `session-delete.test.ts`: the default refusal, the dispose, the non-owner refusal and the scratch folder.
+The file passes, as does `server-root-config.test.ts`, with the key added to its list.
+`pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass.
+The row is forgotten, so a later listing offers it again under the host's own name until task 02 marks it.

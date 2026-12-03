@@ -1618,6 +1618,12 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
             if (here?.size === 0) presence.delete(idOf(uri));
             throw error;
           }
+          /*
+           * A session made on a marked id is the conversation this host let
+           * go, made its own again: the mark goes with it, so the next
+           * listing offers it as any other session of this host's.
+           */
+          kept.unmark?.(idOf(uri));
           // The tree its first send makes, owed as the start again that send
           // runs - unless the session was made from a conversation, whose tree
           // was cut before it started.

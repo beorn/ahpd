@@ -1037,6 +1037,17 @@ export interface HostOptions {
    */
   agentOffSessions?: 'sleep' | 'finish';
   /**
+   * What disposing a session whose recorded agent this host is not serving
+   * does.
+   *
+   * `dispose`, the fork default, removes the row and its host resources.
+   * The conversation stays in the agent's own store. Set `refuse` for
+   * VS Code's `No agent for session` behavior.
+   *
+   * Read at each dispose, so a change applies to a running daemon.
+   */
+  orphanSessions?: 'refuse' | 'dispose';
+  /**
    * How long a call a client runs may wait before the host calls it failed.
    *
    * A client's tool call blocks the turn that made it, and a client that has

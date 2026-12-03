@@ -684,6 +684,9 @@ export function createSnapshots(ctx: HostContext): Snapshots {
      * code a client takes as final.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L14103-L14108
      */
+    // A conversation this host disposed with no agent to delete it: the mark
+    // keeps it out before any backend is asked to read it.
+    if (kept.marked?.(id)) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     if (unavailableProvider(id) !== undefined) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     const turns = await restoreSession(id);
     // The chat's session read again, once `restoreSession` has named the row.

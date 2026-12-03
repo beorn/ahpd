@@ -342,6 +342,12 @@ export function memorySessions(): SessionStore & Held {
     unlisted: (id) => unlistedIds.has(id),
     setUnlisted: (id, value) => { if (value) unlistedIds.add(id); else unlistedIds.delete(id); },
     forget: (id) => { rows.delete(id); },
+    // A mark is not a row: it says what must not be listed, and it outlives
+    // the row it was made for. Held apart from `rows` for that reason, so a
+    // forget does not take it and no setter can write it into a file.
+    mark: (ids) => { for (const id of ids) if (id !== '') unlistedIds.add(id); },
+    marked: (id) => unlistedIds.has(id),
+    unmark: (id) => { unlistedIds.delete(id); },
     prune: (gone) => {
       // One id per row, since a session is remembered under whichever of the
       // row's fields was written last and nothing else names it.
@@ -570,6 +576,19 @@ interface Row {
 }
 
 /**
+ * The ids disposed here whose conversations are still in a backend's store.
+ *
+ * In one file beside the rows rather than a field on a row, because a mark is
+ * not a session: it says what a listing must not offer, and it outlives the
+ * row it was made for. It is written at once, before that row is forgotten, so
+ * a crash between the two does not bring the conversation back.
+ */
+interface Unlisted {
+  version: 1;
+  ids: string[];
+}
+
+/**
  * Whether a row says nothing at all, and so is not one to keep.
  *
  * The working folder is not counted. It says where a session ran, which is
@@ -692,6 +711,9 @@ const fileNameOf = (id: string): string => `${encodeURIComponent(id)}.json`;
 /** The folder the sessions' attachments sit under, one folder per session. */
 const ATTACHMENTS = 'attachments';
 
+/** The one file beside the rows that holds the ids disposed with no agent. */
+const UNLISTED = 'unlisted.json';
+
 /**
  * One session's folder under the attachments root, as a name.
  *
@@ -777,13 +799,24 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
    * reserved - `load` skips it - because a session id is opaque and one could
    * spell it.
    */
-  const unlistedFile = 'unlisted.json';
-  const unlistedIds = new Set<string>();
-  const saveUnlisted = (): void => {
-    try { writeJsonAtomic(join(dir, unlistedFile), { version: 1, ids: [...unlistedIds] }, { dirMode: 0o700 }); }
-    catch (error) {
-      told(`Could not write ${join(dir, unlistedFile)}: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  let unlistedIds = new Set<string>();
+  const saveUnlisted = (ids: Set<string>): void => {
+    owned();
+    const file = join(dir, UNLISTED);
+    if (ids.size === 0) rmSync(file, { force: true });
+    else writeJsonAtomic(file, { version: 1, ids: [...ids] } as Unlisted, { dirMode: 0o700 });
+    unlistedIds = ids;
+  };
+  const markUnlisted = (ids: readonly string[]): void => {
+    const next = new Set(unlistedIds);
+    for (const id of ids) if (id !== '') next.add(id);
+    if (next.size !== unlistedIds.size) saveUnlisted(next);
+  };
+  const clearUnlisted = (id: string): void => {
+    if (!unlistedIds.has(id)) return;
+    const next = new Set(unlistedIds);
+    next.delete(id);
+    saveUnlisted(next);
   };
   /**
    * One session's attachments: a folder of its own, named beside its file.
@@ -956,7 +989,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
       // The unlisted ids' own file, which `loadUnlisted` reads.
-      if (name === unlistedFile) continue;
+      if (name === UNLISTED) continue;
       // A name that is not an id this version could have written is not one of
       // its files.
       const nameId = idIn(name.slice(0, -'.json'.length));
@@ -1169,13 +1202,17 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
      * is the answer a host that never unlisted anything gives, and the caller
      * that asked for the unlist is still the one holding the resume id.
      */
-    const marked = readJson(join(dir, unlistedFile));
+    const marked = readJson(join(dir, UNLISTED));
     if (marked.ok) {
-      const ids = (marked.value as { ids?: unknown } | null)?.ids;
-      if (Array.isArray(ids)) for (const id of ids) if (typeof id === 'string' && id !== '') unlistedIds.add(id);
+      const saved = marked.value as Partial<Unlisted> | null;
+      if (saved?.version === 1 && Array.isArray(saved.ids)) {
+        for (const id of saved.ids) if (typeof id === 'string' && id !== '') unlistedIds.add(id);
+      } else {
+        told(`Could not read ${join(dir, UNLISTED)}: it is not a list of disposed sessions this version can read`);
+      }
     }
     else if (marked.kind !== 'missing') {
-      told(`Could not read ${join(dir, unlistedFile)}: ${marked.kind === 'unreadable' ? marked.code ?? 'unreadable' : 'it is not JSON'}`);
+      told(`Could not read ${join(dir, UNLISTED)}: ${marked.kind === 'unreadable' ? marked.code ?? 'unreadable' : 'it is not JSON'}`);
     }
   }
   catch (error) { writer.release(); throw error; }
@@ -1281,12 +1318,10 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     damaged: () => damaged,
     attachmentsDir: attachmentsOf,
     unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => {
-      owned();
-      if (value) unlistedIds.add(id);
-      else unlistedIds.delete(id);
-      saveUnlisted();
-    },
+    setUnlisted: (id, value) => { if (value) markUnlisted([id]); else clearUnlisted(id); },
+    mark: markUnlisted,
+    marked: (id) => unlistedIds.has(id),
+    unmark: clearUnlisted,
     forget: (id) => {
       owned();
       // A person deleted the session, which is the one thing that removes a

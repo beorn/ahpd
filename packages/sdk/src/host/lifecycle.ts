@@ -913,55 +913,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       return;
     }
     /*
-     * A row recorded for an agent this host is not serving, which the
-     * catalogue lists as waiting for it (`listSessions`): another harness
-     * still reads its transcript. Nothing runs it, so there is nothing to tear
-     * down, and only the agent it was recorded for may delete its
-     * conversation (#38259). So the row goes and the conversation stays, under
-     * the mark that keeps the reader's listing from bringing it back - for a
-     * delete as for an unlist, since without it the next listing is the same
-     * row again and nothing could ever retire it (#39031).
+     * An orphan can lose its host row and the resources it kept. The conversation stays in its agent store.
      */
-    const waitingFor = !held && !owner ? kept.provider(id) : undefined;
-    if (waitingFor !== undefined && !ctx.agents.has(waitingFor)) {
-      const providerSessionId = ctx.sessionBackendId(id);
-      const expected = removal?.expectProviderSessionId;
-      if (expected !== undefined && expected !== providerSessionId)
-        throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${providerSessionId}, not ${expected}`);
-      flushDeltas();
-      const directory = kept.workingDirectory?.(id) ?? kept.workingDirectory?.(providerSessionId);
-      const chats = ctx.heldChats(id);
-      const config = kept.config(id);
-      forgetChats(id);
-      kept.forget(id);
-      ctx.leaveForgotten(uri, config);
-      /*
-       * Both names. The reader lists the conversation under the backend's own
-       * id, and with the row's chats forgotten nothing claims that id any
-       * more: marked under the host's id alone, it comes back as a fresh row
-       * on the next listing. The answer's `providerSessionId` is that id.
-       */
-      kept.setUnlisted?.(id, true);
-      if (providerSessionId !== id) kept.setUnlisted?.(providerSessionId, true);
-      ctx.removeListedSession(uri);
-      removeNotifiedSummary(uri);
-      for (const [channel, open] of ctx.heldStates) {
-        if (channel === uri || (open.kind === 'chat' && ctx.sessionFor(channel) === uri)) ctx.closeState(channel);
-      }
-      activeSessionsChanged();
-      if (!provisional(uri)) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
-      log(`disposed ${uri}, whose agent ${waitingFor} is not loaded here; its conversation ${providerSessionId} is left where it is`);
-      return {
-        kind: 'disposed-orphan',
-        provider: waitingFor,
-        providerSessionId,
-        ...(directory === undefined ? {} : { directory }),
-        chatsRemoved: chats.length,
-      };
-    }
-    if (!held && !owner)
+    const waiting = !held && !owner ? ctx.unavailableProvider(id) : undefined;
+    const preserving = removal?.preserveProviderSession === true;
+    if (!held && !owner && (waiting === undefined || (!preserving && ctx.orphanSessions === "refuse")))
       throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${uri}`);
-    const agent = held?.agent ?? (owner as Agent);
+    const agent = held?.agent ?? owner;
+    const providerSessionId = ctx.sessionBackendId(id);
     /*
      * An unlist keeps the conversation, so it is not a disposal that cleans up
      * after itself: what the backend holds is the thing the caller wants back.
@@ -973,7 +932,6 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * running names itself; a session merely held here - a child still alive,
      * a restart under way - is a stop this host was told nothing about.
      */
-    const preserving = removal?.preserveProviderSession === true;
     if (preserving) {
       if (held !== undefined || ctx.restarting.has(uri)) {
         const running = held === undefined
@@ -985,9 +943,20 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         }
         throw new RpcError(AhpErrorCodes.Conflict, `stop-unproven: ${uri} is still running on this host, and this call does not stop it; stop it first`);
       }
-      const expected = removal.expectProviderSessionId;
-      if (expected !== undefined && expected !== ctx.sessionBackendId(id))
-        throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${ctx.sessionBackendId(id)}, not ${expected}`);
+    }
+    const expected = removal?.expectProviderSessionId;
+    if ((preserving || waiting !== undefined) && expected !== undefined && expected !== providerSessionId)
+      throw new RpcError(AhpErrorCodes.Conflict, `expectProviderSessionId: ${uri} answers ${providerSessionId}, not ${expected}`);
+    const chats = ctx.heldChats(id);
+    if (preserving || waiting !== undefined) {
+      // Mark the ids before forgetting the host row, so a provider listing cannot restore it.
+      const gone = new Set([id]);
+      if (waiting !== undefined) {
+        gone.add(providerSessionId);
+        for (const chat of chats) if (chat.backendId !== '') gone.add(chat.backendId);
+      }
+      if (kept.mark !== undefined) kept.mark([...gone]);
+      else for (const marked of gone) kept.setUnlisted?.(marked, true);
     }
     /*
      * The turn's last words before the session that said them goes.
@@ -1019,15 +988,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * below drops the record they are read from. So does the machine, which is
      * read off the config the teardown forgets.
      */
-    const directory = dirOf(uri) ?? (recorded === undefined ? undefined : kept.workingDirectory?.(id));
+    const directory = dirOf(uri) ?? (recorded === undefined && waiting === undefined ? undefined : kept.workingDirectory?.(id));
     /*
      * Where an unlist says the conversation ran, read here rather than at the
      * answer: the row that holds it is forgotten below, and a caller that only
      * kept a record of the session never had it live here for `dirOf` to
      * answer from.
      */
-    const resumeAt = directory ?? kept.workingDirectory?.(ctx.sessionBackendId(id)) ?? kept.workingDirectory?.(id);
-    const chats = ctx.heldChats(id);
+    const resumeAt = directory ?? kept.workingDirectory?.(providerSessionId) ?? kept.workingDirectory?.(id);
     const ran = ranIn(uri);
     /*
      * And the checkpoints its turns left in that folder, which are commits
@@ -1041,33 +1009,33 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       try { await options.changes?.removeCheckpoints?.(directory, idOf(uri)); }
       catch { /* the session goes either way */ }
     }
-    if (held !== undefined) await teardown(held, uri);
-    else if (!preserving) await deletedInside(uri);
-    // The two backend deletes, and the only steps an unlist leaves out: what
-    // they remove is the conversation the caller is keeping.
-    let failure = preserving ? undefined : await deleted(uri, agent, directory, ran);
-    /*
-     * And every chat of it, each a conversation of its own that the backend
-     * keeps under an id of its own. Closed ones included: their conversation
-     * is still in the backend, and it is this session's rather than a row of
-     * its own. Each stays claimed until this runs, so nothing lists one
-     * between the session going and its conversation following it.
-     */
-    for (const chat of chats) {
-      if (chat.backendId === '' || chat.backendId === idOf(uri)) continue;
-      if (preserving) continue;
+    let failure: unknown;
+    if (agent !== undefined && !preserving) {
+      if (held !== undefined) await teardown(held, uri);
+      else await deletedInside(uri);
+      failure = await deleted(uri, agent, directory, ran);
       /*
-       * The backend that holds this chat's conversation, which is the chat's
-       * own where it ran on one - a transcript belongs to the harness that
-       * wrote it, and a delete handed to another is a delete of nothing. A
-       * session this host is not holding answers it from the record, which is
-       * where it says which backend the chat belonged to.
+       * And every chat of it, each a conversation of its own that the backend
+       * keeps under an id of its own. Closed ones included: their conversation
+       * is still in the backend, and it is this session's rather than a row of
+       * its own. Each stays claimed until this runs, so nothing lists one
+       * between the session going and its conversation following it.
        */
-      const served = chat.provider !== undefined
-        ? ctx.agents.get(chat.provider) ?? agent
-        : held === undefined ? agent : getProviderForChat(held, chat.uri);
-      const gone = await disposeProviderChat(chat.backendId, served, directory, ran);
-      if (failure === undefined) failure = gone;
+      for (const chat of chats) {
+        if (chat.backendId === '' || chat.backendId === idOf(uri)) continue;
+        /*
+         * The backend that holds this chat's conversation, which is the chat's
+         * own where it ran on one - a transcript belongs to the harness that
+         * wrote it, and a delete handed to another is a delete of nothing. A
+         * session this host is not holding answers it from the record, which is
+         * where it says which backend the chat belonged to.
+         */
+        const served = chat.provider !== undefined
+          ? ctx.agents.get(chat.provider) ?? agent
+          : held === undefined ? agent : getProviderForChat(held, chat.uri);
+        const gone = await disposeProviderChat(chat.backendId, served, directory, ran);
+        if (failure === undefined) failure = gone;
+      }
     }
     if (held === undefined) {
       // Nothing was held, so nothing was torn down and what this host kept
@@ -1118,21 +1086,22 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       if (channel === uri || (open.kind === 'chat' && ctx.sessionFor(channel) === uri)) ctx.closeState(channel);
     }
     activeSessionsChanged();
-    /*
-     * The mark that keeps the row from coming back, written before the
-     * broadcast so a listing a client starts on being told the session is gone
-     * already knows it. It outlives the row: the backend still lists the
-     * conversation, and merging that row back in is the resurrection this
-     * exists to prevent.
-     */
-    if (preserving) kept.setUnlisted?.(id, true);
     if (announced) broadcast(ROOT, 'root/sessionRemoved', { channel: ROOT, session: uri });
-    log(preserving ? `unlisted ${uri}, keeping the ${agent.provider} conversation ${ctx.sessionBackendId(id)}` : `disposed ${uri}`);
+    if (waiting !== undefined) log(`disposed ${uri}: its agent ${waiting} is not loaded`);
+    else if (preserving) log(`unlisted ${uri}, keeping the conversation ${providerSessionId}`);
+    else log(`disposed ${uri}`);
     if (failure !== undefined) throw failure;
-    if (!preserving) return undefined;
+    if (waiting !== undefined) return {
+      kind: 'disposed-orphan',
+      provider: waiting,
+      providerSessionId,
+      ...(resumeAt === undefined ? {} : { directory: resumeAt }),
+      chatsRemoved: chats.length,
+    };
+    if (!preserving || agent === undefined) return undefined;
     return {
       provider: agent.provider,
-      providerSessionId: ctx.sessionBackendId(id),
+      providerSessionId,
       ...(resumeAt === undefined ? {} : { directory: resumeAt }),
       chatsRemoved: chats.length,
     };

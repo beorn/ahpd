@@ -1,7 +1,7 @@
 ---
 title: A row whose agent is gone can be disposed
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -68,8 +68,8 @@ The facts were checked at `56177b1ec`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-setting-disposes-an-orphan-row](task-01-a-setting-disposes-an-orphan-row.md) | todo | - |
-| [02 - a-disposed-orphan-stays-gone](task-02-a-disposed-orphan-stays-gone.md) | todo | 01 |
+| [01 - a-setting-disposes-an-orphan-row](task-01-a-setting-disposes-an-orphan-row.md) | done | - |
+| [02 - a-disposed-orphan-stays-gone](task-02-a-disposed-orphan-stays-gone.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -79,8 +79,8 @@ The facts were checked at `56177b1ec`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-setting-disposes-an-orphan-row.md](task-01-a-setting-disposes-an-orphan-row.md).
+- **Done so far:** both tasks: the `orphanSessions` key, the orphan branch of `removeSession`, and the store's mark.
+- **Next action:** none. The plan waits for review.
 - **Open questions:** none.
 - **Watch out for:** read the chats and the folder before the row is forgotten, as `removeSession` does today.
   The forget drops the record they come from.
