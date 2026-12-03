@@ -1,6 +1,6 @@
 ---
 title: The docs drop the open loopback
-status: todo
+status: done
 depends: [task-01-a-loopback-start-needs-a-credential.md]
 layer: "docs"
 refs:

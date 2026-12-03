@@ -1,6 +1,6 @@
 ---
 title: An agent's zsh gets the fixups
-status: todo
+status: done
 depends: []
 layer: "sdk machines"
 refs:
@@ -33,3 +33,7 @@ A client's terminal and a bash shell do not get it.
 - By hand, on a machine with zsh: an agent's `echo "a!b" # note` prints `a!b`.
 
 ## Resume
+
+- Done: `environment.VSCODE_AGENT_ZSH_FIXUPS = '1'` is set when the claim's kind is `session` and the shell's file is `zsh` or `zsh.exe`. VS Code's link sits in the comment. Cases were added beside the `PROMPT_EOL_MARK` case.
+- Checked: `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `node tools/test-run.mjs packages/sdk/test/pty.test.ts` passes (51 tests).
+- By hand: not run, which needs a machine with zsh.

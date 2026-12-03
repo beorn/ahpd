@@ -40,7 +40,7 @@ ahpc --host ws://127.0.0.1:9187 --token <token>
 
 :::
 
-In VS Code, `address` may be `127.0.0.1:9187` or a full `ws://` or `wss://` URL. A host on loopback with no token needs no `connectionToken`.
+In VS Code, `address` may be `127.0.0.1:9187` or a full `ws://` or `wss://` URL. A client passes its `connectionToken` on every bind, loopback included, unless the host was started with `--without-connection-token`.
 
 ## The origin rule
 

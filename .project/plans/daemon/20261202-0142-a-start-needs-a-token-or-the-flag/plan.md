@@ -1,7 +1,7 @@
 ---
 title: A start needs a token or the flag
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -69,9 +69,9 @@ ahpd run -> secret(options) -> token / token file / users file with a person / -
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-loopback-start-needs-a-credential](task-01-a-loopback-start-needs-a-credential.md) | todo | - |
-| [02 - tests-and-dev-start-with-a-token](task-02-tests-and-dev-start-with-a-token.md) | todo | 01 |
-| [03 - the-docs-drop-the-open-loopback](task-03-the-docs-drop-the-open-loopback.md) | todo | 01 |
+| [01 - a-loopback-start-needs-a-credential](task-01-a-loopback-start-needs-a-credential.md) | done | - |
+| [02 - tests-and-dev-start-with-a-token](task-02-tests-and-dev-start-with-a-token.md) | done | 01 |
+| [03 - the-docs-drop-the-open-loopback](task-03-the-docs-drop-the-open-loopback.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -79,8 +79,8 @@ ahpd run -> secret(options) -> token / token file / users file with a person / -
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-loopback-start-needs-a-credential.md](task-01-a-loopback-start-needs-a-credential.md).
+- **Done so far:** tasks 01-03, 2026-12-02. `secret` returns early for `--stdio`, counts the people in a `--users` file, accepts one that names somebody on any bind, and stops every other listening start with the words; its cases pass. The release note is in `docs/updates/v0_17.md` under *Access*, since `CHANGELOG.md` is a link to that folder. Every daemon start in `packages/server/test` carries `--without-connection-token` or a token, the service cases put it in their configuration so the unit inherits it, and `DEVELOPER.md` says how `pnpm dev`, `pnpm start` and `pnpm dev:bun` take one. Each changed test file passes. `AUTHENTICATION.md` states the rule with its four credentials and the `--stdio` exemption, and `CONNECT.md` no longer offers a loopback host with no token; every relative link in both resolves.
+- **Next action:** Softov's review. The reviewer ran the server, sdk and computer suites on 2026-12-02, and all pass but one computer case that failed at random, now [a-bring-back-leftover-check-reads-other-files-folders.md](../../../problems/a-bring-back-leftover-check-reads-other-files-folders.md).
 - **Open questions:** none.
 - **Watch out for:** plan `daemon/20261127-0707-a-stdio-host-leaves-out-its-listeners` reads `FILE_ONLY` in `options.ts`; a `--stdio` start stays free of the rule.
 

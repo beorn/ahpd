@@ -1,6 +1,6 @@
 ---
 title: A git diff leaves the index alone
-status: todo
+status: done
 depends: []
 layer: "sdk repo"
 refs:
@@ -32,3 +32,7 @@ Every `git diff` that `gitArgv` builds carries `-c diff.autoRefreshIndex=false`,
 - `node tools/test-run.mjs packages/sdk/test/git-hardened.test.ts` passes.
 
 ## Resume
+
+- Done: `gitArgv` adds `-c diff.autoRefreshIndex=false` before `-C` when the subcommand is `diff`; `diff-index` and `diff-files` are left alone. The argv expectation and the changes-source assertion are updated, and a real-repository case compares `.git/index` before and after a `diff --numstat HEAD`.
+- Extended: a path `--numstat` does not list is a stat-only change, so `branchLook` drops the `--name-status` entry and `changedBy` takes its list from `--numstat`; a rename and a binary file stay named.
+- Checked: `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `node tools/test-run.mjs packages/sdk/test/git-hardened.test.ts` passes (9 tests).

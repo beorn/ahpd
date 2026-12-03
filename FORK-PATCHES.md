@@ -78,7 +78,7 @@ Upstream status is one of:
 ## Patches
 
 ### SDK: changeset reads preserve the checkout index
-- (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.
+- #39705 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) supplies `diff.autoRefreshIndex=false` and omits stat-only changes from changesets. The changeset still reports real edits and leaves the index untouched.
 
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
@@ -227,7 +227,7 @@ Upstream status is one of:
 - `88f113085`, `379acf190` · delegate plugin service identity to exact source bindings, and prove record refs cannot recover the startup credential · #35090 · not upstreamable: reads `HAB_ID_TOKEN_FILE`/`AHPD_SERVICE_TOKEN_FILE`, the token files hab writes; `serviceIdentityEnvironment` does not exist upstream
 
 ### Host: agent terminals
-- `3816350c8` · an agent session's zsh gets the reference's fixups: `VSCODE_AGENT_ZSH_FIXUPS=1` for a session claim on zsh, so the shipped `shellIntegration-rc.zsh` turns off bang history and turns on inline `#` comments, as VS Code's agent host does (`agentHostTerminalManager.ts`, `createTerminal`) · #38983 · upstream ask not written (checked: upstream main `3bbd6d5f6` sets no `VSCODE_AGENT_ZSH_FIXUPS`; its `shell-tools.test.ts` zsh case is red wherever zsh is installed)
+- `3816350c8` · #38983 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) sets `VSCODE_AGENT_ZSH_FIXUPS=1` on zsh session terminals. The fork also accepts terminals without a session claim.
 
 ### Test infrastructure
 - `080627f51` · `users-gate-sessions.test.ts` reads an automation run once it has left `pending`: `runAutomation` answers before the run's checks settle it · #38983 · upstream ask not written (upstream's test reads the run at once)

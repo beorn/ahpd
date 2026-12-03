@@ -1,7 +1,7 @@
 ---
 title: Five small host fixes from beorn's fork
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -56,6 +56,7 @@ The facts were checked at `56177b1ec`.
 | `tsconfig.base.json` sets `types` to `["node"]` | Softov, 2026-12-01, in the brief | 02 |
 | A sleep refused for a watcher names the channel, the client id, and the socket where there is one | Softov, 2026-12-01, in the brief | 03 |
 | Every `git diff` that `gitArgv` builds gets `-c diff.autoRefreshIndex=false` | Softov, 2026-12-01, in the brief | 04 |
+| A path `--numstat` does not list is a stat-only change and makes no Branch Changes row nor commit prompt entry | Softov, 2026-12-02 | 04 |
 | `redactSecretsInText` gives one marker on a URL, however many passes clear it | Softov, 2026-12-01, in the brief | 05 |
 | zsh is told by the shell's file name, as the `PROMPT_EOL_MARK` line tells it | (defaulted: as VS Code's `isZsh`) | 01 |
 | No `es2024.promise` in `lib` | (defaulted: no ahpd code uses `Promise.withResolvers`) | 02 |
@@ -66,11 +67,11 @@ The facts were checked at `56177b1ec`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-agents-zsh-gets-the-fixups](task-01-an-agents-zsh-gets-the-fixups.md) | todo | - |
-| [02 - the-typecheck-loads-only-node-types](task-02-the-typecheck-loads-only-node-types.md) | todo | - |
-| [03 - a-sleep-refusal-names-its-watcher](task-03-a-sleep-refusal-names-its-watcher.md) | todo | - |
-| [04 - a-git-diff-leaves-the-index-alone](task-04-a-git-diff-leaves-the-index-alone.md) | todo | - |
-| [05 - a-cleared-url-keeps-one-marker](task-05-a-cleared-url-keeps-one-marker.md) | todo | - |
+| [01 - an-agents-zsh-gets-the-fixups](task-01-an-agents-zsh-gets-the-fixups.md) | done | - |
+| [02 - the-typecheck-loads-only-node-types](task-02-the-typecheck-loads-only-node-types.md) | done | - |
+| [03 - a-sleep-refusal-names-its-watcher](task-03-a-sleep-refusal-names-its-watcher.md) | done | - |
+| [04 - a-git-diff-leaves-the-index-alone](task-04-a-git-diff-leaves-the-index-alone.md) | done | - |
+| [05 - a-cleared-url-keeps-one-marker](task-05-a-cleared-url-keeps-one-marker.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -79,8 +80,8 @@ The facts were checked at `56177b1ec`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** any task; none depends on another. Task 05 first, if the plugin-failure plan waits for it.
+- **Done so far:** all five tasks are done.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass. Task 04 was extended on his word: a path `--numstat` does not list makes no Branch Changes row nor commit prompt entry.
 - **Open questions:** none.
 - **Watch out for:** `git-hardened.test.ts` asserts the exact argv of a `diff`, so task 04 updates that expectation.
 

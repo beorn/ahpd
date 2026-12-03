@@ -60,11 +60,11 @@ interface Daemon {
  * the tunnels the start added, so a case that reads the list here reads what
  * the start left.
  */
-const daemon = (value: unknown): Promise<Daemon> => new Promise((resolve, reject) => {
+const daemon = (value: unknown, args: string[] = []): Promise<Daemon> => new Promise((resolve, reject) => {
   put(value);
   const child = spawn(
     process.execPath,
-    [MAIN, '--config-file', config, '--port', '0', '--no-update-check'],
+    [MAIN, '--config-file', config, '--port', '0', '--no-update-check', ...args],
     {
       cwd: REPO,
       env: daemonEnv({ AHPD_TUNNEL_LOG: join(home, 'tunnel-calls.log') }),

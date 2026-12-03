@@ -1086,8 +1086,16 @@ export function gitChanges(): ChangesetSource {
 
     for (const one of statuses) {
       if (!one.path.startsWith(prefix)) continue;
+      /*
+       * A path `--numstat` does not list is a stat-only change: the refresh is
+       * off, so `--name-status` names a file whose timestamp moved and whose
+       * content did not, and `--numstat` has no lines to give it. It makes no
+       * row. A rename is listed under its new path, and a binary file as
+       * `-`/`-`, so both are still here.
+       */
+      const count = counts.get(one.path);
+      if (count === undefined) continue;
       const path = one.path.slice(prefix.length);
-      const count = counts.get(one.path) ?? { added: 0, removed: 0 };
       /*
        * The name the `before` side is read under. A rename keeps the name it
        * came from - so reading that side shows a move rather than a file that
@@ -1205,8 +1213,13 @@ export function gitChanges(): ChangesetSource {
    * be handed an empty list.
    */
   const changedBy = async (dir: string, args: string[], untracked: boolean): Promise<{ files: string[]; diff: string }> => {
-    const names = (await git(dir, ['diff', '--name-only', ...args]))?.trim() ?? '';
-    const listed = names === '' ? [] : names.split('\n');
+    /*
+     * The paths come from `--numstat` rather than `--name-only`: with the
+     * refresh off, `--name-only` names a file whose timestamp moved and whose
+     * content did not, and `--numstat` does not. A rename is listed under its
+     * new path and a binary file as `-`/`-`, so both are still here.
+     */
+    const listed = [...numstatOf(await git(dir, ['diff', '--numstat', '-z', ...args]) ?? '').keys()];
     const others = untracked ? (await git(dir, ['ls-files', '--others', '--exclude-standard']))?.trim() ?? '' : '';
     const diff = await git(dir, ['diff', ...args]) ?? '';
     return {

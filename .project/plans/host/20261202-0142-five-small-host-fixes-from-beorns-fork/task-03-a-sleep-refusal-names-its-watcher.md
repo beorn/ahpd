@@ -1,6 +1,6 @@
 ---
 title: A sleep refusal names its watcher
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
@@ -36,3 +36,7 @@ A sleep refused because a client watches the session says which channel, which c
 - `node tools/test-run.mjs packages/sdk/test/session-sleep.test.ts` passes.
 
 ## Resume
+
+- Done: `watched` is now `watching`, answering the first watcher as `${channel} watched by client ${clientId}`. It adds ` on socket ${socket}` where one exists.
+- Done: the refusal reads `a client watches it: ${watcher}`, and the `release` reader tests `watching(uri) !== undefined`.
+- Checked: `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `node tools/test-run.mjs packages/sdk/test/session-sleep.test.ts` passes (41 tests).

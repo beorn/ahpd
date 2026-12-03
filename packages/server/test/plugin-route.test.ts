@@ -295,7 +295,7 @@ const routesPortOf = (one: Daemon): number => {
 
 describe('the routes option', () => {
   it('stops a daemon whose routes.host has no routes.port, naming both keys', async () => {
-    const failed = await daemon({ routes: { host: '127.0.0.1' }, plugins: [BACKEND, ROUTE] }).then(() => '', (error: unknown) => String(error));
+    const failed = await daemon({ routes: { host: '127.0.0.1' }, plugins: [BACKEND, ROUTE] }, ['--without-connection-token']).then(() => '', (error: unknown) => String(error));
     expect(failed).toContain('routes.host');
     expect(failed).toContain('routes.port');
   }, 40000);

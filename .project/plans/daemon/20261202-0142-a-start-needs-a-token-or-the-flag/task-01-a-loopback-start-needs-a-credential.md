@@ -1,6 +1,6 @@
 ---
 title: A loopback start needs a credential
-status: todo
+status: done
 depends: []
 layer: "server"
 refs:

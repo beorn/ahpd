@@ -1,6 +1,6 @@
 ---
 title: The typecheck loads only Node's types
-status: todo
+status: done
 depends: []
 layer: "repository build"
 refs:
@@ -32,3 +32,6 @@ The root typecheck and every package's build pass with it.
 - A checkout under a folder whose `node_modules/@types` holds `@types/bun` passes `pnpm typecheck`.
 
 ## Resume
+
+- Done: `"types": ["node"]` added to `compilerOptions` in `tsconfig.base.json`.
+- Checked: `pnpm build` and `pnpm exec tsc -p tsconfig.json --noEmit` passed before the change and again after it; no new error appeared, so nothing was asked.

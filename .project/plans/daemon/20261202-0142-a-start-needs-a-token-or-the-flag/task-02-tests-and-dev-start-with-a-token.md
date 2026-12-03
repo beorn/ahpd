@@ -1,6 +1,6 @@
 ---
 title: Tests and dev start with a token
-status: todo
+status: done
 depends: [task-01-a-loopback-start-needs-a-credential.md]
 layer: "server, tools"
 refs:

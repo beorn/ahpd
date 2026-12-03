@@ -39,6 +39,8 @@ pnpm notes    # examples/notes
 `pnpm dev` runs `packages/server/src/main.ts` with `--conditions development`, so the workspace packages resolve to their `src` through their `exports` maps and nothing has to be rebuilt between edits.
 Every flag is the same as the published `ahpd`, and the examples in the README are written for the command rather than the path.
 
+A start that listens on a port needs a credential: a connection token, a token file, a users file that names at least one person, or `--without-connection-token` for a host anyone on this machine may reach. `pnpm dev` starts with the configuration you already have, so pass the credential through pnpm: `pnpm dev -- --without-connection-token` opens a loopback host with no token, and `pnpm dev -- --connection-token-file ~/.config/ahpd/connection-token` uses the token `ahpd configure` writes. `pnpm start` and `pnpm dev:bun` take the same flags the same way.
+
 To record what a client and this host say to each other, start it with `--wire <file>` or set `wire` in the configuration file: every frame in both directions is appended as one JSON line, `{ at, from, peer, frame }`.
 [`scripts/tee.mjs`](scripts/tee.mjs) is the same recording as a proxy, for a host that cannot be restarted with the flag.
 

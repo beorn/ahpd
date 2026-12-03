@@ -1,8 +1,9 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
+import { gitSync } from '../../../tools/git.ts';
 import { gitChanges } from '../src/sessions/changes.js';
 import { gitBranches } from '../src/repo/git.js';
 import { SLOW_GIT_MS, gitArgv, onSlowGit, runGit } from '../src/repo/hardened.js';
@@ -40,14 +41,15 @@ afterEach(() => {
 
 const calls = (): string[] => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter((one) => one !== '') : []);
 const HARDENED = '-c core.fsmonitor= -c submodule.recurse=false';
+const HARDENED_DIFF = `${HARDENED} -c diff.autoRefreshIndex=false`;
 
 it('spells the flags before the folder, and --ignore-submodules after a subcommand that takes it', () => {
   expect(gitArgv('/r', ['status', '--porcelain'])).toEqual([
     '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', 'status', '--ignore-submodules', '--porcelain',
   ]);
   expect(gitArgv('/r', ['-c', 'core.excludesFile=/x', 'diff', '--cached'])).toEqual([
-    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r',
-    '-c', 'diff.autoRefreshIndex=false', '-c', 'core.excludesFile=/x', 'diff', '--ignore-submodules', '--cached',
+    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-c', 'diff.autoRefreshIndex=false',
+    '-C', '/r', '-c', 'core.excludesFile=/x', 'diff', '--ignore-submodules', '--cached',
   ]);
   expect(gitArgv('/r', ['rev-parse', 'HEAD'])).toEqual([
     '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', 'rev-parse', 'HEAD',
@@ -69,8 +71,10 @@ it.skipIf(!posix)('runs the changes source\'s git hardened', async () => {
   await gitChanges().refresh?.(root);
   const said = calls();
   expect(said.length).toBeGreaterThan(0);
-  expect(said.every((one) => one.startsWith(`${HARDENED} -C ${root} `))).toBe(true);
+  expect(said.every((one) => one.startsWith(`${HARDENED} -C ${root} `) || one.startsWith(`${HARDENED_DIFF} -C ${root} `))).toBe(true);
   expect(said.find((one) => one.includes(' status '))).toContain('status --ignore-submodules');
+  // The diff a changeset read runs carries the pair that keeps the index alone.
+  expect(said.find((one) => one.includes(' diff '))).toContain('-c diff.autoRefreshIndex=false');
 });
 
 it.skipIf(!posix)('runs the branch facts\' git hardened', async () => {
@@ -78,6 +82,29 @@ it.skipIf(!posix)('runs the branch facts\' git hardened', async () => {
   const said = calls();
   expect(said.length).toBeGreaterThan(0);
   expect(said.every((one) => one.startsWith(`${HARDENED} -C ${root} `))).toBe(true);
+});
+
+it.skipIf(!posix)('leaves the index alone when a diff runs with the auto-refresh off', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-hardened-repo-'));
+  const real = { env: { ...process.env, PATH: before.path } };
+  try {
+    gitSync(['init', '-q', '-b', 'main', dir], real);
+    gitSync(['-C', dir, 'config', 'user.email', 'test@example.com'], real);
+    gitSync(['-C', dir, 'config', 'user.name', 'Test'], real);
+    writeFileSync(join(dir, 'f.txt'), 'a\n');
+    gitSync(['-C', dir, 'add', '-A'], real);
+    gitSync(['-C', dir, 'commit', '-q', '-m', 'one'], real);
+    // A stat-only change: the file's mtime moves, its content does not.
+    const file = join(dir, 'f.txt');
+    const bumped = new Date(Date.now() + 5000);
+    utimesSync(file, bumped, bumped);
+    const beforeIndex = readFileSync(join(dir, '.git', 'index'));
+    gitSync(gitArgv(dir, ['diff', '--numstat', 'HEAD']), real);
+    const afterIndex = readFileSync(join(dir, '.git', 'index'));
+    expect(afterIndex.equals(beforeIndex)).toBe(true);
+  } finally {
+    clearFolder(dir);
+  }
 });
 
 /*

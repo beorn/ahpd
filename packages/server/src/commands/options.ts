@@ -1728,16 +1728,9 @@ export function secret(options: Options): { token?: string; from: string } {
     writeFileSync(options.tokenFile, `${made}\n`, { mode: 0o600 });
     return { token: made, from: `token: written to ${options.tokenFile}` };
   }
-  if (!options.stdio) {
-    // The foreground start validates the directory before binding any listener.
-    if (options.users !== undefined) return { from: 'users: from --users' };
-    stop('@gate/ahpd-network-auth: Network startup requires --connection-token, --connection-token-file, or a nonempty --users file. '
-      + 'For local development, explicitly pass --without-connection-token.');
-  }
-  const loopback = options.host === '127.0.0.1' || options.host === '::1' || options.host === 'localhost';
-  if (!loopback) {
-    stop(`Binding ${options.host} exposes this host beyond this machine.\n`
-      + 'Pass --connection-token, --connection-token-file, or --without-connection-token.');
-  }
-  return { from: 'no token: loopback only' };
+  if (options.stdio) return { from: 'no token: stdio' };
+  // The foreground start validates the directory before binding any listener.
+  if (options.users !== undefined) return { from: 'users: from --users' };
+  stop('@gate/ahpd-network-auth: Network startup requires --connection-token, --connection-token-file, or a nonempty --users file. '
+    + 'For local development, explicitly pass --without-connection-token.');
 }

@@ -1,6 +1,6 @@
 ---
 title: A cleared URL keeps one marker
-status: todo
+status: done
 depends: []
 layer: "server"
 refs:
@@ -33,3 +33,6 @@ refs:
 - `node tools/test-run.mjs packages/server/test/redaction.test.ts` passes.
 
 ## Resume
+
+- Done: `URL_WITH_QUERY` matches an earlier pass's `<redacted>` marker, so `redactSecretsInText` gives one marker however many passes clear it; the comment says so. `packages/server/test/redaction.test.ts` holds the three cases.
+- Checked: `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `node tools/test-run.mjs packages/server/test/redaction.test.ts` passes (3 tests).

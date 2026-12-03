@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -138,6 +138,44 @@ describe('what a branch has since it was cut', () => {
       .toMatchObject({ data: 'one\n' });
     expect(gitIn(dir, 'show', 'HEAD:kept.txt')).toBe('one\ntwo\n');
     expect(await source.branchSummary?.(dir, 'main')).toEqual({ files: 5, additions: 5, deletions: 1 });
+  });
+
+  it('leaves out a file whose timestamp moved and whose content did not, and leaves the index alone', async () => {
+    const dir = repository();
+    writeFileSync(join(dir, 'touched.txt'), 'same\n');
+    writeFileSync(join(dir, 'edited.txt'), 'one\n');
+    writeFileSync(join(dir, 'moved.txt'), 'moved\n');
+    writeFileSync(join(dir, 'picture.bin'), Buffer.from([0, 1, 2, 0, 255]));
+    commitAll(dir, 'base');
+    runIn(dir, 'checkout', '-q', '-b', 'work');
+    writeFileSync(join(dir, 'edited.txt'), 'one\ntwo\n');
+    writeFileSync(join(dir, 'picture.bin'), Buffer.from([0, 9, 9, 0, 255, 7]));
+    runIn(dir, 'mv', 'moved.txt', 'renamed.txt');
+    commitAll(dir, 'branch work');
+    /*
+     * The timestamp moves and the content does not. With the refresh off,
+     * `--name-status` names it and `--numstat` has no lines to give it, so a
+     * row here would say `M` with nothing changed.
+     */
+    const bumped = new Date(Date.now() + 5000);
+    utimesSync(join(dir, 'touched.txt'), bumped, bumped);
+
+    const source = gitChanges();
+    const indexBefore = readFileSync(join(dir, '.git', 'index'));
+    const state = await source.state(dir, 's1', 'branch', 'main');
+    const indexAfter = readFileSync(join(dir, '.git', 'index'));
+
+    // A real edit, a binary edit and a rename are all still rows: `--numstat`
+    // lists them, under the new path for the rename and as `-`/`-` for the
+    // binary file.
+    expect((state?.files ?? []).map((one) => one.id).sort()).toEqual([
+      uriOf(join(dir, 'edited.txt')),
+      uriOf(join(dir, 'picture.bin')),
+      uriOf(join(dir, 'renamed.txt')),
+    ].sort());
+    expect(await source.branchSummary?.(dir, 'main')).toEqual({ files: 3, additions: 1, deletions: 0 });
+    // And the read leaves the index as it found it.
+    expect(indexAfter.equals(indexBefore)).toBe(true);
   });
 
   it('prefers the remote\'s copy of the base, which is where the branch was cut', async () => {

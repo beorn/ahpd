@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -381,6 +381,32 @@ describe('a model writes the words', () => {
       .map((one) => (one.params as { session?: string }).session);
     expect(gone).toHaveLength(1);
     expect(gone[0]).not.toBe('voice:/words');
+  });
+
+  it('lists a real edit, a binary edit and a rename, but not a file whose timestamp alone moved', async () => {
+    const dir = repository();
+    writeFileSync(join(dir, 'stat.txt'), 'same\n');
+    writeFileSync(join(dir, 'moved.txt'), 'moved\n');
+    writeFileSync(join(dir, 'picture.bin'), Buffer.from([0, 1, 2, 0, 255]));
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'more');
+    const { agent, asked } = backing(dir, 'Name the work');
+    const { config, commit } = await studio(dir, agent);
+    writeFileSync(join(dir, 'tracked.txt'), 'two\n');
+    writeFileSync(join(dir, 'picture.bin'), Buffer.from([0, 9, 9, 0, 255, 7]));
+    git(dir, 'mv', 'moved.txt', 'renamed.txt');
+    // The timestamp moves and the content does not: `--name-only` would name
+    // it, `--numstat` has nothing to give it.
+    const bumped = new Date(Date.now() + 5000);
+    utimesSync(join(dir, 'stat.txt'), bumped, bumped);
+    await config({ mode: 'model', provider: 'voice', model: 'fast' });
+    await commit();
+
+    const prompt = asked.find((one) => one.text.startsWith('Write a commit message'))?.text ?? '';
+    expect(prompt).toContain('tracked.txt');
+    expect(prompt).toContain('picture.bin');
+    expect(prompt).toContain('renamed.txt');
+    expect(prompt).not.toContain('stat.txt');
   });
 
   it('falls back to the session title when the model says nothing, and says so', async () => {

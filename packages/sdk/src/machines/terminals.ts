@@ -438,8 +438,8 @@ export function createTerminal(
     if (value === undefined) delete environment[name];
   }
   /*
-   * The two flags a caller opens a shell with, set the way VS Code's agent
-   * host sets them
+   * The flags a caller opens a shell with, set the way VS Code's agent host
+   * sets them
    * (https://github.com/microsoft/vscode/blob/122ec4fe4431e8435c42e9b609e3a43a60877383/src/vs/platform/agentHost/node/agentHostTerminalManager.ts#L332-L355).
    *
    * Asked last, over the caller's own variables: a shell nobody is watching is
@@ -447,15 +447,11 @@ export function createTerminal(
    * would wait for an answer that never comes. `PROMPT_EOL_MARK` is zsh's
    * partial-line marker - a `%` after output with no newline - and an empty
    * one is what keeps a `%` out of what an agent reads back.
+   * `VSCODE_AGENT_ZSH_FIXUPS` is VS Code's switch for a session's zsh, so `!`
+   * does not open a history expansion and `#` starts a comment
+   * (https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostTerminalManager.ts#L339-L343).
    */
   if (options.preventShellHistory === true) environment.VSCODE_PREVENT_SHELL_HISTORY = '1';
-  /*
-   * zsh's two fixups for a terminal an agent session holds, which the shipped
-   * shellIntegration-rc.zsh applies only when asked: no bang history, so a `!`
-   * in double quotes neither expands nor waits at `dquote>`, and inline `#`
-   * comments. VS Code's agent host sets this for a session claim on zsh, apart
-   * from the history flag (agentHostTerminalManager.ts, createTerminal).
-   */
   if (claim?.kind === 'session' && (file === 'zsh' || file === 'zsh.exe')) environment.VSCODE_AGENT_ZSH_FIXUPS = '1';
   if (options.nonInteractive === true) {
     environment.LC_ALL = 'C.UTF-8';
