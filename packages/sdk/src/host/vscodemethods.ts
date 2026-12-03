@@ -19,6 +19,7 @@ import {
   requireChatForWorkspace, requireNonScratchChatFolder, requireWorkspaceAuthority,
 } from './chatworkspace.js';
 import { createSessionMover } from './sessionmethods.js';
+import { mustReach } from './reach.js';
 import { stageImportChunk } from './sessionimport.js';
 import { requireTrust } from './trust.js';
 import {
@@ -272,6 +273,13 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     mine.set(requestId, scan);
     ctx.diskUsage.scans.set(connection, mine);
     try {
+      /*
+       * A folder a person asks the size of is one they reach, as every other
+       * path they name is: the scan reads every file under it. Asked once the
+       * scan is registered, so a cancel that arrives while the path is being
+       * resolved still stops it.
+       */
+      await mustReach(options, connection)(root);
       // Two asks of one worktree for a session wait one behind the other, so the second reads what the first kept.
       const run = (): Promise<number | undefined> => measureFor(root, scan.signal, session);
       let bytes: number | undefined;

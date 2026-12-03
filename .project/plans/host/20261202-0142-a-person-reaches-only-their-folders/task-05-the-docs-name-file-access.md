@@ -1,6 +1,6 @@
 ---
 title: The docs name file access
-status: todo
+status: done
 depends: [task-04-a-named-path-stays-in-its-folders.md]
 layer: "docs"
 refs:
@@ -31,3 +31,5 @@ The docs and the store's comment say what `full` and `controlled` reach, and wha
 - Every relative link in the two docs resolves.
 
 ## Resume
+
+Steps 1 to 5 were written on 2026-12-02. `docs/sdk/RESOURCES.md`'s "What `file:` serves" now names `fileAccess`, `controlled` as the default on a host with a users file, the folders a person reaches, each `file:` command the rule holds, the named paths outside them, the way-down listing and resolution of a parent, the exemptions, and what a shell or agent can still read. Its configuration table's `paths` row says each entry is one of the person's folders rather than that a client reads anywhere. `docs/server/USERS.md` has a "What a person reaches" section with the record shape and the same rule. The header of `resources.ts` says the store serves all of it and the host is what bounds a connection. Every relative link in both docs resolves.

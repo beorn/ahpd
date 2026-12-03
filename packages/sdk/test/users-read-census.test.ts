@@ -54,6 +54,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/forwarding.ts', 'if (ctx.options.users === undefined) return true;', 'grant', "whether a chat's owner has a client to forward from, an owner rule"],
   ['host/forwarding.ts', 'if (ctx.options.users === undefined) return true;', 'grant', 'whether a client owns a live session, an owner rule'],
   ['host/forwarding.ts', 'if (ctx.options.users === undefined) {', 'grant', 'which client serves a request, an owner rule; with no directory the newest offering one'],
+  ['host/reach.ts', "): boolean => options.users !== undefined && options.fileAccess !== 'full'", 'grant', "whether a connection's file access is held to its person's folders; a plugin's own connection is exempted by name, as heldToGrants exempts it"],
   ['host/handshake.ts', 'if (!heldToGrants(connection, options.users !== undefined)) return true;', 'grant', 'whether initialize may turn multipleChatProviders on, through heldToGrants'],
   ['host/handshake.ts', 'if (options.users !== undefined && connection.root !== true && connection.principal !== undefined', 'identity', 'who holds a client id on resume'],
   ['host/handshake.ts', 'if (options.users !== undefined && connection.principal !== undefined && holder === undefined && ownId(clientId)) {', 'identity', 'who holds a client id on resume'],

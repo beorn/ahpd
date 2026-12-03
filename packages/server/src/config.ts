@@ -134,6 +134,14 @@ export interface Config {
   /** The directories whose sessions this host serves. */
   paths?: string[];
   /**
+   * How much of the disk each admitted connection reaches.
+   *
+   * `full` is the whole disk for every person. `controlled`, the default,
+   * bounds a person to the folders their records name and the daemon's
+   * `paths`; root, a plugin and a host with no users file keep the whole disk.
+   */
+  fileAccess?: 'full' | 'controlled';
+  /**
    * The folder every session worktree is made under, as `<root>/<repo>/<name>`.
    *
    * Absent, a tree sits at `<repo>.worktrees` beside its repository, which is

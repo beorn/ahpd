@@ -60,6 +60,14 @@ export interface Options {
   /** The directories whose sessions this host serves, the first being the default. */
   paths: string[];
   /**
+   * How much of the disk each admitted connection reaches.
+   *
+   * `full` is the whole disk for every person. `controlled`, the default,
+   * bounds a person to the folders their records name and the daemon's
+   * `paths`; root, a plugin and a host with no users file keep the whole disk.
+   */
+  fileAccess: 'full' | 'controlled';
+  /**
    * The folder this run was started in, when it serves that folder because no
    * flag and no file names one. Absent when a folder is named.
    */
@@ -693,6 +701,12 @@ export const serverFields = {
     items: { type: 'string', title: 'Folder' },
     description: 'A directory this host serves. Repeatable; the first is the default a client gets when it names none.',
     cli: { flag: '--path', value: 'DIR' },
+  },
+  fileAccess: {
+    type: 'string',
+    enum: ['full', 'controlled'],
+    title: 'File access',
+    description: 'How much of the disk each connection reaches: full is the whole disk for every person; controlled, the default, bounds a person to the folders their records name and the paths this host serves.',
   },
   noCwd: {
     type: 'boolean',
@@ -1697,6 +1711,7 @@ const noCwd = input['noCwd'] === true;
     ...(startFolder === undefined ? {} : { startFolder }),
     noCwd,
     ...(worktreesRoot === undefined ? {} : { worktreesRoot }),
+    fileAccess: given('fileAccess') ?? 'controlled',
     ...(token === undefined ? {} : { token }),
     ...(tokenFile === undefined ? {} : { tokenFile }),
     open: given('withoutConnectionToken') ?? false,

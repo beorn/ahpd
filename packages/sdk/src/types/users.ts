@@ -199,6 +199,16 @@ export interface Principal {
    */
   readonly askRules?: readonly string[];
   /**
+   * The folders this person reaches: the daemon's `paths` and the `folders` of
+   * their roles, teams, projects and own record, each resolved by realpath.
+   *
+   * Read on every question, as `askRules` reads the file, so a folder written
+   * on the file is in force at the next command. Absent for people on a
+   * legacy host with no folder declarations, hand-built principals, plugins
+   * and team keys.
+   */
+  readonly folders?: readonly string[] | undefined;
+  /**
    * The membership work that names no scope of its own is charged to.
    */
   readonly primary?: string | undefined;

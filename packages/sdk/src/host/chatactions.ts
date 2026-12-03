@@ -11,6 +11,7 @@ import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import { readAgentPermissionResponseMeta } from '../vscode/agentpermissionresponsemeta.js';
 import { filterChatConfigValues, validateChatConfigWrite } from './chatconfig.js';
 import { heldToGrants } from './gate.js';
+import { mustReach } from './reach.js';
 import { isNestedHub, pendingId } from '../queued-standing.js';
 import type { QueuedSource } from '../queued-standing.js';
 import type { ConfigSchema } from './chatconfig.js';
@@ -341,6 +342,7 @@ export const settledMessage = async (
     id: idOf(uri),
     store: ctx.kept,
     connection,
+    reach: mustReach(ctx.options, connection),
     ...(ctx.options.attachmentFetchLimitBytes === undefined ? {} : { limit: ctx.options.attachmentFetchLimitBytes }),
     onProblem: (line) => { ctx.log.warn(`${uri}: ${line}`); },
   });

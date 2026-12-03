@@ -1,6 +1,6 @@
 ---
 title: File access is a setting
-status: todo
+status: done
 depends: [task-01-a-record-names-its-folders.md]
 layer: "server"
 refs:
@@ -41,3 +41,5 @@ The daemon takes `fileAccess`, `full` or `controlled`, default `controlled`, and
 - `node tools/test-run.mjs packages/server/test/server-configure.test.ts` passes.
 
 ## Resume
+
+Built: the `fileAccess` option, `full` or `controlled`, default `controlled`, with `--file-access` and the config key. `ahpd configure` asks it on a host with a users file. The start says the mode and each person's folder count. `HostOptions.fileAccess` carries it to the host. A bad value stops the start naming the two. The release note is in `docs/updates/v0_17.md`.

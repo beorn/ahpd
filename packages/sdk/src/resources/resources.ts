@@ -8,6 +8,7 @@ import type { Entry, Metadata, Read, ReadRange, ResourceChange, ResourceStore, W
 
 /**
  * A host's filesystem, optionally restricted to a deployment's declared roots.
+ * The host also checks the connection's grants and folders before delegation.
  *
  * `node:fs/promises` and `node:path` are used here because all three
  * supported runtimes provide them.
@@ -273,12 +274,14 @@ function textual(bytes: Buffer): boolean {
  * hundred thousand times, so anything not recognisably textual comes back
  * base64 whatever was asked for - which the protocol allows for exactly this.
  */
-export async function read(uri: string, wanted?: string, filePath = unrestrictedPath): Promise<Read> {
-  const path = await filePath(uri, 'read');
-  const flags = filePath === unrestrictedPath ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW;
-  const bytes = await readFile(path, { flag: flags }).catch(() => {
-    throw new RpcError(NOT_FOUND, `No file at ${uri}`);
-  });
+export async function read(uri: string, wanted?: string, filePath = unrestrictedPath, noFollow = false): Promise<Read> {
+  const path = await filePath(uri, 'read', noFollow ? 'entry' : 'target');
+  const flags = noFollow || filePath !== unrestrictedPath ? constants.O_RDONLY | constants.O_NOFOLLOW : 'r';
+  const bytes = await readFile(path, { flag: flags })
+    .catch((error: NodeJS.ErrnoException) => {
+      if (noFollow && error.code === 'ELOOP') throw new RpcError(REFUSED, `${uri} is a symbolic link`);
+      throw new RpcError(NOT_FOUND, `No file at ${uri}`);
+    });
   if (wanted === 'base64' || !textual(bytes)) {
     return { data: bytes.toString('base64'), encoding: 'base64' };
   }
@@ -309,10 +312,11 @@ function wholeUtf8(bytes: Buffer): Buffer {
  * not UTF-8 does.
  * https://github.com/microsoft/agent-host-protocol/blob/v1.1.0/types/common/commands.ts#L866-L920
  */
-export async function readRange(uri: string, wanted: string | undefined, range: ReadRange, filePath = unrestrictedPath): Promise<Read> {
-  const path = await filePath(uri, 'readRange');
-  const flags = filePath === unrestrictedPath ? 'r' : constants.O_RDONLY | constants.O_NOFOLLOW;
-  const handle = await open(path, flags).catch(() => {
+export async function readRange(uri: string, wanted: string | undefined, range: ReadRange, filePath = unrestrictedPath, noFollow = false): Promise<Read> {
+  const path = await filePath(uri, 'readRange', noFollow ? 'entry' : 'target');
+  const flags = noFollow || filePath !== unrestrictedPath ? constants.O_RDONLY | constants.O_NOFOLLOW : 'r';
+  const handle = await open(path, flags).catch((error: NodeJS.ErrnoException) => {
+    if (noFollow && error.code === 'ELOOP') throw new RpcError(REFUSED, `${uri} is a symbolic link`);
     throw new RpcError(NOT_FOUND, `No file at ${uri}`);
   });
   try {
@@ -739,7 +743,8 @@ export function fileResources({ roots }: { roots?: readonly string[] | undefined
   return {
     list: (uri) => list(uri, filePath),
     read: (uri, wanted) => read(uri, wanted, filePath),
-    readRange: (uri, wanted, range) => readRange(uri, wanted, range, filePath),
+    readNoFollow: (uri, wanted) => read(uri, wanted, filePath, true),
+    readRange: (uri, wanted, range, noFollow) => readRange(uri, wanted, range, filePath, noFollow),
     resolve: (uri, followSymlinks) => resolve(uri, followSymlinks, filePath),
     complete: (typed, base, limit) => complete(typed, base, limit, filePath),
     write: (uri, content) => write(uri, content, filePath),

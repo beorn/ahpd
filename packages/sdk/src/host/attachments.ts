@@ -141,6 +141,12 @@ export interface SnapshotAsked {
   store: SessionStore;
   /** The connection the message arrived on, and the only reader of a file only it has. */
   connection?: Connection;
+  /**
+   * The host's answer for a path the message names, where it bounds the
+   * connection: a file outside the person's folders is refused rather than
+   * read or left as sent. A host that bounds nothing passes nothing.
+   */
+  reach?(path: string): Promise<void>;
   /** The largest file the client is asked for, in bytes: unset is 32 MiB, and 0 is any size. */
   limit?: number;
   /** Somewhere to say that one attachment was left as it was sent. */
@@ -156,7 +162,8 @@ export async function snapshot(asked: SnapshotAsked): Promise<Record<string, unk
   if (arrived.length === 0) return message;
   const told = asked.onProblem ?? ((): void => {});
   const limit = asked.limit ?? FETCH_LIMIT;
-  const settled = await Promise.all(arrived.map((one) => written(one, dir, connection, limit, told)));
+  const reach = asked.reach ?? (async (): Promise<void> => {});
+  const settled = await Promise.all(arrived.map((one) => written(one, dir, connection, limit, told, reach)));
   // The ones that could not be settled come back as themselves, so the
   // message that arrived unchanged is the message that goes on.
   if (settled.every((one, at) => one === arrived[at])) {
@@ -180,8 +187,19 @@ async function written(
   connection: Connection | undefined,
   limit: number,
   told: (line: string) => void,
+  reach: (path: string) => Promise<void>,
 ): Promise<unknown> {
   const one = (typeof value === 'object' && value !== null ? value : {}) as Bag;
+  /*
+   * A `file:` attachment the message names is the person's own file, and
+   * under `controlled` it has to be one they reach. Asked before the read and
+   * before anything is written, and outside the `try` below so the refusal is
+   * not the line about an attachment that could not be written: a file
+   * outside the folders is refused, not left as sent.
+   */
+  const named = typeof one.uri === 'string' ? one.uri : '';
+  if (one.type === 'resource' && one.displayKind !== 'directory' && one.displayKind !== 'skill' && named.startsWith('file://'))
+    await reach(localPath(named));
   try {
     if (one.type === 'embeddedResource') {
       const contentType = typeOf(one.contentType);

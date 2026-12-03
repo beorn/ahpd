@@ -1,6 +1,6 @@
 ---
 title: A file command stays in its folders
-status: todo
+status: done
 depends: [task-02-file-access-is-a-setting.md]
 layer: "sdk host"
 refs:
@@ -35,6 +35,7 @@ A parent of an allowed folder lists only the entries on the way down to it.
 8. Answer `resourceResolve` for such a parent and its way-down children.
 9. Refuse anything else with `-32009`, naming the path and saying it is outside the person's folders.
 10. Check a subscribe to a `file:` channel the same way.
+11. Answer `initialize`'s `defaultDirectory` with the first folder the person reaches, and with the daemon's first `paths` entry when they reach none or are exempt.
 
 ## Validation
 
@@ -43,7 +44,23 @@ A parent of an allowed folder lists only the entries on the way down to it.
 - `resourceList` of `/` answers only `srv`, and of `/srv` only `app`.
 - The host refuses a write through a link at the final entry.
 - Root, a plugin, `full` and a host with no users file read `/etc/hostname`.
+- `file-access.test.ts`: a member with a folder gets it as `defaultDirectory`; one with none, and root, get the daemon's `paths` entry.
 - The recorded dialog URIs replay with success against `/srv/app`.
 - `node tools/test-run.mjs packages/sdk/test/file-access.test.ts packages/sdk/test/resource-write.test.ts` passes.
 
 ## Resume
+
+Steps 1 to 3 were run on 2026-12-02. Softov opened the new-session folder dialog of a VS Code 1.148 window (`vscode-agents-window`) against this branch's host started with `--wire`. The window held the root token: the host's answer named it `root:soft-sandbox`. The host's `paths` was its working folder, and the dialog opened there, because `initialize` answers the first `paths` entry as `defaultDirectory` to every connection. The dialog sent, in order:
+
+1. `resourceResolve` of the host's first `paths` entry, twice.
+2. `resourceList` of that folder.
+3. `resourceResolve` of its parent folder.
+4. `resourceList` of `/`, after browsing up.
+
+Every request names the `ahp-root://` channel. The requests depend on `defaultDirectory` and the person's clicks, not on who connected, so a member's dialog sends the same ones. The dialog starts at a folder the person reaches and walks up to `/`. The way-down rule serves that path, so step 3 needs no question. The replay case in *Validation* sends these five requests for a person whose folder is the host's `paths` entry. The parent and `/` then answer only the way down.
+
+Steps 4 to 10 were built on 2026-12-02. `reach.ts` holds `bounded`, `reaches`, `wayDown` and the refusal, so one command and the next compare a path the same way: normalised, with case folded where the filesystem folds it, and with real paths, since each caller resolves with `allowed` or `writable` first. A principal with no `folders` array is unbounded - it was built by hand, is a plugin, or is a team key - and a `fileUsers` person always has one, possibly empty. `resource*` asks before it serves; `resourceList` of a parent filters its entries through `reaches || wayDown`; `resourceResolve` answers the parents a folder dialog walks up through. A `file:` read is opened with `O_NOFOLLOW` through the store's optional `readNoFollow`, and a ranged read through `readRange`'s `noFollow`. A subscribe to a `file:` watch asks in `admission.ts`, before the watcher is attached.
+
+Step 11 was added by Softov on 2026-12-02: "a member default folder can be their own first folder". `initialize` answers `defaultDirectory` with the first folder the person reaches under `controlled`, which is the daemon's first `paths` entry when they reach none; root, a plugin, `full` and a host with no users file keep the daemon's answer. `file-access.test.ts` covers a member with a folder, a member with none and root.
+
+`file-access.test.ts` passes, all 11 cases. `resource-write.test.ts` passes, 21 cases; `users-gate-commands.test.ts` 22, `users-gate-dispatch.test.ts` 21, `host-files.test.ts` 60 with 1 skipped. Typecheck and `pnpm boundary` pass.

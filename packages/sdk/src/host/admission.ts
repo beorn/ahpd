@@ -3,11 +3,13 @@ import { computerSource } from '../machines/computers.js';
 import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '../access/resourcerules.js';
 import { actorFields, actorOf } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
+import { allowed } from '../resources/resources.js';
 import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
 import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, ownsSession, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import { idOf } from '../sessions/catalog.js';
 import { parseMcpServerLogsChannel } from './mcplogs.js';
+import { bounded, outsideFolders, reaches } from './reach.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
@@ -561,16 +563,30 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     const excused = ownRecord(method, params, who)
       ? new Set<Grant>(['user:get'])
       : excusedBy(method, params, who);
-    if (excused instanceof Promise) {
-      return excused.then((held) => {
-        denied(method, params, who, needed, new Set([...held, ...own]));
-        ruleRefused(method, params, who, needed);
-        ownerOfSession(method, params, who, needed);
+    /*
+     * A watch of a `file:` channel stays inside the folders it watches.
+     *
+     * The channel's root is read from its own name, before the watch is
+     * attached, so a person cannot subscribe to a watch on a folder they could
+     * not ask for. Asked as the `createResourceWatch` that made it was.
+     */
+    const fileWatch = (): void | Promise<void> => {
+      if (method !== 'subscribe' || !bounded(ctx.options, connection)) return;
+      const root = watchedRoot(String(params.channel ?? ''));
+      if (root === undefined) return;
+      const scheme = schemeOf(root);
+      if (scheme !== '' && scheme !== 'file') return;
+      return allowed(root).then((path) => {
+        if (!reaches(who, path)) throw outsideFolders(path, who);
       });
-    }
-    denied(method, params, who, needed, new Set([...excused, ...own]));
-    ruleRefused(method, params, who, needed);
-    ownerOfSession(method, params, who, needed);
+    };
+    const check = (held: ReadonlySet<Grant>): void | Promise<void> => {
+      denied(method, params, who, needed, new Set([...held, ...own]));
+      ruleRefused(method, params, who, needed);
+      ownerOfSession(method, params, who, needed);
+      return fileWatch();
+    };
+    return excused instanceof Promise ? excused.then(check) : check(excused);
   };
 
   return { admit };

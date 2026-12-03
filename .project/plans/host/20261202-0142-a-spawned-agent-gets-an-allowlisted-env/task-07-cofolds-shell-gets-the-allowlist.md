@@ -1,13 +1,13 @@
 ---
 title: cofold's shell gets the allowlist
-status: todo
+status: done
 depends: [task-02-a-pass-list-is-read-and-checked.md]
 layer: "agent-cofold"
 refs:
   - file:///github/cofold/.project/briefs/the-shell-takes-an-environment.md - the `@cofold/tools` change this task waits on, a brief in cofold
   - "[code://packages/agent-cofold/src/capabilities.ts#L68-L90](../../../../packages/agent-cofold/src/capabilities.ts#L68-L90) - `withShellEnv` puts the record's variables in front of each command"
   - "[code://packages/agent-cofold/src/turnagent.ts#L392-L399](../../../../packages/agent-cofold/src/turnagent.ts#L392-L399) - the turn's capabilities, given `start.env`"
-  - npm://@cofold/tools@0.4.2 - `dist/shell.js` L62-L70, `execShell` spawns with the daemon's whole environment and takes no `env`
+  - npm://@cofold/tools@0.5.0 - `dist/shell.d.ts`, `shell({ env })` and `execShell({ env })` take the whole environment a command runs with; absent, it inherits `process.env`
 ---
 
 ## Objective
@@ -38,3 +38,4 @@ Every command of cofold's own shell runs with the base, and the record's `env` o
 
 ## Resume
 
+- Done with `@cofold/tools@0.5.0`: `capabilitiesOf` gives the shell capability `env` (`{ ...start.childEnv, ...start.env }`), `withShellEnv` and `assignmentsFor` are gone, and `agent-cofold-shell.test.ts` has the base and record cases. `shellFamilyOf` stays for the question's language.

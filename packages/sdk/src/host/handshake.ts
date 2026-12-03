@@ -13,6 +13,7 @@ import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
 import { acceptFlowControl, createWindow, deliver, hold, release } from './windowed.js';
 import type { FlowControl, Window } from './windowed.js';
 import { BANG } from './common.js';
+import { bounded } from './reach.js';
 import type { Bag } from '../types/common.js';
 import type { Defer } from '../types/rpc.js';
 import type { ConnectionContext, HostContext } from './context.js';
@@ -526,12 +527,22 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
       log(`${connection.clientId} connected, speaking ${agreed}`);
       // A hub that answers the check reached this node again: work it held is asked about once more.
       if (standingCheck) queueMicrotask(() => { ctx.standingHubInitialized(connection); });
+      /*
+       * Where a window's folder dialog opens.
+       *
+       * Under `controlled`, a person starts at the first folder they reach -
+       * the daemon's first `path` when they name none - so a member is not
+       * shown a folder the rest of their commands would refuse. Root, a
+       * plugin, `full` and a host with no users file start where every
+       * connection started before `fileAccess`.
+       */
+      const start = bounded(options, connection) ? connection.principal?.folders?.[0] ?? dir : dir;
       return {
         protocolVersion: agreed,
         serverSeq: ctx.serverSeq,
         serverInfo: { name: 'ahpd', version: options.diagnostics?.version ?? '0.0.1' },
         snapshots,
-        defaultDirectory: uriOf(dir),
+        defaultDirectory: uriOf(start),
         /*
          * Outbound TCP channels, which every direct connection to this host
          * may open. Presence is what permits `createTcpConnection` (AHP

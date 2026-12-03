@@ -12,6 +12,7 @@ import { configOf } from '../sessions/remotesession.js';
 import { agentRefusal, CLOSING, noProvider } from './common.js';
 import { defaultAgentFor } from './defaultagent.js';
 import { heldToGrants, refusalReason } from './gate.js';
+import { mustReach } from './reach.js';
 import {
   newChatScratchFolder, readCreateChatWorkspaceMeta, removeScratchFolder, requireNonScratchChatFolder,
   requireWorkspaceAuthority,
@@ -1597,6 +1598,15 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           const wanted = (Array.isArray(params.workingDirectories) ? params.workingDirectories : [])
             .filter((entry): entry is string => typeof entry === 'string')
             .map((entry) => localPath(entry));
+          /*
+           * A session works where the person reaches. Every folder the client
+           * named is checked before the session is made, and one outside the
+           * folders refuses the request rather than being dropped: a session
+           * quietly working somewhere else would answer for a folder it was
+           * never given.
+           */
+          const reach = mustReach(options, connection);
+          for (const folder of wanted) await reach(folder);
           const asked = placed?.workingDirectory !== undefined ? localPath(placed.workingDirectory) : wanted[0];
           // None named, the daemon's `workspacelessFolder` says where it works.
           const where = asked ?? await scratchFolder(uri);

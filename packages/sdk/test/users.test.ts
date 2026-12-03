@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -907,6 +907,81 @@ it('joins the ask rules of a person\'s roles, teams, projects and own record', a
   const users = open();
   const held = await users.verify(await users.mint('luiz'));
   expect(held?.askRules).toEqual(['folder:/srv/role', 'folder:/srv/own', 'folder:/srv/team', 'folder:/srv/proj']);
+});
+
+it('answers a person\'s folders as their records\' folders, their own first, then the paths, resolved and without a repeat', async () => {
+  mkdirSync(join(root, 'serve'));
+  mkdirSync(join(root, 'role'));
+  mkdirSync(join(root, 'team'));
+  mkdirSync(join(root, 'proj'));
+  mkdirSync(join(root, 'own'));
+  writeFileSync(path, JSON.stringify({
+    roles: [{ id: 'worker', grants: ['file:read'], folders: [join(root, 'role')] }],
+    teams: [{ id: 'backend', folders: [join(root, 'team')] }],
+    projects: [{ id: 'ahpd', folders: [join(root, 'proj')] }],
+    users: [{
+      id: 'luiz', roles: ['worker'], token: '',
+      memberships: ['backend:ahpd'], folders: [join(root, 'own'), join(root, 'serve')], ask: [`folder:${join(root, 'own')}`],
+    }],
+  }));
+  // `serve` is both a path and a folder of the record, so it is answered once,
+  // where the record names it. The record's own folders come first, so a
+  // window's dialog and a new terminal start in the person's own folder.
+  const users = fileUsers({ path, paths: [join(root, 'serve')] });
+  const held = await users.verify(await users.mint('luiz'));
+  expect(held?.folders).toEqual([
+    join(root, 'own'), join(root, 'serve'), join(root, 'role'), join(root, 'team'), join(root, 'proj'),
+  ]);
+  expect(held?.askRules).toEqual([`folder:${join(root, 'own')}`]);
+  // A path no record names comes after every record's folders.
+  const served = fileUsers({ path, paths: [join(root, 'host')] });
+  mkdirSync(join(root, 'host'));
+  expect((await served.verify(await served.mint('luiz')))?.folders?.at(0)).toBe(join(root, 'own'));
+  expect((await served.verify(await served.mint('luiz')))?.folders?.at(-1)).toBe(join(root, 'host'));
+});
+
+it('bounds a person to no folders when the users file declares folders for somebody else', async () => {
+  writeFileSync(path, JSON.stringify({
+    users: [
+      { id: 'ana', roles: ['member'], token: '' },
+      { id: 'luiz', roles: ['member'], token: '', folders: [root] },
+    ],
+  }));
+  const users = fileUsers({ path });
+  expect((await users.verify(await users.mint('ana')))?.folders).toEqual([]);
+  expect((await users.verify(await users.mint('luiz')))?.folders).toEqual([root]);
+});
+
+it.skipIf(!posix)('resolves a folder behind a link to its target', async () => {
+  mkdirSync(join(root, 'real'));
+  symlinkSync(join(root, 'real'), join(root, 'link'), 'dir');
+  writeFileSync(path, JSON.stringify({
+    users: [{ id: 'luiz', roles: [], token: '', folders: [join(root, 'link')] }],
+  }));
+  const held = await open().verify(await open().mint('luiz'));
+  expect(held?.folders).toEqual([join(root, 'real')]);
+});
+
+it('keeps a folder that does not resolve as written, and says so once with its record', async () => {
+  const said: string[] = [];
+  writeFileSync(path, JSON.stringify({
+    users: [{ id: 'luiz', roles: [], token: '', folders: [join(root, 'missing')] }],
+  }));
+  const users = open((one) => said.push(one));
+  const held = await users.verify(await users.mint('luiz'));
+  expect(held?.folders).toEqual([join(root, 'missing')]);
+  expect(held?.folders).toEqual([join(root, 'missing')]);
+  // Said once per record, however often the file is read.
+  expect(said.filter((one) => one.includes('does not resolve'))).toHaveLength(1);
+  expect(said[0]).toContain(`user luiz names folder ${join(root, 'missing')}`);
+});
+
+it('gives a team key no folders', async () => {
+  const users = open();
+  await users.addTeam('backend');
+  const team = await users.mintToken!(undefined, { team: 'backend', grants: ['gateway:call'] });
+  const held = await users.verifyTeamKey!(team.secret);
+  expect(held?.folders).toBeUndefined();
 });
 
 /*

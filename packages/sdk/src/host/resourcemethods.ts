@@ -1,12 +1,14 @@
+import { join } from 'node:path';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
-import { FileRootError, notServed } from '../resources/resources.js';
+import { allowed, FileRootError, notServed, uriOf, writable } from '../resources/resources.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { need, served } from './common.js';
 import { buildResourceWatchChannelUri, schemeOf } from './channels.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
 import { TOOL_RESULT_RESOURCE_SCHEME } from '../resources/toolresults.js';
-import type { WriteMode } from '../types/resources.js';
+import { bounded, outsideFolders, reaches, wayDown } from './reach.js';
+import type { Entry, WriteMode } from '../types/resources.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
 /**
@@ -75,14 +77,84 @@ const CONFLICT = -32011;
     return provider;
   };
 
+  /**
+   * Whether this connection's file paths are held to a person's folders.
+   *
+   * Read on every command, as the directory is: a change to the users file is
+   * in force at the next one.
+   */
+  const limited = (): boolean => bounded(options, connection);
+
+  /** Whether a URI is one this host's file store answers. */
+  const fileUri = (uri: string): boolean => {
+    const scheme = schemeOf(uri);
+    return scheme === '' || scheme === 'file';
+  };
+
+  /**
+   * A file path this connection may touch, or the refusal.
+   *
+   * A write resolves the parent and leaves the final entry as it was asked
+   * for, so a link at the end is checked as itself and refused when opened.
+   * Everything else resolves the whole path, links and `..` included, before
+   * the comparison.
+   */
+  const reachable = async (uri: string, mode: 'read' | 'write'): Promise<string> => {
+    const path = mode === 'write' ? await writable(uri) : await allowed(uri);
+    if (!reaches(connection.principal, path)) throw outsideFolders(path, connection.principal);
+    return path;
+  };
+
+  /**
+   * Whether a folder may be listed, and whether only the way down to a folder
+   * of the person's may show.
+   *
+   * A parent of an allowed folder is the one place a person sees a name that
+   * is not theirs: the folder dialog walks up from where it opened, so the
+   * parents answer with the one child each that leads back down.
+   */
+  const listing = async (uri: string): Promise<'all' | 'way-down'> => {
+    const path = await allowed(uri);
+    if (reaches(connection.principal, path)) return 'all';
+    if (wayDown(connection.principal, path)) return 'way-down';
+    throw outsideFolders(path, connection.principal);
+  };
+
+  /**
+   * Whether an entry of a way-down folder is one the person may see.
+   *
+   * Read by the entry's own path under the resolved folder, not by where a
+   * link of that name points: the person's folders are resolved paths, and the
+   * folder dialog walks those names. A link that leads to a folder on the way,
+   * such as Windows' `Documents and Settings` junction to `Users`, is a second
+   * name for it, and shows nothing more of the disk by being left out.
+   */
+  const onTheWay = (folder: string, name: string): boolean => {
+    const path = join(folder, name);
+    return reaches(connection.principal, path) || wayDown(connection.principal, path);
+  };
+
   return { storeFor, methods: {
     resourceList: async (params) => {
       const uri = String(params.uri ?? '');
+      const held = limited() && fileUri(uri) ? await listing(uri) : 'all';
       const store = storeFor(uri);
-      return { entries: await served(need(store, 'resourceList').list, 'list', uri)(uri, connection.principal) };
+      const entries: Entry[] = await served(need(store, 'resourceList').list, 'list', uri)(uri, connection.principal);
+      if (held === 'all') return { entries };
+      // The folder is resolved already, so the entries are joined to what the
+      // store listed rather than to the text the client sent.
+      const folder = await allowed(uri);
+      const shown: Entry[] = [];
+      for (const entry of entries) {
+        if (onTheWay(folder, entry.name)) shown.push(entry);
+      }
+      return { entries: shown };
     },
     resourceRead: async (params) => {
       const uri = String(params.uri ?? '');
+      const file = fileUri(uri);
+      const held = limited() && file;
+      const checked = held ? uriOf(await reachable(uri, 'read')) : uri;
       // The `before` side of an edit is not a file on disk - it is what a
       // file used to be - so the changeset source is asked before the
       // scheme is: it answers only for the URIs it minted, and a scheme a
@@ -109,7 +181,14 @@ const CONFLICT = -32011;
           ...(params.length !== undefined ? { length: params.length as number } : {}),
         };
         const encoding = typeof params.encoding === 'string' ? params.encoding : undefined;
-        return await served(store.readRange.bind(store), 'read', uri)(uri, encoding, range);
+        // A bounded read opens the final entry as itself: what the path named
+        // was checked, and a link put in its place must not be followed.
+        return await served(store.readRange.bind(store), 'read', uri)(checked, encoding, range, held);
+      }
+      if (file) {
+        const fileStore = need(options.resources, 'resourceRead');
+        const read = held && fileStore.readNoFollow !== undefined ? fileStore.readNoFollow : fileStore.read;
+        return await served(read, 'read', uri)(checked, typeof params.encoding === 'string' ? params.encoding : undefined);
       }
       return await served(need(store, 'resourceRead').read, 'read', uri)(
         uri,
@@ -133,6 +212,8 @@ const CONFLICT = -32011;
      */
     createResourceWatch: async (params) => {
       const uri = String(params.uri ?? '');
+      // A watch is a read, and the folder it names is bounded as one.
+      if (limited() && fileUri(uri)) await reachable(uri, 'read');
       const store = need(storeFor(uri), 'createResourceWatch');
       need(store.watch, 'createResourceWatch');
       const items = (value: unknown): string[] => {
@@ -172,6 +253,9 @@ const CONFLICT = -32011;
      */
     resourceWrite: async (params) => {
       const uri = String(params.uri ?? '');
+      // The final entry is checked as itself, without following it: the store
+      // is what refuses to open a link there.
+      if (limited() && fileUri(uri)) await reachable(uri, 'write');
       const encoding = params.encoding === 'base64' ? 'base64' as const : 'utf-8' as const;
       /*
        * Whose the write is, handed on to the store, and who is asking.
@@ -220,6 +304,7 @@ const CONFLICT = -32011;
     },
     resourceDelete: async (params) => {
       const uri = String(params.uri ?? '');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write');
       /*
        * Whose the delete is, and who is asking, the pair a write carries.
        *
@@ -238,6 +323,7 @@ const CONFLICT = -32011;
     },
     resourceMkdir: async (params) => {
       const uri = String(params.uri ?? '');
+      if (limited() && fileUri(uri)) await reachable(uri, 'write');
       await served(need(storeFor(uri), 'resourceMkdir').mkdir, 'mkdir', uri)(uri);
       wroteThrough(uri);
       return {};
@@ -253,6 +339,10 @@ const CONFLICT = -32011;
     resourceMove: async (params) => {
       const source = String(params.source ?? '');
       const destination = String(params.destination ?? '');
+      if (limited()) {
+        if (fileUri(source)) await reachable(source, 'read');
+        if (fileUri(destination)) await reachable(destination, 'write');
+      }
       const held = storeFor(source);
       await served(need(held, 'resourceMove').move, 'move', source)(
         source, destination, params.failIfExists === true,
@@ -265,6 +355,10 @@ const CONFLICT = -32011;
     resourceCopy: async (params) => {
       const source = String(params.source ?? '');
       const destination = String(params.destination ?? '');
+      if (limited()) {
+        if (fileUri(source)) await reachable(source, 'read');
+        if (fileUri(destination)) await reachable(destination, 'write');
+      }
       const held = storeFor(source);
       await served(need(held, 'resourceCopy').copy, 'copy', source)(
         source, destination, params.failIfExists === true,
@@ -544,6 +638,13 @@ const CONFLICT = -32011;
     },
     resourceResolve: async (params) => {
       const uri = String(params.uri ?? '');
+      if (limited() && fileUri(uri)) {
+        // A resolve answers for the parents a folder dialog walks up through,
+        // and for nothing else outside the folders.
+        const path = await allowed(uri);
+        if (!reaches(connection.principal, path) && !wayDown(connection.principal, path))
+          throw outsideFolders(path, connection.principal);
+      }
       return await served(need(storeFor(uri), 'resourceResolve').resolve, 'resolve', uri)(
         uri,
         params.followSymlinks !== false,

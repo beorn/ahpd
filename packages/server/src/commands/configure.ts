@@ -615,6 +615,22 @@ export async function configure(options: ConfigureOptions): Promise<Configured> 
   }
 
   /*
+   * The file access, on a host with people.
+   *
+   * `controlled`, the default, bounds a person to the folders their records
+   * name and the daemon's paths; `full` is the whole disk for every person.
+   * Written only where the answer changes the key, so a No on a file that
+   * never named it leaves it without one and the default moves with a release.
+   */
+  if (typeof held.users === 'string') {
+    const wasFull = held.fileAccess === 'full';
+    const full = await confirm('Full file access: every person reaches the whole disk?', wasFull, options.term);
+    if (full !== wasFull || Object.hasOwn(held, 'fileAccess')) {
+      held.fileAccess = full ? 'full' : 'controlled';
+    }
+  }
+
+  /*
    * The policy checks, on a host with people.
    *
    * A host with no users file is never checked, so it is not asked. Enter

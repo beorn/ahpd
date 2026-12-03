@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, watch as watchPath } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { readFileSync, realpathSync, watch as watchPath } from 'node:fs';
+import { basename, dirname, isAbsolute } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { same } from '../listen.js';
 import { issuerFrom, jwtIssuer, sameIssuer } from './issuers.js';
@@ -463,6 +463,15 @@ export const signInRecord = (
 /** What `fileUsers` is given. */
 export interface FileUserOptions {
   /**
+   * The folders this host serves, which every person reaches in addition to
+   * the folders their records name.
+   *
+   * The daemon's `paths`, with the start folder when none is named. Resolved
+   * and reported by the principal's `folders` question, as a record's own
+   * folders are. Absent, a person reaches only what their records name.
+   */
+  paths?: readonly string[];
+  /**
    * The file.
    *
    * Absent and empty both read as nobody, which is a host with no people in it
@@ -663,6 +672,28 @@ export function fileUsers(options: FileUserOptions): FileUsers {
       else once(`${options.path}: ${who} has ask rule ${one}, which is not folder:<absolute path> or file:<absolute path>`);
     }
     return held.length === 0 ? undefined : held;
+  };
+
+  /**
+   * The `folders` of one record, resolved by realpath.
+   *
+   * A folder that resolves is the target, so a link behind it is what the host
+   * compares against. A folder that does not is kept as written and said once,
+   * with the record that names it, rather than dropped from what the person
+   * reaches.
+   */
+  const resolvedFolders = (who: string, folders: readonly string[]): string[] => {
+    const held: string[] = [];
+    for (const folder of folders) {
+      try {
+        held.push(realpathSync(folder));
+      }
+      catch {
+        once(`${options.path}: ${who} names folder ${folder}, which does not resolve`);
+        held.push(folder);
+      }
+    }
+    return held;
   };
 
   /**
@@ -1447,6 +1478,50 @@ export function fileUsers(options: FileUserOptions): FileUsers {
         const { file } = read();
         const one = (file.users ?? []).find((now) => now.id === record.id);
         return one === undefined ? [] : askRulesOf(one, file);
+      },
+      /*
+       * The folders this person reaches: the folders of their own record,
+       * roles, teams and projects, then the daemon's paths, resolved by
+       * realpath and without a repeat.
+       *
+       * The person's own record comes first, so the first folder is theirs:
+       * a window's folder dialog and a new terminal start there.
+       *
+       * Read on every question, as `askRules` reads the file, so a folder
+       * written on the file is in force at the next command. A team and a
+       * project are resolved through the memberships, as the ask rules read
+       * them.
+       */
+      get folders(): readonly string[] | undefined {
+        const { file } = read();
+        const one = (file.users ?? []).find((now) => now.id === record.id);
+        if (one === undefined) return [];
+        const { teams, projects } = spellingOf(file);
+        const { memberships } = settledOf(one, teams, projects);
+        let held: string[] | undefined;
+        const add = (source: string, folders: readonly string[] | undefined): void => {
+          if (folders !== undefined) (held ??= []).push(...resolvedFolders(source, folders));
+        };
+        add(`user ${one.id}`, one.folders);
+        for (const role of one.roles) {
+          const defined = fileRole(file.roles, role);
+          add(`role ${role}`, defined?.folders);
+        }
+        for (const written of memberships) {
+          const parsed = membership(written);
+          if (parsed === undefined) continue;
+          const team = (file.teams ?? []).find((each) => each.id === parsed.team);
+          if (team !== undefined) add(`team ${team.id}`, team.folders);
+          if (parsed.project !== undefined && parsed.project !== '*') {
+            const project = (file.projects ?? []).find((each) => each.id === parsed.project);
+            if (project !== undefined) add(`project ${project.id}`, project.folders);
+          }
+        }
+        add('the host', options.paths);
+        if (held !== undefined) return [...new Set(held)];
+        const declared = [file.users, file.roles, file.teams, file.projects]
+          .some((rows) => rows?.some((row) => row.folders !== undefined) === true);
+        return declared ? [] : undefined;
       },
       /*
        * The team and project the key signed in with is charged to.

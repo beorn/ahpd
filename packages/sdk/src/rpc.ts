@@ -246,9 +246,15 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
          * what is in the queue either, so writing one more would be holding
          * more for somebody who has stopped. What it missed is what a
          * reconnect is answered with.
+         *
+         * Closed before the line is said: the line is a host log line, which
+         * goes to every client watching the host's log, this one too. Said
+         * first, it came back here still open and still behind, said itself
+         * again, and the daemon died of the stack.
          */
-        bound?.log?.(`held ${queued} bytes for a client that is not reading, past the ${bound.limit()} it is allowed, and was closed`, 'warn');
+        const limit = bound.limit();
         peer.close();
+        bound.log?.(`held ${queued} bytes for a client that is not reading, past the ${limit} it is allowed, and was closed`, 'warn');
         return;
       }
       const text = JSON.stringify(message);

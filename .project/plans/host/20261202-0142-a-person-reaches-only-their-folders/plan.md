@@ -1,7 +1,7 @@
 ---
 title: A person reaches only their folders
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -80,6 +80,7 @@ resource* / createSession / createTerminal / attachments / measureWorktreeDiskUs
 | The check sits in the host, not the store, since the store takes no principal | [code://packages/sdk/src/types/resources.ts#L143-L155](../../../../packages/sdk/src/types/resources.ts#L143-L155) | 03 |
 | A write, a delete and a move also check the final entry, and a read opens with `O_NOFOLLOW` | (defaulted: as `git://bace757a9`) | 03 |
 | A refusal is `-32009` and names the folder rule it missed | (defaulted: as the other `file:` refusals) | 03 |
+| A member's folder dialog opens in the first folder their own records name, their user record before their roles, teams and projects, and at the daemon's first `paths` entry when they name none; root, a plugin, `full` and a host with no users file open at the daemon's | Softov, 2026-12-02: "a member default folder can be their own first folder" | 03 |
 | Completions follow the session folders, since they read only under them | [code://packages/sdk/src/host/filecompletions.ts#L1-L17](../../../../packages/sdk/src/host/filecompletions.ts#L1-L17) | 04 |
 
 ## Proposed architecture
@@ -94,11 +95,11 @@ resource* / createSession / createTerminal / attachments / measureWorktreeDiskUs
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-record-names-its-folders](task-01-a-record-names-its-folders.md) | todo | - |
-| [02 - file-access-is-a-setting](task-02-file-access-is-a-setting.md) | todo | 01 |
-| [03 - a-file-command-stays-in-its-folders](task-03-a-file-command-stays-in-its-folders.md) | todo | 02 |
-| [04 - a-named-path-stays-in-its-folders](task-04-a-named-path-stays-in-its-folders.md) | todo | 03 |
-| [05 - the-docs-name-file-access](task-05-the-docs-name-file-access.md) | todo | 04 |
+| [01 - a-record-names-its-folders](task-01-a-record-names-its-folders.md) | done | - |
+| [02 - file-access-is-a-setting](task-02-file-access-is-a-setting.md) | done | 01 |
+| [03 - a-file-command-stays-in-its-folders](task-03-a-file-command-stays-in-its-folders.md) | done | 02 |
+| [04 - a-named-path-stays-in-its-folders](task-04-a-named-path-stays-in-its-folders.md) | done | 03 |
+| [05 - the-docs-name-file-access](task-05-the-docs-name-file-access.md) | done | 04 |
 
 ## Risks and tradeoffs
 
@@ -108,10 +109,10 @@ resource* / createSession / createTerminal / attachments / measureWorktreeDiskUs
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-record-names-its-folders.md](task-01-a-record-names-its-folders.md).
+- **Done so far:** task 01, a record names its folders; task 02, file access is a setting; task 03, a file command stays in its folders, and a member's folder dialog opens in their first folder; task 04, a named path stays in its folders; task 05, the docs name file access.
+- **Next action:** none. The plan is built and stays `active` until Softov reviews it; the final verification checklist below is his to run against a real host.
 - **Open questions:** none.
-- **Watch out for:** task 03 starts with a run of a VS Code window against the host, to record what its folder dialog lists.
+- **Watch out for:** the checklist below is unchecked on purpose - it names a real deployment (`/srv/app`, `/etc/hostname`, a VS Code folder dialog), and the tasks' tests cover the same cases on a fixture instead.
 
 ## Final verification checklist
 

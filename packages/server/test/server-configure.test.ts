@@ -697,6 +697,24 @@ describe('people and policies', () => {
     expect(said).toContain('To connect as alice: ahpd user token alice --url');
   });
 
+  it('asks about file access on a host with a users file, and writes full when answered Yes', async () => {
+    put({ users: join(configDir, 'users.json') });
+    const { said } = await asked({ 'Full file access': 'y' });
+    expect(said).toContain('Full file access: every person reaches the whole disk?');
+    expect(read().fileAccess).toBe('full');
+  });
+
+  it('keeps the default controlled unwritten on a host that never set the key', async () => {
+    put({ users: join(configDir, 'users.json') });
+    await asked({ 'Full file access': 'n' });
+    expect(read().fileAccess).toBeUndefined();
+  });
+
+  it('does not ask about file access on a host with no users file', async () => {
+    const { said } = await asked();
+    expect(said).not.toContain('Full file access');
+  });
+
   it('gives every role a comma-separated answer names', async () => {
     await asked({ 'Add a person now?': 'y', 'Their id': 'bob', 'Roles (': 'member, guest' });
     expect(usersOf(join(configDir, 'users.json'))[0]?.roles).toEqual(['member', 'guest']);
@@ -817,5 +835,22 @@ describe('the listeners and the ACP agents to install', () => {
     await asked({ 'Which ACP agents not found': ' ', 'Run these install commands now?': 'n' });
     expect(shell()).toEqual([]);
     expect(recordOf(agent.id)).toBeUndefined();
+  });
+});
+
+describe('the fileAccess option', () => {
+  it('reaches the options from the flag and the file, with controlled as the default', () => {
+    put({ fileAccess: 'full' });
+    expect(optionsFrom({ configFile }).fileAccess).toBe('full');
+    // A flag beats the file.
+    expect(optionsFrom({ configFile, fileAccess: 'controlled' }).fileAccess).toBe('controlled');
+    // `controlled` is the default when neither names one.
+    put({});
+    expect(optionsFrom({ configFile }).fileAccess).toBe('controlled');
+  });
+
+  it('refuses a value that is neither full nor controlled, naming the two', () => {
+    put({ fileAccess: 'bogus' });
+    expect(() => optionsFrom({ configFile })).toThrow(`${configFile}: fileAccess must be one of full, controlled`);
   });
 });

@@ -1,6 +1,6 @@
 ---
 title: A record names its folders
-status: todo
+status: done
 depends: []
 layer: "sdk access"
 refs:
@@ -36,3 +36,5 @@ A `Principal` answers `folders`: the daemon's `paths` and the `folders` of its r
 - `node tools/test-run.mjs packages/sdk/test/users.test.ts` passes.
 
 ## Resume
+
+Built: `Principal.folders` answers `paths` and the `folders` of the roles, teams, projects and own record. Each is resolved by realpath, deduplicated, and a missing one is kept and logged once. `fileUsers` takes `paths`, and the daemon hands `options.paths`. A team-key and a plugin principal carry none.

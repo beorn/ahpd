@@ -99,6 +99,27 @@ The listing follows the same owner. `listSessions`, the root channel's session r
 
 The grant's place in the table of operations, and the refusal a caller reads, are [sdk/USERS.md](../sdk/USERS.md#whose-session-it-is).
 
+## What a person reaches
+
+`folders` on a role, a team, a project or a person's own record names a folder that person reaches, and the daemon's `paths` is reached by everyone. The union is the person's folders, each resolved by realpath and counted once; a folder a record names that does not resolve is kept as written and said once in the log.
+
+```json
+{
+  "roles": [
+    { "id": "editor", "grants": ["file:read", "file:put"], "folders": ["/srv/app"] }
+  ],
+  "users": [
+    { "id": "ana", "roles": ["editor"], "folders": ["/srv/ana"] }
+  ]
+}
+```
+
+Under `fileAccess: controlled`, the default on a host with a users file, a person reaches nothing but those folders: the `file:` resource commands, the working folders of a session they start, a terminal's `cwd`, a file attached to a message, and a worktree whose disk usage is asked for are all held to them. A path is resolved through links and `..` before it is compared, so a link out is refused and one that lands back inside is served. A parent of an allowed folder lists only the entries on the way down to it, so a window's folder dialog can walk up to the root. A refusal is `-32009` and names the path. [RESOURCES.md](../sdk/RESOURCES.md#what-file-serves) has the commands and the way-down listing.
+
+Root, a plugin's own connection and a host with no users file reach the whole disk. `fileAccess: full` turns the question off for every admitted connection, which is what a host without users always did. The mode is set at start with `--file-access` or the `fileAccess` key, and the start line says which one is in force.
+
+A shell or an agent runs as the daemon's user and reads what that user can. The folders bound the paths a person names to the host, not what a process they started opens.
+
 ## Ask rules on a folder or a file
 
 A `folder:` or a `file:` entry on a role, a team, a project or a person's own

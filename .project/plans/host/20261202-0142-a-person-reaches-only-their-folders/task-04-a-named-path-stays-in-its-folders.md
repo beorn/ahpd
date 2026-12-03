@@ -1,6 +1,6 @@
 ---
 title: A named path stays in its folders
-status: todo
+status: done
 depends: [task-03-a-file-command-stays-in-its-folders.md]
 layer: "sdk host"
 refs:
@@ -39,3 +39,12 @@ Under `controlled`, a session's folders, a terminal's cwd, an attached file and 
 - `node tools/test-run.mjs packages/sdk/test/file-access.test.ts` passes.
 
 ## Resume
+
+Steps 1 to 6 were built on 2026-12-02, on task 03's `mustReach` in `reach.ts`: the path is resolved through links and refused with the same `-32009` sentence.
+
+- `createSession` checks every folder the client named in `workingDirectories`, before the session is made. A folder outside the person's folders refuses the request rather than being dropped.
+- `createTerminal` checks a named `cwd` before opening it. A shell with no `cwd`, or one that is not a folder here, opens in the person's first folder when the daemon's home is outside their folders; a person with no folders is refused with the home path. `/` is still read as no folder and is not asked about.
+- `attachments.ts` asks for a `file:` attachment before anything is read, and the refusal is thrown outside the per-attachment `try`, so a message carrying a file the person does not reach is refused rather than applied with the file left as sent. `settledMessage` passes the guard in.
+- `measureWorktreeDiskUsage` asks once its scan is registered, so a cancel that arrives while the path resolves still stops the scan.
+
+`file-access.test.ts` has three more cases and passes, 10 in all: a session in the root of the drive refused and one in the person's folder made; a terminal outside refused and one with no `cwd` opened in the person's first folder with HOME outside; an attached file outside refused. `host-terminals.test.ts` passes, 52 with 1 skipped; `host-attachments.test.ts` 14; `host-chat-attachment.test.ts` 9; `worktree-disk-usage.test.ts` 7; `session-sleep.test.ts` 41. Typecheck and `pnpm boundary` pass.

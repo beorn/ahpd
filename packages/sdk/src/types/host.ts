@@ -618,6 +618,14 @@ export interface HostOptions {
    */
   users?: Users;
   /**
+   * How much of the disk an admitted connection reaches.
+   *
+   * `full` is the whole disk for every connection. `controlled`, the default,
+   * bounds a person to the folders their records name; root, a plugin and a
+   * host with no `users` keep the whole disk.
+   */
+  fileAccess?: 'full' | 'controlled';
+  /**
    * The automations this host offers.
    *
    * Left out, no `ahp-automations://` channel is advertised and all three
