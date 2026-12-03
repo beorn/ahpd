@@ -1,6 +1,6 @@
 ---
 title: doctor and status name a skipped plugin
-status: todo
+status: done
 depends: [task-02-a-skipped-plugin-is-kept-on-disk.md]
 layer: "server"
 refs:
@@ -41,3 +41,13 @@ refs:
 
 ## Resume
 
+Built 2026-12-02.
+
+- `packages/server/src/doctor.ts` - `DoctorFacts.pluginFailures` reads the record, defaults to `readPluginFailures`, and `realFacts` sets it. `pluginCheck` reads it after the configuration parses and before the configured plugins. A file that does not read fails, with the reason and a fix that names the path. A record with failures fails while a daemon runs, and warns when none does; both lines read `the start at <at> skipped <n> plugin[s]: <plugin>: <line>`.
+- `packages/server/src/commands/status.ts` - a local status reads the file and prints each entry as `skipped: <plugin>: <line>`, and gives the list to `--json`. A file that does not read is left to `ahpd doctor`, so the status still answers. A served status prints the live load's list.
+- `packages/server/src/commands/served.ts` - `ServedRunning.skipped` carries the live load's entries.
+- `packages/server/src/commands/run.ts` - the served fact is built from the alerts and the loaded names of the live load, so a reload moves it.
+- `packages/server/test/doctor.test.ts` - a running daemon with a file fails, a stopped one warns, and a file that does not read fails naming the file.
+- `packages/server/test/server-cli-doctor.test.ts` - `status` prints one `skipped:` line per entry, and `--json` holds the list.
+
+`node tools/test-run.mjs packages/server/test/doctor.test.ts` passed 32 tests, and `node tools/test-run.mjs packages/server/test/server-cli-doctor.test.ts` passed 7. `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` passed.

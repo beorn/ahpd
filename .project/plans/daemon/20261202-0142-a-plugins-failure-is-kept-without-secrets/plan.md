@@ -1,7 +1,7 @@
 ---
 title: A plugin's failure is recorded without its secrets
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -87,9 +87,9 @@ a plugin's alert, a load line, a plugin's log -> plugins.ts (masked here) -> the
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-plugin-line-is-masked-where-made](task-01-a-plugin-line-is-masked-where-made.md) | todo | - |
-| [02 - a-skipped-plugin-is-kept-on-disk](task-02-a-skipped-plugin-is-kept-on-disk.md) | todo | 01 |
-| [03 - doctor-and-status-name-a-skipped-plugin](task-03-doctor-and-status-name-a-skipped-plugin.md) | todo | 02 |
+| [01 - a-plugin-line-is-masked-where-made](task-01-a-plugin-line-is-masked-where-made.md) | done | - |
+| [02 - a-skipped-plugin-is-kept-on-disk](task-02-a-skipped-plugin-is-kept-on-disk.md) | done | 01 |
+| [03 - doctor-and-status-name-a-skipped-plugin](task-03-doctor-and-status-name-a-skipped-plugin.md) | done | 02 |
 
 ## Risks and tradeoffs
 
@@ -98,8 +98,8 @@ a plugin's alert, a load line, a plugin's log -> plugins.ts (masked here) -> the
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-plugin-line-is-masked-where-made.md](task-01-a-plugin-line-is-masked-where-made.md), after [task-05-a-cleared-url-keeps-one-marker.md](../../host/20261202-0142-five-small-host-fixes-from-beorns-fork/task-05-a-cleared-url-keeps-one-marker.md) of the required plan.
+- **Done so far:** task 01 masks each plugin line where it is made. Task 02 writes and removes `plugin-failures.json`. Task 03 makes `ahpd doctor` and `ahpd status` name the skipped plugins.
+- **Next action:** Softov's review. The reviewer ran the server suite on 2026-12-02, and it passes. `ahpd status` leaves an unreadable record to `ahpd doctor`, a default the build chose.
 - **Open questions:** none.
 - **Watch out for:** `raised` in `plugins.ts` compares an alert's text with a load line; compare the masked texts, or a line shows twice.
 

@@ -1,6 +1,6 @@
 ---
 title: A skipped plugin is kept on disk
-status: todo
+status: done
 depends: [task-01-a-plugin-line-is-masked-where-made.md]
 layer: "server"
 refs:
@@ -39,3 +39,10 @@ A load with none skipped removes the file.
 
 ## Resume
 
+Built 2026-12-02.
+
+- `packages/server/src/pluginfailures.ts` - `pluginFailuresPath()` is `join(configDir(), 'plugin-failures.json')`. `pluginFailuresOf(alerts, loaded)` takes one entry per alert id that is not in the load's names, with the last `error` of its row (the fallback is the last alert), sorted by id. `writePluginFailures` stages the record at `0600` and renames it, removes the file when there is nothing to keep, and answers a line instead of throwing when the file itself fails. `readPluginFailures` answers `undefined` when there is no file and throws a reason when what is there is not the record.
+- `packages/server/src/commands/run.ts` - the write runs after the start's load's problems are stamped, and after each reload's, so the file always describes the load now running. A line the write cannot make is stamped rather than dropped.
+- `packages/server/test/plugin-failures.test.ts` - a real skipped load writes one masked entry at `0600`; a load that skips none removes the file; a loaded plugin's own error is not a failure; a file of the wrong shape reads as an error.
+
+`node tools/test-run.mjs packages/server/test/plugin-failures.test.ts` passed 4 tests.

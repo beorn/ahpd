@@ -40,6 +40,10 @@ const DECLARED = './fixtures/plugin-declared';
 const SECRET = './fixtures/plugin-secret/index.ts';
 /** The plugin whose `apply` throws, quoting its write-only option. */
 const THROWS = './fixtures/plugin-throws-secret/index.ts';
+/** The plugin that says a warning and logs a line, both quoting its credential options. */
+const WARNS = './fixtures/plugin-warns-secret/index.ts';
+/** The plugin that logs what its options arrived as, references and all. */
+const REF = './fixtures/plugin-secret-ref/index.ts';
 /** The plugin whose module leaves a file behind when it is imported. */
 const MARKER_OFF = './fixtures/plugin-marker-off';
 
@@ -1058,6 +1062,78 @@ it('serves a load problem without a value its schema marks secret', async () => 
   expect(String(alerts[0]?.['text'])).not.toContain('sk-live-3');
   expect(JSON.stringify(row)).not.toContain('tk-live-4');
   await close();
+});
+
+it('masks its credential options in the answer\'s problems, where the line is made', async () => {
+  const { problems } = await loadPlugins([{
+    name: THROWS,
+    options: { apiKey: 'sk-live-3', token: 'tk-live-4', region: 'eu' },
+  }], {
+    base: { path: home, agents: [echo({ path: home })] },
+    configDir: fixtures,
+    cwd: here,
+    log: () => {},
+  });
+
+  // The answer is what `run.ts` stamps and announces, so it carries the same
+  // masked text the row does, and the option that is not a credential stays.
+  expect(problems).toHaveLength(1);
+  expect(problems[0]).toContain('the secret fixture threw');
+  expect(problems[0]).toContain('in eu');
+  expect(problems[0]).toContain(SET);
+  expect(problems.join('\n')).not.toContain('sk-live-3');
+  expect(problems.join('\n')).not.toContain('tk-live-4');
+});
+
+it('masks a warning alert and an info log line, at every level', async () => {
+  const said: string[] = [];
+  const result = await loadPlugins([{
+    name: WARNS,
+    options: { apiKey: 'sk-live-5', token: 'tk-live-6', region: 'eu' },
+  }], {
+    base: { path: home, agents: [echo({ path: home })] },
+    configDir: fixtures,
+    cwd: here,
+    log: (line) => { said.push(line); },
+  });
+
+  // The plugin said the warning through `problem`, so it is one alert on the
+  // row and one line in the answer rather than two.
+  const alerts = result.alerts['warns-secret'] ?? [];
+  expect(alerts).toHaveLength(1);
+  expect(alerts[0]?.level).toBe('warning');
+  expect(alerts[0]?.text).toContain('the warns fixture carries');
+  expect(alerts[0]?.text).toContain('in eu');
+  expect(alerts[0]?.text).toContain(SET);
+
+  // An `info` log line is a line the plugin wrote, and the mask covers it too.
+  const logged = said.filter((line) => line.startsWith('the warns fixture logged'));
+  expect(logged).toHaveLength(1);
+  expect(logged[0]).toContain('in eu');
+  expect(logged[0]).toContain(SET);
+
+  const everything = JSON.stringify({ problems: result.problems, alerts: result.alerts, said });
+  expect(everything).not.toContain('sk-live-5');
+  expect(everything).not.toContain('tk-live-6');
+});
+
+it('leaves a `$secret` reference as written in a plugin\'s log line', async () => {
+  const said: string[] = [];
+  await loadPlugins([{
+    name: REF,
+    // `later` is `secretAtUse`, so the reference is what the plugin is handed
+    // and what it logs: a name rather than a value, and not the mask's to take.
+    options: { later: { $secret: 'host:probe' } },
+  }], {
+    base: { path: home, agents: [echo({ path: home })] },
+    configDir: fixtures,
+    cwd: here,
+    log: (line) => { said.push(line); },
+  });
+
+  const logged = said.find((line) => line.startsWith('arrived '));
+  expect(logged).toContain('{"$secret":"host:probe"}');
+  expect(logged).not.toContain(SET);
 });
 
 it('lists what a plugin said in apply as a warning alert, and loads it all the same', async () => {

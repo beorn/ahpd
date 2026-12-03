@@ -94,8 +94,8 @@ import { connectorModels, proxyHandler, type ProxyOptions } from '../proxy/liste
 import { modelCatalog } from '../proxy/catalog.js';
 import { hostAdapters } from '../proxy/adapters.js';
 import { loadPlugins, pluginSet, type LoadOptions, type PluginSet } from '../plugins.js';
-import { applyPlugins, eventFailed, type Applied } from '../applyplugins.js';
 import { pluginFailuresOf, writePluginFailures } from '../pluginfailures.js';
+import { applyPlugins, eventFailed, type Applied } from '../applyplugins.js';
 import { channelOperations } from '../channeloperations.js';
 import { pluginsChannel } from '../pluginschannel.js';
 import { fileRecords } from '../records.js';
@@ -727,16 +727,17 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   let restart = async (_argv: string[], _force: boolean): Promise<RestartOutcome> => conflict('It is still starting; restart it once it has.');
   // A restart asked for while a turn runs, held until the turns end.
   const parked = parking(() => turning(), (step) => { setTimeout(step, 0); });
+  // The live load's skipped plugins, as a served `status` names them beside the
+  // record a local one reads. Read per request; the load that fills the rows it
+  // reads runs after the listener is bound, so it is replaced there.
+  let skippedNow = (): string[] => [];
   const facts: ServedFacts = {
     options,
     configFile: options.configFile ?? configPath(),
     ...(users === undefined ? {} : { users }),
     ...(nodes === undefined ? {} : { nodes }),
     running: () => {
-      // What the running fold could not load, as a local record's `skipped`
-      // holds it: a served status that omitted it would say a host is whole
-      // when one of its plugins is not.
-      const skipped = pluginFailuresOf(alerts).map((failure) => failure.line);
+      const skipped = skippedNow();
       return {
         pid: process.pid,
         url: `ws://${urlHost(boundHost)}:${boundPort}`,
@@ -1036,6 +1037,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   let loaded: Loaded[] = [];
   let alerts: Record<string, Alert[]> = {};
+  // The closure reads the rows as they are, so the load below and each reload
+  // reach a served status without anything being rebuilt.
+  skippedNow = () => pluginFailuresOf(alerts, loaded.map((one) => one.name)).map((one) => `${one.plugin}: ${one.line}`);
   /*
    * The host's restart mark, once there is a host: the channel is built before
    * `createHost`, and a command that writes calls this through the closure.
@@ -2093,10 +2097,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // listing, the adapters and the routes without anything being rebuilt.
     loaded = answer.loaded;
     alerts = answer.alerts;
-    // What this fold could not load, beside the configuration: a reload that
-    // fixes a plugin removes the record, and one that breaks one writes it.
-    const unfixable = writePluginFailures(configDir(), answer.alerts);
-    if (unfixable !== undefined) stamp(unfixable);
     adapters = withHostAdapters(now.adapters);
     tunnelKinds = now.tunnelKinds ?? {};
     pluginTypes = pluginTriggerTypes(now.pluginTriggers);
@@ -2111,6 +2111,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // at start does, and it can only be handed the host once the host exists.
     for (const one of now.pluginConnects ?? []) one.host = host;
     for (const line of answer.problems) stamp(line);
+    // The record always describes the load now running: a plugin this reload
+    // skipped is kept there, and one that skipped none takes the file away.
+    const failure = writePluginFailures(configDir(), answer.alerts, answer.loaded.map((one) => one.name));
+    if (failure !== undefined) stamp(failure);
     await pluginLists.refresh();
     await adapterLists.refresh();
     await engineLists.refresh();
@@ -2128,11 +2132,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // The channel built above starts answering manifests from here.
   loaded = didLoad;
   alerts = didAlert;
-  // The start's own record of what did not load, so a host run by a service
-  // manager - which has no announcement anybody reads - still says so to
-  // `ahpd doctor` and to a supervisor that pages on it.
-  const unwritten = writePluginFailures(configDir(), didAlert);
-  if (unwritten !== undefined) stamp(unwritten);
   liveRoutes = registered;
   liveEvents = folded.events;
   // And the two channels start answering adapters, which is what a stored
@@ -2147,6 +2146,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // store's, and these are what the plugins brought.
   pluginTypes = pluginTriggerTypes(folded.pluginTriggers);
   for (const problem of problems) stamp(problem);
+  // What this start skipped is kept beside the configuration, after the lines
+  // that say it in the log; a start that skipped none leaves no record.
+  const keptFailure = writePluginFailures(configDir(), alerts, loaded.map((one) => one.name));
+  if (keptFailure !== undefined) stamp(keptFailure);
 
   /*
    * The ports a plugin may have replaced, taken from this fold before the

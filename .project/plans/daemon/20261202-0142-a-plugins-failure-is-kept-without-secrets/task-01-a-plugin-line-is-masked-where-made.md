@@ -1,6 +1,6 @@
 ---
 title: A plugin's line is masked where it is made
-status: todo
+status: done
 depends: []
 layer: "server"
 refs:
@@ -44,3 +44,11 @@ A served row shows that text as it is.
 
 ## Resume
 
+Built 2026-12-02. `secretsOf` and `loadProblemOf` now sit in `packages/server/src/plugins.ts`, exported, and `packages/server/src/pluginschannel.ts` imports `loadProblemOf` from there.
+
+- `plugins.ts` - the mask is made once in `load()`, with the schema read from the manifest before the import: the plugin's log is wrapped, a plugin's alert text is masked before `raised` and `addAlert`, and each `one.problems` line is masked in place before the row and the answer read it.
+- `pluginschannel.ts` - an alert is shown as stored. A row's `problem` still goes through `loadProblemOf`, because `describePlugin` makes that line without a load and it can name a spec's URL; masking it when served keeps the record clear and is not a second mask of an alert.
+- `packages/server/test/fixtures/plugin-warns-secret/` - a plugin that says a warning through `problem` and logs an `info` line, both quoting `apiKey` and `token`.
+- `plugins-channel.test.ts` - the answer's problems, the warning alert, the `info` log line and a `$secret` reference.
+
+`node tools/test-run.mjs packages/server/test/plugins-channel.test.ts` passed 62 tests, and `plugin-secret-ref.test.ts` and `plugin-load.test.ts` passed as well.

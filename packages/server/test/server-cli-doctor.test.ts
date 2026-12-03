@@ -201,3 +201,29 @@ describe.skipIf(process.platform !== 'linux')('ahpd doctor', () => {
     }
   });
 });
+
+describe('ahpd status', () => {
+  it('prints each plugin the last start skipped, and gives them to --json', async () => {
+    const at = await up();
+    writeFileSync(join(home, 'ahpd', 'plugin-failures.json'), `${JSON.stringify({
+      at: '2026-12-02T01:42:00.000Z',
+      failures: [
+        { plugin: 'broken', line: 'plugin broken failed: no port' },
+        { plugin: 'other', line: 'plugin other failed: no name' },
+      ],
+    })}\n`);
+
+    const did = await cli(['status', '--no-update-check']);
+    expect(did.code).toBe(0);
+    expect(did.stdout).toContain(`ahpd on http://${at}`);
+    expect(did.stdout).toContain('skipped: broken: plugin broken failed: no port\n');
+    expect(did.stdout).toContain('skipped: other: plugin other failed: no name\n');
+
+    const json = await cli(['status', '--json', '--no-update-check']);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toMatchObject({
+      url: `http://${at}`,
+      skipped: ['broken: plugin broken failed: no port', 'other: plugin other failed: no name'],
+    });
+  });
+});

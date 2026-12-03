@@ -44,7 +44,10 @@ export interface ServedRunning {
   /** The folder the daemon was started in, when it serves that folder because nothing names one. */
   startFolder?: string;
   startedAt: string;
-  /** The plugins the running fold could not load, one line each: what a local record's `skipped` holds. */
+  /**
+   * The plugins the live load skipped, each as `<plugin>: <line>`: what a local
+   * status reads from the record beside the configuration.
+   */
   skipped?: string[];
   /** Where automations are kept and whether their schedules fire. */
   automations?: string;

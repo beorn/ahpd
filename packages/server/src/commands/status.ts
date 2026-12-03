@@ -10,10 +10,27 @@
 import { output } from '@cofold/commands';
 import type { Command, Registry } from '@cofold/commands';
 import { running, statusLine } from '../daemon.js';
+import { readPluginFailures } from '../pluginfailures.js';
 import { checkingUpdates, updateLine } from '../update.js';
 import { manifest } from '../version.js';
 import { conflict, optionsFrom, flagFields } from './options.js';
 import type { ServedFacts } from './served.js';
+
+/**
+ * The plugins the last load skipped, as the lines `status` prints, or nothing
+ * when the record does not read.
+ *
+ * A record that does not read is what `ahpd doctor` diagnoses: a status that
+ * failed because of it would hide the daemon it was asked about.
+ */
+const skippedOnDisk = (): string[] | undefined => {
+  try {
+    return readPluginFailures()?.failures.map((one) => `${one.plugin}: ${one.line}`);
+  }
+  catch {
+    return undefined;
+  }
+};
 
 export const declareStatus = (registry: Registry<object>, served?: ServedFacts): Command => registry.action({
   id: 'daemon.status',
@@ -38,16 +55,11 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
     let text = `${statusLine(found)}\n`;
     if (found.paths.length > 0) text += `sessions in ${found.paths.join(', ')}\n`;
     if (found.startFolder !== undefined) text += `start folder ${found.startFolder}\n`;
-    /*
-     * What the daemon started without, one line each, as `ahpd start` prints
-     * them. A host whose plugin did not load is running: the line is the only
-     * thing that says part of it is absent, and a status that omitted it would
-     * be the false green the record exists to end.
-     */
-    for (const line of found.skipped ?? []) text += `skipped: ${line}\n`;
     // Absent from a record written by an older daemon, which is the one case
     // where saying nothing is better than guessing which store it was given.
     if (found.automations !== undefined) text += `automations ${found.automations}\n`;
+    const skipped = served === undefined ? skippedOnDisk() : found.skipped;
+    if (skipped !== undefined) for (const line of skipped) text += `skipped: ${line}\n`;
     if (served === undefined) {
       const options = optionsFrom(context.input as Readonly<Record<string, unknown>>);
       if (checkingUpdates(options.updateCheck)) text += updateLine(manifest()) ?? '';
@@ -57,9 +69,9 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
       url: found.url,
       paths: found.paths,
       ...(found.startFolder === undefined ? {} : { startFolder: found.startFolder }),
-      ...(found.skipped === undefined ? {} : { skipped: found.skipped }),
       startedAt: found.startedAt,
       ...(found.automations === undefined ? {} : { automations: found.automations }),
+      ...(skipped === undefined || skipped.length === 0 ? {} : { skipped }),
       ...(found.service === undefined ? {} : { service: found.service }),
     }, text);
   },

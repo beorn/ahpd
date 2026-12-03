@@ -21,15 +21,14 @@ import type { JsonSchema } from '@cofold/commands';
 import { formIn, HOST_CATALOGS, isRecordSlug, RECORD_SLUG, recordsChannel, RpcError, scopeOf, sdkVersion, secretRef, translated } from '@ahpd/sdk';
 import type { Alert, Bag, Catalogs, Grant, Loaded, PluginMethod, PluginSpec, PluginView, RecordsChannel, RecordsSource } from '@ahpd/sdk';
 import type { Applied } from './applyplugins.js';
-import { maskOption, SET, withoutSpecSecrets, withoutUserinfoIn } from './commands/config.js';
+import { maskOption, withoutSpecSecrets, withoutUserinfoIn } from './commands/config.js';
 import {
   enableNames, installPlugins, isPackageName, NpmFailure, oneAtATime, packageOf, pluginRoot, removePlugins, run as runProgram, setPluginEnabled, setPluginOption,
   specsIn, updatePlugins,
 } from './install.js';
 import type { Moved, Runner } from './install.js';
-import { describePlugin, sourceOf, optionsSchemaLoaded, optionsSchemaOf, packageDirOf, pluginIdOf, runPlugins, schemaOf } from './plugins.js';
+import { describePlugin, sourceOf, loadProblemOf, optionsSchemaLoaded, optionsSchemaOf, packageDirOf, pluginIdOf, runPlugins } from './plugins.js';
 import type { Where } from './plugins.js';
-import { redactSecretsInText, redactToken } from './redaction.js';
 import type { Fetch } from './update.js';
 import { availableAnswer } from './commands/plugin.js';
 import { ICON_BOUNDS } from './icons.js';
@@ -58,46 +57,6 @@ const reason = (error: unknown): string => error instanceof Error ? error.messag
 /** A value that is one object, or `undefined` for anything else. */
 const object = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
-
-/**
- * The values among a spec's options that its schema marks `writeOnly` or `secret`.
- *
- * A plugin's own error can quote what it was handed, and an option marked
- * either way is a credential. Each such value is collected here so a served
- * load problem can take it out: a reference is a name rather than a value, so
- * it is not one.
- */
-const secretsOf = (schema: Record<string, unknown> | undefined, value: unknown, found: string[]): void => {
-  if (schema === undefined || secretRef(value) !== undefined) return;
-  if (Array.isArray(value)) {
-    const items = object(schema['items']);
-    for (const one of value) secretsOf(items, one, found);
-    return;
-  }
-  const held = object(value);
-  if (held !== undefined) {
-    for (const [key, one] of Object.entries(held)) secretsOf(schemaOf(schema, key), one, found);
-    return;
-  }
-  const marked = schema['writeOnly'] === true || schema['secret'] === true;
-  if (marked && typeof value === 'string' && value !== '') found.push(value);
-};
-
-/**
- * An alert or load problem text as a client may read it.
- *
- * Each write-only option value the plugin's own error quoted is masked, and
- * then the text is cleared as VS Code's agent host clears a text before a
- * person or a log reads it: an absolute URL's query, any URL's userinfo, a
- * signed-URL parameter and a connection token (`redaction.ts`).
- */
-const loadProblemOf = (line: string, spec: PluginSpec, schema: Record<string, unknown> | undefined): string => {
-  const found: string[] = [];
-  if (typeof spec !== 'string') secretsOf(schema, spec.options, found);
-  let text = line;
-  for (const secret of found) text = text.split(secret).join(SET);
-  return redactToken(redactSecretsInText(text));
-};
 
 /**
  * The views of one row, in a reader's locale.
@@ -324,11 +283,11 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
     // The copy the daemon loaded is what is running; a plugin that did not load,
     // or is switched off, is described from the manifest read without importing.
     const manifest = loaded?.manifest ?? row.manifest;
-    // What this plugin's row carries, masked as every other answer is.
-    // What the plugin and its loader raised, and the deprecation its list
-    // marks on the version it runs, which is read from the list each time and
-    // kept in no store: a new list says it, and a list that takes it back
-    // takes it away.
+    // What this plugin's row carries. An alert is masked where the plugin
+    // raised it; a problem this listing read is masked here, as every other
+    // answer is. The deprecation its list marks on the version it runs is read
+    // from the list each time and kept in no store: a new list says it, and a
+    // list that takes it back takes it away.
     const at = lists();
     const deprecated = at === undefined ? undefined : deprecationOf(packageOf(sourceOf(spec)), row.version, at);
     const alerts: Alert[] = [
@@ -360,7 +319,8 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
         loaded: loaded !== undefined,
         alerts: alerts.map((alert) => ({
           level: alert.level,
-          text: loadProblemOf(alert.text, row.spec, schema),
+          // Masked where the plugin raised it, so it is shown as stored.
+          text: alert.text,
           ...(alert.ref === undefined ? {} : { ref: withoutUserinfoIn(alert.ref) }),
           ...(alert.at === undefined ? {} : { at: alert.at }),
         })),

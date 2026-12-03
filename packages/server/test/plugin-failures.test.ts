@@ -1,114 +1,131 @@
 /*
- * The record of what a start could not load.
+ * `plugin-failures.json`: what a load skipped, kept beside `daemon.json`.
  *
- * The point of the file is that its presence means the fold now running is
- * missing a plugin, so the cases are about which alerts count, what is removed
- * when everything loads, and that a file holding something else is refused
- * rather than read as "nothing failed".
+ * The cases run the real loader over the real fixtures, because the line the
+ * record keeps is the one the loader made and masked: a throw that quotes a
+ * credential must reach the file already without it. The file is read back, so
+ * the shape and the mode are the ones a reader gets, not the ones a writer
+ * meant.
  */
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { posix } from '../../../tools/posix.ts';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  PLUGIN_FAILURES_FILE,
-  pluginFailuresOf,
-  pluginFailuresPath,
-  readPluginFailures,
-  writePluginFailures,
-} from '../src/pluginfailures.js';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { PluginSpec } from '@ahpd/sdk';
+import { echo } from '../../../examples/echo/agent.js';
+import { SET } from '../src/commands/config.js';
+import { PLUGIN_FAILURES_FILE, pluginFailuresOf, pluginFailuresPath, readPluginFailures, writePluginFailures } from '../src/pluginfailures.js';
+import { loadPlugins } from '../src/plugins.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
-let root: string;
+const here = import.meta.dirname;
+const fixtures = join(here, 'fixtures');
+/** The plugin whose `apply` throws, quoting its write-only and secret options. */
+const THROWS = './fixtures/plugin-throws-secret/index.ts';
 
+let home: string;
+let directory: string;
+let had: string | undefined;
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'ahpd-plugin-failures-'));
+  home = mkdtempSync(join(tmpdir(), 'ahpd-plugin-failures-'));
+  // The daemon's own configuration directory, so `configDir()` reads this
+  // case's home and not the one of whoever runs the suite.
+  had = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = home;
+  directory = join(home, 'ahpd');
+  mkdirSync(directory, { recursive: true });
 });
-
 afterEach(() => {
-  clearFolder(root);
+  if (had === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = had;
+  clearFolder(home);
 });
 
-describe('pluginFailuresOf', () => {
-  it('keeps the last error of every plugin that did not load, sorted by id', () => {
-    expect(pluginFailuresOf({
-      zebra: [{ level: 'warning', text: 'plugin zebra: an option was passed through' }, { level: 'error', text: 'plugin zebra failed: threw' }],
-      alpha: [{ level: 'error', text: 'plugin alpha failed: no such module' }],
-      clean: [{ level: 'warning', text: 'plugin clean: an icon was dropped' }],
-    })).toEqual([
-      { plugin: 'alpha', line: 'plugin alpha failed: no such module' },
-      { plugin: 'zebra', line: 'plugin zebra failed: threw' },
-    ]);
-  });
-
-  it('never repeats a keyed credential a line echoes back', () => {
-    // What a plugin throws may quote what it was configured with, and the
-    // record, the doctor line and a page are all read by people.
-    expect(pluginFailuresOf({
-      hightea: [{ level: 'error', text: 'the pipe refused token=sk-live-8d3f9a2c7b41e6d0 with Authorization: Bearer tk-live-4' }],
-    })).toEqual([{
-      plugin: 'hightea',
-      line: 'the pipe refused token=<redacted> with Authorization: Bearer <redacted>',
-    }]);
-  });
-
-  it('is empty when every row holds only warnings', () => {
-    expect(pluginFailuresOf({ clean: [{ level: 'warning', text: 'plugin clean: an icon was dropped' }] })).toEqual([]);
-  });
+/** Load the specs as a start does, with the fixtures' own manifests. */
+const load = (specs: PluginSpec[]) => loadPlugins(specs, {
+  base: { path: home, agents: [echo({ path: home })] },
+  configDir: fixtures,
+  cwd: here,
+  log: () => {},
 });
 
-describe('writePluginFailures', () => {
-  it('writes the time and the failure, owner-only, and reads back', () => {
-    const at = new Date('2026-11-25T19:30:00.000Z');
-    expect(writePluginFailures(root, { hightea: [{ level: 'error', text: 'plugin hightea failed in 2 ms: THROWER: x' }] }, at)).toBeUndefined();
-    const file = pluginFailuresPath(root);
-    expect(file).toBe(join(root, PLUGIN_FAILURES_FILE));
-    expect(statSync(file).mode & 0o777).toBe(0o600);
-    expect(readPluginFailures(root)).toEqual({
-      at: '2026-11-25T19:30:00.000Z',
-      failures: [{ plugin: 'hightea', line: 'plugin hightea failed in 2 ms: THROWER: x' }],
-    });
-    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ at: '2026-11-25T19:30:00.000Z' });
-  });
+it('writes one entry for a plugin that did not load, with its masked line, at 0600', async () => {
+  const { alerts, loaded } = await load([{
+    name: THROWS,
+    options: { apiKey: 'sk-live-3', token: 'tk-live-4', region: 'eu' },
+  }]);
+  expect(loaded).toEqual([]);
 
-  it('removes the record when a later fold loads everything', () => {
-    writePluginFailures(root, { hightea: [{ level: 'error', text: 'plugin hightea failed: x' }] });
-    expect(existsSync(pluginFailuresPath(root))).toBe(true);
-    expect(writePluginFailures(root, { hightea: [{ level: 'warning', text: 'plugin hightea: a warning' }] })).toBeUndefined();
-    expect(existsSync(pluginFailuresPath(root))).toBe(false);
-    expect(readPluginFailures(root)).toBeUndefined();
-  });
+  const at = new Date('2026-12-02T01:42:00.000Z');
+  expect(writePluginFailures(directory, alerts, loaded.map((one) => one.name), at)).toBeUndefined();
 
-  it('removing a record that is not there is not a failure', () => {
-    expect(writePluginFailures(root, {})).toBeUndefined();
-  });
+  const file = pluginFailuresPath();
+  expect(file).toBe(join(home, 'ahpd', PLUGIN_FAILURES_FILE));
+  // Windows keeps no POSIX mode bits: a file there reads 0666 whatever was asked.
+  if (posix) expect(statSync(file).mode & 0o777).toBe(0o600);
+  const record = readPluginFailures();
+  expect(record?.at).toBe(at.toISOString());
+  expect(record?.failures).toHaveLength(1);
+  expect(record?.failures[0]?.plugin).toBe('throws-secret');
+  expect(record?.failures[0]?.line).toContain('the secret fixture threw');
+  expect(record?.failures[0]?.line).toContain('in eu');
+  expect(record?.failures[0]?.line).toContain(SET);
+
+  // The line was masked where it was made, so the file holds the masked text.
+  const text = readFileSync(file, 'utf8');
+  expect(text).not.toContain('sk-live-3');
+  expect(text).not.toContain('tk-live-4');
 });
 
-describe('readPluginFailures', () => {
-  it('answers nothing when no start has left a record', () => {
-    expect(readPluginFailures(root)).toBeUndefined();
-  });
+it('removes the record when the next load skips no plugin', () => {
+  writePluginFailures(directory, { broken: [{ level: 'error', text: 'plugin broken failed: no port' }] }, []);
+  expect(existsSync(pluginFailuresPath())).toBe(true);
 
-  it('redacts a credential a record written before this build holds', () => {
-    // A host that updates keeps the record its last start left: what every
-    // reader prints from it is still cleared before it is printed.
-    writeFileSync(pluginFailuresPath(root), `${JSON.stringify({
-      at: '2026-11-25T19:30:00.000Z',
-      failures: [{ plugin: 'hightea', line: 'the pipe refused: Authorization: Bearer sk-live-8d3f9a2c7b41e6d0' }],
-    })}\n`);
+  expect(writePluginFailures(directory, { broken: [{ level: 'warning', text: 'a warning' }] }, ['broken'])).toBeUndefined();
+  expect(existsSync(pluginFailuresPath())).toBe(false);
+  expect(readPluginFailures()).toBeUndefined();
+});
 
-    expect(readPluginFailures(root)).toEqual({
-      at: '2026-11-25T19:30:00.000Z',
-      failures: [{ plugin: 'hightea', line: 'the pipe refused: Authorization: Bearer <redacted>' }],
-    });
-  });
+it('keeps a plugin that loaded out of the record, even when its row holds an error', () => {
+  const failures = pluginFailuresOf({
+    loaded: [{ level: 'error', text: 'a watcher failed after the load' }],
+    broken: [
+      { level: 'warning', text: 'one item was skipped' },
+      { level: 'error', text: 'plugin broken failed: no port' },
+    ],
+    'also-broken': [{ level: 'error', text: 'plugin also-broken failed: no name' }],
+  }, ['loaded']);
 
-  it('refuses a file that is not a record, rather than reading it as no failure', () => {
-    writeFileSync(pluginFailuresPath(root), '{"at": 3, "failures": []}\n');
-    expect(() => readPluginFailures(root)).toThrow(/is not a plugin failure record/u);
-    writeFileSync(pluginFailuresPath(root), '{"at": "2026-11-25T19:30:00.000Z", "failures": [{"plugin": "x"}]}\n');
-    expect(() => readPluginFailures(root)).toThrow(/is not a plugin failure record|not a plugin and a line/u);
-    writeFileSync(pluginFailuresPath(root), 'not json');
-    expect(() => readPluginFailures(root)).toThrow(/is not a plugin failure record/u);
-  });
+  // The last error is the line that says why, and the ids are sorted.
+  expect(failures).toEqual([
+    { plugin: 'also-broken', line: 'plugin also-broken failed: no name' },
+    { plugin: 'broken', line: 'plugin broken failed: no port' },
+  ]);
+});
+
+it('removes credentials when persisting new failures and reading older records', () => {
+  const at = new Date('2026-12-02T01:42:00.000Z');
+  const line = 'the proxy refused token=fixture-test-token and Authorization: Bearer fixture-test-value';
+  const failure = { plugin: 'broken', line };
+  const expected = { ...failure, line: 'the proxy refused token=<redacted> and Authorization: Bearer <redacted>' };
+
+  expect(writePluginFailures(directory, { broken: [{ level: 'error', text: line }] }, [], at)).toBeUndefined();
+  const file = pluginFailuresPath();
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ at: at.toISOString(), failures: [expected] });
+
+  writeFileSync(file, JSON.stringify({ at: at.toISOString(), failures: [failure] }));
+  expect(readPluginFailures()).toEqual({ at: at.toISOString(), failures: [expected] });
+});
+
+it('reads a file that is not a record as an error with a reason', () => {
+  const file = pluginFailuresPath();
+
+  writeFileSync(file, '{ not json');
+  expect(() => readPluginFailures()).toThrow(`${file} is not a plugin failure record`);
+
+  writeFileSync(file, JSON.stringify({ at: '2026-12-02T01:42:00.000Z', failures: [{ plugin: 'broken' }] }));
+  expect(() => readPluginFailures()).toThrow(`${file} holds a failure that is not a plugin and a line`);
+
+  writeFileSync(file, JSON.stringify({ failures: [] }));
+  expect(() => readPluginFailures()).toThrow(`${file} is not a plugin failure record`);
 });
