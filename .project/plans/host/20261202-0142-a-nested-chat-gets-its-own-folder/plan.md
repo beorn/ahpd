@@ -1,7 +1,7 @@
 ---
 title: A nested chat gets its own folder
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -59,7 +59,7 @@ create_session { relationship: currentSession, workspace } -> checks -> createCh
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - create-session-takes-a-workspace](task-01-create-session-takes-a-workspace.md) | todo | - |
+| [01 - create-session-takes-a-workspace](task-01-create-session-takes-a-workspace.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -67,8 +67,8 @@ create_session { relationship: currentSession, workspace } -> checks -> createCh
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-create-session-takes-a-workspace.md](task-01-create-session-takes-a-workspace.md).
+- **Done so far:** task-01 is done. A `currentSession` chat can take a folder where the agent has `multipleDirectories`. The folder joins the session, and only the new chat works in it. A scratch folder, a relative path and a URI with a query or a fragment are refused.
+- **Next action:** review the change and close the plan.
 - **Open questions:** none.
 - **Watch out for:** `tools/session.ts` is also changed by the isolate plan and by plan [a-session-tool-at-its-limit-asks](../20261202-0142-a-session-tool-at-its-limit-asks/plan.md).
 

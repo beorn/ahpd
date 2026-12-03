@@ -1,6 +1,6 @@
 ---
 title: A stdio server's env reads a vault secret
-status: todo
+status: done
 depends: []
 layer: "sdk, server"
 refs:

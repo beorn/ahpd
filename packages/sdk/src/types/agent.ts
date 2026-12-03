@@ -109,8 +109,23 @@ export interface ConfiguredHttpMcpServer {
   streamMaxMs?: number;
 }
 
+/**
+ * A `stdio` MCP server as the host is configured with it.
+ *
+ * An `env` value may be the name of a vault secret rather than its value, which
+ * the host reads when a session opens: the server a session is handed carries
+ * the value, and the configuration that names it never does.
+ */
+export interface ConfiguredStdioMcpServer {
+  type: 'stdio';
+  command: string;
+  args?: string[];
+  env?: Record<string, string | SecretRef>;
+  cwd?: string;
+}
+
 /** One of the host's own MCP servers, as it is configured rather than as a session is handed it. */
-export type ConfiguredMcpServer = StdioMcpServer | ConfiguredHttpMcpServer;
+export type ConfiguredMcpServer = ConfiguredStdioMcpServer | ConfiguredHttpMcpServer;
 
 /**
  * What running a tool does to the world.

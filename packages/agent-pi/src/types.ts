@@ -214,6 +214,8 @@ export interface PiCall {
   input?: Bag;
   /** The output a shell call has printed so far, which each change says whole. */
   output?: string;
+  /** The newest characters of that output, which a change sends while the call runs. */
+  liveOutput?: string;
 }
 
 /** The running turn, and what has been opened inside it. */

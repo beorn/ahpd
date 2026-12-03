@@ -1,7 +1,7 @@
 ---
 title: The Working Set keeps and undoes an agent's edits
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -90,10 +90,10 @@ discard-changes -> agent's edits since the keep undone -> discarded note to the 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-session-advertises-its-working-set](task-01-the-session-advertises-its-working-set.md) | todo | - |
-| [02 - accept-changes-keeps-a-file](task-02-accept-changes-keeps-a-file.md) | todo | 01 |
-| [03 - discard-changes-undoes-agent-edits](task-03-discard-changes-undoes-agent-edits.md) | todo | 02 |
-| [04 - the-old-ids-stay-advertised](task-04-the-old-ids-stay-advertised.md) | todo | 03 |
+| [01 - the-session-advertises-its-working-set](task-01-the-session-advertises-its-working-set.md) | done | - |
+| [02 - accept-changes-keeps-a-file](task-02-accept-changes-keeps-a-file.md) | done | 01 |
+| [03 - discard-changes-undoes-agent-edits](task-03-discard-changes-undoes-agent-edits.md) | done | 02 |
+| [04 - the-old-ids-stay-advertised](task-04-the-old-ids-stay-advertised.md) | done | 03 |
 
 ## Risks and tradeoffs
 
@@ -102,8 +102,8 @@ discard-changes -> agent's edits since the keep undone -> discarded note to the 
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-session-advertises-its-working-set.md](task-01-the-session-advertises-its-working-set.md).
+- **Done so far:** tasks 01 to 04. The session advertises its Working Set, Accept Changes keeps a file or a range, Discard Changes undoes the agent's hunks and leaves the person's lines, and Uncommitted offers `discard-changes` beside `discard`.
+- **Next action:** none. The tasks are built; the final checklist waits on a whole-suite run and `check-windows`.
 - **Open questions:** none.
 - **Watch out for:** VS Code reads the `working-set` entry from the session channel only, and never from a chat's catalogue.
 

@@ -82,6 +82,9 @@ describe('a one-time trigger', () => {
     expect(entry?.nextRunAt).toBeUndefined();
     expect(entry?.operations).toEqual(['remove', 'run']);
     expect((entry?.definition._meta as Bag | undefined)?.ahpd).toMatchObject({ oneTimeRun: expect.stringMatching(/^ahp-automation-run:\//) });
+    // The entry a client reads names the same run, under VS Code's key.
+    const consumed = ((entry?.definition._meta as Bag | undefined)?.ahpd as Bag | undefined)?.oneTimeRun;
+    expect(entry?._meta).toEqual({ 'vscode.oneTimeRun': consumed });
     expect(clock.armed).toBeUndefined();
   });
 
@@ -131,6 +134,11 @@ describe('a one-time trigger', () => {
     await settle();
     expect(second.made.get(ONE)?.nextRunAt).toBeUndefined();
     expect(second.made.get(ONE)?.operations).toEqual(['remove', 'run']);
+    // Both keys come back from the file, naming the same run.
+    const kept = second.made.get(ONE);
+    expect(kept?._meta).toEqual({
+      'vscode.oneTimeRun': ((kept?.definition._meta as Bag | undefined)?.ahpd as Bag | undefined)?.oneTimeRun,
+    });
     expect(second.fired).toEqual([]);
   });
 });

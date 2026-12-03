@@ -1,6 +1,6 @@
 ---
 title: A scheduled chat runs into its chat
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -34,4 +34,9 @@ refs:
 - `initialize` carries the flag only where automations are on.
 
 ## Resume
+
+Done in `packages/sdk/src/vscode/scheduledchat.ts`, `packages/sdk/src/automations/targets.ts` and `packages/sdk/src/host/handshake.ts`, with tests in `packages/sdk/test/automations.test.ts`.
+The marker reads before `target`, and a marker with no conversation or a bad shape leaves the definition to its target.
+The flag rides in the automation block of `initialize` `_meta`.
+`pnpm exec tsc -p tsconfig.json --noEmit` passed, and `node tools/test-run.mjs packages/sdk/test/automations.test.ts` passed.
 

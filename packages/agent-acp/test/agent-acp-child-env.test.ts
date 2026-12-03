@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { clearFolder } from '../../../tools/holders.ts';
+import { WAIT_MS } from '../../../tools/wait.ts';
 import { connectAcp } from '../src/connection.js';
 import { machineBase } from '@ahpd/sdk';
 
@@ -31,9 +32,19 @@ const envSeenBy = async (options: { base?: Record<string, string>; env?: Record<
     ...options,
     ...(log === undefined ? {} : { log }),
   });
-  for (let i = 0; i < 3000 && !existsSync(out); i++) await new Promise((resolve) => { setTimeout(resolve, 2); });
+  // Until the file holds the whole of what the server wrote, not only until it
+  // exists: on Windows a read can land between the file's creation and its
+  // write, and finds it empty.
+  const end = Date.now() + WAIT_MS;
+  let seen: Record<string, string> | undefined;
+  while (seen === undefined && Date.now() < end) {
+    try { if (existsSync(out)) seen = JSON.parse(readFileSync(out, 'utf8')) as Record<string, string>; }
+    catch { /* written in part so far */ }
+    if (seen === undefined) await new Promise((resolve) => { setTimeout(resolve, 5); });
+  }
   connection.close();
-  return JSON.parse(readFileSync(out, 'utf8')) as Record<string, string>;
+  if (seen === undefined) throw new Error(`the server wrote no environment to ${out} in ${String(WAIT_MS)} ms`);
+  return seen;
 };
 
 it('sees PATH and its record\'s variable, and not a key the test process holds', async () => {

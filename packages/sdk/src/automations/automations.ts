@@ -2,6 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { consumedBy, oneTimeRunOf, oneTimeTriggerOf } from './onetime.js';
+import { scheduledChatOf, withOneTimeRun } from '../vscode/scheduledchat.js';
 import type { AutomationTriggerDefinition, ConfigPropertySchema, ConfigSchema, JsonPrimitive } from '@microsoft/agent-host-protocol';
 import { localPath } from '../resources/fileuri.js';
 import { mayUseAgentFor, ownershipOf } from '../agents/usable.js';
@@ -647,6 +648,16 @@ export function memoryAutomations(options: AutomationsOptions = {}): AutomationS
     const runs = history.get(automation.resource) ?? [];
     const count = shown(automation.resource);
     const allowance = disableConditionsOf(automation.definition.disableConditions).allowedRuns;
+    /*
+     * What a client may read under `_meta`: whose work this is, and the run a
+     * one-time trigger created. VS Code keeps the run on the entry, under its
+     * own key, while this host's record of it stays on the definition.
+     */
+    const oneTimeRun = oneTimeRunOf(automation.definition);
+    const meta = {
+      ...(owner === undefined ? {} : { 'ahpd.owner': owner }),
+      ...(oneTimeRun === undefined ? {} : withOneTimeRun(undefined, oneTimeRun)),
+    };
     return {
       ...rest,
       // Carried only beside an `afterRuns` condition, which is the one the
@@ -676,7 +687,7 @@ export function memoryAutomations(options: AutomationsOptions = {}): AutomationS
        * no declaration to read. The value is the same one the store holds and
        * the host's gates read, under the key ahpd's other additions use.
        */
-      ...(owner === undefined ? {} : { _meta: { 'ahpd.owner': owner } }),
+      ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
     };
   };
 
@@ -961,6 +972,9 @@ export function memoryAutomations(options: AutomationsOptions = {}): AutomationS
       const where = typeof directories[0] === 'string'
         ? localPath(directories[0] as string)
         : undefined;
+      // A scheduled chat's run says so on the session origin, as VS Code says
+      // it. A malformed marker is no marker, so it says nothing.
+      const scheduledChat = scheduledChatOf(found.definition) != null;
       const options: StartSession = {
         ...(typeof template.provider === 'string' ? { provider: template.provider } : {}),
         ...(where !== undefined ? { workingDirectory: where } : {}),
@@ -976,7 +990,12 @@ export function memoryAutomations(options: AutomationsOptions = {}): AutomationS
           ? {}
           : { customizations: found.customizations }),
         text: typeof message.text === 'string' ? message.text : String(found.definition.title ?? ''),
-        origin: { kind: 'automation', automation: resource, run: run.resource },
+        origin: {
+          kind: 'automation',
+          automation: resource,
+          run: run.resource,
+          ...(scheduledChat ? { purpose: 'scheduledChat' as const } : {}),
+        },
         ...(found.owner === undefined ? {} : { owner: found.owner }),
       };
 

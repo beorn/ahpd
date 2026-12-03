@@ -22,6 +22,57 @@ import type { Origin } from './state.js';
 import type { ConnectionContext, HostContext } from './context.js';
 
 /**
+ * The `modifiedAt` of a session or chat just archived or restored: now, and
+ * never before `current`, as VS Code's host keeps it. An archive counts as an
+ * update, so a list ordered by it puts the newest archive first.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostStateManager.ts#L136-L143
+ */
+function archivedModifiedAt(current: string, now: Date): string {
+  const at = Date.parse(current);
+  return new Date(Number.isFinite(at) ? Math.max(now.getTime(), at) : now.getTime()).toISOString();
+}
+
+/**
+ * The latest time a session is known by: its live or listed row's, and the
+ * time its last archive or restore moved it to.
+ */
+function sessionModifiedTime(ctx: HostContext, uri: string): string {
+  const id = idOf(uri);
+  const held = ctx.sessions.get(uri);
+  return latestTime([
+    held?.modifiedAt,
+    ...(held === undefined ? [] : [...held.chats.values()].map((chat) => chat.modifiedAt())),
+    ctx.moves.get(uri),
+    ctx.kept.archivedAt?.(id),
+  ]);
+}
+
+/** The latest time a chat is known by, its own last archive or restore included. */
+function chatModifiedTime(ctx: HostContext, session: string, chat: string): string {
+  const id = idOf(session);
+  return latestTime([
+    ctx.stateOf(chat) === undefined ? undefined : String(ctx.stateOf(chat)?.modifiedAt ?? ''),
+    ctx.sessions.get(session)?.chats.get(chat)?.modifiedAt(),
+    ctx.kept.archivedAt?.(id, chat),
+  ]);
+}
+
+/** The latest of some ISO times, as an ISO time, or the empty string where none parses. */
+function latestTime(times: (string | undefined)[]): string {
+  let latest = -Infinity;
+  let answer = '';
+  for (const time of times) {
+    if (time === undefined) continue;
+    const at = Date.parse(time);
+    if (Number.isFinite(at) && at > latest) {
+      latest = at;
+      answer = time;
+    }
+  }
+  return answer;
+}
+
+/**
  * Set or clear one of a session's own two bits, and say so.
  *
  * A session's `IsRead` and `IsArchived` are the host's that runs it rather
@@ -71,6 +122,18 @@ export function sessionFlag(
   }
   ctx.kept.setFlags(idOf(uri), after);
   ctx.keepName(idOf(uri));
+  /*
+   * An archive or a restore counts as an update of the session, so its row
+   * moves to now - and never back, where the time it had is still ahead, as
+   * VS Code's host keeps it. Kept in the store beside the bit, because a
+   * session that sleeps for its archive or is listed by a host started after
+   * a restart has to answer it too.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostStateManager.ts#L136-L143
+   */
+  if (bit === Status.IsArchived) {
+    const now = ctx.options.now?.() ?? new Date();
+    ctx.kept.setArchivedAt?.(idOf(uri), undefined, archivedModifiedAt(sessionModifiedTime(ctx, uri), now));
+  }
   // Every client watching, and the catalogue: a flag one client sets is a flag
   // the others have to see, which is what having a host for this buys over
   // each client keeping its own.
@@ -146,6 +209,18 @@ export function chatFlag(
   const before = chatBits(ctx, session, chat);
   const after = on ? before | bit : before & ~bit;
   if (after === before) return false;
+  /*
+   * An archive or a restore counts as an update of the chat, as it does of a
+   * session: the chat's row moves to now, and never back where its time is
+   * still ahead. Kept beside the bit, because no chat action carries the new
+   * time and the catalogue reads it from here.
+   */
+  let modifiedAt: string | undefined;
+  if (bit === Status.IsArchived) {
+    const now = ctx.options.now?.() ?? new Date();
+    modifiedAt = archivedModifiedAt(chatModifiedTime(ctx, session, chat), now);
+    ctx.kept.setArchivedAt?.(idOf(session), chat, modifiedAt);
+  }
   ctx.kept.setChatFlags(idOf(session), chat, after);
   ctx.dispatch(chat, action ?? (bit === Status.IsRead
     ? { type: 'chat/isReadChanged', isRead: on }
@@ -153,11 +228,15 @@ export function chatFlag(
   /*
    * A running chat's row follows its state as every action on it moves it. A
    * chat of a session nothing is running has no backend to follow, so its row
-   * is said here: idle, with its bits, or what its held state says.
+   * is said here: idle, with its bits, or what its held state says. An archive
+   * says its new time either way, since the state's own time did not move.
    */
   if (ctx.sessionHolding(chat) === undefined) {
     const status = Number(ctx.stateOf(chat)?.status ?? (Status.Idle | after));
-    ctx.dispatch(session, { type: 'session/chatUpdated', chat, changes: { status } });
+    ctx.dispatch(session, { type: 'session/chatUpdated', chat, changes: { status, ...(modifiedAt === undefined ? {} : { modifiedAt }) } });
+    ctx.markSummaryDirty(session);
+  } else if (modifiedAt !== undefined) {
+    ctx.dispatch(session, { type: 'session/chatUpdated', chat, changes: { modifiedAt } });
     ctx.markSummaryDirty(session);
   }
   return true;
@@ -292,7 +371,7 @@ export function chatAction(
   const {
     admitted, beginOrRun, beginTurn, beside, byChat, charge, charged, getProviderForChat, chatConfig,
     contributedDefaults, decided,
-    described, dispatch, fire, kept, known, leadOf, lifeOf, lives, log, messageAttachments,
+    described, dispatch, fire, forgetWorkingDirectories, kept, known, leadOf, lifeOf, lives, log, messageAttachments,
     messageFrom, modelIn, names, ownerFor, owners, restoreSession, pluginsMoved, principalFor, propertyOf, putIn, renameChat,
     renameSession, restart, relaunchChat, restarting, rootConfig, served, sessionFor, sessionMachines, sessions, spawn, starting,
     statusOf, subagents, markSummaryDirty, value, unavailableProvider, wake, hold,
@@ -2595,6 +2674,9 @@ export function chatAction(
      */
     case 'chat/truncated': {
       const turnId = typeof action.turnId === 'string' ? action.turnId : undefined;
+      // A truncation may have taken the folder list from the agent's history,
+      // so the next turn says it again.
+      forgetWorkingDirectories(session.chatUri);
       // The backend's turns with this host's local turns in their places, as
       // the reference reads a chat's turns, a local one among them.
       const all = ctx.liveTurnsOf(session.uri, session.chatUri, session.allTurns() as Bag[]);

@@ -11,7 +11,7 @@
  * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/docs/guide/reconciliation.md
  */
 
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -308,5 +308,40 @@ describe('what the host answers', () => {
     await settle();
     expect(said()).toEqual([['changeset/fileSet', C]]);
     await host.close();
+  });
+});
+
+/*
+ * The new ids sit beside the old ones until ahpapp moves. On Uncommitted the
+ * act is `discard`'s, and `revert` stays on the scopes a turn captured.
+ * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostDiscardChangesOperationHandler.ts#L496-L504
+ */
+describe('the ids a scope offers', () => {
+  it('offers discard-changes beside discard on Uncommitted, restores with either, and keeps revert on Session Changes', async () => {
+    const dir = repository();
+    const path = join(dir, 'base.txt');
+    writeFileSync(path, 'changed\n');
+    const source = gitChanges();
+    await source.refresh?.(dir);
+
+    const uncommitted = source.operations?.(dir, 's1', 'uncommitted').map((one) => one.id) ?? [];
+    expect(uncommitted).toEqual(expect.arrayContaining(['discard', 'discard-changes']));
+
+    const restore = (operationId: string) => source.invoke?.({
+      dir, session: 's1', scope: 'uncommitted', operationId, target: { kind: 'resource', resource: uriOf(path) },
+    });
+    await restore('discard-changes');
+    expect(readFileSync(path, 'utf8')).toBe('base\n');
+    writeFileSync(path, 'changed again\n');
+    await restore('discard');
+    expect(readFileSync(path, 'utf8')).toBe('base\n');
+
+    // A turn's captured file is what puts the old revert on a scope.
+    const made = join(dir, 'made.txt');
+    writeFileSync(made, 'made\n');
+    await source.observe?.(dir, 's1', 't1', made, 'before', '');
+    await source.observe?.(dir, 's1', 't1', made, 'after', 'made\n');
+    expect(source.operations?.(dir, 's1', 'session').map((one) => one.id)).toEqual(['revert']);
+    expect(source.operations?.(dir, 's1', 'turn/t1').map((one) => one.id)).toEqual(['revert']);
   });
 });

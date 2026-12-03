@@ -5,6 +5,7 @@ import { MULTIPLE_CHAT_PROVIDERS, multipleChatProvidersOn } from '../vscoderootc
 import { uriOf } from '../resources/fileuri.js';
 import { bag, str } from '../utils/values.js';
 import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
+import { SCHEDULED_CHAT_EXISTING_CONVERSATION } from '../vscode/scheduledchat.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
 import { dispatchNeeds, heldToGrants } from './gate.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
@@ -673,6 +674,9 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
             'vscode.automationHistory': true,
             'vscode.automationHistoryReceipts': true,
             'vscode.automationHistoryDeletionState': true,
+            // A scheduled chat may be delivered into a chat that already exists.
+            // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts#L84-L104
+            [SCHEDULED_CHAT_EXISTING_CONVERSATION]: true,
           } : {}),
           /*
            * The automations catalogue narrowed to one owner, as an RFC 6570

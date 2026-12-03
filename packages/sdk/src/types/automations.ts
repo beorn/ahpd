@@ -221,7 +221,7 @@ export interface StartSession {
    * nine with nobody at the keyboard is otherwise a row with no account of
    * itself, sitting among rows somebody typed.
    */
-  origin?: { kind: `${SessionOriginKind}`; automation: string; run: string };
+  origin?: { kind: `${SessionOriginKind}`; automation: string; run: string; purpose?: 'scheduledChat' };
   /**
    * Moves the run to `running`, called by the host as the run's turn starts.
    *

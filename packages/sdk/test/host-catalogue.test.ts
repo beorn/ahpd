@@ -10,6 +10,7 @@ import { uriOf } from '../src/resources/resources.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { fileSessions } from './support/restart-stores.js';
 import type { Request } from '../src/types/rpc.js';
+import type { Bag } from '../src/types/common.js';
 import type { HostOptions } from '../src/types/host.js';
 import type { Users } from '../src/types/users.js';
 import {
@@ -685,6 +686,136 @@ describe('the flags a client sets', () => {
       items: { status: number }[];
     };
     expect(listed.items[0]?.status).toBe(1 | 64);
+  });
+});
+
+/*
+ * An archive or a restore counts as an update: the time a session or a chat
+ * answers with moves to now, and never back, as VS Code's host keeps it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostStateManager.ts#L136-L143
+ */
+describe('the time an archive moves', () => {
+  type Client = ReturnType<ReturnType<typeof createHost>['accept']>;
+
+  /** The row a client's listing answers for a session, as the catalogue carries it. */
+  const listedRow = async (client: Client, resource: string): Promise<Bag | undefined> =>
+    ((await client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } })) as { items: Bag[] })
+      .items.find((one) => one.resource === resource);
+
+  /** The `modifiedAt` of a row a listing answers, as an ISO time. */
+  const modifiedAtOf = async (client: Client, resource: string): Promise<string> => {
+    const row = await listedRow(client, resource);
+    return String(row?.modifiedAt ?? '');
+  };
+
+  /** An archive or a restore of a session, as a client offers it. */
+  const sessionArchived = (client: Client, channel: string, isArchived: boolean) =>
+    client.handle({ method: 'dispatchAction', params: { channel, action: { type: 'session/isArchivedChanged', isArchived } } });
+
+  /** An archive of a chat, as a client offers it. */
+  const chatArchived = (client: Client, channel: string, isArchived: boolean) =>
+    client.handle({ method: 'dispatchAction', params: { channel, action: { type: 'chat/isArchivedChanged', isArchived } } });
+
+  /** Long enough that a time taken now is later than one taken before. */
+  const later = async (): Promise<void> => { await new Promise((r) => { setTimeout(r, 25); }); };
+
+  it('moves a listed session to now when it is archived, and again when it is restored', async () => {
+    sdk.sessions.push({ sessionId: 'old', summary: 'Older', lastModified: ago(HOUR), cwd: WORK });
+    const client = open();
+    await client.handle(hello(['0.9.0']));
+    await showExternal(client);
+    const uri = 'ahp-session:/old';
+    const before = await modifiedAtOf(client, uri);
+    expect(Date.parse(before)).toBeLessThan(ago(MINUTE));
+
+    await later();
+    await sessionArchived(client, uri, true);
+    await settle();
+    const archived = await modifiedAtOf(client, uri);
+    expect(Date.parse(archived)).toBeGreaterThan(Date.parse(before));
+
+    await later();
+    await sessionArchived(client, uri, false);
+    await settle();
+    expect(Date.parse(await modifiedAtOf(client, uri))).toBeGreaterThan(Date.parse(archived));
+  });
+
+  it('never moves a time that is still ahead back to now', async () => {
+    const ahead = Date.now() + DAY;
+    const aheadIso = new Date(ahead).toISOString();
+    sdk.sessions.push({ sessionId: 'old', summary: 'Older', lastModified: ahead, cwd: WORK });
+    const client = open();
+    await client.handle(hello(['0.9.0']));
+    await showExternal(client);
+    const uri = 'ahp-session:/old';
+    expect(await modifiedAtOf(client, uri)).toBe(aheadIso);
+
+    await sessionArchived(client, uri, true);
+    await settle();
+    expect(await modifiedAtOf(client, uri)).toBe(aheadIso);
+  });
+
+  it('answers the same time from a new host on the same store', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-archive-'));
+    try {
+      sdk.sessions.push({ sessionId: 'old', summary: 'Older', lastModified: ago(HOUR), cwd: WORK });
+      const first = serving(WORK, [], { sessions: fileSessions({ dir }) });
+      const client = first.accept(peer());
+      await client.handle(hello(['0.9.0']));
+      await showExternal(client);
+      const uri = 'ahp-session:/old';
+
+      await later();
+      await sessionArchived(client, uri, true);
+      await settle();
+      const archived = await modifiedAtOf(client, uri);
+      // The store writes a row on the next tick, which the restart follows.
+      await later();
+
+      // A daemon that came back on the same file, listing the same session.
+      const second = serving(WORK, [], { sessions: fileSessions({ dir }) });
+      const again = second.accept(peer());
+      await again.handle(hello(['0.9.0']));
+      await showExternal(again);
+      expect(await modifiedAtOf(again, uri)).toBe(archived);
+    }
+    finally { clearFolder(dir); }
+  });
+
+  it('moves a chat and its session to now when the chat is archived', async () => {
+    const started = await running();
+    const { client, peer: p, uri, chatUri } = started;
+    // Something said in its default chat, so the session is listed.
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } } },
+    });
+    await settle();
+    await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 4 });
+    await settle();
+    const chat = 'ahp-chat:/second';
+    await client.handle({ method: 'createChat', params: { channel: uri, chat } });
+    await client.handle({ method: 'subscribe', params: { channel: chat } });
+    const opened = await client.handle({ method: 'subscribe', params: { channel: chat } }) as {
+      snapshot: { state: Bag };
+    };
+    const before = String(opened.snapshot.state.modifiedAt ?? '');
+    p.notes.length = 0;
+
+    await later();
+    await chatArchived(client, chat, true);
+    await settle();
+    const moved = actions(p, uri)
+      .filter((e) => e.action.type === 'session/chatUpdated' && e.action.chat === chat)
+      .map((e) => (e.action.changes as Bag | undefined)?.modifiedAt)
+      .filter((one): one is string => typeof one === 'string');
+    // Said once by the archive, or again by a backend opening after it: either
+    // way the time it carries is the same.
+    expect(moved.length).toBeGreaterThanOrEqual(1);
+    const at = moved.at(-1) as string;
+    expect(Date.parse(at)).toBeGreaterThan(Date.parse(before));
+    // The chat's time rolls into its session's, as its own row does.
+    expect(Date.parse(await modifiedAtOf(client, uri))).toBeGreaterThanOrEqual(Date.parse(at));
   });
 });
 

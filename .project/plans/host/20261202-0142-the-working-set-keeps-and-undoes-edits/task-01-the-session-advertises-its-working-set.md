@@ -1,6 +1,6 @@
 ---
 title: The session advertises its Working Set
-status: todo
+status: done
 depends: []
 layer: "sdk sessions, sdk host"
 refs:
@@ -40,3 +40,8 @@ Its rows are the agent's edits since each file's last keep, against a baseline t
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- **Done so far:** the session advertises `working-set`, "Working Set", beside Session Changes, and a chat's catalogue leaves it out. `gitChanges` keeps each session's unkept edits by resolved path, folds a person's change between the agent's turns into the baseline, and serves each row's baseline and the file now from `ahp-edit://`. `changes-working-set.test.ts` passed 3 of 3.
+- **Next action:** none.
+- **Open questions:** none.
+- **Watch out for:** the scope is advertised when the session has captured a turn. A restart with no new edit advertises none, which is the accepted risk in the plan.

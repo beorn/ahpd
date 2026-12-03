@@ -115,4 +115,20 @@ describe('the host still checks each value itself', () => {
     expect(warnings[0]).toBe('/tmp/config.json: mcpServers.number.headers.Authorization must be text or { "$secret": "<name>" }; ignored');
     expect(warnings[1]).toContain('/tmp/config.json: mcpServers.unscoped.headers.Authorization: issues-token is not a secret name');
   });
+
+  it('takes an env value that names a vault secret', () => {
+    const entry = { type: 'stdio', command: 'mcp-files', env: { T: { $secret: 'host:t' }, KEPT: 'plain' } };
+    expect(() => check(entry, mcpServerSchema as JsonSchema, 'mcpServers.files')).not.toThrow();
+    expect(mcpServers({ files: entry }, () => '/tmp/config.json')).toEqual({ servers: { files: entry }, warnings: [] });
+  });
+
+  it('leaves out an env value that is neither text nor a reference, naming it in one line', () => {
+    const { servers, warnings } = mcpServers(
+      { broken: { type: 'stdio', command: 'mcp-files', env: { T: 3 } } },
+      () => '/tmp/config.json',
+    );
+
+    expect(servers).toEqual({});
+    expect(warnings).toEqual(['/tmp/config.json: mcpServers.broken.env.T must be text or { "$secret": "<name>" }; ignored']);
+  });
 });

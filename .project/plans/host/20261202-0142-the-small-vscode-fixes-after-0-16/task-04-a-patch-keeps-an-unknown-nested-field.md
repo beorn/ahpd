@@ -1,6 +1,6 @@
 ---
 title: A patch keeps an unknown nested field
-status: todo
+status: done
 depends: []
 layer: "sdk, server"
 refs:
@@ -30,3 +30,9 @@ A test pins that an automation keeps an unknown nested field through a patch tha
 
 ## Resume
 
+Built.
+One test in `packages/server/test/automation-files.test.ts` creates an automation whose trigger's schedule holds `vendor: { mode: kept }`.
+A title-only patch keeps it, and a new store built from the file reads it back, so the field survives the store and its file.
+A patch that carries the trigger replaces it whole, and another new store reads a trigger with no `vendor`.
+The test file passes, as do `tsc --noEmit` and `pnpm boundary`.
+No change was needed in `automations.ts` or `scheduled.ts`: the top-level spread already leaves an unnamed object alone and a named one replaces it whole.

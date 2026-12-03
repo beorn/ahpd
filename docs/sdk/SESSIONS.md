@@ -72,6 +72,8 @@ A row also carries `changes`, the diff stat a client draws beside it: how many f
 
 Each chat the session lists carries counts of its own on its entry, which a session's `chats` and its row's chats both show, as [VS Code's host](https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostChangesetService.ts#L1724-L1828) sets each listed chat's aggregate. The default chat carries the session's own **Session Changes**, a worktree session's included; any other chat carries the edits its own tools were seen to write, across its turns; a worker carries none. They move with the session's counts, are said by `session/chatUpdated`, and are kept per chat, so a listed session's chats carry them after a restart. What a chat's tools wrote is held in memory, so after a restart a chat other than the default keeps the counts it was saved with until its next edit, which counts what this process saw.
 
+Every folder of a session after the first has its own Git state, GitHub repository and pull request, published under that folder's own key, as VS Code's host keeps them; a commit in one folder reads that folder again and no other. A later folder that is not a Git repository is listed in `vscode.nonRepositoryFolders`. A folder that is not a repository is looked into one level deep, and each repository found there gets its Git state under its own root. `vscode.sessionRepositories` maps each folder to its repositories, `folder` for the one it is in and `nested` for one found inside it, and is published only when it says something a window cannot tell otherwise: a nested repository, a folder below its repository's root, or more than one folder in a repository. As VS Code bounds it, at most 16 folders are looked at and 16 repositories read.
+
 ## Pull requests
 
 `_meta['ahpd.pullRequests']` holds what GitHub says of each pull request a session shows, keyed by its URL. A session shows its folder's pull requests, the ones under `_meta.github.pullRequestUrls`, and its own: the ones it recorded as artifacts and the ones associated with it. Another session's own pull requests in the same folder are not in its map. `_meta.github` stays as VS Code's host writes it, and this key is beside it.
@@ -155,6 +157,14 @@ A forced removal keeps the tree's uncommitted work in a hidden ref, `refs/vscode
 The window has five requests of its own for trees it makes for itself, made when `initialize` says `_meta['vscode.detachedWorktrees']`: create, claim, archive and unarchive, delete, and reconcile. A tree the window asks for is cut for a creating session whose tree is pending, from that session's folder and config, and is the window's alone: the session's own tree is still its first send's to make. Archiving or deleting one takes it off the disk once nothing uses it and keeps its branch; a tree with work nobody committed stays, as a session's own does. [AHP.md](AHP.md#worktrees-the-window-manages) has each request.
 
 A worktree the host made is trusted when the repository it came from is.
+
+## The Working Set
+
+A session's **Working Set** is the agent's edits that the person has not kept. It is a changeset at `<session>/changeset/working-set`, listed on the session channel beside Session Changes and left out of a chat's catalogue. A folder that is not a git repository has one too, because its rows are not git's: they are the sides captured as the session's tools ran, with the person's own changes folded into each file's baseline.
+
+Its operations are VS Code's `accept-changes` and `discard-changes`, and both take a file or a range of lines. Accept Changes keeps the file, or the hunks a range touches, so a later undo of the session leaves them; a kept file stays listed with the hunks the range did not reach. The kept content is written under `refs/agents/<session>/kept` in a repository, and on the session's own row where there is no git, so a keep survives a restart and goes with the session. Discard Changes reverses the agent's hunks since the last keep on the file as it is now, so a line the person added stays and a hunk already accepted stays; a hunk a later change overlaps is refused. A file the session created is removed, and the agent hears what was undone on its next turn.
+
+Uncommitted offers `discard-changes` beside `discard`, and there both restore the file from Git. `discard` and `revert` stay advertised until ahpapp moves to the new ids: ahpapp shows its revert button only when the operation list holds `revert` (`useSession.ts:588`, ahpapp `edd4e3a`).
 
 ## Commands
 

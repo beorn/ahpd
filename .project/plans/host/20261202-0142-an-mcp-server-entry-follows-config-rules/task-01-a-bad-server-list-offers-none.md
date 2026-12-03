@@ -1,6 +1,6 @@
 ---
 title: A bad server list offers none
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:

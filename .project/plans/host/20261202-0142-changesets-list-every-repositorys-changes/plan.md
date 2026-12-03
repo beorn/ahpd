@@ -1,7 +1,7 @@
 ---
 title: Changesets list every repository's changes
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -60,7 +60,7 @@ changeset read -> each repository of the session's folders (at most 16) -> git s
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-changeset-merges-its-repositories](task-01-a-changeset-merges-its-repositories.md) | todo | - |
+| [01 - a-changeset-merges-its-repositories](task-01-a-changeset-merges-its-repositories.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -68,8 +68,8 @@ changeset read -> each repository of the session's folders (at most 16) -> git s
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-changeset-merges-its-repositories.md](task-01-a-changeset-merges-its-repositories.md).
+- **Done so far:** task 01 is built: every repository is read and merged, and a failed one is named.
+- **Next action:** none; the plan's one task is done and the plan waits for the reviewer.
 - **Open questions:** none.
 - **Watch out for:** operations on a merged row run in the row's own repository.
 

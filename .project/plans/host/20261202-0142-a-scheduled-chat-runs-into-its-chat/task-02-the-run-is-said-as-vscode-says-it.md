@@ -1,6 +1,6 @@
 ---
 title: The run is said as VS Code says it
-status: todo
+status: done
 depends:
   - task-01-a-scheduled-chat-runs-into-its-chat.md
 layer: "sdk"
@@ -35,4 +35,9 @@ An automation's entry carries `_meta['vscode.oneTimeRun']` once its one-time run
 - A reload reads the same entry back from the file.
 
 ## Resume
+
+Done in `packages/sdk/src/automations/automations.ts`, `packages/sdk/src/host/automations.ts`, `packages/sdk/src/types/automations.ts`, `packages/sdk/src/types/sessions.ts` and `packages/sdk/src/sessions/sessions.ts`, with tests in `packages/sdk/test/automations.test.ts` and `packages/server/test/scheduled-one-time.test.ts`.
+The store keeps `_meta.ahpd.oneTimeRun` on the definition, and `entry` publishes the same run as `_meta['vscode.oneTimeRun']` beside `ahpd.owner`.
+The session origin carries `purpose: 'scheduledChat'` through the new-session, pinned and chat-target paths, and the file store reads it back.
+`pnpm exec tsc -p tsconfig.json --noEmit` passed, and both test files passed.
 

@@ -622,6 +622,7 @@ export function createHistory(ctx: HostContext): History {
       if (turns === undefined || ctx.stateOf(chat) === undefined) return turns;
       const owner = owners.get(session);
       const workers = owner === undefined ? [] : await restoredSubagents(id, owner, turns as unknown as WireTurn<Turn>[]);
+      ctx.forgetWorkingDirectories(chat);
       ctx.dispatch(chat, { type: 'chat/truncated' });
       ctx.dispatch(chat, {
         type: 'chat/turnsLoaded',

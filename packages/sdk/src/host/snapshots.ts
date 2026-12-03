@@ -53,7 +53,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
     about, leadOf,
     LOGS, TRACES, METRICS,
     nameOf, sessionOfChat, sessionChannel, sessionFor, resolveChatOwner,
-    changesetAt, operationsOf, shown, changesetsOf,
+    changesetAt, operationsOf, shown, changesetsOf, mergedStateOf,
     readFacts, startWatchingDir, describes,
     mergedConfig, sessionSchema, storedConfig, contributedDefaults,
     unavailableProvider, getChatOrigin, chatCatalogOf, movable, restoredSubagentSummary, activityOf,
@@ -530,7 +530,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
       // Somebody reads this directory's changesets now, so the source watches
       // what only git writes: staging, committing and checking out elsewhere.
       startWatchingDir(at.dir);
-      const state = await options.changes?.state(at.dir, idOf(at.owner), at.scope, at.base);
+      const state = await mergedStateOf(channel, at);
       if (!state) throw new RpcError(-32001, `No changeset at ${channel}`);
       /*
        * The verbs, alongside the files. Omitted when there are none, which

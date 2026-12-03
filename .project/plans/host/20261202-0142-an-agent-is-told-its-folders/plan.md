@@ -1,7 +1,7 @@
 ---
 title: An agent is told its folders
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -9,9 +9,9 @@ requires:
   - plans/host/20261202-0142-a-chat-adds-and-removes-its-folders/plan.md
 refs:
   - git://56177b1ec - the last commit that holds .project/briefs/a-chats-folders-change-and-each-folder-has-its-own-git.md
-  - "[code://packages/sdk/src/host/tooling.ts#L3152-L3170](../../../../packages/sdk/src/host/tooling.ts#L3152-L3170) - `turnInstructions`, what each turn is told, per session"
+  - "[code://packages/sdk/src/host/tooling.ts#L3186-L3320](../../../../packages/sdk/src/host/tooling.ts#L3186-L3320) - `turnInstructions`, the block and the told state"
   - "[code://packages/sdk/src/types/agent.ts#L464-L472](../../../../packages/sdk/src/types/agent.ts#L464-L472) - `instructions` on a turn"
-  - "[code://packages/sdk/src/host/history.ts#L590-L600](../../../../packages/sdk/src/host/history.ts#L590-L600) - where a chat is truncated"
+  - "[code://packages/sdk/src/host/history.ts#L592-L600](../../../../packages/sdk/src/host/history.ts#L592-L600) - where a chat is truncated"
   - "[code://packages/agent-claude/src/session/query.ts#L517](../../../../packages/agent-claude/src/session/query.ts#L517) - Claude gets the extra folders as `additionalDirectories`"
   - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/workingDirectoriesContext/workingDirectoriesContextContribution.ts#L45-L200 - the `<working_directories>` instruction and when it is sent
 ---
@@ -64,7 +64,7 @@ turn starts -> chat has 2+ folders and the list is not told yet -> roots resolve
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-turn-says-the-working-directories](task-01-a-turn-says-the-working-directories.md) | todo | - |
+| [01 - a-turn-says-the-working-directories](task-01-a-turn-says-the-working-directories.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -72,14 +72,14 @@ turn starts -> chat has 2+ folders and the list is not told yet -> roots resolve
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-turn-says-the-working-directories.md](task-01-a-turn-says-the-working-directories.md), after the chat-folders plan.
+- **Done so far:** [task-01-a-turn-says-the-working-directories.md](task-01-a-turn-says-the-working-directories.md) is done. The block, the roots four at a time, the told state and the truncation clears are in. 8 tests pass; `tsc` and `boundary` are clean.
+- **Next action:** The reviewer runs the sdk suite and commits; the plan stays `active` until they mark it.
 - **Open questions:** none.
-- **Watch out for:** a turn that never reached the agent leaves the list untold.
+- **Watch out for:** a turn that never reached the agent leaves the list untold. VS Code's block has two more lines, a shared checkout's `(shared checkout, not isolated)` mark with its sentence that points at `isolate_session` with the folder's path, and the in-place sentence under `worktreeFolders: all`. Both are left out until `host/20261202-0142-isolate-session-takes-its-folders` gives `isolate_session` its folders (task 01) and the `worktreeFolders` key (task 04): today's `isolate_session` takes no arguments, so the sentence would send the agent to a call that fails (review, 2026-12-02).
 
 ## Final verification checklist
 
-- [ ] A chat with two folders gets the block on its first turn and not on its second.
-- [ ] After a folder change or a truncation, the next turn gets the block again.
-- [ ] A chat with one folder never gets it.
+- [x] A chat with two folders gets the block on its first turn and not on its second.
+- [x] After a folder change or a truncation, the next turn gets the block again.
+- [x] A chat with one folder never gets it.
 - [ ] The sdk suite passes.

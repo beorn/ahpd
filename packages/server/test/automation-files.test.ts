@@ -80,6 +80,41 @@ describe('one automation is one Markdown file', () => {
     expect(store.get(ONE)).toEqual(made);
   });
 
+  it('keeps a field the protocol does not know through a patch, and drops it on a whole trigger', () => {
+    const clock = standing();
+    const first = scheduledAutomations({ dir: folder, state, now: clock.now, timer: clock.timer });
+    first.create(ONE, {
+      ...nightly(),
+      triggers: [{
+        id: 't1',
+        kind: 'schedule',
+        schedule: { expression: '0 9 * * *', timeZone: 'UTC', vendor: { mode: 'kept' } },
+      }],
+    });
+    // A patch that names the title leaves the trigger, and what it holds, as
+    // the automation had it.
+    first.update(ONE, { title: 'Renamed' });
+    expect(textOf('one')).toContain('vendor:');
+    first.close?.();
+
+    // A daemon that comes back reads the definition from the file.
+    store = scheduledAutomations({ dir: folder, state, now: clock.now, timer: clock.timer });
+    expect((store.get(ONE)?.definition.triggers as Bag[])[0]).toMatchObject({
+      schedule: { vendor: { mode: 'kept' } },
+    });
+
+    // A patch that carries the trigger replaces it whole, as a replacement
+    // object does: a member the protocol does not know goes with the rest.
+    store.update(ONE, { triggers: [{ id: 't1', kind: 'schedule', schedule: { expression: '0 10 * * *', timeZone: 'UTC' } }] });
+    store.close?.();
+    store = scheduledAutomations({ dir: folder, state, now: clock.now, timer: clock.timer });
+    expect((store.get(ONE)?.definition.triggers as Bag[])[0]).toEqual({
+      id: 't1',
+      kind: 'schedule',
+      schedule: { expression: '0 10 * * *', timeZone: 'UTC' },
+    });
+  });
+
   it('keeps the message as plain text below the frontmatter', () => {
     const clock = standing();
     store = scheduledAutomations({ dir: folder, state, now: clock.now, timer: clock.timer });

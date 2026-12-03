@@ -120,13 +120,19 @@ const held = (state: string): Held => (existsSync(state)
 const realSetTimeout = setTimeout;
 const wait = (ms: number): Promise<void> => new Promise((resolve) => { realSetTimeout(resolve, ms); });
 
-/** Yield to the event loop until the check holds, for a real subprocess. */
-const until = async (check: () => boolean, times = 1000): Promise<void> => {
-  for (let i = 0; i < times; i++) {
+/**
+ * Yield to the event loop until the check holds, for a real subprocess, for
+ * the same time on every system: a count of tries is three times as long on
+ * Windows, whose timers fire every 15 ms or so. `Date.now` is real here, since
+ * the cases fake only the timeouts.
+ */
+const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
     if (check()) return;
     await wait(5);
   }
-  throw new Error(`still waiting after ${times} tries`);
+  throw new Error(`still waiting after ${String(ms)} ms`);
 };
 
 const settle = async (times = 30): Promise<void> => {

@@ -26,7 +26,7 @@ import { agentRefusal, HOSTS_OWN, bangCommand, noProvider, REMOVED_TURN } from '
 import { BINDINGS_KEY, checkBindings } from '../connectors/bindings.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import type { Bag } from '../types/common.js';
-import type { Chosen, Session, MessageAttachment, MessageFrom } from '../types/session.js';
+import type { Chosen, Session, MessageAttachment, MessageFrom, TurnOptions } from '../types/session.js';
 import type { MessageChatAttachment } from '@microsoft/agent-host-protocol';
 import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
@@ -2438,42 +2438,48 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       if (held !== undefined && String(held.id ?? '') === turnId) {
         byChat.get(session.chatUri)?.say({ type: 'chat/turnStarted', turnId, startedAt: held.startedAt, message: held.message });
       }
-      let sending: void | Promise<void>;
-      try { sending = session.sendMessage(turnId, text, from === undefined ? undefined : sent, attachments, ctx.turnInstructions(session.uri)); }
-      catch (error) {
-        ended('sendFailed', error);
-        return undefined;
-      }
-      if (!deferred) return sending instanceof Promise ? sending.catch((error: unknown) => { ended('sendFailed', error); }) : undefined;
-      if (!(sending instanceof Promise)) {
-        ctx.materialized(session.uri);
-        return undefined;
-      }
-      return sending.then(
-        // Brought up, whether or not its turn was stopped meanwhile.
-        () => { ctx.materialized(session.uri); },
-        (error: unknown) => {
-          /*
-           * A backend that ended the turn with its own error has said it
-           * already, and that error failed the creation; the rejection says
-           * nothing twice. A turn stopped before its backend could not start
-           * has said no error, and the rejection fails the creation itself.
-           */
-          const active = ctx.stateOf(session.chatUri)?.activeTurn as Bag | undefined;
-          if (active === undefined || String(active.id ?? '') !== turnId) {
-            forgetSender(turnId);
-            forgetKeys(turnId);
-            // With another turn running, that turn's send says whether the session is up.
-            if (active === undefined) {
-              ctx.failSessionCreationIfStillCreating(session.uri, {
-                errorType: 'sendFailed', message: error instanceof Error ? error.message : String(error),
-              });
-            }
-            return;
-          }
+      const hand = (options: TurnOptions): Promise<void> | undefined => {
+        // A turn stopped while its folders were read never reaches its backend.
+        if (stopped?.() === true) return undefined;
+        let sending: void | Promise<void>;
+        try { sending = session.sendMessage(turnId, text, from === undefined ? undefined : sent, attachments, options); }
+        catch (error) {
           ended('sendFailed', error);
-        },
-      );
+          return undefined;
+        }
+        if (!deferred) return sending instanceof Promise ? sending.catch((error: unknown) => { ended('sendFailed', error); }) : undefined;
+        if (!(sending instanceof Promise)) {
+          ctx.materialized(session.uri);
+          return undefined;
+        }
+        return sending.then(
+          // Brought up, whether or not its turn was stopped meanwhile.
+          () => { ctx.materialized(session.uri); },
+          (error: unknown) => {
+            /*
+             * A backend that ended the turn with its own error has said it
+             * already, and that error failed the creation; the rejection says
+             * nothing twice. A turn stopped before its backend could not start
+             * has said no error, and the rejection fails the creation itself.
+             */
+            const active = ctx.stateOf(session.chatUri)?.activeTurn as Bag | undefined;
+            if (active === undefined || String(active.id ?? '') !== turnId) {
+              forgetSender(turnId);
+              forgetKeys(turnId);
+              // With another turn running, that turn's send says whether the session is up.
+              if (active === undefined) {
+                ctx.failSessionCreationIfStillCreating(session.uri, {
+                  errorType: 'sendFailed', message: error instanceof Error ? error.message : String(error),
+                });
+              }
+              return;
+            }
+            ended('sendFailed', error);
+          },
+        );
+      };
+      const options = ctx.turnInstructions(session.uri, session.chatUri);
+      return options instanceof Promise ? options.then(hand) : hand(options);
     };
     let modelChanged: void | Promise<void>;
     try { modelChanged = applicable === undefined ? undefined : session.changeModel(applicable); }

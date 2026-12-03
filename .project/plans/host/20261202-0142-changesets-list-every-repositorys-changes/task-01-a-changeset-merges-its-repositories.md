@@ -1,6 +1,6 @@
 ---
 title: A changeset merges its repositories
-status: todo
+status: done
 depends: []
 layer: "sdk host, sdk sessions"
 refs:

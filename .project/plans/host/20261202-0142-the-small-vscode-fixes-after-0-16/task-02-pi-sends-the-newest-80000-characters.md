@@ -1,6 +1,6 @@
 ---
 title: pi sends the newest 80,000 characters
-status: todo
+status: done
 depends: []
 layer: "agent-pi"
 refs:
@@ -34,3 +34,9 @@ Each `bash_execution_update` sends at most the newest 80,000 characters of the c
 
 ## Resume
 
+- `COMMAND_OUTPUT_INLINE_CHAR_LIMIT` is 80,000, citing `codexTerminalOutput.ts`, in `mapping.ts`.
+- `PiCall.liveOutput` holds the bounded text, built from the bounded previous text and the delta.
+- `call.output` keeps the whole output; `bash_execution_update` sends `call.liveOutput` as its content.
+- The comment cites `9f04a0193e28#L1021-L1033`.
+- `agent-pi-mapping.test.ts` covers a short output, a delta past 80,000 characters, and the whole output kept on the call; `agent-pi-asking.test.ts` passes.
+- `tsc --noEmit` and `pnpm boundary` pass.

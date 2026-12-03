@@ -616,6 +616,30 @@ it.each([undefined, 'true', 1, null])('does not manufacture provenance from hist
   store.close?.();
 });
 
+it('keeps the times an archive moved a session and each of its chats to', () => {
+  const dir = join(root, 'sessions');
+  const store = fileSessions({ dir });
+  store.setArchivedAt?.('a', undefined, '2026-12-02T10:00:00.000Z');
+  store.setArchivedAt?.('a', 'ahp-chat:/a/one', '2026-12-02T10:00:01.000Z');
+  store.setArchivedAt?.('a', 'ahp-chat:/a/two', '2026-12-02T10:00:02.000Z');
+  store.flush?.();
+  store.close?.();
+
+  const second = fileSessions({ dir });
+  expect(second.archivedAt?.('a', undefined)).toBe('2026-12-02T10:00:00.000Z');
+  expect(second.archivedAt?.('a', 'ahp-chat:/a/one')).toBe('2026-12-02T10:00:01.000Z');
+  expect(second.archivedAt?.('a', 'ahp-chat:/a/two')).toBe('2026-12-02T10:00:02.000Z');
+
+  // One chat's time forgotten leaves its siblings', and the session's own, as they were.
+  second.setArchivedAt?.('a', 'ahp-chat:/a/two', undefined);
+  second.flush?.();
+  second.close?.();
+  const third = fileSessions({ dir });
+  expect(third.archivedAt?.('a', 'ahp-chat:/a/two')).toBeUndefined();
+  expect(third.archivedAt?.('a', 'ahp-chat:/a/one')).toBe('2026-12-02T10:00:01.000Z');
+  expect(third.archivedAt?.('a', undefined)).toBe('2026-12-02T10:00:00.000Z');
+});
+
 it('keeps one file per session, and writes only the one that changed', async () => {
   const dir = join(root, 'sessions');
   const store = fileSessions({ dir });

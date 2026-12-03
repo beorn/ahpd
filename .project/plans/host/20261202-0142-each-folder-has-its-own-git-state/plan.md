@@ -1,7 +1,7 @@
 ---
 title: Each folder has its own Git state
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -16,7 +16,7 @@ refs:
   - "[code://packages/sdk/src/repo/git.ts#L144-L176](../../../../packages/sdk/src/repo/git.ts#L144-L176) - the Git facts of one folder"
   - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentSessionRepositoriesMeta.ts#L6-L46 - `vscode.sessionRepositories`
   - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentSessionNonRepositoryFoldersMeta.ts#L6-L30 - `vscode.nonRepositoryFolders`
-  - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L876-L890 - how the host finds a folder's repositories, one level deep and bounded
+  - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133 - how the host discovers each folder's repositories, with its conditions
   - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/workbench/contrib/sessions/providers/agentHost/browser/agentHostSessionFolders.ts#L69-L147 - the window reads each folder's Git state from any host
 ---
 
@@ -51,7 +51,7 @@ session folders -> Git facts per folder -> gitData and githubData by folder key 
 | --- | --- | --- |
 | Every folder after the first has its own Git state under its folder scope | Softov, 2026-12-01, in the brief | 01 |
 | ahpd publishes `vscode.nonRepositoryFolders` and `vscode.sessionRepositories`, and looks one level into a folder that is not a repository | Softov, 2026-12-01, in the brief | 02 |
-| A nested repository is listed with `kind: 'nested'` and its own Git state, with VS Code's bounds | https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L876-L890 | 02 |
+| A folder in a repository names its own root, and a nested repository is listed with `kind: 'nested'`, with VS Code's bounds and conditions | https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133 | 02 |
 | Keys use the folder-keys plan's helper | (defaulted: one spelling for every key) | 01, 02 |
 
 ## Proposed architecture
@@ -64,8 +64,8 @@ session folders -> Git facts per folder -> gitData and githubData by folder key 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-later-folder-has-its-own-git](task-01-a-later-folder-has-its-own-git.md) | todo | - |
-| [02 - a-folder-names-its-repositories](task-02-a-folder-names-its-repositories.md) | todo | 01 |
+| [01 - a-later-folder-has-its-own-git](task-01-a-later-folder-has-its-own-git.md) | done | - |
+| [02 - a-folder-names-its-repositories](task-02-a-folder-names-its-repositories.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -73,8 +73,8 @@ session folders -> Git facts per folder -> gitData and githubData by folder key 
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-later-folder-has-its-own-git.md](task-01-a-later-folder-has-its-own-git.md).
+- **Done so far:** [task-01-a-later-folder-has-its-own-git.md](task-01-a-later-folder-has-its-own-git.md) and [task-02-a-folder-names-its-repositories.md](task-02-a-folder-names-its-repositories.md). Each folder of a session is read and published with its own git facts. A folder that is not a repository is named, and each repository one level inside it is listed with its own Git state. A folder that is in a repository names its own root, and the map is written only where VS Code writes it. `folder-git-state.test.ts` has 8 cases, all passing; `host-github.test.ts` has 35 and `changes-refresh.test.ts` has 45. `tsc` and `pnpm boundary` pass.
+- **Next action:** none. The plan's tasks are done, and the reviewer runs the suites.
 - **Open questions:** none.
 - **Watch out for:** a 1.148 window reads none of the new keys; a window from VS Code main reads them from any host.
 

@@ -1,5 +1,5 @@
 import { loggerOf } from '../src/log.js';
-import { mkdtempSync } from 'node:fs';
+import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { localPath, uriOf } from '../src/resources/fileuri.js';
 import { Status, idOf } from '../src/sessions/catalog.js';
 import { ROOT, createHost } from '../src/host.js';
 import { fileSessions } from '../src/sessions/sessions.js';
+import { chatScratchRoot } from '../src/host/chatworkspace.js';
 import { hostTools } from '../src/tools/index.js';
 import {
   filterSessions, openLink, serializeContext, serializeSession, sessionMeant, sessionTools, statusWords,
@@ -869,6 +870,104 @@ describe('what a session tool asks of the turn it runs in', () => {
     // delete, and the child is refused it exactly as the member is.
     expect(said(await call('delete_session', { session: theirs.held }, child)))
       .toBe("Only the session's owner can delete it.");
+  });
+
+  it('gives a chat of the current session a folder of its own, which the session lists', async () => {
+    const { host } = hosting({ member: MEMBER });
+    const { client, p } = await signing(host, 'member');
+    const uri = 'ahp-session:/lead';
+    await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude', workingDirectories: [uriOf(root)] } });
+    const chat = (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { defaultChat: string } };
+    }).snapshot.state.defaultChat;
+    await watching_(client, chat);
+    await saying(client, chat, 't1', 'hi');
+
+    const folder = join(root, 'a-chat-folder');
+    mkdirSync(folder, { recursive: true });
+    // The window that sent the turn vouches for a folder the session did not have.
+    const asked: string[] = [];
+    p.request = async (method) => {
+      asked.push(method);
+      return method === 'vscode/requestWorkspaceTrust' ? { trusted: true } : {};
+    };
+    const made = said(await call('create_session', {
+      relationship: 'currentSession', title: 'Nested', prompt: 'work', workspace: uriOf(folder),
+    }, 0));
+    expect(made).toMatch(/^Chat created in the current session/);
+    expect(asked).toContain('vscode/requestWorkspaceTrust');
+    await settle(8);
+
+    // The new chat's first turn is the newest CLI, and it runs in the folder.
+    expect(sessionQueries().at(-1)?.options.cwd).toBe(folder);
+    // The folder joined the session, so a client listing it reads it there.
+    const rows = JSON.parse(said(await call('list_sessions', {}, 0))) as {
+      sessions: { session: string; workingDirectories?: string[] }[];
+    };
+    expect(rows.sessions.find((one) => one.session === uri)?.workingDirectories).toContain(uriOf(folder));
+  });
+
+  it('gives a chat of a workspace-less quick chat a folder too', async () => {
+    const { host } = hosting({ member: MEMBER });
+    const { client, p } = await signing(host, 'member');
+    const lead = await opening(client, 'quick');
+    await saying(client, lead.chat, 't1', 'hi');
+
+    const folder = join(root, 'quick-chat-folder');
+    mkdirSync(folder, { recursive: true });
+    p.request = async (method) => method === 'vscode/requestWorkspaceTrust' ? { trusted: true } : {};
+    expect(said(await call('create_session', {
+      relationship: 'currentSession', title: 'Nested', prompt: 'work', workspace: uriOf(folder),
+    }, 0))).toMatch(/^Chat created in the current session/);
+    await settle(8);
+    expect(sessionQueries().at(-1)?.options.cwd).toBe(folder);
+  });
+
+  it('refuses a workspace that is not a plain folder, and keeps the session as it was', async () => {
+    const { host } = hosting({ member: MEMBER });
+    const { client } = await signing(host, 'member');
+    const lead = await opening(client, 'lead');
+    await saying(client, lead.chat, 't1', 'hi');
+
+    const chats = async (): Promise<string[]> => {
+      const current = JSON.parse(said(await call('get_current_session', {}, 0))) as { chats?: { openLink: string }[] };
+      return (current.chats ?? []).map((one) => one.openLink);
+    };
+    const before = await chats();
+    const scratch = uriOf(join(chatScratchRoot(), 'a-chat-of-its-own'));
+    for (const [input, text] of [
+      [{ workspace: 'relative/folder' }, 'must be an absolute file URI with no query or fragment'],
+      [{ workspace: `${uriOf(root)}?branch=main` }, 'must be an absolute file URI with no query or fragment'],
+      [{ workspace: `${uriOf(root)}#top` }, 'must be an absolute file URI with no query or fragment'],
+      [{ workspace: scratch }, "is a chat's own scratch folder"],
+    ] as [Record<string, unknown>, string][]) {
+      const refused = await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', ...input }, 0);
+      expect(said(refused), JSON.stringify(input)).toContain(text);
+      expect(refused.isError, JSON.stringify(input)).toBe(true);
+    }
+    expect(await chats()).toEqual(before);
+  });
+
+  it('refuses a workspace with currentSession where the agent keeps one folder', async () => {
+    const { host } = hosting({ member: MEMBER }, {
+      agents: [{ ...claude({ paths: [root] }), multipleDirectories: false }],
+    });
+    const { client } = await signing(host, 'member');
+    const lead = await opening(client, 'lead');
+    await saying(client, lead.chat, 't1', 'hi');
+
+    const folder = join(root, 'one-folder-agent');
+    mkdirSync(folder, { recursive: true });
+    const refused = await call('create_session', {
+      relationship: 'currentSession', title: 'x', prompt: 'y', workspace: uriOf(folder),
+    }, 0);
+    expect(said(refused)).toContain('workspace is only valid when relationship is "independent"');
+    expect(refused.isError).toBe(true);
+
+    // A worktree stays refused with the current session, whatever the agent.
+    const tree = await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', worktree: true }, 0);
+    expect(said(tree)).toContain('worktree is only valid when relationship is "independent"');
+    expect(tree.isError).toBe(true);
   });
 
   it('lets a turn nobody sent read, and refuses it every write', async () => {

@@ -1,6 +1,6 @@
 ---
 title: Accept Changes keeps a file
-status: todo
+status: done
 depends: [task-01-the-session-advertises-its-working-set.md]
 layer: "sdk sessions, sdk host"
 refs:
@@ -44,3 +44,8 @@ The kept part leaves the Working Set until the agent edits it again, and the kee
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- **Done so far:** the Working Set advertises `accept-changes`, "Accept Changes" with icon `check`, on a file and on a range. A file keep records the file's content; a range keep records the baseline with the hunks the range touches applied, and the untouched hunks stay listed. The keep is written under `refs/agents/<session>/kept` in a repository, or on the session's row through `keeps` and `setKeeps`, and it is removed with the checkpoints or the session. The Working Set reads the kept content as a file's baseline after a restart. `changes-working-set-accept.test.ts` passed 5 of 5.
+- **Next action:** none.
+- **Open questions:** none.
+- **Watch out for:** the host refuses a stale nonce before the source runs, so the source does not check it. A range keep applies the hunks it touches from the bottom up; keep that order.

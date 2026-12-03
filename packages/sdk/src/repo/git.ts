@@ -1,7 +1,8 @@
 /** What git can say about a directory the host serves. */
 
 import { existsSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { readdir } from 'node:fs/promises';
+import { basename, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ProjectInfo } from '@microsoft/agent-host-protocol';
 import { uriOf } from '../resources/fileuri.js';
@@ -219,5 +220,41 @@ export function gitBranches(): DirectoryFacts {
     },
     refreshProject,
     refresh,
+    /*
+     * One level deep, as VS Code's host finds the repositories of a folder
+     * that is not in one: each immediate subfolder with a `.git` entry is a
+     * repository root, and a folder already in a repository has none.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L876-L890
+     */
+    nestedRepositories: async (dir, limit) => {
+      if (limit <= 0 || !existsSync(dir)) return [];
+      // Also where the repository's root is above this folder: the folder is
+      // in a repository, and its own state is the folder's.
+      if (await git(dir, ['rev-parse', '--show-toplevel']) !== undefined) return [];
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      }
+      catch {
+        return [];
+      }
+      const found: string[] = [];
+      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (found.length >= limit) break;
+        // A clone keeps `.git` as a directory and a worktree as a file.
+        if (entry.isDirectory() && existsSync(join(dir, entry.name, '.git'))) found.push(join(dir, entry.name));
+      }
+      return found;
+    },
+    /*
+     * The root git places the folder in: the folder itself where it is the
+     * root, and the folder above it where the folder is inside a repository.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133
+     */
+    repositoryRoot: async (dir) => {
+      if (!existsSync(dir)) return undefined;
+      const root = await git(dir, ['rev-parse', '--show-toplevel']);
+      return root === undefined || root === '' ? undefined : resolve(root);
+    },
   };
 }

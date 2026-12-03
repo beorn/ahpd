@@ -36,6 +36,7 @@ import type { Policies } from './policies.js';
 import type { PayOrder } from '../usage/charge.js';
 import type { RecordStore } from './records.js';
 import type { Vault } from './vault.js';
+import type { ChatWorkspace } from '../host/chatworkspace.js';
 import type { Peer, Request, Defer } from './rpc.js';
 import type { ManagedSettingsPermissions } from './permissions.js';
 import type { SessionSandboxPolicy } from './sandbox.js';
@@ -98,6 +99,25 @@ export interface DirectoryFacts {
    * are counted against it rather than the branch's upstream.
    */
   refresh?(dir: string, baseRef?: string): Promise<boolean>;
+  /**
+   * The repository roots of the immediate subfolders of `dir`, at most
+   * `limit`, or none where `dir` is itself in a repository.
+   *
+   * One level only: a folder that is not a repository is looked into as VS
+   * Code's host looks into it, and nothing deeper.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L876-L890
+   */
+  nestedRepositories?(dir: string, limit: number): Promise<string[]>;
+  /**
+   * The root of the repository `dir` is in - `dir` itself where it is the
+   * root, or the folder above it where `dir` is inside one - or nothing where
+   * it is in no repository.
+   *
+   * Asked once for each folder of a session, so a window can name the folder's
+   * repository, and so a folder whose root is above it is known for one.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L1093-L1133
+   */
+  repositoryRoot?(dir: string): Promise<string | undefined>;
 }
 
 /** The files under a working directory, as a listing answers them. */
@@ -1954,6 +1974,14 @@ export interface ToolCall {
   mayOpen(session: string): boolean;
   /** The chats of a running session, the default first. Empty for one that is not running. */
   chats(session: string): { resource: string; title: string }[];
+  /**
+   * Whether the calling session's agent works in more than one folder.
+   *
+   * A chat of such a session may keep a folder of its own while the session
+   * holds the set, which is what a tool giving one chat a workspace asks
+   * before it offers the choice. False for a call with no session.
+   */
+  multipleDirectories(): boolean;
   /** Models any session here can run on, each with the provider it belongs to. */
   models(): { id: string; name: string; provider: string; configSchema?: Record<string, unknown> }[];
   /**
@@ -2055,6 +2083,11 @@ export interface ToolCall {
    * `config` is that backend's settings for this chat, checked against its
    * schema. Absent, the chat runs on what the session was given, less what its
    * backend does not own.
+   *
+   * `workspace` gives the new chat a folder of its own, through the same path a
+   * client's `createChat` with `vscode.chatWorkspace` takes: the folder joins
+   * the session and only this chat works in it. The agent has to keep a folder
+   * per chat.
    */
   createChat(session: string, options: {
     title?: string;
@@ -2063,6 +2096,8 @@ export interface ToolCall {
     modelOptions?: CreatedModelOptions;
     provider?: string;
     config?: Record<string, unknown>;
+    /** The folder the new chat works in, and only it. */
+    workspace?: ChatWorkspace;
     prompt: string;
     from: Bag;
   }): Promise<{ chat: string } & AllowedMore>;

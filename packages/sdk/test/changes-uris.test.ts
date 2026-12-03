@@ -550,6 +550,8 @@ describe('the changesets a session offers, in the order a client sees them', () 
     expect(source.scopes(dir, 'ahp-session:/s').map((one) => one.id)).toEqual([
       'uncommitted',
       'session',
+      // The Working Set follows Session Changes, as VS Code lists the two.
+      'working-set',
       'turn/{turnId}',
       'compare/{originalTurnId}/{modifiedTurnId}',
     ]);

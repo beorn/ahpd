@@ -1,7 +1,7 @@
 ---
 title: The small VS Code fixes after 0.16
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -79,10 +79,10 @@ bash_execution_update -> call.output (whole) -> newest 80,000 characters -> chat
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-archive-moves-the-modified-time](task-01-an-archive-moves-the-modified-time.md) | todo | - |
-| [02 - pi-sends-the-newest-80000-characters](task-02-pi-sends-the-newest-80000-characters.md) | todo | - |
-| [03 - a-peer-chat-has-its-own-session-changes](task-03-a-peer-chat-has-its-own-session-changes.md) | todo | - |
-| [04 - a-patch-keeps-an-unknown-nested-field](task-04-a-patch-keeps-an-unknown-nested-field.md) | todo | - |
+| [01 - an-archive-moves-the-modified-time](task-01-an-archive-moves-the-modified-time.md) | done | - |
+| [02 - pi-sends-the-newest-80000-characters](task-02-pi-sends-the-newest-80000-characters.md) | done | - |
+| [03 - a-peer-chat-has-its-own-session-changes](task-03-a-peer-chat-has-its-own-session-changes.md) | done | - |
+| [04 - a-patch-keeps-an-unknown-nested-field](task-04-a-patch-keeps-an-unknown-nested-field.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -91,10 +91,10 @@ bash_execution_update -> call.output (whole) -> newest 80,000 characters -> chat
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-an-archive-moves-the-modified-time.md](task-01-an-archive-moves-the-modified-time.md), after the archive sleep plan merges.
+- **Done so far:** planned 2026-12-02 from the brief; all four tasks are done.
+- **Next action:** the reviewer rebases at commit time and closes the plan.
 - **Open questions:** none.
-- **Watch out for:** a session's `modifiedAt` moves forward only in `modifiedOf`; the archive time must feed that, not replace it.
+- **Watch out for:** a session's `modifiedAt` moves forward only in `modifiedOf`; the archive time must feed that, not replace it. The reviewer rebases at commit time and resolves `changesets.ts` against what has merged, so this was built on the current tree.
 
 ## Final verification checklist
 

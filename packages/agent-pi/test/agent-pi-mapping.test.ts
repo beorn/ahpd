@@ -213,15 +213,38 @@ it('lands a shell delta on the call that opened the row, and drops an orphan', (
 /*
  * A content change replaces what a call shows, so each chunk of a shell's
  * output is added to what it printed before and the whole of it is said, as
- * VS Code's Codex mapping says a command's output.
- * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts#L971-L986
+ * VS Code's Codex mapping says a command's output - up to the limit the case
+ * below names.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts#L1021-L1033
  */
-it('says a shell\'s whole output so far with each chunk', () => {
+it('says a short shell\'s whole output with each chunk', () => {
   const one = turn();
   mapEvent(one, { type: 'tool_execution_start', toolCallId: 'c1', toolName: 'bash', args: { command: 'ls' } });
   mapEvent(one, { type: 'bash_execution_update', id: 'c1', delta: 'one\n' });
   const said = mapEvent(one, { type: 'bash_execution_update', id: 'c1', delta: 'two\n' });
   expect(said.map((action) => action.content)).toEqual([[{ type: 'text', text: 'one\ntwo\n' }]]);
+});
+
+/*
+ * Each delta republishes a shell's live output, so only its newest characters
+ * go out: a command's traffic to every client would otherwise grow with the
+ * square of its output. The whole output stays on the call for the result.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/codex/codexMapAppServerEvents.ts#L1021-L1033
+ */
+it('says the newest 80,000 characters of a shell\'s output, and keeps the whole for the result', () => {
+  const one = turn();
+  mapEvent(one, { type: 'tool_execution_start', toolCallId: 'c1', toolName: 'bash', args: { command: 'yes' } });
+  const wide = 'a'.repeat(80_000);
+  expect(mapEvent(one, { type: 'bash_execution_update', id: 'c1', delta: wide })[0]?.content)
+    .toEqual([{ type: 'text', text: wide }]);
+
+  const said = mapEvent(one, { type: 'bash_execution_update', id: 'c1', delta: 'b'.repeat(10) });
+  const expected = wide.slice(10) + 'b'.repeat(10);
+  expect(expected).toHaveLength(80_000);
+  expect(said[0]?.content).toEqual([{ type: 'text', text: expected }]);
+  // The whole output is what the call holds, and the bounded one what it shows.
+  expect(one.calls.get('c1')?.output).toBe(wide + 'b'.repeat(10));
+  expect(one.calls.get('c1')?.liveOutput).toBe(expected);
 });
 
 it('says nothing for an event it has no action for, rather than throwing', () => {

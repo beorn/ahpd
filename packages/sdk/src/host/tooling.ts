@@ -21,6 +21,8 @@ import { groupOf } from '../access/users.js';
 import { teamsOf } from '../usage/scopes.js';
 import { enablementKeyOf } from '../plugins/enablement.js';
 import { chatIdFor, schemeOf } from './channels.js';
+import { newChatScratchFolder, removeScratchFolder } from './chatworkspace.js';
+import type { ChatWorkspace } from './chatworkspace.js';
 import { chatUriFormatOf, mintPeerChatUri } from '../vscode/chatminting.js';
 import { withCustomizationSourceUri } from '../vscode/customizationsourceuri.js';
 import { filterChatConfigValues } from './chatconfig.js';
@@ -436,10 +438,18 @@ export interface Tooling {
    * What one turn of a session is given, for the backend to read when it begins.
    *
    * What the session's clients undid of its agent's edits since its last turn,
-   * told once, and for a session another window sent here whose clients can
-   * report back, how to report.
+   * told once, for a session another window sent here whose clients can report
+   * back, how to report, and for a chat of more than one folder the folders it
+   * works in, until its agent was told that list. A promise only where the
+   * folders' Git roots have to be read, so a turn in one folder, or one whose
+   * list was told already, is handed its options in the same tick.
    */
-  turnInstructions(uri: string): TurnOptions;
+  turnInstructions(uri: string, chatUri: string): TurnOptions | Promise<TurnOptions>;
+  /**
+   * A chat whose history was truncated was told nothing its agent still holds:
+   * its next turn says the folder list again.
+   */
+  forgetWorkingDirectories(chatUri: string): void;
   /**
    * An agent's changes to a file that an operation on `session`'s changeset
    * undid, told to the session's agent with its next turn.
@@ -479,6 +489,8 @@ interface ChatStart {
   modelOptions?: CreatedModelOptions;
   provider?: string;
   config?: Record<string, unknown>;
+  /** A folder of the new chat's own, which the session gains and other chats do not work in. */
+  workspace?: ChatWorkspace;
   prompt?: string;
   from?: Bag;
   /** What the chat was made from; `user` where absent. A `tool` origin names a chat of the same session. */
@@ -2459,6 +2471,59 @@ export function createTooling(ctx: HostContext): Tooling {
       if (asked.title !== undefined) persistChatTitle(at, chatUri, asked.title);
       // The default chat takes its own title from here, before the new chat is said.
       snapshotDefaultChatTitle(at);
+      /*
+       * The folder it was asked for, entered before the chat is said so a
+       * client that hears of it draws it there. The folder joins the session
+       * and only this chat works in it, as a client's `createChat` with
+       * `vscode.chatWorkspace` moves a chat. The window that sent the calling
+       * turn is asked about a folder the session did not have; one it already
+       * held was vouched for then. Nothing continues: the first prompt is sent
+       * after this.
+       */
+      if (asked.workspace !== undefined) {
+        const workspace = asked.workspace;
+        const directory = workspace.kind === 'scratch' ? await newChatScratchFolder() : workspace.folder;
+        const known = [held.workingDirectory, ...(held.additional ?? [])].filter((one): one is string => one !== undefined);
+        const turn = calling === undefined ? undefined : activeTurnOf(calling.chatUri);
+        const sender = turn === undefined ? undefined : sentBy.get(turn);
+        try {
+          await ctx.moveChatWorkspace(at, {
+            chat: chatUri,
+            directory,
+            isolation: workspace.kind === 'folder' && workspace.isolation === 'worktree',
+            ...(sender === undefined ? {} : { sender }),
+            continuation: false,
+            trust: workspace.kind === 'folder' && !known.includes(workspace.folder),
+            ...(workspace.kind === 'folder' && workspace.isolation === 'worktree' && workspace.baseBranch !== undefined
+              ? { baseBranch: workspace.baseBranch }
+              : {}),
+          });
+        }
+        catch (error) {
+          if (workspace.kind === 'scratch') await removeScratchFolder(directory);
+          // The chat the failed move took away is not one a client was told
+          // about, so nothing it kept stays behind.
+          const current = byChat.get(chatUri);
+          if (current !== undefined) {
+            try { await current.chat.close('dispose'); }
+            catch { /* the failure that got here is the one to report */ }
+            byChat.delete(chatUri);
+          }
+          held.chats.delete(chatUri);
+          ctx.chatRelaunches.delete(chatUri);
+          ctx.madeFrom.delete(chatUri);
+          ctx.chatInteractivity.delete(chatUri);
+          ctx.chatTools.delete(chatUri);
+          kept.setChatTitle(idOf(at), chatUri, '');
+          ctx.dropChat(at, chatUri);
+          ctx.forgetChatOutputs(at, chatUri);
+          ctx.forgetChatLocalTurns(at, chatUri);
+          ctx.closeState(chatUri);
+          throw error;
+        }
+        // The move started the chat again, and that is the one to say.
+        chat = held.chats.get(chatUri) ?? chat;
+      }
       dispatch(at, { type: 'session/chatAdded', summary: chatSummary(at, chatUri, chat) });
       // And the row: a client listing sessions reads a session's chats there.
       markSummaryDirty(at);
@@ -2677,6 +2742,8 @@ export function createTooling(ctx: HostContext): Tooling {
       return ownsSession(kept.owner(idOf(session)), person);
     },
     chats: chatsOf,
+    multipleDirectories: () =>
+      (sessions.get(uri)?.agent ?? (provider === undefined ? undefined : ctx.agents.get(provider)))?.multipleDirectories === true,
     models: modelsKnown,
     providers: providersKnown,
     agents: () => {
@@ -3048,6 +3115,8 @@ export function createTooling(ctx: HostContext): Tooling {
         return ownsSession(kept.owner(idOf(session)), caller.principal);
       },
       chats: chatsOf,
+      // A call with no session has no chat to keep a folder of its own.
+      multipleDirectories: () => false,
       models: modelsKnown,
       providers: providersKnown,
       agents: () => usableAgents(caller.principal, caller.root === true),
@@ -3466,6 +3535,77 @@ export function createTooling(ctx: HostContext): Tooling {
   ];
 
   /**
+   * The folder list each chat's agent was last told, by the chat, so that a
+   * list is said once and again only when it changes. The record is in memory:
+   * a host that starts again has told nobody anything.
+   */
+  const toldWorkingDirectories = new Map<string, string>();
+
+  /** Drop what a chat was told, for a truncation that may have taken it from the agent's history. */
+  const forgetWorkingDirectories = (chatUri: string): void => { toldWorkingDirectories.delete(chatUri); };
+
+  /** A folder's path as the block shows it: the path for a file, the URI itself for anything else. */
+  const displayPath = (uri: string): string => (uri.startsWith('file:') ? localPath(uri) : uri);
+
+  /**
+   * The Git facts of a folder: its repository root, exact and read by the
+   * worktrees port, and the GitHub repository the directories port notes.
+   *
+   * At most four roots are read at once, so a chat of many cold folders does
+   * not flood Git. A folder whose root cannot be read is not in a repository,
+   * as the reference's contribution treats a failed lookup.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/workingDirectoriesContext/workingDirectoriesContextContribution.ts#L98-L106
+   */
+  const repositoryFactsOf = async (folders: readonly string[]): Promise<{ root: string | undefined; gitHub: string | undefined }[]> => {
+    const facts = folders.map((uri) => {
+      const git = (options.directories?.meta(displayPath(uri)) as { git?: Bag } | undefined)?.git;
+      const owner = typeof git?.githubOwner === 'string' ? git.githubOwner : undefined;
+      const repository = typeof git?.githubRepo === 'string' ? git.githubRepo : undefined;
+      return { root: undefined as string | undefined, gitHub: owner === undefined || repository === undefined ? undefined : `${owner}/${repository}` };
+    });
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < folders.length) {
+        const index = next++;
+        const folder = folders[index];
+        if (folder === undefined) continue;
+        const dir = displayPath(folder);
+        try { facts[index]!.root = await options.worktrees?.repository(dir); }
+        catch (error) { log.warn(`could not read the repository of ${dir}: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, folders.length) }, worker));
+    return facts;
+  };
+
+  /**
+   * A chat's folders as the agent is told them, in VS Code's `<working_directories>` block.
+   *
+   * The primary folder first, then each other one. Paths are JSON-quoted with
+   * `<` and `>` escaped, so no folder name can end the block or add a line to
+   * it.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/workingDirectoriesContext/workingDirectoriesContextContribution.ts#L178-L201
+   */
+  const workingDirectoriesBlock = async (folders: readonly string[]): Promise<string> => {
+    const facts = await repositoryFactsOf(folders);
+    const quote = (path: string): string => JSON.stringify(path).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+    const describe = (index: number): string => {
+      const root = facts[index]?.root;
+      if (root === undefined) return 'Not a Git repository.';
+      const gitHub = facts[index]?.gitHub;
+      return `Git repository root: ${quote(root)}${gitHub === undefined ? '' : ` (GitHub: ${gitHub})`}.`;
+    };
+    const primary = folders[0] ?? '';
+    return [
+      '<working_directories>',
+      'You have read and write access to all of the following folders. Use absolute paths to work in a folder other than the current working directory.',
+      `* Primary folder: ${quote(displayPath(primary))} (the current working directory). ${describe(0)}`,
+      ...folders.slice(1).map((folder, offset) => `* Additional folder: ${quote(displayPath(folder))}. ${describe(offset + 1)}`),
+      '</working_directories>',
+    ].join('\n');
+  };
+
+  /**
    * What a turn of a session is told.
    *
    * What its clients undid of its agent's edits since the turn before, told
@@ -3476,24 +3616,49 @@ export function createTooling(ctx: HostContext): Tooling {
    * begins rather than as the words themselves, because neither can be
    * settled once: an undo meanwhile, or a client that joins or leaves,
    * reaches the next turn and not the one already running.
+   *
+   * A chat of more than one folder is also told the folders it works in, once,
+   * and again after the list changes or its history was truncated. The list
+   * counts as told only when the backend reads it for a turn, which is the
+   * `instructions` callback below: a turn that never reached the agent leaves
+   * it for the next one.
    */
-  const turnInstructions = (uri: string): TurnOptions => ({
-    instructions: () => {
-      const undone = discardedNotes.get(uri) ?? [];
-      discardedNotes.delete(uri);
-      // The pointer-file note waits one turn: the turn that made the tree is
-      // the person's own, and the next one is where the agent works with the
-      // files. `pending` becomes `due`, and `due` is said once.
-      const pointers = gitLfsPointerFiles.get(uri) === 'due';
-      if (gitLfsPointerFiles.get(uri) === 'pending') gitLfsPointerFiles.set(uri, 'due');
-      if (pointers) gitLfsPointerFiles.delete(uri);
-      return [
-        ...undone,
-        ...(pointers ? [GIT_LFS_POINTER_INSTRUCTION] : []),
-        ...(kept.remoteOrigin?.(idOf(uri)) === undefined || !offersSendRemoteMessage(uri) ? [] : [REMOTE_SESSION_ORIGIN_INSTRUCTION]),
-      ];
-    },
-  });
+  const turnInstructions = (uri: string, chatUri: string): TurnOptions | Promise<TurnOptions> => {
+    const said = (block: string | undefined, key: string): TurnOptions => ({
+      instructions: () => {
+        const undone = discardedNotes.get(uri) ?? [];
+        discardedNotes.delete(uri);
+        // The pointer-file note waits one turn: the turn that made the tree is
+        // the person's own, and the next one is where the agent works with the
+        // files. `pending` becomes `due`, and `due` is said once.
+        const pointers = gitLfsPointerFiles.get(uri) === 'due';
+        if (gitLfsPointerFiles.get(uri) === 'pending') gitLfsPointerFiles.set(uri, 'due');
+        if (pointers) gitLfsPointerFiles.delete(uri);
+        // Read for a turn that is now the agent's, which is what being told means.
+        if (block !== undefined) toldWorkingDirectories.set(chatUri, key);
+        return [
+          ...undone,
+          ...(pointers ? [GIT_LFS_POINTER_INSTRUCTION] : []),
+          ...(kept.remoteOrigin?.(idOf(uri)) === undefined || !offersSendRemoteMessage(uri) ? [] : [REMOTE_SESSION_ORIGIN_INSTRUCTION]),
+          ...(block === undefined ? [] : [block]),
+        ];
+      },
+    });
+    const folders = sessions.get(uri)?.chats.get(chatUri)?.workingDirectories() ?? [];
+    // One folder is what every backend already knows: the process it runs in.
+    // A chat left with one is told nothing, and holds no list for one it may
+    // be given back later.
+    if (folders.length < 2) {
+      toldWorkingDirectories.delete(chatUri);
+      return said(undefined, '');
+    }
+    const key = folders.join('\n');
+    if (toldWorkingDirectories.get(chatUri) === key) return said(undefined, key);
+    return workingDirectoriesBlock(folders).then((block) => said(block, key), (error: unknown) => {
+      log.warn(`could not read the folders of ${chatUri} for its turn: ${error instanceof Error ? error.message : String(error)}`);
+      return said(undefined, key);
+    });
+  };
 
   /** Sessions whose tree was cut with Git LFS pointer files, owed one note on their next turn. */
   const gitLfsPointerFiles = new Map<string, 'pending' | 'due'>();
@@ -3525,7 +3690,7 @@ export function createTooling(ctx: HostContext): Tooling {
     clientTools, clientPluginsOf, toggleClientPlugin, customizationUnder, workingDirectoryOf, withEntries, tellOff, forgetTold, recordCustomizationEnablement, publishSessionCustomizations,
     retool, pluginsSettled, chatMeant, renameChat, renameSession, snapshotDefaultChatTitle, toolContext, sessionlessContext,
     pluginsFor, pluginsMoved, mcpFor, deniedMcpServers,
-    toolsServersGone, boundTools, sessionlessTools, instructions, turnInstructions, reportDiscarded, noteGitLfsPointerFiles, openChat, chatConfigOf,
+    toolsServersGone, boundTools, sessionlessTools, instructions, turnInstructions, forgetWorkingDirectories, reportDiscarded, noteGitLfsPointerFiles, openChat, chatConfigOf,
     moving, served, orchestrationLimitsOff,
   };
 }

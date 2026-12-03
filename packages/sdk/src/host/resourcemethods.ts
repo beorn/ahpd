@@ -331,7 +331,6 @@ const CONFLICT = -32011;
       if (!at || ctx.relaysChangesets(at.owner)) throw new RpcError(-32001, `Changeset not found: ${channel}`);
       const source = need(options.changes, 'invokeChangesetOperation');
       const operationId = String(params.operationId ?? '');
-      const context = operationContext(at.owner, at.dir);
       const offered = ctx.operationsOf(channel).find((one) => one.id === operationId);
       if (!offered)
         throw new RpcError(INVALID_PARAMS, `Unknown operation '${operationId}' on changeset ${channel}`);
@@ -365,6 +364,17 @@ const CONFLICT = -32011;
         throw new RpcError(INVALID_PARAMS, `Operation '${operationId}' does not support scope '${kind}' (allowed: ${scopes.join(', ')})`);
 
       /*
+       * A row is a file, and a session of several folders has repositories
+       * beyond its first: an operation on a row runs in the repository the
+       * row came from, as VS Code runs one in the folder its row is in. No
+       * target is the changeset itself, read in the session's first folder.
+       */
+      const dir = target?.resource !== undefined
+        ? await ctx.repositoryOfRow(at.owner, target.resource) ?? at.dir
+        : at.dir;
+      const context = operationContext(at.owner, dir);
+
+      /*
        * An identical invocation in flight is shared, and any other waits for
        * the one before it on the same operation of the same changeset, as the
        * reference host runs its operation lanes: an operation asked twice runs
@@ -394,7 +404,7 @@ const CONFLICT = -32011;
          */
         const brought = await bringBackOf(at.owner);
         if (brought?.waiting !== undefined) {
-          throw new RpcError(CONFLICT, `the work of ${at.owner} waits in ${brought.waiting}: nothing acts on ${at.dir} until it is on the branch`);
+          throw new RpcError(CONFLICT, `the work of ${at.owner} waits in ${brought.waiting}: nothing acts on ${dir} until it is on the branch`);
         }
 
         /*
@@ -405,8 +415,8 @@ const CONFLICT = -32011;
          * https://github.com/microsoft/agent-host-protocol/blob/v1.1.0/types/channels-changeset/commands.ts#L32-L41
          */
         if (target?.nonce !== undefined) {
-          await source.refresh?.(at.dir).catch(() => false);
-          const row = (await source.state(at.dir, idOf(at.owner), at.scope, at.base))?.files.find((one) => one.id === target.resource);
+          await source.refresh?.(dir).catch(() => false);
+          const row = (await source.state(dir, idOf(at.owner), at.scope, at.base))?.files.find((one) => one.id === target.resource);
           if (row === undefined || (row.nonce !== undefined && row.nonce !== target.nonce)) {
             await contentMoved(at.owner);
             throw new RpcError(CONFLICT, `The changes to ${target.resource.slice(target.resource.lastIndexOf('/') + 1)} changed since they were shown.`);
@@ -418,7 +428,7 @@ const CONFLICT = -32011;
           const meta = typeof params._meta === 'object' && params._meta !== null ? params._meta as Record<string, unknown> : undefined;
           const request = {
             ...context,
-            dir: at.dir,
+            dir,
             session: at.owner,
             scope: at.scope,
             operationId,
@@ -431,9 +441,9 @@ const CONFLICT = -32011;
            * VS Code invokes the handler registered for an operation's id.
            * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostChangesetOperationService.ts#L424
            */
-          const own = (source.operations?.(at.dir, idOf(at.owner), at.scope, context) ?? []).some((one) => one.id === operationId);
+          const own = (source.operations?.(dir, idOf(at.owner), at.scope, context) ?? []).some((one) => one.id === operationId);
           const handler = own ? undefined : (options.changesetOperations ?? [])
-            .find((one) => (one.operations(at.dir, at.owner, at.scope, context) ?? []).some((offer) => offer.id === operationId))
+            .find((one) => (one.operations(dir, at.owner, at.scope, context) ?? []).some((offer) => offer.id === operationId))
             ?.handlers[operationId];
           const result = handler !== undefined
             ? await handler(request)
@@ -442,7 +452,7 @@ const CONFLICT = -32011;
             : await need(source.invoke, 'invokeChangesetOperation').call(source, { ...request, session: idOf(at.owner) });
           ctx.operationStatusSaid(channel, { type: 'changeset/operationStatusChanged', operationId, status: 'idle' });
           // Before the refresh, so GitHub's later answer is what survives.
-          if (result.pullRequest !== undefined) recordPullRequest(at.owner, at.dir, result.pullRequest);
+          if (result.pullRequest !== undefined) recordPullRequest(at.owner, dir, result.pullRequest);
           // The base the operation chose, recorded before the Git state and
           // the rows are read again below.
           if (result.baseBranchRef !== undefined) ctx.baseSet(channel, result.baseBranchRef);
@@ -474,7 +484,7 @@ const CONFLICT = -32011;
           // is now describing a directory that has moved. The catalogue
           // first, because `refresh` is what makes the next read fresh.
           refreshFacts(at.dir);
-          await options.changes?.refresh?.(at.dir).catch(() => false);
+          await options.changes?.refresh?.(dir).catch(() => false);
           await contentMoved(at.owner);
           /*
            * And where the operation left the branch, the machine is handed it.

@@ -365,6 +365,9 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
 
   const problem = (message: string): void => { options.onProblem?.(`${SCHEME}: ${message}`); };
 
+  /** The ids whose stored `mcpServers` was already said to be unreadable. */
+  const badServersSaid = new Set<string>();
+
   /** The alert list of one record, made on the first alert it raises. */
   const alertsOf = (id: string): AlertList => {
     let list = alerts.get(id);
@@ -526,15 +529,23 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   /**
    * The server names a stored record lists, or `undefined` when it lists none.
    *
-   * A put refuses anything but a list of names, so a value of another shape
-   * was written by hand: it is read as the names among it, and as none at all
-   * when it is not a list, so a record nobody could read offers no server
-   * rather than every one.
+   * A put refuses anything but a list of names, so a value of another shape was
+   * written by hand: it is read as no server at all, and the record is said
+   * once, because a record that offers nothing says why. A record that lists no
+   * `mcpServers` is offered every server, which is what `undefined` answers.
    */
-  const serverNamesOf = (value: unknown): string[] | undefined => {
+  const serverNamesOf = (record: StoredRecord): string[] | undefined => {
+    const value = record.mcpServers;
     if (value === undefined) return undefined;
-    if (!Array.isArray(value)) return [];
-    return value.filter((one): one is string => typeof one === 'string' && one !== '');
+    const bad = !Array.isArray(value) || value.some((one) => typeof one !== 'string' || one === '');
+    if (bad) {
+      if (!badServersSaid.has(record.id)) {
+        badServersSaid.add(record.id);
+        problem(`${record.id} has an mcpServers value that is not a list of names, so it is offered no server`);
+      }
+      return [];
+    }
+    return value as string[];
   };
 
   /**
@@ -594,7 +605,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     icon: isRecord(record.icon) ? record.icon as unknown as Icon : undefined,
     tags: tagsOf(record.tags),
     model: typeof record.model === 'string' ? record.model : undefined,
-    mcpServers: serverNamesOf(record.mcpServers),
+    mcpServers: serverNamesOf(record),
     config: {},
   });
 
@@ -614,7 +625,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     view.icon = isRecord(record.icon) ? record.icon as unknown as Icon : undefined;
     view.tags = tagsOf(record.tags);
     view.model = typeof record.model === 'string' ? record.model : undefined;
-    view.mcpServers = serverNamesOf(record.mcpServers);
+    view.mcpServers = serverNamesOf(record);
     view.config = config;
   };
 

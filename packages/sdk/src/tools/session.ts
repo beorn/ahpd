@@ -8,6 +8,8 @@ import { Status, idOf } from '../sessions/catalog.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { flag, optional, required, when } from '../utils/toolinput.js';
 import { chatIdFor } from '../host/channels.js';
+import { readChatWorkspaceValue, requireNonScratchChatFolder } from '../host/chatworkspace.js';
+import type { ChatWorkspace } from '../host/chatworkspace.js';
 import type { HostTool, SendMessageRequest, SessionlessToolCall, ToolCall } from '../types/host.js';
 import type { ToolDefinition } from '@microsoft/agent-host-protocol';
 import type { Summary } from '../types/catalog.js';
@@ -559,6 +561,33 @@ const workspaceMeant = (asked: string, rows: Summary[], tool: string): string =>
   return parsed;
 };
 
+/**
+ * The folder `create_session` gives a chat of the current session, as a chat
+ * workspace.
+ *
+ * A plain absolute `file:` URI with no query and no fragment: that is the shape
+ * a window writes into the chat workspace meta, and anything else - a path, a
+ * relative one, a URI carrying a query - is refused rather than guessed at. A
+ * scratch folder belongs to one chat, so it is refused here as `createChat`
+ * refuses it.
+ */
+const chatWorkspaceMeant = (asked: string, tool: string): ChatWorkspace => {
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(asked);
+  }
+  catch {
+    parsed = undefined;
+  }
+  const read = parsed === undefined || parsed.protocol !== 'file:' || parsed.search !== '' || parsed.hash !== ''
+    ? 'invalid' as const
+    : readChatWorkspaceValue({ kind: 'folder', folder: asked, isolation: 'folder' });
+  if (read === 'invalid' || read.kind !== 'folder')
+    throw new Error(`Invalid ${tool} input: workspace for relationship "currentSession" must be an absolute file URI with no query or fragment.`);
+  requireNonScratchChatFolder(read.folder);
+  return read;
+};
+
 const LIST_STATUS = ['idle', 'inProgress', 'inputNeeded', 'error', 'archived'];
 
 /**
@@ -638,8 +667,8 @@ const CREATE_SESSION: ToolDefinition = {
     properties: {
       relationship: { type: 'string', enum: ['currentSession', 'independent'], description: 'Whether this work belongs to the current session or is independently managed. Use `currentSession` for tasks from the current plan or deliverable, including parallel or delegated tasks, unless the user explicitly requests a worktree. Use `independent` for a separate deliverable that needs its own workspace, provider, or top-level lifecycle, or for an explicitly requested worktree.' },
       prompt: { type: 'string', description: 'Initial prompt to send to the new session.' },
-      workspace: { type: 'string', description: 'For `independent` work: unique project name, project/workspace URI, absolute folder path, or working directory from an existing session. Required for `independent` and invalid for `currentSession`.' },
-      worktree: { type: 'boolean', description: 'Override isolation for the new independent session. Set true only when the user explicitly asks to create a worktree, or false only when the user explicitly asks to work without one. Omit to preserve the existing isolation behavior: inherit the creating session\'s isolation for the same project, otherwise use worktree isolation. Only valid with relationship `independent`; omit for `currentSession`.' },
+      workspace: { type: 'string', description: 'For `independent` work: unique project name, project/workspace URI, absolute folder path, or working directory from an existing session, required. For `currentSession`, where the agent keeps a folder per chat: the absolute `file:` URI of a folder the new chat works in, with no query or fragment. The folder joins the session and only the new chat works in it. Invalid for `currentSession` on an agent with one folder.' },
+      worktree: { type: 'boolean', description: 'Override isolation for the new independent session. Set true only when the user explicitly asks to create a worktree, or false only when the user explicitly asks to work without one. Omit to preserve the existing isolation behavior: inherit the creating session\'s isolation for the same project, otherwise use worktree isolation. Only valid with relationship `independent`; chats in the current session share its workspace.' },
       title: { type: 'string', maxLength: 200, description: 'Short title for the new chat or independent session.' },
       model: { type: 'string', description: 'Optional model ID or display name. Defaults to the current chat\'s model. For `currentSession`, the model must belong to the current session\'s provider; for `independent`, the model selects the new session\'s provider.' },
       agent: { type: 'string', description: 'Optional provider id of the agent to run, such as one `list_sessions` shows. Defaults to the model\'s provider, then the current chat\'s.' },
@@ -1008,8 +1037,12 @@ export const sessionTools = (): HostTool[] => [
       if (relationship === 'currentSession') {
         if (calling === undefined)
           throw new Error('currentSession needs a calling session; use independent');
-        if (input.workspace !== undefined || input.worktree !== undefined)
-          throw new Error(`Invalid ${tool} input: workspace and worktree are only valid with relationship "independent".`);
+        const askedWorkspace = optional(input.workspace, 'workspace', tool);
+        if (askedWorkspace !== undefined && !at.multipleDirectories())
+          throw new Error(`Invalid ${tool} input: workspace is only valid when relationship is "independent".`);
+        if (input.worktree !== undefined)
+          throw new Error(`Invalid ${tool} input: worktree is only valid when relationship is "independent"; chats in the current session share its workspace.`);
+        const workspace = askedWorkspace === undefined ? undefined : chatWorkspaceMeant(askedWorkspace, tool);
         const model = modelMeant(at, optional(input.model, 'model', tool), tool, agent ?? mine?.provider);
         const made = await at.createChat(calling, {
           title,
@@ -1018,6 +1051,7 @@ export const sessionTools = (): HostTool[] => [
           ...(config !== undefined ? { config } : {}),
           ...(model ? { model: model.id } : {}),
           ...(modelOptions !== undefined ? { modelOptions } : {}),
+          ...(workspace === undefined ? {} : { workspace }),
           from: delegated(at),
         });
         return `Chat created in the current session (${openLink(calling, agent ?? mine?.provider ?? 'claude', idOf(made.chat))}).${allowedMore(made)}`;

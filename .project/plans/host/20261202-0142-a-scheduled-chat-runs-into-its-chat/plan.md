@@ -1,7 +1,7 @@
 ---
 title: A scheduled chat runs into its chat
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -64,8 +64,8 @@ entry -> _meta['vscode.oneTimeRun'] from _meta.ahpd.oneTimeRun
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-scheduled-chat-runs-into-its-chat](task-01-a-scheduled-chat-runs-into-its-chat.md) | todo | - |
-| [02 - the-run-is-said-as-vscode-says-it](task-02-the-run-is-said-as-vscode-says-it.md) | todo | 01 |
+| [01 - a-scheduled-chat-runs-into-its-chat](task-01-a-scheduled-chat-runs-into-its-chat.md) | done | - |
+| [02 - the-run-is-said-as-vscode-says-it](task-02-the-run-is-said-as-vscode-says-it.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -74,8 +74,8 @@ entry -> _meta['vscode.oneTimeRun'] from _meta.ahpd.oneTimeRun
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-a-scheduled-chat-runs-into-its-chat.md](task-01-a-scheduled-chat-runs-into-its-chat.md).
+- **Done so far:** task 01, the marker and the `initialize` flag; task 02, the entry's `vscode.oneTimeRun` and the origin's `purpose`.
+- **Next action:** none. Both tasks are done; the reviewer runs the suites and verifies.
 - **Open questions:** none.
 - **Watch out for:** VS Code's host neither creates nor owns the target chat's session; the run must not take its ownership.
 

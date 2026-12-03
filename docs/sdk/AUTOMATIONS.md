@@ -136,6 +136,8 @@ A run that continues a session or a chat may find a turn running there, whoever 
 { "target": { "kind": "chat", "chat": "ahp-session:/...", "session": "ahp-session:/..." } }
 ```
 
+A message a person scheduled with VS Code's Send Later is a definition marked `_meta['vscode.scheduledChat']` with a `conversation`, and it runs into that chat as a `chat` target does; a marker that is not VS Code's shape is read as no marker. The host advertises `vscode.scheduledChatExistingConversation` in `initialize` where automations are on. A one-time run that was used is named on the entry under the host's own key and under `vscode.oneTimeRun`, and the run's session origin says `purpose: 'scheduledChat'`, so a client can tell which run sent the message and that it was scheduled.
+
 ## What an event does while a run is going
 
 An event can arrive while the automation's own last run is still going, and `_meta.ahpd.overlap` says what happens to it. Left out, it is `queue`. It applies to runs that make a session of their own: a run that continues a session or a chat always waits in the chat's queue, as *Where a run goes* says.

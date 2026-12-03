@@ -1,6 +1,6 @@
 ---
 title: Discard Changes undoes the agent's edits
-status: todo
+status: done
 depends: [task-02-accept-changes-keeps-a-file.md]
 layer: "sdk sessions"
 refs:
@@ -37,3 +37,8 @@ Kept edits and the person's own changes stay, and a file the session created is 
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- **Done so far:** the Working Set advertises `discard-changes`, "Discard Changes", on a file and on a range. A file target reverses every agent hunk since the keep on the file as it is now; a range target reverses only the hunks it touches. A line the person added stays, a hunk already accepted stays, and a hunk a later change overlaps is refused by name. A file the session created is removed, and the `discarded` answer tells the agent on its next turn. `changes-working-set-discard.test.ts` passed 5 of 5.
+- **Next action:** none.
+- **Open questions:** none.
+- **Watch out for:** a discard writes the file's baseline into the keeps store, so a restart does not list the undone hunks again. The created-file path removes the file and needs no keep.

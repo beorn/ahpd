@@ -1,7 +1,7 @@
 ---
 title: An MCP server entry follows the config's rules
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -63,8 +63,8 @@ config.json mcpServers -> options.ts schema and checks -> host option
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-bad-server-list-offers-none](task-01-a-bad-server-list-offers-none.md) | todo | - |
-| [02 - a-stdio-env-reads-a-vault-secret](task-02-a-stdio-env-reads-a-vault-secret.md) | todo | - |
+| [01 - a-bad-server-list-offers-none](task-01-a-bad-server-list-offers-none.md) | done | - |
+| [02 - a-stdio-env-reads-a-vault-secret](task-02-a-stdio-env-reads-a-vault-secret.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -74,8 +74,8 @@ config.json mcpServers -> options.ts schema and checks -> host option
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-bad-server-list-offers-none.md](task-01-a-bad-server-list-offers-none.md).
+- **Done so far:** task 01, a bad server list offers none; task 02, a `stdio` server's env reads a vault secret.
+- **Next action:** none: every task is done, awaiting the reviewer's final verification.
 - **Open questions:** none.
 - **Watch out for:** the server's own `env` reaches the process the agent starts; it is read for the session's owner and team, as headers are.
 

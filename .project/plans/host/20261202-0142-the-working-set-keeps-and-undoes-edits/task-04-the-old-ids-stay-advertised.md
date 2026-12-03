@@ -1,6 +1,6 @@
 ---
 title: The old ids stay advertised
-status: todo
+status: done
 depends: [task-03-discard-changes-undoes-agent-edits.md]
 layer: "sdk sessions, docs"
 refs:
@@ -38,3 +38,8 @@ Uncommitted offers `discard-changes` beside `discard`, and both restore the file
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- **Done so far:** Uncommitted offers `discard-changes` beside `discard`, both running `discard`'s restore from Git, and `revert` stays on Session Changes and This Turn. `discard` and `revert` carry a comment naming ahpapp's `useSession.ts:588` check as the reason they stay. The Pass 8 box in `UPSTREAM.md` lists the ids and is ticked, `SESSIONS.md` has *The Working Set*, and the 0.17 notes have a line. `changes-review.test.ts` passed 10 of 10, and `pullrequest.test.ts` passed 9 of 9 with the new id in its lists.
+- **Next action:** none.
+- **Open questions:** none.
+- **Watch out for:** `operations` on Uncommitted lists `discard` and then `discard-changes`; a test that compares the whole list must include both.

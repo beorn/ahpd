@@ -1,6 +1,6 @@
 ---
 title: create_session takes a workspace
-status: todo
+status: done
 depends: []
 layer: "sdk tools, sdk host"
 refs:

@@ -369,13 +369,28 @@ export const programGlobals: readonly OptionSpec[] = [
 ];
 
 /**
+ * One value of a server's `env` or `headers`: text, or the name of a vault secret.
+ *
+ * `writeOnly` keeps it out of what a client reads back, because a value in
+ * either is a credential more often than not.
+ */
+const credentialValue = {
+  anyOf: [
+    { type: 'string' },
+    { type: 'object', properties: { $secret: { type: 'string', minLength: 1 } }, required: ['$secret'], additionalProperties: false },
+  ],
+  writeOnly: true,
+};
+
+/**
  * One `mcpServers` entry, as the file writes it and as an answer shows it.
  *
  * VS Code's two shapes, with `env` and `headers` marked `writeOnly`: a value in
  * either is a credential more often than not, and a header always is, so a
- * client is told it is set and never what it says. A header may be
- * `{ "$secret": "<name>" }` instead, which the host reads from the vault when a
- * session opens and which answers as written, being a name and not a value.
+ * client is told it is set and never what it says. A header or an `env` value
+ * may be `{ "$secret": "<name>" }` instead, which the host reads from the vault
+ * when a session opens and which answers as written, being a name and not a
+ * value.
  *
  * Typed as it is rather than as a `JsonSchema` because that type has no
  * `writeOnly` and its `additionalProperties` is a switch; the check below is
@@ -387,18 +402,12 @@ export const mcpServerSchema: Record<string, unknown> = {
     type: { type: 'string', enum: ['stdio', 'http'] },
     command: { type: 'string', minLength: 1 },
     args: { type: 'array', items: { type: 'string' } },
-    env: { type: 'object', additionalProperties: { type: 'string', writeOnly: true } },
+    env: { type: 'object', additionalProperties: credentialValue },
     cwd: { type: 'string' },
     url: { type: 'string', minLength: 1 },
     headers: {
       type: 'object',
-      additionalProperties: {
-        anyOf: [
-          { type: 'string' },
-          { type: 'object', properties: { $secret: { type: 'string', minLength: 1 } }, required: ['$secret'], additionalProperties: false },
-        ],
-        writeOnly: true,
-      },
+      additionalProperties: credentialValue,
     },
     timeoutMs: { type: 'integer', minimum: 0 },
     streamMaxMs: { type: 'integer', minimum: 0 },
@@ -407,20 +416,20 @@ export const mcpServerSchema: Record<string, unknown> = {
 };
 
 /**
- * What is wrong with one entry's headers, or `undefined` when nothing is.
+ * What is wrong with one entry's headers or `env`, or `undefined` when nothing is.
  *
- * Held here because `check` copies a map value without holding it to the
- * value schema: each header is text, or a reference whose name is one of the
- * three a secret name may be. The refusal names the header and never its value.
+ * Held here because `check` copies a map value without holding it to the value
+ * schema: each value is text, or a reference whose name is one of the three a
+ * secret name may be. The refusal names the key and never its value.
  */
-const headersProblem = (headers: unknown, label: string): string | undefined => {
-  if (headers === undefined) return undefined;
-  for (const [header, value] of Object.entries(isRecord(headers) ? headers : {})) {
+const mapProblem = (field: 'headers' | 'env', map: unknown, label: string): string | undefined => {
+  if (map === undefined) return undefined;
+  for (const [key, value] of Object.entries(isRecord(map) ? map : {})) {
     if (typeof value === 'string') continue;
     const named = secretRef(value);
-    if (named === undefined) return `${label}.headers.${header} must be text or { "$secret": "<name>" }; ignored`;
+    if (named === undefined) return `${label}.${field}.${key} must be text or { "$secret": "<name>" }; ignored`;
     try { scopeOf(named); }
-    catch (why: unknown) { return `${label}.headers.${header}: ${why instanceof Error ? why.message : String(why)}; ignored`; }
+    catch (why: unknown) { return `${label}.${field}.${key}: ${why instanceof Error ? why.message : String(why)}; ignored`; }
   }
   return undefined;
 };
@@ -578,9 +587,14 @@ export const mcpServers = (
       warnings.push(`${label} is a ${shape} server with no ${needed}; ignored`);
       continue;
     }
-    const headers = headersProblem((entry as Record<string, unknown>)['headers'], label);
+    const headers = mapProblem('headers', (entry as Record<string, unknown>)['headers'], label);
     if (headers !== undefined) {
       warnings.push(headers);
+      continue;
+    }
+    const env = mapProblem('env', (entry as Record<string, unknown>)['env'], label);
+    if (env !== undefined) {
+      warnings.push(env);
       continue;
     }
     servers[name] = entry as ConfiguredMcpServer;
@@ -636,7 +650,7 @@ const mcpServersField: MapSchema = {
   type: 'object',
   title: 'MCP servers',
   additionalProperties: mcpServerSchema as JsonSchema,
-  description: 'The MCP servers every session is offered, by the name a person gave them: a stdio server is a command an agent starts, and an http one is an endpoint it calls. An env or a header is a credential wherever it is, so each answers <set>; a header may be {"$secret": "<name>"} instead, read from the vault when a session opens. An agent record that lists mcpServers is offered only the ones it names. A session adds the servers of its own client plugins over these. Set in the configuration file only.',
+  description: 'The MCP servers every session is offered, by the name a person gave them: a stdio server is a command an agent starts, and an http one is an endpoint it calls. An env or a header is a credential wherever it is, so each answers <set>; an env or a header may be {"$secret": "<name>"} instead, read from the vault when a session opens. An agent record that lists mcpServers is offered only the ones it names. A session adds the servers of its own client plugins over these. Set in the configuration file only.',
 };
 
 /** Every flag a run takes, as the fields help and the parser read. */

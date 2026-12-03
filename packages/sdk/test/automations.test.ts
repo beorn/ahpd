@@ -578,6 +578,15 @@ describe('a template that names client plugins', () => {
     expect(answer._meta?.['vscode.autonomousAutomations']).toBe(true);
   });
 
+  it('advertises a scheduled chat into an existing chat where automations are on', async () => {
+    const host = createHost({ path: DIR, agents: [echo({ path: DIR })], automations: memoryAutomations() });
+    const answer = await host.accept(peer()).handle({
+      method: 'initialize',
+      params: { clientId: 'a', protocolVersions: ['0.9.0'], initialSubscriptions: [] },
+    }) as { _meta?: Record<string, unknown> };
+    expect(answer._meta?.['vscode.scheduledChatExistingConversation']).toBe(true);
+  });
+
   it('says nothing of autonomous automations on a host with no automation store', async () => {
     const host = createHost({ path: DIR, agents: [echo({ path: DIR })] });
     const answer = await host.accept(peer()).handle({
@@ -585,6 +594,7 @@ describe('a template that names client plugins', () => {
       params: { clientId: 'a', protocolVersions: ['0.9.0'], initialSubscriptions: [] },
     }) as { _meta?: Record<string, unknown> };
     expect('vscode.autonomousAutomations' in (answer._meta ?? {})).toBe(false);
+    expect('vscode.scheduledChatExistingConversation' in (answer._meta ?? {})).toBe(false);
     expect('ahpd.automations' in (answer._meta ?? {})).toBe(false);
   });
 
@@ -2311,6 +2321,14 @@ describe('a one-time automation', () => {
     await write(client, { ...DEFINITION, triggers: [ONCE] });
     const run = await held.run(ONE, { kind: 'trigger', triggerId: 'o1', scheduledFor: ONCE.runAt }, async () => 'ahp-session:/made');
     expect(held.get(ONE)?.operations).toEqual(['remove', 'run']);
+    // The entry names the run the trigger consumed, under VS Code's key, while
+    // the definition keeps it as this host's own record: one run, both keys.
+    const consumed = (await entries(client)).find((one) => one.resource === ONE) as {
+      _meta?: Record<string, unknown>;
+      definition: { _meta?: { ahpd?: { oneTimeRun?: string } } };
+    };
+    expect(consumed._meta).toEqual({ 'vscode.oneTimeRun': run?.resource });
+    expect(consumed.definition._meta?.ahpd?.oneTimeRun).toBe(run?.resource);
     // A second fire of the same trigger is not a second run.
     expect(await held.run(ONE, { kind: 'trigger', triggerId: 'o1', scheduledFor: ONCE.runAt }, async () => 'ahp-session:/again')).toBeUndefined();
     await client.handle({
@@ -2350,6 +2368,18 @@ describe('where a run goes', () => {
     expect(targetOf({ _meta: { ahpd: { session: 'pinned' } } })).toEqual({ kind: 'previousSession' });
     expect(targetOf({ target: { kind: 'newSession' }, _meta: { ahpd: { session: 'pinned' } } })).toEqual({ kind: 'newSession' });
     expect(targetOf({ target: { kind: 'chat', chat: 'c', session: 's' } })).toEqual({ kind: 'chat', chat: 'c', session: 's' });
+  });
+
+  it('runs into the conversation a scheduled-chat marker names, before its own target', async () => {
+    const { targetOf } = await import('../src/automations/targets.js');
+    const conversation = { session: 'ahp-session:/s', chat: 'ahp-chat:/c' };
+    expect(targetOf({ _meta: { 'vscode.scheduledChat': { conversation } }, target: { kind: 'newSession' } }))
+      .toEqual({ kind: 'chat', session: 'ahp-session:/s', chat: 'ahp-chat:/c' });
+    // A marker with no conversation, or one this host does not read, is no marker.
+    expect(targetOf({ _meta: { 'vscode.scheduledChat': true }, target: { kind: 'newSession' } })).toEqual({ kind: 'newSession' });
+    expect(targetOf({ _meta: { 'vscode.scheduledChat': { conversation: { session: 's' } } }, target: { kind: 'newSession' } }))
+      .toEqual({ kind: 'newSession' });
+    expect(targetOf({ _meta: { 'vscode.scheduledChat': 'yes' } })).toEqual({ kind: 'newSession' });
   });
 
   it('refuses a target kind it does not know, and a chat it does not have', async () => {
@@ -2421,5 +2451,58 @@ describe('where a run goes', () => {
     const run = await press(client, 'r1');
     await until(async () => (await runState(client, run)).lifecycle.status === 'completed');
     expect((await runState(client, run)).primarySession).toBe(session);
+  });
+
+  it('runs a scheduled chat into the conversation its marker names', async () => {
+    const { client } = await connected();
+    // A session with a chat the message was scheduled in, made by a first plain run.
+    await write(client, { ...DEFINITION, message: { text: 'make me' } }, PLAIN);
+    const made = ((await client.handle({ method: 'runAutomation', params: { channel: AUTOMATIONS, automation: PLAIN, requestId: 'p' } })) as { resource: string }).resource;
+    await until(async () => (await runState(client, made)).lifecycle.status === 'completed');
+    const session = String((await runState(client, made)).primarySession);
+    const chat = await chatOf(client, session);
+
+    await write(client, {
+      ...DEFINITION,
+      message: { text: 'later' },
+      triggers: [{ id: 'o1', kind: 'oneTime', runAt: '2030-01-01T09:00:00Z' }],
+      _meta: { 'vscode.scheduledChat': { conversation: { session, chat } } },
+    });
+    const run = await press(client, 'r1');
+    await until(async () => (await runState(client, run)).lifecycle.status === 'completed');
+    // A turn in that chat, and no session of its own.
+    expect((await runState(client, run)).sessions).toEqual([session]);
+    expect((await runState(client, run)).primarySession).toBe(session);
+  });
+
+  it('says a scheduled chat on the session origin, and says nothing of it on another run', async () => {
+    const store = memoryAutomations();
+    const sessions = memorySessions();
+    const host = createHost({ path: DIR, agents: [echo({ path: DIR, pace: 0 })], automations: store, sessions });
+    const client = host.accept(peer());
+    await client.handle({
+      method: 'initialize',
+      params: { clientId: 'a', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] },
+    });
+    // A session and its chat, made by a plain run.
+    await write(client, DEFINITION, PLAIN);
+    const made = ((await client.handle({ method: 'runAutomation', params: { channel: AUTOMATIONS, automation: PLAIN, requestId: 'p' } })) as { resource: string }).resource;
+    await until(async () => (await runState(client, made)).lifecycle.status === 'completed');
+    const session = String((await runState(client, made)).primarySession);
+    const chat = await chatOf(client, session);
+    expect(sessions.automationOrigin?.(idOf(session))).not.toHaveProperty('purpose');
+
+    // The chat the message was scheduled in takes the run as a turn, and says why.
+    await write(client, {
+      ...DEFINITION,
+      message: { text: 'later' },
+      triggers: [{ id: 'o1', kind: 'oneTime', runAt: '2030-01-01T09:00:00Z' }],
+      _meta: { 'vscode.scheduledChat': { conversation: { session, chat } } },
+    });
+    const run = ((await client.handle({ method: 'runAutomation', params: { channel: AUTOMATIONS, automation: ONE, requestId: 's' } })) as { resource: string }).resource;
+    await until(async () => (await runState(client, run)).lifecycle.status === 'completed');
+    expect(sessions.automationOrigin?.(idOf(session))).toMatchObject({
+      kind: 'automation', automation: ONE, purpose: 'scheduledChat',
+    });
   });
 });

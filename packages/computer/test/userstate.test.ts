@@ -277,12 +277,6 @@ const wrote = (extra: Record<string, unknown> = {}): void => {
   writeFileSync(state, JSON.stringify({ calls: [], commands: [], ...extra }));
   writeFileSync(dockerState, JSON.stringify({ machines: [], calls: [], ...extra }));
 };
-/** Change what the fake CLI answers next, without resetting what it has already done. */
-const setLinkOut = (linkOut: string): void => {
-  for (const file of [state, dockerState]) {
-    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>, linkOut }));
-  }
-};
 const read = (): { calls: string[][]; commands: string[] } =>
   JSON.parse(readFileSync(state, 'utf8')) as { calls: string[][]; commands: string[] };
 const ran = (): {
@@ -556,14 +550,19 @@ it('sends each skip outcome and the script\'s facts in the notice', async () => 
     skippedFolders: 0,
     skipReasons: '',
   });
-  // The other outcomes keep their VS Code names.
-  const others = ['readOnlyRootfs', 'homeInaccessible', 'stateNotRootOwned', 'untrustedState'];
-  for (const [at, outcome] of others.entries()) {
-    setLinkOut(`vscode-state:skipped:${outcome}`);
-    const where = sink();
-    await one.connect({ connectionId: `b${String(at)}`, workspaceFolder: folder, name: 'Box' }, where);
-    expect(where.userStates).toContainEqual(expect.objectContaining({ stage: 'link', outcome: 'skipped', reason: outcome }));
-  }
+});
+
+/*
+ * The other outcomes keep their VS Code names. Each is its own case, with
+ * fresh state files and a launcher of its own: changing the fake CLI's answer
+ * between connects of one case raced the previous connect's fake process,
+ * which wrote its state back over the change on a busy runner.
+ */
+it.each(['readOnlyRootfs', 'homeInaccessible', 'stateNotRootOwned', 'untrustedState'])('sends the %s skip outcome by its VS Code name', async (outcome) => {
+  wrote({ linkOut: `vscode-state:skipped:${outcome}` });
+  const where = sink();
+  await launcher().connect({ connectionId: 'b', workspaceFolder: workspace(), name: 'Box', persistUserState: true }, where);
+  expect(where.userStates).toContainEqual(expect.objectContaining({ stage: 'link', outcome: 'skipped', reason: outcome }));
 });
 
 it('reports moved folders and their counts in the notice', async () => {

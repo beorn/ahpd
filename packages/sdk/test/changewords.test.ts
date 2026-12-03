@@ -1,5 +1,5 @@
 import { mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { clearFolder } from '../../../tools/holders.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -31,7 +31,9 @@ import { gitSync } from '../../../tools/git.ts';
 let made: string[] = [];
 // Awaited, with retries: on Windows a process the case started can hold the folder a moment longer.
 afterEach(async () => {
-  for (const dir of made) await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // Cleared, not removed: on Windows a process a case started can hold the
+  // folder longer than five 100 ms retries.
+  for (const dir of made) clearFolder(dir);
   made = [];
 });
 

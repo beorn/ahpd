@@ -1,6 +1,6 @@
 ---
 title: A peer chat has its own Session Changes
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -36,3 +36,15 @@ A chat that is not the session's default advertises its own Session Changes, sco
 
 ## Resume
 
+Built.
+Step 1 read `agentHostChangesetService.ts` at `88ff9e3b9f5`: `_refreshChatSessionChangeset` computes a chat's Session Changes from the chat's tracked edits through `fileEditTracker`.
+A checkout is the working tree every chat shares and attributes nothing to one chat.
+So the entry is computed from the chat's tracked edits across its turns, not from checkpoints.
+`CHAT_SESSION_SCOPE` is the scope prefix a source is asked under, in `packages/sdk/src/types/changes.ts`.
+`ChangesetSource.observe` takes the chat's id, and `gitChanges` records the same turn under it.
+`changesetAt` reads a chat's `session` entry as `chat-session/<chat>` while the owner stays the session.
+`stateOf` and `capturedFor` answer that scope from the chat's own tracked files.
+`review` remembers a tick on that entry under the chat, as its rows are minted.
+`chatCatalogueOf` puts `session` before `turn` for a peer chat and leaves it off the default chat.
+The test is in `packages/sdk/test/chat-changesets.test.ts`: the peer chat lists its own Session Changes with only its own file, and the default chat's list is unchanged.
+The conformance test and that test file pass, as do `tsc --noEmit` and `pnpm boundary`.

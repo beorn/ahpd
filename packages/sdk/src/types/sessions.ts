@@ -75,6 +75,14 @@ export interface AutomationOrigin {
   kind: 'automation';
   automation: string;
   run: string;
+  /**
+   * The run was a scheduled chat, as VS Code says it on the origin.
+   *
+   * The protocol's automation origin has no `_meta`, so VS Code carries this
+   * extra member instead.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostAutomationsMeta.ts#L141-L157
+   */
+  purpose?: 'scheduledChat';
 }
 
 /**
@@ -511,6 +519,19 @@ export interface SessionStore {
   /** Record it for the session, or for `chat` where one is named, or forget it with `undefined`. */
   setBaseRef?(id: string, chat: string | undefined, ref: string | undefined): void;
   /**
+   * The contents a person kept of the agent's edits, by path from the
+   * session's folder, for a folder that is not a repository.
+   *
+   * A repository keeps these in a tree under the session's own ref, where the
+   * checkpoints are. A folder with no git has no ref to write, so the keep
+   * goes on the session's record instead, and goes when the session does.
+   *
+   * Optional: a store without it loses a keep made in a folder with no git.
+   */
+  keeps?(id: string): Record<string, string> | undefined;
+  /** Record them, or forget them with `undefined`. */
+  setKeeps?(id: string, value: Record<string, string> | undefined): void;
+  /**
    * The other worktrees the session keeps: each tree it worked in before a
    * move took it to another folder, kept on disk as the session's, and
    * archived, put back and removed with it, as VS Code's host keeps a moved
@@ -553,6 +574,18 @@ export interface SessionStore {
   autoArchivedAt?(id: string): string | undefined;
   /** Record it, or forget it with `undefined`. */
   setAutoArchivedAt?(id: string, value: string | undefined): void;
+  /**
+   * When this session, or one of its chats, was last archived or restored,
+   * as an ISO time.
+   *
+   * No `chat` names the session's own time; a chat's is kept under its URI.
+   * It is the time the archive or restore moved the row to, kept so a session
+   * that is asleep or listed after a restart answers the same time. Optional:
+   * a store without it forgets every such time when the host stops.
+   */
+  archivedAt?(id: string, chat?: string): string | undefined;
+  /** Record it for the session, or for `chat` where one is named, or forget it with `undefined`. */
+  setArchivedAt?(id: string, chat: string | undefined, value: string | undefined): void;
   /**
    * The session this one was made by, as a window recorded it, or nothing.
    *

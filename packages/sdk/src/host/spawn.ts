@@ -2157,7 +2157,10 @@ export function createSpawn(ctx: HostContext): Spawn {
       onFileEdit: (turnId, path, phase, text) => {
         const dir = dirOf(uri);
         if (dir === undefined) return;
-        const read = Promise.resolve(options.changes?.observe?.(dir, idOf(uri), turnId, path, phase, text));
+        // A chat other than the session's default keeps its own edits, which
+        // is what its own Session Changes answers with.
+        const chat = sessions.get(uri)?.defaultChat === chatUri ? undefined : idOf(chatUri);
+        const read = Promise.resolve(options.changes?.observe?.(dir, idOf(uri), turnId, path, phase, text, chat));
         // Marked as it begins; as it ends, once the folder has been read again.
         if (phase === 'before') ctx.editingMoved(path);
         else void read.then(() => refreshWatched(dir)).then(() => { ctx.editingMoved(path); }, () => {});

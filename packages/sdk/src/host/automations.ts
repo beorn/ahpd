@@ -1126,7 +1126,9 @@ export function createAutomations(ctx: HostContext): Automations {
     const owner = wanted.owner;
     if (owner !== undefined && kept.owner(idOf(session)) !== owner)
       throw new RpcError(-32009, 'This automation is set to run in a chat that belongs to somebody else');
-    const startedBy = { kind: 'automation', automation, run: String(bag(wanted.origin)['run'] ?? '') } as const;
+    const startedBy = { kind: 'automation' as const, automation, run: String(bag(wanted.origin)['run'] ?? ''),
+      ...(bag(wanted.origin)['purpose'] === 'scheduledChat' ? { purpose: 'scheduledChat' as const } : {}),
+    };
     const release = ctx.hold(session);
     try {
       if (!sessions.has(session)) await ctx.wake(session);
@@ -1224,7 +1226,9 @@ export function createAutomations(ctx: HostContext): Automations {
        * is a person pressing Run: they are owed a reason rather than a second
        * turn in a chat that is busy.
        */
-      const startedBy = { kind: 'automation', automation, run: String(bag(wanted.origin)['run'] ?? '') } as const;
+      const startedBy = { kind: 'automation' as const, automation, run: String(bag(wanted.origin)['run'] ?? ''),
+        ...(bag(wanted.origin)['purpose'] === 'scheduledChat' ? { purpose: 'scheduledChat' as const } : {}),
+      };
       if (pinBusy(pin) || heldBy(automation, pin) !== undefined) {
         // Busy: the message waits in the chat's queue, and the run is pending until a turn takes it.
         return await queueIn(pin, ctx.defaultChatFor(pin), wanted, () => {

@@ -1,6 +1,6 @@
 ---
 title: An archive moves the modified time
-status: todo
+status: done
 depends: []
 layer: "sdk, server"
 refs:
@@ -41,3 +41,11 @@ Archiving or restoring a session or a chat sets its `modifiedAt` to now, never e
 
 ## Resume
 
+Built.
+`archivedAt` and `setArchivedAt` are on the store, per session and per chat, and the file store keeps both, in `packages/sdk/src/sessions/sessions.ts`.
+`archivedModifiedAt` keeps the later of now and the time the row had, in `chatactions.ts`.
+`sessionFlag` and `chatFlag` keep the time before they mark the summary dirty, and a chat's archive says its new `modifiedAt` on `session/chatUpdated`.
+In `catalogue.ts` the kept time is one more candidate for a live session's `modifiedOf` and for a chat's row and aggregate.
+It is also one for a listed row, and for the row a session nothing runs is said with.
+The tests are in `packages/sdk/test/host-catalogue.test.ts`, `packages/sdk/test/sessions.test.ts` and `packages/sdk/test/session-sleep.test.ts`.
+The typecheck, the boundary check and each of those three test files pass.

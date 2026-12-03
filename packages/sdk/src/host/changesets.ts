@@ -1,3 +1,4 @@
+import { sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { changesetReducer } from '@microsoft/agent-host-protocol';
 import type { ChangesetAction, ChangesetFile } from '@microsoft/agent-host-protocol';
@@ -10,6 +11,7 @@ import { startsRead } from './chatactions.js';
 import type {
   ChangeWords, ChangeWordsAsk, ChangeWordsMode, ChangeWordsSetting, ChangesetOperationContext, ChangesetState,
 } from '../types/changes.js';
+import { CHAT_SESSION_SCOPE } from '../types/changes.js';
 import type { Bag } from '../types/common.js';
 import type { Session, SessionChannel } from '../types/session.js';
 import type { Held } from './state.js';
@@ -42,9 +44,49 @@ const MODES = new Set<string>(['session-title', 'forced', 'model', 'agent']);
 /** The protocol's `ChangesetFileStatus.Editing`. */
 const EDITING = 1;
 
+/** The most repositories one changeset reads, as VS Code bounds a changeset's folders. */
+const MAX_REPOSITORIES = 16;
+
+/** How many repository reads run at once, as VS Code bounds a changeset's Git diffs. */
+const READS_AT_ONCE = 5;
+
+/** The longest reason a failed repository carries, since the key goes with every session state. */
+const FAILURE_TEXT_MOST = 1024;
+
+/**
+ * A repository a changeset could not read, as VS Code's
+ * `vscode.changesetFolderFailures` names one.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentChangesetFolderFailuresMeta.ts#L14-L22
+ */
+export interface FolderFailure {
+  /** The working directory of the repository that failed. */
+  folder: string;
+  /** Why it could not be read. */
+  message: string;
+  /** The underlying error, when known. */
+  detail?: string;
+}
+
 /** What a session's changesets offer the rest of the host. */
 export interface Changesets {
   dirOf(uri: string): string | undefined;
+  /**
+   * The repositories a session's changesets read, each as the directory git
+   * answers in: a folder that is in a repository is read as it is, and a
+   * folder that is not is read as each repository one level inside it, at
+   * most 16.
+   */
+  repositoriesOf(uri: string): Promise<string[]>;
+  /** The repository a row's file came from, or nothing when no repository of the session holds it. */
+  repositoryOfRow(uri: string, resource: string): Promise<string | undefined>;
+  /**
+   * The state behind a changeset, read from every repository its session
+   * works in and merged by row URI. A repository that fails is left out and
+   * held for `folderFailuresOf`; the read fails only when none answered.
+   */
+  mergedStateOf(channel: string, at: { owner: string; dir: string; scope: string; base?: string }): Promise<ChangesetState | undefined>;
+  /** The repositories each changeset of a session could not read, by changeset URI. */
+  folderFailuresOf(uri: string): Record<string, FolderFailure[]>;
   catalogueOf(uri: string, dir: string): Bag[];
   changesetAt(channel: string): { owner: string; scope: string; dir: string; base?: string } | undefined;
   changesetOf(channel: string, uri: string): boolean;
@@ -86,6 +128,13 @@ export interface Changesets {
 export function createChangesets(ctx: HostContext): Changesets {
   const { options, connections, sessions, leadOf, wheres, worktreeOf, kept, githubFacts, getAuthToken, dispatch } = ctx;
 
+  // A folder with no git keeps what a person accepted on the session's own
+  // row, since there is no ref to write it under.
+  options.changes?.useKeeps?.({
+    read: (session) => kept.keeps?.(session),
+    write: (session, value) => kept.setKeeps?.(session, value),
+  });
+
   /**
    * The directory a session works in, as a path.
    *
@@ -98,6 +147,163 @@ export function createChangesets(ctx: HostContext): Changesets {
     const lead = held && leadOf(held);
     const where = lead?.workingDirectories()[0] ?? wheres.get(uri)?.[0];
     return where === undefined ? undefined : localPath(where);
+  };
+
+  /**
+   * The directories a session's changesets read, at most 16.
+   *
+   * The discovery behind `vscode.sessionRepositories` already decides which
+   * repositories a session has: a folder that is in a repository is read as
+   * the folder, so its rows stay inside it, and a folder that is not is read
+   * as each repository one level inside it.
+   */
+  const repositoriesOf = async (uri: string): Promise<string[]> =>
+    (await ctx.changesDirectoriesOf(uri)).slice(0, MAX_REPOSITORIES);
+
+  /** Whether `path` is `root` or inside it, by the system's separator. */
+  const inside = (root: string, path: string): boolean =>
+    path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+
+  /**
+   * The repository a row's file came from: the deepest of the session's
+   * repositories that holds it, so a repository inside another one wins.
+   */
+  const repositoryOfRow = async (uri: string, resource: string): Promise<string | undefined> => {
+    const path = localPath(resource);
+    return (await repositoriesOf(uri))
+      .filter((root) => inside(root, path))
+      .sort((a, b) => b.length - a.length)[0];
+  };
+
+  /** The repositories each changeset of each session could not read, by session and then by changeset URI. */
+  const failures = new Map<string, Record<string, FolderFailure[]>>();
+
+  /** The repositories each changeset of a session could not read, as VS Code's key says them. */
+  const folderFailuresOf = (uri: string): Record<string, FolderFailure[]> => failures.get(uri) ?? {};
+
+  /**
+   * Hold what a merged read could not read, and say a session's `_meta` again
+   * where it moved. A changeset that read every repository, or a session whose
+   * read is no longer merged, leaves no entry behind.
+   */
+  const holdFailures = (uri: string, channel: string, found: FolderFailure[]): void => {
+    const before = failures.get(uri) ?? {};
+    const next = { ...before };
+    if (found.length === 0) delete next[channel];
+    else next[channel] = found;
+    if (isDeepStrictEqual(before, next)) return;
+    if (Object.keys(next).length === 0) failures.delete(uri);
+    else failures.set(uri, next);
+    ctx.sessionMetaChanged(uri);
+  };
+
+  /**
+   * Run `work` over `items` with at most `atOnce` in flight, in order.
+   *
+   * A session of many repositories reads each with `git status` and `git
+   * diff`, and VS Code runs five at a time; the answers come back in the
+   * order the items were given, so the merged rows keep a stable order.
+   */
+  const atMostAtOnce = async <T, R>(items: readonly T[], atOnce: number, work: (item: T) => Promise<R>): Promise<R[]> => {
+    const answers: R[] = new Array(items.length);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < items.length) {
+        const at = next++;
+        answers[at] = await work(items[at] as T);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(atOnce, items.length) }, () => worker()));
+    return answers;
+  };
+
+  /** Whether a scope's rows are read from the repositories rather than from the session's own record. */
+  const mergesRepositories = (scope: string): boolean => scope === 'uncommitted' || scope === 'branch';
+
+  /**
+   * One repository that could not be read, as `vscode.changesetFolderFailures`
+   * names it: VS Code's own sentence, and the error under `detail` when known.
+   * https://github.com/microsoft/vscode/blob/5df8174c8510/src/vs/platform/agentHost/node/agentHostChangesetService.ts#L1685-L1707
+   */
+  const failureOf = (dir: string, error?: unknown): FolderFailure => {
+    const detail = error === undefined ? '' : (error instanceof Error ? error.message : String(error)).slice(0, FAILURE_TEXT_MOST);
+    return {
+      folder: uriOf(dir),
+      message: 'The changes of this folder could not be computed.',
+      ...(detail === '' ? {} : { detail }),
+    };
+  };
+
+  /** The rows of every repository a changeset read, each URI once and in the order read. */
+  const mergedFiles = (states: readonly ChangesetState[]): ChangesetFile[] => {
+    const files: ChangesetFile[] = [];
+    const seen = new Set<string>();
+    for (const state of states) {
+      for (const file of state.files) {
+        if (seen.has(file.id)) continue;
+        seen.add(file.id);
+        files.push(file);
+      }
+    }
+    return files;
+  };
+
+  /**
+   * One changeset, read from every repository its session works in.
+   *
+   * A repository that throws or answers nothing is left out and held under
+   * `vscode.changesetFolderFailures`, keyed by this changeset's URI; the
+   * changeset is still ready with the rows of the ones that answered. Only
+   * when none answered does the read fail, and then with every failure's
+   * words.
+   *
+   * The scopes whose rows a session keeps itself - its turns, its checkpoints
+   * - are read once as before: they are already the session's and name files
+   * from every folder.
+   */
+  const mergedStateOf = async (
+    channel: string,
+    at: { owner: string; dir: string; scope: string; base?: string },
+  ): Promise<ChangesetState | undefined> => {
+    const source = options.changes;
+    if (source === undefined) return undefined;
+    if (!mergesRepositories(at.scope)) return source.state(at.dir, idOf(at.owner), at.scope, at.base);
+    const dirs = await repositoriesOf(at.owner);
+    /*
+     * A session of one repository is read as it always was, and its failure is
+     * named too: a folder that is a repository and could not be read is the
+     * case the key exists for, whatever the count. No repository at all is the
+     * session's first folder, read as before and not named.
+     */
+    if (dirs.length <= 1) {
+      const dir = dirs[0] ?? at.dir;
+      try {
+        const state = await source.state(dir, idOf(at.owner), at.scope, at.base);
+        holdFailures(at.owner, channel, state === undefined && dirs.length === 1 ? [failureOf(dir)] : []);
+        return state;
+      }
+      catch (error) {
+        if (dirs.length === 1) holdFailures(at.owner, channel, [failureOf(dir, error)]);
+        throw error;
+      }
+    }
+    type Answer = { state: ChangesetState } | { failure: FolderFailure };
+    const answers = await atMostAtOnce(dirs, READS_AT_ONCE, async (dir): Promise<Answer> => {
+      try {
+        const state = await source.state(dir, idOf(at.owner), at.scope, at.base);
+        return state === undefined ? { failure: failureOf(dir) } : { state };
+      }
+      catch (error) {
+        return { failure: failureOf(dir, error) };
+      }
+    });
+    const states = answers.filter((one): one is { state: ChangesetState } => 'state' in one).map((one) => one.state);
+    const failed = answers.filter((one): one is { failure: FolderFailure } => 'failure' in one).map((one) => one.failure);
+    holdFailures(at.owner, channel, failed);
+    if (states.length === 0) {
+      throw new Error(`No repository could be read: ${failed.map((one) => `${one.folder}: ${one.message}`).join('; ')}`);
+    }
+    return { status: 'ready', files: mergedFiles(states) };
   };
 
   /**
@@ -198,11 +404,22 @@ export function createChangesets(ctx: HostContext): Changesets {
   const changesetAt = (channel: string): { owner: string; scope: string; dir: string; base?: string } | undefined => {
     const cut = channel.indexOf('/changeset/');
     if (cut <= 0) return undefined;
-    const owner = sessionOfOwner(channel.slice(0, cut));
+    const named = channel.slice(0, cut);
+    const owner = sessionOfOwner(named);
     const dir = dirOf(owner);
     if (dir === undefined) return undefined;
     const base = changesBaseOf(owner);
-    return { owner, scope: channel.slice(cut + '/changeset/'.length), dir, ...(base === undefined ? {} : { base }) };
+    const scope = channel.slice(cut + '/changeset/'.length);
+    /*
+     * A chat's own Session Changes is read from that chat's tracked edits.
+     * The protocol names the entry `session`, which for the session itself is
+     * its cumulative work, so the chat's id is put in the scope the source is
+     * asked for. The owner stays the session: a chat has no directory of its
+     * own, and the state behind it is still the session's.
+     */
+    const chat = named === owner ? undefined : named;
+    const read = chat !== undefined && scope === 'session' ? `${CHAT_SESSION_SCOPE}${idOf(chat)}` : scope;
+    return { owner, scope: read, dir, ...(base === undefined ? {} : { base }) };
   };
 
   /** Whether a changeset channel is one of a session's: it hangs off the session's URI. */
@@ -715,7 +932,7 @@ export function createChangesets(ctx: HostContext): Changesets {
         }
         let settled = false;
         try {
-          const state = await options.changes?.state(at.dir, idOf(at.owner), at.scope, at.base);
+          const state = await mergedStateOf(channel, at);
           if (state) {
             const operations = operationsOf(channel);
             told(channel, state, operations);
@@ -806,19 +1023,26 @@ export function createChangesets(ctx: HostContext): Changesets {
   };
 
   /**
-   * A chat's own changesets: Branch, Uncommitted, This Turn and Compare
-   * Turns, each named under the chat, where the session offers that scope.
-   * The session's Session Changes stays off it, since VS Code's window puts
-   * the session's own entry before This Turn.
-   * https://github.com/microsoft/vscode/blob/ddbdd50a9ed1/src/vs/platform/agentHost/common/changesetUri.ts#L442-L540
-   * https://github.com/microsoft/vscode/blob/ddbdd50a9ed1/src/vs/platform/agentHost/common/changesetUri.ts#L130-L162
+   * A chat's own changesets: Branch, Uncommitted, Session Changes, This Turn
+   * and Compare Turns, each named under the chat, where the session offers
+   * that scope. A chat other than the session's default advertises its own
+   * Session Changes, scoped to the edits made in that chat; the default chat
+   * leaves it off, since the session's cumulative entry is already its own.
+   * The Working Set stays off a chat: it is the session's, and VS Code reads
+   * it from the session channel alone.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/changesetUri.ts#L418-L428
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/changesetUri.ts#L139-L146
    */
-  const CHAT_ORDER = ['branch', 'uncommitted', 'turn', 'compare-turns'];
-  const chatCatalogueOf = (session: string, chat: string, dir: string): Bag[] =>
-    catalogueOf(session, dir)
-      .filter((entry) => CHAT_ORDER.includes(String(entry.changeKind)))
-      .sort((a, b) => CHAT_ORDER.indexOf(String(a.changeKind)) - CHAT_ORDER.indexOf(String(b.changeKind)))
+  const CHAT_ORDER = ['branch', 'uncommitted', 'session', 'turn', 'compare-turns'];
+  const chatCatalogueOf = (session: string, chat: string, dir: string): Bag[] => {
+    const defaultChat = sessions.get(session)?.defaultChat;
+    const peer = defaultChat !== undefined && defaultChat !== chat;
+    const order = peer ? CHAT_ORDER : CHAT_ORDER.filter((kind) => kind !== 'session');
+    return catalogueOf(session, dir)
+      .filter((entry) => order.includes(String(entry.changeKind)))
+      .sort((a, b) => order.indexOf(String(a.changeKind)) - order.indexOf(String(b.changeKind)))
       .map((entry) => ({ ...entry, uriTemplate: `${chat}${String(entry.uriTemplate).slice(session.length)}` }));
+  };
 
   const chatChangesetsOf = (session: string, chat: string): Bag => {
     const dir = dirOf(session);
@@ -864,7 +1088,8 @@ export function createChangesets(ctx: HostContext): Changesets {
   };
 
   return {
-    dirOf, catalogueOf, changesetAt, changesetOf, changesBaseOf, baseSet, operationsOf, operationsMoved, contentMoved, editingMoved,
+    dirOf, repositoriesOf, repositoryOfRow, mergedStateOf, folderFailuresOf,
+    catalogueOf, changesetAt, changesetOf, changesBaseOf, baseSet, operationsOf, operationsMoved, contentMoved, editingMoved,
     changesetsOf, chatChangesetsOf, chatChangesetsMoved, relaysChangesets, relayedChannel, operationContext, opKey, operationLanes, inFlightOperations, shown, operationStatusSaid,
   };
 }

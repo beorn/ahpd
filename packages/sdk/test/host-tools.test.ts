@@ -341,7 +341,7 @@ describe('tools the host contributes', () => {
       expect(added[0]).toMatch(/^claude:\/[0-9a-f-]+$/);
     });
 
-    it('creates a chat in the current session for currentSession work, and refuses a workspace with it', async () => {
+    it('creates a chat in the current session for currentSession work, and refuses a workspace that is no folder URI', async () => {
       const { client, peer: p, uri } = await withTools();
       await client.handle({ method: 'subscribe', params: { channel: uri } });
       const said = await call('create_session', { relationship: 'currentSession', title: 'Tests', prompt: 'write the tests' }, 0);
@@ -349,7 +349,8 @@ describe('tools the host contributes', () => {
       await settle();
       const added = actions(p, uri).find((one) => one.action.type === 'session/chatAdded');
       expect((added?.action.summary as { title?: string } | undefined)?.title).toBe('Tests');
-      expect(await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', workspace: '/tmp' }, 0)).toContain('only valid with relationship "independent"');
+      expect(await call('create_session', { relationship: 'currentSession', title: 'x', prompt: 'y', workspace: '/tmp' }, 0))
+        .toContain('must be an absolute file URI with no query or fragment');
       expect(await call('create_session', { relationship: 'sideways', title: 'x', prompt: 'y' }, 0)).toContain('relationship must be');
     });
 
