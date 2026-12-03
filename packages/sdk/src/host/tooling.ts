@@ -31,7 +31,7 @@ import { AGENT_CLIENT_SCHEME } from './clienturi.js';
 import { agentRefusal, mapAtMost, need, noProvider, pathKey } from './common.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { asksForTool } from './permissions.js';
-import { holdCallToFolders, pathsOfCall } from './toolpaths.js';
+import { declaredToolPaths, holdCallToFolders, pathsOfCall } from './toolpaths.js';
 import { accessLine, actorOfConnection } from './accesslines.js';
 import { bounded } from './reach.js';
 import { HOST_ASK } from './asking.js';
@@ -3304,8 +3304,7 @@ export function createTooling(ctx: HostContext): Tooling {
       const asked = one.forSession?.(session);
       const definition = asked?.definition === undefined ? one.definition : { ...one.definition, ...asked.definition };
       const person = callerPerson(caller);
-      const paths = one.paths ?? one.resourceInputs;
-      const resourceInputs = one.resourceInputs ?? one.paths;
+      const paths = declaredToolPaths(one);
       return [{
         /*
          * A frozen copy, as for a session: this one leaves the host with a
@@ -3365,7 +3364,7 @@ export function createTooling(ctx: HostContext): Tooling {
         // What the tool touches, carried here as it is for a session's tools:
         // without it a bounded caller is refused every sessionless tool as
         // undeclared, which is what `/mcp` did before this (#39713).
-        ...(resourceInputs === undefined ? {} : { resourceInputs: [...resourceInputs] }),
+        ...(paths === undefined ? {} : { paths, resourceInputs: paths }),
       }];
     });
 
@@ -3514,8 +3513,7 @@ export function createTooling(ctx: HostContext): Tooling {
       // Deferred as the session asks, where it asks, as VS Code's
       // `getDefinitionForSession` answers a definition's `deferLoading`.
       const deferLoading = one.forSession?.(toolSession(uri, provider))?.deferLoading ?? one.deferLoading;
-      const paths = one.paths ?? one.resourceInputs;
-      const resourceInputs = one.resourceInputs ?? one.paths;
+      const paths = declaredToolPaths(one);
       return {
         /*
          * A frozen copy: this one leaves the host with the backend, and a
@@ -3561,7 +3559,6 @@ export function createTooling(ctx: HostContext): Tooling {
         },
         ...(one.effects !== undefined ? { effects: frozenCopy(one.effects) } : {}),
         ...(one.confirm !== undefined ? { confirm: one.confirm } : {}),
-        ...(paths === undefined ? {} : { paths: [...paths] }),
         ...(one.display === undefined ? {} : { display: (input: Record<string, unknown>): ToolDisplay | undefined => {
           try {
             return one.display?.(input);
@@ -3572,7 +3569,7 @@ export function createTooling(ctx: HostContext): Tooling {
         } }),
         ...(deferLoading !== undefined ? { deferLoading } : {}),
         ...(one.overridesBuiltInTool !== undefined ? { overridesBuiltInTool: one.overridesBuiltInTool } : {}),
-        ...(resourceInputs === undefined ? {} : { resourceInputs: [...resourceInputs] }),
+        ...(paths === undefined ? {} : { paths, resourceInputs: paths }),
       };
     }),
   ];

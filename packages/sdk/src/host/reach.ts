@@ -50,8 +50,8 @@ export const bounded = (
  * this compares text, and a caller that skipped the filesystem would let a
  * link or a `..` pass as the name it was written as.
  *
- * A principal with no `folders` keeps the host's existing file rules.
- * An explicitly empty list prevents all file access under this check.
+ * Hand-built principals, plugins and team keys can omit `folders`.
+ * A file-backed person with an empty folder list reaches no path.
  */
 export const reaches = (who: Principal | undefined, path: string): boolean => {
   const folders = who?.folders;

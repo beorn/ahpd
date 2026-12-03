@@ -46,7 +46,7 @@ afterEach(async () => {
 
 /** A signed-in client of a file host whose directory is the users file above. */
 const signedIn = async (onEvent?: (line: string, level?: string) => void, onProblem?: (line: string) => void) => {
-  const users = fileUsers({ path: usersPath, ...(onProblem === undefined ? {} : { onProblem }) });
+  const users = fileUsers({ path: usersPath, paths: [base], ...(onProblem === undefined ? {} : { onProblem }) });
   const secret = await users.mint('ana');
   const host = createHost({
     path: base,
