@@ -28,6 +28,8 @@ A shared token grants broad host access. Keep it private and use a user director
 | An https name for sign-in | `--resource https://ahpd.example.com/` |
 | A public URL with no open port | the [`@ahpd/tunnel-devtunnel`](../plugins/tunnel-devtunnel.md) plugin |
 
+A web client that reaches the host by its address, such as ahpapp on a `0.0.0.0` host, sends that address as its `Origin` and needs it named with `--origin`.
+
 For a person's own token instead of the shared one, see [Users](USERS.md).
 
 ## Test a token
@@ -41,7 +43,7 @@ A host with no token answers 426 to every request.
 curl -i "http://127.0.0.1:9187/?tkn=$(cat ~/.config/ahpd/connection-token)"
 ```
 
-Both answers carry `Access-Control-Allow-Origin: *`, so a page on any origin can read them.
+Neither answer carries `Access-Control-Allow-Origin`, so a page on another origin cannot read it.
 From a browser, put the token in `?tkn=` and not in a header, so the request needs no preflight.
 `/api` and `/v1` keep their own answers and their `origins` check.
 

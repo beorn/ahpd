@@ -1,6 +1,6 @@
 ---
 title: The daemon passes its origins
-status: todo
+status: done
 depends: [task-01-the-socket-refuses-a-foreign-origin.md]
 layer: "server"
 refs:
@@ -34,3 +34,6 @@ The daemon hands `listen` the API's allow list at the bound port, plus the origi
 - VS Code desktop and ahp-desk connect to a built daemon, checked by hand.
 
 ## Resume
+
+Done. `apiOrigins` admits the three default origins, and the `listen` call passes it as a function of the bound port. Steps 1 to 3 are skipped. The origins are used as given, and checked by hand later, in [web-page-socket-origins.md](../../../pending/web-page-socket-origins.md). The tests cover the three origins, a named `--origin`, and an unlisted origin's 403.
+- Review fix, 2026-12-02: the socket also admits a tunnel's URL when `tunnelHosts` is on, as the API does, read per handshake from the tunnels list. `packages/server/test/tunnels.test.ts` opens a socket from a tunnel's page with `tunnelHosts` on, and is refused with it off.

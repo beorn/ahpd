@@ -1,7 +1,7 @@
 ---
 title: A web page cannot open a socket
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -79,6 +79,7 @@ upgrade request -> Origin present? -> on the allow list? no: 403 @gate/ws-foreig
 | With no `origins`, `listen` allows the loopback names at the bound port, `http` and `https` | (defaulted: as `git://999769418`) | 01 |
 | The Node branch puts an `error` listener on each socket, so a bad frame closes that socket only | (defaulted: the brief's second hole; VS Code adds one) | 04 |
 | ahp-desk's origins are `ahpw://localhost` and `http://ahpw.localhost` | (defaulted: from ahp-desk's `ui_source.rs`; task 02 checks them in the running app) | 02 |
+| The default origins are `vscode-file://vscode-app`, `ahpw://localhost` and `http://ahpw.localhost`, used now and checked by hand later | Softov, 2026-12-02: defaults now, checked by hand later | 02 |
 
 ## Proposed architecture
 
@@ -92,11 +93,11 @@ upgrade request -> Origin present? -> on the allow list? no: 403 @gate/ws-foreig
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-socket-refuses-a-foreign-origin](task-01-the-socket-refuses-a-foreign-origin.md) | todo | - |
-| [02 - the-daemon-passes-its-origins](task-02-the-daemon-passes-its-origins.md) | todo | 01 |
-| [03 - a-plain-answer-has-no-cors-header](task-03-a-plain-answer-has-no-cors-header.md) | todo | - |
-| [04 - a-bad-frame-closes-only-its-socket](task-04-a-bad-frame-closes-only-its-socket.md) | todo | - |
-| [05 - the-docs-name-the-origin-rule](task-05-the-docs-name-the-origin-rule.md) | todo | 02, 03 |
+| [01 - the-socket-refuses-a-foreign-origin](task-01-the-socket-refuses-a-foreign-origin.md) | done | - |
+| [02 - the-daemon-passes-its-origins](task-02-the-daemon-passes-its-origins.md) | done | 01 |
+| [03 - a-plain-answer-has-no-cors-header](task-03-a-plain-answer-has-no-cors-header.md) | done | - |
+| [04 - a-bad-frame-closes-only-its-socket](task-04-a-bad-frame-closes-only-its-socket.md) | done | - |
+| [05 - the-docs-name-the-origin-rule](task-05-the-docs-name-the-origin-rule.md) | done | 02, 03 |
 
 ## Risks and tradeoffs
 
@@ -105,10 +106,10 @@ upgrade request -> Origin present? -> on the allow list? no: 403 @gate/ws-foreig
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-socket-refuses-a-foreign-origin.md](task-01-the-socket-refuses-a-foreign-origin.md).
+- **Done so far:** [task-01-the-socket-refuses-a-foreign-origin.md](task-01-the-socket-refuses-a-foreign-origin.md), [task-02-the-daemon-passes-its-origins.md](task-02-the-daemon-passes-its-origins.md), [task-03-a-plain-answer-has-no-cors-header.md](task-03-a-plain-answer-has-no-cors-header.md), [task-04-a-bad-frame-closes-only-its-socket.md](task-04-a-bad-frame-closes-only-its-socket.md), [task-05-the-docs-name-the-origin-rule.md](task-05-the-docs-name-the-origin-rule.md).
+- **Next action:** Softov's review, and his check by hand of the three default origins in [web-page-socket-origins.md](../../../pending/web-page-socket-origins.md). The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
-- **Watch out for:** [a-removed-person-loses-live-access](../20261202-0142-a-removed-person-loses-live-access/plan.md) changes the same three branches next.
+- **Watch out for:** [a-removed-person-loses-live-access](../20261202-0142-a-removed-person-loses-live-access/plan.md) changes the same three branches next. The three default origins are checked by hand later, in [web-page-socket-origins.md](../../../pending/web-page-socket-origins.md).
 
 ## Final verification checklist
 

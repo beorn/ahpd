@@ -167,17 +167,15 @@ export interface ListenOptions extends Bounds {
    */
   token?: string;
   /**
-   * The `Origin` values a browser's handshake may present.
+   * The web-page origins this listener admits.
    *
-   * A browser sends one on every WebSocket it opens, and a page from anywhere
-   * it answers is a page that can drive this host: measured on this fork, a
-   * tokenless host answered a foreign origin's `resourceRead` and `resourceWrite`.
-   * So an origin that is not here is refused before the upgrade. Absent, the
-   * loopback names at the bound port - the ones a page this host serves
-   * itself is served from. A function is read per request, since the port is
-   * known only after the listener binds.
+   * A handshake whose `Origin` header is present and not on this list is
+   * refused with 403 before the token is read, because a page of another site
+   * must not open a socket and drive the host. Left out, the loopback names at
+   * the bound port, over `http` and `https`, are admitted. A function is read
+   * per handshake, because the bound port is known only after the bind.
    */
-  origins?: readonly string[] | (() => readonly string[]);
+  origins?: readonly string[] | ((port: number) => readonly string[]);
   /**
    * What a token presented at the door turned out to be.
    *

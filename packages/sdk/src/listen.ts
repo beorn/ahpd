@@ -232,7 +232,7 @@ export const FOREIGN_ORIGIN_GATE = '@gate/ws-foreign-origin';
 
 /** The origins a handshake may carry, read per request where a deployment names them. */
 const allowedOrigins = (options: ListenOptions, port: number): readonly string[] => {
-  if (typeof options.origins === 'function') return options.origins();
+  if (typeof options.origins === 'function') return options.origins(port);
   if (options.origins !== undefined) return options.origins;
   // A page this host served itself is the one browser origin it must answer, and it is a loopback name at the
   // port this listener bound.
@@ -273,7 +273,7 @@ const challengeFor = (url: string | undefined, authorization: string | null): st
 const SPEAKS_AHP = 'ahpd speaks the Agent Host Protocol over WebSocket';
 
 /**
- * The headers of a plain request's answer.
+ * The headers of a plain answer, and of the 403 that refuses a foreign origin.
  *
  * No `access-control-allow-origin`: a page served from anywhere could otherwise
  * fingerprint a local host by reading a 401, a 426 or a refusal.
@@ -529,7 +529,7 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
     const port = typeof bound === 'object' && bound !== null ? bound.port : options.port;
     const page = foreignOrigin(info.req.headers.origin, allowedOrigins(options, port));
     if (page !== undefined) {
-      accept(false, 403, page);
+      accept(false, 403, page, { 'Content-Type': 'text/plain' });
       return;
     }
     void identityOf(info.req.url, info.req.headers.authorization ?? null).then((identity) => {
@@ -592,7 +592,19 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
       alive.heard(text);
       take(connected, peer, text);
     });
-    socket.on('close', () => { alive.stop(); peer.close(); connected.close(); });
+    let ended = false;
+    const end = (): void => {
+      if (ended) return;
+      ended = true;
+      alive.stop();
+      peer.close();
+      connected.close();
+    };
+    socket.on('close', end);
+    // A frame the receiver cannot take, such as a bad UTF-8 text frame, is an
+    // `error` with no listener, which ends the process. This closes that socket
+    // alone, and the daemon goes on.
+    socket.on('error', end);
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -887,4 +899,5 @@ interface NodeSocket {
   bufferedAmount: number;
   on(event: 'message', handler: (raw: string | Buffer) => void): void;
   on(event: 'close', handler: () => void): void;
+  on(event: 'error', handler: (error: Error) => void): void;
 }

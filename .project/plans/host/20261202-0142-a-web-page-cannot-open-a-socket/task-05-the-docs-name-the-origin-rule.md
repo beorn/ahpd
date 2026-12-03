@@ -1,6 +1,6 @@
 ---
 title: The docs name the origin rule
-status: todo
+status: done
 depends: [task-02-the-daemon-passes-its-origins.md, task-03-a-plain-answer-has-no-cors-header.md]
 layer: "docs"
 refs:
@@ -31,3 +31,5 @@ The docs say which origins the socket takes, and how to add one with `--origin`.
 - Every relative link in the three docs resolves.
 
 ## Resume
+
+Done. CONNECT.md names the origin rule: the defaults, the 403 text, no `Origin` reaching the token check, and `--origin` for a page served elsewhere. REMOTE.md names `--origin` for ahpapp by address, and drops the old `Access-Control-Allow-Origin: *` sentence. AUTHENTICATION.md says the check runs before the token and the plain answers send no CORS header. AHP.md drops its stale `*` sentence too. Every relative link resolves.

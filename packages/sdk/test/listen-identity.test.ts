@@ -163,14 +163,13 @@ it('leaves the forwarded claim off a socket whose request carried none', async (
   expect(openings[0]).not.toHaveProperty('forwardedFor');
 });
 
-it('gives a Node socket the User-Agent and the Origin of the page this host serves, as sent', async () => {
+it('gives a Node socket the User-Agent and the permitted Origin as sent', async () => {
   openings.length = 0;
-  running = await listen({ port: 0 }, watching);
-  // The handshake gate refuses a foreign page before this point (listen-origin.test.ts); the loopback page
-  // at the bound port is the one this host serves, and what it carried rides to the peer unchanged.
-  const own = `http://127.0.0.1:${running.port}`;
-  expect(await knock(`ws://127.0.0.1:${running.port}`, { 'user-agent': 'ahpc/test', origin: own })).toBe('open');
-  expect(openings[0]).toMatchObject({ userAgent: 'ahpc/test', origin: own });
+  // The origin is admitted, so the socket opens and the row records it: an
+  // origin this listener did not list would be refused before the socket.
+  running = await listen({ port: 0, origins: ['https://example.test'] }, watching);
+  expect(await knock(`ws://127.0.0.1:${running.port}`, { 'user-agent': 'ahpc/test', origin: 'https://example.test' })).toBe('open');
+  expect(openings[0]).toMatchObject({ userAgent: 'ahpc/test', origin: 'https://example.test' });
 });
 
 it('leaves the User-Agent and the Origin off a socket whose request carried neither', async () => {

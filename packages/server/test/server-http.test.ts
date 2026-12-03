@@ -384,6 +384,18 @@ const shook = async (one: Daemon, token: string): Promise<Record<string, unknown
   return answered.result?._meta ?? {};
 };
 
+/** One handshake from an origin, as a page would send it: open, or the plain refusal. */
+const fromOrigin = (port: number, origin: string, token?: string): Promise<'open' | { status: number; body: string }> => new Promise((resolve) => {
+  const socket = new WebSocket(`ws://127.0.0.1:${String(port)}/${token === undefined ? '' : `?tkn=${token}`}`, { origin });
+  socket.on('open', () => { socket.close(); resolve('open'); });
+  socket.on('unexpected-response', (_request, response) => {
+    const chunks: Buffer[] = [];
+    response.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+    response.on('end', () => { resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }); });
+  });
+  socket.on('error', () => {});
+});
+
 describe('a person at the door', () => {
   /** A directory with one person in it, and the token they connect with. */
   const ada = async (): Promise<string> => {
@@ -488,6 +500,33 @@ describe('the names the API answers to', () => {
     expect(names.authorities).toContain('192.0.2.7:9187');
     expect(names.origins).toContain('http://192.0.2.7:9187');
   });
+
+  it('admits the desktop clients as origins alone, whatever the bind', () => {
+    const names = apiOrigins('0.0.0.0', undefined, 9187);
+    expect(names.origins).toContain('vscode-file://vscode-app');
+    expect(names.origins).toContain('ahpw://localhost');
+    expect(names.origins).toContain('http://ahpw.localhost');
+    expect(names.authorities).not.toContain('vscode-app');
+    expect(names.authorities).not.toContain('ahpw.localhost');
+  });
+});
+
+describe('the socket\'s origins', () => {
+  it('admits VS Code desktop and ahp-desk on every deployment', async () => {
+    const one = await daemon({ plugins: [BACKEND] }, ['--connection-token', 'root-secret']);
+    expect(await fromOrigin(one.port, 'vscode-file://vscode-app', 'root-secret')).toBe('open');
+    expect(await fromOrigin(one.port, 'ahpw://localhost', 'root-secret')).toBe('open');
+    expect(await fromOrigin(one.port, 'http://ahpw.localhost', 'root-secret')).toBe('open');
+  }, 30000);
+
+  it('admits an origin a deployment named, and refuses one it did not', async () => {
+    const one = await daemon({ plugins: [BACKEND] }, ['--connection-token', 'root-secret', '--origin', 'http://good.example']);
+    expect(await fromOrigin(one.port, 'http://good.example', 'root-secret')).toBe('open');
+    expect(await fromOrigin(one.port, 'http://evil.example', 'root-secret')).toEqual({
+      status: 403,
+      body: '@gate/ws-foreign-origin: this host does not answer a web page at http://evil.example',
+    });
+  }, 30000);
 });
 
 describe('the handlers, called with a Request', () => {
@@ -561,7 +600,7 @@ describe('the handlers, called with a Request', () => {
     expect(await plain.text()).toBe('ahpd speaks the Agent Host Protocol over WebSocket');
   });
 
-  it('answers a plain request 401 for a refused token and 426 for an admitted one, with no header a page could read', async () => {
+  it('answers a plain request 401 for a refused token and 426 for an admitted one, with no CORS header', async () => {
     const handler = withoutApi(doorOf({ token: 'root-secret' }));
     for (const refused of [await handler(request('/')), await handler(request('/', 'nope')), await handler(request('/?tkn=nope'))]) {
       expect(refused.status).toBe(401);

@@ -1,6 +1,6 @@
 ---
 title: A bad frame closes only its socket
-status: todo
+status: done
 depends: []
 layer: "sdk listen"
 refs:
@@ -29,3 +29,5 @@ A socket on the Node branch has an `error` listener, so a bad frame closes that 
 - `node tools/test-run.mjs packages/sdk/test/listen.test.ts` passes.
 
 ## Resume
+
+Done. The Node branch adds an `error` listener to each socket, which stops the watch and closes the peer and the connection. A bad UTF-8 frame closes only that socket, and the daemon goes on. The test sends a masked bad-UTF-8 frame, and checks that the socket closes with 1007 while a second client is still answered. The `NodeSocket` type gains the `error` overload.

@@ -1,6 +1,6 @@
 ---
 title: A plain answer has no CORS header
-status: todo
+status: done
 depends: []
 layer: "sdk listen"
 refs:
@@ -27,3 +27,5 @@ The plain 401, 426 and 403 of the WebSocket port send `content-type` only, so a 
 - `node tools/test-run.mjs packages/sdk/test/listen.test.ts` passes.
 
 ## Resume
+
+Done. `PLAIN_HEADERS` sends `content-type` alone. The plain 401, 426 and 403 carry no `access-control-allow-origin`, so a page of another site cannot test a token, nor find a local host. The header cases are in `listen.test.ts`; `listen-identity.test.ts` and `server-http.test.ts` now assert the header's absence where they asserted `*`.

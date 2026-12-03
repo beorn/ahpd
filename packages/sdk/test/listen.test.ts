@@ -31,6 +31,18 @@ const knock = (url: string): Promise<'open' | string> => new Promise((resolve) =
   socket.on('error', (error: Error) => resolve(error.message));
 });
 
+/** One handshake from an origin, as a browser would send it, and the answer it drew. */
+const from = (url: string, origin?: string): Promise<'open' | { status: number; body: string }> => new Promise((resolve) => {
+  const socket = new WebSocket(url, origin === undefined ? undefined : { headers: { Origin: origin } });
+  socket.on('open', () => { socket.close(); resolve('open'); });
+  socket.on('unexpected-response', (_request, response) => {
+    const chunks: Buffer[] = [];
+    response.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+    response.on('end', () => { resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }); });
+  });
+  socket.on('error', () => {});
+});
+
 it('accepts anything when no token is configured', async () => {
   running = await listen({ port: 0 }, nothing);
   expect(await knock(`ws://127.0.0.1:${running.port}`)).toBe('open');
@@ -68,6 +80,79 @@ it('sends a refused handshake a bearer challenge: the realm alone with no token,
 it('lets the right one through', async () => {
   running = await listen({ port: 0, token: 'sesame' }, nothing);
   expect(await knock(`ws://127.0.0.1:${running.port}/?tkn=sesame`)).toBe('open');
+});
+
+it('refuses a foreign Origin before the token, with the sentence', async () => {
+  running = await listen({ port: 0, token: 'sesame' }, nothing);
+  // The origin is checked first, so even the right token is turned away.
+  const answer = await from(`ws://127.0.0.1:${running.port}/?tkn=sesame`, 'http://evil.example');
+  expect(answer).toEqual({
+    status: 403,
+    body: '@gate/ws-foreign-origin: this host does not answer a web page at http://evil.example',
+  });
+});
+
+it('refuses a foreign Origin on a host with no token', async () => {
+  running = await listen({ port: 0 }, nothing);
+  expect(await from(`ws://127.0.0.1:${running.port}`, 'http://evil.example')).toEqual({
+    status: 403,
+    body: '@gate/ws-foreign-origin: this host does not answer a web page at http://evil.example',
+  });
+});
+
+it('refuses `Origin: null`', async () => {
+  running = await listen({ port: 0 }, nothing);
+  expect(await from(`ws://127.0.0.1:${running.port}`, 'null')).toEqual({
+    status: 403,
+    body: '@gate/ws-foreign-origin: this host does not answer a web page at null',
+  });
+});
+
+it('lets a handshake with no Origin on to the token check', async () => {
+  running = await listen({ port: 0, token: 'sesame' }, nothing);
+  // No Origin is a caller outside a browser: the door answers, not the origin.
+  expect(await knock(`ws://127.0.0.1:${running.port}`)).toContain('401');
+});
+
+it('admits the loopback origins at the bound port, over http and https', async () => {
+  running = await listen({ port: 0 }, nothing);
+  expect(await from(`ws://127.0.0.1:${running.port}`, `http://127.0.0.1:${running.port}`)).toBe('open');
+  expect(await from(`ws://127.0.0.1:${running.port}`, `https://localhost:${running.port}`)).toBe('open');
+});
+
+it('admits exactly the origins a caller listed', async () => {
+  running = await listen({ port: 0, origins: ['http://good.example'] }, nothing);
+  expect(await from(`ws://127.0.0.1:${running.port}`, 'http://good.example')).toBe('open');
+  expect(await from(`ws://127.0.0.1:${running.port}`, 'http://evil.example')).toMatchObject({ status: 403 });
+});
+
+it('reads a function of origins at each handshake, with the bound port', async () => {
+  const given = vi.fn((port: number) => [`http://good.example:${port}`]);
+  running = await listen({ port: 0, origins: given }, nothing);
+  expect(await from(`ws://127.0.0.1:${running.port}`, `http://good.example:${running.port}`)).toBe('open');
+  expect(await from(`ws://127.0.0.1:${running.port}`, 'http://evil.example')).toMatchObject({ status: 403 });
+  expect(given).toHaveBeenCalledWith(running.port);
+});
+
+it('sends the plain 401, 426 and 403 no CORS header', async () => {
+  running = await listen({ port: 0, token: 'sesame' }, nothing);
+  const port = running.port;
+  const refused = await fetch(`http://127.0.0.1:${port}/`);
+  expect(refused.status).toBe(401);
+  expect(refused.headers.get('access-control-allow-origin')).toBeNull();
+  const admitted = await fetch(`http://127.0.0.1:${port}/?tkn=sesame`);
+  expect(admitted.status).toBe(426);
+  expect(admitted.headers.get('access-control-allow-origin')).toBeNull();
+  const foreign = await new Promise<{ status: number; cors: string | string[] | undefined }>((resolve) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/?tkn=sesame`, { origin: 'http://evil.example' });
+    socket.on('unexpected-response', (_request, response) => {
+      resolve({ status: response.statusCode ?? 0, cors: response.headers['access-control-allow-origin'] });
+      socket.terminate();
+    });
+    socket.on('open', () => { socket.close(); resolve({ status: 101, cors: undefined }); });
+    socket.on('error', () => {});
+  });
+  expect(foreign).toEqual({ status: 403, cors: undefined });
 });
 
 it('reports the port the OS chose', async () => {
@@ -310,9 +395,8 @@ const deaf = (port: number): Promise<{ socket: Socket; told: Promise<Buffer>; go
   ].join('\r\n'));
 });
 
-/** One text frame as a client sends it: masked, which is what a server requires. */
-const masked = (text: string): Buffer => {
-  const payload = Buffer.from(text, 'utf8');
+/** One masked text frame carrying `payload` bytes as they are, good or bad UTF-8. */
+const framed = (payload: Buffer): Buffer => {
   const mask = Buffer.from([0x11, 0x22, 0x33, 0x44]);
   const head = payload.length < 126
     ? Buffer.from([0x81, 0x80 | payload.length])
@@ -323,6 +407,9 @@ const masked = (text: string): Buffer => {
   }
   return Buffer.concat([head, mask, body]);
 };
+
+/** One text frame as a client sends it: masked, which is what a server requires. */
+const masked = (text: string): Buffer => framed(Buffer.from(text, 'utf8'));
 
 /**
  * A client that completes the handshake by hand and then stops reading.
@@ -358,6 +445,62 @@ const mute = (port: number, speaks?: string): Promise<Socket> => new Promise((re
     '',
   ].join('\r\n'));
   if (speaks !== undefined) socket.write(masked(speaks));
+});
+
+/**
+ * A client that completes the handshake by hand, sends a masked frame of
+ * `bytes`, and awaits the close frame the host answers it with.
+ */
+const sends = (port: number, bytes: Buffer): Promise<{ socket: Socket; told: Promise<Buffer> }> => new Promise((resolve, reject) => {
+  const socket = connect(port, '127.0.0.1');
+  const chunks: Buffer[] = [];
+  let frame = (_close: Buffer): void => {};
+  const told = new Promise<Buffer>((done) => { frame = done; });
+  socket.on('error', () => undefined);
+  socket.once('error', reject);
+  socket.on('data', (chunk: Buffer) => {
+    chunks.push(chunk);
+    const all = Buffer.concat(chunks);
+    if (chunks.length === 1) {
+      if (!all.toString('latin1').startsWith('HTTP/1.1 101')) reject(new Error(all.toString('latin1')));
+      resolve({ socket, told });
+      socket.write(bytes);
+      return;
+    }
+    // An unmasked close frame from the server, after the handshake's blank line.
+    const body = all.subarray(all.indexOf('\r\n\r\n') + 4);
+    if (body[0] === 0x88 && body.length >= 2 + (body[1] ?? 0)) frame(body.subarray(2, 2 + (body[1] ?? 0)));
+  });
+  socket.write([
+    'GET / HTTP/1.1',
+    `Host: 127.0.0.1:${port}`,
+    'Upgrade: websocket',
+    'Connection: Upgrade',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
+    'Sec-WebSocket-Version: 13',
+    '',
+    '',
+  ].join('\r\n'));
+});
+
+it('closes only the socket that sent a bad frame, and still serves the other', async () => {
+  running = await listen({ port: 0 }, () => ({ handle: async () => ({ pong: true }), close: () => {} }));
+  const port = running.port;
+  // A client that stays, asked before and after the bad frame.
+  const reader = new WebSocket(`ws://127.0.0.1:${port}`);
+  await new Promise((opened) => { reader.on('open', opened); });
+  const ping = (id: number): Promise<Record<string, unknown>> => new Promise((resolve) => {
+    reader.once('message', (raw) => { resolve(JSON.parse(String(raw)) as Record<string, unknown>); });
+    reader.send(JSON.stringify({ jsonrpc: '2.0', id, method: 'ping', params: {} }));
+  });
+  expect(await ping(1)).toMatchObject({ result: { pong: true } });
+  // A masked text frame whose bytes are not UTF-8.
+  const bad = await sends(port, framed(Buffer.from([0xff, 0xfe])));
+  expect((await bad.told).readUInt16BE(0)).toBe(1007);
+  // The other client is still served, on the listener that closed the bad one.
+  expect(await ping(2)).toMatchObject({ result: { pong: true } });
+  bad.socket.destroy();
+  reader.close();
 });
 
 it('reports the queue a Node socket keeps for a client that does not read', async () => {

@@ -133,6 +133,17 @@ type Place = 'daemon' | 'api' | 'model';
 const notFound = async (): Promise<Response> => new Response(null, { status: 404 });
 
 /**
+ * The origins of the windows this host's own desktop clients run under, on
+ * every deployment.
+ *
+ * VS Code's desktop window, and ahp-desk on each scheme it uses. These are not
+ * names this daemon answers to - two of their schemes are not `http` - so they
+ * are origins alone, never authorities. They are admitted so a client pointed
+ * at whatever host it was can reach its socket.
+ */
+const clientOrigins = ['vscode-file://vscode-app', 'ahpw://localhost', 'http://ahpw.localhost'] as const;
+
+/**
  * The names the API answers to.
  *
  * The loopback names at the bound port are always the daemon's own, because a
@@ -144,13 +155,14 @@ const notFound = async (): Promise<Response> => new Response(null, { status: 404
  * names, so its hostname is one of them too, alone, at the bound port, and with
  * the port the resource names when it names one. Each of `extra`,
  * the origins a deployment named, adds exactly its origin and its host, which
- * are what a browser that reached it there sends.
+ * are what a browser that reached it there sends. The host's own clients are
+ * admitted whatever the bind, from `clientOrigins`.
  */
 export function apiOrigins(host: string, resource: string | undefined, port: number, extra: readonly string[] = []): ApiOrigins {
   const names = ['127.0.0.1', 'localhost', '[::1]'];
   if (host !== '0.0.0.0' && host !== '::') names.push(urlHost(host));
   const authorities = names.map((one) => `${one}:${port}`);
-  const origins = names.map((one) => `http://${one}:${port}`);
+  const origins = [...names.map((one) => `http://${one}:${port}`), ...clientOrigins];
   if (resource !== undefined) {
     const at = new URL(resource);
     authorities.push(at.hostname, `${at.hostname}:${port}`, ...(at.port === '' ? [] : [at.host]));
@@ -777,6 +789,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * URL is only known once its kind reports one.
    */
   let tunnelLists: TunnelsChannel | undefined;
+  const browserOriginsAt = (host: string, port: number): ApiOrigins => {
+    const base = apiOrigins(host, options.resource, port, options.origins);
+    if (!options.tunnelHosts) return base;
+    const urls = tunnelLists?.urls() ?? [];
+    return {
+      authorities: [...base.authorities, ...announcedNames(urls)],
+      origins: [...base.origins, ...urls.flatMap((url) => {
+        try { return [new URL(url).origin]; }
+        catch { return []; }
+      })],
+    };
+  };
   const api = options.httpApi === undefined ? undefined : apiHandler({
     registry: servedRegistry(facts),
     ...(token === undefined ? {} : { token }),
@@ -790,18 +814,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * carry, but the administration surface stays on the names the deployment
      * chose unless it says otherwise.
      */
-    origins: () => {
-      const base = apiOrigins(apiHost, options.resource, apiBoundPort, options.origins);
-      if (!options.tunnelHosts) return base;
-      const urls = tunnelLists?.urls() ?? [];
-      return {
-        authorities: [...base.authorities, ...announcedNames(urls)],
-        origins: [...base.origins, ...urls.flatMap((url) => {
-          try { return [new URL(url).origin]; }
-          catch { return []; }
-        })],
-      };
-    },
+    origins: () => browserOriginsAt(apiHost, apiBoundPort),
   });
   /*
    * The host's own tools as an MCP server, one endpoint per session.
@@ -2413,10 +2426,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
         host: options.host,
         ...door,
         tap,
-        // #39719: the pages this host answers are the ones the API mount answers: the loopback names at the bound
-        // port, the deployment's own name, and each `--origin`. Read per request, because the port is known only
-        // once the listener has bound.
-        origins: () => apiOrigins(options.host, options.resource, boundPort, options.origins).origins,
+        // Read the shared browser policy at the WebSocket port on each handshake.
+        origins: (port) => browserOriginsAt(options.host, port).origins,
         // The plain requests beside the upgrade.
         ...plainRequests(daemonRequest),
       },

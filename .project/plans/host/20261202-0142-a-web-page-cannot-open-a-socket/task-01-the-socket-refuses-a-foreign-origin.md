@@ -1,6 +1,6 @@
 ---
 title: The socket refuses a foreign origin
-status: todo
+status: done
 depends: []
 layer: "sdk listen"
 refs:
@@ -40,3 +40,5 @@ Each branch of `listen` answers 403 to an upgrade whose `Origin` is present and 
 - `node tools/test-run.mjs packages/sdk/test/listen.test.ts` passes.
 
 ## Resume
+
+Done. `ListenOptions.origins` is a list or a function of the bound port. `listen` refuses a foreign `Origin` with 403 in all three branches, before the token. The tests cover the 403 text, `Origin: null`, no `Origin` reaching the door, the loopback default, and both forms.
