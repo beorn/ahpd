@@ -100,8 +100,7 @@ it('refuses unclassified queued work on an older nested hub connection', async (
   }));
 });
 
-it('reports an invalid standing reply by name and waits for a valid admission', async () => {
-  let attempts = 0;
+const standingHub = (request: Connection['peer']['request']): Connection => {
   const hub: Connection = {
     root: true,
     clientId: 'ahpd-nested-fixture',
@@ -109,7 +108,7 @@ it('reports an invalid standing reply by name and waits for a valid admission', 
     activeSubscriptions: new Set(),
     tokens: new Map(),
     peer: {
-      request: async () => ++attempts === 1 ? { admit: false, reason: 'unexpected' } : { admit: true },
+      request,
       send: () => {},
       notify: () => {},
       answered: () => {},
@@ -117,6 +116,12 @@ it('reports an invalid standing reply by name and waits for a valid admission', 
     },
   };
   rememberStandingCapability(hub, { [STANDING_CHECK]: true });
+  return hub;
+};
+
+it('reports an invalid standing reply by name and waits for a valid admission', async () => {
+  let attempts = 0;
+  const hub = standingHub(async () => ++attempts === 1 ? { admit: false, reason: 'unexpected' } : { admit: true });
   const reports: StandingFailure[] = [];
 
   await expect(checkPendingStanding(hub, 'session-1', 'q1', standingTimesOf(undefined), () => true,
@@ -126,12 +131,7 @@ it('reports an invalid standing reply by name and waits for a valid admission', 
 });
 
 it('checks standing even when the node configures no retries', async () => {
-  const hub = {
-    root: true,
-    clientId: 'ahpd-nested-fixture',
-    peer: { request: async () => ({ admit: false, reason: 'principal-removed' }) },
-  } as Connection;
-  rememberStandingCapability(hub, { [STANDING_CHECK]: true });
+  const hub = standingHub(async () => ({ admit: false, reason: 'principal-removed' }));
 
   await expect(checkPendingStanding(hub, 'session-1', 'q1', standingTimesOf({ askAfterMs: [] }), () => true, () => {}))
     .resolves.toEqual({ reason: 'principal-removed' });
