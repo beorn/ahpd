@@ -2564,6 +2564,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * to the host that runs the session, which runs a command as much as a
    * question and says the start itself: nothing is said or sent here.
    *
+   * `queuedPrincipal` is the person kept with a message the queue drain took
+   * up. Its standing is read when the turn begins and again before the
+   * backend is handed the message, so a person removed while their message
+   * waited starts nothing.
+   *
    * A promise only for a turn that had to be asked about, or one in a machine:
    * everything else is answered here and now, which is what keeps the actions of
    * a turn in the order they were already written in.
@@ -2594,6 +2599,12 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      * stop, rather than only saying so.
      */
     if (ctx.refusing !== undefined) return ctx.refusing;
+    /*
+     * Whose standing this turn depends on: the person kept with a queued
+     * message, or the one on the connection that asked. Root stands for the
+     * host itself and a plugin has no standing, so a principal that answers
+     * no such question is nobody this check can refuse.
+     */
     const admittedAs = queuedPrincipal ?? (sender?.root === true ? undefined : sender?.principal);
     const removed = (): boolean => admittedAs?.standing?.() === false;
     if (removed()) return REMOVED_TURN;
@@ -2679,6 +2690,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const run = (): string | undefined => {
       // A turn stopped while it was prepared is never handed to the backend.
       if (stopped?.() === true) return undefined;
+      // Nor is one whose person was removed while it was prepared.
       if (removed()) return REMOVED_TURN;
       /*
        * A turn asked for while one runs is begun all the same, with no refusal

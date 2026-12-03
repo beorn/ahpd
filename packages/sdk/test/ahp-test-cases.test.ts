@@ -579,9 +579,24 @@ const stateOf = async (client: { handle(r: { method: string; params: unknown }):
 };
 
 /** Every key either state holds where the two differ, compared the protocol's way. */
+/*
+ * A session's state less the `_meta` key this host says of every session with
+ * a folder, which no case's `initial` or `expected` holds: `SessionState._meta`
+ * is "Additional provider-specific metadata for this session"
+ * (types/channels-session/state.ts), and the key is VS Code's own,
+ * `vscode.workingDirectoryKeyPolicy`. A `_meta` left empty goes too.
+ */
+const withoutKeyPolicy = (state: Record<string, unknown>): Record<string, unknown> => {
+  const meta = state._meta;
+  if (typeof meta !== 'object' || meta === null || !Object.hasOwn(meta, 'vscode.workingDirectoryKeyPolicy')) return state;
+  const { 'vscode.workingDirectoryKeyPolicy': _policy, ...rest } = meta as Record<string, unknown>;
+  const { _meta: _dropped, ...others } = state;
+  return Object.keys(rest).length === 0 ? others : { ...others, _meta: rest };
+};
+
 const parted = (a: Record<string, unknown>, b: Record<string, unknown>): string[] => {
-  const left = canonical(a) as Record<string, unknown>;
-  const right = canonical(b) as Record<string, unknown>;
+  const left = canonical(withoutKeyPolicy(a)) as Record<string, unknown>;
+  const right = canonical(withoutKeyPolicy(b)) as Record<string, unknown>;
   return [...new Set([...Object.keys(left), ...Object.keys(right)])].sort()
     .filter((key) => !isDeepStrictEqual(left[key], right[key]));
 };

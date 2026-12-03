@@ -992,6 +992,17 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         throw new RpcError(INVALID_PARAMS, 'accountId must be a nonempty string');
       const accountId = params.accountId as string | undefined;
       /*
+       * The client's OpenID Connect ID token, read from the request as it
+       * arrives because the installed protocol package has no field for it.
+       * It is refused when it is there and empty, as `accountId` is, and kept
+       * with the token otherwise. The specification calls it account
+       * information rather than a credential, so nothing here spends it.
+       * https://github.com/microsoft/agent-host-protocol/blob/c6388ccc/docs/specification/authentication.md#L175-L195
+       */
+      if (params.idToken !== undefined && (typeof params.idToken !== 'string' || params.idToken.length === 0))
+        throw new RpcError(INVALID_PARAMS, 'idToken must be a nonempty string');
+      const idToken = params.idToken as string | undefined;
+      /*
        * A backend's own resource, or one of its MCP servers'.
        *
        * The second kind is advertised on a server's `authRequired` state
@@ -1167,6 +1178,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
         scopes,
         ...(target === undefined ? {} : { target }),
         ...(accountId === undefined ? {} : { accountId }),
+        ...(idToken === undefined ? {} : { idToken }),
         ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1000 } : {}),
       });
       void fire({ type: 'authenticated', client: connection.clientId || 'anonymous', resource });

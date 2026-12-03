@@ -1,6 +1,6 @@
 ---
 title: A repair turn names its activity
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -35,3 +35,4 @@ While an Agent Merge repair turn runs, the session summary's `activity` names it
 
 ## Resume
 
+Built. `systemturnactivity.ts` holds VS Code's labels and the `vscode.chat.agentMerge` `_meta` key. `wakes.ts` takes an optional `meta` on `beginWakeTurn`, and `agentmerge.ts` marks its repair message with the actions. `catalogue.ts` derives the session summary's activity from the driving chat's running marked turn, unless the agent reports its own. Tests in `host-catalogue.test.ts` cover one repair, several repairs, the agent's own activity, and nothing after the turn.

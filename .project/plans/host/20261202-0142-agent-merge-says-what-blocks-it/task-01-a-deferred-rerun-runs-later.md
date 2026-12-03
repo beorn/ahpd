@@ -1,6 +1,6 @@
 ---
 title: A deferred rerun runs later
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -34,3 +34,4 @@ A rerun asked for a workflow that still runs is kept on the watch, and runs when
 
 ## Resume
 
+Built. A `deferred` rerun is kept on the watch and run on a tick once its jobs are all completed. It is dropped when CI repair is off, the head moved, or the gate no longer fails. Tests in `agentmerge-watch.test.ts` cover the run, the head move and CI repair off.

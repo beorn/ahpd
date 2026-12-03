@@ -1,7 +1,7 @@
 ---
 title: The host says whether folder keys ignore case
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -67,7 +67,7 @@ facts.ts metaOf -> session _meta (state, summary, session/metaChanged) -> window
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-host-says-its-key-policy](task-01-the-host-says-its-key-policy.md) | todo | - |
+| [01 - the-host-says-its-key-policy](task-01-the-host-says-its-key-policy.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -76,14 +76,14 @@ facts.ts metaOf -> session _meta (state, summary, session/metaChanged) -> window
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-host-says-its-key-policy.md](task-01-the-host-says-its-key-policy.md).
+- **Done so far:** task 01, every step.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02. The policy on every session's `_meta` met three test files that expected none: the protocol's own cases now compare without the host's own key, and `sessions.test.ts` and `session-import.test.ts` expect it; all pass.
 - **Open questions:** none.
-- **Watch out for:** the map's own keys stay the folder strings as the session lists them, because the window looks them up by that string.
+- **Watch out for:** `check-windows` and the sdk suite are unrun here; each changed test file passes alone.
 
 ## Final verification checklist
 
-- [ ] A session with a folder carries `vscode.workingDirectoryKeyPolicy: matchCase`.
-- [ ] A folder named `a(1)` has the key `file:///.../a%281%29`, as VS Code derives it.
-- [ ] A scope id equals VS Code's `getWorkingDirectoryScopeId` with match case for the same folders.
+- [x] A session with a folder carries `vscode.workingDirectoryKeyPolicy: matchCase`.
+- [x] A folder named `a(1)` has the key `file:///.../a%281%29`, as VS Code derives it.
+- [x] A scope id equals VS Code's `getWorkingDirectoryScopeId` with match case for the same folders.
 - [ ] The sdk suite passes, and `check-windows` passes.

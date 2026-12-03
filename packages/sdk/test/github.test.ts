@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
-import { githubPullRequests } from '../src/repo/github.js';
+import { githubPullRequests, GitHubSsoRefusal } from '../src/repo/github.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
@@ -28,7 +28,8 @@ afterEach(() => {
 const fakeGh = (answer: string, exit = 0): string => {
   const dir = mkdtempSync(join(tmpdir(), 'ahpd-gh-'));
   made.push(dir);
-  writeFileSync(join(dir, 'gh'), `#!/bin/sh\necho "$@" > "${dir}/asked"\nif [ ${exit} -ne 0 ]; then echo 'gh: not logged in' >&2; exit ${exit}; fi\ncat <<'JSON'\n${answer}\nJSON\n`);
+  // `-i` prints a status line and a blank line before the body, as `gh api -i` does.
+  writeFileSync(join(dir, 'gh'), `#!/bin/sh\necho "$@" > "${dir}/asked"\nif [ ${exit} -ne 0 ]; then echo 'gh: not logged in' >&2; exit ${exit}; fi\ncase " $* " in *" -i "*) printf 'HTTP/2 200\\n\\n';; esac\ncat <<'JSON'\n${answer}\nJSON\n`);
   chmodSync(join(dir, 'gh'), 0o755);
   process.env.PATH = `${dir}:${process.env.PATH ?? ''}`;
   return dir;
@@ -481,7 +482,7 @@ describe('what a repair turn reads of one pull request', () => {
     ]);
     const { readFileSync } = await import('node:fs');
     expect(readFileSync(join(dir, 'asked'), 'utf8').trim())
-      .toBe('api repos/softov/ahpd/actions/runs/9/jobs?per_page=100');
+      .toBe('api -i repos/softov/ahpd/actions/runs/9/jobs?per_page=100');
   });
 
   it('answers nothing where there is neither a token nor a gh to ask', async () => {
@@ -491,6 +492,33 @@ describe('what a repair turn reads of one pull request', () => {
     expect(await githubPullRequests().detail?.(page, undefined, empty)).toBeUndefined();
     expect(await githubPullRequests().jobs?.(page, '9', undefined, empty)).toBeUndefined();
     expect(await githubPullRequests().jobLog?.(page, '7', undefined, empty)).toBeUndefined();
+  });
+
+  it('names the page a single sign-on refusal carries, on the token route', async () => {
+    const sso = 'https://github.com/orgs/softov/sso?authorization_request=1';
+    vi.stubGlobal('fetch', async () => ({
+      ok: false, status: 403,
+      headers: { get: (name: string) => name.toLowerCase() === 'x-github-sso' ? `required; url=${sso}` : null },
+      json: async () => ({}),
+      text: async () => '',
+    }));
+    await expect(githubPullRequests().detail?.(page, 'gho_x', '/tmp')).rejects.toMatchObject({
+      name: 'GitHubSsoRefusal', organization: 'softov', ssoPage: sso,
+    });
+  });
+
+  // `fakeGh` answers a fixed body; a `gh api -i` refusal prints the status line
+  // and headers to stdout and exits non-zero, so the route has its own script.
+  it.skipIf(!posix)('reads the single sign-on page from gh api -i on a refusal', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-gh-sso-'));
+    made.push(dir);
+    const sso = 'https://github.com/orgs/softov/sso?authorization_request=1';
+    writeFileSync(join(dir, 'gh'), `#!/bin/sh\nprintf 'HTTP/2 403\\nX-GitHub-SSO: required; url=${sso}\\n\\n{"message": "refused"}\\n'\necho 'gh: refused (HTTP 403)' >&2\nexit 1\n`);
+    chmodSync(join(dir, 'gh'), 0o755);
+    process.env.PATH = `${dir}:${process.env.PATH ?? ''}`;
+    await expect(githubPullRequests().detail?.(page, undefined, dir)).rejects.toMatchObject({
+      name: 'GitHubSsoRefusal', organization: 'softov', ssoPage: sso,
+    });
   });
 });
 

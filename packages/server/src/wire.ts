@@ -75,6 +75,13 @@ const MAX_STRING_LENGTH = 16 * 1024;
 /** What VS Code's traffic log writes in place of a canvas's source. */
 const REDACTED_CANVAS_SOURCE = '<redacted canvas source>';
 
+/** What the replacer writes in place of a credential, unless one is there already. */
+const REDACTED = '<redacted>';
+
+/** A secret as the capture writes it: the marker when it is there, and a redaction otherwise. */
+const redactedSecret = (value: unknown): unknown =>
+  (value === REDACTED || value === '[REDACTED]' ? value : REDACTED);
+
 /** A canvas state with each source key it carries redacted. */
 const redactedSource = (state: Record<string, unknown>): Record<string, unknown> => ({
   ...state,
@@ -88,12 +95,12 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /**
  * The replacer VS Code's traffic log writes every line through, which keeps a
  * credential or a payload out of the file wherever in the line it sits: an
- * `authorization` string, the data of a `channel/frame` or a `tcp/data`, the
- * `certificates` of a result, the token of an `authenticate` (one already
- * written as a redaction marker is left as it is), the `answer` of a
- * `vscode/answerShellAuthentication`, and a canvas's source URL, in a
- * `canvas/stateChanged` action and in the state of an `ahp-canvas:`
- * resource.
+ * `authorization` string, any `password` string, the data of a `channel/frame`
+ * or a `tcp/data`, the `certificates` of a result, the token and the ID token
+ * of an `authenticate` (one already written as a redaction marker is left as
+ * it is), the `answer` of a `vscode/answerShellAuthentication`, and a canvas's
+ * source URL, in a `canvas/stateChanged` action and in the state of an
+ * `ahp-canvas:` resource.
  *
  * VS Code's replacer also writes a URI object back as its string, which an
  * in-process message carries; a line here is parsed from the frame's text,
@@ -102,6 +109,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/ahpJsonlLogger.ts#L426-L460
  */
 const redacted = (_key: string, value: unknown): unknown => {
+  // Any string field named `password`, wherever in the line it sits.
+  if (_key === 'password' && typeof value === 'string') return redactedSecret(value);
   if (!isRecord(value)) return value;
   if (typeof value.authorization === 'string') return { ...value, authorization: '<redacted>' };
   if ((value.method === 'channel/frame' || value.method === 'tcp/data') && isRecord(value.params)) {
@@ -110,9 +119,17 @@ const redacted = (_key: string, value: unknown): unknown => {
   if (isRecord(value.result) && Array.isArray(value.result.certificates)) {
     return { ...value, result: { ...value.result, certificates: '<redacted>' } };
   }
-  if (value.method === 'authenticate' && isRecord(value.params) && value.params.token !== undefined
-    && value.params.token !== '<redacted>' && value.params.token !== '[REDACTED]') {
-    return { ...value, params: { ...value.params, token: '<redacted>' } };
+  if (value.method === 'authenticate' && isRecord(value.params)
+    && (value.params.token !== undefined || value.params.idToken !== undefined)) {
+    const params = value.params;
+    return {
+      ...value,
+      params: {
+        ...params,
+        ...(params.token === undefined ? {} : { token: redactedSecret(params.token) }),
+        ...(params.idToken === undefined ? {} : { idToken: redactedSecret(params.idToken) }),
+      },
+    };
   }
   // A command's answer, which never belongs in a capture.
   if (value.method === 'vscode/answerShellAuthentication' && isRecord(value.params) && value.params.answer !== undefined) {

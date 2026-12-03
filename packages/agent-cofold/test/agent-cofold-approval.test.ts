@@ -322,8 +322,8 @@ it('offers none of its own options, the host putting VS Code\'s', async () => {
   await until(() => needed(p, uri, 'toolConfirmation') !== undefined);
 
   const offered = [
-    { id: 'allow-session', label: 'Allow in this Session', kind: 'approve', group: 1 },
     { id: 'allow-once', label: 'Allow Once', kind: 'approve' },
+    { id: 'allow-session', label: 'Allow in this Session', kind: 'approve', group: 1 },
     { id: 'skip', label: 'Skip', kind: 'deny', group: 2 },
   ];
   const ready = p.notes.find((n) => n.method === 'action' && (n.params as Note).action.type === 'chat/toolCallReady');

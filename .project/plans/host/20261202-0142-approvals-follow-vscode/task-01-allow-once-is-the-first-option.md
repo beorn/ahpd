@@ -1,6 +1,6 @@
 ---
 title: Allow Once is the first option
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:

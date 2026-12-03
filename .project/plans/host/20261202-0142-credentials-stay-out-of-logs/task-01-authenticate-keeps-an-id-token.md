@@ -1,6 +1,6 @@
 ---
 title: authenticate keeps an ID token
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -37,3 +37,6 @@ Nothing reads it.
 
 ## Resume
 
+Done on 2026-12-02: `authenticate` refuses an empty `idToken` with `-32602` and keeps a sent one with the token, and `Credential.idToken` says nothing here reads it.
+Found: the host exposes no connection to a test. The credential cases drive `createHandshake` over a connection of their own in `authenticate-watching.test.ts`, not `createHost`.
+Left: nothing.

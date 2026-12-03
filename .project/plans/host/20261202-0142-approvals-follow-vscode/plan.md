@@ -1,7 +1,7 @@
 ---
 title: Approvals follow VS Code
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -87,10 +87,10 @@ grant / Allow All / config change -> each waiting question of this host, one at 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - allow-once-is-the-first-option](task-01-allow-once-is-the-first-option.md) | todo | - |
-| [02 - a-grant-approves-the-calls-it-covers](task-02-a-grant-approves-the-calls-it-covers.md) | todo | - |
-| [03 - a-fetch-grant-keeps-its-port](task-03-a-fetch-grant-keeps-its-port.md) | todo | - |
-| [04 - an-mcp-tool-keeps-its-underscores](task-04-an-mcp-tool-keeps-its-underscores.md) | todo | - |
+| [01 - allow-once-is-the-first-option](task-01-allow-once-is-the-first-option.md) | done | - |
+| [02 - a-grant-approves-the-calls-it-covers](task-02-a-grant-approves-the-calls-it-covers.md) | done | - |
+| [03 - a-fetch-grant-keeps-its-port](task-03-a-fetch-grant-keeps-its-port.md) | done | - |
+| [04 - an-mcp-tool-keeps-its-underscores](task-04-an-mcp-tool-keeps-its-underscores.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -99,8 +99,8 @@ grant / Allow All / config change -> each waiting question of this host, one at 
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-allow-once-is-the-first-option.md](task-01-allow-once-is-the-first-option.md).
+- **Done so far:** tasks 01 through 04.
+- **Next action:** Softov's review. The reviewer ran the sdk, agent-claude, agent-acp, server and computer suites on 2026-12-02, and all pass. The option order was checked against VS Code at `9f04a0193e28`.
 - **Open questions:** none.
 - **Watch out for:** a backend's own question that the host never shaped has no kept approval; the check leaves it waiting.
 

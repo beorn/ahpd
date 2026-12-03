@@ -27,7 +27,7 @@ import type {
   SubscribeView, ToolDefinition,
 } from '@microsoft/agent-host-protocol';
 import type { WireTurn } from './types/wire.js';
-import { closeRemovedPeer, INVALID_PARAMS, RpcError, METHOD_NOT_FOUND, receive } from './rpc.js';
+import { INVALID_PARAMS, RpcError, METHOD_NOT_FOUND, receive } from './rpc.js';
 import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
@@ -85,6 +85,7 @@ import { createSessionConfig } from './host/sessionconfig.js';
 import { accountKey, createRoot, RESTART_KEY } from './host/root.js';
 import { createCatalogue } from './host/catalogue.js';
 import { createSpawn } from './host/spawn.js';
+import { createPendingCheck } from './host/pendingcheck.js';
 import { createBackground } from './host/background.js';
 import { createCanvases } from './host/canvases.js';
 import { createSandbox } from './host/sandbox.js';
@@ -1046,6 +1047,11 @@ export function createHost(options: HostOptions): Host {
     // A root config change leaving the root's values as they are is not said,
     // this host's own included, as VS Code's host emits none.
     if (channel === ROOT && action.type === 'root/configChanged' && ctx.changesNothing(bag(action.config), action.replace === true)) return;
+    // A config change answers the waiting questions it now allows, once the
+    // change is applied; a newer change cancels a check in flight.
+    if (action.type === 'root/configChanged' || action.type === 'session/configChanged' || action.type === 'chat/configChanged') {
+      ctx.pendingCheck?.run();
+    }
     if (origin !== undefined) said.add(origin);
     /*
      * A resumed turn as one turn across its runs, as VS Code's host says it: a
@@ -1128,6 +1134,8 @@ export function createHost(options: HostOptions): Host {
        * waiting on a person a stopped turn no longer has.
        */
       asks.clearTurn(channel, String(action.turnId ?? ''));
+      // And a waiting question of a turn that ended has nobody left to answer it.
+      ctx.pendingCheck?.dropTurn(channel, String(action.turnId ?? ''));
       // And a resumed turn is over, its time with it.
       ctx.resumedTurns.delete(`${channel}\n${String(action.turnId ?? '')}`);
       // An asker a turn never started for is let go with the turn's id.
@@ -1764,10 +1772,9 @@ export function createHost(options: HostOptions): Host {
    * reference host's key and field names (`ISessionGitHubState`).
    *
    * Per directory, like the git facts, since a pull request is a branch's
-   * and the branch is the directory's. Published under the directory's own
-   * `file://` URI as the folder key, which `metaOf` names in
-   * `_meta.workingDirectoryKeys` so a client looks the key up rather than
-   * derives one that may not match. `pullRequestBranchName` says which
+   * and the branch is the directory's. Published under the folder key VS
+   * Code derives, which `metaOf` names in `_meta.workingDirectoryKeys` from
+   * the folder string a session lists. `pullRequestBranchName` says which
    * branch the URLs were found on, so a row on another branch does not draw
    * them; `pullRequestStateUrl` says which URL the state is of.
    */
@@ -1930,6 +1937,9 @@ export function createHost(options: HostOptions): Host {
   void ctx.shellAuth.update();
   Object.assign(ctx, createCatalogue(ctx));
   ctx.keepAwake = createKeepAwake(options.keepAwake, () => ctx.rootConfig[KEEP_AWAKE_KEY], () => ctx.activeCount() > 0);
+  // Under its own name, because a config change in `dispatch` starts it, which
+  // is before `createSpawn` keeps the questions it later answers.
+  ctx.pendingCheck = createPendingCheck(ctx);
   Object.assign(ctx, createSpawn(ctx));
   // Under its own name rather than spread flat, because `heldTasks`, `rows`
   // and `forgetSession` are words other areas could reach for.
@@ -2181,16 +2191,22 @@ export function createHost(options: HostOptions): Host {
   wirePlugins();
 
   /*
-   * The users directory, watched while a plugin listens for its change or the
-   * host is told whose agents are.
+   * The users directory, watched while a plugin listens for its change, the
+   * host is told whose agents are, or a signed-in connection stands on it.
    *
    * A change to the directory is a change to who may use what: a person who
    * joined a team, or left one, may use a different set of agents from that
    * moment. The agent list is sent again, and `projectActionForClient` filters it for each
    * connection, so a membership change reaches the callers it alters.
    *
-   * Whether a plugin listens for it is what a live fold can change, so the
-   * condition is asked again by `replace` rather than read once here.
+   * A signed-in connection keeps the watch open for the other direction of the
+   * same change: a person the file no longer holds answers `standing()` false,
+   * and their socket is closed rather than left reading what they may no
+   * longer see.
+   *
+   * Whether a plugin listens for it, and who is connected, is what a live fold
+   * and a connection can change, so the condition is asked again by
+   * `updateUsersWatch` rather than read once here.
    */
   const listeningForUsers = (): boolean => (options.events?.users_changed?.length ?? 0) > 0;
   const watchingUsers = (): boolean => listeningForUsers() || options.agentOwners !== undefined
@@ -2199,18 +2215,20 @@ export function createHost(options: HostOptions): Host {
     ? options.users?.watch?.(() => {
       for (const connection of connections) {
         if (connection.root !== true && connection.principal?.standing?.() === false) {
-          closeRemovedPeer(connection.peer);
+          connection.peer.close(4403, 'principal-removed');
         }
       }
       if (listeningForUsers()) void fire({ type: 'users_changed' });
-      // Said whatever the list holds: what each connection is shown of it
-      // follows its person's grants, which the directory has just moved.
+      // Said only where the list follows grants: with neither a listener nor
+      // agent owners, a connection keeps the watch open to be closed from it,
+      // and the agents a client is shown have not moved.
       if (listeningForUsers() || options.agentOwners !== undefined) {
         dispatch(ROOT, { type: 'root/agentsChanged', agents: descriptors() });
       }
     })
     : undefined;
   let usersWatch = openUsersWatch();
+  /** Open the watch while somebody needs it, and close it when nobody does. */
   const updateUsersWatch = (): void => {
     if (watchingUsers()) usersWatch ??= openUsersWatch();
     else if (usersWatch !== undefined) { usersWatch.close(); usersWatch = undefined; }
@@ -2905,6 +2923,8 @@ export function createHost(options: HostOptions): Host {
               throw new RpcError(INVALID_PARAMS, `${request.method} is answered on ${fixed}, not on ${named}`);
             }
             const result = await handler(request.params, defer);
+            // A sign-in or a sign-out moves the connection onto or off the
+            // directory, and the watch it then depends on.
             if (request.method === 'authenticate') updateUsersWatch();
             return result;
           } catch (error) {

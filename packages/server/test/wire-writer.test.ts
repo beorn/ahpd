@@ -148,6 +148,26 @@ describe('a capture line that carries a credential', () => {
     expect(readFileSync(at, 'utf8')).not.toContain('sesame');
   });
 
+  it('writes the token and the ID token of an authenticate as VS Code redacts them, and a marker already there as it came', () => {
+    const write = writerFor(at);
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'authenticate', params: { resource: 'https://ahpd.local', token: 'sesame', idToken: 'id-sesame' } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'authenticate', params: { resource: 'https://ahpd.local', token: 'sesame', idToken: '[REDACTED]' } })));
+    const [first, second] = lines(at);
+    expect(first?.params).toEqual({ resource: 'https://ahpd.local', token: '<redacted>', idToken: '<redacted>' });
+    expect(second?.params).toEqual({ resource: 'https://ahpd.local', token: '<redacted>', idToken: '[REDACTED]' });
+    expect(readFileSync(at, 'utf8')).not.toContain('sesame');
+  });
+
+  it('writes any string field named password as VS Code redacts it, and a password that is not a string as it came', () => {
+    const write = writerFor(at);
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 1, params: { a: { password: 'sesame' } } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 2, params: { password: 3 } })));
+    const [nested, number] = lines(at);
+    expect(nested?.params).toEqual({ a: { password: '<redacted>' } });
+    expect(number?.params).toEqual({ password: 3 });
+    expect(readFileSync(at, 'utf8')).not.toContain('sesame');
+  });
+
   it('writes the answer of a shell authentication as VS Code redacts it, and a refusal as it came', () => {
     const write = writerFor(at);
     write(said(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'vscode/answerShellAuthentication', params: { chat: 'ahp-chat:/one', requestId: 'host-ask:one', answer: 'sesame' } })));

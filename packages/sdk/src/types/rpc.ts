@@ -18,8 +18,15 @@ export interface Request {
 export interface Wire {
   /** Write one frame. */
   send(text: string): void;
-  /** Close the connection. */
-  close(): void;
+  /**
+   * Close the connection, with the code and reason it goes out as where the
+   * socket takes them.
+   *
+   * A WebSocket carries both to its client, which is how a socket closed by
+   * this host rather than by its own peer says why. A transport with no such
+   * frame, such as a pipe, closes as it always did and reads neither.
+   */
+  close(code?: number, reason?: string): void;
   /** Whether a `send` would still reach the client. */
   isOpen(): boolean;
   /**
@@ -109,8 +116,14 @@ export interface Peer {
    * request, and answering one is the violation this exists to stop.
    */
   answered(message: Record<string, unknown>): void;
-  /** Close the connection, rejecting every question still unanswered. */
-  close(): void;
+  /**
+   * Close the connection, rejecting every question still unanswered.
+   *
+   * `code` and `reason` are passed to the transport where it takes a close
+   * frame, so the client reads why this end closed rather than only that it
+   * did. Absent, the transport closes as it always did.
+   */
+  close(code?: number, reason?: string): void;
   /**
    * The bytes this connection's wire is still holding for its client, or
    * nothing where the wire cannot say.

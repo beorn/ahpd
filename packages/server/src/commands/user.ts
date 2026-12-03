@@ -218,7 +218,7 @@ export const declareUser = (registry: Registry<object>, served?: ServedFacts): C
       if (target !== undefined) bounded(context, target);
       const gone = await directory.remove(id);
       if (!gone) conflict(`No user called ${id}.`);
-      return output({ id }, `Removed ${id}. Their credentials are revoked.\n`);
+      return output({ id }, `Removed ${id}. Their credentials are revoked and their live connections are closed.\n`);
     },
   });
 

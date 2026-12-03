@@ -16,7 +16,7 @@ import {
   claude, createHost, defaultChatOf, echo, firstMessage, flushed, machine, resetSdk, actions, emit, hello, open, peer,
   sdk, serving, sessionQueries, settle, showExternal, running, wrote,
 } from './support/host.js';
-import type { Agent, Listed } from '../src/types/agent.js';
+import type { Agent, Listed, Start } from '../src/types/agent.js';
 import { WORK } from './support/work.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -1976,7 +1976,7 @@ describe("a listed row's _meta", () => {
 
     const listed = await client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } }) as { items: Row[] };
     expect(listed.items.find((one) => one.resource === 'ahp-session:/one')?._meta)
-      .toEqual({ bot: 'motion', color: 'red', 'vscode.external': true });
+      .toEqual({ bot: 'motion', color: 'red', 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
   });
 
   it("sends a row's _meta when the row is found rather than listed", async () => {
@@ -1999,12 +1999,13 @@ describe("a listed row's _meta", () => {
     const opened = await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/late' } }) as {
       snapshot: { state: { _meta?: Record<string, unknown> } };
     };
-    expect(opened.snapshot.state._meta).toEqual({ bot: 'motion' });
+    expect(opened.snapshot.state._meta).toEqual({ bot: 'motion', 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
     // And the row it announced, so a client that never opened it has the keys.
     const added = p.notes
       .filter((one) => one.method === 'root/sessionAdded')
       .map((one) => (one.params as { summary?: Row }).summary);
-    expect(added.find((one) => one?.resource === 'ahp-session:/late')?._meta).toEqual({ bot: 'motion' });
+    expect(added.find((one) => one?.resource === 'ahp-session:/late')?._meta)
+      .toEqual({ bot: 'motion', 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
   });
 
   it("lets the host's keys win a collision with a listed one", async () => {
@@ -2021,7 +2022,7 @@ describe("a listed row's _meta", () => {
 
     const listed = await client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } }) as { items: Row[] };
     expect(listed.items.find((one) => one.resource === 'ahp-session:/one')?._meta)
-      .toEqual({ git: { branchName: 'main' }, bot: 'motion', 'vscode.external': true });
+      .toEqual({ git: { branchName: 'main' }, bot: 'motion', 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
   });
 });
 
@@ -2077,7 +2078,7 @@ describe('a session made outside this host', () => {
     expect(await titles('last7Days')).toEqual(['An hour ago', 'Two days ago']);
     expect(await titles('last30Days')).toEqual(['An hour ago', 'Two days ago', 'Ten days ago']);
     expect(await titles('recent')).toEqual(['An hour ago', 'Two days ago']);
-    expect((await listed())[0]?._meta).toEqual({ 'vscode.external': true });
+    expect((await listed())[0]?._meta).toEqual({ 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
   });
 
   it('keeps recent to the two updated last, none older than the second most recent of this host\'s own', async () => {
@@ -2108,7 +2109,7 @@ describe('a session made outside this host', () => {
     const { mode, listed } = await watching(store);
     expect(await listed()).toEqual([]);
     await mode('last24Hours');
-    expect((await listed()).map((one) => one._meta)).toEqual([{ 'vscode.external': true }]);
+    expect((await listed()).map((one) => one._meta)).toEqual([{ 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase' }]);
   });
 
   it('adopts one when a person\'s turn goes out in it, announcing it and listing it under every mode', async () => {
@@ -2121,7 +2122,7 @@ describe('a session made outside this host', () => {
     const opened = await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/older' } }) as {
       snapshot: { state: { _meta?: Record<string, unknown> } };
     };
-    expect(opened.snapshot.state._meta).toEqual({ 'vscode.external': true });
+    expect(opened.snapshot.state._meta).toEqual({ 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
 
     await client.handle({
       method: 'dispatchAction',
@@ -2206,5 +2207,74 @@ describe('a session made outside this host', () => {
     expect((said('root/sessionAdded') as { summary: Row }[]).map((one) => one.summary.resource)).toEqual(['ahp-session:/hour']);
     await mode('none');
     expect((said('root/sessionRemoved') as { session: string }[]).map((one) => one.session)).toEqual(['ahp-session:/hour']);
+  });
+});
+
+/*
+ * A repair turn's message marks it under `vscode.chat.agentMerge`, and the
+ * session summary names the turn while it runs, unless the agent reports its
+ * own activity. The label is VS Code's, from `systemTurnActivity.ts`.
+ */
+describe('an Agent Merge repair turn\'s activity', () => {
+  /** Start a repair turn whose message marks the repairs it asks for. */
+  const repair = (chatUri: string, actions: string[]): Record<string, unknown> => ({
+    type: 'chat/turnStarted',
+    turnId: `repair-${actions.join('-')}`,
+    startedAt: new Date().toISOString(),
+    message: { origin: { kind: 'systemNotification' }, text: 'repair', _meta: { 'vscode.chat.agentMerge': { actions } } },
+  });
+
+  const activity = async (client: Awaited<ReturnType<typeof running>>['client'], uri: string): Promise<string | undefined> => {
+    const listed = await client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } }) as {
+      items: { resource: string; activity?: string }[];
+    };
+    return listed.items.find((one) => one.resource === uri)?.activity;
+  };
+
+  it('names a CI repair turn while it runs, and nothing after', async () => {
+    const { client, uri, chatUri } = await running();
+    client.handle({ method: 'dispatchAction', params: { channel: chatUri, action: repair(chatUri, ['fixCI']) } });
+    await settle();
+    expect(await activity(client, uri)).toBe('Agent Merge: Fixing CI...');
+    await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 4 });
+    await settle();
+    expect(await activity(client, uri)).toBeUndefined();
+  });
+
+  it('names a turn with two repairs as the pull request', async () => {
+    const { client, uri, chatUri } = await running();
+    client.handle({ method: 'dispatchAction', params: { channel: chatUri, action: repair(chatUri, ['fixCI', 'addressReviews']) } });
+    await settle();
+    expect(await activity(client, uri)).toBe('Agent Merge: Fixing Pull Request...');
+  });
+
+  it('keeps the activity the agent reports itself', async () => {
+    // The echo backend says its own activity once a turn is handed to it.
+    const base = echo({ path: WORK, pace: 1000 });
+    const agent: Agent = {
+      ...base,
+      create: (start: Start) => {
+        const session = base.create(start);
+        return {
+          ...session,
+          sendMessage: (...args: Parameters<typeof session.sendMessage>) => {
+            void session.sendMessage(...args);
+            start.emit('chat', { type: 'chat/activityChanged', activity: 'Own activity' });
+          },
+        };
+      },
+    };
+    const host = createHost({ path: WORK, agents: [agent] });
+    const p = peer();
+    const client = host.accept(p);
+    await client.handle(hello(['0.9.0'], { initialSubscriptions: ['ahp-root://'] }));
+    const uri = 'ahp-session:/own';
+    await client.handle({ method: 'createSession', params: { channel: uri, provider: 'echo' } });
+    const chatUri = await defaultChatOf(client, uri);
+    await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+    client.handle({ method: 'dispatchAction', params: { channel: chatUri, action: repair(chatUri, ['fixCI']) } });
+    await settle(8);
+    expect(await activity(client, uri)).toBe('Own activity');
+    await host.close();
   });
 });

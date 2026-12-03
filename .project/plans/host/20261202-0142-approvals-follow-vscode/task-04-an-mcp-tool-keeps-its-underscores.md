@@ -1,6 +1,6 @@
 ---
 title: An MCP tool keeps its underscores
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:

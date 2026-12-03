@@ -1,6 +1,6 @@
 ---
 title: A fetch grant keeps its port
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:

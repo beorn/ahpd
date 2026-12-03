@@ -1,6 +1,6 @@
 ---
 title: A missing pull request is said
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -30,3 +30,5 @@ When no pull request turns up for the watched branch after five minutes, Agent M
 
 ## Resume
 
+Built. `agentmerge.ts` times the absence of a pull request on the watch. It posts one notice once five minutes have passed, and clears the state when one turns up. Tests in `agentmerge-watch.test.ts` cover the notice and the pull request that turns up before it.
+Softov, 2026-12-02: the notice goes into the chat as an `agentMergeBlocked` system notification, in VS Code's words, alongside the log line.

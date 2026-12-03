@@ -23,7 +23,7 @@ import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../tools/clientcalls.js';
 import { asSentAttachment } from './chatattachment.js';
 import { chatUriFor, toolCallOfSubagentChat } from './channels.js';
 import { buildSubagentChatUri, chatUriFormatOf, subagentChatUri } from '../vscode/chatminting.js';
-import { findMcpChildId } from '../vscode/mcpcustomizations.js';
+import { findMcpChildId, getMcpServerCustomizations } from '../vscode/mcpcustomizations.js';
 import { CLOSING, withSenderOn } from './common.js';
 import { commandTurnKey, sessionFlag, startsRead } from './chatactions.js';
 import {
@@ -231,6 +231,26 @@ const managedAskRulesOf = (rules: readonly string[] | undefined): string[] => {
 const clearsRead = (type: unknown): boolean =>
   type === 'chat/turnStarted' || type === 'chat/turnResume' || type === 'chat/inputRequested';
 
+/** A server's name as the Claude SDK writes it on a tool: each character outside `[a-zA-Z0-9_-]` written `_`. */
+const writtenMcpServerName = (name: string): string => name.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+/**
+ * A tool's own name on its MCP server, from the name a backend calls it and
+ * the session's servers: the name less `mcp__<server>__`, where the server is
+ * written as the Claude SDK writes it, when exactly one server of the session
+ * matches; else the name less what follows its last `__`, or the name itself,
+ * as a backend whose tools carry no such prefix reads it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts#L1361-L1373
+ */
+export const mcpToolNameOf = (toolName: string, customizations: unknown): string => {
+  const servers = getMcpServerCustomizations(Array.isArray(customizations) ? customizations as Bag[] : []);
+  const matches = servers
+    .map((one) => (typeof one.name === 'string' ? writtenMcpServerName(one.name) : ''))
+    .filter((written) => written !== '' && toolName.startsWith(`mcp__${written}__`));
+  if (matches.length === 1) return toolName.slice(`mcp__${matches[0]}__`.length);
+  return toolName.includes('__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+};
+
 /**
  * The host's store, as one session's backend is handed it.
  *
@@ -270,7 +290,7 @@ function heldResources(store: ResourceStore): ResourceStore {
 export function createSpawn(ctx: HostContext): Spawn {
   const {
     options, sessions, byChat, subagents, owners, kept, names, births, moves, about,
-    dispatch, log, described, links, restoredSessions,
+    dispatch, log, described, links, restoredSessions, pendingCheck,
     sessionHolding, dirOf, operationsMoved, refreshWatched, refreshFacts,
     fire, charged, senders, senderOf, sentBy, forgetSender, keysOf, forgetKeys, enteredIn, inMachine, bringBackOf,
     contributedDefaults, runningSchema, chatSummary, subagentSummary, markSummaryDirty, refreshSessionChangesSummary, setAgentModels,
@@ -658,6 +678,19 @@ export function createSpawn(ctx: HostContext): Spawn {
     return options.unattendedAutoApprove !== false;
   };
 
+  /** A kept approval re-read against the rules and Allow All as they stand now. */
+  const refreshApproval = (asked: ToolApproval, session: string): ToolApproval => {
+    const owning = sessions.get(session);
+    const ownSettings = personSettingsOf(session);
+    const setting = (key: string): unknown => (Object.hasOwn(ownSettings, key) ? ownSettings[key] : ctx.rootConfig[key]);
+    return {
+      ...asked,
+      rules: permissionRulesOf(owning?.config.permissions, personRulesOf(session), ctx.rootConfig.permissions),
+      globalAutoApprove: ctx.rootConfig.globalAutoApproveEnabled === true,
+      sessionAutoApprove: setting('autoApprovePolicyRestricted') !== true && owning?.config.autoApprove === 'autoApprove',
+    };
+  };
+
   const toolReady = (session: string, chat: string, given: Bag, backend: () => Session | undefined): Bag | undefined => {
     if (given.type !== 'chat/toolCallReady') return given;
     // The question's host-only fields, read here and sent to no client.
@@ -706,12 +739,12 @@ export function createSpawn(ctx: HostContext): Spawn {
     /*
      * The MCP server the call's tool belongs to and the tool's own name on
      * it, which an `Mcp(<server>/<tool>)` rule reads. An MCP client names a
-     * server's tool `mcp__<server>__<tool>`, so the tool is what ends the name
-     * after its last `__`.
+     * server's tool `mcp__<server>__<tool>`, so the tool is the name less that
+     * prefix, its own `__` kept.
      */
     const mcpServerName = mcpServerOf(contributor, ctx.stateOf(session)?.customizations);
     const mcpToolName = mcpServerName === undefined || toolName === undefined ? undefined
-      : toolName.includes('__') ? toolName.slice(toolName.lastIndexOf('__') + 2) : toolName;
+      : mcpToolNameOf(toolName, ctx.stateOf(session)?.customizations);
     const approval: ToolApproval = {
       request: {
         kind: signal.permissionKind,
@@ -784,7 +817,8 @@ export function createSpawn(ctx: HostContext): Spawn {
       return undefined;
     }
     const asked = { ...approval, ...(managed ? { managedApprovalRequired: true } : {}) };
-    const approved = managed || !approvesFor(session, turn, String(action.turnId ?? turn?.id ?? '')) ? undefined : autoApprovalOf(asked);
+    const personApproves = approvesFor(session, turn, String(action.turnId ?? turn?.id ?? ''));
+    const approved = managed || !personApproves ? undefined : autoApprovalOf(asked);
     // A client's tool keeps its question, which the client that runs it answers, marked approved by the setting.
     const marked = approved !== undefined && contributor?.kind === 'client'
       ? { ...(call?._meta as Bag | undefined), ...(action._meta as Bag | undefined), autoApproveBySetting: true }
@@ -792,6 +826,18 @@ export function createSpawn(ctx: HostContext): Spawn {
     if (approved === undefined || contributor?.kind === 'client') {
       const { options: offered, meta } = confirmationOptions(asked, Array.isArray(action.options) ? action.options as Bag[] : undefined, marked);
       const { _meta: _given, ...rest } = action;
+      // Keep the question, so a grant, Allow All or a config change that now
+      // allows it answers it without a person; it leaves once it is answered.
+      pendingCheck.keep({
+        toolCallId,
+        session,
+        chat,
+        asked,
+        ready: action,
+        answerable: !managed && personApproves && contributor?.kind !== 'client',
+        confirm: (id, ok, optionId, source) => backend()?.confirm(id, ok, optionId, source) ?? false,
+        refresh: () => refreshApproval(asked, session),
+      });
       return { ...rest, options: offered, ...(meta === undefined ? {} : { _meta: meta }) };
     }
     queueMicrotask(() => { backend()?.confirm(toolCallId, true, undefined, 'host_policy'); });

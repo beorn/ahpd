@@ -1,6 +1,6 @@
 ---
 title: A queued turn checks its sender
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
@@ -39,3 +39,7 @@ Otherwise its turn ends `rejected` with `errorType` `principal-removed`, and the
 - `node tools/test-run.mjs packages/sdk/test/queued-standing.test.ts` passes.
 
 ## Resume
+
+Done 2026-12-02.
+`node tools/test-run.mjs packages/sdk/test/queued-standing.test.ts` passes.
+The type check and `pnpm boundary` pass.

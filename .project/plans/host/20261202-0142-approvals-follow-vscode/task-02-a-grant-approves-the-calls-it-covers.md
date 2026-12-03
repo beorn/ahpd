@@ -1,6 +1,6 @@
 ---
 title: A grant approves the calls it covers
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:

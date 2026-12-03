@@ -1,7 +1,7 @@
 ---
 title: Credentials stay out of logs
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -72,8 +72,8 @@ a client's authenticate -> wire.ts replacer -> the capture file
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - authenticate-keeps-an-id-token](task-01-authenticate-keeps-an-id-token.md) | todo | - |
-| [02 - the-capture-redacts-idtoken-and-password](task-02-the-capture-redacts-idtoken-and-password.md) | todo | - |
+| [01 - authenticate-keeps-an-id-token](task-01-authenticate-keeps-an-id-token.md) | done | - |
+| [02 - the-capture-redacts-idtoken-and-password](task-02-the-capture-redacts-idtoken-and-password.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -83,8 +83,8 @@ a client's authenticate -> wire.ts replacer -> the capture file
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-authenticate-keeps-an-id-token.md](task-01-authenticate-keeps-an-id-token.md).
+- **Done so far:** tasks 01 and 02.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
 - **Watch out for:** a marker already in the frame (`<redacted>` or `[REDACTED]`) is written as it came, as the `token` case does.
 

@@ -1,6 +1,6 @@
 ---
 title: The host says its key policy
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
@@ -42,3 +42,11 @@ Its folder keys and scope ids are spelled as VS Code's `URI.toString` spells the
 - `check-windows` passes on the PR.
 
 ## Resume
+
+- **Done so far:** every step.
+- **Found:** VS Code's `URI` is already vendored at `packages/sdk/src/vscode/uri.ts`, so `folderKeyOf` is `URI.parse(uri).toString()` and gets `encodeURIComponentFast`, the drive-letter fold and the `%3A` colon exactly.
+- **Changed beyond the list:** `host-snapshots.test.ts` and `host-catalogue.test.ts` compare a whole `_meta`, so the policy key went into each expected map.
+- **Changed beyond the list:** the `githubFacts` comment in `host.ts` and the pull request row in `docs/sdk/AHP.md` named the folder's own `file://` URI as the key.
+- **Changed beyond the list:** both now name the key VS Code derives.
+- **Tests:** `folder-keys.test.ts`, `host-github.test.ts`, `host-snapshots.test.ts` and `host-catalogue.test.ts` each pass alone. The sdk suite and `check-windows` are the reviewer's; no PR exists yet.
+- **NEEDS VS CODE TEXT:** the expected `URI.toString` strings in VS Code's `uri.test.ts`, which this host cannot reach offline. `folder-keys.test.ts` writes them from the vendored `packages/sdk/src/vscode/uri.ts` and the rules the plan quotes, not from `folderKeyOf`.

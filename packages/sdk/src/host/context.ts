@@ -50,6 +50,7 @@ import type { Canvases } from './canvases.js';
 import type { Sandbox } from './sandbox.js';
 import type { Asking } from './asking.js';
 import type { ShellAuthentication } from './shellauth.js';
+import type { PendingCheck } from './pendingcheck.js';
 import type { Logger } from '../log.js';
 
 /**
@@ -97,6 +98,8 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   shells: HostShells;
   /** Each chat's sandbox: its selection, the floor it is resolved within, and what was applied. */
   sandbox: Sandbox;
+  /** The check that answers a waiting question a grant, Allow All or a config change now allows. */
+  pendingCheck: PendingCheck;
   /** The hold on the machine's idle sleep while a chat works. */
   keepAwake: { update(): void; stop(): void };
   /** The content backends hand this host to keep, and the provider a client reads it back through. */

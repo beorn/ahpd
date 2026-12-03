@@ -1,4 +1,5 @@
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { URI } from '../vscode/uri.js';
 
 /*
  * The one reader and the one writer for `file:` URIs.
@@ -100,6 +101,20 @@ export const localPath = (value: string): string => {
 
 /** A path, back as the URI a client sends and receives. */
 export const uriOf = (path: string): string => pathToFileURL(path).href;
+
+/**
+ * A folder's URI, as VS Code prints it: the key a window compares a working
+ * directory by, and the key this host publishes when its policy is
+ * `matchCase`.
+ *
+ * It is VS Code's `URI.toString`, so every character that is not unreserved is
+ * encoded, a `/` in the path stays literal, a drive letter is lower case with
+ * its colon as `%3A`, and the rest of the path keeps its case. A window that
+ * derives a key from the same folder arrives at the key this host wrote.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/base/common/resources.ts#L162-L166
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/base/common/uri.ts#L544-L568
+ */
+export const folderKeyOf = (uri: string): string => URI.parse(uri).toString();
 
 /**
  * A path on a POSIX machine, as a URI, whatever system this host is.

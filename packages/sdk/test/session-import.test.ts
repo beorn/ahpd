@@ -85,7 +85,7 @@ describe('importing a session', () => {
     await showExternal(client, 'last30Days');
     await settle();
     expect((await listed(client)).find((one) => one.resource === 'ahp-session:/older')?._meta)
-      .toEqual({ 'vscode.external': true });
+      .toEqual({ 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
 
     expect(await client.handle({ method: 'vscode/importSession', params: { session: 'ahp-session:/older' } }))
       .toEqual({ session: 'ahp-session:/older' });

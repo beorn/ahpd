@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ARTIFACTS_META, artifactsIn, isGitHubLink, recordArtifact } from '../tools/artifacts.js';
 import { SESSION_META_EXTERNAL_KEY, SESSION_META_WORKSPACELESS_KEY, idOf } from '../sessions/catalog.js';
 import { isWorkspaceless } from './lifecycle.js';
-import { localPath, uriOf } from '../resources/fileuri.js';
+import { folderKeyOf, localPath, uriOf } from '../resources/fileuri.js';
 import { CREATED_BY_META, MULTI_ROOT_META, REMOTE_ORIGIN_META, SPAWN_DEPTH_META, depthOf } from '../sessions/remotesession.js';
 import { reason } from '../utils/values.js';
 import { normalizeScopes } from './auth.js';
@@ -32,6 +32,12 @@ const MAX_SESSION_PULL_REQUEST_REFERENCES = 10;
 
 /** The key a session's pull requests and what GitHub says of each go under in its `_meta`. */
 export const PULL_REQUESTS_META = 'ahpd.pullRequests';
+
+/** A session's `_meta` key: how its folder keys compare, as VS Code's window reads them. */
+export const WORKING_DIRECTORY_KEY_POLICY_META = 'vscode.workingDirectoryKeyPolicy';
+
+/** The policy this host writes: its folder keys are exact, so a folder's own case is kept. */
+export const WORKING_DIRECTORY_KEY_POLICY = 'matchCase';
 
 /** The longest description a pull request carries in `_meta`, since `_meta` goes with every session summary. */
 export const PULL_REQUEST_BODY_LIMIT = 1000;
@@ -151,12 +157,15 @@ export function createFacts(ctx: HostContext): Facts {
         }),
       };
     const pullRequests = pullRequestsMetaOf(uri, dir);
-    if (told === undefined && facts === undefined && artifacts === undefined && pullRequests === undefined && Object.keys(added).length === 0) return undefined;
-    // The folder the state belongs to, and the key it is published under. One
-    // string for both, so a client that reads the key it was given and a
-    // client that derives the key from the working directory arrive at the
-    // same entry.
+    /*
+     * The folder as the session lists it, and the key VS Code derives for it.
+     *
+     * The maps stay keyed by the folder string, because that is what the
+     * window looks up with, and the value is the key a window that derives one
+     * arrives at: the two are one entry.
+     */
     const folder = uriOf(dir);
+    const key = folderKeyOf(folder);
     /*
      * The git state again for each other chat of the session, under the scope
      * of the folders it works in, as VS Code's host writes the git state of a
@@ -172,7 +181,8 @@ export function createFacts(ctx: HostContext): Facts {
       .filter(([chatUri]) => chatUri !== held.defaultChat)
       .map(([, chat]) => {
         const folders = chat.workingDirectories();
-        return [JSON.stringify(folders), createHash('sha1').update(JSON.stringify([...new Set(folders)].sort())).digest('hex')] as const;
+        const keys = [...new Set(folders.map(folderKeyOf))].sort();
+        return [JSON.stringify(folders), createHash('sha1').update(JSON.stringify(keys)).digest('hex')] as const;
       });
     return {
       // A plugin's keys first, so the directory's facts win a collision: the
@@ -180,21 +190,23 @@ export function createFacts(ctx: HostContext): Facts {
       // session is.
       ...added,
       ...told,
+      [WORKING_DIRECTORY_KEY_POLICY_META]: WORKING_DIRECTORY_KEY_POLICY,
       ...(scopes.length === 0 ? {} : {
         gitData: Object.fromEntries(scopes.map(([, id]) => [id, gitState])),
         workingDirectoryScopeIds: Object.fromEntries(scopes),
       }),
       /*
        * The same state under the three names it is read by: `githubData`
-       * keyed by the folder, with `workingDirectoryKeys` saying which folder,
-       * and `github` for a client that has not moved to the per-folder map.
+       * keyed by the folder's key, `workingDirectoryKeys` saying which folder
+       * that key is, and `github` for a client that has not moved to the
+       * per-folder map.
        */
       ...(facts === undefined
         ? {}
         : {
           github: facts,
-          githubData: { [folder]: facts },
-          workingDirectoryKeys: { [folder]: folder },
+          githubData: { [key]: facts },
+          workingDirectoryKeys: { [folder]: key },
         }),
       // The session's own, beside the directory's: what the agent recorded
       // as worth coming back to, under the key the reference client reads.

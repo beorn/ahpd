@@ -1,3 +1,4 @@
+import { posix } from '../../../tools/posix.ts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { createHash } from 'node:crypto';
@@ -9,12 +10,14 @@ import {
   resetSdk, actions, artifactToolsOn, builtServer, claude, createHost, emit, firstMessage, flushed, gitChanges, hello, hostTools, machine,
  peer, sdk, sendAnswered, sessionQueries, settle,
 } from './support/host.js';
-import { uriOf } from '../src/resources/fileuri.js';
+import { folderKeyOf, uriOf } from '../src/resources/fileuri.js';
 import { WORK, WORK_URI } from './support/work.js';
 import { gitSync } from '../../../tools/git.ts';
 
 /** The folder the hosts here serve, as its URI on this system. */
 const HOME = WORK_URI;
+/** The key VS Code derives for it, which is what the host publishes. */
+const HOME_KEY = folderKeyOf(HOME);
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
 
@@ -123,16 +126,18 @@ describe('what GitHub knows about the branch', () => {
     expect((state._meta?.github as { associatedPullRequestUrls?: string[] }).associatedPullRequestUrls).toEqual([]);
     // Beside the git facts, not instead of them: `_meta` is one map.
     expect((state._meta?.git as { branchName: string }).branchName).toBe('fix/kqueue');
+    // The policy the keys below compare under, written with the folder.
+    expect(state._meta?.['vscode.workingDirectoryKeyPolicy']).toBe('matchCase');
     /*
      * And under the per-folder names the 1.140 window reads.
      *
-     * `githubData` keyed by the folder, with `workingDirectoryKeys` naming
-     * which working directory that folder is. The key is the working
-     * directory's own `file://` URI, so the key the host publishes and the
-     * string a client looks it up by are one string.
+     * `githubData` keyed by the folder's key, with `workingDirectoryKeys`
+     * naming which working directory that key is. The map stays keyed by the
+     * folder string a client looks it up by, and the value is the key a
+     * window derives.
      */
-    expect(state._meta?.workingDirectoryKeys).toEqual({ [HOME]: HOME });
-    expect(state._meta?.githubData).toEqual({ [HOME]: state._meta?.github });
+    expect(state._meta?.workingDirectoryKeys).toEqual({ [HOME]: HOME_KEY });
+    expect(state._meta?.githubData).toEqual({ [HOME_KEY]: state._meta?.github });
     // Asked as the person who lent the token.
     expect(asked.at(-1)?.token).toBe('gho_x');
     await client.handle({ method: 'subscribe', params: { channel: 'ahp-root://' } });
@@ -158,8 +163,8 @@ describe('what GitHub knows about the branch', () => {
     expect(meta?.git?.branchName).toBe('fix/kqueue');
     // The frame carries the whole map, so the per-folder keys move with it -
     // or a producer that wrote its own part would have erased the git facts.
-    expect(meta?.workingDirectoryKeys).toEqual({ [HOME]: HOME });
-    expect(meta?.githubData?.[HOME]?.pullRequestState).toBe('merged');
+    expect(meta?.workingDirectoryKeys).toEqual({ [HOME]: HOME_KEY });
+    expect(meta?.githubData?.[HOME_KEY]?.pullRequestState).toBe('merged');
     await flushed();
     const row = p.notes.filter((n) => n.method === 'root/sessionSummaryChanged').at(-1);
     const rowMeta = (row?.params as {
@@ -172,8 +177,8 @@ describe('what GitHub knows about the branch', () => {
       };
     }).changes._meta;
     expect(rowMeta?.github?.pullRequestState).toBe('merged');
-    expect(rowMeta?.workingDirectoryKeys).toEqual({ [HOME]: HOME });
-    expect(rowMeta?.githubData?.[HOME]?.pullRequestState).toBe('merged');
+    expect(rowMeta?.workingDirectoryKeys).toEqual({ [HOME]: HOME_KEY });
+    expect(rowMeta?.githubData?.[HOME_KEY]?.pullRequestState).toBe('merged');
   });
 
   /*
@@ -204,7 +209,7 @@ describe('what GitHub knows about the branch', () => {
     // The one the lookup resolved, its host in lower case and no trailing slash.
     expect(github.pullRequestUrls).toEqual(['https://github.com/softov/ahpd/pull/12']);
     expect(github.initialPullRequestUrls).toEqual(ten);
-    expect(state._meta?.githubData).toEqual({ [HOME]: github });
+    expect(state._meta?.githubData).toEqual({ [HOME_KEY]: github });
   });
 
   /*
@@ -326,8 +331,8 @@ describe('what GitHub knows about the branch', () => {
     expect((state._meta?.github as { initialPullRequestUrls?: unknown }).initialPullRequestUrls).toEqual([]);
     expect((state._meta?.github as { associatedPullRequestUrls?: unknown }).associatedPullRequestUrls).toEqual([]);
     // And the same empty baseline is a captured answer per folder too.
-    expect(state._meta?.githubData?.[HOME]).toBe(state._meta?.github);
-    expect((state._meta?.githubData?.[HOME] as { initialPullRequestUrls?: unknown }).initialPullRequestUrls)
+    expect(state._meta?.githubData?.[HOME_KEY]).toBe(state._meta?.github);
+    expect((state._meta?.githubData?.[HOME_KEY] as { initialPullRequestUrls?: unknown }).initialPullRequestUrls)
       .toEqual([]);
   });
 
@@ -462,13 +467,15 @@ describe('what GitHub knows about the branch', () => {
 
     await client.handle({ method: 'createChat', params: { channel: 'ahp-session:/scoped', chat: 'ahp-chat:/second' } });
     await settle();
-    const scope = createHash('sha1').update(JSON.stringify([HOME])).digest('hex');
+    // The scope hashes the folders' keys as VS Code does, not the strings the
+    // chat gave.
+    const scope = createHash('sha1').update(JSON.stringify([HOME_KEY])).digest('hex');
     const now = await meta();
     expect(now.gitData).toEqual({ [scope]: now.git });
     expect(now.workingDirectoryScopeIds).toEqual({ [JSON.stringify([HOME])]: scope });
   });
 
-  it('has no `_meta` at all for a directory that has answered nothing', async () => {
+  it('says its keys match case on a session with a folder, before any fact arrives', async () => {
     const served = createHost({
       path: WORK, agents: [claude({ paths: [WORK] })], ...machine(),
       directories: facts(undefined),
@@ -480,8 +487,49 @@ describe('what GitHub knows about the branch', () => {
     const state = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/silent' } }) as {
       snapshot: { state: { _meta?: Record<string, unknown> } };
     }).snapshot.state;
-    // No folder key for a folder this host knows nothing about.
-    expect(state._meta).toBeUndefined();
+    // The policy is written with the folder, not with the facts: a window
+    // asks it before the directory has answered anything. Nothing else is
+    // there, because no folder key is published for a folder with no state.
+    expect(state._meta).toEqual({ 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
+  });
+
+  /*
+   * A folder name with the characters a plain `file://` URI leaves raw and
+   * VS Code's `URI.toString` encodes: `(`, `@` and `:`. The window derives a
+   * key for the folder, and the facts have to sit under that key.
+   */
+  // A `:` is not a file name character on Windows, so the folder this case
+  // names cannot be a working directory there; `folder-keys.test.ts` checks the
+  // same encoding on every system.
+  it.skipIf(!posix)('keys a folder whose name VS Code encodes by the key it derives', async () => {
+    const { port } = lookup(() => []);
+    const served = createHost({
+      path: WORK, agents: [claude({ paths: [WORK] })], ...machine(),
+      directories: facts(onBranch('main')), github: port,
+    });
+    const client = served.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    await client.handle({
+      method: 'createSession',
+      params: { channel: 'ahp-session:/named', provider: 'claude', workingDirectories: ['file:///srv/a(1)@b:c'] },
+    });
+    await settle();
+    const state = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/named' } }) as {
+      snapshot: {
+        state: {
+          _meta?: { github?: Record<string, unknown>; githubData?: Record<string, Record<string, unknown>>; workingDirectoryKeys?: Record<string, string> };
+          workingDirectories?: string[];
+        };
+      };
+    }).snapshot.state;
+    // The folder as the session lists it, and the key VS Code derives for it.
+    const folder = String(state.workingDirectories?.[0]);
+    const key = state._meta?.workingDirectoryKeys?.[folder];
+    expect(key).toBeDefined();
+    expect(String(key).endsWith('/a%281%29%40b%3Ac')).toBe(true);
+    // The facts are under the key, and the map names the folder the window
+    // looks that key up by.
+    expect(state._meta?.githubData?.[String(key)]).toBe(state._meta?.github);
   });
 });
 

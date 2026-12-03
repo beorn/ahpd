@@ -1,7 +1,7 @@
 ---
 title: Agent Merge says what blocks it
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -68,6 +68,7 @@ repair turn message _meta['vscode.chat.agentMerge'] -> session summary activity 
 | Agent Merge says when no pull request turns up for its branch after five minutes | Softov, in the brief, 2026-12-01 | 03 |
 | While a repair turn runs, the session's `activity` names it in VS Code's words, unless the agent reports its own | Softov, in the brief, 2026-12-01 | 04 |
 | A repair turn's message carries `_meta['vscode.chat.agentMerge']` | (defaulted: VS Code finds the turn by it) | 04 |
+| The single sign-on and missing pull request notices go into the chat as `agentMergeBlocked` system notifications, in VS Code's words | Softov, 2026-12-02 | 02, 03 |
 
 ## Proposed architecture
 
@@ -79,10 +80,10 @@ repair turn message _meta['vscode.chat.agentMerge'] -> session summary activity 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-deferred-rerun-runs-later](task-01-a-deferred-rerun-runs-later.md) | todo | - |
-| [02 - single-sign-on-links-its-page](task-02-single-sign-on-links-its-page.md) | todo | - |
-| [03 - a-missing-pull-request-is-said](task-03-a-missing-pull-request-is-said.md) | todo | - |
-| [04 - a-repair-turn-names-its-activity](task-04-a-repair-turn-names-its-activity.md) | todo | - |
+| [01 - a-deferred-rerun-runs-later](task-01-a-deferred-rerun-runs-later.md) | done | - |
+| [02 - single-sign-on-links-its-page](task-02-single-sign-on-links-its-page.md) | done | - |
+| [03 - a-missing-pull-request-is-said](task-03-a-missing-pull-request-is-said.md) | done | - |
+| [04 - a-repair-turn-names-its-activity](task-04-a-repair-turn-names-its-activity.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -91,13 +92,13 @@ repair turn message _meta['vscode.chat.agentMerge'] -> session summary activity 
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-a-deferred-rerun-runs-later.md](task-01-a-deferred-rerun-runs-later.md), after the check fix merges.
+- **Done so far:** all four tasks built on the merged check fix.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02; all pass but the computer case of [a-bring-back-leftover-check-reads-other-files-folders.md](../../../problems/a-bring-back-leftover-check-reads-other-files-folders.md), which fails at random. The notices go into the chat on his word.
 - **Open questions:** none.
-- **Watch out for:** activity the agent reports itself wins over the label.
+- **Watch out for:** activity the agent reports itself wins over the label. The notice wording follows VS Code's and is pinned by the tests; the plan's `refs` point at the pre-merge line numbers.
 
 ## Final verification checklist
 
-- [ ] A rerun of a running workflow runs once that attempt ends.
-- [ ] A faked single sign-on refusal posts one notice with the link, and another after an hour.
-- [ ] A session's row reads "Agent Merge: Fixing CI..." during a CI repair turn.
+- [x] A rerun of a running workflow runs once that attempt ends.
+- [x] A faked single sign-on refusal posts one notice with the link, and another after an hour.
+- [x] A session's row reads "Agent Merge: Fixing CI..." during a CI repair turn.

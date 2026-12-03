@@ -2230,6 +2230,15 @@ export interface Credential {
   target?: { session: string; customizationId: string };
   /** The client's own hint of the account the token is for, kept as it sent it; nothing here reads it yet. */
   accountId?: string;
+  /**
+   * The account's OpenID Connect ID token, kept as the client sent it.
+   *
+   * It describes the account the token was issued for, so it is account
+   * information rather than a credential: kept with the token for the client
+   * that sent it, and read by nothing here.
+   * https://github.com/microsoft/agent-host-protocol/blob/c6388ccc/docs/specification/authentication.md#L175-L195
+   */
+  idToken?: string;
 }
 
 /** One connected client and what it is watching. */

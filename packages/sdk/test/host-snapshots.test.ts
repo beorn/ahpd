@@ -1692,9 +1692,11 @@ describe("a browsed session's _meta", () => {
     const opened = await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/one' } }) as {
       snapshot: { state: State };
     };
-    // The keys the backend listed, and the mark VS Code's host puts on a
-    // session it never ran.
-    expect(opened.snapshot.state._meta).toEqual({ bot: 'motion', color: 'red', 'vscode.external': true });
+    // The keys the backend listed, the mark VS Code's host puts on a session
+    // it never ran, and the policy every session with a folder says.
+    expect(opened.snapshot.state._meta).toEqual({
+      bot: 'motion', color: 'red', 'vscode.external': true, 'vscode.workingDirectoryKeyPolicy': 'matchCase',
+    });
   });
 
   it("replaces a listed row's _meta with the running agent's own", async () => {
@@ -1719,8 +1721,9 @@ describe("a browsed session's _meta", () => {
       snapshot: { state: State };
     };
     // The running agent knows the session as it is now, and the listed keys are
-    // dropped rather than merged: `_meta` is replaced whole.
-    expect(opened.snapshot.state._meta).toEqual({ 'ahpd.model': 'opus' });
+    // dropped rather than merged: `_meta` is replaced whole. The folder policy
+    // stays, because it is the host's and not the listing's.
+    expect(opened.snapshot.state._meta).toEqual({ 'ahpd.model': 'opus', 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
   });
 });
 

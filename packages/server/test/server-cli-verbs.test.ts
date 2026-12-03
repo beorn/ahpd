@@ -66,7 +66,7 @@ describe('user', () => {
 
     const removed = await cli(['user', 'rm', 'ada', '--users', users, '--yes']);
     expect(removed.code).toBe(0);
-    expect(removed.stdout).toBe('Removed ada. Their credentials are revoked.\n');
+    expect(removed.stdout).toBe('Removed ada. Their credentials are revoked and their live connections are closed.\n');
 
     const again = await cli(['user', 'rm', 'ada', '--users', users, '--yes']);
     expect(again.code).toBe(1);

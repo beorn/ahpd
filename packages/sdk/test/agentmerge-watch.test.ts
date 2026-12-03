@@ -8,6 +8,7 @@ import {
   setAgentMergeEnabledToolName,
 } from '../src/tools/agentmerge.js';
 import type { HostContext } from '../src/host/context.js';
+import { GitHubSsoRefusal } from '../src/repo/github.js';
 import type { PullRequestDetail, PullRequestJob, PullRequestMergeResult } from '../src/types/github.js';
 import type { ToolCall } from '../src/types/host.js';
 import type { Owner } from '../src/types/usage.js';
@@ -118,39 +119,55 @@ interface WatchTest {
   wake: ReturnType<typeof vi.fn>;
   timer: { fire(): void; cancelled: number };
   setDetail(detail: PullRequestDetail | undefined): void;
+  setDetailFailure(error: unknown): void;
   setConfig(key: string, value: unknown): void;
   setJobs(jobs: PullRequestJob[]): void;
   setPending(pending: boolean): void;
   setMergeResult(result: PullRequestMergeResult): void;
+  setNow(iso: string): void;
+  setBranch(branch: string): void;
+  setPullRequestUrls(urls: string[]): void;
+  setActiveTurn(on: boolean): void;
+  log: { warn: ReturnType<typeof vi.fn>; info: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> };
   mergeCalls: { method: string; headSha: string }[];
   writes: string[];
+  dispatched: Record<string, unknown>[];
+  recordLocalTurn: ReturnType<typeof vi.fn>;
 }
 
 /** One watch over a fake host: a read of the pull request, a turn that records itself, and a timer that waits for its fire. */
 const watch = (folder = FOLDER): WatchTest => {
   let detail: PullRequestDetail | undefined = clean();
+  let detailFailure: unknown;
   const config: Record<string, unknown> = {};
   const wake = vi.fn(async (_session: string, _chat: string, _prompt: string, _sender: Owner | undefined) => {});
   let armed: (() => void) | undefined;
   let jobs: PullRequestJob[] = [];
   let pending = false;
   let mergeResult: PullRequestMergeResult = { outcome: 'merged' };
+  let nowMs = Date.parse('2026-11-10T08:00:00Z');
+  let branchName = 'fix/x';
+  let pullRequestUrls = [PAGE];
+  let activeTurn = false;
+  const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const mergeCalls: { method: string; headSha: string }[] = [];
   const writes: string[] = [];
+  const dispatched: Record<string, unknown>[] = [];
+  const recordLocalTurn = vi.fn();
   const timer = {
     cancelled: 0,
     fire: () => { const fire = armed; armed = undefined; fire?.(); },
   };
   const ctx = {
     options: {
-      now: () => new Date('2026-11-10T08:00:00Z'),
+      now: () => new Date(nowMs),
       timer: (fire: () => void): { cancel(): void } => {
         armed = fire;
         return { cancel: () => { timer.cancelled += 1; } };
       },
       github: {
         resource: { resource: 'https://github.com', scopes_supported: [] },
-        detail: async () => detail,
+        detail: async () => { if (detailFailure !== undefined) throw detailFailure; return detail; },
         jobs: async () => jobs,
         jobLog: async () => ({ text: 'setup\nsome error here\ncleanup', truncated: false }),
         pendingReview: async () => pending,
@@ -164,31 +181,66 @@ const watch = (folder = FOLDER): WatchTest => {
       },
     },
     rootConfig: config,
-    log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+    log,
     closed: false,
-    byChat: new Map([[CHAT, { uri: CHAT, chat: { workingDirectories: () => [folder], chatState: () => ({}) } }]]),
+    byChat: new Map([[CHAT, { uri: CHAT, chat: { workingDirectories: () => [folder], chatState: () => ({ ...(activeTurn ? { activeTurn: { id: 'turning' } } : {}) }) } }]]),
     sessionOfChat: () => SESSION,
     dirOf: () => folder,
-    describes: () => ({ _meta: { git: { branchName: 'fix/x' }, github: { pullRequestUrls: [PAGE] } } }),
+    describes: () => ({ _meta: { git: { branchName }, github: { pullRequestUrls } } }),
     refreshPullRequests: async () => false,
     getAuthToken: () => 'gho_x',
     beginWakeTurn: wake,
+    dispatch: (_channel: string, action: Record<string, unknown>) => { dispatched.push(action); },
+    stateOf: () => undefined,
+    recordLocalTurn,
+    defaultChatFor: () => CHAT,
   } as unknown as HostContext;
   return {
     merge: createAgentMerge(ctx),
     wake,
     timer,
     setDetail: (one) => { detail = one; },
+    setDetailFailure: (error) => { detailFailure = error; },
     setConfig: (key, value) => { config[key] = value; },
     setJobs: (list) => { jobs = list; },
     setPending: (value) => { pending = value; },
     setMergeResult: (result) => { mergeResult = result; },
+    setNow: (iso) => { nowMs = Date.parse(iso); },
+    setBranch: (branch) => { branchName = branch; },
+    setPullRequestUrls: (urls) => { pullRequestUrls = urls; },
+    setActiveTurn: (on) => { activeTurn = on; },
+    log,
     mergeCalls,
     writes,
+    dispatched,
+    recordLocalTurn,
   };
 };
 
 const promptOf = (wake: ReturnType<typeof vi.fn>): string => String((wake.mock.calls[0] as unknown[] | undefined)?.[2] ?? '');
+
+/** The actions of one type the host dispatched, in order. */
+const dispatchedOf = (host: WatchTest, type: string): Record<string, unknown>[] =>
+  host.dispatched.filter((one) => one.type === type);
+
+/** The one notice part the host wrote, or nothing. */
+const noticePart = (host: WatchTest): Record<string, unknown> | undefined =>
+  dispatchedOf(host, 'chat/responsePart')[0]?.part as Record<string, unknown> | undefined;
+
+/** The message of the one notice turn the host wrote, or nothing. */
+const noticeMessage = (host: WatchTest): Record<string, unknown> | undefined =>
+  dispatchedOf(host, 'chat/turnStarted')[0]?.message as Record<string, unknown> | undefined;
+
+/** VS Code's single sign-on notice without a page, for the `softov` organization. */
+const SSO_WITHOUT_LINK = "Agent Merge can't read pull requests in softov because your GitHub sign-in isn't authorized for the organization's single sign-on. Authorize it for softov on GitHub, and Agent Merge continues on its own.";
+
+/** VS Code's single sign-on notice with the page linked, for the `softov` organization. */
+const SSO_LINK = (target: string): string =>
+  `Agent Merge can't read pull requests in softov because your GitHub sign-in isn't authorized for the organization's single sign-on. [Sign in to softov](${target}) to authorize it, and Agent Merge continues on its own.`;
+
+/** VS Code's missing pull request notice, the branch as inline code. */
+const MISSING_PULL_REQUEST = (branch: string): string =>
+  `Agent Merge hasn't found a pull request for \`${branch}\`, so it isn't monitoring one yet. It starts as soon as GitHub reports a pull request for this branch. If this branch is a local copy of a pull request, make it track the pull request's branch.`;
 
 describe('a folder with Agent Merge on', () => {
   it('starts one repair turn for a failed required check', async () => {
@@ -544,6 +596,114 @@ describe('a folder with Agent Merge on', () => {
     expect(state.target?.pullRequestUrl).toBe('https://github.com/softov/ahpd/pull/10');
     expect(host.merge.stateOf(CHAT)).toBe(state);
   });
+
+  it('posts one single sign-on notice with the link, and again after an hour', async () => {
+    const host = watch();
+    const page = 'https://github.com/orgs/softov/sso?authorization_request=1';
+    host.setDetailFailure(new GitHubSsoRefusal('softov', page));
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    // The watch survives the refusal, and asks no client to sign in again.
+    expect(host.merge.stateOf(CHAT)).toBeDefined();
+    expect(host.log.warn).toHaveBeenCalledWith(`Agent Merge needs single sign-on for softov: authorize the token at ${page}`);
+    // The chat notice, in VS Code's words, as an `agentMergeBlocked` turn.
+    expect(noticePart(host)).toEqual({ kind: 'systemNotification', content: SSO_LINK(page), _meta: { kind: 'agentMergeBlocked' } });
+    expect(noticeMessage(host)).toEqual({
+      text: `<!-- vscode-request-hidden-from-transcript -->\n${SSO_LINK(page)}`,
+      origin: { kind: 'systemNotification' },
+      _meta: { 'vscode.chat.requestHiddenFromTranscript': true },
+    });
+    const completed = dispatchedOf(host, 'chat/turnComplete');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.duration).toBe(0);
+    expect(host.recordLocalTurn).toHaveBeenCalledTimes(1);
+    // A second refusal within the hour posts nothing more.
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).toHaveBeenCalledTimes(1);
+    expect(dispatchedOf(host, 'chat/responsePart')).toHaveLength(1);
+    // After an hour, it posts again.
+    host.setNow('2026-11-10T09:00:00Z');
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).toHaveBeenCalledTimes(2);
+    expect(dispatchedOf(host, 'chat/responsePart')).toHaveLength(2);
+  });
+
+  it('posts the single sign-on notice without a page', async () => {
+    const host = watch();
+    host.setDetailFailure(new GitHubSsoRefusal('softov', undefined as unknown as string));
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(noticePart(host)).toEqual({ kind: 'systemNotification', content: SSO_WITHOUT_LINK, _meta: { kind: 'agentMergeBlocked' } });
+    expect(SSO_WITHOUT_LINK).not.toContain('[');
+  });
+
+  it('escapes the parentheses in the linked single sign-on page', async () => {
+    const host = watch();
+    const page = 'https://github.com/orgs/softov/sso?authorization_request=(1)';
+    host.setDetailFailure(new GitHubSsoRefusal('softov', page));
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(noticePart(host)?.content).toBe(SSO_LINK('https://github.com/orgs/softov/sso?authorization_request=%281%29'));
+  });
+
+  it('posts one missing pull request notice as a hidden turn after five minutes', async () => {
+    const host = watch();
+    host.setPullRequestUrls([]);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).not.toHaveBeenCalled();
+    host.setNow('2026-11-10T08:04:00Z');
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).not.toHaveBeenCalled();
+    host.setNow('2026-11-10T08:05:00Z');
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).toHaveBeenCalledWith('Agent Merge is watching branch fix/x, but no pull request was found for it.');
+    // One hidden-request turn with the notice part, in VS Code's words.
+    expect(noticePart(host)).toEqual({ kind: 'systemNotification', content: MISSING_PULL_REQUEST('fix/x'), _meta: { kind: 'agentMergeBlocked' } });
+    expect(noticeMessage(host)).toEqual({
+      text: `<!-- vscode-request-hidden-from-transcript -->\n${MISSING_PULL_REQUEST('fix/x')}`,
+      origin: { kind: 'systemNotification' },
+      _meta: { 'vscode.chat.requestHiddenFromTranscript': true },
+    });
+    const completed = dispatchedOf(host, 'chat/turnComplete');
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.duration).toBe(0);
+    expect(host.recordLocalTurn).toHaveBeenCalledTimes(1);
+    // Posted once, and not again while the absence continues.
+    host.setNow('2026-11-10T08:10:00Z');
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).toHaveBeenCalledTimes(1);
+    expect(dispatchedOf(host, 'chat/responsePart')).toHaveLength(1);
+  });
+
+  it('posts nothing when a pull request turns up before five minutes', async () => {
+    const host = watch();
+    host.setPullRequestUrls([]);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    host.setNow('2026-11-10T08:04:00Z');
+    await host.merge.refresh(CHAT);
+    host.setPullRequestUrls([PAGE]);
+    await host.merge.refresh(CHAT);
+    expect(host.log.warn).not.toHaveBeenCalled();
+    expect(dispatchedOf(host, 'chat/responsePart')).toEqual([]);
+  });
+
+  it('writes a notice deferred while a turn runs once that turn ends', async () => {
+    const host = watch();
+    host.setPullRequestUrls([]);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    host.setNow('2026-11-10T08:05:00Z');
+    host.setActiveTurn(true);
+    await host.merge.refresh(CHAT);
+    // The notice waits for the turn's end.
+    expect(dispatchedOf(host, 'chat/responsePart')).toEqual([]);
+    host.setActiveTurn(false);
+    host.merge.turnEnded(CHAT);
+    expect(dispatchedOf(host, 'chat/responsePart')).toHaveLength(1);
+    expect(noticePart(host)?.content).toBe(MISSING_PULL_REQUEST('fix/x'));
+  });
 });
 
 /** One of the four tools, as the model calls it. */
@@ -656,6 +816,46 @@ describe('the Agent Merge tools', () => {
     expect(answer.outcome).toBe('deferred');
     expect(answer.headSha).toBe('abc123');
     await expect(call(rerunAgentMergeWorkflowToolName, { runId: '77' }, host.merge)).rejects.toThrow(/already asked/);
+    expect(host.writes).toEqual([]);
+  });
+
+  it('runs a rerun deferred while its attempt ran, once the attempt ends', async () => {
+    const host = watch();
+    host.setDetail(failedRun());
+    host.setJobs([failure({ status: 'in_progress' })]);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    const answer = JSON.parse(await call(rerunAgentMergeWorkflowToolName, { runId: '77' }, host.merge)) as Record<string, unknown>;
+    expect(answer.outcome).toBe('deferred');
+    expect(host.writes).toEqual([]);
+    host.setJobs([failure()]);
+    await host.merge.refresh(CHAT);
+    expect(host.writes).toEqual(['rerun']);
+  });
+
+  it('does not rerun a deferred rerun after the head moved', async () => {
+    const host = watch();
+    host.setDetail(failedRun());
+    host.setJobs([failure({ status: 'in_progress' })]);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    await call(rerunAgentMergeWorkflowToolName, { runId: '77' }, host.merge);
+    host.setJobs([failure()]);
+    host.setDetail({ ...failedRun(), core: { ...core, headSha: 'def456' } });
+    await host.merge.refresh(CHAT);
+    expect(host.writes).toEqual([]);
+  });
+
+  it('does not rerun a deferred rerun with CI repair off', async () => {
+    const host = watch();
+    host.setDetail(failedRun());
+    host.setJobs([failure({ status: 'in_progress' })]);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    await call(rerunAgentMergeWorkflowToolName, { runId: '77' }, host.merge);
+    host.setJobs([failure()]);
+    host.setConfig('agentMerge.fixCI', false);
+    await host.merge.refresh(CHAT);
     expect(host.writes).toEqual([]);
   });
 

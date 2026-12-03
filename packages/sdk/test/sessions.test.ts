@@ -1453,7 +1453,8 @@ it('says neither who sent a turn nor whose a session is when the host has no dir
   const row = (await client.handle({ method: 'subscribe', params: { channel: SESSION } }) as {
     snapshot: { state: { _meta?: Bag } };
   }).snapshot.state;
-  expect(row._meta).toBeUndefined();
+  // No owner: the one key left is the folder key policy every session with a folder says.
+  expect(row._meta).toEqual({ 'vscode.workingDirectoryKeyPolicy': 'matchCase' });
 
   await ask(client, chat, 'turn-1');
   await new Promise((tick) => { setTimeout(tick, 100); });

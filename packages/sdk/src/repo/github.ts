@@ -40,6 +40,38 @@ const LOG_LIMIT = 48_000;
 const API = 'https://api.github.com';
 
 /**
+ * A refusal GitHub answered with an `X-GitHub-SSO` header, carrying the page
+ * that authorizes the token for the organization's single sign-on.
+ */
+export class GitHubSsoRefusal extends Error {
+  readonly organization: string;
+  readonly ssoPage: string;
+
+  constructor(organization: string, ssoPage: string) {
+    super(`GitHub requires single sign-on for ${organization}: authorize the token at ${ssoPage}`);
+    this.name = 'GitHubSsoRefusal';
+    this.organization = organization;
+    this.ssoPage = ssoPage;
+  }
+}
+
+/** The repository owner a `repos/...` path names. */
+const ownerOf = (path: string): string => path.split('/')[1] ?? '';
+
+/** The page an `X-GitHub-SSO` header value names, from its `url=` part, or nothing. */
+const ssoPageOf = (value: string | null | undefined): string | undefined =>
+  value === null || value === undefined ? undefined : /url=([^;\s]+)/.exec(value)?.[1];
+
+/** The `X-GitHub-SSO` header value in a block of headers, or nothing. */
+const ssoHeaderOf = (head: string): string | undefined => {
+  for (const line of head.split(/\r?\n/)) {
+    const found = /^x-github-sso:\s*(.+)$/i.exec(line);
+    if (found !== null) return found[1];
+  }
+  return undefined;
+};
+
+/**
  * The review threads, reviews and conversation comments of one pull request,
  * in one query.
  *
@@ -398,7 +430,11 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
       signal: AbortSignal.timeout(30_000),
     });
     if (answer.status === 404) return undefined;
-    if (!answer.ok) throw new Error(`GitHub answered ${answer.status} for ${path}`);
+    if (!answer.ok) {
+      const sso = ssoPageOf(answer.headers?.get?.('x-github-sso'));
+      if (sso !== undefined) throw new GitHubSsoRefusal(ownerOf(path), sso);
+      throw new Error(`GitHub answered ${answer.status} for ${path}`);
+    }
     const body = await answer.text();
     return body.trim() === '' ? undefined : JSON.parse(body);
   };
@@ -418,6 +454,31 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
     });
 
   /**
+   * `gh api -i`, answering the body with the `X-GitHub-SSO` header a refusal
+   * may carry. `-i` makes `gh` print the status line and headers on a refused
+   * request too, which a plain `gh api` swallows. A failure without that
+   * header keeps `gh`'s own words and exit kind.
+   */
+  const ghApiRead = (path: string, cwd: string): Promise<{ body: string; sso: string | undefined }> =>
+    new Promise((answer, refuse) => {
+      execFile('gh', ['api', '-i', path], { cwd, timeout: 60_000, maxBuffer: 8 << 20, windowsHide: true }, (error, out, bad) => {
+        const printed = out.toString();
+        const carriage = printed.indexOf('\r\n\r\n');
+        const split = carriage >= 0 ? carriage : printed.indexOf('\n\n');
+        const head = split >= 0 ? printed.slice(0, split) : printed;
+        const sso = ssoPageOf(ssoHeaderOf(head));
+        if (error !== null && sso === undefined) {
+          const failure = new Error(bad.toString().trim() || error.message) as NodeJS.ErrnoException;
+          failure.code = (error as NodeJS.ErrnoException).code;
+          refuse(failure);
+          return;
+        }
+        const body = split >= 0 ? printed.slice(split + (carriage >= 0 ? 4 : 2)) : '';
+        answer({ body, sso });
+      });
+    });
+
+  /**
    * One GitHub read, by the token when there is one and by `gh` when there is
    * not.
    *
@@ -428,10 +489,12 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
   const read = async (path: string, token: string | undefined, cwd: string): Promise<unknown | undefined> => {
     if (token !== undefined) return readByApi(path, token);
     try {
-      const out = await ghApi(['api', path], cwd);
-      return out.trim() === '' ? undefined : JSON.parse(out);
+      const { body, sso } = await ghApiRead(path, cwd);
+      if (sso !== undefined) throw new GitHubSsoRefusal(ownerOf(path), sso);
+      return body.trim() === '' ? undefined : JSON.parse(body);
     }
     catch (error) {
+      if (error instanceof GitHubSsoRefusal) throw error;
       if (ghAbsent(error) || ghNothing(error)) return undefined;
       throw error;
     }

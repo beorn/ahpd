@@ -21,7 +21,7 @@ How a client proves who it is. Two layers, and they are separate: the door decid
 | Where it is presented | `?tkn=` on the WebSocket URL, or a bearer header | the same, with the secret `ahpd user token` printed | the command, against the resource the host advertises |
 | What it answers | whether a socket may exist at all | that, and nothing else | who is on the other end, for a socket that arrived as nobody |
 | Identity | the host itself, when a directory is configured | the person it belongs to, unless the record or the host requires the issuer | the person the directory or the issuer resolves the token to |
-| How it is revoked | rotate the token, restart, everybody reconnects | `ahpd user rm` closes the person's live connections and revokes their tokens; `ahpd token rm` revokes one minted token | `ahpd user rm` closes live connections authenticated as the removed user |
+| How it is revoked | rotate the token, restart, everybody reconnects | `ahpd user rm` revokes the person's tokens and closes their live sockets with code 4403. `ahpd token rm` revokes one minted token | `ahpd user rm` closes the removed person's sockets with code 4403 and refuses their queued work |
 | How many | one, shared | one full token per person, and up to `tokensPerPerson` minted ones | one per person |
 | Expiry | none | none, unless a minted token was given one | `expiresIn`, honoured |
 
@@ -69,7 +69,7 @@ A person's own token opens the socket and names them: `initialize` answers `ahpd
 
 A person also mints tokens of their own, each limited to a subset of their grants. Such a token signs in as the person and holds only the grants the person and the token both have now. A role taken from the person is taken from every token at the next check. A revoked or expired token fails on its next call. A minted token cannot mint, list or revoke tokens. See [server/USERS.md](../server/USERS.md#tokens-of-their-own).
 
-Removing a user **does not close their socket**, but the next command on it is refused `-32007`: the directory is read again for every command, so removal and a role change both take effect at once, with no reconnection.
+Removing a user closes their live connections with 4403 `principal-removed`, and refuses the queued work they left behind; a turn already running goes on to its end. Their next connection is refused. A role change closes nothing: it applies to new subscriptions, and the subscriptions they already hold last until the client reconnects.
 
 ## `authenticate`
 

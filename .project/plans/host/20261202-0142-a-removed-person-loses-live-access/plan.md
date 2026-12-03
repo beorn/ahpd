@@ -1,7 +1,7 @@
 ---
 title: A removed person loses live access
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -87,9 +87,9 @@ queued message -> tryConsume -> beginOrRun -> standing at start and before the b
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-removed-persons-socket-closes](task-01-a-removed-persons-socket-closes.md) | todo | - |
-| [02 - a-queued-turn-checks-its-sender](task-02-a-queued-turn-checks-its-sender.md) | todo | - |
-| [03 - user-rm-says-the-socket-closes](task-03-user-rm-says-the-socket-closes.md) | todo | 01, 02 |
+| [01 - a-removed-persons-socket-closes](task-01-a-removed-persons-socket-closes.md) | done | - |
+| [02 - a-queued-turn-checks-its-sender](task-02-a-queued-turn-checks-its-sender.md) | done | - |
+| [03 - user-rm-says-the-socket-closes](task-03-user-rm-says-the-socket-closes.md) | done | 01, 02 |
 
 ## Risks and tradeoffs
 
@@ -99,8 +99,8 @@ queued message -> tryConsume -> beginOrRun -> standing at start and before the b
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-removed-persons-socket-closes.md](task-01-a-removed-persons-socket-closes.md).
+- **Done so far:** tasks 01, 02 and 03; every task is done.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
 - **Watch out for:** the users watch is replaced on a live plugin fold; the new condition must survive `replace`.
 

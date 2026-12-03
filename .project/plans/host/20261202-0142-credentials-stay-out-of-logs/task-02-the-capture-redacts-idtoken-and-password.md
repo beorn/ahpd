@@ -1,6 +1,6 @@
 ---
 title: The capture redacts an ID token and a password
-status: todo
+status: done
 depends: []
 layer: "server, docs"
 refs:
@@ -34,3 +34,7 @@ The capture writes `<redacted>` for `idToken` on `authenticate`, beside `token`,
 
 ## Resume
 
+Done on 2026-12-02: the replacer writes `<redacted>` for `token` and `idToken` on `authenticate`, and for any string field named `password` in any object.
+The `wire` paragraph of `HOST.md` names both.
+Found: nothing the plan did not know.
+Left: nothing.

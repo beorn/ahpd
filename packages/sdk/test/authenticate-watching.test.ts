@@ -1,5 +1,8 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ROOT } from '../src/host.js';
+import { createHandshake } from '../src/host/handshake.js';
+import type { ConnectionContext, HostContext } from '../src/host/context.js';
+import type { Connection, Credential } from '../src/types/host.js';
 import { claude, createHost, hostTools, machine, peer, resetSdk, sdk, sendAnswered, sessionQueries, settle } from './support/host.js';
 import type { Fake } from './support/claude-sdk.js';
 import { WORK } from './support/work.js';
@@ -79,6 +82,36 @@ const twoClients = async () => {
 const header = (cli: Fake): string | undefined =>
   (cli.options.mcpServers as Record<string, { headers?: Record<string, string> }> | undefined)?.desk?.headers?.Authorization;
 
+/**
+ * The credential an `authenticate` leaves on a connection, read without a host
+ * around it.
+ *
+ * The token is kept on the connection and nowhere a client can read, so this
+ * drives the handler over a connection of its own: the credential it writes is
+ * the one this returns.
+ */
+const credentialAfter = async (params: Record<string, unknown>): Promise<Credential | undefined> => {
+  const connection = {
+    peer: peer(),
+    clientId: 'ana',
+    activeSubscriptions: new Set<string>(),
+    tokens: new Map<string, Credential>(),
+    connectedAt: Date.now(),
+  } as unknown as Connection;
+  const ctx = {
+    sessions: new Map(),
+    // A resource this host advertises, which a token with no target needs.
+    advertised: () => new Set([DESK]),
+    subscribedAs: () => undefined,
+    authenticationResource: () => 'https://ahpd.local',
+    fire: () => {},
+    log: () => {},
+    options: {},
+  } as unknown as HostContext;
+  await createHandshake(ctx, { connection } as unknown as ConnectionContext).authenticate(params);
+  return [...connection.tokens.values()][0];
+};
+
 const signIns = (wire: ReturnType<typeof peer>, reason: string) => wire.notes
   .filter((one) => one.method === 'auth/required' && (one.params as { reason?: unknown }).reason === reason);
 
@@ -115,6 +148,23 @@ it('refuses an empty account hint, and takes a token that names an account', asy
   })).resolves.toEqual({});
   await settle(8);
   expect(header(one)).toBe('Bearer desk-ana');
+});
+
+/*
+ * AHP 1.1.0's optional `idToken`, which a 1.148 window sends for a Microsoft
+ * account: refused when it is there and empty, as `accountId` is, and kept
+ * with the token otherwise. It is account information, so nothing reads it.
+ */
+it('keeps a sent ID token with the token, and leaves it out when none was sent', async () => {
+  expect(await credentialAfter({ channel: ROOT, resource: DESK, token: 'desk-ana', idToken: 'id-ana' }))
+    .toMatchObject({ token: 'desk-ana', idToken: 'id-ana' });
+  expect(await credentialAfter({ channel: ROOT, resource: DESK, token: 'desk-ana' }))
+    .not.toHaveProperty('idToken');
+});
+
+it('refuses an empty ID token, as it refuses an empty account hint', async () => {
+  await expect(credentialAfter({ channel: ROOT, resource: DESK, token: 'desk-ana', idToken: '' }))
+    .rejects.toMatchObject({ code: -32602, message: 'idToken must be a nonempty string' });
 });
 
 it('refuses a token for a server only another connection watches', async () => {

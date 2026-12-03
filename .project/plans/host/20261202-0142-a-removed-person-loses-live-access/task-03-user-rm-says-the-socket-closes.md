@@ -1,6 +1,6 @@
 ---
 title: user rm says the socket closes
-status: todo
+status: done
 depends: [task-01-a-removed-persons-socket-closes.md, task-02-a-queued-turn-checks-its-sender.md]
 layer: "server, docs"
 refs:
@@ -30,3 +30,8 @@ refs:
 - Every relative link in `AUTHENTICATION.md` resolves.
 
 ## Resume
+
+Done 2026-12-02.
+`node tools/test-run.mjs packages/server/test/server-commands.test.ts` passes.
+Every relative link in `docs/sdk/AUTHENTICATION.md` resolves.
+The type check and `pnpm boundary` pass.

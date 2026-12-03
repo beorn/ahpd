@@ -22,3 +22,19 @@ export const appendEscapedMarkdownInlineCode = (text: string): string => {
   const content = text.startsWith('`') || text.endsWith('`') ? ` ${text} ` : text;
   return `${fence}${content}${fence}`;
 };
+
+/**
+ * VS Code's `escapeMarkdownSyntaxTokens`: every Markdown syntax token escaped
+ * with a backslash, so a value GitHub named cannot be read as formatting.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/base/common/htmlContent.ts
+ */
+export const escapeMarkdownSyntaxTokens = (text: string): string =>
+  text.replace(/[\\`*_{}[\]()#+\-.!]/g, '\\$&');
+
+/**
+ * VS Code's `escapeMarkdownLinkLabel`: the characters that would end a
+ * Markdown link's label.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/base/common/htmlContent.ts
+ */
+export const escapeMarkdownLinkLabel = (text: string): string =>
+  text.replace(/[\]\\]/g, '\\$&');

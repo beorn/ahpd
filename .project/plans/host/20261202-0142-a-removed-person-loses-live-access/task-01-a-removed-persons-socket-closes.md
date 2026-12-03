@@ -1,6 +1,6 @@
 ---
 title: A removed person's socket closes
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -41,3 +41,7 @@ On a change of the users file, every connection whose principal no longer stands
 - `node tools/test-run.mjs packages/sdk/test/users-removed-close.test.ts packages/sdk/test/users-gate-watch.test.ts` passes.
 
 ## Resume
+
+Done 2026-12-02.
+`node tools/test-run.mjs packages/sdk/test/users-removed-close.test.ts` and `packages/sdk/test/users-gate-watch.test.ts` pass.
+The type check and `pnpm boundary` pass.

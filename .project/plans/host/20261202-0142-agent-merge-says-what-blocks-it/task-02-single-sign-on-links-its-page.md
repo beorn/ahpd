@@ -1,6 +1,6 @@
 ---
 title: Single sign-on links its page
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -40,3 +40,5 @@ Agent Merge posts a notice that links it, once an hour at most.
 
 ## Resume
 
+Built. `github.ts` parses the `url=` part of `X-GitHub-SSO` on the REST route, and `gh api -i` reads it on the no-token route. Each throws `GitHubSsoRefusal`, naming the page and organization. `agentmerge.ts` posts a notice with the link once per organization per hour, and asks no client to sign in again. Tests: `github.test.ts` pins the header parse; `agentmerge-watch.test.ts` pins the notice and its hourly repeat.
+Softov, 2026-12-02: the notice goes into the chat as an `agentMergeBlocked` system notification, in VS Code's words, alongside the log line.

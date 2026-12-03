@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { matchesPermissionRule, permissionRuleProblem } from '../src/access/permissionrules.js';
 import type { PermissionRequest } from '../src/access/permissionrules.js';
+import { mcpToolNameOf } from '../src/host/spawn.js';
 
 /*
  * `Mcp`, `Mcp(<server>)` and `Mcp(<server>/<tool>)`, as VS Code main's
@@ -54,4 +55,25 @@ it('says nothing of a rule in any form the matcher reads', () => {
   for (const rule of ['Mcp', 'Mcp(hightea)', 'Mcp(hightea/thread_read)', 'Shell(npm run *)', 'Shell(commandLine:/^git /)', 'WebFetch(example.com/docs/*)', 'Read(./src/**)', 'bash', 'mcp__hightea__thread_read', 'Edit(*)']) {
     expect(permissionRuleProblem(rule), rule).toBeUndefined();
   }
+});
+
+it('reads a tool\'s own name past its mcp__ server prefix, its own __ kept', () => {
+  expect(mcpToolNameOf('mcp__srv__get__item', [{ type: 'mcpServer', name: 'srv' }])).toBe('get__item');
+  expect(matchesPermissionRule('Mcp(srv/get__item)', {
+    kind: 'mcp', toolName: 'mcp__srv__get__item', mcpServerName: 'srv', mcpToolName: 'get__item',
+  }, context)).toBe(true);
+});
+
+it('writes a server name with a dot as _ in the prefix', () => {
+  expect(mcpToolNameOf('mcp__my_srv__tool', [{ type: 'mcpServer', name: 'my.srv' }])).toBe('tool');
+  expect(matchesPermissionRule('Mcp(my.srv/tool)', {
+    kind: 'mcp', toolName: 'mcp__my_srv__tool', mcpServerName: 'my.srv', mcpToolName: 'tool',
+  }, context)).toBe(true);
+});
+
+it('keeps today\'s answer for a name no server prefix matches', () => {
+  // No `mcp__` prefix: the name itself, as an agent whose tools carry none.
+  expect(mcpToolNameOf('notify', [{ type: 'mcpServer', name: 'srv' }])).toBe('notify');
+  // A prefix no session server names: the name less what follows its last `__`.
+  expect(mcpToolNameOf('mcp__other__get__item', [{ type: 'mcpServer', name: 'srv' }])).toBe('item');
 });

@@ -37,6 +37,7 @@ import { REMOVED_TURN } from './common.js';
 interface Sender {
   connection?: Connection | undefined;
   owner?: Owner | undefined;
+  /** The original principal may outlive the caller's connection. */
   principal?: Principal | undefined;
 }
 
@@ -348,8 +349,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       });
     };
     const rejected = (why: string): void => {
-      ended('rejected', why === REMOVED_TURN ? 'principal-removed' : 'rejected', why);
-      if (why === REMOVED_TURN) queueMicrotask(() => { tryConsume(chat); });
+      const gone = why === REMOVED_TURN;
+      ended('rejected', gone ? 'principal-removed' : 'rejected', why);
+      if (gone) queueMicrotask(() => { tryConsume(chat); });
     };
     if (hub !== undefined && !canCheckStanding(hub)) {
       const reason = 'hub-no-standing-capability';

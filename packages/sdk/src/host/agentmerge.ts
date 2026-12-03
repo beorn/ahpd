@@ -30,7 +30,11 @@ import type {
   PullRequestJob, PullRequestMergeMethod, PullRequestReview, PullRequestReviewThread, PullRequests,
 } from '../types/github.js';
 import { runGit } from '../repo/hardened.js';
+import { GitHubSsoRefusal } from '../repo/github.js';
+import type { Bag } from '../types/common.js';
+import { appendEscapedMarkdownInlineCode, escapeMarkdownLinkLabel, escapeMarkdownSyntaxTokens } from '../utils/markdown.js';
 import type { HostContext } from './context.js';
+import { AGENT_MERGE_META_KEY } from './systemturnactivity.js';
 
 export type AgentMergeRepairAction = 'addressReviews' | 'fixCI' | 'resolveConflicts';
 
@@ -172,6 +176,15 @@ const MAXIMUM_REPEATED_PROMPT = 3;
 const MAXIMUM_TOTAL_PROMPT = 6;
 /** Repair turns per enablement, however much progress they make. */
 const MAXIMUM_LIFETIME_PROMPT = 20;
+/** How long a branch with no pull request waits before the watch says so. */
+const MISSING_PULL_REQUEST_NOTICE = 5 * 60_000;
+/** How often the single sign-on notice is repeated per organization. */
+const SSO_NOTICE_INTERVAL = 60 * 60_000;
+/** The `_meta` kind of a notice part, as VS Code marks an Agent Merge blocked notice. */
+const AGENT_MERGE_BLOCKED = 'agentMergeBlocked';
+/** The request-hidden key and prefix a notice turn's message carries, as VS Code hides its own notice turn. */
+const REQUEST_HIDDEN_KEY = 'vscode.chat.requestHiddenFromTranscript';
+const REQUEST_HIDDEN_PREFIX = '<!-- vscode-request-hidden-from-transcript -->\n';
 /** The caps that keep an autonomous prompt bounded. */
 const MAXIMUM_REVIEW_THREADS = 10;
 const MAXIMUM_COMMENTS_PER_THREAD = 5;
@@ -478,6 +491,23 @@ interface Watch {
   timer: { cancel(): void } | undefined;
   /** Whether an evaluation is in flight, so a backstop tick does not overlap it. */
   reading: boolean;
+  /** A rerun asked for a workflow run that was still running, run when its attempt ends. */
+  deferredReruns: Map<string, DeferredRerun>;
+  /** When each organization's single sign-on notice was last posted, in milliseconds. */
+  ssoNoticedAt: Map<string, number>;
+  /** When the watched branch was first found with no pull request, in milliseconds. */
+  missingPullRequestSince?: number;
+  /** The missing-pull-request notice was already posted for this absence. */
+  missingPullRequestNoticed: boolean;
+  /** The notices a running turn deferred, written once it ends. */
+  pendingNotices: string[];
+}
+
+/** A rerun asked for a workflow run whose attempt had not ended, kept to run when it does. */
+interface DeferredRerun {
+  runId: string;
+  headSha: string;
+  failedJobsOnly: boolean;
 }
 
 export function createAgentMerge(ctx: HostContext): AgentMerge {
@@ -630,6 +660,154 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     log.warn(`Agent Merge of ${watch.folder} did not merge ${url} (${result.outcome})${result.message !== undefined ? `: ${result.message}` : ''}`);
   };
 
+  /** The single sign-on notice in VS Code's words, linking the page GitHub named. */
+  const singleSignOnNoticeText = (organization: string, page: string | undefined): string => {
+    const name = escapeMarkdownSyntaxTokens(organization);
+    if (page === undefined) {
+      return `Agent Merge can't read pull requests in ${name} because your GitHub sign-in isn't authorized for the organization's single sign-on. Authorize it for ${name} on GitHub, and Agent Merge continues on its own.`;
+    }
+    // Parentheses would end the markdown link destination.
+    const target = page.replace(/\(/g, '%28').replace(/\)/g, '%29');
+    const link = `[${escapeMarkdownLinkLabel(`Sign in to ${organization}`)}](${target})`;
+    return `Agent Merge can't read pull requests in ${name} because your GitHub sign-in isn't authorized for the organization's single sign-on. ${link} to authorize it, and Agent Merge continues on its own.`;
+  };
+
+  /** The missing pull request notice in VS Code's words, the branch as inline code. */
+  const missingPullRequestNoticeText = (branchName: string): string =>
+    `Agent Merge hasn't found a pull request for ${appendEscapedMarkdownInlineCode(branchName)}, so it isn't monitoring one yet. It starts as soon as GitHub reports a pull request for this branch. If this branch is a local copy of a pull request, make it track the pull request's branch.`;
+
+  /** Whether the chat runs a turn now, so a notice waits for its end. */
+  const turnRuns = (chat: string): boolean => (chatState(chat).activeTurn as unknown) !== undefined;
+
+  /** The chat a notice goes to: the one the watch runs in, else the session's default chat. */
+  const noticeChat = (watch: Watch): string | undefined => {
+    if (ctx.byChat.get(watch.chat) !== undefined) return watch.chat;
+    const fallback = ctx.defaultChatFor(watch.session);
+    return ctx.byChat.get(fallback) !== undefined ? fallback : undefined;
+  };
+
+  /**
+   * Write one notice turn into the chat: a hidden host turn carrying the
+   * notice as its one `systemNotification` part, kept in the chat's stored
+   * history like any other turn.
+   */
+  const writeNotice = (chat: string, content: string): void => {
+    const turnId = crypto.randomUUID();
+    ctx.dispatch(chat, {
+      type: 'chat/turnStarted',
+      turnId,
+      startedAt: now().toISOString(),
+      message: {
+        text: `${REQUEST_HIDDEN_PREFIX}${content}`,
+        origin: { kind: 'systemNotification' },
+        _meta: { [REQUEST_HIDDEN_KEY]: true },
+      },
+    });
+    ctx.dispatch(chat, {
+      type: 'chat/responsePart',
+      turnId,
+      part: { kind: 'systemNotification', content, _meta: { kind: AGENT_MERGE_BLOCKED } },
+    });
+    ctx.dispatch(chat, { type: 'chat/turnComplete', turnId, duration: 0 });
+    // The host's own turn, so no transcript holds it: recorded like a local turn.
+    const session = ctx.sessionOfChat(chat);
+    if (session !== undefined) ctx.recordLocalTurn(session, chat, (ctx.stateOf(chat)?.turns ?? []) as Bag[], turnId);
+  };
+
+  /**
+   * Post one notice into the chat, as a turn of the host's own. A notice
+   * raised while a turn runs waits and is written when that turn ends, so it
+   * never displaces the turn.
+   */
+  const postNotice = (watch: Watch, content: string): void => {
+    const chat = noticeChat(watch);
+    if (chat === undefined) {
+      log.warn(`Agent Merge of ${watch.folder} has no chat to post a notice to`);
+      return;
+    }
+    if (turnRuns(chat)) {
+      watch.pendingNotices.push(content);
+      return;
+    }
+    writeNotice(chat, content);
+  };
+
+  /** Write the notices a running turn deferred, once that turn has ended. */
+  const flushNotices = (watch: Watch): void => {
+    if (watch.pendingNotices.length === 0) return;
+    const chat = noticeChat(watch);
+    const pending = watch.pendingNotices;
+    watch.pendingNotices = [];
+    if (chat === undefined) return;
+    for (const content of pending) writeNotice(chat, content);
+  };
+
+  /**
+   * Post the single sign-on notice, once per organization per hour.
+   *
+   * The notice links the page GitHub named in its refusal, so the person can
+   * authorize the token, rather than asking a client to sign in again.
+   */
+  const ssoNotice = (watch: Watch, organization: string, page: string | undefined): void => {
+    const at = now().getTime();
+    const last = watch.ssoNoticedAt.get(organization);
+    if (last !== undefined && at - last < SSO_NOTICE_INTERVAL) return;
+    watch.ssoNoticedAt.set(organization, at);
+    log.warn(`Agent Merge needs single sign-on for ${organization}: authorize the token at ${page}`);
+    postNotice(watch, singleSignOnNoticeText(organization, page));
+  };
+
+  /**
+   * Post the notice that the watched branch has no pull request, once after
+   * five minutes of none.
+   */
+  const missingPullRequestNotice = (watch: Watch): void => {
+    const at = now().getTime();
+    if (watch.missingPullRequestSince === undefined) {
+      watch.missingPullRequestSince = at;
+      return;
+    }
+    if (!watch.missingPullRequestNoticed && at - watch.missingPullRequestSince >= MISSING_PULL_REQUEST_NOTICE) {
+      watch.missingPullRequestNoticed = true;
+      const branch = watch.state.target?.branchName ?? 'its branch';
+      log.warn(`Agent Merge is watching branch ${branch}, but no pull request was found for it.`);
+      postNotice(watch, missingPullRequestNoticeText(branch));
+    }
+  };
+
+  /**
+   * Run the reruns a running attempt deferred, once their attempt has ended.
+   *
+   * A rerun asked for a workflow run that was still running is kept on the
+   * watch and asked again when its jobs are all done, while CI repair stays
+   * on, the head has not moved, and the gate that waits on the jobs still
+   * reports their failure.
+   */
+  const runDeferredReruns = async (watch: Watch, url: string, detail: PullRequestDetail, token: string | undefined): Promise<void> => {
+    if (watch.deferredReruns.size === 0) return;
+    const github = options.github;
+    if (github?.rerunWorkflow === undefined || github.jobs === undefined) return;
+    const configuration = configurationOf(watch.state);
+    const headSha = detail.core.headSha;
+    const checks = classifyChecks(detail.checks);
+    const failed = checks.kind === 'ready' ? checks.failed : [];
+    for (const [runId, deferred] of [...watch.deferredReruns]) {
+      if (!configuration.fixCI || deferred.headSha !== headSha) {
+        watch.deferredReruns.delete(runId);
+        continue;
+      }
+      // The gate that waits on these jobs: while it still fails, the rerun stays.
+      if (!failed.some((check) => runOf(check.detailsUrl) === runId)) {
+        watch.deferredReruns.delete(runId);
+        continue;
+      }
+      const jobs = await github.jobs(url, runId, token, watch.folder).catch(() => undefined);
+      if (jobs === undefined || jobs.some((job) => String(job.status ?? '').toLowerCase() !== 'completed')) continue;
+      await github.rerunWorkflow(url, runId, deferred.failedJobsOnly, token, watch.folder).catch(() => false);
+      watch.deferredReruns.delete(runId);
+    }
+  };
+
   /**
    * Read the folder's pull request and act on what it says.
    *
@@ -639,7 +817,6 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
    */
   const evaluateNow = async (watch: Watch): Promise<void> => {
     if (watch.reading || !watch.state.enabled) return;
-    if (busy(watch.chat)) return;
     watch.reading = true;
     try {
       // Before anything is acted on: work a repair turn committed demotes
@@ -648,11 +825,20 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       await ctx.refreshPullRequests(watch.folder).catch(() => false);
       const facts = await targetOf(watch);
       if (facts.branchName !== watch.state.target?.branchName) {
+        // During a turn the stop waits for the turn's end, so the running
+        // turn's tools still find the watch; the read after it stops the watch.
+        if (busy(watch.chat)) return;
         stop(watch, `the checked-out branch changed from ${watch.state.target?.branchName ?? 'none'} to ${facts.branchName ?? 'none'}`);
         return;
       }
       const url = watch.state.target?.pullRequestUrl ?? facts.pullRequestUrl;
-      if (url === undefined) return;
+      if (url === undefined) {
+        missingPullRequestNotice(watch);
+        return;
+      }
+      // A pull request turned up: forget an absence that was being timed.
+      delete watch.missingPullRequestSince;
+      watch.missingPullRequestNoticed = false;
       if (watch.state.target !== undefined && watch.state.target.pullRequestUrl === undefined) {
         watch.state = { ...watch.state, target: { ...watch.state.target, pullRequestUrl: url } };
         watches.set(watch.chat, watch);
@@ -662,10 +848,20 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       const resource = String(github.resource.resource ?? '');
       const token = ctx.getAuthToken(resource, normalizeScopes(github.resource.scopes_supported));
       const detail = await github.detail(url, token, watch.folder).catch((error: unknown) => {
+        if (error instanceof GitHubSsoRefusal) {
+          ssoNotice(watch, error.organization, error.ssoPage);
+          return undefined;
+        }
         log.warn(`Agent Merge of ${watch.folder} could not read ${url}: ${error instanceof Error ? error.message : String(error)}`);
         return undefined;
       });
       if (detail === undefined) return;
+      /*
+       * A turn runs in the chat: the read above still raised its notices, which
+       * wait for that turn's end, but a repair turn and a merge wait for it too,
+       * so the read does not queue a second prompt behind the running turn.
+       */
+      if (busy(watch.chat)) return;
       const configuration = configurationOf(watch.state);
       const watermark = watch.state.target?.commentWatermark ?? watch.state.target?.enabledAt ?? now().toISOString();
       const evaluation = evaluate(detail, configuration, watermark);
@@ -673,6 +869,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
         stop(watch, `the pull request was ${evaluation.why}`);
         return;
       }
+      await runDeferredReruns(watch, url, detail, token);
       const held = watch.state;
       const at = now().getTime();
       const since = held.lastPromptAt === undefined ? Number.POSITIVE_INFINITY : at - Date.parse(held.lastPromptAt);
@@ -740,7 +937,9 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
         rerunAsked: false,
         evidence: new Map(),
       });
-      await ctx.beginWakeTurn(watch.session, watch.chat, buildPrompt(evaluation.actions, evaluation.context), watch.sender)
+      await ctx.beginWakeTurn(watch.session, watch.chat, buildPrompt(evaluation.actions, evaluation.context), watch.sender, {
+        [AGENT_MERGE_META_KEY]: { actions: evaluation.actions },
+      })
         .catch((error: unknown) => {
           turns.delete(watch.chat);
           log.warn(`Agent Merge of ${watch.folder} could not start its repair turn: ${error instanceof Error ? error.message : String(error)}`);
@@ -795,7 +994,10 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       && before !== undefined
       && configurationOf(before).mergePullRequest !== 'ifUnchanged';
     if (before?.repairBaseCommit !== undefined && !reselected) state.repairBaseCommit = before.repairBaseCommit;
-    const watch: Watch = { chat, session: where.session, folder: where.folder, sender: sender ?? watches.get(chat)?.sender, state, reading: false, timer: undefined };
+    const watch: Watch = {
+      chat, session: where.session, folder: where.folder, sender: sender ?? watches.get(chat)?.sender, state, reading: false, timer: undefined,
+      deferredReruns: new Map(), ssoNoticedAt: new Map(), missingPullRequestNoticed: false, pendingNotices: [],
+    };
     watches.set(chat, watch);
     // The tool call that turned it on is inside a turn, so the first read is
     // the end of that turn: `turnEnded` asks then.
@@ -843,7 +1045,10 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       }
     }
     const watch = watches.get(chat);
-    if (watch !== undefined) void evaluateNow(watch);
+    if (watch !== undefined) {
+      flushNotices(watch);
+      void evaluateNow(watch);
+    }
   };
 
   const disable = (chat: string): boolean => {
@@ -1093,6 +1298,8 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       const jobs = await github.jobs?.(turn.pullRequestUrl, runId, token, turn.folder).catch(() => undefined) ?? [];
       if (jobs.some((job) => String(job.status ?? '').toLowerCase() !== 'completed')) {
         // Deferred until the current attempt finishes, asked once and no more.
+        // Kept on the watch, so it runs when the attempt ends.
+        watches.get(chat)?.deferredReruns.set(runId, { runId, headSha: detail.core.headSha, failedJobsOnly });
         return JSON.stringify({ outcome: 'deferred', runId, headSha: detail.core.headSha });
       }
       const asked = await github.rerunWorkflow(turn.pullRequestUrl, runId, failedJobsOnly, token, turn.folder).catch(() => false);

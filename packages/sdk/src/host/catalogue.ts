@@ -15,6 +15,7 @@ import type { Session } from '../types/session.js';
 import type { WireTurn } from '../types/wire.js';
 import type { Held, LiveSubagent } from './state.js';
 import type { HostContext } from './context.js';
+import { AGENT_MERGE_META_KEY, agentMergeActivity } from './systemturnactivity.js';
 import type { Turn } from '@microsoft/agent-host-protocol';
 
 /**
@@ -610,6 +611,25 @@ export function createCatalogue(ctx: HostContext): Catalogue {
   };
   /** The activity bits of a status, without the session's own two flags. */
   const activityBits = (status: number): number => status & (Status.IsRead - 1);
+  /** The repairs an Agent Merge repair turn's message marks, when its `_meta` names them. */
+  const agentMergeActionsOf = (state: Bag | undefined): readonly string[] | undefined => {
+    const turn = state?.activeTurn;
+    if (typeof turn !== 'object' || turn === null) return undefined;
+    const message = (turn as Bag).message;
+    if (typeof message !== 'object' || message === null) return undefined;
+    const meta = (message as Bag)._meta;
+    if (typeof meta !== 'object' || meta === null) return undefined;
+    const marked = (meta as Bag)[AGENT_MERGE_META_KEY];
+    if (typeof marked !== 'object' || marked === null) return undefined;
+    const actions = (marked as Bag).actions;
+    return Array.isArray(actions) ? actions.filter((one): one is string => typeof one === 'string') : undefined;
+  };
+  /** A chat's activity for its session's summary: the agent's own, else the repair turn's label. */
+  const chatActivityOf = (state: Bag | undefined): string | undefined => {
+    if (state !== undefined && typeof state.activity === 'string') return state.activity;
+    const actions = agentMergeActionsOf(state);
+    return actions === undefined ? undefined : agentMergeActivity(actions);
+  };
   /**
    * Every chat of a running session, worker chats included, each with what
    * its state says: its status, activity and last change. A chat whose state
@@ -624,7 +644,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
         : {
           uri,
           status: Number(state.status ?? Status.Idle),
-          activity: typeof state.activity === 'string' ? state.activity : undefined,
+          activity: chatActivityOf(state),
           modifiedAt: String(state.modifiedAt ?? ''),
         };
     }),
