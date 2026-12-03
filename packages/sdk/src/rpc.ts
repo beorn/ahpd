@@ -30,7 +30,26 @@ export const INVALID_PARAMS = -32602;
  */
 export const OWNED_CREATION_NOT_FOUND = -32013;
 export const RESUME_METADATA_MISSING = -32014;
+/**
+ * A session id two loaded bridges both list and no record names an owner for.
+ *
+ * Opening, resuming or attaching it would be a guess at whose conversation it
+ * is; the refusal names both providers and asks for one open from the
+ * session's own harness, which is what records the owner (#37272 follow-up,
+ * @cto c4f9b13b). Stable so a client can branch on it, never on the sentence.
+ */
+export const SESSION_PROVIDER_AMBIGUOUS = -32015;
 export const INTERNAL_ERROR = -32603;
+
+/**
+ * The refusal of a session id two bridges list and no record names an owner
+ * for: `SESSION_PROVIDER_AMBIGUOUS` and the sentence that names both.
+ */
+export const sessionProviderAmbiguous = (id: string, providers: readonly string[]): RpcError =>
+  new RpcError(
+    SESSION_PROVIDER_AMBIGUOUS,
+    `session ${id} is listed by ${providers.join(' and ')} and no record says whose it is; open it from its own harness once so the host records it`,
+  );
 
 /**
  * The refusal of a record another owner holds: `INVALID_PARAMS` and its own words, marked as an access refusal.

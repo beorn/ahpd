@@ -480,7 +480,10 @@ describe('a row two harnesses both list', () => {
     });
     await settle();
 
-    expect(refusals).toEqual(['No agent for session: ahp-session:/unrecorded']);
+    // Refused by name, with the stable `SESSION_PROVIDER_AMBIGUOUS` code
+    // (#37272 follow-up, @cto c4f9b13b): a turn would pick one of the two
+    // harnesses, and picking is the guess this row must not take.
+    expect(refusals).toEqual(['session unrecorded is listed by one and two and no record says whose it is; open it from its own harness once so the host records it']);
     expect(one).toEqual([]);
     expect(two).toEqual([]);
     // Nothing was written, so nothing was guessed durably either.

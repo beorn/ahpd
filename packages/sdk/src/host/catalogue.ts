@@ -48,6 +48,13 @@ export interface MoveRefusal {
 export const NO_PROVIDER = '';
 
 /**
+ * Where a row says it was listed by more than one backend and no record names
+ * whose it is, the providers that listed it. A row is still listed once; the
+ * mark is what a client can draw and what the open refuses on.
+ */
+const SESSION_PROVIDER_AMBIGUOUS_META = 'ahpd.sessionProviderAmbiguous';
+
+/**
  * The root's `showExternalSessions` values, `ChatExternalSessionsMode`'s five,
  * and the bounds each reads, VS Code's agent service's.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L204-L206
@@ -184,6 +191,12 @@ export interface Catalogue {
   reconcileExternalSessions(): Promise<void>;
   /** The provider a stored session recorded, where this host does not serve it. */
   unavailableProvider(id: string): string | undefined;
+  /**
+   * The providers that both listed this id while no record names an owner for
+   * it, sorted; nothing when the id is not ambiguous. A recorded id is never
+   * ambiguous: the record answers the question.
+   */
+  ambiguousProvidersOf(id: string): string[] | undefined;
   readStored(): Promise<void>;
 }
 
@@ -1370,6 +1383,12 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     const read = new Set<string>();
     /** Every agent's row for an id, in the order the agents were loaded. */
     const offered = new Map<string, { agent: Agent; row: Listed }[]>();
+    /**
+     * The ids more than one backend listed while no record named an owner.
+     * Rebuilt with each listing so an id that gained a record, or lost one of
+     * its listers, stops being ambiguous.
+     */
+    ambiguousProviders = new Map<string, string[]>();
     /*
      * Where this backend's kept sessions ran, for one listing.
      *
@@ -1535,7 +1554,9 @@ export function createCatalogue(ctx: HostContext): Catalogue {
        */
       const reader = both[0];
       if (reader === undefined) continue;
-      found.push(registerListedSession(reader.agent, reader.row, NO_PROVIDER, stored.has(id), false));
+      const providers = [...listers].sort();
+      ambiguousProviders.set(id, providers);
+      found.push(registerListedSession(reader.agent, reader.row, NO_PROVIDER, stored.has(id), false, providers));
     }
     /*
      * The nested sessions, from what this host recorded of them.
@@ -1754,7 +1775,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
    * "which agent runs it" stays the empty provider rather than a guess.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSessionRegistry.ts#L92-L99
    */
-  const registerListedSession = (agent: Agent, row: Listed, waiting?: string, stored = false, mine = true): Summary => {
+  const registerListedSession = (agent: Agent, row: Listed, waiting?: string, stored = false, mine = true, ambiguous?: readonly string[]): Summary => {
     const provider = waiting ?? agent.provider;
     const keptName = kept.uri?.(row.id);
     // A row nobody's is named by its id alone: there is no provider to name it
@@ -1792,7 +1813,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
      */
     if (kept.external?.(row.id) ?? kept.provider(row.id) === undefined) externalSessions.add(resource);
     else externalSessions.delete(resource);
-    return {
+    const summary: Summary = {
       resource,
       provider,
       title: row.title,
@@ -1806,6 +1827,23 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       ...changesOf(resource),
       ...withChangesMeta(resource, ctx.describes(resource)),
     };
+    return markAmbiguous(summary, ambiguous);
+  };
+  /**
+   * A row that two backends listed and no record answers for, marked with both
+   * providers.
+   *
+   * The mark is what a client can draw, and what the open refuses on. It is put
+   * on the row where a listing makes it and again where a client is handed a
+   * row, because the handed row is rebuilt from the held one and would
+   * otherwise lose a mark that is not one of the host's own fields.
+   */
+  const markAmbiguous = (row: Summary, providers?: readonly string[]): Summary => {
+    const list = providers ?? ambiguousProviders.get(idFor(row.resource));
+    if (list === undefined || list.length === 0) return row;
+    const widened = row as unknown as Bag;
+    const held = typeof widened._meta === 'object' && widened._meta !== null ? widened._meta as Bag : {};
+    return { ...widened, _meta: { ...held, [SESSION_PROVIDER_AMBIGUOUS_META]: [...list] } } as unknown as Summary;
   };
   /**
    * The chats a session nothing runs lists, from its record, as a running
@@ -2142,7 +2180,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
    */
   const getSurfacedSessionSummary = (row: Summary): Summary => {
     const started = originOf(row.resource);
-    return {
+    return markAmbiguous({
       resource: row.resource,
       provider: row.provider,
       title: row.title,
@@ -2156,7 +2194,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
       ...storedChatsOf(idFor(row.resource), row.title),
       ...changesOf(row.resource),
       ...withChangesMeta(row.resource, ctx.describes(row.resource)),
-    };
+    });
   };
 
   /**
@@ -2287,6 +2325,13 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     const recorded = kept.provider(id);
     return recorded !== undefined && !agents.has(recorded) ? recorded : undefined;
   };
+  /**
+   * The ambiguous ids the newest listing found, by id, naming every provider
+   * that listed one. Empty until the first listing, and replaced whole by each
+   * listing, so an id whose record arrived stops refusing.
+   */
+  let ambiguousProviders = new Map<string, string[]>();
+  const ambiguousProvidersOf = (id: string): string[] | undefined => ambiguousProviders.get(id);
   /**
    * Every stored session's directory that `browsable()` leaves out, read once,
    * so a listed row's `_meta` carries its folder's git and GitHub facts as a
@@ -2472,7 +2517,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     chatCatalogOf, onChatSummaryChanged, syncSessionInputNeeded, inputNeededOf, changesetsAndMetaChanged, activeCount,
     activityOf, markSessionProvisional, sessionAdded, provisional: (uri: string) => provisionalSessionKeys.has(uri), materialized, failSessionCreationIfStillCreating,
     markSummaryDirty, flushPendingSessionSummaries, refreshSessionChangesSummary, removeNotifiedSummary, activeSessionsChanged, setAgentModels, publishAgentInfos, publishAccountInfo,
-    listing, registerListedSession, announceSurfacedSession, getOverlaySessionSummaries, listSessions, publishSurfacedSessions, unavailableProvider, readStored,
+    listing, registerListedSession, announceSurfacedSession, getOverlaySessionSummaries, listSessions, publishSurfacedSessions, unavailableProvider, ambiguousProvidersOf, readStored,
     isExternal: (uri: string) => externalSessions.has(uri), adoptExternalSession, adoptListedSession, reconcileExternalSessions,
   };
 }

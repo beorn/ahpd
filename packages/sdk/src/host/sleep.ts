@@ -1,7 +1,7 @@
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { idOf, Status } from '../sessions/catalog.js';
 import { localPath } from '../resources/fileuri.js';
-import { RpcError } from '../rpc.js';
+import { RpcError, sessionProviderAmbiguous } from '../rpc.js';
 import { sessionOfAnnotations, chatIdFor, chatOfCanvas, chatUriFor, ownerUriOf, spaceOf } from './channels.js';
 import { CLOSING, ENDINGS, turnedOff } from './common.js';
 import type { Bag } from '../types/common.js';
@@ -560,6 +560,19 @@ export function createSleep(ctx: HostContext): Sleep {
         ? []
         : [...ctx.agents.values()].filter((agent) => options.agentStarts?.[agent.provider]?.by === plugin);
       if (mine.length === 1 && mine[0] !== undefined) unadopt = adoptListed(id, mine[0]);
+    }
+    /*
+     * Two harnesses list this id and no record says whose it is: opening it
+     * would pick one of them, and picking is how one seat's conversation is
+     * handed to another's record (#37272 follow-up, @cto c4f9b13b). The
+     * caller that names the agent - a plugin whose turn starts exactly one -
+     * adopted the row above and goes on; everyone else is refused by name,
+     * with a stable code, and opening it from its own harness once is what
+     * records the owner.
+     */
+    if (unadopt === undefined && kept.provider(id) === undefined) {
+      const ambiguous = ctx.ambiguousProvidersOf(id);
+      if (ambiguous !== undefined) throw sessionProviderAmbiguous(id, ambiguous);
     }
     /*
      * Named again, because `restoreSession` is what learned whose session this is - and

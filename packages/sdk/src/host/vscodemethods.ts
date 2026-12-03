@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
-import { INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, RpcError, optionalStringParam, stringParam } from '../rpc.js';
+import { INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, RpcError, optionalStringParam, sessionProviderAmbiguous, stringParam } from '../rpc.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { isWorktreeUnderRepository, worktreeFor, worktreesOf } from '../repo/worktrees.js';
 import { DiskUsageCancelled, identityOf, measureDiskUsage } from '../repo/diskusage.js';
@@ -955,6 +955,15 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         throw new RpcError(INVALID_PARAMS, 'takeOver must be a boolean');
       if (!isSessionUri(session)) throw new RpcError(INVALID_PARAMS, 'session must be an Agent Session URI');
       const id = idOf(session);
+      /*
+       * Two harnesses list this id and no record says whose it is: importing it
+       * would attach it to whichever record answered first, which is the guess
+       * a turn's open refuses too (#37272 follow-up, @cto c4f9b13b).
+       */
+      if (kept.provider(id) === undefined) {
+        const ambiguous = ctx.ambiguousProvidersOf(id);
+        if (ambiguous !== undefined) throw sessionProviderAmbiguous(id, ambiguous);
+      }
       // A session this host runs is known even where its own record has no
       // transcript to read, as one the catalogue does not list yet.
       const live = sessions.has(session) || sessions.has(ctx.nameOf(id));
