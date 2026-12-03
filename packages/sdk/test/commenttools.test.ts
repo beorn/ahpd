@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -10,6 +10,7 @@ import {
   applyCommentTool, commentTools, listableComments,
 } from '../src/tools/comments.js';
 import type { CommentAction } from '../src/tools/comments.js';
+import { toolServers } from '../src/tools/server.js';
 import { createHost } from '../src/host.js';
 import { hostTools } from '../src/tools/index.js';
 import { echo } from '../../../examples/echo/agent.js';
@@ -384,6 +385,49 @@ const temp = (): string => {
   made.push(dir);
   return dir;
 };
+
+it('checks the required file and permits an omitted optional resource when adding a comment', async () => {
+  const folder = realpathSync(temp());
+  const outside = pathToFileURL(join(temp(), 'outside.ts')).href;
+  const inside = pathToFileURL(join(folder, 'inside.ts')).href;
+  const { at, writes } = toolAt();
+  const origin = 'http://127.0.0.1:4242';
+  const servers = toolServers({ origin: () => origin });
+  const endpoint = servers.open([ADD_COMMENT, LIST_COMMENTS].map((name) => {
+    const comment = tool(name);
+    return { ...comment, run: (input) => comment.run(input, at) };
+  }), undefined, undefined, undefined, () => ({
+    who: 'reviewer',
+    reach: { kind: 'bounded', selectors: [{ kind: 'folder', realpath: folder }] },
+  }));
+  if (endpoint === undefined) throw new Error('the comment tools were not served');
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const response = await servers.request(new Request(endpoint.url, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    }));
+    if (response === undefined) throw new Error('the comment tools did not answer');
+    return ((await response.json()) as { result: { content: { text: string }[]; isError?: boolean } }).result;
+  };
+  const input = {
+    resourceUri: inside, text: 'Consider a name.',
+    range: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 2 },
+  };
+
+  expect(await call(ADD_COMMENT, input)).toMatchObject({ content: [{ text: 'Comment added.', type: 'text' }] });
+  expect(writes).toHaveLength(1);
+  expect(await call(ADD_COMMENT, { ...input, resource: outside })).toMatchObject({
+    isError: true, content: [{ text: expect.stringContaining('is outside') }],
+  });
+  expect(await call(ADD_COMMENT, { ...input, resourceUri: undefined, resource: inside })).toMatchObject({
+    isError: true, content: [{ text: expect.stringContaining('resourceUri names no file path') }],
+  });
+  expect(await call(LIST_COMMENTS, {})).toMatchObject({
+    isError: true, content: [{ text: expect.stringContaining('resource names no file path') }],
+  });
+  expect(writes).toHaveLength(1);
+});
 
 const peer = (): Peer => ({
   send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {},

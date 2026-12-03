@@ -858,8 +858,10 @@ const within = async (running: Promise<string> | string, ms: number): Promise<st
  * - a client's tool (`owner` set) cannot be declared by this host and is
  *   refused whatever it carries.
  *
- * A declared property that is missing, is not a string, is relative, names a
- * non-file scheme, or resolves outside the caller's folders is refused by name.
+ * A declared path is refused if it is missing, is not a string, is relative,
+ * names a non-file scheme or resolves outside the caller's rules. An omitted
+ * schema-optional path can be skipped when a schema-required path is also
+ * declared and checked.
  */
 const heldToRules = (
   serving: ToolsServing,
@@ -905,9 +907,13 @@ const heldToRules = (
     };
   }
   if (declared.length === 0) return { resources: [], allow: formatAccessLine('allow', { ...ids, tool: name, resource: '-', rule: rules }) };
+  const schema = found.definition.inputSchema;
+  const required = schema?.required ?? [];
+  const hasRequiredPath = declared.some((key) => required.includes(key));
   const resources: string[] = [];
   for (const key of declared) {
     const said = Object.hasOwn(input, key) ? input[key] : valueAt(input, key);
+    if (said === undefined && hasRequiredPath && !required.includes(key) && Object.hasOwn(schema?.properties ?? {}, key)) continue;
     if (typeof said !== 'string') {
       return {
         refused: `${name} is refused: ${key} names no file path, so a bounded role is refused`,
