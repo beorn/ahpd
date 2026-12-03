@@ -1,6 +1,6 @@
 ---
 title: Session Changes undoes only the agent's edits
-status: todo
+status: done
 depends: [task-01-this-turn-undoes-only-its-edits.md]
 layer: "sdk sessions, docs"
 refs:
@@ -37,3 +37,5 @@ It reverses the edits of every turn that changed the file, newest first, and kee
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Built on 2026-12-02. `discardSession` takes every turn capture of the file from `seen`, newest first, and reverses each on the text the turn after it left; a turn whose difference is already gone is skipped. The file is written once, so a refusal leaves it untouched. It refuses a file whose touching turns belong to more than one chat, and a rename, which `Captured.movedFrom` now carries from `sidesBetween`. The oldest turn's empty `before` means the session created the file, and it is removed. The same operation is offered on the session's Session Changes and on a chat's own. The host already refuses every operation while any chat of the session runs a turn; the test proves it on a session changeset. `changes-review.test.ts` now expects `discard-changes` on `session`. Tests in `changes-turn-discard.test.ts` pass, 12 cases.

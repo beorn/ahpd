@@ -2394,6 +2394,13 @@ export interface Connection {
   path?: string;
   /** The node whose own token admitted it, on the join path. */
   node?: string;
+  /**
+   * Whether this connection is carried over stdio by an outer host.
+   *
+   * True on the pipe a nested host serves. A node's socket is relayed too, and
+   * says so with `node`. Set from `Opened.relayed`.
+   */
+  relayed?: boolean;
   /** When the connection was accepted, as a wall-clock millisecond. */
   connectedAt: number;
   /** When the client last sent `ping`, as a wall-clock millisecond. */

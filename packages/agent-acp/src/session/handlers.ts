@@ -222,7 +222,15 @@ export function createHandlers(ctx: SessionContext): Handlers {
    */
   const sessionUpdate = (sessionId: string, update: SessionUpdate): void => {
     if (ctx.disposed) return;
-    if (ctx.acpSessionId !== undefined && sessionId !== ctx.acpSessionId) return;
+    if (ctx.acpSessionId !== undefined && sessionId !== ctx.acpSessionId) {
+      /*
+       * An update for another conversation is not this session's. Counted, so
+       * a client can see that some of what the server said was not drawn.
+       */
+      ctx.droppedUpdates += 1;
+      if (ctx.record !== undefined) emit('session', { type: 'session/metaChanged' });
+      return;
+    }
     /*
      * When this arrived, which is what a tool call's start and end are: ACP
      * carries no time of its own, so the times are the ones this plugin read
@@ -651,6 +659,19 @@ export function createHandlers(ctx: SessionContext): Handlers {
     const path = request.toolCall.locations?.[0]?.path;
     const url = str(raw.url);
     const line = str(raw.command);
+    /*
+     * Where the command runs, where the server says: codex-acp puts its
+     * directory in `rawInput.cwd`, and ACP has no field of its own. VS Code's
+     * key is a non-empty string, so an empty one names nothing. The machine's
+     * name is said where the session runs in one.
+     */
+    const directory = permissionKind === 'shell' && raw.cwd !== '' ? str(raw.cwd) : undefined;
+    const environment = permissionKind === 'shell' ? start.computerName : undefined;
+    const shellMeta: Bag = {
+      ...(directory === undefined ? {} : { 'vscode.terminalWorkingDirectory': directory }),
+      ...(environment === undefined ? {} : { 'vscode.terminalEnvironment': environment }),
+    };
+    const shellAsked = Object.keys(shellMeta).length > 0;
     const confirmation: PendingConfirmation = {
       permissionKind,
       ...((permissionKind === 'read' || permissionKind === 'write') && path !== undefined ? { permissionPath: path } : {}),
@@ -696,6 +717,12 @@ export function createHandlers(ctx: SessionContext): Handlers {
     if (call.toolInput === undefined && request.toolCall.rawInput !== undefined) {
       call.toolInput = JSON.stringify(request.toolCall.rawInput);
     }
+    /*
+     * The directory and the machine join the call's bag, over the kind the
+     * mapping stamped: an action's `_meta` replaces the call's, so the ready
+     * below repeats all of it.
+     */
+    if (shellAsked) call._meta = { ...bag(call._meta), ...shellMeta };
     call.status = 'pending-confirmation';
     call.invocationMessage = `Running ${glossOf(request.toolCall.title ?? String(call.toolName))}`;
     call.confirmationTitle = request.toolCall.title ?? call.displayName;
@@ -708,6 +735,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
         type: 'chat/toolCallStart', turnId, toolCallId,
         toolName: call.toolName, displayName: call.displayName,
         ...contributor,
+        ...(shellAsked && call._meta !== undefined ? { _meta: call._meta } : {}),
       });
     }
     /*
@@ -747,6 +775,8 @@ export function createHandlers(ctx: SessionContext): Handlers {
       ...(call.toolInput === undefined ? {} : { toolInput: call.toolInput }),
       confirmationTitle: call.confirmationTitle,
       ...(offered.length > 0 ? { options: offered } : {}),
+      // The whole bag, because an action's `_meta` replaces the call's.
+      ...(shellAsked && call._meta !== undefined ? { _meta: call._meta } : {}),
       ...confirmation,
     });
     const entry: Bag = { id: requestId, chat: start.chatUri, kind: 'toolConfirmation', turnId, toolCall: { ...call } };

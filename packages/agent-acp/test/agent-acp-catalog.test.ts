@@ -271,6 +271,7 @@ it('puts the host-tools answer beside the server\'s own opening _meta, never int
   const opened = await start(agent, 'meta-tools', { toolsServer: () => tools });
   expect(opened.session.sessionState()._meta).toEqual({
     fixture: { answered: 'session/new' },
+    'ahpd.hostTools': { available: true },
     'ahpd/hostTools': { available: true },
     'ahpd/unshownUpdateCount': 0,
   });

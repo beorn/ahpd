@@ -33,7 +33,7 @@ import { partsFromDocker } from './template.js';
 import type { SshBox, SshMachine, SshOptions, SshProgram } from './ssh.js';
 import { serverGate } from './servercheck.js';
 import { NODE_RUNTIME, nodeRuntime } from './node.js';
-import { claimAdopted, claimOwned, forgetOwned, keepMadeNeeds, keepProbe, keepSshBox, madeNeedsOf, ownedOf, probeOf, sshBoxesOf } from './owners.js';
+import { claimAdopted, claimOwned, environmentOf, forgetOwned, keepMadeNeeds, keepProbe, keepSshBox, machineOfEnvironment, madeNeedsOf, ownedOf, probeOf, sshBoxesOf } from './owners.js';
 import { computerTools } from './tools.js';
 import {
   hostSandboxPlace, hostSandboxRefusal, isSandboxSupported, MACHINE_SANDBOX_CHECK, MACHINE_SANDBOX_START, sandboxConfiguration,
@@ -1134,7 +1134,7 @@ export const apply: Plugin['apply'] = (host, options) => {
     if (profile?.secretUnreadable !== 'drop') {
       throw new Error(`${id} is not reached without what its vault-named needs give it: ${read.unread.map((one) => one.said).join('; ')}`);
     }
-    for (const one of read.unread) noted(`${id} is reached without ${one.variable}: ${one.said}`);
+    for (const one of read.unread) noted(`${id} is reached without ${one.variable} (${one.said})`);
     return scopedTo(read, provider);
   };
 
@@ -1272,6 +1272,33 @@ export const apply: Plugin['apply'] = (host, options) => {
       else await metered.unreachable(one.id);
     }
     return found;
+  };
+
+  /**
+   * An environment's own removal, once the launcher that knows how is made.
+   *
+   * A machine whose record names an environment is not removed by the runtime:
+   * its workspace is a volume of this host's, so the removal takes the
+   * containers, both volumes and the cached configuration, exactly as VS Code's
+   * `removeEnvironment` does. The launcher is made after this handler, so the
+   * call is held here and filled in where it exists.
+   */
+  let environmentRemoval: (environmentId: string, owner?: Owner) => Promise<boolean> = async () => {
+    throw new Error('This host has no dev container launcher, so the environment this machine is could not be removed');
+  };
+
+  /**
+   * The bookkeeping a machine that is gone leaves behind.
+   *
+   * `claimed` was read while the machine was still there, because a removal may
+   * take its owner with it. The record is forgotten because an entry for an id
+   * nothing holds is a claim on a machine that may be made again.
+   */
+  const forgetMachine = async (id: string, claimed: Claim): Promise<void> => {
+    vaulted.delete(id);
+    forgetOwned(host.configDir, id, noted);
+    void catalogue.refresh();
+    await close(id, claimed);
   };
 
   const made: Routed = {
@@ -1419,16 +1446,12 @@ export const apply: Plugin['apply'] = (host, options) => {
       noVaultInline(id, named);
       return computerRouter.exec(id, command, { ...named, ...(env ?? {}) });
     },
-    remove: async (id) => {
+    remove: async (id, owner) => {
       const claimed = await claimOf(id);
-      await computerRouter.remove(id);
-      vaulted.delete(id);
-      // The machine is gone, and so is the record kept beside the config: an
-      // entry for an id nothing holds is a claim on a machine that may be made
-      // again.
-      forgetOwned(host.configDir, id, noted);
-      void catalogue.refresh();
-      await close(id, claimed);
+      const environment = environmentOf(host.configDir, id, noted);
+      if (environment === undefined) await computerRouter.remove(id);
+      else await environmentRemoval(environment, owner);
+      await forgetMachine(id, claimed);
     },
   };
 
@@ -2584,6 +2607,7 @@ export const apply: Plugin['apply'] = (host, options) => {
     });
 
     relay = launcher;
+    environmentRemoval = (environmentId, owner) => launcher.removeEnvironment(environmentId, owner);
     /*
      * One container operation at a time for each folder: a connect, a stop and
      * a remove of one folder's computer are queued behind each other, as VS
@@ -2614,6 +2638,48 @@ export const apply: Plugin['apply'] = (host, options) => {
           }
           open(machine.id);
           return result;
+        });
+      },
+      /*
+       * An environment's container, recorded as a computer of this host.
+       *
+       * Its container carries none of this host's own labels, because the CLI
+       * finds it by VS Code's id labels alone and one of ours would make `up`
+       * miss the container a window made. The record beside the configuration
+       * is what makes it a computer: the id Docker gave it, the environment id
+       * that made it, and the owner its volume names - absent on a volume with
+       * no owner label, which leaves the machine the host's.
+       *
+       * Queued by environment id, as a folder's calls are queued by folder, so
+       * a connect and a removal of one environment do not run over each other.
+       */
+      connectEnvironment: async (asked, sink) => {
+        return await folders.queue(asked.environmentId, async () => {
+          const result = await launcher.connectEnvironment(asked, sink);
+          claimAdopted(host.configDir, result.containerId, {
+            ...(result.environmentOwner === undefined ? {} : { owner: result.environmentOwner }),
+            environment: asked.environmentId,
+          }, noted);
+          open(result.containerId);
+          return result;
+        });
+      },
+      /*
+       * VS Code's `removeEnvironment`, through this plugin's own bookkeeping.
+       *
+       * The launcher checks the owner and takes the containers and volumes
+       * away; only once it has acted is the machine closed and forgotten, so a
+       * removal another principal is refused leaves the record and the owner's
+       * stretch as they were. Queued by environment id, so a connect cannot
+       * claim the record while it is being taken.
+       */
+      removeEnvironment: async (environmentId, owner) => {
+        return await folders.queue(environmentId, async () => {
+          const machine = machineOfEnvironment(host.configDir, environmentId, noted);
+          const claimed = machine === undefined ? undefined : await claimOf(machine);
+          const acted = await launcher.removeEnvironment(environmentId, owner);
+          if (acted && machine !== undefined && claimed !== undefined) await forgetMachine(machine, claimed);
+          return acted;
         });
       },
       /*

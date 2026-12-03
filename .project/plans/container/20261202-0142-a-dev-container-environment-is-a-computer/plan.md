@@ -1,7 +1,7 @@
 ---
 title: A Dev Container environment is a computer
 domain: container
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -84,10 +84,10 @@ removeEnvironment | computer:// delete -> [new] made.remove of the environment -
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - An environment is recorded as a computer](task-01-an-environment-is-recorded-as-a-computer.md) | todo | container/20261201-2129 |
-| [02 - A removed environment closes its record](task-02-a-removed-environment-closes-its-record.md) | todo | 01 |
-| [03 - A delete removes the environment](task-03-a-delete-removes-the-environment.md) | todo | 02 |
-| [04 - The docs name environments](task-04-the-docs-name-environments.md) | todo | 03 |
+| [01 - An environment is recorded as a computer](task-01-an-environment-is-recorded-as-a-computer.md) | done | container/20261201-2129 |
+| [02 - A removed environment closes its record](task-02-a-removed-environment-closes-its-record.md) | done | 01 |
+| [03 - A delete removes the environment](task-03-a-delete-removes-the-environment.md) | done | 02 |
+| [04 - The docs name environments](task-04-the-docs-name-environments.md) | done | 03 |
 
 ## Risks and tradeoffs
 
@@ -96,8 +96,8 @@ removeEnvironment | computer:// delete -> [new] made.remove of the environment -
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** wait for [container/20261201-2129](../20261201-2129-a-fake-cli-waits-out-a-pending-lock/plan.md), whose fakes the tests use; then [task-01-an-environment-is-recorded-as-a-computer.md](task-01-an-environment-is-recorded-as-a-computer.md).
+- **Done so far:** [task-01](task-01-an-environment-is-recorded-as-a-computer.md) - a connected environment's container is recorded as an adopted entry under the id Docker gave it, with its environment id and the owner its volume names, and its stretch opens at the connect. [task-02](task-02-a-removed-environment-closes-its-record.md) - `removeEnvironment` closes the stretch and forgets the record once the launcher acts, and keeps both when it refuses. [task-03](task-03-a-delete-removes-the-environment.md) - a `computer://` delete of an environment's machine takes the environment's own removal with the deleting principal as the owner, and forgets the record. [task-04](task-04-the-docs-name-environments.md) - `CONTAINERS.md`, `COMPUTERS.md` and the domain reference say that a connected environment is a computer, who it is charged to, and what a delete removes.
+- **Next action:** none; all four tasks are done. The final verification checklist is the reviewer's, and the plan stays `active` until they close it.
 - **Open questions:** none.
 - **Watch out for:** the owner setting for an environment with no label is [container/20261202-0142-an-environment-without-an-owner](../20261202-0142-an-environment-without-an-owner/plan.md). This plan does not wait for it, and builds the host default. [dev-containers-answer-the-rest-of-vscode](../20261202-0142-dev-containers-answer-the-rest-of-vscode/plan.md) edits `registerContainers` too.
 

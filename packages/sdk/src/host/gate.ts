@@ -96,6 +96,8 @@ export const NEEDS: Record<string, Grant> = {
   'vscode/deleteAgentHostDetachedWorktree': 'session:worktree',
   'vscode/reconcileAgentHostDetachedWorktrees': 'session:worktree',
   'vscode/removeSessionArtifact': 'session:artifacts',
+  // Removing a multi-root workspace undoes the folder action that recorded it.
+  'vscode/detachSessionsFromWorkspace': 'session:folders',
   /*
    * Stopping a background task is ending work a chat is running, which is the
    * grant `chat/turnCancelled` takes: a role that may not cancel a turn may not

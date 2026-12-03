@@ -313,10 +313,26 @@ export function createAsking(ctx: SessionContext): Asking {  /**
       ctx.pastLines.set(id, getClaudePastTenseMessage(toolName, displayName, input, true));
       const confirmationTitle = display?.confirmationTitle ?? getClaudeConfirmationTitle(toolName);
 
+      /*
+       * Where the command runs, on the question about it.
+       *
+       * The host shell's directory is read now, so a `cd` the shell has made
+       * since the last command is what the card names. The machine's name is
+       * said where the session runs in one, so a person reads that the command
+       * is not on this host. Claude's own `Bash` carries neither: the CLI names
+       * no directory and runs it in its own shell.
+       */
+      const directory = toolName === HOST_SHELL_TOOL ? ctx.options.shellDirectory?.() : undefined;
+      const environment = toolName === HOST_SHELL_TOOL ? ctx.options.computerName : undefined;
+      const meta = {
+        ...(toolMetaOf(toolName) ?? {}),
+        ...(directory === undefined ? {} : { 'vscode.terminalWorkingDirectory': directory }),
+        ...(environment === undefined ? {} : { 'vscode.terminalEnvironment': environment }),
+      };
+      const questionMeta: Bag | undefined = Object.keys(meta).length === 0 ? undefined : meta;
       // The call the assistant message opened, if it arrived first. Which of
       // the two comes first is the CLI's business; either order is one call.
       const held = scope.parts.get(id);
-      const meta = toolMetaOf(toolName);
       // Whose tool it is, said where the call starts as the stream says it.
       const contributor = ctx.contributorOf(toolName, asked.server);
       const call = held ? bag(held.toolCall) : {
@@ -325,8 +341,14 @@ export function createAsking(ctx: SessionContext): Asking {  /**
         displayName,
         ...(contributor ? { contributor } : {}),
         ...(toolInput !== undefined ? { toolInput } : {}),
-        ...(meta ? { _meta: meta } : {}),
+        ...(questionMeta ? { _meta: questionMeta } : {}),
       } as Bag;
+      /*
+       * A call already announced keeps what it had and gains the directory and
+       * the machine. An action's `_meta` replaces the call's whole bag, so the
+       * ready below repeats all of it.
+       */
+      if (held && questionMeta !== undefined) call._meta = { ...bag(call._meta), ...questionMeta };
       // A call still streaming has only its half-written json, and the
       // assistant message that would complete it skips a call no longer
       // streaming: the whole input is given here, as the action gives it.
@@ -351,7 +373,7 @@ export function createAsking(ctx: SessionContext): Asking {  /**
         ctx.emitOn(scope, {
           type: 'chat/toolCallStart', turnId: turn.id, toolCallId: id, toolName: shownName, displayName,
           ...(contributor ? { contributor } : {}),
-          ...(meta ? { _meta: meta } : {}),
+          ...(questionMeta ? { _meta: questionMeta } : {}),
         });
       }
       /*
@@ -369,6 +391,8 @@ export function createAsking(ctx: SessionContext): Asking {  /**
         confirmationTitle,
         ...(toolInput !== undefined ? { toolInput } : {}),
         ...(edits !== undefined ? { edits } : {}),
+        // The whole bag, because an action's `_meta` replaces the call's.
+        ...(toolName === HOST_SHELL_TOOL && call._meta !== undefined ? { _meta: call._meta } : {}),
         ...confirmation,
       });
 

@@ -1,6 +1,6 @@
 ---
 title: A removed environment closes its record
-status: todo
+status: done
 depends: [task-01-an-environment-is-recorded-as-a-computer.md]
 layer: "computer"
 refs:
@@ -34,4 +34,9 @@ refs:
 - `pnpm --filter @ahpd/computer test`, green.
 
 ## Resume
+
+- **Done so far:** `owners.ts` finds the machine an environment id names with `machineOfEnvironment`. `made.remove`'s closing and forgetting are the shared `forgetMachine`, which the `removeEnvironment` wrapper calls after the launcher acts. The wrapper is queued by environment id and claims the machine before the launcher runs, so a refusal keeps both the record and the owner's stretch.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** a refused removal throws from the launcher before `forgetMachine`, which is what leaves the record in place. The wrapper forgets only when the launcher answers `true`.
 

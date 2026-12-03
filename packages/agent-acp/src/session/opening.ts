@@ -37,6 +37,15 @@ export interface Opening {
   toolsEndpoint(): ToolsEndpoint | undefined;
 }
 
+/** The reason the deployment's `hostTools: false` leaves the host's tools out. */
+const HOST_TOOLS_OFF = 'Host tools are turned off for this agent.';
+
+/** The reason an ACP server that takes no MCP server over HTTP leaves them out. */
+const HOST_TOOLS_NO_HTTP = 'This ACP server takes no MCP server over HTTP.';
+
+/** The reason a host that opened no tools endpoint leaves them out. */
+const HOST_TOOLS_NO_ENDPOINT = 'The host opened no tools endpoint for this session.';
+
 /**
  * The options a spawned server is built from, which an edit is compared on.
  *
@@ -491,19 +500,20 @@ const serversFor = async (
   }
   if (!hostTools) {
     if (declared > 0) sayLeftOut('this agent runs with hostTools off');
-    toolsAnswer({ available: false, reason: 'Host tools are turned off for this agent.' });
+    toolsAnswer({ available: false, reason: HOST_TOOLS_OFF });
     return taken;
   }
   // The host's own tools are one HTTP server among the rest, so a server that
   // takes none over HTTP is not told about this one either.
   if (mcp?.http !== true) {
     say(`${HOST_TOOLS}: this ACP server takes no MCP server over HTTP, so it was left out`);
-    toolsAnswer({ available: false, reason: 'This ACP server takes no MCP server over HTTP.' });
+    toolsAnswer({ available: false, reason: HOST_TOOLS_NO_HTTP });
     return taken;
   }
   const endpoint = own();
   if (endpoint === undefined) {
-    toolsAnswer({ available: false, reason: 'The host opened no tools endpoint for this session.' });
+    if (declared > 0) sayLeftOut('the host opened no tools endpoint for this session');
+    toolsAnswer({ available: false, reason: HOST_TOOLS_NO_ENDPOINT });
     return taken;
   }
   /*
@@ -591,6 +601,11 @@ const ADMIT_MARGIN_MS = 2000;
 
 export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions): Opening {
   const { options, provider, start, cwd, replay } = ctx;
+  /** Say the session's `_meta` moved, to a client that already reads it. */
+  const saidMeta = (): void => {
+    if (ctx.record !== undefined) ctx.emit('session', { type: 'session/metaChanged' });
+  };
+
 
   /**
    * The host's own tools, as the one HTTP server this session hands its agent.
@@ -863,7 +878,16 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(moved?.cwd !== undefined ? { cwd: moved.cwd } : moved === undefined ? { cwd } : {}),
         handlers: {
           update: (sessionId, update) => {
-            if (made === undefined || ctx.live === made) ctx.sessionUpdate(sessionId, update);
+            if (made !== undefined && ctx.live !== made) {
+              // A disposed session has no client to tell, so its last updates
+              // are neither drawn nor counted.
+              if (!ctx.disposed) {
+                ctx.droppedUpdates += 1;
+                saidMeta();
+              }
+              return;
+            }
+            ctx.sessionUpdate(sessionId, update);
           },
           permission: ctx.requestPermission,
           // A question needs nothing but a chat to put it on, so both of these
@@ -928,6 +952,14 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       const assertCurrent = (): void => {
         if (ctx.opening !== pending || ctx.live !== connection || ctx.disposed) throw new Error(`${provider}: opening was superseded`);
       };
+      /*
+       * A new server process starts the count again: what was dropped belonged
+       * to the server this session no longer has.
+       */
+      if (ctx.droppedUpdates > 0) {
+        ctx.droppedUpdates = 0;
+        saidMeta();
+      }
       // A server that dies between turns is let go, so the next turn spawns
       // another rather than prompting a process that is no longer there.
       // The child as stamped once it has a live identity; until then, an end records no child.
@@ -997,7 +1029,13 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         (line: string, level?: LogLevel) => options.log?.(line, level),
         (name, why) => left.set(name, why),
         (name, server) => proxyOf(ctx, name, server),
-        (answer) => { ctx.hostTools = answer; },
+        (answer) => {
+          const before = ctx.hostTools;
+          if (before !== undefined && before.available === answer.available
+            && (before.available || (!answer.available && before.reason === answer.reason))) return;
+          ctx.hostTools = answer;
+          saidMeta();
+        },
         (name) => {
           const held = ctx.proxies.get(name);
           if (held === undefined) return;
@@ -1054,6 +1092,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        * Only the first open forks. A reopen after a death continues the copy
        * the fork made, and never forks again.
        */
+      let openingMeta: Record<string, unknown> | undefined;
       if (start.forkAt !== undefined && !died) {
         if (start.resume === undefined) {
           throw new Error(`${provider}: a fork names the conversation it copies, and this one named no session`);
@@ -1073,7 +1112,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = copied.sessionId;
-        ctx.openedMeta = openedMetaOf(copied);
+        openingMeta = openedMetaOf(copied);
         ctx.learnModes(copied.modes);
         ctx.learnConfigOptions(copied.configOptions);
         ctx.learnModels(copied);
@@ -1115,7 +1154,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = sessionId;
-        ctx.openedMeta = openedMetaOf(taken);
+        openingMeta = openedMetaOf(taken);
         ctx.learnModes(taken.modes);
         ctx.learnConfigOptions(taken.configOptions);
         ctx.learnModels(taken);
@@ -1129,7 +1168,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = created.sessionId;
-        ctx.openedMeta = openedMetaOf(created);
+        openingMeta = openedMetaOf(created);
         ctx.learnModes(created.modes);
         ctx.learnConfigOptions(created.configOptions);
         ctx.learnModels(created);
@@ -1162,6 +1201,10 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       await ctx.keeping;
       assertCurrent();
+      if (JSON.stringify(ctx.openedMeta) !== JSON.stringify(openingMeta)) {
+        ctx.openedMeta = openingMeta;
+        saidMeta();
+      }
       ctx.record = watchSession({
         provider,
         id: ctx.acpSessionId,

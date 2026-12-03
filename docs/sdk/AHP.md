@@ -856,6 +856,16 @@ answered, every one discarded on arrival, and nothing anywhere reporting an
 error. The client's own reader notes that `argumentHint` may be promoted to a
 first-class attachment field later; until then the bag is the contract.
 
+A skill whose file the host knows is the exception. It is answered in [VS
+Code's resource shape](https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostSkillCompletionProvider.ts#L71-L87):
+`{ type: 'resource', uri, label: '/name', displayKind: 'skill' }`, its
+`SKILL.md` as the `uri`, `description` and `argumentHint` in `_meta` when it
+has them, and an insert text that always ends in a space. The window draws it
+as a link that opens the file. A skill with no file, such as one the CLI ships,
+keeps the command shape, and the old `_meta.uri` is never sent. A
+`displayKind: 'skill'` attachment on a sent message names a skill, not a file
+to hand the agent, so the host does not read it as one.
+
 ### Customizations are containers
 
 A top-level `Customization` is a **container** - a plugin or a directory -
@@ -1163,6 +1173,18 @@ window that follows it or when that window goes; `initialize` says so under
 reads an archive back a megabyte at a time, and only an archive this host
 made. `vscode/removeSessionArtifact` takes a session's URI, a chat's refused,
 and restores the session first, refusing one it cannot restore with -32001.
+`vscode/detachSessionsFromWorkspace` takes `{ workspaceFiles }`, the files of
+the workspaces a window removed, and removes the multi-root record from every
+loaded and stored session that names one of them, leaving the session's folders
+where they are. A loaded session is told with `session/metaChanged`; a stored
+one changes in the store alone. The answer is `{ sessions }`, the sessions
+detached. A connection a hub or an outer host carries is refused with -32600,
+as [VS Code's host refuses
+one](https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4412-L4417),
+because the call changes every session of the host and not only those the
+relayed client can see. A session that fails keeps its record, the others are
+detached, and the request then fails naming it. The request needs
+`session:folders`.
 `vscode/stopBackgroundWork` takes `{ chat, id }` and calls the stop the
 backend that reported the task gave - the row says it may be stopped under
 `_meta['vscode.stopBackgroundWork']`, and the answer is `{ stopped }`.
@@ -1222,6 +1244,7 @@ is described. A request in neither the package nor this table is refused
 | `vscode/deleteAgentHostDetachedWorktree` | The same flow, which takes a tree away once nothing uses it, its branch kept. [Worktrees the window manages](#worktrees-the-window-manages) |
 | `vscode/reconcileAgentHostDetachedWorktrees` | The same flow, which lets go of the trees the window has forgotten. [Worktrees the window manages](#worktrees-the-window-manages) |
 | `vscode/removeSessionArtifact` | The window takes an artifact pill off with its own request. [Sessions and the catalogue](#sessions-and-the-catalogue) |
+| `vscode/detachSessionsFromWorkspace` | The window removes a multi-root workspace, and the sessions that named it stop naming it. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |
 | `vscode/stopBackgroundWork` | The Stop button on a background task's row, which the host answers by calling the backend that reported it. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |
 | `x-ahpd/backgroundToolCall` | This host's own "Run in background" on a running call that carries `_meta['ahpd.backgroundToolCall']`. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |
 | `vscode/getAgentHostSessionStateFile` | The backend's own record of a session, read by the window's debug view. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |

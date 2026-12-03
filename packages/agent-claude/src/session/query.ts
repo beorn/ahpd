@@ -1419,7 +1419,21 @@ export function createQuery(ctx: SessionContext): Query {
         // The status of a request the CLI retries, which says whether the API
         // answered it at all.
         if (type === 'system' && str(message.subtype) === 'api_retry') ctx.retried(message);
-        if (type === 'stream_event') { ctx.streamed(bag(message.event), str(message.parent_tool_use_id) ?? ''); continue; }
+        if (type === 'stream_event') {
+          /*
+           * The frame's own fields, which the API event inside it lacks: the
+           * ids a model call's record is read by, and how long its first token
+           * took.
+           */
+          const sessionId = str(message.session_id);
+          const uuid = str(message.uuid);
+          ctx.streamed(bag(message.event), str(message.parent_tool_use_id) ?? '', {
+            ...(sessionId === undefined ? {} : { sessionId }),
+            ...(uuid === undefined ? {} : { uuid }),
+            ...(typeof message.ttft_ms === 'number' ? { ttftMs: message.ttft_ms } : {}),
+          });
+          continue;
+        }
         if (type === 'assistant') {
           // A failure of the turn's login that the turn does not show.
           if (ctx.refused(message)) continue;
@@ -1572,7 +1586,9 @@ export function createQuery(ctx: SessionContext): Query {
               // same place cache writes go, rather than beside them as fields
               // of their own.
               const total: Bag = used ?? {};
-              const meta: Bag = { ...bag(ctx.withLogin(total)._meta) };
+              // The login and the last model call ride the tokens' `_meta`, as
+              // the streaming usage's do.
+              const meta: Bag = { ...bag(ctx.withModelCall(ctx.withLogin(total))._meta) };
               if (cost !== undefined) meta['ahpd.cost'] = cost;
               if (figure !== undefined) {
                 meta.contextAttribution = figure.attribution;

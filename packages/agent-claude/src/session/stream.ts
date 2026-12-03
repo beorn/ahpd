@@ -19,6 +19,19 @@ import { ranOn } from '../models.js';
 const INPUT_SIDE = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'];
 const OUTPUT_SIDE = ['output_tokens'];
 
+/**
+ * The SDK frame a stream event arrived in.
+ *
+ * These fields are on the frame, not on the API event inside it, so the caller
+ * hands them over separately: the ids VS Code reads a model call by, and the
+ * time the call's first token took.
+ */
+export interface StreamFrame {
+  sessionId?: string;
+  uuid?: string;
+  ttftMs?: number;
+}
+
 function resultText(content: unknown): string | undefined {
   if (typeof content === 'string') return content;
   const parts = list(content).map((block) => str(bag(block).text)).filter((t): t is string => t !== undefined);
@@ -28,7 +41,12 @@ function resultText(content: unknown): string | undefined {
 /** What this area offers the rest of the session. */
 export interface Stream {
   /** One SDK `stream_event`, turned into the chat actions it means. */
-  streamed: (event: Bag, parent?: string) => void;
+  streamed: (event: Bag, parent?: string, frame?: StreamFrame) => void;
+  /**
+   * The last model call's record, which the usage beside the turn's total
+   * carries as `_meta['vscode.modelCall']`.
+   */
+  modelCall: Bag | undefined;
   /** The canonical assistant message, after its deltas have been drawn. */
   assistant: (message: Bag, parent?: string) => void;
   /** One `result`: what the call cost and how the run ended. */
@@ -124,6 +142,45 @@ export function createStream(ctx: SessionContext): Stream {
   /** The line each call's row draws once it has ended, by its call id, made from its input. */
   const pastLines = new Map<string, StringOrMarkdown>();
 
+  /**
+   * Each model call being streamed, by the conversation it belongs to.
+   *
+   * Kept from `message_start`, where its identity arrives, until its
+   * `message_delta`, where it is over and its duration is known. Keyed the way
+   * `rounds` is, so a subagent's call and the lead's do not overwrite each
+   * other's start.
+   */
+  interface PendingCall {
+    startedAt: number;
+    sdkSessionId: string;
+    eventId: string;
+    providerCallId?: string;
+    model?: string;
+    timeToFirstTokenMs?: number;
+  }
+  const calls = new Map<string, PendingCall>();
+
+  /** An id VS Code reads a model call by: non-empty and at most 256 characters. */
+  const readableId = (value: unknown): string | undefined => {
+    const said = str(value);
+    return said === undefined || said === '' ? undefined : said.slice(0, 256);
+  };
+
+  /** One call's record, as VS Code reads a model call's diagnostics. */
+  const recordOf = (call: PendingCall, usage: unknown): Bag => {
+    const output = bag(usage).output_tokens;
+    return {
+      schemaVersion: 1,
+      sdkSessionId: call.sdkSessionId,
+      eventId: call.eventId,
+      ...(call.providerCallId === undefined ? {} : { providerCallId: call.providerCallId }),
+      ...(call.model === undefined ? {} : { model: call.model }),
+      durationMs: Math.max(0, Date.now() - call.startedAt),
+      ...(call.timeToFirstTokenMs === undefined ? {} : { timeToFirstTokenMs: call.timeToFirstTokenMs }),
+      ...(typeof output === 'number' ? { outputTokens: output } : {}),
+    };
+  };
+
   /** One line for a tool that is running. The name alone says too little. */
   /**
    * The file a tool is about to change, if it is one of the tools that do.
@@ -140,7 +197,7 @@ export function createStream(ctx: SessionContext): Stream {
     return path === '' ? undefined : path;
   };
 
-  const streamed = (event: Bag, parent = ''): void => {
+  const streamed = (event: Bag, parent = '', frame?: StreamFrame): void => {
     const type = str(event.type);
     /*
      * The conversation this frame belongs to. Opened here rather than at the
@@ -151,18 +208,49 @@ export function createStream(ctx: SessionContext): Stream {
     // The worker has not been named yet: held whole, and delivered once the
     // chat is open and the turn its frames belong to exists.
     if (scope.waiting !== undefined) {
-      if (scope.failed !== true) scope.waiting.push(() => { streamed(event, parent); });
+      if (scope.failed !== true) scope.waiting.push(() => { streamed(event, parent, frame); });
       return;
     }
 
     if (type === 'message_start') {
-      scope.streaming = str(bag(event.message).id) ?? 'm';
+      const message = bag(event.message);
+      scope.streaming = str(message.id) ?? 'm';
       // A new round: whatever the last one said, this one has said nothing.
       ctx.rounds.set(parent, { answered: false });
+      /*
+       * The call's identity, for the record the usage carries. VS Code reads a
+       * call only with both ids, so a frame that names neither keeps none.
+       */
+      const sdkSessionId = readableId(frame?.sessionId);
+      const eventId = readableId(frame?.uuid);
+      if (sdkSessionId === undefined || eventId === undefined) {
+        calls.delete(parent);
+        ctx.modelCall = undefined;
+      } else {
+        const providerCallId = readableId(message.id);
+        const model = str(message.model);
+        calls.set(parent, {
+          startedAt: Date.now(),
+          sdkSessionId,
+          eventId,
+          ...(providerCallId === undefined ? {} : { providerCallId }),
+          ...(model === undefined || model === '' ? {} : { model }),
+          ...(frame?.ttftMs === undefined ? {} : { timeToFirstTokenMs: frame.ttftMs }),
+        });
+      }
       if (ctx.openTurn(scope) === undefined) return;
       // This call's input side, the half only this event reports.
-      ctx.count(bag(event.message).usage, INPUT_SIDE);
+      ctx.count(message.usage, INPUT_SIDE);
       return;
+    }
+
+    /*
+     * How long the call's first token took, from the first frame that says.
+     * The SDK puts it on the frame rather than on the API event inside it.
+     */
+    const pending = calls.get(parent);
+    if (pending !== undefined && pending.timeToFirstTokenMs === undefined && frame?.ttftMs !== undefined) {
+      pending.timeToFirstTokenMs = frame.ttftMs;
     }
 
     /*
@@ -182,6 +270,14 @@ export function createStream(ctx: SessionContext): Stream {
       // counted into the turn: a subagent's rounds end their own way, and the
       // lead's last delta arrives long before its `result`.
       ctx.count(event.usage, OUTPUT_SIDE);
+      /*
+       * The call is over: its record is final, and the usage that follows
+       * carries it beside the turn's total. A call the stream could not name
+       * replaces the one before rather than letting a stale speed stand.
+       */
+      const ended = calls.get(parent);
+      calls.delete(parent);
+      ctx.modelCall = ended === undefined ? undefined : recordOf(ended, event.usage);
       ctx.sayUsage();
       return;
     }
@@ -793,5 +889,5 @@ export function createStream(ctx: SessionContext): Stream {
     for (const id of [...editing.keys()]) edited(id);
   };
 
-  return { streamed, assistant, results, rounds, pastLines, contributorOf, displayNameOf, editsStopped };
+  return { streamed, assistant, results, rounds, pastLines, modelCall: undefined, contributorOf, displayNameOf, editsStopped };
 }

@@ -602,6 +602,26 @@ export interface Start {
    */
   terminals?: StartTerminals;
   /**
+   * The directory the session's shell is in now, as its shell integration last
+   * reported it, in the path syntax of the machine the shell runs in.
+   *
+   * A function because a shell moves while a session runs: a question about a
+   * command reads the directory at the moment it asks, so the command is shown
+   * in the folder it would actually run in. Absent where the host holds no
+   * shells, and for a shell in a machine, which has no integration and whose
+   * host path names nothing there.
+   */
+  shellDirectory?(): string | undefined;
+  /**
+   * The name of the machine this session runs in, when it is not the host's
+   * own: the `<id>` of the session's `computer://<id>`.
+   *
+   * A backend says it on a command's question as
+   * `vscode.terminalEnvironment`, so a person reads where the command runs.
+   * Absent for a session on the host, which is what that key's absence says.
+   */
+  computerName?: string;
+  /**
    * The host's output terminals, for a backend that has text to show.
    *
    * A terminal a backend writes into rather than a process it starts: the

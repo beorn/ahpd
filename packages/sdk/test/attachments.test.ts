@@ -244,6 +244,23 @@ it('names an annotations attachment and a chat by their label', async () => {
   expect(text(parts)).toBe('see\n\nThe user provided the following references:\n- my marks\n- the other conversation');
 });
 
+/*
+ * A skill completion is a resource attachment whose `displayKind` says it is a
+ * skill. The message already ran the skill by `/name`, so the file it links is
+ * neither sent to the model nor named as a reference it should open.
+ */
+it('skips a skill resource, which links the skill\'s file rather than attaching it', async () => {
+  const dir = temp();
+  const path = given(dir, 'SKILL.md', '---\nname: writing\n---\n', 'text/markdown');
+  const skill = {
+    type: 'resource',
+    label: '/writing',
+    uri: uriOf(path),
+    displayKind: 'skill',
+  } as MessageAttachment;
+  expect(await partsOf('use /writing', [skill], { images: true })).toEqual([{ type: 'text', text: 'use /writing' }]);
+});
+
 it('holds an attachment that was never written to the same limits', async () => {
   const parts = await partsOf('look', [
     {

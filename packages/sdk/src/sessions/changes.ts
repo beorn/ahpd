@@ -245,6 +245,14 @@ const git = (dir: string, args: string[]): Promise<string | undefined> =>
   });
 
 /**
+ * Whether git tracks a file, which an undo of an edit that started from an
+ * empty file reads to tell an existing empty file, written back empty, from one
+ * the edit made, which is removed.
+ */
+const tracked = async (dir: string, at: string): Promise<boolean> =>
+  (await git(dir, ['ls-files', '--error-unmatch', '--', at])) !== undefined;
+
+/**
  * The remote a branch with no upstream is pushed to, as VS Code chooses it:
  * the branch's configured push remote (`branch.<name>.pushRemote`,
  * `remote.pushDefault`, then `branch.<name>.remote`), else the remote the
@@ -478,6 +486,14 @@ interface Captured {
    * said, what it said is what a row carries.
    */
   counts?: { added: number; removed: number };
+  /**
+   * The path a renamed file came from, as git counted it.
+   *
+   * A turn's capture is content, so it cannot say that a file moved; only the
+   * diff between two commits can. A rename is not an edit a discard can undo,
+   * so the session's undo reads this and refuses the file.
+   */
+  movedFrom?: string;
 }
 
 /** The agent's edits to one file that the person has not kept yet. */
@@ -720,6 +736,24 @@ const DISCARD_CHANGES: ChangesetOperation = {
   writes: true,
 };
 
+/**
+ * The same id on a turn's or the session's changeset, and only on a file.
+ *
+ * The tracked edits of that turn, or of every turn that changed the file, are
+ * reversed on the file as it is now, so the person's own changes stay. A
+ * range target is not offered: VS Code offers the resource-scoped operation
+ * on these changesets.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/workbench/contrib/sessions/providers/agentHost/AGENT_HOST_SESSIONS_PROVIDER.md#L146-L148
+ */
+const DISCARD_CHANGES_TRACKED: ChangesetOperation = {
+  id: 'discard-changes',
+  label: 'Discard Changes',
+  description: 'Undo the agent\'s edits to this file, leaving your own changes',
+  scopes: ['resource'],
+  icon: 'discard',
+  writes: true,
+};
+
 /*
  * The reference host's pull request pair, under its ids and its labels.
  *
@@ -864,6 +898,62 @@ export function gitChanges(): ChangesetSource {
    */
   const working = new Map<string, Map<string, Working>>();
   const fileKey = (path: string): string => folded(resolve(path));
+
+  /**
+   * The chat whose tool made each turn's edits, per session.
+   *
+   * The session's own id is its default chat: a turn captured without a chat
+   * is the default chat's. Held because This Turn is offered on the chat's
+   * latest turn, and a changeset's scope names the turn and not the chat it
+   * belongs to.
+   */
+  const turnChat = new Map<string, Map<string, string>>();
+
+  /** The chat a turn's edits belong to: the session's own id for its default chat. */
+  const chatOfTurn = (session: string, turn: string): string => turnChat.get(session)?.get(turn) ?? session;
+
+  /**
+   * The newest turn one chat made edits in.
+   *
+   * The session's map holds the turns of every chat, so the default chat's are
+   * the ones no other chat owns. A peer chat's turns are the ones recorded
+   * under its own id, in the order they were first seen.
+   */
+  const latestTurnOf = (session: string, chat: string): string | undefined => {
+    if (chat !== session) return [...(seen.get(chat)?.keys() ?? [])].at(-1);
+    let latest: string | undefined;
+    for (const turn of seen.get(session)?.keys() ?? []) if (chatOfTurn(session, turn) === session) latest = turn;
+    return latest;
+  };
+
+  /**
+   * Whether a turn scope is the one This Turn offers Discard Changes on.
+   *
+   * Only the chat's latest turn is offered: an older turn's edit is already
+   * under the turns that came after it, and undoing one of those while leaving
+   * the newer ones would have to be ordered against work that is not held.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/workbench/contrib/sessions/providers/agentHost/AGENT_HOST_SESSIONS_PROVIDER.md#L146-L148
+   */
+  const latestTurn = (session: string, scope: string): boolean => {
+    if (!scope.startsWith('turn/')) return false;
+    const turn = scope.slice('turn/'.length);
+    return latestTurnOf(session, chatOfTurn(session, turn)) === turn;
+  };
+
+  /**
+   * The files whose tracked turns a discard undid, per session.
+   *
+   * Session Changes is the difference between the session's checkpoints, which
+   * a discard does not move: the file it undid would be listed again from the
+   * checkpoint the turns left. The mark says the tracker, not the checkpoint,
+   * is what the file has now, until a later edit to it clears the mark.
+   */
+  const discardedPaths = new Map<string, Set<string>>();
+  const discardMark = (session: string, path: string): void => {
+    const set = discardedPaths.get(session) ?? new Set<string>();
+    discardedPaths.set(session, set);
+    set.add(fileKey(path));
+  };
 
   /** The host's store for a keep, where the folder is not a repository. */
   let hostKeeps: ChangesetKeeps | undefined;
@@ -1045,6 +1135,14 @@ export function gitChanges(): ChangesetSource {
   const across = (session: string): Map<string, Captured> =>
     fold([...(seen.get(session) ?? new Map()).values()]);
 
+  /** The key one file is held under in a turn's captured map, which is its path as the tool named it. */
+  const capturedKey = (files: Map<string, Captured>, at: string): string | undefined => {
+    if (files.has(at)) return at;
+    const wanted = folded(at);
+    for (const key of files.keys()) if (folded(key) === wanted) return key;
+    return undefined;
+  };
+
   /**
    * The chat a chat-scoped Session Changes scope names, when it is one.
    *
@@ -1154,6 +1252,7 @@ export function gitChanges(): ChangesetSource {
         ...(before !== undefined ? { before } : {}),
         ...(after !== undefined ? { after } : {}),
         counts: { added: count.added, removed: count.removed },
+        ...(count.movedFrom !== undefined ? { movedFrom: count.movedFrom } : {}),
       });
     }
     return files;
@@ -1204,9 +1303,32 @@ export function gitChanges(): ChangesetSource {
     return files;
   };
 
-  /** A session's changes: its checkpoints where they answer, the tracker where they do not. */
-  const sessionFiles = async (dir: string, session: string, read?: CheckpointEnds): Promise<Map<string, Captured>> =>
-    await inCheckpoints(dir, session, read) ?? across(session);
+  /**
+   * A session's changes: its checkpoints where they answer, the tracker where
+   * they do not.
+   *
+   * A path a discard undid is the tracker's to answer, because the checkpoint
+   * still holds the turn the discard took back. What the tracker has left of
+   * the path is the session's change to it, and nothing there means the
+   * session left the file as it found it.
+   */
+  const sessionFiles = async (dir: string, session: string, read?: CheckpointEnds): Promise<Map<string, Captured>> => {
+    const inCheckpoints_ = await inCheckpoints(dir, session, read);
+    if (inCheckpoints_ === undefined) return across(session);
+    const marked = discardedPaths.get(session);
+    if (marked === undefined || marked.size === 0) return inCheckpoints_;
+    const left = new Map([...across(session)].map(([path, sides]) => [fileKey(path), sides] as const));
+    // A copy, because the checkpoint answer is cached and read again.
+    const files = new Map(inCheckpoints_);
+    for (const path of inCheckpoints_.keys()) {
+      const key = fileKey(path);
+      if (!marked.has(key)) continue;
+      const rest = left.get(key);
+      if (rest === undefined) files.delete(path);
+      else files.set(path, rest);
+    }
+    return files;
+  };
 
   /** Those files as a row's counts. */
   const summaryOf = (files: Map<string, Captured>): ChangesSummary => {
@@ -1980,6 +2102,34 @@ export function gitChanges(): ChangesetSource {
   };
 
   /**
+   * The hunks of one captured edit reversed on the file as it is now.
+   *
+   * One reversal for every changeset that undoes the agent's edits: the
+   * Working Set since the last keep, a turn's tracked edits, and the session's.
+   * A hunk a change made after the agent's edit overlaps is refused, because
+   * the two cannot be told apart in the file now and undoing one would undo
+   * the other too. The rest of the file is left as it is, so the person's own
+   * changes stay.
+   */
+  const reverseHunks = (hunks: readonly LineHunk[], touched: readonly number[], now: string, agent: string, path: string): string => {
+    const persons = diffLines(agent, now);
+    for (const index of touched) {
+      const hunk = hunks[index] as LineHunk;
+      if (persons.some((person) => overlapNow(hunk, person)))
+        throw new Error(`Discard Changes cannot undo ${path}: a change made after the agent's edit overlaps it.`);
+    }
+
+    const lines = linesOf(now);
+    // From the bottom up, so a hunk's own positions are the ones the text
+    // still has when it is reversed.
+    for (const index of [...touched].sort((one, other) => other - one)) {
+      const hunk = hunks[index] as LineHunk;
+      lines.splice(hunk.bStart, hunk.bEnd - hunk.bStart, ...hunk.aLines);
+    }
+    return lines.join('\n');
+  };
+
+  /**
    * Undo the agent's hunks since the keep, on the file as it is now.
    *
    * The baseline already holds the person's changes that do not overlap an
@@ -2000,7 +2150,7 @@ export function gitChanges(): ChangesetSource {
 
     // A file the session created is the session's, so undoing its creation
     // removes it, and whatever was added to it since goes with it.
-    if (one.created) {
+    if (one.created && !(await tracked(dir, at))) {
       await rm(at, { force: true });
       edits.delete(key);
       return { message: `Removed ${path}, which this session created`, discarded: [{ resource: uriOf(at), deleted: true }] };
@@ -2014,21 +2164,7 @@ export function gitChanges(): ChangesetSource {
     const touched = target.kind === 'range' ? touchedBy(hunks, target.range) : hunks.map((_, index) => index);
     if (touched.length === 0) throw new Error('That range does not touch an agent change.');
 
-    const persons = diffLines(one.agent, now);
-    for (const index of touched) {
-      const hunk = hunks[index] as LineHunk;
-      if (persons.some((person) => overlapNow(hunk, person)))
-        throw new Error(`Discard Changes cannot undo ${path}: a change made after the agent's edit overlaps it.`);
-    }
-
-    const lines = linesOf(now);
-    // From the bottom up, so a hunk's own positions are the ones the text
-    // still has when it is reversed.
-    for (const index of [...touched].sort((one, other) => other - one)) {
-      const hunk = hunks[index] as LineHunk;
-      lines.splice(hunk.bStart, hunk.bEnd - hunk.bStart, ...hunk.aLines);
-    }
-    const undone = lines.join('\n');
+    const undone = reverseHunks(hunks, touched, now, one.agent, path);
     await writeFile(at, undone, 'utf8');
 
     // The baseline is what a restart measures against, and it already holds
@@ -2046,6 +2182,145 @@ export function gitChanges(): ChangesetSource {
         deleted: false,
         ...(target.kind === 'range' ? { lines: undoneRange(touched, hunks) } : {}),
       }],
+    };
+  };
+
+  /**
+   * Forget one turn's capture of a file, in the session's map and the chat's.
+   *
+   * A peer chat records its turns twice, once under the session and once under
+   * its own id, so an undo has to take the file out of both or the chat's own
+   * Session Changes would still list it.
+   */
+  const forgetCapture = (session: string, turn: string, at: string, key: string): void => {
+    seen.get(session)?.get(turn)?.delete(key);
+    const chat = chatOfTurn(session, turn);
+    const own = chat === session ? undefined : seen.get(chat)?.get(turn);
+    const ownKey = own === undefined ? undefined : capturedKey(own, at);
+    if (own !== undefined && ownKey !== undefined) own.delete(ownKey);
+  };
+
+  /**
+   * Undo the tracked edits one turn holds for a file, on the file as it is now.
+   *
+   * The turn's captured sides are its own edit, so reversing them takes back
+   * what the turn did and leaves every other change - the person's, and another
+   * turn's - where they are. A hunk a later change overlaps is refused and the
+   * file is left untouched. A file another chat of the session also edited is
+   * refused, because one chat's discard cannot be ordered against another
+   * chat's edits. A file the turn created is removed, with its later changes.
+   */
+  const discardTurn = async (dir: string, session: string, turn: string, target: ChangesetOperationTarget): Promise<ChangesetOperationResult> => {
+    const path = await pathIn(dir, target.resource);
+    if (path === undefined) throw new Error('That file is not in this directory.');
+    if (path === '.') throw new Error('That operation takes one file, not a folder.');
+    const at = resolve(join(dir, path));
+
+    const files = seen.get(session)?.get(turn);
+    const key = files === undefined ? undefined : capturedKey(files, at);
+    const sides = key === undefined ? undefined : files?.get(key);
+    if (files === undefined || key === undefined || sides === undefined) throw new Error('This changeset does not hold that file.');
+
+    // Another chat's edits to the same file cannot be told from this turn's in
+    // the file now, so a discard of one cannot be ordered against the other.
+    const mine = chatOfTurn(session, turn);
+    for (const [other, one] of seen.get(session) ?? []) {
+      if (chatOfTurn(session, other) === mine) continue;
+      if (capturedKey(one, at) !== undefined)
+        throw new Error(`Discard Changes cannot undo ${path}: another chat of this session also edited it.`);
+    }
+
+    // A file the turn created is the turn's, so undoing its creation removes
+    // it, and whatever was added to it since goes with it.
+    if ((sides.before ?? '') === '' && !(await tracked(dir, at))) {
+      await rm(at, { force: true });
+      forgetCapture(session, turn, at, key);
+      discardMark(session, at);
+      return { message: `Removed ${path}, which this turn created`, discarded: [{ resource: uriOf(at), deleted: true }] };
+    }
+
+    const now = await readFile(at, 'utf8').catch(() => undefined);
+    if (now === undefined) throw new Error('That file is gone.');
+    const base = withPersonChanges(sides.before ?? '', sides.after ?? '', now);
+    const hunks = diffLines(base, now);
+    if (hunks.length === 0) throw new Error('This changeset holds no change to that file.');
+    const undone = reverseHunks(hunks, hunks.map((_, index) => index), now, sides.after ?? '', path);
+    await writeFile(at, undone, 'utf8');
+
+    forgetCapture(session, turn, at, key);
+    discardMark(session, at);
+    return {
+      message: `Discarded the agent's changes to ${path}`,
+      discarded: [{ resource: uriOf(at), deleted: false }],
+    };
+  };
+
+  /**
+   * Undo every tracked turn's edits to one file, newest turn first.
+   *
+   * The file now is taken back through each turn's captured sides in reverse
+   * order, so each edit is removed from the text the turn after it left. A hunk
+   * an earlier undo already reversed is not in the difference again, so it is
+   * skipped rather than applied twice. The file is written once, at the end, so
+   * a refusal leaves it untouched. Only one chat's turns may be undone on a
+   * file: another chat's edits cannot be ordered against them, and the file is
+   * refused. A renamed file is refused too, because the name it came from is a
+   * change no turn's capture holds.
+   */
+  const discardSession = async (dir: string, session: string, scope: string, target: ChangesetOperationTarget): Promise<ChangesetOperationResult> => {
+    const path = await pathIn(dir, target.resource);
+    if (path === undefined) throw new Error('That file is not in this directory.');
+    if (path === '.') throw new Error('That operation takes one file, not a folder.');
+    const at = resolve(join(dir, path));
+
+    const asked = chatOfScope(scope);
+    const turns = seen.get(session) ?? new Map<string, Map<string, Captured>>();
+    const touching = [...turns]
+      .map(([turn, files]) => [turn, capturedKey(files, at)] as const)
+      .filter((pair): pair is readonly [string, string] => pair[1] !== undefined);
+
+    // A rename is a change git knows and no turn's capture holds, so there is
+    // nothing to reverse and the file is refused.
+    if (asked === undefined) {
+      const checkpointed = [...(await inCheckpoints(dir, session) ?? new Map<string, Captured>())]
+        .find(([path]) => fileKey(path) === fileKey(at))?.[1];
+      if (checkpointed?.movedFrom !== undefined)
+        throw new Error(`Discard Changes cannot undo ${path}: the file was renamed.`);
+    }
+
+    if (touching.length === 0) throw new Error('This changeset does not hold that file.');
+    const owners = new Set(touching.map(([turn]) => chatOfTurn(session, turn)));
+    if (asked === undefined ? owners.size > 1 : touching.some(([turn]) => chatOfTurn(session, turn) !== asked))
+      throw new Error(`Discard Changes cannot undo ${path}: another chat of this session also edited it.`);
+
+    // A file the session created goes, with everything written into it since,
+    // including the person's own changes - the creation is what is undone.
+    const oldest = turns.get(touching[0]?.[0] ?? '')?.get(touching[0]?.[1] ?? '');
+    if ((oldest?.before ?? '') === '' && !(await tracked(dir, at))) {
+      await rm(at, { force: true });
+      for (const [turn, key] of touching) forgetCapture(session, turn, at, key);
+      discardMark(session, at);
+      return { message: `Removed ${path}, which this session created`, discarded: [{ resource: uriOf(at), deleted: true }] };
+    }
+
+    let now = await readFile(at, 'utf8').catch(() => undefined);
+    if (now === undefined) throw new Error('That file is gone.');
+    for (const [turn, key] of [...touching].reverse()) {
+      const sides = turns.get(turn)?.get(key) as Captured;
+      const base = withPersonChanges(sides.before ?? '', sides.after ?? '', now);
+      const hunks = diffLines(base, now);
+      // An edit an earlier undo already reversed is not in the difference
+      // between the file now and this turn's baseline, so it is skipped.
+      if (hunks.length === 0) continue;
+      now = reverseHunks(hunks, hunks.map((_, index) => index), now, sides.after ?? '', path);
+    }
+    await writeFile(at, now, 'utf8');
+
+    for (const [turn, key] of touching) forgetCapture(session, turn, at, key);
+    discardMark(session, at);
+    return {
+      message: `Discarded the agent's changes to ${path}`,
+      discarded: [{ resource: uriOf(at), deleted: false }],
     };
   };
 
@@ -2195,6 +2470,15 @@ export function gitChanges(): ChangesetSource {
      */
     observe: (dir, session, turnId, path, phase, given, chat) => {
       const id = uriOf(path);
+      // The turn belongs to the chat its tool ran in, which This Turn needs to
+      // know its latest: the session's own id is its default chat.
+      const owner = chat !== undefined && chat !== session ? chat : session;
+      const byTurn = turnChat.get(session) ?? new Map<string, string>();
+      turnChat.set(session, byTurn);
+      byTurn.set(turnId, owner);
+      // A new edit is the tracker's again, not the checkpoint the discarded
+      // edit is still in.
+      discardedPaths.get(session)?.delete(fileKey(path));
       if (phase === 'before') editing.set(id, (editing.get(id) ?? new Set()).add(editKey(session, turnId)));
       return (async () => {
         const text = given ?? await readFile(path, 'utf8').catch(() => undefined);
@@ -2550,7 +2834,15 @@ export function gitChanges(): ChangesetSource {
           ...pr,
         ];
       }
-      return [...(files && files.size > 0 ? [REVERT] : []), ...pr];
+      // Session Changes, the session's own and a chat's, undoes every tracked
+      // turn's edits to a file; This Turn only the latest turn's.
+      const sessionChanges = scope === 'session' || chatOfScope(scope) !== undefined;
+      const discardTracked = sessionChanges || latestTurn(session, scope);
+      return [
+        ...(files && files.size > 0 ? [REVERT] : []),
+        ...(files && files.size > 0 && discardTracked ? [DISCARD_CHANGES_TRACKED] : []),
+        ...pr,
+      ];
     },
 
     /*
@@ -2570,6 +2862,17 @@ export function gitChanges(): ChangesetSource {
       if (operationId === 'discard-changes' && scope === WORKING_SET) {
         if (target === undefined) throw new Error('Discard Changes takes a file or a range.');
         return discardChanges(dir, session, target);
+      }
+      if (operationId === 'discard-changes' && scope.startsWith('turn/')) {
+        if (target === undefined) throw new Error('Discard Changes takes a file.');
+        // Offered on a chat's latest turn alone, so an older one is refused
+        // where a client asks for it anyway.
+        if (!latestTurn(session, scope)) throw new Error('Discard Changes undoes only the latest turn of a chat.');
+        return discardTurn(dir, session, scope.slice('turn/'.length), target);
+      }
+      if (operationId === 'discard-changes' && (scope === 'session' || chatOfScope(scope) !== undefined)) {
+        if (target === undefined) throw new Error('Discard Changes takes a file.');
+        return discardSession(dir, session, scope, target);
       }
       if (operationId === 'list-base-branches') {
         const answer = await baseCandidates(dir);

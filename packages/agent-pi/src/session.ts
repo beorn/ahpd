@@ -854,8 +854,18 @@ export function piSession(
           ? { shellCommand: input.command, shellLanguage: event.toolName === 'powershell' ? 'powershell' as const : 'bash' as const }
           : {}),
       };
+      /*
+       * Where the command runs, on the question: the folder the session was
+       * started in, and the machine's name where the session runs in one.
+       */
+      const shellMeta: Bag = permissionKind !== 'shell' ? {} : {
+        'vscode.terminalWorkingDirectory': where,
+        ...(start.computerName === undefined ? {} : { 'vscode.terminalEnvironment': start.computerName }),
+      };
+      const shellAsked = Object.keys(shellMeta).length > 0;
+      if (shellAsked && row !== undefined) row._meta = { ...bag(row._meta), ...shellMeta };
       return await new Promise<ToolCallEventResult | undefined>((settle) => {
-        ready({ confirmationTitle: title, ...confirmation }, shown);
+        ready({ confirmationTitle: title, ...confirmation, ...(shellAsked ? { _meta: row?._meta ?? shellMeta } : {}) }, shown);
         const toolCall = row ?? { toolCallId: id, toolName: displayName, displayName };
         const entry: Bag = { id, chat: start.chatUri, kind: 'toolConfirmation', turnId, toolCall };
         pending.set(id, {

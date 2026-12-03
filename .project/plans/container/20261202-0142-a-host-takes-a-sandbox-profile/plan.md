@@ -1,7 +1,7 @@
 ---
 title: A host takes a sandbox profile
 domain: container
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -77,9 +77,9 @@ window -> root/configChanged {sandboxProfile} (config:change) -> root config per
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - The root declares a sandbox profile](task-01-the-root-declares-a-sandbox-profile.md) | todo | - |
-| [02 - The profile lays over the root sandbox](task-02-the-profile-lays-over-the-root-sandbox.md) | todo | 01 |
-| [03 - The docs name the profile](task-03-the-docs-name-the-profile.md) | todo | 02 |
+| [01 - The root declares a sandbox profile](task-01-the-root-declares-a-sandbox-profile.md) | done | - |
+| [02 - The profile lays over the root sandbox](task-02-the-profile-lays-over-the-root-sandbox.md) | done | 01 |
+| [03 - The docs name the profile](task-03-the-docs-name-the-profile.md) | done | 02 |
 
 ## Risks and tradeoffs
 
@@ -88,8 +88,8 @@ window -> root/configChanged {sandboxProfile} (config:change) -> root config per
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-root-declares-a-sandbox-profile.md](task-01-the-root-declares-a-sandbox-profile.md).
+- **Done so far:** tasks 01, 02 and 03 on 2026-12-02.
+- **Next action:** none; every task is done, and the reviewer runs the suites and closes the plan.
 - **Open questions:** none.
 - **Watch out for:** [host/20261202-0142-the-root-config-catches-up-with-vscode](../../host/20261202-0142-the-root-config-catches-up-with-vscode/plan.md) leaves `sandboxProfile` to this plan.
 

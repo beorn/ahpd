@@ -1,6 +1,6 @@
 ---
 title: The docs name environments as computers
-status: todo
+status: done
 depends: [task-03-a-delete-removes-the-environment.md]
 layer: "docs"
 refs:
@@ -31,4 +31,9 @@ The docs and the domain reference say that an environment is a computer, who it 
 - Every link in the changed docs resolves.
 
 ## Resume
+
+- **Done so far:** `CONTAINERS.md` says a connected environment is a computer recorded under the id Docker gave it and listed in `computer://`. It also says a `computer://` delete removes its containers, its workspace volume and its state volume. `COMPUTERS.md` says the listing holds environments and that one with no owner label is charged to the host. `00-container.md` names environments as the third recipe in *One computer, three recipes*, with its record, its owner and what a delete removes.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** the prose lint still reports the file's pre-existing long sentences, on lines 8, 30, 37, 48, 50, 51 and 74 of `00-container.md`. None is text this task wrote, and they are kept rather than rewritten, per the do-spec rule that a finding may be kept. No release note was asked for.
 

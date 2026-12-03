@@ -874,6 +874,10 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       // host resolved it, so the Bash hook writes the lines once.
       ...(start.shellEnv === undefined ? {} : { shellEnv: start.shellEnv }),
       ...(start.childEnv === undefined ? {} : { childEnv: start.childEnv }),
+      // The shell's directory at the moment a command asks, and the machine's
+      // name where the session runs in one, which its question carries.
+      ...(start.shellDirectory === undefined ? {} : { shellDirectory: start.shellDirectory }),
+      ...(start.computerName === undefined ? {} : { computerName: start.computerName }),
       ...(Object.keys(cliEnv).length === 0 ? {} : { env: cliEnv }),
       // How long the CLI has to answer its handshake, which this variant's own
       // option decides and which the backend's default answers without one.

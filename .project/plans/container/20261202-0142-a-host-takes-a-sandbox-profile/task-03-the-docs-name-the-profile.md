@@ -1,6 +1,6 @@
 ---
 title: The docs name the profile
-status: todo
+status: done
 depends: [task-02-the-profile-lays-over-the-root-sandbox.md]
 layer: "docs"
 refs:
@@ -27,3 +27,4 @@ The docs say what `sandboxProfile` holds, how it merges, when it applies and who
 
 ## Resume
 
+Done on 2026-12-02. `docs/plugins/COMPUTERS.md` names `sandboxProfile` in the settings table. It says the profile's keys replace the root's, and `{}` clears it. It says a change applies to every running chat at once and needs `config:change`.

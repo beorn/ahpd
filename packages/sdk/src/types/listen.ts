@@ -61,6 +61,17 @@ export interface Opened {
   path?: string;
   /** The node whose own token admitted it, on the join path. */
   node?: string;
+  /**
+   * Whether this connection is carried over stdio by an outer host.
+   *
+   * True on the pipe a nested host serves, which exists for a container to be
+   * carried by the host outside it. A node's socket is relayed too, and says
+   * so with `node` rather than here. A relayed client sees the sessions its
+   * hub or its outer host shows it, so a request that changes every session of
+   * the host is one it may not make.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4412-L4417
+   */
+  relayed?: boolean;
   /** The number this socket was given, the one `Tap` reports each frame under. */
   socket?: number;
   /** The remote address the runtime reported for the socket. */

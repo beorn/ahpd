@@ -1,6 +1,7 @@
 import type { Bag } from './types/common.js';
+import { SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from './types/sandbox.js';
 import type {
-  SandboxConfigValue, SandboxEnabledValue, SandboxUserConfiguredPaths, SessionSandboxPolicy, SessionSandboxState,
+  SandboxConfigValue, SandboxEnabledValue, SandboxProfile, SandboxUserConfiguredPaths, SessionSandboxPolicy, SessionSandboxState,
 } from './types/sandbox.js';
 
 /*
@@ -106,6 +107,30 @@ export const sessionSandboxOverrides = (
     ...(authenticateGit !== undefined ? { authenticateGit } : {}),
     ...(authenticateGh !== undefined ? { authenticateGh } : {}),
   };
+};
+
+/**
+ * The complete profile a root `sandboxProfile` value holds, or none, VS
+ * Code's `getSandboxProfileAssignment`: a value with no `id`, no `name` or no
+ * `sandbox` means no profile, so `{}` clears the assignment.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sandboxConfigSchema.ts#L224-L227
+ */
+export const getSandboxProfileAssignment = (value: SandboxProfile | undefined): Required<SandboxProfile> | undefined => {
+  if (value === undefined || !value.id || typeof value.name !== 'string' || !value.sandbox) return undefined;
+  return { id: value.id, name: value.name, sandbox: value.sandbox };
+};
+
+/**
+ * The root `sandbox` with the assigned `sandboxProfile` laid over it, VS
+ * Code's `resolveRootSandboxConfig`: the profile's keys replace the root's,
+ * and the keys the profile omits keep the root's. The root config's keys are
+ * read here, before a chat's selection and the session's floor apply.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sandboxConfigSchema.ts#L229-L238
+ */
+export const rootSandboxConfig = (rootConfig: Record<string, unknown>): SandboxConfigValue | undefined => {
+  const sandbox = rootConfig[SANDBOX_ROOT_KEY] as SandboxConfigValue | undefined;
+  const profile = getSandboxProfileAssignment(rootConfig[SANDBOX_PROFILE_KEY] as SandboxProfile | undefined);
+  return profile ? { ...sandbox, ...profile.sandbox } : sandbox;
 };
 
 /**

@@ -24,12 +24,14 @@ import type { SessionStore } from '../types/sessions.js';
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13703-L13720
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13791-L13866
  *
- * Four things are left exactly as the client sent them, each for the same
+ * Five things are left exactly as the client sent them, each for the same
  * reason - this host cannot make a better one:
  *
  * - a `file:` URI this host already has a file for outside the session's own
  *   folder, which is the user's own file and is readable where it stands.
  * - a directory, which has no bytes to write.
+ * - a skill resource, which is the window's link to the skill's file rather
+ *   than a file the message attaches.
  * - a resource whose size hint is over the limit this host fetches to, since
  *   its answer would arrive as one message past what one may carry.
  * - anything whose write failed, including a client that did not answer. The
@@ -102,7 +104,7 @@ function isRewritableAttachment(value: unknown): boolean {
   const one = (typeof value === 'object' && value !== null ? value : {}) as Bag;
   if (one.type === 'embeddedResource') return true;
   if (one.type !== 'resource') return false;
-  return typeof one.uri === 'string' && one.uri !== '' && one.displayKind !== 'directory' && !heldSnapshot(one);
+  return typeof one.uri === 'string' && one.uri !== '' && one.displayKind !== 'directory' && one.displayKind !== 'skill' && !heldSnapshot(one);
 }
 
 /**
@@ -121,6 +123,9 @@ export function filesOf(message: unknown, dir: string): string[] {
   return (one.attachments as unknown[]).flatMap((held) => {
     const attachment = (typeof held === 'object' && held !== null ? held : {}) as Bag;
     if (attachment.type !== 'resource' || typeof attachment.uri !== 'string') return [];
+    // A skill resource is a link to the skill's file, not a file of the
+    // message: no machine is given it.
+    if (attachment.displayKind === 'skill') return [];
     const path = localPath(attachment.uri);
     return inside(dir, path) ? [path] : [];
   });
@@ -184,7 +189,7 @@ async function written(
       const path = await put(dir, labelOf(one), contentType, bytes);
       return tagged(one, path, contentType);
     }
-    if (one.type !== 'resource' || one.displayKind === 'directory') return value;
+    if (one.type !== 'resource' || one.displayKind === 'directory' || one.displayKind === 'skill') return value;
     const uri = typeof one.uri === 'string' ? one.uri : '';
     if (uri === '') return value;
     if (uri.startsWith('file://')) {

@@ -1,10 +1,10 @@
 import { computerId } from '../machines/computers.js';
 import { idOf } from '../sessions/catalog.js';
 import {
-  readChatSandboxState, readSessionSandboxPolicy, readSessionSandboxState, resolveSandboxEnabled, sessionSandboxConfig,
+  readChatSandboxState, readSessionSandboxPolicy, readSessionSandboxState, resolveSandboxEnabled, rootSandboxConfig, sessionSandboxConfig,
   withChatSandboxState, withSessionSandboxPolicy, withSessionSandboxState,
 } from '../sandbox.js';
-import { SANDBOX_ENABLED_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
+import { SANDBOX_ENABLED_KEY } from '../types/sandbox.js';
 import type { Bag } from '../types/common.js';
 import type { SandboxConfigValue, SessionSandboxState } from '../types/sandbox.js';
 import type { HostContext } from './context.js';
@@ -256,7 +256,7 @@ export function createSandbox(ctx: HostContext): Sandbox {
   };
 
   const config = (session: string, chat: string): SandboxConfigValue => sessionSandboxConfig(
-    ctx.rootConfig[SANDBOX_ROOT_KEY] as SandboxConfigValue | undefined,
+    rootSandboxConfig(ctx.rootConfig),
     selection(session, chat),
     policy(),
     appliedState(session, chat)?.enabled,

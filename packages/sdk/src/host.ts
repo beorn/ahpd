@@ -2629,6 +2629,7 @@ export function createHost(options: HostOptions): Host {
         ...(opened?.origin === undefined ? {} : { origin: opened.origin }),
         ...(opened?.path === undefined ? {} : { path: opened.path }),
         ...(opened?.node === undefined ? {} : { node: opened.node }),
+        ...(opened?.relayed === true ? { relayed: true } : {}),
         /*
          * A socket that arrived on a personal connection token is already
          * somebody, so the gate reads this before the first command rather

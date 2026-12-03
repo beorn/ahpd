@@ -28,6 +28,8 @@ export interface Parts {
   sayUsage: () => void;
   /** A usage with the login this run signs in with, in `_meta['ahpd.connectors']`. */
   withLogin: (usage: Bag) => Bag;
+  /** A usage with the last model call's record, in `_meta['vscode.modelCall']`. */
+  withModelCall: (usage: Bag) => Bag;
   /** What one `result` cost, as the change in `modelUsage` since the last. */
   costOf: (message: Bag) => Bag | undefined;
   /** Forget the cost baseline: the CLI's running total starts again. */
@@ -117,9 +119,10 @@ export function createParts(ctx: SessionContext): Parts {
    * Keyed by the SDK's own field names, which `usageOf` reads.
    */
   const spent: Record<string, number> = {};
-  /** A new turn counts nothing yet. */
+  /** A new turn counts nothing yet, and has made no call to speak of. */
   const newTurn = (): void => {
     for (const key of Object.keys(spent)) delete spent[key];
+    ctx.modelCall = undefined;
   };
 
   /** One API call's half, added to the turn's sum; anything absent is left out. */
@@ -145,6 +148,20 @@ export function createParts(ctx: SessionContext): Parts {
     return { ...usage, _meta: { ...bag(usage._meta), 'ahpd.connectors': [login] } };
   };
 
+  /**
+   * A usage with the model call that produced it, as `_meta['vscode.modelCall']`.
+   *
+   * The usage is the turn's total, which every call adds to, but a client's
+   * response stats read the speed of the last call from the usage that
+   * arrives with it. The record is replaced by the next call's own, so a
+   * client always reads the call that just ended.
+   */
+  const withModelCall = (usage: Bag): Bag => {
+    const call = ctx.modelCall;
+    if (call === undefined) return usage;
+    return { ...usage, _meta: { ...bag(usage._meta), 'vscode.modelCall': call } };
+  };
+
   /** The sum so far, in the protocol's spelling, or nothing if no call reported. */
   const sum = (): Bag | undefined => (Object.keys(spent).length === 0 ? undefined : usageOf({ ...spent }, ctx.ran));
 
@@ -164,7 +181,7 @@ export function createParts(ctx: SessionContext): Parts {
     const turn = ctx.active;
     const counted = sum();
     if (turn === undefined || counted === undefined) return;
-    const used = withLogin(counted);
+    const used = withModelCall(withLogin(counted));
     turn.usage = mergeLogicalTurnUsage(ctx.resumedFrom?.usage, used);
     ctx.emit('chat', { type: 'chat/usage', turnId: turn.id, usage: used });
   };
@@ -414,7 +431,7 @@ export function createParts(ctx: SessionContext): Parts {
   };
 
   return {
-    setModifiedAt, endedAt, retitle, usageOf, newTurn, count, sum, sayUsage, withLogin, costOf,
+    setModifiedAt, endedAt, retitle, usageOf, newTurn, count, sum, sayUsage, withLogin, withModelCall, costOf,
     newConversation, seedCost, costUnknown, inputNeededSet, inputNeededRemoved, openTurn, addPart, holdPart,
     stampStart, stampEnd, untimed, addFailure,
     /*

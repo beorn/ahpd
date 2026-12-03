@@ -1166,6 +1166,9 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           // declares one.
           argumentHint: readSkillArgumentHint(entry as { _meta?: Record<string, unknown> }),
           isSkill: entry.type === 'skill',
+          // A skill's `SKILL.md`, or an `agent-builtin:` uri for one with no
+          // file. The answer below links only a `file:` one.
+          ...(typeof entry.uri === 'string' ? { uri: entry.uri } : {}),
         }));
       /*
        * Which of the backend-wide commands are skills.
@@ -1175,19 +1178,25 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * customizations can, and a skill is a leaf of one of them. Read
        * once per answer rather than per item.
        */
-      const skillsOf = (provider: string): Set<string> => {
-        const out = new Set<string>();
+      const skillsOf = (provider: string): Map<string, string | undefined> => {
+        const out = new Map<string, string | undefined>();
         for (const entry of about(provider).customizations) {
           const children = Array.isArray(entry.children) ? entry.children as Bag[] : [];
           for (const leaf of children.length > 0 ? children : [entry]) {
-            if (leaf.type === 'skill' && typeof leaf.name === 'string') out.add(leaf.name);
+            if (leaf.type === 'skill' && typeof leaf.name === 'string') {
+              out.set(leaf.name, typeof leaf.uri === 'string' ? leaf.uri : undefined);
+            }
           }
         }
         return out;
       };
       const skilled = (provider: string) => {
         const skills = skillsOf(provider);
-        return about(provider).commands.map((command) => ({ ...command, isSkill: skills.has(command.name) }));
+        return about(provider).commands.map((command) => ({
+          ...command,
+          isSkill: skills.has(command.name),
+          uri: skills.get(command.name),
+        }));
       };
       /*
        * ...but an empty list means *not known yet*, not *none*.
@@ -1249,42 +1258,77 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
          */
         .slice(0, typed === '' ? 500 : 50);
       return {
-        items: matches.map((command) => ({
-          // The space only when it takes an argument: a trailing space on
-          // a command that takes none is a character somebody deletes.
-          insertText: command.argumentHint ? `/${command.name} ` : `/${command.name}`,
-          rangeStart: start,
-          rangeEnd: offset,
-          attachment: {
-            type: 'simple',
-            label: `/${command.name}`,
-            ...(command.description ? { modelRepresentation: command.description } : {}),
-            /*
-             * What makes it a *command* rather than a line of text.
-             *
-             * The protocol declares `SimpleMessageAttachment` with a label
-             * and no notion of a slash command, so the reference client
-             * reads one out of `_meta`: a bag carrying `command` is a
-             * slash command, one carrying `uri` is a skill, and a bag
-             * carrying neither is dropped without a word. That is the
-             * whole reason a menu can come back full and draw empty -
-             * every item was answered and none was a command.
-             *
-             * `description` is the second column and `argumentHint` is
-             * the ghost text after an accepted one.
-             */
-            _meta: {
-              command: command.name,
-              // A skill, said so: the reference client keeps a runtime
-              // skill in an automation's text only when the flag is
-              // there, and drops it as a command it cannot find a file
-              // for otherwise. `true` or absent, the way it is read.
-              ...(command.isSkill ? { isSkill: true } : {}),
-              ...(command.description ? { description: command.description } : {}),
-              ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
-            },
-          },
-        })),
+        items: matches.map((command) => {
+          /*
+           * Where a skill's file is, when it has one.
+           *
+           * A leaf's `uri` is its `SKILL.md` for a skill on disk and an
+           * `agent-builtin:` uri for one the CLI ships, or no uri at all on a
+           * backend-wide list that names none. Only a `file:` uri is a file a
+           * window can open, so anything else keeps the command shape.
+           */
+          const file = command.isSkill && typeof command.uri === 'string' && command.uri.startsWith('file:')
+            ? command.uri
+            : undefined;
+          return {
+            // The space only when it takes an argument: a trailing space on
+            // a command that takes none is a character somebody deletes. A
+            // skill's link always has one, as VS Code's skill completion does.
+            insertText: file !== undefined || command.argumentHint ? `/${command.name} ` : `/${command.name}`,
+            rangeStart: start,
+            rangeEnd: offset,
+            attachment: file === undefined
+              ? {
+                /*
+                 * What makes it a *command* rather than a line of text.
+                 *
+                 * The protocol declares `SimpleMessageAttachment` with a label
+                 * and no notion of a slash command, so the reference client
+                 * reads one out of `_meta`: a bag carrying `command` is a
+                 * slash command, and a bag carrying neither that nor the
+                 * deprecated `uri` is dropped without a word. That is the
+                 * whole reason a menu can come back full and draw empty -
+                 * every item was answered and none was a command.
+                 *
+                 * `description` is the second column and `argumentHint` is
+                 * the ghost text after an accepted one.
+                 */
+                type: 'simple',
+                label: `/${command.name}`,
+                ...(command.description ? { modelRepresentation: command.description } : {}),
+                _meta: {
+                  command: command.name,
+                  // A skill, said so: the reference client keeps a runtime
+                  // skill in an automation's text only when the flag is
+                  // there, and drops it as a command it cannot find a file
+                  // for otherwise. `true` or absent, the way it is read.
+                  ...(command.isSkill ? { isSkill: true } : {}),
+                  ...(command.description ? { description: command.description } : {}),
+                  ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+                },
+              }
+              : {
+                /*
+                 * VS Code's resource shape for a skill's file: the window draws
+                 * a link that opens it. `displayKind` says it is a skill, so ahpd
+                 * and a backend skip it rather than read it as an attachment,
+                 * and `_meta` carries only the menu's two fields, and is left
+                 * out when it would hold neither.
+                 * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostSkillCompletionProvider.ts#L71-L87
+                 */
+                type: 'resource',
+                uri: file,
+                label: `/${command.name}`,
+                displayKind: 'skill',
+                ...(command.description || command.argumentHint ? {
+                  _meta: {
+                    ...(command.description ? { description: command.description } : {}),
+                    ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+                  },
+                } : {}),
+              },
+          };
+        }),
       };
     },
     /**

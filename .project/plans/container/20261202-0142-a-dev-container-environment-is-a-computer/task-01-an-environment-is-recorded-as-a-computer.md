@@ -1,6 +1,6 @@
 ---
 title: An environment is recorded as a computer
-status: todo
+status: done
 depends: []
 layer: "computer"
 refs:
@@ -37,4 +37,9 @@ A connected environment's container has a `computers.json` entry, is listed in `
 - `pnpm --filter @ahpd/computer test`, green.
 
 ## Resume
+
+- **Done so far:** the launcher's `connectEnvironment` answers the `containerId` it reached and the owner its volume records, through `EnvironmentConnectResult` and `DevContainerPort` in `devcontainer.ts`. `PreparedEnvironment` carries that owner, read back from the volume's labels. An entry in `owners.ts` may hold `environment`, and `claimAdopted` writes it beside `adopted` and the owner. `registerContainers` wraps `connectEnvironment`, queued by environment id, claims the adopted entry, and opens the stretch.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** the scripts' exact result added `containerId`, so `environments.test.ts` asserts it too. The listing's `owner` still comes from container labels, so the test reads the owner from `computers.json` and the usage entry, not from `provider.list`.
 

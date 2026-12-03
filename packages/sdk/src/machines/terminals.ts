@@ -827,8 +827,9 @@ export function createTerminal(
       title,
       // Encoded, because a client reads this the way it read the one it sent:
       // `file://` and a raw path is a different folder the moment the path
-      // holds a space or a `#`.
-      cwd: uriOf(cwd),
+      // holds a space or a `#`. The shell's own, once its integration has said
+      // where it moved.
+      cwd: uriOf(where),
       cols,
       rows,
       // The parts a client watching from the start built: one `unclassified`

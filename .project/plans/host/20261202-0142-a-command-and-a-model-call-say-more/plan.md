@@ -1,7 +1,7 @@
 ---
 title: A command and a model call say more
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -77,8 +77,8 @@ message_start .. message_delta -> duration, output tokens, ids -> usage._meta['v
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-command-names-its-directory](task-01-a-command-names-its-directory.md) | todo | - |
-| [02 - a-model-call-says-its-speed](task-02-a-model-call-says-its-speed.md) | todo | - |
+| [01 - a-command-names-its-directory](task-01-a-command-names-its-directory.md) | done | - |
+| [02 - a-model-call-says-its-speed](task-02-a-model-call-says-its-speed.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -87,8 +87,8 @@ message_start .. message_delta -> duration, output tokens, ids -> usage._meta['v
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-a-command-names-its-directory.md](task-01-a-command-names-its-directory.md).
+- **Done so far:** planned 2026-12-02 from the brief. Tasks 01 and 02 done, their tests passing.
+- **Next action:** none. The plan waits for the reviewer.
 - **Open questions:** none.
 - **Watch out for:** a directory goes in its own environment's path syntax: a computer's path, not the host's.
 

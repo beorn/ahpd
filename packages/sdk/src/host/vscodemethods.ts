@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
-import { INTERNAL_ERROR, INVALID_PARAMS, METHOD_NOT_FOUND, RpcError, optionalStringParam, stringParam } from '../rpc.js';
+import { INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, RpcError, optionalStringParam, stringParam } from '../rpc.js';
 import { Status, idOf } from '../sessions/catalog.js';
 import { isWorktreeUnderRepository, worktreeFor, worktreesOf } from '../repo/worktrees.js';
 import { DiskUsageCancelled, identityOf, measureDiskUsage } from '../repo/diskusage.js';
@@ -163,6 +163,7 @@ export interface VscodeMethods {
   'vscode/moveSession': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/importSession': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/setChatWorkspace': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/detachSessionsFromWorkspace': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/deleteAutomation': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/acknowledgeAutomationDeletion': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/stageCreateSessionImportChunk': (params: Record<string, unknown>) => Promise<unknown>;
@@ -858,6 +859,60 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       return {};
     },
     'vscode/moveSession': async (params) => await moveSession(connection, conn.tokensFor, params),
+    /*
+     * The workspaces a window removed: every loaded and stored session that
+     * recorded one of these files stops naming it, and keeps its folders. A
+     * loaded session is told with `session/metaChanged`; a stored one changes
+     * in the store alone, and the next listing has no workspace on its row.
+     *
+     * A connection a hub or an outer host carries is refused, because it
+     * changes every session of the host and not only those the relayed client
+     * can see. A session that fails keeps its record, so the call goes on and
+     * then rejects naming the ones it could not detach.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4412-L4417
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2629-L2660
+     */
+    'vscode/detachSessionsFromWorkspace': async (params) => {
+      const files = params.workspaceFiles;
+      if (!Array.isArray(files) || files.some((one) => typeof one !== 'string'))
+        throw new RpcError(INVALID_PARAMS, 'workspaceFiles must be an array of strings');
+      if (connection.relayed === true || connection.node !== undefined)
+        throw new RpcError(INVALID_REQUEST, 'Detaching sessions from a workspace is not available over a relayed connection.');
+      // The paths as this host's file system compares them, which is how a
+      // workspace file with another casing on a case-insensitive system matches.
+      const wanted = new Set((files as string[]).map((one) => atPath(localPath(one))));
+      /*
+       * The loaded sessions by the id the store keeps them under, so a session
+       * a listing named another way is still notified under the name its
+       * clients watch. Every other row the store holds is a stored session.
+       */
+      const loaded = new Map<string, string>();
+      for (const uri of sessions.keys()) loaded.set(idOf(uri), uri);
+      const detached: string[] = [];
+      const failed: string[] = [];
+      for (const id of new Set([...kept.sessions(), ...loaded.keys()])) {
+        const multiRoot = kept.multiRoot?.(id);
+        if (multiRoot === undefined || !wanted.has(atPath(localPath(multiRoot.workspaceFile)))) continue;
+        const uri = loaded.get(id) ?? ctx.nameOf(id);
+        try {
+          kept.setMultiRoot?.(id, undefined);
+          if (loaded.has(id)) ctx.sessionMetaChanged(uri);
+          detached.push(uri);
+        }
+        catch (error) {
+          // The record goes back, so a session that failed can be detached again.
+          try { kept.setMultiRoot?.(id, multiRoot); } catch { /* the store refused both writes, and the record is as it was */ }
+          log(`Failed to detach ${uri} from its workspace: ${reason(error)}`);
+          failed.push(uri);
+        }
+      }
+      if (failed.length > 0) {
+        // The others stay detached; a failed session keeps its workspace, so
+        // detaching again retries it.
+        throw new RpcError(INTERNAL_ERROR, `Failed to detach ${failed.length} of ${failed.length + detached.length} sessions from their workspace: ${failed.join(', ')}`);
+      }
+      return { sessions: detached };
+    },
     /*
      * An external session made this host's own without a turn, as VS Code's
      * host imports one a window opens to continue: restored, its turns read

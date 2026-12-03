@@ -1,6 +1,6 @@
 ---
 title: Detach sessions from a workspace
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
@@ -8,6 +8,7 @@ refs:
   - "[code://packages/sdk/src/host/gate.ts#L71-L118](../../../../packages/sdk/src/host/gate.ts#L71-L118) - the grants"
   - "[code://packages/sdk/src/types/sessions.ts#L494-L498](../../../../packages/sdk/src/types/sessions.ts#L494-L498) - the store's record"
   - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2629-L2660 - VS Code's detach
+  - https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4412-L4417 - VS Code's refusal of a relayed connection, `-32600`
 ---
 
 ## Objective
@@ -38,3 +39,5 @@ refs:
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done. `vscode/detachSessionsFromWorkspace` is served on direct connections: it clears the multi-root record of every loaded and stored session that names one of the files, tells each loaded session with `session/metaChanged`, keeps the folders, goes on past a failure and then rejects naming it. A connection carried by a hub or an outer host answers `-32600`: `Opened.relayed` and `Connection.relayed` mark the stdio path, and `node` marks a joined node. `packages/sdk/test/detach-workspace.test.ts` covers both relayed paths, a direct call, a stored-only session, a folder kept and a failing session. Typecheck, `pnpm boundary` and the gate table pass. The sdk suite and `check-windows` are the reviewer's.

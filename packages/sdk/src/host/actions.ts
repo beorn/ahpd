@@ -17,7 +17,7 @@ import { AUTO_ARCHIVE_KEY, AUTO_DELETE_KEY } from './sessionlifecycle.js';
 import { accountKey, RESTART_KEY } from './root.js';
 import { claimOf } from './terminals.js';
 import { writerOf } from './resourceannotations.js';
-import { SANDBOX_ROOT_KEY } from '../types/sandbox.js';
+import { SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
 import { KEEP_AWAKE_KEY } from './keepawake.js';
 import type { HeldCopies, TemplatePlugin } from '../types/clientplugins.js';
 import type { Bag } from '../types/common.js';
@@ -539,7 +539,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // The root sandbox settings moved: every session's floor published
         // and every chat's sandbox applied again, as VS Code's host does on a
         // root change.
-        if (Object.hasOwn(config, SANDBOX_ROOT_KEY) || action.replace === true) ctx.sandbox.rootChanged();
+        if (Object.hasOwn(config, SANDBOX_ROOT_KEY) || Object.hasOwn(config, SANDBOX_PROFILE_KEY) || action.replace === true) ctx.sandbox.rootChanged();
         // The keep-awake mode moved: the hold follows it at once.
         if (Object.hasOwn(config, KEEP_AWAKE_KEY) || action.replace === true) ctx.keepAwake.update();
       };

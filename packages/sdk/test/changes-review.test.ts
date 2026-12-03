@@ -341,7 +341,7 @@ describe('the ids a scope offers', () => {
     writeFileSync(made, 'made\n');
     await source.observe?.(dir, 's1', 't1', made, 'before', '');
     await source.observe?.(dir, 's1', 't1', made, 'after', 'made\n');
-    expect(source.operations?.(dir, 's1', 'session').map((one) => one.id)).toEqual(['revert']);
-    expect(source.operations?.(dir, 's1', 'turn/t1').map((one) => one.id)).toEqual(['revert']);
+    expect(source.operations?.(dir, 's1', 'session').map((one) => one.id)).toEqual(['revert', 'discard-changes']);
+    expect(source.operations?.(dir, 's1', 'turn/t1').map((one) => one.id)).toEqual(['revert', 'discard-changes']);
   });
 });

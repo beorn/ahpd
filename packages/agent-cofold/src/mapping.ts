@@ -97,6 +97,20 @@ export interface TurnMappingOptions {
    */
   confirmationOf?(name: string, input: unknown): PendingConfirmation;
   /**
+   * The folder the session runs in, said on a shell call's question as
+   * `vscode.terminalWorkingDirectory`.
+   *
+   * cofold's `shell_exec` runs in the session's folder, so this is where its
+   * command would run.
+   */
+  where?: string;
+  /**
+   * The machine's name where the session runs in one, said on a shell call's
+   * question as `vscode.terminalEnvironment`. Absent for a session on the host,
+   * which is what that key's absence says.
+   */
+  computerName?: string;
+  /**
    * Whether the turn can be run again, the store truncated back to the turn
    * before it with cofold's own `Store.sessions.truncate`.
    *
@@ -642,6 +656,17 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
           const owner = held?.contributor ?? options.ownerOf(event.name);
           const shown = held?.shown ?? shownName(event.name, owner);
           const meta = toolMetaOf(event.name);
+          /*
+           * Where the command runs: the session's folder, which `shell_exec`
+           * keeps to, and the machine's name where the session runs in one.
+           * Only a shell call says it, and the ready repeats the whole bag
+           * because an action's `_meta` replaces the call's.
+           */
+          const askMeta: Bag | undefined = event.name !== 'shell_exec' ? meta : {
+            ...meta,
+            ...(options.where === undefined ? {} : { 'vscode.terminalWorkingDirectory': options.where }),
+            ...(options.computerName === undefined ? {} : { 'vscode.terminalEnvironment': options.computerName }),
+          };
           // The ask carries the input but not the subject, so the one the
           // proposal resolved is what the row keeps, as the live title does.
           const subject = held?.subject;
@@ -652,10 +677,11 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
                 toolName: shown,
                 displayName,
                 ...(intention !== undefined ? { intention } : {}),
-                ...(meta !== undefined ? { _meta: meta } : {}),
+                ...(askMeta !== undefined ? { _meta: askMeta } : {}),
                 ...contributorOf(owner),
               }
             : held.part.toolCall as Bag;
+          if (held !== undefined && askMeta !== undefined) call._meta = { ...bag(call._meta), ...askMeta };
           const confirmation = options.confirmationOf?.(event.name, event.input) ?? {};
           call.status = 'pending-confirmation';
           call.confirmationTitle = title;
@@ -671,7 +697,7 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
            */
           if (held === undefined) {
             parts.push({ kind: 'toolCall', toolCall: call });
-            actions.push(toolStartAction(turnId, event.callId, shown, displayName, owner, meta, intention));
+            actions.push(toolStartAction(turnId, event.callId, shown, displayName, owner, askMeta, intention));
           } else {
             held.awaited = true;
             held.invocation = sentence;
@@ -684,6 +710,8 @@ export function mapTurn(options: TurnMappingOptions): TurnMapping {
             confirmationTitle: title,
             ...contributorOf(owner),
             ...(written !== undefined ? { toolInput: written } : {}),
+            // The whole bag, because an action's `_meta` replaces the call's.
+            ...(call._meta !== undefined ? { _meta: call._meta } : {}),
             ...confirmation,
           });
 

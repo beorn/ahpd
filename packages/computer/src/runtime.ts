@@ -663,7 +663,15 @@ export interface ComputerRuntime {
    */
   run(spec: MachineSpec, progress?: (message: string) => void): Promise<Machine>;
   stop(id: string): Promise<void>;
-  remove(id: string): Promise<void>;
+  /**
+   * Take a machine away.
+   *
+   * `owner` is the principal the removal belongs to, for a runtime whose
+   * machine is an environment: the plugin reads it to authorise the removal
+   * against the environment's volume. A runtime that made the machine itself
+   * ignores it.
+   */
+  remove(id: string, owner?: Owner): Promise<void>;
   /**
    * Run a command inside one, and answer what it printed and what it exited with.
    *

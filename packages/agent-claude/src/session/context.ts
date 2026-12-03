@@ -85,6 +85,16 @@ export interface ClaudeSessionOptions extends SessionOptions {
    */
   childEnv?: Readonly<Record<string, string>>;
   /**
+   * The directory the session's shell is in now, carried from
+   * `Start.shellDirectory`.
+   *
+   * Read when a command's question is asked, so the card names the folder the
+   * command would run in. Absent where the host holds no shells.
+   */
+  shellDirectory?: Start['shellDirectory'];
+  /** The name of the machine this session runs in, carried from `Start.computerName`. */
+  computerName?: Start['computerName'];
+  /**
    * How long the CLI has to answer its handshake: the bound the SDK's
    * `startup` is handed, past which the CLI did not start.
    *

@@ -126,7 +126,7 @@ Upstream status is one of:
 - `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633
 
 ### ACP: session status reports unshown updates
-- `47af0c017` · report the bridge's count of unshown ACP updates in session subscription snapshots · #38163 · upstream ask not written (uses the bridge counter carried by the agent-started turn patch)
+- `47af0c017` · report updates received outside a turn under `ahpd/unshownUpdateCount`. [Upstream PR #621](https://github.com/ahpio/ahpd/pull/621) adds `ahpd.droppedUpdates` for updates from a superseded connection or from another conversation. The counters describe different cases. · #38163
 
 ### MCP credential lifetime
 - `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers · #39198 · upstream #557 and upstream ACP both passed the first protected call to the Hightea HTTP fixture at `3f3f4f80`. Keep the declaration for fork Pi and the managed Hightea path: upstream Pi delegates MCP to extensions, and the fleet prepare code declares `requiresClientToken` and `Hightea-Host` together to select delivery-scoped credentials in fork ACP and Pi. The distinct delivery scope is recorded in `1b3f2981c`.
@@ -183,8 +183,8 @@ Upstream status is one of:
 - `accd216d6`, `e9a357c66`, `109fb842c`, `11d020247` · a host-owned custody record kept through the child's end under one per-seat lock, carrying the verified host service identity · #34599 · not upstreamable as written: `HAB_ACP_*` lock and `HAB_ACP_HOST_SERVICE_IDENTITY`; the per-seat lock is hab's seat model
 - `bdfc82e75` (merge; hh/integration `4ba34f69e`) · the custody record carries `spawnedAt` and the spawning turn id from its `spawning` write through `ended`, so hab fences a hosted child's turn events without the file's mtime · #38456 · not upstreamable as written: same `HAB_ACP_*` custody record
 - `9063cd7ae`, `0321cd8b1`, `ce669d44b` · retain inherited occurrence custody across host crashes, reject guard overrides and verify escaped child custody, and keep retained plugin resumes off probe authority · #34599 · not upstreamable as written: the spawn guard is `HAB_ACP_SPAWN_GUARD`, a hab-launched child protocol upstream does not have
-- `861b34309` · pass the server's opening `_meta` through on the session state · #37272 · upstream ask not written (`openedMeta` absent upstream)
-- `8d79ff977` · a session's summary says whether it was offered the host's tools, and why not, as `ahpd/hostTools` · #38499 · upstream ask not written (`ahpd/hostTools` absent upstream)
+- `861b34309` · [upstream PR #621](https://github.com/ahpio/ahpd/pull/621) now publishes the server's opening `_meta` and notifies subscribers when it changes. The fork keeps metadata from the latest successful opening. · #37272
+- `8d79ff977` · [upstream PR #621](https://github.com/ahpio/ahpd/pull/621) publishes the host-tools decision as `ahpd.hostTools`. The fork supplies the existing `ahpd/hostTools` key from the same decision. · #38499
 
 ### acp / server: failure handling and retries
 - `7ee8395a9`, `863a43a85` · preserve records read failures across open and watch, and keep unknown and spoken no-rollout errors · #35127 · upstream ask not written

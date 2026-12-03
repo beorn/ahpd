@@ -154,10 +154,14 @@ With `sandboxEnabled: true`, a new container is made with the options the comman
 
 `vscode/devContainers/connectEnvironment` makes a container with no folder on this host. Its workspace is a Docker volume mounted at `/workspaces` and labelled with `environmentId`, so a later connect with the same id reaches the same one. `_meta['vscode.devContainerEnvironments']` is `true` when the host serves it.
 
+A connected environment is a computer. The host records its container in `computers.json` under the id Docker gave it, with its environment id and the owner its volume names, and lists it in `computer://` from then on, so it is picked, named by a session and metered like any other machine, its stretch of up time opening at the connect.
+
 - `image` is one of VS Code's list, which is `mcr.microsoft.com/devcontainers/base:ubuntu`. Any other is refused.
 - `environmentId` is lowercase letters, digits and dashes, 64 at most.
 - On a host with users, only the person who made an environment can connect to it or remove it. Anyone can connect to one whose volume names nobody, and only the host's own root connection can remove it.
 - `removeEnvironment` deletes the workspace. The host refuses a connect that names a removed environment while its daemon runs.
+
+A `computer://` delete of such a machine removes what `removeEnvironment` removes: its containers, its workspace volume and its state volume, and its record goes with them.
 
 ## How the host inside runs
 

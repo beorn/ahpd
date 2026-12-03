@@ -14,6 +14,13 @@
 export const SANDBOX_ROOT_KEY = 'sandbox';
 
 /**
+ * The root `sandboxProfile` key: the profile a client assigned to this host,
+ * laid over the root `sandbox` for every chat. `{}` clears it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sandboxConfigSchema.ts#L73-L78
+ */
+export const SANDBOX_PROFILE_KEY = 'sandboxProfile';
+
+/**
  * The session key a chat's switch is written under, VS Code's platform
  * session key, whose values are `default`, `on` and `off`.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agentHostSchema.ts#L378-L386
@@ -88,6 +95,18 @@ export interface SandboxConfigValue {
   'advanced.runtime'?: Record<string, unknown>;
   allowedNetworkDomains?: string[];
   deniedNetworkDomains?: string[];
+}
+
+/**
+ * A client's sandbox profile as the root `sandboxProfile` key holds it: its id
+ * and name, and the settings it lays over the root `sandbox`. A value with no
+ * `id`, no `name` or no `sandbox` is no profile.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sandboxConfigSchema.ts#L73-L78
+ */
+export interface SandboxProfile {
+  id?: string;
+  name?: string;
+  sandbox?: SandboxConfigValue;
 }
 
 /**

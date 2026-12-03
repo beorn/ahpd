@@ -166,6 +166,8 @@ Its operations are VS Code's `accept-changes` and `discard-changes`, and both ta
 
 Uncommitted offers `discard-changes` beside `discard`, and there both restore the file from Git. `discard` and `revert` stay advertised until ahpapp moves to the new ids: ahpapp shows its revert button only when the operation list holds `revert` (`useSession.ts:588`, ahpapp `edd4e3a`).
 
+Discard Changes on Session Changes and on This Turn undoes only the agent's edits. Session Changes reverses every turn's edits to the file, newest turn first, and skips an edit an earlier undo already reversed. This Turn is offered only for the chat's latest turn, and reverses that turn's edits. A line the person added stays. A hunk a later change overlaps is refused, and the file is left untouched. So is a file another chat of the session edited, or one that was renamed. A file the session created is removed, and the agent hears what was undone on its next turn.
+
 ## Commands
 
 There is no `ahpd session` and no `ahpd chat`: a session is driven over the protocol. The verbs are these, and the actions they carry are [AHP.md](AHP.md#session--28-of-28).

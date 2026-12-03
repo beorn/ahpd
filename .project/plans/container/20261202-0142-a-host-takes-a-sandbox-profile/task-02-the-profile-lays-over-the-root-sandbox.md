@@ -1,6 +1,6 @@
 ---
 title: The profile lays over the root sandbox
-status: todo
+status: done
 depends: [task-01-the-root-declares-a-sandbox-profile.md]
 layer: "sdk"
 refs:
@@ -41,3 +41,4 @@ Every reader of the root sandbox reads it with the profile laid over it, and a c
 
 ## Resume
 
+Done on 2026-12-02. `rootSandboxConfig` and `getSandboxProfileAssignment` are exported from `packages/sdk/src/sandbox.ts`. Both host readers call the merge, and `host/actions.ts` calls `rootChanged` for `sandboxProfile`. The gate was left as it is. `packages/sdk/test/host-sandbox.test.ts` tests the push and the clear. It also tests the merged value read for a new session's machine, and a member refused without `config:change`.

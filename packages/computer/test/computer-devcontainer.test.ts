@@ -22,6 +22,7 @@ import type { Agent } from '../../sdk/src/types/agent.js';
 import type { HostOptions, HostTool, ToolCall } from '../../sdk/src/types/host.js';
 import type { MachineNeed } from '../../sdk/src/types/machine.js';
 import type { Peer } from '../../sdk/src/types/rpc.js';
+import type { Usage, UsageEntry, UsageTotal } from '../../sdk/src/types/usage.js';
 import type { Vault } from '../../sdk/src/types/vault.js';
 import { testRunFlags, testRunLabels } from '../src/testrun.js';
 import { gitSync } from '../../../tools/git.ts';
@@ -45,6 +46,9 @@ const SOURCE = './packages/computer/src/index.ts';
 const DEV = fileURLToPath(new URL('./fixtures/devcontainer.mjs', import.meta.url));
 const DOCKER = fileURLToPath(new URL('./fixtures/docker.mjs', import.meta.url));
 const HOST = fileURLToPath(new URL('./fixtures/container-host.mjs', import.meta.url));
+
+/** The one image an environment may be made from. */
+const ENVIRONMENT_IMAGE = 'mcr.microsoft.com/devcontainers/base:ubuntu';
 
 /** Temporary directories, removed after the test that made them. */
 const loose: string[] = [];
@@ -171,6 +175,19 @@ const optionsOf = (devState: string, dockerState: string, more: Record<string, u
   ...more,
 });
 
+/** The same, with a launcher's nested host and no install, for an environment. */
+const environmentOptions = (devState: string, dockerState: string, more: Record<string, unknown> = {}): Record<string, unknown> => optionsOf(devState, dockerState, {
+  devcontainer: {
+    command: process.execPath,
+    args: [DEV],
+    env: { DEVCONTAINER_FAKE_STATE: devState, DOCKER_FAKE_STATE: dockerState },
+    host: [process.execPath, HOST],
+    install: false,
+    plugins: ['@ahpd/agent-cofold'],
+    ...more,
+  },
+});
+
 /**
  * Load the plugin, with its configuration directory somewhere of its own.
  *
@@ -182,7 +199,7 @@ const optionsOf = (devState: string, dockerState: string, more: Record<string, u
  * than one person uses: a plugin is told whether there is one, and reads
  * nothing of it.
  */
-const load = async (pluginOptions: Record<string, unknown>, agents: Agent[] = [], configDir = temp(), people = false) => {
+const load = async (pluginOptions: Record<string, unknown>, agents: Agent[] = [], configDir = temp(), people = false, base: Partial<HostOptions> = {}) => {
   const dockerState = (pluginOptions['env'] as Record<string, string> | undefined)?.['DOCKER_FAKE_STATE'];
   const before = dockerState === undefined ? 0 : listings(dockerState);
   const result = await loadPlugins(
@@ -193,6 +210,7 @@ const load = async (pluginOptions: Record<string, unknown>, agents: Agent[] = []
         agents,
         resources: fileResources(),
         ...(people ? { users: fileUsers({ path: join(configDir, 'users.json') }) } : {}),
+        ...base,
       },
       configDir,
       cwd: REPO,
@@ -213,8 +231,24 @@ const load = async (pluginOptions: Record<string, unknown>, agents: Agent[] = []
 const providerOf = (options: HostOptions) => options.resourceProviders?.computer as {
   write(uri: string, content: { data: string; encoding: string }): Promise<void>;
   list(uri: string): Promise<{ name: string }[]>;
-  delete(uri: string): Promise<void>;
+  delete(uri: string, recursive?: boolean, owner?: string): Promise<void>;
 };
+
+/** The store in memory, so a test can read the stretches the plugin wrote. */
+function meter(): Usage & { entries: UsageEntry[] } {
+  const entries: UsageEntry[] = [];
+  return {
+    entries,
+    record: async (entry: UsageEntry) => { entries.push(entry); },
+    total: async (): Promise<UsageTotal> => ({}),
+    pools: async () => [],
+    records: async () => [],
+    groups: async () => [],
+  };
+}
+
+/** What a body is, as a client writes it. */
+const said = (body: string) => ({ data: body, encoding: 'utf-8' });
 
 /** A window's peer, which vouches for a folder it asks a dev container in. */
 const peer = (): Peer & { notes: { method: string; params: unknown }[] } => {
@@ -1402,7 +1436,7 @@ it('reads a dev container\'s vault-named need again after a restart, for the own
   const how = await dropped.options.computers?.how('box', { command: 'true' });
   expect(how?.args).not.toContain('ANTHROPIC_API_KEY');
   expect(how?.env?.ANTHROPIC_API_KEY).toBeUndefined();
-  expect(dropped.lines.filter((one) => one.includes('box is reached without ANTHROPIC_API_KEY: machine need anthropicKey'))).toHaveLength(1);
+  expect(dropped.lines.filter((one) => one.includes('box is reached without ANTHROPIC_API_KEY (machine need anthropicKey'))).toHaveLength(1);
   await answered(dockerState, dockerHeld(dockerState).calls.length);
 });
 
@@ -1698,6 +1732,279 @@ it('finds an adopted container again by its folder, on a second connect and afte
   loaded.containers?.disconnect('one');
   loaded.containers?.disconnect('two');
   later.containers?.disconnect('three');
+});
+
+/*
+ * A connected environment's container is a computer, recorded beside the
+ * configuration under the id Docker gave it. Its environment id says what made
+ * it, and the owner its volume names pays for the time it is up: the stretch
+ * opens at the connect, so a stop that follows records one.
+ */
+it('lists a connected environment in computer:// with its owner, and meters it', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  writeFileSync(devState, JSON.stringify({ calls: [] }));
+  writeFileSync(dockerState, JSON.stringify({ machines: [], calls: [], passthrough: [] }));
+  const usage = meter();
+  const options = environmentOptions(devState, dockerState);
+  const silent = { message: () => {}, output: () => {}, close: () => {} };
+  const { options: loaded } = await load(options, [], configDir, false, { usage, hostName: 'box.local' });
+
+  const result = await loaded.containers?.connectEnvironment?.({
+    connectionId: 'env-one',
+    environmentId: 'env-1',
+    image: ENVIRONMENT_IMAGE,
+    name: 'Box',
+    owner: 'user:ana',
+  }, silent);
+  expect(result?.address).toBe('devcontainer:abc123');
+  expect(JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8'))).toMatchObject({
+    abc123: { adopted: true, environment: 'env-1', owner: 'user:ana' },
+  });
+  expect((await providerOf(loaded).list('computer://')).map((one) => one.name)).toContain('abc123');
+
+  // The stretch opened at the connect, so the stop that follows writes one.
+  await providerOf(loaded).write('computer://abc123/state', said('stopped'));
+  expect(usage.entries).toHaveLength(1);
+  expect(usage.entries[0]).toMatchObject({ kind: 'computer', computer: 'abc123', owner: 'user:ana' });
+});
+
+/*
+ * A volume made before the owner label existed names nobody, and its machine
+ * is the host's: the connect's own owner is not recorded, so the time is
+ * charged to the host's root connection.
+ */
+it('charges the host for an environment with no owner label', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  writeFileSync(devState, JSON.stringify({ calls: [] }));
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [],
+    volumes: {
+      ubuntu: { labels: { 'dev.container.volume': 'true', 'vscode.agents.environment': 'env-2' }, files: ['/workspaces/ubuntu'] },
+    },
+    calls: [],
+    passthrough: [],
+  }));
+  const usage = meter();
+  const options = environmentOptions(devState, dockerState);
+  const silent = { message: () => {}, output: () => {}, close: () => {} };
+  const { options: loaded } = await load(options, [], configDir, false, { usage, hostName: 'box.local' });
+
+  await loaded.containers?.connectEnvironment?.({
+    connectionId: 'env-two',
+    environmentId: 'env-2',
+    image: ENVIRONMENT_IMAGE,
+    name: 'Box',
+    owner: 'user:ana',
+  }, silent);
+  const records = JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8')) as Record<string, Record<string, unknown>>;
+  expect(records['abc123']).toMatchObject({ adopted: true, environment: 'env-2' });
+  expect(records['abc123']).not.toHaveProperty('owner');
+
+  await providerOf(loaded).write('computer://abc123/state', said('stopped'));
+  expect(usage.entries).toHaveLength(1);
+  expect(usage.entries[0]).toMatchObject({ kind: 'computer', computer: 'abc123', owner: 'root:box.local' });
+});
+
+/*
+ * A removal through VS Code's method closes what the connect opened: the
+ * containers and the volumes are the launcher's, and the record and the
+ * stretch are this plugin's. The listing drops the machine because its record
+ * is what made it one.
+ */
+it('closes a removed environment\'s stretch and forgets its record', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  writeFileSync(devState, JSON.stringify({ calls: [] }));
+  writeFileSync(dockerState, JSON.stringify({ machines: [], calls: [], passthrough: [] }));
+  const usage = meter();
+  const silent = { message: () => {}, output: () => {}, close: () => {} };
+  const { options: loaded } = await load(environmentOptions(devState, dockerState), [], configDir, false, { usage, hostName: 'box.local' });
+
+  await loaded.containers?.connectEnvironment?.({
+    connectionId: 'env-one',
+    environmentId: 'env-1',
+    image: ENVIRONMENT_IMAGE,
+    name: 'Box',
+    owner: 'user:ana',
+  }, silent);
+  expect((await providerOf(loaded).list('computer://')).map((one) => one.name)).toContain('abc123');
+
+  await expect(loaded.containers?.removeEnvironment?.('env-1', 'user:ana')).resolves.toBe(true);
+  expect(JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8'))).toEqual({});
+  expect((await providerOf(loaded).list('computer://')).map((one) => one.name)).not.toContain('abc123');
+  expect(usage.entries).toHaveLength(1);
+  expect(usage.entries[0]).toMatchObject({ kind: 'computer', computer: 'abc123', owner: 'user:ana' });
+});
+
+/*
+ * The owner check is the launcher's and runs before anything is closed or
+ * taken away, so another principal's attempt leaves the record and the
+ * owner's stretch alone.
+ */
+it('refuses another owner\'s removal and keeps the environment', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  writeFileSync(devState, JSON.stringify({ calls: [] }));
+  writeFileSync(dockerState, JSON.stringify({ machines: [], calls: [], passthrough: [] }));
+  const silent = { message: () => {}, output: () => {}, close: () => {} };
+  const { options: loaded } = await load(environmentOptions(devState, dockerState), [], configDir);
+
+  await loaded.containers?.connectEnvironment?.({
+    connectionId: 'env-one',
+    environmentId: 'env-1',
+    image: ENVIRONMENT_IMAGE,
+    name: 'Box',
+    owner: 'user:ana',
+  }, silent);
+
+  await expect(loaded.containers?.removeEnvironment?.('env-1', 'user:beto'))
+    .rejects.toThrow("Dev Container environment 'env-1' was made by another user.");
+  expect(JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8'))).toMatchObject({
+    abc123: { adopted: true, environment: 'env-1', owner: 'user:ana' },
+  });
+  expect((await providerOf(loaded).list('computer://')).map((one) => one.name)).toContain('abc123');
+});
+
+/*
+ * A `computer://` delete of an environment's machine is the environment's
+ * removal, not the runtime's: the workspace is a volume of this host's, so the
+ * containers, both volumes and the cached configuration go together, and the
+ * environment id is marked so a later connect is told it was deleted.
+ */
+it('removes an environment\'s containers, volumes and cached configuration on a delete', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  // The launcher keeps an environment's configuration under the temporary
+  // directory, so the test gives it one of its own to read afterwards.
+  const scratch = join(dir, 'tmp');
+  mkdirSync(scratch);
+  const cache = join(scratch, `ahpd-devcontainer-environments-${String(process.getuid?.() ?? 'user')}`, 'env-1');
+  // `os.tmpdir()` reads `TMPDIR` on POSIX and `TEMP`, then `TMP`, on Windows.
+  const names = ['TMPDIR', 'TEMP', 'TMP'] as const;
+  const before = names.map((name) => process.env[name]);
+  for (const name of names) process.env[name] = scratch;
+  try {
+    writeFileSync(devState, JSON.stringify({ calls: [] }));
+    writeFileSync(dockerState, JSON.stringify({ machines: [], volumes: {}, calls: [], passthrough: [] }));
+    const usage = meter();
+    const silent = { message: () => {}, output: () => {}, close: () => {} };
+    const { options: loaded } = await load(environmentOptions(devState, dockerState), [], configDir, false, { usage, hostName: 'box.local' });
+
+    await loaded.containers?.connectEnvironment?.({
+      connectionId: 'env-one',
+      environmentId: 'env-1',
+      image: ENVIRONMENT_IMAGE,
+      name: 'Box',
+      owner: 'user:ana',
+      persistUserState: true,
+    }, silent);
+    const held = JSON.parse(readFileSync(dockerState, 'utf8')) as { machines: unknown[]; volumes: Record<string, unknown> };
+    expect(held.machines).toHaveLength(1);
+    expect(Object.keys(held.volumes)).toEqual(expect.arrayContaining(['ubuntu']));
+    expect(Object.keys(held.volumes).filter((one) => one.startsWith('vscode-state-'))).toHaveLength(1);
+    expect(existsSync(join(cache, 'devcontainer.json'))).toBe(true);
+
+    await providerOf(loaded).delete('computer://abc123', false, 'user:ana');
+    expect(dockerHeld(dockerState).machines).toEqual([]);
+    const after = JSON.parse(readFileSync(dockerState, 'utf8')) as { volumes: Record<string, unknown> };
+    expect(Object.keys(after.volumes)).toEqual([]);
+    expect(existsSync(cache)).toBe(false);
+    expect(JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8'))).toEqual({});
+    expect(usage.entries).toHaveLength(1);
+    await expect(loaded.containers?.connectEnvironment?.({
+      connectionId: 'env-again',
+      environmentId: 'env-1',
+      image: ENVIRONMENT_IMAGE,
+      name: 'Box',
+      owner: 'user:ana',
+    }, silent)).rejects.toThrow("Dev Container 'Box' was deleted.");
+  }
+  finally {
+    names.forEach((name, at) => {
+      const was = before[at];
+      if (was === undefined) delete process.env[name];
+      else process.env[name] = was;
+    });
+  }
+});
+
+/*
+ * The owner check is the volume's, so a delete by another principal is refused
+ * in the launcher's words and leaves the machine, its volumes and its record
+ * where they are.
+ */
+it('refuses another owner\'s delete of an environment', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  writeFileSync(devState, JSON.stringify({ calls: [] }));
+  writeFileSync(dockerState, JSON.stringify({ machines: [], volumes: {}, calls: [], passthrough: [] }));
+  const silent = { message: () => {}, output: () => {}, close: () => {} };
+  const { options: loaded } = await load(environmentOptions(devState, dockerState), [], configDir);
+
+  await loaded.containers?.connectEnvironment?.({
+    connectionId: 'env-one',
+    environmentId: 'env-1',
+    image: ENVIRONMENT_IMAGE,
+    name: 'Box',
+    owner: 'user:ana',
+  }, silent);
+
+  await expect(providerOf(loaded).delete('computer://abc123', false, 'user:beto'))
+    .rejects.toThrow("Dev Container environment 'env-1' was made by another user.");
+  expect(JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8'))).toMatchObject({
+    abc123: { adopted: true, environment: 'env-1', owner: 'user:ana' },
+  });
+  expect((await providerOf(loaded).list('computer://')).map((one) => one.name)).toContain('abc123');
+});
+
+/*
+ * A volume with no owner label has no maker to compare, and only the host's own
+ * `root:` connection may remove it. A delete that carries one does.
+ */
+it('lets root delete an environment with no owner label', async () => {
+  const dir = temp();
+  const devState = join(dir, 'dev.json');
+  const dockerState = join(dir, 'docker.json');
+  const configDir = join(dir, 'config');
+  writeFileSync(devState, JSON.stringify({ calls: [] }));
+  writeFileSync(dockerState, JSON.stringify({
+    machines: [],
+    volumes: {
+      ubuntu: { labels: { 'dev.container.volume': 'true', 'vscode.agents.environment': 'env-2' }, files: ['/workspaces/ubuntu'] },
+    },
+    calls: [],
+    passthrough: [],
+  }));
+  const silent = { message: () => {}, output: () => {}, close: () => {} };
+  const { options: loaded } = await load(environmentOptions(devState, dockerState), [], configDir);
+
+  await loaded.containers?.connectEnvironment?.({
+    connectionId: 'env-two',
+    environmentId: 'env-2',
+    image: ENVIRONMENT_IMAGE,
+    name: 'Box',
+    owner: 'user:ana',
+  }, silent);
+
+  await expect(providerOf(loaded).delete('computer://abc123', false, 'root:example.com')).resolves.toBeUndefined();
+  expect(dockerHeld(dockerState).machines).toEqual([]);
+  const after = JSON.parse(readFileSync(dockerState, 'utf8')) as { volumes: Record<string, unknown> };
+  expect(Object.keys(after.volumes)).toEqual([]);
+  expect(JSON.parse(readFileSync(join(configDir, 'computers.json'), 'utf8'))).toEqual({});
 });
 
 /*

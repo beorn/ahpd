@@ -83,6 +83,13 @@ interface Entry {
   project?: string;
   probe?: Probe;
   adopted?: true;
+  /**
+   * The Dev Container environment an adopted container was made for.
+   *
+   * An environment's container is adopted as a computer, and its id is what a
+   * later removal uses to find the machine its own environment id names.
+   */
+  environment?: string;
   needs?: MadeNeed[];
   box?: SshBoxRecord;
 }
@@ -127,6 +134,7 @@ const entry = (said: unknown): Entry | undefined => {
   const team = one.team;
   const project = one.project;
   const adopted = one.adopted === true;
+  const environment = typeof one.environment === 'string' && one.environment !== '' ? one.environment : undefined;
   const probe = ((): Probe | undefined => {
     if (typeof one.probe !== 'object' || one.probe === null || Array.isArray(one.probe)) return undefined;
     const held = one.probe as Record<string, unknown>;
@@ -150,13 +158,14 @@ const entry = (said: unknown): Entry | undefined => {
     })
     : undefined;
   const box = boxOf(one.box);
-  if (owner === undefined && probe === undefined && !adopted && needs === undefined && box === undefined) return undefined;
+  if (owner === undefined && probe === undefined && !adopted && environment === undefined && needs === undefined && box === undefined) return undefined;
   return {
     ...(owner === undefined ? {} : { owner }),
     ...(typeof team === 'string' && team !== '' ? { team } : {}),
     ...(typeof project === 'string' && project !== '' ? { project } : {}),
     ...(probe === undefined ? {} : { probe }),
     ...(adopted ? { adopted } : {}),
+    ...(environment === undefined ? {} : { environment }),
     ...(needs === undefined ? {} : { needs }),
     ...(box === undefined ? {} : { box }),
   };
@@ -280,19 +289,58 @@ export const adoptedOf = (configDir: string, log: (line: string, level?: LogLeve
  * none is: it is still a computer, listed and found again by its folder, and
  * its time is the host's. An owner already recorded is kept, so the first
  * person to adopt it is the one it is charged to.
+ *
+ * An environment's container is recorded with the environment id that made
+ * it, which is what a later removal finds the machine by. The id is written
+ * even where the owner is already held, so a record made before this was kept
+ * learns it.
  */
 export const claimAdopted = (
   configDir: string,
   id: string,
-  said: Partial<Owned>,
+  said: Partial<Owned> & { environment?: string },
   log: (line: string, level?: LogLevel) => void,
 ): void => {
   const held = writable(configDir, log);
   if (held === undefined) return;
   const was = held[id];
-  if (was?.adopted === true && (was.owner !== undefined || said.owner === undefined)) return;
-  write(configDir, { ...held, [id]: { ...was, ...(was?.owner === undefined ? said : {}), adopted: true } }, log);
+  const environment = said.environment ?? was?.environment;
+  const kept = was?.adopted === true && (was.owner !== undefined || said.owner === undefined);
+  if (kept && environment === was?.environment) return;
+  const next = kept
+    ? { ...was, adopted: true as const }
+    : { ...was, ...(was?.owner === undefined ? said : {}), adopted: true as const };
+  write(configDir, { ...held, [id]: { ...next, ...(environment === undefined ? {} : { environment }) } }, log);
 };
+
+/**
+ * The machine an environment was recorded as, or nothing when this file has no
+ * entry naming it.
+ *
+ * An environment's container carries no label of ours, so the record beside the
+ * configuration is the only place the environment id and the machine id are
+ * held together.
+ */
+export const machineOfEnvironment = (
+  configDir: string,
+  environmentId: string,
+  log: (line: string, level?: LogLevel) => void,
+): string | undefined =>
+  Object.entries(read(configDir, log) ?? {})
+    .find(([, held]) => held.environment === environmentId)?.[0];
+
+/**
+ * The environment an adopted machine was made for, or nothing when its record
+ * names none.
+ *
+ * This is what tells a `computer://` delete that the machine is an
+ * environment's, whose containers and volumes go together.
+ */
+export const environmentOf = (
+  configDir: string,
+  id: string,
+  log: (line: string, level?: LogLevel) => void,
+): string | undefined => read(configDir, log)?.[id]?.environment;
 
 /**
  * What one userEnvProbe run found for a machine, or nothing when this file has

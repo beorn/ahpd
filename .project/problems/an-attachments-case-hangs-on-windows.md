@@ -36,7 +36,4 @@ Run the failed job again, or push the next commit.
 
 ## Fix
 
-Candidates, none chosen:
-
-1. Make `until` name what it waited for in its error, and record the fake CLI's state file at the time out, so the next sighting shows the cause.
-2. Write the fake CLI's state file to a temporary name and rename it into place, so a reader never sees half of it.
+Planned in [container/20261202-2042-an-attachments-wait-names-its-state](../plans/container/20261202-2042-an-attachments-wait-names-its-state/plan.md): the waits end by the clock and name what they waited for, with what the scripted CLIs held. The cause gets its own fix once a run records it. The rename the second candidate named is built already in `docker.mjs`.

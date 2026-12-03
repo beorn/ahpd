@@ -228,3 +228,50 @@ it('asks about a marked host shell\'s call as a shell command, which the owner\'
     permissionKind: 'shell', shellLanguage: 'bash', shellCommand: 'make test',
   });
 });
+
+it('names the shell folder and the machine on a host shell\'s question, and neither on Claude\'s own Bash', async () => {
+  const shell: BoundTool = {
+    definition: { name: 'bash', inputSchema: { type: 'object', properties: { command: { type: 'string' } } } },
+    overridesBuiltInTool: true,
+    run: async () => 'ran',
+  };
+  // The shell moves while the session runs: the question reads the directory
+  // at the moment it asks, so a `cd` since the last command is what it names.
+  let directory = 'top';
+  const { session, sent } = await open([shell], { shellDirectory: () => directory, computerName: 'box' });
+  session.sendMessage('t1', 'run the tests');
+  await settle();
+
+  directory = 'sub';
+  void sdk.canUseTool!('mcp__host__bash', { command: 'make test' }, { toolUseID: 'toolu_host' });
+  await settle();
+  expect(sent.find((one) => one.type === 'chat/toolCallReady' && one.toolCallId === 'toolu_host')?._meta).toEqual({
+    'vscode.terminalWorkingDirectory': 'sub',
+    'vscode.terminalEnvironment': 'box',
+  });
+
+  // Claude's own Bash runs in the CLI's shell, which names no folder to the
+  // host and is not the machine the session was given: its call keeps its kind
+  // and gains neither key.
+  const own = await open([], { shellDirectory: () => 'sub', computerName: 'box' });
+  own.session.sendMessage('t1', 'run the tests');
+  await settle();
+  void sdk.canUseTool!('Bash', { command: 'make test' }, { toolUseID: 'toolu_own' });
+  await settle();
+  expect(own.sent.find((one) => one.type === 'chat/toolCallStart' && one.toolCallId === 'toolu_own')?._meta).toEqual({
+    toolKind: 'terminal',
+  });
+  expect(own.sent.filter(
+    (one) => bag(one._meta)['vscode.terminalWorkingDirectory'] !== undefined || bag(one._meta)['vscode.terminalEnvironment'] !== undefined,
+  )).toEqual([]);
+
+  // A session on the host names no machine, which is what the key's absence says.
+  const onHost = await open([shell], { shellDirectory: () => 'sub' });
+  onHost.session.sendMessage('t1', 'run the tests');
+  await settle();
+  void sdk.canUseTool!('mcp__host__bash', { command: 'make test' }, { toolUseID: 'toolu_onhost' });
+  await settle();
+  expect(onHost.sent.find((one) => one.type === 'chat/toolCallReady' && one.toolCallId === 'toolu_onhost')?._meta).toEqual({
+    'vscode.terminalWorkingDirectory': 'sub',
+  });
+});

@@ -1,7 +1,7 @@
 ---
 title: An ACP session says what it was given
 domain: acp
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -76,9 +76,9 @@ The facts were checked at `56177b1ec`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-opening-answers-meta-is-kept](task-01-the-opening-answers-meta-is-kept.md) | todo | - |
-| [02 - a-session-says-whether-it-has-host-tools](task-02-a-session-says-whether-it-has-host-tools.md) | todo | 01 |
-| [03 - dropped-updates-are-counted](task-03-dropped-updates-are-counted.md) | todo | 01 |
+| [01 - the-opening-answers-meta-is-kept](task-01-the-opening-answers-meta-is-kept.md) | done | - |
+| [02 - a-session-says-whether-it-has-host-tools](task-02-a-session-says-whether-it-has-host-tools.md) | done | 01 |
+| [03 - dropped-updates-are-counted](task-03-dropped-updates-are-counted.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -88,8 +88,8 @@ The facts were checked at `56177b1ec`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-opening-answers-meta-is-kept.md](task-01-the-opening-answers-meta-is-kept.md).
+- **Done so far:** tasks 01, 02 and 03 are done: the opening `_meta`, `ahpd.hostTools` and `ahpd.droppedUpdates`.
+- **Next action:** none; every task is done, and the reviewer runs the suites.
 - **Open questions:** none.
 - **Watch out for:** the host fills `session/metaChanged` from `sessionState()`, and the action replaces the map whole.
   So every key must be on `sessionState()` before agent-acp emits the action.

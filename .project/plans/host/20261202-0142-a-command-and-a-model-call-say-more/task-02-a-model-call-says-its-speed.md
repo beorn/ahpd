@@ -1,6 +1,6 @@
 ---
 title: A model call says its speed
-status: todo
+status: done
 depends: []
 layer: "agent-claude"
 refs:

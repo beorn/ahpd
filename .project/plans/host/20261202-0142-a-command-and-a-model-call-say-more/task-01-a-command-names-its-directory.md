@@ -1,6 +1,6 @@
 ---
 title: A command names its directory
-status: todo
+status: done
 depends: []
 layer: "sdk, agent-claude, agent-acp"
 refs:

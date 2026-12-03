@@ -1,6 +1,6 @@
 ---
 title: A session says whether it has host tools
-status: todo
+status: done
 depends: [task-01-the-opening-answers-meta-is-kept.md]
 layer: "agent-acp"
 refs:

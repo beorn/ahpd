@@ -1,7 +1,7 @@
 ---
 title: A removed workspace detaches its sessions
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -50,7 +50,7 @@ window removes a workspace -> vscode/detachSessionsFromWorkspace {workspaceFiles
 | A session that fails keeps its record; the call detaches the others, then rejects | https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2629-L2660 | 01 |
 | Workspace files are compared as the host's file system compares paths | https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2629-L2660 | 01 |
 | The method is behind `session:folders` | (defaulted: the grant on the multi-root folder actions it undoes) | 01 |
-| A relayed connection is refused | https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2629-L2660 | 01 |
+| A relayed connection is refused: one a hub or an outer host carries, over stdio or a node's own token, answered `-32600` | Softov, 2026-12-02: "Both"; https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4412-L4417 | 01 |
 
 ## Proposed architecture
 
@@ -63,7 +63,7 @@ window removes a workspace -> vscode/detachSessionsFromWorkspace {workspaceFiles
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - detach-sessions-from-a-workspace](task-01-detach-sessions-from-a-workspace.md) | todo | - |
+| [01 - detach-sessions-from-a-workspace](task-01-detach-sessions-from-a-workspace.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -71,10 +71,10 @@ window removes a workspace -> vscode/detachSessionsFromWorkspace {workspaceFiles
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-detach-sessions-from-a-workspace.md](task-01-detach-sessions-from-a-workspace.md).
+- **Done so far:** [task-01-detach-sessions-from-a-workspace.md](task-01-detach-sessions-from-a-workspace.md) - the method, the `session:folders` grant, the relayed marker on stdio and node connections, the docs line, and `packages/sdk/test/detach-workspace.test.ts`.
+- **Next action:** nothing left to build; the reviewer runs the sdk suite and `check-windows`.
 - **Open questions:** none.
-- **Watch out for:** a stored session that is not loaded changes in the store only, with no notification.
+- **Watch out for:** the refusal is checked after the params on a relayed call, so a malformed call there answers `-32602`; a stored session that is not loaded changes in the store only, with no notification.
 
 ## Final verification checklist
 

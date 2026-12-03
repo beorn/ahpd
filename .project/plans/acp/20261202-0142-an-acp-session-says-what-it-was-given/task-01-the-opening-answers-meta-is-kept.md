@@ -1,6 +1,6 @@
 ---
 title: The opening answer's _meta is kept
-status: todo
+status: done
 depends: []
 layer: "agent-acp"
 refs:

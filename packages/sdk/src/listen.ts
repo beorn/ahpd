@@ -60,6 +60,7 @@ const silentOf = (held: Connected | Raw): Silent | undefined => ('raw' in held ?
 const openedOf = (seen: {
   url?: string | undefined;
   node?: string | undefined;
+  relayed?: boolean | undefined;
   socket?: number | undefined;
   address?: string | undefined;
   forwardedFor?: string | undefined;
@@ -71,6 +72,7 @@ const openedOf = (seen: {
     ...(seen.url === undefined ? {} : { url: seen.url }),
     ...(path === '' ? {} : { path }),
     ...(seen.node === undefined ? {} : { node: seen.node }),
+    ...(seen.relayed === undefined ? {} : { relayed: seen.relayed }),
     ...(seen.socket === undefined ? {} : { socket: seen.socket }),
     ...(seen.address === undefined ? {} : { address: seen.address }),
     ...(seen.forwardedFor === undefined ? {} : { forwardedFor: seen.forwardedFor }),
@@ -785,7 +787,9 @@ export async function overStdio(options: StdioOptions, onConnect: OnConnect): Pr
   }, boundingOf(options));
   // Never raw: there is no join path over a pipe, so nothing here is a node's.
   // The one pipe is socket one, which is the number its frames are tapped under.
-  const connected = onConnect(peer, undefined, options.root !== false, openedOf({ socket: 1 }));
+  // Relayed, because a process holding both ends of this pipe is an outer host
+  // carrying the frames, which is why this transport exists.
+  const connected = onConnect(peer, undefined, options.root !== false, openedOf({ socket: 1, relayed: true }));
 
   /** The one ending, so a close and an end cannot both release the connection. */
   const finish = (): void => {

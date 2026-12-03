@@ -665,6 +665,27 @@ export interface DevContainerOptions {
   log?: (line: string, level?: LogLevel) => void;
 }
 
+/**
+ * What an environment's connect answers beside the port's own result.
+ *
+ * The plugin records the container as a computer, under the id Docker gave it
+ * and the owner the environment's volume names. The owner is read from the
+ * volume rather than from the connect, so a volume with no owner label leaves
+ * the machine the host's.
+ */
+export interface EnvironmentConnectResult extends ContainerConnectResult {
+  /** The container id the connect reached, which is the machine's id. */
+  containerId: string;
+  /** The owner the environment's volume records, when it records one. */
+  environmentOwner?: Owner;
+}
+
+/** The launcher's own port, with the environment connect's extra answers. */
+export interface DevContainerPort extends ContainerPort {
+  connectEnvironment(options: ContainerEnvironmentConnect, sink: ContainerSink): Promise<EnvironmentConnectResult>;
+  removeEnvironment(environmentId: string, owner?: Owner): Promise<boolean>;
+}
+
 /** One line at a time, with the half of a line that has not arrived yet held. */
 const lines = (handle: (line: string) => void): (chunk: string) => void => {
   let tail = '';
@@ -839,7 +860,7 @@ const stop = (child: ChildProcessWithoutNullStreams): Promise<void> => new Promi
  * pipes are the relay's. Nothing else is remembered, because nothing else is
  * this host's - the container belongs to the CLI and the workspace.
  */
-export const devContainer = (options: DevContainerOptions = {}): ContainerPort => {
+export const devContainer = (options: DevContainerOptions = {}): DevContainerPort => {
   const command = options.command ?? 'devcontainer';
   const base = options.args ?? [];
   const docker = options.docker ?? { command: 'docker', args: [] };
@@ -1565,7 +1586,7 @@ export const devContainer = (options: DevContainerOptions = {}): ContainerPort =
      * the reference host's own sequence, and the host inside it is started the
      * same way a folder's is.
      */
-    connectEnvironment: async (one: ContainerEnvironmentConnect, sink: ContainerSink): Promise<ContainerConnectResult> => {
+    connectEnvironment: async (one: ContainerEnvironmentConnect, sink: ContainerSink): Promise<EnvironmentConnectResult> => {
       if (plugins.length === 0) {
         throw new Error('The host inside the container would have no backend and would not start. Name at least one under the computer plugin\'s devcontainer.plugins - "@ahpd/agent-cofold" runs this way and no other');
       }
@@ -1606,7 +1627,12 @@ export const devContainer = (options: DevContainerOptions = {}): ContainerPort =
       }
       try {
         const supported = await inspectSandbox(sink, prepared.containerId);
-        return { ...await startHost(one.connectionId, sink, prepared), sandboxSupported: supported };
+        return {
+          ...await startHost(one.connectionId, sink, prepared),
+          sandboxSupported: supported,
+          containerId: prepared.containerId,
+          ...(prepared.owner === undefined ? {} : { environmentOwner: prepared.owner }),
+        };
       }
       catch (error) {
         liveEnvironments.delete(one.connectionId);

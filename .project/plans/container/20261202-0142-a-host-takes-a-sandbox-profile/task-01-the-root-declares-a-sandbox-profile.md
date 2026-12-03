@@ -1,6 +1,6 @@
 ---
 title: The root declares a sandbox profile
-status: todo
+status: done
 depends: []
 layer: "computer"
 refs:
@@ -32,3 +32,4 @@ The root schema that the computer plugin declares holds `sandboxProfile {id, nam
 
 ## Resume
 
+Done on 2026-12-02. The computer test file the plan names does not exist; the declared schema is tested in `packages/computer/test/computer-sandbox.test.ts`, which was updated instead.

@@ -112,6 +112,14 @@ export interface PreparedEnvironment {
   volumeName: string;
   /** The id labels the container was made with, which name it in later commands. */
   idLabels: string[];
+  /**
+   * The owner the volume records, when it records one.
+   *
+   * Read back from the volume rather than taken from the connect, because a
+   * volume made before the owner label existed names nobody and the host pays
+   * for the container.
+   */
+  owner?: Owner;
 }
 
 /** One JSON object from a command's output, or nothing. */
@@ -376,7 +384,9 @@ export const prepareEnvironment = async (
   const existingVolumes = await listVolumes(commands.docker);
   const volumeName = await findEnvironmentVolume(commands.docker, source.environmentId)
     ?? await createEnvironmentVolume(commands.docker, source.environmentId, source.image, existingVolumes, source.owner);
-  refuseAnotherOwner(source.environmentId, await volumeLabels(commands.docker, volumeName), source.owner);
+  const labels = await volumeLabels(commands.docker, volumeName);
+  refuseAnotherOwner(source.environmentId, labels, source.owner);
+  const owner = recordedOwner(labels);
   await prepareOwnerOnlyDirectory(cacheDirectory);
   const idLabels = environmentIdLabels(volumeName);
   const workspace = `${ENVIRONMENT_VOLUME_TARGET}/${volumeName}`;
@@ -505,6 +515,7 @@ export const prepareEnvironment = async (
     remoteWorkspaceFolder: workspace,
     volumeName,
     idLabels,
+    ...(owner === undefined ? {} : { owner }),
   };
 };
 

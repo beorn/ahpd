@@ -31,12 +31,20 @@ A profile's `runtime` names what makes the machine: `docker`, `ssh`, `libvirt` o
 `docker` and `ssh` are built; container/05 p8 adds the others.
 A machine id records which runtime made it, so several runtimes can serve one host.
 
-## One computer, two recipes
+## One computer, three recipes
 
 A `docker` machine is made from an image, a manifest and the mounts a person or the deployment names.
 A dev container is made from a folder's own `devcontainer.json` by the Dev Container CLI's `up`, which decides the image, the features, the mounts and the user.
-A create body picks between them with a flat `source` field: `image` reads the image fields and ignores the folder, `devcontainer` requires the folder, and any other value is refused.
-Both carry `ahpd.computer=1`, so both are listed, picked and reached as `computer://<id>`; a dev container also carries `ahpd.devcontainer.folder=<folder>`, which is how a listing and the picker know a folder already has its computer.
+An environment is the third recipe: `vscode/devContainers/connectEnvironment` makes a container from one of VS Code's images, with no folder on this host.
+Its workspace is a Docker volume.
+The host records it in `computers.json` under the id Docker gave it, with its environment id and the owner its volume names.
+An environment carries neither label, so the host lists, picks and reaches it through that record.
+Its up time is charged to the owner there, or to the host when it names nobody.
+A `computer://` delete of it removes its containers and its workspace and state volumes, and its record goes with them.
+A create body picks between the image and the folder with a flat `source` field.
+`image` reads the image fields and ignores the folder, `devcontainer` requires the folder, and any other value is refused.
+An image machine and a dev container carry `ahpd.computer=1`, so both are listed, picked and reached as `computer://<id>`.
+A dev container also carries `ahpd.devcontainer.folder=<folder>`, which is how a listing and the picker know a folder already has its computer.
 Every command in a dev container, the relay's nested host included, runs through `docker exec` with the user, environment and working folder read from the container's `devcontainer.metadata` label plus one `userEnvProbe` run when the container is made, per [A dev container is made by the Dev Container CLI and reached by docker exec](../../decisions/a-dev-container-is-reached-by-docker-exec.md).
 A dev container outlives the connection and the client that made it, and destroying the computer removes the container, never the folder or its `devcontainer.json`.
 A container made by hand with `devcontainer up` carries only the CLI's `devcontainer.local_folder=<folder>`, is not listed, and is adopted by a `connect` for that folder rather than duplicated; the adoption is recorded in `computers.json`, which lists it from then on.

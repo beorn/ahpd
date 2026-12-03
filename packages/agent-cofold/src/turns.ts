@@ -135,6 +135,9 @@ export const createTurns = (ctx: SessionContext): Turns => {
     cancelled: () => ctx.cancelRequested,
     // What the host decides a question by.
     confirmationOf: (name, input) => confirmationOf(name, input, ctx.where, shellLanguageOf(options.shell)),
+    // Where a shell call would run, and the machine's name where it runs in one.
+    where: ctx.where,
+    ...(start.computerName === undefined ? {} : { computerName: start.computerName }),
     // A failed turn can be put back when there is a point to truncate to: the
     // last message of the turn before, or, for a conversation's first turn, no
     // session at all. A turn before it that nobody named a point for is one

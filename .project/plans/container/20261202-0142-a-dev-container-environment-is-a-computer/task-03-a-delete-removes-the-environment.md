@@ -1,6 +1,6 @@
 ---
 title: A delete removes the environment
-status: todo
+status: done
 depends: [task-02-a-removed-environment-closes-its-record.md]
 layer: "computer"
 refs:
@@ -34,4 +34,9 @@ A `computer://` delete of an environment's machine removes its containers and it
 - `pnpm --filter @ahpd/computer test`, green.
 
 ## Resume
+
+- **Done so far:** `owners.ts` reads an entry's environment with `environmentOf`. `made.remove` takes the environment's removal when the record names one, holding the launcher's call in `environmentRemoval`, and the runtime's own removal otherwise; both end in `forgetMachine`. The deleting principal reaches it through `provider.destroy` and `ComputerProvider.delete`, whose `owner` comes from `resourceDelete`, and through `ComputerRuntime.remove(id, owner)`.
+- **Next action:** none for this task.
+- **Open questions:** none.
+- **Watch out for:** the owner argument was threaded through `runtime.ts` and `provider.ts`, which the task's Files did not list but the deleting principal cannot reach `made.remove` without. A machine with an environment entry on a host whose launcher is off is refused rather than removed by the runtime, because that would leave its volumes. The delete test sets `TMPDIR` because the plugin does not forward `devcontainer.environmentCache`.
 

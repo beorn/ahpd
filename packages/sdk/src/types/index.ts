@@ -35,7 +35,7 @@ export type { Account, Offered } from './probe.js';
 export type { Agent, ImportedConversation, Listed, Start, BoundTool, ToolCallFacts, ToolDisplay, Endpoint, ToolEffects, RestoredSubagent, SessionAt, SessionMachine, SessionPlace, McpServer, StdioMcpServer, HttpMcpServer, ConfiguredMcpServer, ConfiguredStdioMcpServer, ConfiguredHttpMcpServer, ToolResultResource, PendingConfirmation, SchemaPolicy } from './agent.js';
 export type { ManagedSettingsPermissions, PermissionKind } from './permissions.js';
 export type {
-  SandboxConfigValue, SandboxEnabledValue, SandboxFileSystemSetting, SandboxMaskedCredentials, SandboxUserConfiguredPaths,
+  SandboxConfigValue, SandboxEnabledValue, SandboxFileSystemSetting, SandboxMaskedCredentials, SandboxProfile, SandboxUserConfiguredPaths,
   SessionSandboxEnabled, SessionSandboxPolicy, SessionSandboxState,
 } from './sandbox.js';
 export type { DirectoryNeed, FileNeed, EnvNeed, CopyNeed, PartNeed, StateNeed, Seed, ResolvedSeed, StateMode, MachineNeed, NeedKind, ResolvedNeed } from './machine.js';

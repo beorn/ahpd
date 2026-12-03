@@ -3,9 +3,8 @@ import { realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { computerId, computerSource, machineRefusal, openComputer } from '../machines/computers.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
-import { sessionSandboxConfig } from '../sandbox.js';
-import { SANDBOX_ENABLED_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
-import type { SandboxConfigValue } from '../types/sandbox.js';
+import { rootSandboxConfig, sessionSandboxConfig } from '../sandbox.js';
+import { SANDBOX_ENABLED_KEY } from '../types/sandbox.js';
 import type { Scope } from '../usage/scopes.js';
 import type { BroughtBack } from '../types/computers.js';
 import type { Principal } from '../types/users.js';
@@ -565,7 +564,7 @@ export function createMachines(ctx: HostContext): Machines {
     // to host it, as VS Code prepares a dev container it starts with the
     // sandbox enabled.
     const sandbox = sessionSandboxConfig(
-      ctx.rootConfig[SANDBOX_ROOT_KEY] as SandboxConfigValue | undefined,
+      rootSandboxConfig(ctx.rootConfig),
       config[SANDBOX_ENABLED_KEY],
       options.managedSettingsSandbox,
       undefined,

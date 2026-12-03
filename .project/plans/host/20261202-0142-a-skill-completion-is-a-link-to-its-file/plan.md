@@ -1,7 +1,7 @@
 ---
 title: A skill completion is a link to its file
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -65,8 +65,8 @@ message -> attachments -> a skill resource skipped: no copy, no reference, no co
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-skill-completion-is-a-resource](task-01-a-skill-completion-is-a-resource.md) | todo | 02 |
-| [02 - a-skill-resource-is-not-a-file](task-02-a-skill-resource-is-not-a-file.md) | todo | - |
+| [01 - a-skill-completion-is-a-resource](task-01-a-skill-completion-is-a-resource.md) | done | 02 |
+| [02 - a-skill-resource-is-not-a-file](task-02-a-skill-resource-is-not-a-file.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -75,10 +75,10 @@ message -> attachments -> a skill resource skipped: no copy, no reference, no co
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-02-a-skill-resource-is-not-a-file.md](task-02-a-skill-resource-is-not-a-file.md), then the ahpw plan, then task 01.
+- **Done so far:** planned 2026-12-02 from the brief; task 02 and then task 01 built.
+- **Next action:** the reviewer runs the sdk suites and merges this with the ahpw companion plan.
 - **Open questions:** none.
-- **Watch out for:** the old shape, `_meta.uri` on a simple attachment, is deprecated in VS Code; do not send it.
+- **Watch out for:** the old shape, `_meta.uri` on a simple attachment, is deprecated in VS Code; do not send it. The ahpw companion plan must merge with this one, or ahpw's menu loses its skills. The VS Code copies of the four refs were not in `/home/softov/tmp/vscode-ref/`; the shapes come from the brief at `git://56177b1ec`.
 
 ## Final verification checklist
 

@@ -8,13 +8,10 @@ import type { Handlers } from './handlers.js';
 import type { Opening } from './opening.js';
 import type { Turn } from './turn.js';
 
-/** A turn handed while the server ran another: what `sendMessage` was handed. */
 /** Whether a session was offered the host's own tools, and why not when it was not. */
-export interface HostToolsAnswer {
-  available: boolean;
-  reason?: string;
-}
+export type HostToolsAnswer = { available: true } | { available: false; reason: string };
 
+/** A turn handed while the server ran another: what `sendMessage` was handed. */
 export interface PendingTurn {
   turnId: string;
   text: string;
@@ -248,9 +245,17 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
   /**
    * Whether this session was offered the host's own tools, as the last opening
    * decided it, with the reason when it was not. Published in the summary's
-   * `_meta` as `ahpd/hostTools`; absent when the host offers its sessions no tools.
+   * `_meta` as `ahpd.hostTools` and the fork's existing `ahpd/hostTools`.
+   * It is absent when the host offers its sessions no tools.
    */
   hostTools: HostToolsAnswer | undefined;
+  /**
+   * How many ACP updates this bridge dropped since the server process started.
+   *
+   * An update for another ACP session id and one from a server the session let
+   * go of are dropped with nothing else to show for it.
+   */
+  droppedUpdates: number;
   /** Whether the server said it can be asked to close that conversation. */
   closes: boolean;
   /**

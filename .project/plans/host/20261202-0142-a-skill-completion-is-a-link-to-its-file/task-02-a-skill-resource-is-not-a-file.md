@@ -1,6 +1,6 @@
 ---
 title: A skill resource is not a file
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -35,3 +35,4 @@ A `resource` attachment with `displayKind: 'skill'` is kept on the message as se
 
 ## Resume
 
+Done: `isRewritableAttachment` answers false for a skill resource, and `written` leaves one as sent so a message that carries another attachment still copies nothing. `filesOf` returns no file for it, and `partsOf` skips it before `partOf` runs, so it gets no part and no reference line. Tests in `attachments.test.ts` and `host-attachments.test.ts`.

@@ -1,12 +1,13 @@
 import { expect, it } from 'vitest';
-import { createHost } from '../src/host.js';
+import { createHost, GATE, ROOT } from '../src/host.js';
 import { createSandbox } from '../src/host/sandbox.js';
 import { SANDBOX_ENABLED_PROPERTY } from '../src/types/sandbox.js';
 import { echo } from '../../../examples/echo/agent.js';
+import { directory, hello, signIn, watching } from './users-gate-helpers.js';
 import type { HostContext } from '../src/host/context.js';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { Bag } from '../src/types/common.js';
-import type { ComputerPort } from '../src/types/computers.js';
+import type { ComputerPort, MachineSource } from '../src/types/computers.js';
 import type { Peer } from '../src/types/rpc.js';
 
 /*
@@ -56,6 +57,12 @@ const REFUSAL = 'computer://box cannot host the sandbox: bubblewrap (bwrap) not 
 const port = (): ComputerPort => ({
   how: async () => ({ command: 'true', args: [] }),
   sandboxSupport: async (id) => (id === 'box' ? REFUSAL : undefined),
+});
+
+/** A computers port that makes a machine from any source and keeps what it was asked. */
+const making = (sources: MachineSource[]): ComputerPort => ({
+  how: async () => ({ command: 'true', args: [] }),
+  create: async (source) => { sources.push(source); return 'made'; },
 });
 
 const opened = async (notes: Note[], options: Parameters<typeof createHost>[0]) => {
@@ -375,4 +382,85 @@ it('applies every chat\'s sandbox again when the root sandbox settings move', as
   });
   await settle();
   expect(sandboxStateOf(await stateOf(client, uri))).toMatchObject({ chats: { [chat]: { enabled: true } }, enabled: true });
+});
+
+/*
+ * A change of the assigned sandbox profile applies every chat's sandbox again,
+ * as a change of the root `sandbox` does: the profile is laid over the root
+ * settings before a chat's selection and the floor resolve it.
+ */
+it('applies every chat\'s sandbox again when the assigned profile moves', async () => {
+  const client = await opened([], { path: DIR, agents: [switched([])], computers: port() });
+  const uri = 'echo:/profiled';
+  await client.handle({ method: 'createSession', params: { channel: uri, provider: 'echo' } });
+  await settle();
+  const chat = String((await stateOf(client, uri)).defaultChat);
+  expect(sandboxStateOf(await stateOf(client, uri))).toMatchObject({ chats: { [chat]: { enabled: false } } });
+
+  await client.handle({
+    method: 'dispatchAction',
+    params: {
+      channel: 'ahp-root://',
+      clientSeq: 2,
+      action: { type: 'root/configChanged', config: { sandboxProfile: { id: 'p1', name: 'Strict', sandbox: { enabled: 'on' } } } },
+    },
+  });
+  await settle();
+  expect(sandboxStateOf(await stateOf(client, uri))).toMatchObject({ chats: { [chat]: { enabled: true } }, enabled: true });
+
+  // `{}` clears the profile, and the chat is back to the root sandbox alone.
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: 'ahp-root://', clientSeq: 3, action: { type: 'root/configChanged', config: { sandboxProfile: {} } } },
+  });
+  await settle();
+  expect(sandboxStateOf(await stateOf(client, uri))).toMatchObject({ chats: { [chat]: { enabled: false } }, enabled: false });
+});
+
+/*
+ * A new session's machine reads the root `sandbox` with the assigned profile
+ * laid over it: a profile that turns the sandbox on makes a machine that hosts
+ * the runtime, as a root `sandbox` that turns it on does.
+ */
+it('reads the merged root sandbox for a new session\'s machine', async () => {
+  const sources: MachineSource[] = [];
+  const client = await opened([], { path: DIR, agents: [switched([])], computers: making(sources) });
+  await client.handle({
+    method: 'dispatchAction',
+    params: {
+      channel: 'ahp-root://',
+      clientSeq: 1,
+      action: { type: 'root/configChanged', config: { sandboxProfile: { id: 'p1', name: 'Strict', sandbox: { enabled: 'on' } } } },
+    },
+  });
+  await settle();
+  await client.handle({ method: 'createSession', params: { channel: 'echo:/machine', provider: 'echo', config: { computer: 'disposable:box' } } });
+  await settle();
+  expect(sources.at(-1)).toMatchObject({ source: 'disposable:box', sandbox: true });
+});
+
+/*
+ * Writing the profile changes the sandbox every chat on the host starts from,
+ * so it needs `config:change`, as every other root key does.
+ */
+it('needs config:change to push a sandbox profile, and refuses a member without it', async () => {
+  expect(GATE.dispatchNeeds(ROOT, 'other', {
+    type: 'root/configChanged', config: { sandboxProfile: { id: 'p1', name: 'Strict', sandbox: { enabled: 'on' } } },
+  })).toBe('config:change');
+
+  const seen = watching();
+  const host = createHost({ path: DIR, agents: [echo({ path: DIR, pace: 0 })], users: directory({ m: [] }) });
+  const client = host.accept(seen);
+  await hello(client, 'm');
+  await signIn(client, 'm');
+  client.handle({
+    method: 'dispatchAction',
+    params: { channel: ROOT, action: { type: 'root/configChanged', config: { sandboxProfile: { id: 'p1', name: 'Strict', sandbox: { enabled: 'on' } } } } },
+  });
+  await settle();
+  await host.close();
+  const refusals = seen.seen
+    .filter((one) => one.method === 'action' && typeof one.params.rejectionReason === 'string')
+    .map((one) => String(one.params.rejectionReason));
+  expect(refusals).toEqual(['m may not config:change here']);
 });

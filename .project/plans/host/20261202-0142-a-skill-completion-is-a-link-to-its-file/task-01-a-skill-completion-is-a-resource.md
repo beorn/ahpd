@@ -1,6 +1,6 @@
 ---
 title: A skill completion is a resource
-status: todo
+status: done
 depends:
   - task-02-a-skill-resource-is-not-a-file.md
 layer: "sdk"
@@ -35,3 +35,4 @@ A skill with a file is offered as `{type: 'resource', uri, label: '/name', displ
 
 ## Resume
 
+Done: `own` keeps each leaf's `uri`, and `skillsOf` maps a skill's name to its leaf's `uri`. A skill whose uri is `file:` answers `{type: 'resource', uri, label: '/name', displayKind: 'skill'}` with only `description` and `argumentHint` in `_meta`. A skill with no file, an `agent-builtin:` uri and every other command keep the command shape, and the insert text and range are unchanged. Test in `host-harness.test.ts`.

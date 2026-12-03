@@ -1623,7 +1623,21 @@ export function createSpawn(ctx: HostContext): Spawn {
        * and a backend given the raw port would get none of the three.
        */
       ...(options.resources !== undefined ? { resources: heldResources(options.resources) } : {}),
-      ...(options.terminals !== undefined ? { terminals: ctx.heldTerminals(options.terminals, uri, chatUri) } : {}),
+      ...(options.terminals !== undefined ? {
+        terminals: ctx.heldTerminals(options.terminals, uri, chatUri),
+        /*
+         * The directory the session's shell is in at the moment a backend
+         * asks, which a command's question carries: the shell's own once its
+         * integration has said where it moved, and where a shell would start
+         * before there is one.
+         */
+        shellDirectory: () => ctx.shells.directoryOf(uri, chatUri),
+      } : {}),
+      /*
+       * The machine's name, where the session was told to run in one: what a
+       * command's question says as `vscode.terminalEnvironment`.
+       */
+      ...(machine === undefined ? {} : { computerName: machine }),
       /*
        * Output terminals, offered whether or not the host holds a store: there
        * is no process here to spawn, only a channel to write text into.

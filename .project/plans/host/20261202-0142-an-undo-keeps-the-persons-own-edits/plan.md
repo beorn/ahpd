@@ -1,7 +1,7 @@
 ---
 title: An undo keeps the person's own edits
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -66,8 +66,8 @@ discard-changes on This Turn or Session -> the turn's captured hunks reversed on
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - this-turn-undoes-only-its-edits](task-01-this-turn-undoes-only-its-edits.md) | todo | - |
-| [02 - session-changes-undoes-only-agent-edits](task-02-session-changes-undoes-only-agent-edits.md) | todo | 01 |
+| [01 - this-turn-undoes-only-its-edits](task-01-this-turn-undoes-only-its-edits.md) | done | - |
+| [02 - session-changes-undoes-only-agent-edits](task-02-session-changes-undoes-only-agent-edits.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -75,10 +75,10 @@ discard-changes on This Turn or Session -> the turn's captured hunks reversed on
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-this-turn-undoes-only-its-edits.md](task-01-this-turn-undoes-only-its-edits.md), after the Working Set plan is built.
+- **Done so far:** [task 01](task-01-this-turn-undoes-only-its-edits.md) and [task 02](task-02-session-changes-undoes-only-agent-edits.md) on 2026-12-02. Both scopes undo only the agent's tracked edits, refuse an overlap and another chat's file, and remove a created file. Session Changes skips a turn already undone and refuses a rename. Docs and the 0.17 notes line are written.
+- **Next action:** none. The reviewer runs the suites and closes the plan.
 - **Open questions:** none.
-- **Watch out for:** `revert` and `discard-changes` both stay in the list, and `revert` keeps its whole-file behaviour until it is removed.
+- **Watch out for:** `revert` and `discard-changes` both stay in the list, and `revert` keeps its whole-file behaviour until it is removed. An empty `before` is also an existing empty file, so a discard removes a file whose edit started empty only when git does not track it, in the Working Set too; a tracked empty file is written back empty. This Turn refuses an older turn a client asks for, though it is offered on the latest alone.
 
 ## Final verification checklist
 

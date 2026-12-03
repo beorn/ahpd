@@ -1,6 +1,6 @@
 ---
 title: Dropped updates are counted
-status: todo
+status: done
 depends: [task-01-the-opening-answers-meta-is-kept.md]
 layer: "agent-acp"
 refs:
