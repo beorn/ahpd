@@ -84,7 +84,7 @@ operation called `read` or `write`, and the two words in that position mean the
 group every time - decision
 A grant names a subject and one of its operations, and read and write are groups of those operations.
 
-Every operation is in one of the two groups, with one exception: `plugin:install` is in neither. Installing, removing or writing a plugin runs code with the daemon's permissions, so a role must name that grant rather than receive it with `plugin:write`; only a grant naming `plugin:install`, `plugin:*` or `*:*` holds it.
+Every operation is in one of the two groups, with a few exceptions the table names as in neither: `plugin:install`, `client:drop` and `session:others`. Installing, removing or writing a plugin runs code with the daemon's permissions, so a role must name that grant rather than receive it with `plugin:write`; only a grant naming `plugin:install`, `plugin:*` or `*:*` holds it.
 
 The host advertises every subject a grant may name in `_meta['ahpd.grants']` on
 the handshake and on the root state, so a client reads the operations from the
@@ -98,7 +98,7 @@ The subjects the host decides are these nineteen:
 
 | Subject | Read group | Write group | What they cover |
 | --- | --- | --- | --- |
-| `session` | `list`, `state` | `create`, `dispose`, `rename`, `configure`, `folders`, `attach`, `mark`, `review`, `changes`, `worktree`, `artifacts`, `trust` | Agent sessions: seeing them, starting them and changing them. `session:trust` lets a plugin ask for a folder that is not its own to be trusted |
+| `session` | `list`, `state` | `create`, `dispose`, `rename`, `configure`, `folders`, `attach`, `mark`, `review`, `changes`, `worktree`, `artifacts`, `trust` | Agent sessions: seeing them, starting them and changing them. `session:others` reads, changes or ends a session somebody else owns and is in neither group, so `session:read` and `session:write` do not hold it; `session:trust` lets a plugin ask for a folder that is not its own to be trusted |
 | `chat` | `turns` | `create`, `fork`, `dispose`, `move`, `send`, `cancel`, `answer`, `tool`, `draft`, `folders`, `mark`, `truncate` | The conversations inside a session. A `session:` grant covers them too |
 | `terminal` | `output` | `create`, `dispose`, `input`, `resize`, `claim`, `rename`, `clear` | Shells on this machine |
 | `automation` | `list` | `create`, `update`, `remove`, `run`, `cancel` | Agent runs that start on a schedule or a trigger |
@@ -312,6 +312,10 @@ when their credential comes from one:
 normal (guest) session:read automation:read sign-in http://127.0.0.1:9310
 sam (member) file:read file:write session:read session:write terminal:read terminal:write gateway:read gateway:write trusted
 ```
+
+## Whose session it is
+
+The SDK decides who owns a session with `ownsSession(owner, principal)`, exported from the sdk and called by the bot plugin's `mayRead` for its owner half: own is the session's `user:<id>`, a `team:` or `project:` the principal belongs to, or any `root:` session. A command or an action on a session the caller does not own is refused with `-32009` and `@gate/session-others This session is owned by another person; reading, changing or ending it needs session:others`, naming the owner's kind and never the owner. What the grant allows, and what the listing hides, are [server/USERS.md](../server/USERS.md#whose-session-it-is).
 
 ## People as resources
 

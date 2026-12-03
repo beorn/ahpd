@@ -1894,6 +1894,14 @@ export interface ToolCall {
    * listing a tool answers is the listing its own session's person is shown.
    */
   sessions(): Promise<Summary[]>;
+  /**
+   * Whether the person behind this call may open this session: their own
+   * `user:`, a covered `team:` or `project:`, any `root:` session, or anything
+   * `session:others` opens. True for a call nobody is behind - which holds the
+   * read half - and for a turn the host's own root connection sent, or on a
+   * host with no users directory, where there is nobody to ask.
+   */
+  mayOpen(session: string): boolean;
   /** The chats of a running session, the default first. Empty for one that is not running. */
   chats(session: string): { resource: string; title: string }[];
   /** Models any session here can run on, each with the provider it belongs to. */

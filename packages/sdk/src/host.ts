@@ -684,19 +684,21 @@ export function createHost(options: HostOptions): Host {
   /**
    * A root notification about a session, as one connection receives it.
    *
-   * An older VS Code window is told nothing about a session it may not see,
-   * and of one it may see only the chats it may see, as the reference host
-   * projects each notification for a client. Every other notification, and
-   * every other connection, gets it as it is.
+   * A connection that may not see a session is told nothing about it: its
+   * row, its summary changes and its removal are all `sessionVisible`'s, so a
+   * member is told only of the sessions they may open. An older VS Code window
+   * is also told, of a session it may see, only the chats it may see, as the
+   * reference host projects each notification for a client. Every other
+   * notification gets to every connection as it is.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4425
    */
   const projectNotificationForClient = (connection: Connection, method: string, params: unknown): unknown => {
-    if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
     const notice = bag(params);
     if (method === 'root/sessionAdded') {
       const summary = bag(notice.summary);
       const session = String(summary.resource ?? '');
       if (!sessionVisible(connection, session, typeof summary.defaultChat === 'string' ? summary.defaultChat : undefined)) return undefined;
+      if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
       return Array.isArray(summary.chats)
         ? { ...notice, summary: { ...summary, chats: (summary.chats as Bag[]).filter((chat) => chatShown(connection, chat.resource, session)) } }
         : params;
@@ -704,12 +706,14 @@ export function createHost(options: HostOptions): Host {
     if (method === 'root/sessionSummaryChanged') {
       const session = String(notice.session ?? '');
       if (!sessionVisible(connection, session)) return undefined;
+      if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
       const changes = bag(notice.changes);
       return Array.isArray(changes.chats)
         ? { ...notice, changes: { ...changes, chats: (changes.chats as Bag[]).filter((chat) => chatShown(connection, chat.resource, session)) } }
         : params;
     }
-    if (method === 'root/sessionRemoved') return sessionVisible(connection, String(notice.session ?? '')) ? params : undefined;
+    if (method === 'root/sessionRemoved') return removalVisible(connection, String(notice.session ?? '')) ? params : undefined;
+    if (connection.legacySessionUris !== true && connection.legacyChatUris !== true) return params;
     return params;
   };
   /**
@@ -1988,7 +1992,7 @@ export function createHost(options: HostOptions): Host {
   const {
     spaceHere, nameOf, sessionOfChat, sessionFor, meantBy,
     sessionHolding, channelKind, sessionChannel, homeOf,
-    projectSnapshot, visible, sessionVisible, chatShown, claimable, unheld, ownId, clients, clientResources, heard, clientGone,
+    projectSnapshot, visible, sessionVisible, removalVisible, chatShown, claimable, unheld, ownId, clients, clientResources, heard, clientGone,
     dirOf, catalogueOf, changesetAt, changesetOf, operationsOf, operationsMoved, contentMoved, editingMoved,
     changesetsOf, operationContext, opKey, shown,
     describes, setArtifacts, captureBaseline, recordPullRequest, metaChanged, dirOfFile, wroteThrough,

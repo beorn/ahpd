@@ -1,6 +1,6 @@
 ---
 title: session:others is a grant
-status: todo
+status: done
 depends: []
 layer: "sdk access"
 refs:

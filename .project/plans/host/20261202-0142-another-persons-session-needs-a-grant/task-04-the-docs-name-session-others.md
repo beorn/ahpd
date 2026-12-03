@@ -1,6 +1,6 @@
 ---
 title: The docs name session:others
-status: todo
+status: done
 depends: [task-03-a-listing-hides-what-you-cannot-read.md]
 layer: "docs"
 refs:
@@ -29,3 +29,6 @@ The users docs say who owns a session, what `session:others` allows, and that a 
 - Every relative link in the two files resolves.
 
 ## Resume
+
+- `docs/sdk/USERS.md`: the exceptions sentence and the `session` row name `session:others` outside both groups, and a new "Whose session it is" section names `ownsSession` and shows the `@gate/session-others` refusal.
+- `docs/server/USERS.md`: a new "Whose session it is" section lists the owners, says what `session:others` allows, and says the listing hides what a person may not open.

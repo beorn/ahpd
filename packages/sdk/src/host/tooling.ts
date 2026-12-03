@@ -30,7 +30,7 @@ import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { asksForTool } from './permissions.js';
 import { preambleOf } from './preamble.js';
 import { chatFlag, readAggregate, sessionFlag, startsRead } from './chatactions.js';
-import { heldToGrants, refusalReason } from './gate.js';
+import { heldToGrants, ownsSession, refusalReason } from './gate.js';
 import { tokensForConnection } from './auth.js';
 import { createChatMover } from './sessionmethods.js';
 import type { Bag } from '../types/common.js';
@@ -2392,6 +2392,12 @@ export function createTooling(ctx: HostContext): Tooling {
       const summaries = await listSessions();
       return mayDo(chatUri, 'session:read') ? summaries : [];
     },
+    mayOpen: (session) => {
+      const person = personOf(chatUri);
+      if (person === undefined || person === 'nobody') return true;
+      if (person.can('session:others')) return true;
+      return ownsSession(kept.owner(idOf(session)), person);
+    },
     chats: chatsOf,
     models: modelsKnown,
     providers: providersKnown,
@@ -2752,6 +2758,11 @@ export function createTooling(ctx: HostContext): Tooling {
       refusal: (grant) => refusalReason(person ?? 'host', grant),
       teams: () => (caller.root === true || caller.principal === undefined ? [] : teamsOf(caller.principal)),
       sessions: async () => (callerMay(caller, 'session:read') ? await listSessions() : []),
+      mayOpen: (session) => {
+        if (caller.principal === undefined) return true;
+        if (caller.principal.can('session:others')) return true;
+        return ownsSession(kept.owner(idOf(session)), caller.principal);
+      },
       chats: chatsOf,
       models: modelsKnown,
       providers: providersKnown,

@@ -4,9 +4,8 @@ import { pathOfFileUri, resolveTarget, selectorText, coveringSelector } from '..
 import { actorFields, actorOf } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
 import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason, sessionOwnerKind, sessionOwnership } from './gate.js';
+import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, ownsSession, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
-import { ownerOfPrincipal } from '../utils/values.js';
 import { idOf } from '../sessions/catalog.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { ConnectionContext, HostContext } from './context.js';
@@ -512,14 +511,14 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     // its own.
     const session = ownerUriOf(ctx.sessionFor(channel));
     const owner = ctx.kept.owner(idOf(session));
-    if (sessionOwnership(owner, ownerOfPrincipal(who)) !== 'someone else') return;
+    if (ownsSession(owner, who)) return;
     const kind = sessionOwnerKind(owner);
     if (who.can('session:others')) {
       ctx.log(accessLine('allow', who, { action: 'session:others', session, 'owner-kind': kind }), 'info');
       return;
     }
     ctx.log(accessLine('deny', who, { action: 'session:others', session, 'owner-kind': kind, reason: 'not-owner' }), 'warn');
-    throw new RpcError(-32009, `@gate/session-others This session is owned by ${kind}; reading, stating or disposing it needs session:others`);
+    throw new RpcError(-32009, sessionOthersRefusal(owner));
   };
 
   const admit = (method: string, params: Record<string, unknown>): void | Promise<void> => {

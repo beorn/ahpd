@@ -34,7 +34,7 @@ import type { Connection } from '../types/host.js';
 import type { Agent, SessionMachine } from '../types/agent.js';
 import type { StoredWorktree } from '../types/sessions.js';
 import type { Worktrees } from '../types/worktrees.js';
-import { heldToGrants } from './gate.js';
+import { heldToGrants, ownsSession } from './gate.js';
 import type { Held } from './state.js';
 import type { HostContext } from './context.js';
 import { refusalsOf } from './refusals.js';
@@ -843,11 +843,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * without this a member of a shared host could end somebody else's
    * conversation - which is a different thing from writing in it.
    *
-   * Two callers are let through: the session's owner, and anybody holding
-   * `session:*`, which is the wildcard an administrator's role resolves to.
-   * The owner's own reference is `user:<id>`, the same spelling `ownerFor`
-   * writes, so a person signed in on two connections is one owner and either
-   * connection may delete.
+   * Three callers are let through: the session's owner, anybody holding
+   * `session:*`, and anybody holding `session:others` - the wildcard an
+   * administrator's role resolves to, and the grant for acting on a session
+   * that is not yours. The owner is `ownsSession`'s answer: a person's own
+   * `user:<id>`, a member of the session's `team:` or `project:`, and anybody
+   * for the host's own `root:` session. The owner's own reference is
+   * `user:<id>`, the same spelling `ownerFor` writes, so a person signed in on
+   * two connections is one owner and either connection may delete.
    *
    * No principal is no decision: a host with no users directory has nobody to
    * name, and so has every connection to it - including the root one. Nothing
@@ -866,8 +869,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       log.warn(`${acting} tried to delete ${uri}, which is not theirs`);
       throw new RpcError(-32009, "Only the session's owner can delete it.");
     }
-    if (kept.owner(idOf(uri)) === `user:${acting.id}`) return;
-    if (acting.can('session:*')) return;
+    const owner = kept.owner(idOf(uri));
+    if (ownsSession(owner, acting)) return;
+    if (acting.can('session:others') || acting.can('session:*')) return;
     log.warn(`${acting.id} tried to delete ${uri}, which is not theirs`);
     throw new RpcError(-32009, "Only the session's owner can delete it.");
   };

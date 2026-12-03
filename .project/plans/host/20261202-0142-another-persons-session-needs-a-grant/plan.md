@@ -1,7 +1,7 @@
 ---
 title: Another person's session needs a grant
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -84,10 +84,10 @@ listSessions / root session actions -> rows filtered by the same owner check
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - session-others-is-a-grant](task-01-session-others-is-a-grant.md) | todo | - |
-| [02 - a-session-not-yours-needs-others](task-02-a-session-not-yours-needs-others.md) | todo | 01 |
-| [03 - a-listing-hides-what-you-cannot-read](task-03-a-listing-hides-what-you-cannot-read.md) | todo | 02 |
-| [04 - the-docs-name-session-others](task-04-the-docs-name-session-others.md) | todo | 03 |
+| [01 - session-others-is-a-grant](task-01-session-others-is-a-grant.md) | done | - |
+| [02 - a-session-not-yours-needs-others](task-02-a-session-not-yours-needs-others.md) | done | 01 |
+| [03 - a-listing-hides-what-you-cannot-read](task-03-a-listing-hides-what-you-cannot-read.md) | done | 02 |
+| [04 - the-docs-name-session-others](task-04-the-docs-name-session-others.md) | done | 03 |
 
 ## Risks and tradeoffs
 
@@ -97,8 +97,8 @@ listSessions / root session actions -> rows filtered by the same owner check
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-session-others-is-a-grant.md](task-01-session-others-is-a-grant.md).
+- **Done so far:** [task-01-session-others-is-a-grant.md](task-01-session-others-is-a-grant.md), [task-02-a-session-not-yours-needs-others.md](task-02-a-session-not-yours-needs-others.md), [task-03-a-listing-hides-what-you-cannot-read.md](task-03-a-listing-hides-what-you-cannot-read.md), [task-04-the-docs-name-session-others.md](task-04-the-docs-name-session-others.md).
+- **Next action:** Softov's review. The reviewer ran the sdk, server, computer and bot suites on 2026-12-02, and all pass after the review fixes in tasks 02 and 03.
 - **Open questions:** none.
 - **Watch out for:** `subscribe` from `initialize` and `reconnect` passes `admit` as a subscribe too; the owner check must run there.
 

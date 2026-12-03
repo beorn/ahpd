@@ -317,6 +317,9 @@ it('sends the same list to every connection when there is no directory', async (
  * `plugin:install` is the one: it installs or removes a plugin, which runs
  * code with the daemon's permissions, so `plugin:write` may not confer it.
  * Only a grant naming the operation, `plugin:*` or admin's `*:*` holds it.
+ * `session:others` is the other: it reads, changes or ends a session somebody
+ * else owns, which `session:read` and `session:write` must not confer on
+ * every member.
  */
 const UNGROUPED: Record<string, string[]> = { plugin: ['install'], session: ['others'] };
 

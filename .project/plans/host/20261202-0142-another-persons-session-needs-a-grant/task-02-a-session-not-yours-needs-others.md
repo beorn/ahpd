@@ -1,6 +1,6 @@
 ---
 title: A session not yours needs others
-status: todo
+status: done
 depends: [task-01-session-others-is-a-grant.md]
 layer: "sdk host"
 refs:
@@ -49,3 +49,4 @@ Owners are the session's `user:`, the members of its `team:` or `project:`, and 
 - The bot plugin's tests pass.
 
 ## Resume
+- Review fix, 2026-12-02: a plugin's own session, recorded as `plugin:<name>`, is that plugin's in `ownsSession`, so a plugin opens and reads the sessions it starts. `users.test.ts` lists `session:others` outside both groups, beside `plugin:install`.

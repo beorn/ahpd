@@ -8,7 +8,7 @@ import {
   chatOfCanvas, chatUriFor, nonPtyShellTerminalOf, toolCallOfSubagentChat, shapedSession,
 } from './channels.js';
 import type { ChannelKind, Space } from './channels.js';
-import type { Home } from './gate.js';
+import { ownsSession, type Home } from './gate.js';
 import type { NameKind } from './state.js';
 import type { HostContext } from './context.js';
 
@@ -35,6 +35,7 @@ export interface Routing {
   projectSnapshot(connection: Connection, channel: string, snapshot: Record<string, unknown>): string;
   visible(connection: Connection, channel: string): boolean;
   sessionVisible(connection: Connection, session: string, defaultChat?: string): boolean;
+  removalVisible(connection: Connection, session: string): boolean;
   chatShown(connection: Connection, chat: unknown, session: string): boolean;
   claimable(name: string, kind: NameKind): void;
   unheld(uri: string): void;
@@ -211,13 +212,49 @@ export function createRouting(ctx: HostContext): Routing {
   /**
    * Whether a connection may see a session.
    *
-   * An older VS Code window for sessions sees none in the `ahp-session:`
-   * scheme, and one for chats sees none whose default chat it cannot see.
-   * Every other client sees every session. `defaultChat` stands in for the
-   * recorded one, for a row read before the session runs.
+   * Under a people directory, a connection that neither owns the session nor
+   * holds `session:others` sees nothing of it, however new its client is; the
+   * root connection and a host with no directory check nothing. An older VS
+   * Code window for sessions sees none in the `ahp-session:` scheme, and one
+   * for chats sees none whose default chat it cannot see. `defaultChat` stands
+   * in for the recorded one, for a row read before the session runs.
    * https://github.com/microsoft/vscode/blob/58a595f76bdc150460d7e0d279d26cc6fc577b0a/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4320-L4332
    */
+  /**
+   * The sessions the owner rule let each connection see, so their removal
+   * reaches it.
+   *
+   * A session's owner record goes before `root/sessionRemoved` is said, so the
+   * removal of a session a member owned would read as somebody else's and be
+   * kept from the one client that was shown it. Held per connection and
+   * dropped with it.
+   */
+  const shownByOwner = new WeakMap<Connection, Set<string>>();
+  const ownerShown = (connection: Connection): Set<string> => {
+    let held = shownByOwner.get(connection);
+    if (held === undefined) {
+      held = new Set();
+      shownByOwner.set(connection, held);
+    }
+    return held;
+  };
+
+  /**
+   * Whether a connection is told a session was removed: one it was shown under
+   * the owner rule, whose record is gone by now, or one it may see.
+   */
+  const removalVisible = (connection: Connection, session: string): boolean => {
+    if (shownByOwner.get(connection)?.delete(session) === true) return true;
+    return sessionVisible(connection, session);
+  };
+
   const sessionVisible = (connection: Connection, session: string, defaultChat?: string): boolean => {
+    if (ctx.options.users !== undefined
+      && connection.root !== true
+      && connection.principal?.can('session:others') !== true) {
+      if (!ownsSession(ctx.kept.owner(idOf(session)), connection.principal)) return false;
+      ownerShown(connection).add(session);
+    }
     if (connection.legacySessionUris === true && schemeOf(session) === 'ahp-session') return false;
     if (connection.legacyChatUris !== true) return true;
     const shown = defaultChat ?? defaultChatOf(session);
@@ -400,7 +437,7 @@ export function createRouting(ctx: HostContext): Routing {
 
   return {
     spaceHere, nameOf, keepName, sessionOfChat, sessionFor, resolveChatOwner, meantBy, sessionHolding, channelKind,
-    sessionChannel, homeOf, projectSnapshot, visible, sessionVisible, chatShown, claimable, unheld, openedBy,
+    sessionChannel, homeOf, projectSnapshot, visible, sessionVisible, removalVisible, chatShown, claimable, unheld, openedBy,
     defaultChatFor: (session) => defaultChatOf(session) ?? chatUriFor(session),
   };
 }

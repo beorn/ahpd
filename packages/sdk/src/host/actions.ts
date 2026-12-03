@@ -9,8 +9,8 @@ import { idOf, Status } from '../sessions/catalog.js';
 import { disableConditionsProblem } from '../automations/automations.js';
 import { localPath } from '../resources/fileuri.js';
 import { reason } from '../utils/values.js';
-import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, pushedPermissionsNeed, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
-import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, isRootChannel, ROOT, schemeOf, spaceOf, toolCallOfSubagentChat, WORKER_ACTIONS } from './channels.js';
+import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, ownsSession, pushedPermissionsNeed, sessionOthersRefusal, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
+import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, isRootChannel, ownerUriOf, ROOT, schemeOf, spaceOf, toolCallOfSubagentChat, WORKER_ACTIONS } from './channels.js';
 import { chatAction, chatFlag, readAggregate, sessionFlag } from './chatactions.js';
 import { HOSTS_OWN } from './common.js';
 import { AUTO_ARCHIVE_KEY, AUTO_DELETE_KEY } from './sessionlifecycle.js';
@@ -207,6 +207,23 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         refusalsOf(ctx.log).refused({ principal: who.id, method: type, needs: needed, conn: connection.clientId || '-' });
         no(`${who.id} may not ${needed} here`);
         return;
+      }
+      /*
+       * An action sent into a session the caller does not own is the owner's
+       * business too: reading, changing or ending somebody else's session needs
+       * `session:others`, whatever the action's own grant admits. The session
+       * is read off the channel the action names, as `admit` reads it for a
+       * subscribe; a plugin's own agent and the host's own `root:` sessions are
+       * exempt.
+       */
+      if (options.users !== undefined && !onRoot && channelKind(channel) === 'session'
+        && !ownAgentExcused(ctx, who, channel, 'session:read')) {
+        const session = ownerUriOf(ctx.sessionFor(channel));
+        const owner = kept.owner(idOf(session));
+        if (!ownsSession(owner, who) && !who.can('session:others')) {
+          no(sessionOthersRefusal(owner));
+          return;
+        }
       }
     }
     /*

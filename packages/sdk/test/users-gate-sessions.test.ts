@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { ROOT } from '../src/host.js';
-import { sessionOwnerKind, sessionOwnership } from '../src/host/gate.js';
+import { ownsSession, sessionOwnerKind } from '../src/host/gate.js';
 import { uriOf } from '../src/resources/resources.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { memoryAutomations } from '../src/automations/automations.js';
@@ -13,7 +13,6 @@ import {
 import type { Agent, Start } from '../src/types/agent.js';
 import type { ChangesetSource } from '../src/types/changes.js';
 import type { Session } from '../src/types/session.js';
-import type { Owner } from '../src/types/usage.js';
 
 it('reads a session held under its provider\'s scheme as a session, and a file as a file', async () => {
   const made = host({
@@ -92,7 +91,7 @@ it('refuses another person\'s chat a workspace, and moves nothing', async () => 
 
 it('needs a session\'s write group to drive one, and the act it is refused is the one it did', async () => {
   const made = host({
-    users: directory({ a: ['file:read', 'file:write', 'session:read', 'session:write'], w: ['session:write'], g: ['file:read'] }),
+    users: directory({ a: ['file:read', 'file:write', 'session:read', 'session:write'], w: ['session:write', 'session:others'], g: ['file:read'] }),
     agents: [{ ...echo({ path: root, pace: 0 }), provider: 'claude', displayName: 'Claude' }],
   });
   const admin = await withRole(made, 'a');
@@ -251,7 +250,7 @@ it('finds a session written while a listing was already out', async () => {
 });
 
 it('reads a channel it cannot place as a session\'s, and a file as a file', async () => {
-  const made = host({ users: directory({ r: ['session:read', 'session:others'], w: ['session:write'], g: ['file:read'] }) });
+  const made = host({ users: directory({ r: ['session:read', 'session:others'], w: ['session:write', 'session:others'], g: ['file:read'] }) });
   const reader = await withRole(made, 'r');
   const writer = await withRole(made, 'w');
   const guest = await withRole(made, 'g');
@@ -307,7 +306,7 @@ it('shares one listing among subscribes to sessions nobody has, asked at once', 
 it('keeps config for a channel that names no session out of the store', async () => {
   const { agent } = listingOne();
   const store = memorySessions();
-  const made = host({ users: directory({ a: ['file:read', 'session:read', 'session:write'] }), agents: [agent], sessions: store });
+  const made = host({ users: directory({ a: ['file:read', 'session:read', 'session:write', 'session:others'] }), agents: [agent], sessions: store });
   const admin = await withRole(made, 'a');
   await admin.send('zzz:/nothing', { type: 'session/configChanged', config: { voice: 'shouty' } });
   await admin.send('ahp-session:/disk', { type: 'session/configChanged', config: { voice: 'shouty', isolation: 'worktree' } });
@@ -516,16 +515,19 @@ it('gives a session to the person who owns it, and to session:others', async () 
   }
 });
 
-it('classifies an owner it cannot place as somebody else\'s, never nobody\'s', () => {
-  const mine = 'user:ana' as Owner;
-  expect(sessionOwnership('user:ana', mine)).toBe('mine');
+it('checks session ownership using the recorded principal kind', () => {
+  const mine = { id: 'ana', can: () => false };
+  expect(ownsSession('user:ana', mine)).toBe(true);
+  const plugin = { ...mine, plugin: 'ana' };
+  expect(ownsSession('user:ana', plugin)).toBe(false);
+  expect(ownsSession('plugin:ana', plugin)).toBe(true);
   // A record whose person has since left is still that person's.
-  expect(sessionOwnership('user:gone', mine)).toBe('someone else');
+  expect(ownsSession('user:gone', mine)).toBe(false);
   // The host's own work - an automation's - is nobody's privacy.
-  expect(sessionOwnership('root:host', mine)).toBe('host');
-  expect(sessionOwnership('plugin:bot', mine)).toBe('someone else');
+  expect(ownsSession('root:host', mine)).toBe(true);
+  expect(ownsSession('plugin:bot', mine)).toBe(false);
   // No owner record is not an open session.
-  expect(sessionOwnership(undefined, mine)).toBe('someone else');
+  expect(ownsSession(undefined, mine)).toBe(false);
   expect(sessionOwnerKind('user:gone')).toBe('another person');
   expect(sessionOwnerKind(undefined)).toBe('nobody this host records');
   expect(sessionOwnerKind('plugin:bot')).toBe('a plugin');

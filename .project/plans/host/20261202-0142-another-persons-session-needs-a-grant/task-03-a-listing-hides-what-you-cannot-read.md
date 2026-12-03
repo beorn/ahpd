@@ -1,6 +1,6 @@
 ---
 title: A listing hides what you cannot read
-status: todo
+status: done
 depends: [task-02-a-session-not-yours-needs-others.md]
 layer: "sdk host"
 refs:
@@ -37,3 +37,10 @@ refs:
 - `node tools/test-run.mjs packages/sdk/test/owner-filter.test.ts` passes.
 
 ## Resume
+
+- `sessionVisible` (routing.ts) asks `ownsSession` unless the caller holds `session:others`, gated on `ctx.options.users !== undefined` and skipping the root connection; the older VS Code window checks are unchanged.
+- `listSessions` (sessionmethods.ts) already dropped rows through `sessionVisible` before the cursor and the limit, so it now hides a member's non-owned rows with no further change.
+- The root session notifications (`root/sessionAdded`, `root/sessionSummaryChanged`, `root/sessionRemoved`) go through `projectNotificationForClient` (host.ts), which now asks `sessionVisible` for every connection, not only older VS Code windows. The plan named `projectActionForClient`; the notification path is the one these three use.
+- The `list_sessions` tool filters its rows through a new `ToolCall.mayOpen(session)`, so `at.sessions()` stays the unfiltered catalogue the other tools resolve names against.
+- `owner-filter.test.ts` gained the Validation cases; `sessiontools.test.ts` updated for the member's shorter listing and the tool's `mayOpen`.
+- Review fix, 2026-12-02: a session's owner record goes before `root/sessionRemoved` is said, so `routing.ts` keeps, per connection, the sessions the owner rule showed it, and `removalVisible` lets their removal through. `bot-catalogue.test.ts` gives its left-behind chat an owner, since a member is listed only what she may open.

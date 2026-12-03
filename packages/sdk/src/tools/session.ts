@@ -720,7 +720,15 @@ export const sessionTools = (): HostTool[] => [
     grant: 'session:read',
     run: async (input, at) => {
       const tool = 'list_sessions';
-      const found = filterSessions(await at.sessions(), input, tool);
+      /*
+       * Cut to what the caller may open before any input filter: a person is
+       * listed what they own plus whatever `session:others` opens, and a call
+       * nobody is behind - which holds the read half - is listed every row it
+       * may read, as it is. The catalogue `at.sessions()` is the whole of what
+       * they may read; the owner cut is the listing's own.
+       */
+      const rows = await at.sessions();
+      const found = filterSessions(rows.filter((row) => at.mayOpen(row.resource)), input, tool);
       const asked = input.limit;
       if (asked !== undefined && (typeof asked !== 'number' || !Number.isFinite(asked) || asked < 1))
         throw new Error(`Invalid ${tool} input: limit must be a positive number.`);

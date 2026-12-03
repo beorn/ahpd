@@ -263,7 +263,9 @@ describe('the filters list_sessions takes', () => {
   ): Promise<{ sessions: { session: string }[]; truncated?: boolean }> => {
     const list = sessionTools().find((one) => one.definition.name === 'list_sessions');
     if (list?.run === undefined) throw new Error('no list_sessions');
-    const at = { sessions: async () => over } as unknown as ToolCall;
+    // A caller that may open every row: these cases test the filters and the
+    // limit, not the owner cut.
+    const at = { sessions: async () => over, mayOpen: () => true } as unknown as ToolCall;
     return JSON.parse(await list.run(args, at) as string);
   };
 
@@ -644,11 +646,10 @@ describe('what a session tool asks of the turn it runs in', () => {
    * The second is not decoration. The built-in guest role holds `session:read`
    * alone, and a chat's write group is its session's, so a guest can never send
    * a turn - and a tool runs in a turn. These two are the least it takes to
-   * stand in one: read what is here, and speak in it.
+   * stand in one: read what is here, and speak in it. A reader stands in
+   * somebody else's session, which is `session:others`.
    */
-  // A reader stands in somebody else's session, which is `session:others`
-  // (#39713 row 4): reading a session you do not own is that action.
-  const READER: Grant[] = ['session:read', 'session:others', 'chat:send'];
+  const READER: Grant[] = ['session:read', 'chat:send', 'session:others'];
 
   /** A clock a case moves, so a wake falls due without waiting for one. */
   const clock = () => {
@@ -836,10 +837,15 @@ describe('what a session tool asks of the turn it runs in', () => {
     await settle(8);
 
     // The child's turn is the member's, so the child may do what the member
-    // may: it reads the host, and it writes a chat of its own session.
+    // may: it reads the host, and it writes a chat of its own session. The
+    // other person's session is not theirs to read either, so the listing holds
+    // the two the member owns and not `theirs`.
     const child = builtCount('host') - 1;
-    const rows = JSON.parse(said(await call('list_sessions', {}, child))) as { sessions: unknown[] };
-    expect(rows.sessions).toHaveLength(3);
+    const rows = JSON.parse(said(await call('list_sessions', {}, child))) as { sessions: { session: string }[] };
+    const named = rows.sessions.map((one) => one.session);
+    expect(named).toHaveLength(2);
+    expect(named).toContain(lead.held);
+    expect(named).not.toContain(theirs.held);
     expect(said(await call('create_session', { relationship: 'currentSession', title: 'Grandchild', prompt: 'go' }, child)))
       .toMatch(/^Chat created in the current session/);
     // And not a thing more: a session the member does not own is not theirs to

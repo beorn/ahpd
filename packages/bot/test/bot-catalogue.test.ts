@@ -484,6 +484,8 @@ it('lists a chat that is not running as the bot it is with', async () => {
   logged(configDir, 'motion', 'one', mark('motion', 'Motion', 'red'));
   sessions.setProvider('one', CHAT_PROVIDER);
   sessions.setUri?.('one', 'ahp-session:/one');
+  // Ana's own, since a member is listed only the sessions she may open.
+  sessions.setOwner('one', 'user:ana');
   await write(ana, 'motion', { name: 'Motion', color: 'red' });
 
   const answer = await call(ana, 'listSessions', { channel: ROOT });

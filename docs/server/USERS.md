@@ -89,6 +89,16 @@ At a terminal `--user <id>` names whose tokens they are, and `--team <team>` nam
 
 You can define your own roles in the file. See [sdk/USERS.md](../sdk/USERS.md).
 
+## Whose session it is
+
+A session belongs to the person who started it (`user:<id>`), to the members of the team or project its work is charged to (`team:<name>` or `project:<name>:<project>`), or to the host itself for one the deployment's own token started (`root:<host>`). A `root:` session is the host's own and open to anybody.
+
+`session:others` reads, changes or ends a session somebody else owns, and it is in neither of the `session` groups, so a `member` does not hold it with `session:read` and `session:write`. Every command and every action on a session the caller does not own needs it: subscribing to it, fetching its turns, sending into it, changing it and deleting it. `admin` holds it through `*:*`, and `session:*` holds it too.
+
+The listing follows the same owner. `listSessions`, the root channel's session rows and the `list_sessions` tool show a person only the sessions they may open - their own, their team's, their project's and the host's - unless they hold `session:others`. A host with no users file, and the deployment's own connection, check nothing.
+
+The grant's place in the table of operations, and the refusal a caller reads, are [sdk/USERS.md](../sdk/USERS.md#whose-session-it-is).
+
 ## Ask rules on a folder or a file
 
 A `folder:` or a `file:` entry on a role, a team, a project or a person's own
