@@ -1,6 +1,6 @@
 ---
 title: A start clears the old daemon record
-status: implemented
+status: done
 depends: []
 layer: "image"
 refs:

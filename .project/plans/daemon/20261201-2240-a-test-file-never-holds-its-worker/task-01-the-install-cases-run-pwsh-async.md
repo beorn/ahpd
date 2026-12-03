@@ -1,6 +1,6 @@
 ---
 title: The install cases run pwsh async
-status: implemented
+status: done
 depends: []
 layer: "scripts/install tests"
 refs:

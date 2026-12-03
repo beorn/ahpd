@@ -1,6 +1,6 @@
 ---
 title: The other mocks wait for their prompts
-status: implemented
+status: done
 depends: []
 layer: "test"
 refs:

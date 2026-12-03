@@ -1,7 +1,7 @@
 ---
 title: An agent turned off stays off
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -45,8 +45,8 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-queued-message-waits-for-the-agent](task-01-a-queued-message-waits-for-the-agent.md) | implemented | - |
-| [02 - agent-off-stops-a-nested-chat](task-02-agent-off-stops-a-nested-chat.md) | implemented | - |
+| [01 - a-queued-message-waits-for-the-agent](task-01-a-queued-message-waits-for-the-agent.md) | done | - |
+| [02 - agent-off-stops-a-nested-chat](task-02-agent-off-stops-a-nested-chat.md) | done | - |
 
 ## Risks and tradeoffs
 

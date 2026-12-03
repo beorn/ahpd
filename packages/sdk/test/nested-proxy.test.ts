@@ -2397,16 +2397,19 @@ const seam = (session: string) => {
   const written: Bag[] = [];
   const ended: string[] = [];
   const subagentChatOf = (toolCallId: string): string => buildSubagentChatUri(session, toolCallId);
+  const nexts: string[] = [];
+  const turn = (toolCallId: string, turnId: string): Bag => ({
+    uri: subagentChatOf(toolCallId),
+    turnId,
+    emit: (action: Bag) => { written.push(action); },
+    end: (state: string) => { ended.push(state); },
+    next: (prompt: string) => { nexts.push(prompt); return turn(toolCallId, `outer-turn-${nexts.length + 1}`); },
+  });
   const subagent = (toolCallId: string, request: Bag) => {
     asked.push({ toolCallId, request });
-    return {
-      uri: subagentChatOf(toolCallId),
-      turnId: 'outer-turn',
-      emit: (action: Bag) => { written.push(action); },
-      end: (state: string) => { ended.push(state); },
-    };
+    return turn(toolCallId, 'outer-turn');
   };
-  return { asked, written, ended, subagent, subagentChatOf };
+  return { asked, written, ended, nexts, subagent, subagentChatOf };
 };
 
 it('an inner subagent chat is opened outside through the subagent seam, and its actions reach it on the outer turn', async () => {
@@ -2425,6 +2428,43 @@ it('an inner subagent chat is opened outside through the subagent seam, and its 
   const shown = outside.written.filter((action) => action.type === 'chat/responsePart').map((action) => action.part.content).join('');
   expect(`${shown}${said}`).toBe('found it');
   expect(outside.ended).toEqual(['complete']);
+  session.close();
+});
+
+/**
+ * An inner backend whose worker ends and is then run again, as Claude runs an
+ * agent again on `SendMessage`: its chat's next turn says `more`.
+ */
+const rerunAgent = (): Agent => scriptedAgent((session, turnId) => {
+  session.emit('chat', { type: 'chat/toolCallStart', turnId, toolCallId: 'call-1', toolName: 'task', displayName: 'Task' });
+  const worker = session.subagent?.('call-1', { title: 'Explore', prompt: 'look around' });
+  if (worker === undefined) throw new Error('the inner host offered no subagent seam');
+  setTimeout(() => {
+    worker.emit({ type: 'chat/responsePart', turnId: worker.turnId, part: { id: 'w:0', kind: 'markdown', content: 'found it' } });
+    worker.end('complete');
+    setTimeout(() => {
+      const again = worker.next?.('again');
+      if (again === undefined) throw new Error('the inner host offered no next turn');
+      again.emit({ type: 'chat/responsePart', turnId: again.turnId, part: { id: 'w:1', kind: 'markdown', content: 'more' } });
+      again.end('complete');
+      session.emit('chat', { type: 'chat/toolCallComplete', turnId, toolCallId: 'call-1', result: { success: true, pastTenseMessage: 'Explored' } });
+      session.emit('chat', { type: 'chat/turnComplete', turnId });
+    }, 60);
+  }, 30);
+}).agent;
+
+it('an inner worker run again opens the next turn of its outer chat', async () => {
+  const inner = innerHost(rerunAgent());
+  const { emit } = recorder();
+  const outside = seam('ahp-session:/outer');
+  const session = nestedAgent(backend(), { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 })
+    .create({ ...start(emit), subagent: outside.subagent, subagentChatOf: outside.subagentChatOf } as unknown as Start);
+  session.sendMessage('t1', 'go');
+  await until(() => outside.ended.length > 1);
+  expect(outside.nexts).toEqual(['again']);
+  expect(outside.ended).toEqual(['complete', 'complete']);
+  const second = outside.written.filter((action) => action.turnId === 'outer-turn-2');
+  expect(second.map((action) => action.part?.content)).toContain('more');
   session.close();
 });
 

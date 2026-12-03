@@ -1,7 +1,7 @@
 ---
 title: A fake CLI waits out a pending lock
 domain: container
-status: planned
+status: active
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -58,7 +58,7 @@ The facts were checked at `9976c1869`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-fakes-share-one-lock](task-01-the-fakes-share-one-lock.md) | implemented | - |
+| [01 - the-fakes-share-one-lock](task-01-the-fakes-share-one-lock.md) | done | - |
 
 ## Risks and tradeoffs
 

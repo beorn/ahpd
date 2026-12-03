@@ -1,6 +1,6 @@
 ---
 title: An entry holds only what it lists
-status: implemented
+status: done
 depends: []
 layer: "server"
 refs:

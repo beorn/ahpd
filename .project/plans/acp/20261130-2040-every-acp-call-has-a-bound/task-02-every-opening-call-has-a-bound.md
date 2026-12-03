@@ -1,6 +1,6 @@
 ---
 title: Every opening call has a bound
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

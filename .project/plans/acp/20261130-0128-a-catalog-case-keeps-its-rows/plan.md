@@ -1,7 +1,7 @@
 ---
 title: A catalog case keeps its rows
 domain: acp
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -40,7 +40,7 @@ The facts were checked at `7fe4ca211`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-case-keeps-its-rows-for-60-s](task-01-the-case-keeps-its-rows-for-60-s.md) | implemented | - |
+| [01 - the-case-keeps-its-rows-for-60-s](task-01-the-case-keeps-its-rows-for-60-s.md) | done | - |
 
 ## Risks and tradeoffs
 

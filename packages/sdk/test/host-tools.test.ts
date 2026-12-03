@@ -4051,6 +4051,19 @@ describe('a harness list handed to the host', () => {
       method: 'dispatchAction',
       params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'plan it' } } },
     });
+    /*
+     * Waited for, by the clock, until the chat holds the turn, running or
+     * ended: the host records the turn's sender as it takes the turn, and a
+     * count of ticks ran out on a Windows runner before it did, so the list
+     * was heard with no sender.
+     */
+    for (const end = Date.now() + WAIT_MS; Date.now() < end;) {
+      const state = (await client.handle({ method: 'subscribe', params: { channel: chat } }) as {
+        snapshot: { state: { activeTurn?: { id?: unknown }; turns?: { id?: unknown }[] } };
+      }).snapshot.state;
+      if (state.activeTurn?.id === 't1' || (state.turns ?? []).some((one) => one.id === 't1')) break;
+      await new Promise((done) => { setTimeout(done, 20); });
+    }
     await settle();
     return { heard, say, chat: backendChat() };
   };
@@ -4077,7 +4090,7 @@ describe('a harness list handed to the host', () => {
     say({ turn: 't1', tool: 'TodoWrite', entries: [{ text: 'Read the plan', status: 'in_progress' }] });
     const ended = (): boolean => p.notes.some((n) => n.method === 'action'
       && (n.params as { action: { type: string } }).action.type === 'chat/turnComplete');
-    for (let i = 0; i < 150 && !ended(); i++) await new Promise((done) => { setTimeout(done, 10); });
+    for (const end = Date.now() + WAIT_MS; Date.now() < end && !ended();) await new Promise((done) => { setTimeout(done, 10); });
     expect(ended()).toBe(true);
   });
 

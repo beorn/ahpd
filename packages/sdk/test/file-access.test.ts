@@ -414,9 +414,9 @@ it('lets a URI of another scheme past the check, since it names no local path', 
 
 it('refuses a relative path by the name of its input, and a workspace outside the folders', async () => {
   const { tool } = await withTools();
+  // A relative workspace may be a project name, which the tool resolves and then holds: it is not refused before the tool runs.
   const relativeOne = await ran(tool('create_session'), { relationship: 'independent', workspace: 'relative', prompt: 'x' });
-  expect(relativeOne.refused).toContain('workspace');
-  expect(relativeOne.refused).toContain('absolute');
+  expect(relativeOne.refused ?? '').not.toContain('must be an absolute path or a file URI');
   const elsewhere = await ran(tool('create_session'), { relationship: 'independent', workspace: outside, prompt: 'x' });
   expect(elsewhere.refused).toContain('outside the folders of ana');
   const moved = await ran(tool('set_workspace'), { workspaceFolder: outside, isolation: false });
@@ -513,4 +513,29 @@ it('holds a restored session\'s tools to its owner\'s folders before the owner c
   const reader = (seen.at(0)?.tools ?? []).find((one) => one.definition.name === 'ahp_resource');
   expect(reader).toBeDefined();
   expect((await ran(reader as BoundTool, { uri: uriOf(join(outside, 'secret.txt')) })).refused).toContain('outside the folders of ana');
+});
+
+it('lets a tool resolve a name to a folder itself, and holds the folder it resolved', async () => {
+  // A name the tool resolves, as `create_session` resolves a project name: not
+  // refused before the tool runs, and held once the tool knows its folder.
+  const host = hosting({
+    tools: [{
+      definition: { name: 'opens_project', description: 'opens', inputSchema: { type: 'object' as const, properties: { where: { type: 'string' } } } },
+      sessionless: true,
+      paths: ['where'],
+      namesFolders: ['where'],
+      run: async (input, at) => {
+        const where = String((input as { where?: unknown }).where);
+        const folder = where === 'app' ? root : where === 'elsewhere' ? outside : where;
+        await at.reach?.(folder);
+        return `opened ${folder}`;
+      },
+    }],
+  });
+  const principal = await users.verify(token);
+  const bound = host.sessionlessTools(principal === undefined ? {} : { principal }).find((one) => one.definition.name === 'opens_project') as BoundTool;
+  expect(await ran(bound, { where: 'app' })).toEqual({ said: `opened ${root}` });
+  expect((await ran(bound, { where: 'elsewhere' })).refused).toContain('outside the folders of ana');
+  // An absolute path is still held before the tool runs.
+  expect((await ran(bound, { where: outside })).refused).toContain('outside the folders of ana');
 });

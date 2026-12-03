@@ -4,7 +4,7 @@ import { localPath, uriOf } from '../resources/fileuri.js';
 import { readMultiRoot } from '../sessions/remotesession.js';
 import { filesOf, needsAsyncRewrite, snapshot } from './attachments.js';
 import { chatUriFor, isRootChannel, RELAYED, ROOT, spaceOf, WORKER_ACTIONS } from './channels.js';
-import { HOSTS_OWN, HOSTS_TAKEN } from './common.js';
+import { AGENT_MERGE_SESSION_KEYS, HOSTS_OWN, HOSTS_TAKEN } from './common.js';
 import { ALLOW_ALL_SESSION_OPTION_ID, grantOf, withGrant } from './permissions.js';
 import { approvalSetting, filePersonRules, personOf } from '../access/personrules.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
@@ -1627,6 +1627,14 @@ export function chatAction(
         }
       }
       /*
+       * A window writes only the folders it changed, so what it sent is laid
+       * over the folders the session holds, entry by entry, under the keys
+       * this host derives from each folder it names.
+       */
+      if (Object.hasOwn(config, 'agentMerge.folders')) {
+        config['agentMerge.folders'] = ctx.agentMerge.mergeClientFolders(session.uri, config['agentMerge.folders']);
+      }
+      /*
        * What each key held before this action, read before anything
        * writes over it.
        *
@@ -1783,7 +1791,7 @@ export function chatAction(
        */
       const asked = Object.entries(config)
         .filter(([key]) => {
-          if (HOSTS_OWN.includes(key) || Object.hasOwn(HOSTS_TAKEN, key)) return false;
+          if (HOSTS_OWN.includes(key) || Object.hasOwn(HOSTS_TAKEN, key) || AGENT_MERGE_SESSION_KEYS.includes(key)) return false;
           const property = propertyOf(owning?.agent, key);
           return property === undefined || property.sessionMutable === true;
         });
@@ -1834,6 +1842,8 @@ export function chatAction(
          * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentConfigurationService.ts#L479-L503
          */
         ctx.sandbox.configChanged(uri, taken, origin);
+        // Agent Merge's folders moved: a folder turned on starts its watch, one turned off stops it.
+        if (AGENT_MERGE_SESSION_KEYS.some((key) => Object.hasOwn(taken, key))) ctx.agentMerge.sync(uri);
       };
       /*
        * The keys the schema does not declare, which are the backend's to

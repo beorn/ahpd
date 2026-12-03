@@ -1,6 +1,6 @@
 ---
 title: A scratch folder is removed again
-status: implemented
+status: done
 depends: []
 layer: "sdk host"
 refs:

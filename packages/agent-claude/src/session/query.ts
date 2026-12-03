@@ -1342,8 +1342,14 @@ export function createQuery(ctx: SessionContext): Query {
          * and the second finds it ended.
          */
         if (type === 'system' && str(message.subtype) === 'task_started') {
-          const id = str(message.tool_use_id);
+          /*
+           * A subagent run again is named by the call that ran it first,
+           * whichever call this frame names: its chat, its row and its end are
+           * that call's.
+           */
+          ctx.resumeRun(message);
           const task = str(message.task_id);
+          const id = (task === undefined ? undefined : ctx.agentOfTask.get(task)) ?? str(message.tool_use_id);
           if (id !== undefined) ctx.background.add(id);
           if (id !== undefined && task !== undefined && !ctx.completed.has(id)) ctx.tasks.set(id, task);
           /*
@@ -1381,8 +1387,8 @@ export function createQuery(ctx: SessionContext): Query {
           continue;
         }
         if (type === 'system' && str(message.subtype) === 'task_notification') {
-          const id = str(message.tool_use_id);
           const task = str(message.task_id);
+          const id = (task === undefined ? undefined : ctx.agentOfTask.get(task)) ?? str(message.tool_use_id);
           const status = str(message.status);
           if (status === 'completed' || status === 'failed' || status === 'stopped') {
             if (task !== undefined) ctx.dropTask(task);

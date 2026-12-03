@@ -1,6 +1,6 @@
 ---
 title: The import budget is 60 s on Windows
-status: implemented
+status: done
 depends: []
 layer: "tools"
 refs:

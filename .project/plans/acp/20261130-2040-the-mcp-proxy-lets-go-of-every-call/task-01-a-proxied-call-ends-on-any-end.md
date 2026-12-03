@@ -1,6 +1,6 @@
 ---
 title: A proxied call ends on any end
-status: implemented
+status: done
 depends: []
 layer: "sdk tools"
 refs:

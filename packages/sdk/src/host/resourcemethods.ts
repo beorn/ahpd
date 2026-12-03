@@ -590,6 +590,7 @@ const CONFLICT = -32011;
               ctx.agentMerge.enableFor(lead.chatUri, {
                 branchName: result.pullRequest.branch,
                 pullRequestUrl: result.pullRequest.url,
+                folder: dir,
               });
             }
           }

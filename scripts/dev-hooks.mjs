@@ -13,15 +13,19 @@ import { existsSync } from 'node:fs';
  * is really there: a package that ships `.js` beside a same-named `.ts` should
  * still get its `.js`, and anything under `node_modules` is already built.
  *
+ * The parent is read by its path alone: a plugin imported again is
+ * `index.ts?reload=1`, and its imports are still a TypeScript file's.
+ *
  * Answers the specifier to hand the next resolver, rewritten or as given.
  */
-function rewrite(specifier, parentURL) {
+export function rewrite(specifier, parentURL) {
   const parent = parentURL ?? '';
+  const path = pathOf(parent);
   if (
     specifier.startsWith('.')
     && specifier.endsWith('.js')
-    && (parent.endsWith('.ts') || parent.endsWith('.tsx'))
-    && !parent.includes('/node_modules/')
+    && (path.endsWith('.ts') || path.endsWith('.tsx'))
+    && !path.includes('/node_modules/')
   ) {
     const asTs = specifier.slice(0, -3);
     for (const ext of ['.ts', '.tsx']) {
@@ -31,6 +35,16 @@ function rewrite(specifier, parentURL) {
     }
   }
   return specifier;
+}
+
+/** A parent URL's path, without its query or hash; a parent that is not a URL as it is. */
+function pathOf(parent) {
+  try {
+    return new URL(parent).pathname;
+  }
+  catch {
+    return parent;
+  }
 }
 
 /** The resolve hook for `module.registerHooks`, synchronous and in-thread. */

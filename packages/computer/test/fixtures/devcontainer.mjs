@@ -12,11 +12,11 @@
  * reported - so the commands, and what they answer, belong to the Docker fixture.
  */
 
-import { existsSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'jsonc-parser';
-import { makeFolder, takeLock } from './lock.mjs';
+import { makeFolder, replaceFile, takeLock } from './lock.mjs';
 
 const state = process.env.DEVCONTAINER_FAKE_STATE;
 if (state === undefined) {
@@ -46,25 +46,6 @@ const locked = (write) => {
   }
 };
 
-/**
- * Rename over a file, again on a refusal: Windows will not rename over a file
- * another process has open, and a test reading the state between calls is one.
- * Linux never refuses, so this loop runs once there.
- */
-const replace = (from, to) => {
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (let tries = 0; ; tries++) {
-    try {
-      renameSync(from, to);
-      return;
-    }
-    catch (error) {
-      if ((error.code !== 'EPERM' && error.code !== 'EBUSY' && error.code !== 'EACCES') || tries >= 100) throw error;
-      Atomics.wait(pause, 0, 0, 10);
-    }
-  }
-};
-
 const args = process.argv.slice(2);
 const held = existsSync(state)
   ? JSON.parse(readFileSync(state, 'utf8'))
@@ -74,7 +55,7 @@ held.calls.push(args);
 // it half written.
 const keep = () => {
   writeFileSync(`${state}.${process.pid}`, JSON.stringify(held));
-  replace(`${state}.${process.pid}`, state);
+  replaceFile(`${state}.${process.pid}`, state);
 };
 
 if (args.includes('--version')) {
@@ -402,7 +383,7 @@ if (verb === 'up') {
         made.containerId = known.id ?? known.name;
       }
       writeFileSync(`${docker}.${process.pid}.tmp`, JSON.stringify(record));
-      replace(`${docker}.${process.pid}.tmp`, docker);
+      replaceFile(`${docker}.${process.pid}.tmp`, docker);
     });
     if (missing !== undefined) {
       failed(`Error response from daemon: pull access denied for vsc-${base}, repository does not exist or may require 'docker login'`);

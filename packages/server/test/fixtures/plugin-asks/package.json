@@ -1,0 +1,15 @@
+{
+  "name": "plugin-asks",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.ts" },
+  "peerDependencies": { "@ahpd/sdk": ">=0.10 <1" },
+  "ahpd": {
+    "entry": "./index.ts",
+    "title": "Asks",
+    "description": "Asks its entry for three grants.",
+    "grants": ["session:create", "session:read", "chat:send"],
+    "contracts": { "agents": ["asks"] }
+  }
+}

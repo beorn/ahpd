@@ -1123,6 +1123,37 @@ describe('the fields a client reads by name', () => {
   });
 
   /*
+   * A call that ran a worker again - Claude's `SendMessage` to an agent - links
+   * the worker's chat as the call that spawned it does.
+   */
+  it('reads back a call that ran a worker again linked to the worker\'s chat', async () => {
+    sdk.sessions.push({ sessionId: 'again', summary: 'Again', lastModified: 1, cwd: WORK });
+    sdk.transcript.push(
+      { type: 'user', uuid: 'u1', message: { role: 'user', content: 'go' } },
+      { type: 'assistant', uuid: 'a1', message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_task', name: 'Agent', input: { description: 'Explore', prompt: 'look' } }] } },
+      { type: 'user', uuid: 'u2', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_task', content: 'launched' }] } },
+      { type: 'assistant', uuid: 'a2', message: { id: 'm2', content: [{ type: 'tool_use', id: 'toolu_send', name: 'SendMessage', input: { to: 'w1', message: 'more' } }] } },
+      { type: 'user', uuid: 'u3', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_send', content: 'resumed' }] } },
+    );
+    const host = serving(WORK, [], {
+      agents: [{
+        ...claude({ paths: [WORK] }),
+        subagents: async () => [{ toolCallId: 'toolu_task', title: 'Explore', turns: [], resumedBy: ['toolu_send'] }],
+      }],
+    } as never);
+    const client = host.accept(peer());
+    await client.handle(hello(['0.9.0'], { initialSubscriptions: ['ahp-root://'] }));
+    await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/again' } });
+    const read = await client.handle({ method: 'subscribe', params: { channel: chatUriFor('ahp-session:/again') } }) as { snapshot: { state: Record<string, unknown> } };
+    const calls = ((read.snapshot.state.turns as Record<string, unknown>[]).flatMap((turn) => turn.responseParts as Record<string, unknown>[]))
+      .map((part) => part.toolCall as Record<string, unknown> | undefined).filter((one) => one !== undefined);
+    const linkOf = (id: string) => ((calls.find((one) => one?.toolCallId === id)?.content ?? []) as Record<string, unknown>[])
+      .find((block) => block.type === 'subagent');
+    expect(linkOf('toolu_task')?.resource).toContain('toolu_task');
+    expect(linkOf('toolu_send')).toEqual(linkOf('toolu_task'));
+  });
+
+  /*
    * A worker's call read from the record that holds the worker, as VS Code
    * reads a spawned chat's call from its recorded origin: a name the record
    * holds no worker under is no chat here.

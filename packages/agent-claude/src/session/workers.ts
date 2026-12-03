@@ -109,6 +109,18 @@ export interface Workers {
   /** Forget one task the harness said has ended. */
   dropTask: (taskId: string) => void;
   /**
+   * The call that ran each subagent task first, by the task id, for the life
+   * of the session: the worker's chat is that call's, whichever call runs it later.
+   */
+  agentOfTask: Map<string, string>;
+  /**
+   * Open a worker's next turn when one `task_started` runs again a subagent
+   * whose turn ended.
+   */
+  resumeRun: (message: Bag) => void;
+  /** The `subagent` content for the agent a `SendMessage` names, by its id. */
+  agentBlock: (agentId: string | undefined) => Bag | undefined;
+  /**
    * Offer the call one `task_started` names to move to the background, when
    * it runs in the foreground and is a shell or a subagent.
    */
@@ -197,6 +209,29 @@ export function createWorkers(ctx: SessionContext): Workers {
 
   /** What each `task_started` said about a task, by the task id. */
   const taskInfo = new Map<string, TaskInfo>();
+
+  /**
+   * The call that ran each subagent task first, by the task id.
+   *
+   * The harness runs a finished agent again under the same task id - on a
+   * `SendMessage` to it, or on a message queued to it that it ended before
+   * reading - and names the `SendMessage` call or the first call as it likes.
+   * The worker's messages still name the first call, and its chat is that
+   * call's, so every run is found through this.
+   */
+  const agentOfTask = new Map<string, string>();
+
+  /**
+   * The `subagent` content each spawning call showed, by the call, kept past
+   * the spawn's own record so a later call that runs the worker can show it.
+   */
+  const blocks = new Map<string, Bag>();
+
+  /**
+   * The scopes of workers whose turn ended, by the call that spawned them, so
+   * a later run of the same worker writes its next turn to the same chat.
+   */
+  const endedScopes = new Map<string, Scope>();
 
   /**
    * The tasks the SDK's last `background_tasks_changed` named, one id each.
@@ -558,6 +593,8 @@ export function createWorkers(ctx: SessionContext): Workers {
    * a client draws and cannot open.
    */
   const workerChatOf = (toolCallId: string): string | undefined => {
+    const live = (scopes.get(toolCallId) ?? endedScopes.get(toolCallId))?.chat?.uri;
+    if (live !== undefined && live !== '') return live;
     const opened = spawning.get(toolCallId)?.chat;
     if (opened !== undefined) return opened;
     return ctx.options.subagent === undefined ? undefined : ctx.options.subagentChatOf?.(toolCallId);
@@ -570,7 +607,8 @@ export function createWorkers(ctx: SessionContext): Workers {
    * turn that runs it, and the protocol's row for one carries no flag.
    */
   const subagentWork = (id: string, info: TaskInfo): BackgroundTask | undefined => {
-    const chat = info.toolUseId === undefined ? undefined : workerChatOf(info.toolUseId);
+    const call = agentOfTask.get(id) ?? info.toolUseId;
+    const chat = call === undefined ? undefined : workerChatOf(call);
     if (chat === undefined) return undefined;
     return {
       kind: 'subagent',
@@ -678,6 +716,47 @@ export function createWorkers(ctx: SessionContext): Workers {
   };
 
   /**
+   * Open a worker's next turn, when one `task_started` runs again a subagent
+   * whose turn ended.
+   *
+   * The first `task_started` of a subagent task names the call that spawned
+   * it, and that call is kept. A later one for the same task, once that
+   * worker's turn has ended, is the worker run again: its chat takes the next
+   * turn, opened on the frame's `prompt`, which is the message it was run
+   * with, and the scope writes there under the first call, which is the call
+   * its messages name. A worker whose host offers no next turn, or whose chat
+   * never opened, stays ended, and its later messages are dropped as before.
+   */
+  const resumeRun = (message: Bag): void => {
+    const task = str(message.task_id);
+    const call = str(message.tool_use_id);
+    if (task === undefined || call === undefined || str(message.task_type) !== 'local_agent') return;
+    const first = agentOfTask.get(task);
+    if (first === undefined) {
+      agentOfTask.set(task, call);
+      return;
+    }
+    if (!completed.has(first)) return;
+    const scope = endedScopes.get(first);
+    const chat = scope?.chat?.next?.(str(message.prompt) ?? '');
+    if (scope === undefined || chat === undefined) return;
+    endedScopes.delete(first);
+    completed.delete(first);
+    scope.chat = chat;
+    scope.turn = {
+      id: chat.turnId,
+      startedAt: new Date().toISOString(),
+      message: { text: str(message.prompt) ?? '', origin: { kind: 'tool' } },
+      responseParts: [],
+      usage: undefined,
+    };
+    scope.parts = new Map();
+    scope.activeToolBlocks = new Map();
+    scope.streaming = undefined;
+    scopes.set(first, scope);
+  };
+
+  /**
    * Take one `background_tasks_changed` as the whole set of tasks running now.
    *
    * Replace semantics, as the harness asks for: the frame is the whole set, so
@@ -772,6 +851,7 @@ export function createWorkers(ctx: SessionContext): Workers {
     clearPendingToolCalls(scope.turn);
     scope.chat.end(state);
     scopes.delete(callId);
+    endedScopes.set(callId, scope);
     ctx.rounds.delete(callId);
     background.delete(callId);
     tasks.delete(callId);
@@ -788,15 +868,26 @@ export function createWorkers(ctx: SessionContext): Workers {
    */
   const subagentBlock = (callId: string): Bag | undefined => {
     const info = spawning.get(callId);
-    if (info?.chat === undefined) return undefined;
+    if (info?.chat === undefined) return blocks.get(callId);
     const title = titleOf(info.description, info.subagentType, ctx.values['subagentTitleMax']);
-    return {
+    const block = {
       type: 'subagent',
       resource: info.chat,
       title,
       ...(info?.subagentType !== undefined ? { agentName: info.subagentType } : {}),
       ...(info?.description !== undefined ? { description: info.description } : {}),
     };
+    blocks.set(callId, block);
+    return block;
+  };
+
+  /**
+   * The `subagent` content for the agent a `SendMessage` names, by its id: the
+   * one its spawning call shows, so the call that ran it again links its chat.
+   */
+  const agentBlock = (agentId: string | undefined): Bag | undefined => {
+    const first = agentId === undefined ? undefined : agentOfTask.get(agentId);
+    return first === undefined ? undefined : subagentBlock(first);
   };
 
   /**
@@ -826,7 +917,7 @@ export function createWorkers(ctx: SessionContext): Workers {
   return {
     parts, activeToolBlocks, mainScope, scopes, spawning, background, tasks, byAgent, completed,
     pendingSummary: undefined as string | undefined,
-    taskInfo, backgroundTasks, told,
+    taskInfo, backgroundTasks, told, agentOfTask, resumeRun, agentBlock,
     scopeFor, recordSpawn, scopeOfCall, emitOn, clearPendingToolCalls, endSubagent,
     subagentBlock, noteTask, noteBackgroundTasks, dropTask, offerMove, noteMoved, closeOutputs, hasActiveWork: () => backgroundTasks.size > 0,
     methods: { stopWorker },

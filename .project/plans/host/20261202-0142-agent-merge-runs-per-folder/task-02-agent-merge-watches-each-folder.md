@@ -1,6 +1,6 @@
 ---
 title: Agent Merge watches each folder
-status: todo
+status: done
 depends: [task-01-agent-merge-reads-folder-settings.md]
 layer: "sdk host"
 refs:
@@ -33,3 +33,6 @@ Each enabled folder has its own watch, lookup and pull request, and its repairs 
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Watches are keyed by session and folder key. A folder's branch and pull request come from its own facts (`githubData[key]`, and the branch read from the folder). The repair chat is the entry's, else the default chat, else the first chat on the folder, never a tool chat. Docs in `docs/sdk/SESSIONS.md`, release notes in `docs/updates/v0_17.md`.
+Tests: `packages/sdk/test/agentmerge-folders.test.ts`.

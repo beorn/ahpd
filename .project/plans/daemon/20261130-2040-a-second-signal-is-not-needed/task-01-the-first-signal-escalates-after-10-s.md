@@ -1,6 +1,6 @@
 ---
 title: The first signal escalates after 10 s
-status: implemented
+status: done
 depends: []
 layer: "tools"
 refs:

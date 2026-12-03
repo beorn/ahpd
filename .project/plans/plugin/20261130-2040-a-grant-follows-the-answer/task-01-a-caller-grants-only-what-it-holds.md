@@ -1,6 +1,6 @@
 ---
 title: A caller grants only what it holds
-status: implemented
+status: done
 depends: []
 layer: "server"
 refs:

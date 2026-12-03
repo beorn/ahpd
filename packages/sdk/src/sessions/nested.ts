@@ -899,10 +899,25 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
     return true;
   };
 
-  /** One inner worker action, written to the outer chat on the turn the host opened. */
+  /**
+   * One inner worker action, written to the outer chat on the turn the host opened.
+   *
+   * A turn the inner chat starts after its last one ended is the worker run
+   * again, and it opens the outer chat's next turn, where the host can open
+   * one; the first turn is the one the host opened with the chat.
+   */
   const toWorker = (worker: Worker, action: Bag): void => {
-    if (worker.opened === undefined || worker.done) return;
-    if (action.type === 'chat/turnStarted') return;
+    if (worker.opened === undefined) return;
+    if (action.type === 'chat/turnStarted') {
+      if (!worker.done || worker.opened.next === undefined) return;
+      const text = (action.message as Bag | undefined)?.text;
+      worker.opened = worker.opened.next(typeof text === 'string' ? text : '');
+      if (typeof action.turnId === 'string') worker.turn = action.turnId;
+      else delete worker.turn;
+      worker.done = false;
+      return;
+    }
+    if (worker.done) return;
     if (settle(worker, action)) return;
     const moved = action.turnId !== undefined && action.turnId === worker.turn ? { ...action, turnId: worker.opened.turnId } : action;
     worker.opened.emit(outward(moved) as Bag);
@@ -959,7 +974,7 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
       }
       try {
         for await (const event of watched.subscription) {
-          if (ended !== undefined || closed || worker.done) return;
+          if (ended !== undefined || closed || (worker.done && worker.opened?.next === undefined)) return;
           if (event.type === 'action') toWorker(worker, event.params.action as unknown as Bag);
         }
       }

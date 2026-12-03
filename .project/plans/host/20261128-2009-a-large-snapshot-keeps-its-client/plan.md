@@ -1,7 +1,7 @@
 ---
 title: A large snapshot keeps its client
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-11-28
 revalidated: 2026-11-28

@@ -1,7 +1,7 @@
 ---
 title: Agent Merge runs per folder
 domain: host
-status: planned
+status: active
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -56,6 +56,7 @@ session/configChanged { agentMerge.folders } -> one entry per folder key -> a wa
 | A repair runs in the chat that turned Agent Merge on, else the default chat, else the first chat on the folder | Softov, 2026-12-01, in the brief | 02 |
 | A legacy `agentMerge` value describes the session folder until a folder entry exists | https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/AGENTS.md#L685 | 01 |
 | The plan waits for the artifact-integrations research note; task 01 reads it first and stops to ask if the note moves Agent Merge | Softov, 2026-12-01: "Wait for the note" | 01 |
+| The note does not move Agent Merge's state: while the root key `artifactIntegrations` is on, Agent Merge stops each folder's runtime and hides its tools, nothing clears the folder entries, and the enabled folders resume when it goes off | [research/vscode-artifact-integrations.md](../../../research/vscode-artifact-integrations.md), and Softov, 2026-12-03, in *Agent Merge's saved choices stay Agent Merge's* of `specs/git-and-changes.md` | 01 |
 
 ## Proposed architecture
 
@@ -68,19 +69,18 @@ session/configChanged { agentMerge.folders } -> one entry per folder key -> a wa
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - agent-merge-reads-folder-settings](task-01-agent-merge-reads-folder-settings.md) | todo | - |
-| [02 - agent-merge-watches-each-folder](task-02-agent-merge-watches-each-folder.md) | todo | 01 |
+| [01 - agent-merge-reads-folder-settings](task-01-agent-merge-reads-folder-settings.md) | done | - |
+| [02 - agent-merge-watches-each-folder](task-02-agent-merge-watches-each-folder.md) | done | 01 |
 
 ## Risks and tradeoffs
 
-- The brief *artifact-integrations* may move Agent Merge, and its research note is not written yet. - Task 01 reads the note first, and stops to ask.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-agent-merge-reads-folder-settings.md](task-01-agent-merge-reads-folder-settings.md), after the two Agent Merge plans and the artifact-integrations research note.
+- **Done so far:** tasks 01 and 02, in the sdk host: the folder entries are read, merged and written, each folder has its own watch, and the pause for `artifactIntegrations` is built. `agentmerge-folders.test.ts` covers them.
+- **Next action:** the final checklist below, then `implemented.md` and `status: built`, which the builder does not set.
 - **Open questions:** none.
-- **Watch out for:** the tool `setAgentMergeEnabled` turns Agent Merge on today; it must write the same folder entry.
+- **Watch out for:** the keys `agentMerge`, `agentMerge.folders`, `agentMerge.controller` and `agentMerge.controller.folders` are listed in `AGENT_MERGE_SESSION_KEYS` in `common.ts`, not in `HOSTS_OWN` as task 01 said: `HOSTS_OWN` keys restart the backend and these do not. The host-owned `agentMerge.controller.folders` is not written yet. A restarted host does not start a watch by itself; the next change to the session's entries does.
 
 ## Final verification checklist
 

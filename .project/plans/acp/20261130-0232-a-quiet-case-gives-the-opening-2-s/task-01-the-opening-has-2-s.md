@@ -1,6 +1,6 @@
 ---
 title: The opening has 2 s
-status: implemented
+status: done
 depends: []
 layer: "test"
 refs:

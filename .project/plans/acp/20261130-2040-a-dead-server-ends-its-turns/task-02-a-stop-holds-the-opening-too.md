@@ -1,6 +1,6 @@
 ---
 title: A stop holds the opening too
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

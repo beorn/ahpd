@@ -40,6 +40,7 @@ import { satisfies } from './compat.js';
 import { run as runProgram } from './install.js';
 import type { Runner } from './install.js';
 import { redactFailurePatterns } from './pluginfailures.js';
+import { RELOAD_PARAM, registerReloadHook } from './reloadhook.js';
 
 /** One spec, turned into a URL to import. */
 export interface Resolved {
@@ -893,11 +894,31 @@ const manifestFields = (manifest: Manifest): PluginManifest | undefined => {
     ...(manifest.links === undefined ? {} : { links: manifest.links }),
     ...(manifest.contracts === undefined ? {} : { contracts: manifest.contracts }),
     ...(manifest.callerGrants === undefined ? {} : { callerGrants: manifest.callerGrants }),
+    // What the plugin's own connection asks for, so a client can ask a person.
+    ...(manifest.grants === undefined ? {} : { grants: manifest.grants }),
     ...(manifest.icons === undefined ? {} : { icons: manifest.icons }),
     ...(manifest.optionsSchema === undefined ? {} : { optionsSchema: manifest.optionsSchema }),
   };
   return Object.keys(fields).length === 0 ? undefined : fields;
 };
+
+/**
+ * The grants a manifest asks for that an entry does not hold.
+ *
+ * `held` is the entry's own list as written; one of the wrong shape holds
+ * nothing, as the loader drops it. Held means `holds`: a group or a wildcard
+ * the entry gives answers each operation it covers. The one rule the load's
+ * alert, a plugin row's `ungranted` and `x-ahpd/plugins/grant` read, so the
+ * three never disagree.
+ */
+export const ungrantedOf = (asked: readonly string[] | undefined, held: readonly unknown[] | undefined): string[] => {
+  const holding = new Set((held ?? []).filter((one): one is string => typeof one === 'string' && grantProblem(one) === undefined));
+  return (asked ?? []).filter((one) => !holds(holding, one as Grant));
+};
+
+/** The grants an entry gives, as written; none for an entry written as a string. */
+export const grantsOfSpec = (spec: PluginSpec): readonly unknown[] =>
+  typeof spec === 'object' && spec !== null && Array.isArray(spec.grants) ? spec.grants : [];
 
 /**
  * Whether a manifest is a shape anything can read.
@@ -1493,7 +1514,8 @@ export type Named = { refused: string } | {
  * because a second `import()` of one URL answers the module the runtime already
  * holds. The old module stays in memory until the daemon restarts: the runtime
  * never lets go of an imported URL, which is the price of loading new code with
- * no restart - and the docs say so.
+ * no restart - and the docs say so. `reloadhook.ts` gives the same count to
+ * each relative import under it, so the plugin's own files load again too.
  *
  * The parameter is not `v`: a test runner that sits on Vite reads `?v=` as its
  * own cache hash for an optimised dependency and drops it, which would hand
@@ -1504,7 +1526,9 @@ export async function namePlugin(resolved: Resolved, version: string, reload = 0
   if ('refused' in found) return found;
   const provisional = provisionalOf(resolved.spec, found);
   const started = Date.now();
-  const at = reload === 0 ? found.url : `${found.url}${found.url.includes('?') ? '&' : '?'}reload=${String(reload)}`;
+  // A reimport carries its count on to the plugin's own files, through the hook.
+  if (reload > 0) registerReloadHook();
+  const at = reload === 0 ? found.url : `${found.url}${found.url.includes('?') ? '&' : '?'}${RELOAD_PARAM}=${String(reload)}`;
   try {
     const module: unknown = await import(at);
     const declared = typeof module === 'object' && module !== null ? (module as Record<string, unknown>).name : undefined;
@@ -1709,7 +1733,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
    * load. A manifest never grants itself, on any host: only a person writes a
    * grant into the entry, so the line names the command that does.
    */
-  const unheld = (manifest?.grants ?? []).filter((one) => !holds(new Set(grants), one as Grant));
+  const unheld = ungrantedOf(manifest?.grants, grants);
   if (unheld.length > 0) {
     problems.push(`plugin ${name}: its manifest asks for ${unheld.join(', ')}, which its entry does not grant; run ahpd plugin install --grant ${said}, or add them to its entry's grants`);
   }
@@ -2084,6 +2108,8 @@ export interface HeldPlugin {
   loaded: Loaded;
   /** What it registered, for the fold. */
   contribution: Contribution;
+  /** The module it was applied from, which a reimport that fails applies again. */
+  named: Named;
 }
 
 /** What one plugin's load produced. */
@@ -2102,8 +2128,6 @@ export interface StagedPlugin {
 interface Kept extends HeldPlugin {
   /** The spec as resolved when it loaded, which a reload imports again. */
   resolved: Resolved;
-  /** The module and its id, before `apply` ran. */
-  named: Named;
 }
 
 /**
@@ -2126,16 +2150,25 @@ export interface PluginSet {
    * is a problem naming it, and only the first entry is answered.
    */
   plan(specs: PluginSpec[]): Promise<{ entries: Planned[]; problems: string[] }>;
-  /** Import and apply one planned plugin, and hold what it contributed. */
-  load(entry: Planned): Promise<StagedPlugin>;
   /**
-   * Import one plugin again from a URL of its own, so new code runs.
+   * Import and apply one planned plugin, and hold what it contributed.
    *
-   * Follows an unload of the same id: the caller closes the plugin first, and
-   * this imports the code as it is now and applies it with the entry's options.
-   * The module the daemon held before stays in memory, because the runtime
-   * never drops an imported URL, so each reload keeps one copy until a restart.
+   * `imported` is a module already imported, by `stage` or by an earlier load;
+   * without it a plugin imported again before is imported once more, and one
+   * that never was takes the module the plan named.
    */
+  load(entry: Planned, imported?: Named): Promise<StagedPlugin>;
+  /**
+   * Import one plugin again from a URL of its own, without applying it.
+   *
+   * The caller still holds the old plugin, so an import that fails leaves the
+   * old code running: it closes the old plugin only once this answered a
+   * module, and hands that module to `load`. The module the daemon held
+   * before stays in memory, because the runtime never drops an imported URL,
+   * so each reload keeps one copy until a restart.
+   */
+  stage(entry: Planned): Promise<Named>;
+  /** `stage` and `load` in one, for a plugin that is not held. */
   reload(entry: Planned): Promise<StagedPlugin>;
   /**
    * Close one plugin and forget it.
@@ -2442,7 +2475,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     return { entries, problems };
   };
 
-  const load = async (entry: Planned): Promise<StagedPlugin> => {
+  const load = async (entry: Planned, imported?: Named): Promise<StagedPlugin> => {
     const { spec, id, resolved, named, unresolved } = entry;
     // The schema is read from the manifest before the import, so a line the
     // plugin's own error quotes a credential into is masked where it is made.
@@ -2470,6 +2503,10 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     const raised: string[] = [];
     const self = {};
     current.set(id, self);
+    // The module this load applies: the one handed in, a fresh import for a
+    // plugin imported again before, or the one the plan imported.
+    const count = counts.get(id) ?? 0;
+    const ready = imported ?? (count > 0 ? await namePlugin(resolved, version, count) : named);
     const one = await loadOne(resolved, {
       path: options.base.path,
       paths,
@@ -2496,7 +2533,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       sessions: () => hosted.then((host) => host.sessions),
       records: () => hosted.then((host) => host.records),
       collections,
-      reload: counts.get(id) ?? 0,
+      reload: count,
       // The plugin's own alerts, while it applies and after: the sink outlives
       // this call, so a plugin that kept its host still reaches its own row.
       alert: (alert) => {
@@ -2513,7 +2550,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       setViewData: (surface, path, value) => { if (current.get(id) === self) setViewValue(id, surface, path, value); },
       ...(options.fetcher === undefined ? {} : { fetcher: options.fetcher }),
       ...(options.run === undefined ? {} : { run: options.run }),
-    }, (counts.get(id) ?? 0) > 0 ? undefined : named);
+    }, ready);
     /*
      * The lines this load found, on the row as well as in the answer: the last
      * one when the plugin did not load says why, and every other line is what
@@ -2546,7 +2583,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       personKeys.delete(id);
       return { id, problems: one.problems };
     }
-    kept.set(id, { loaded: one.loaded, contribution: one.contribution, resolved, named });
+    kept.set(id, { loaded: one.loaded, contribution: one.contribution, resolved, named: ready });
     known.push(...one.contribution.agents);
     // A copy: the schema answers for a key a client edits, so it is the host's
     // to hold and not one a plugin may reach back into.
@@ -2560,10 +2597,14 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     return { id, loaded: one.loaded, contribution: one.contribution, problems: one.problems };
   };
 
-  const reload = (entry: Planned): Promise<StagedPlugin> => {
-    counts.set(entry.id, (counts.get(entry.id) ?? 0) + 1);
-    return load(entry);
+  const stage = async (entry: Planned): Promise<Named> => {
+    const count = (counts.get(entry.id) ?? 0) + 1;
+    counts.set(entry.id, count);
+    if (entry.resolved === undefined) return { refused: entry.unresolved ?? `plugin ${entry.id} did not resolve` };
+    return await namePlugin(entry.resolved, version, count);
   };
+
+  const reload = async (entry: Planned): Promise<StagedPlugin> => load(entry, await stage(entry));
 
   const unload = async (id: string): Promise<string[]> => {
     const one = kept.get(id);
@@ -2623,6 +2664,7 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
     plan,
     load,
     reload,
+    stage,
     unload,
     personOf,
     held: (id) => kept.get(id),

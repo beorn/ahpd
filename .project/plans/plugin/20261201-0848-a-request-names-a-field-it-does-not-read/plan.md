@@ -1,7 +1,7 @@
 ---
 title: A request names a field it does not read
 domain: plugin
-status: planned
+status: active
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -43,7 +43,7 @@ The facts were checked at `3f3f4f80a`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - an-unknown-field-is-refused](task-01-an-unknown-field-is-refused.md) | implemented | - |
+| [01 - an-unknown-field-is-refused](task-01-an-unknown-field-is-refused.md) | done | - |
 
 ## Risks and tradeoffs
 

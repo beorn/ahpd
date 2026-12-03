@@ -1,7 +1,7 @@
 ---
 title: A bot reads only its own sessions
 domain: bots
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -46,7 +46,7 @@ The facts were checked at `ec8d1b2b0`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-session-no-bot-holds-is-not-read](task-01-a-session-no-bot-holds-is-not-read.md) | implemented | - |
+| [01 - a-session-no-bot-holds-is-not-read](task-01-a-session-no-bot-holds-is-not-read.md) | done | - |
 
 ## Risks and tradeoffs
 

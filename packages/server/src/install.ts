@@ -932,13 +932,24 @@ export async function installPlugins(names: readonly string[], options: InstallO
  * each entry keeps the grants it held before.
  */
 const refuseUnheld = (requests: ReadonlyMap<string, string[]>, mayGrant: ((grant: Grant) => boolean) | undefined): void => {
-  if (mayGrant === undefined) return;
+  const refused = unheldRefusal(requests, mayGrant);
+  if (refused !== undefined) throw new HttpError(403, refused);
+};
+
+/**
+ * Why a caller may not give these grants, or `undefined` when it holds them all.
+ *
+ * The words `refuseUnheld` answers over HTTP, for the plugins channel to
+ * answer as a protocol refusal. No `mayGrant` is a caller nothing limits.
+ */
+export const unheldRefusal = (requests: ReadonlyMap<string, string[]>, mayGrant: ((grant: Grant) => boolean) | undefined): string | undefined => {
+  if (mayGrant === undefined) return undefined;
   const refused = [...requests]
     .map(([name, grants]) => [name, grants.filter((one) => !mayGrant(one as Grant))] as const)
     .filter(([, grants]) => grants.length > 0);
-  if (refused.length === 0) return;
+  if (refused.length === 0) return undefined;
   const named = refused.map(([name, grants]) => `${grants.join(', ')} for ${name}`).join('; ');
-  throw new HttpError(403, `Nothing was granted: the caller does not hold ${named}, and may give a plugin only the grants it holds.`);
+  return `Nothing was granted: the caller does not hold ${named}, and may give a plugin only the grants it holds.`;
 };
 
 /** The one question an install asks, naming every package and what it wants. */
@@ -953,7 +964,7 @@ const asksOf = (requests: ReadonlyMap<string, string[]>): string =>
  * package a call installed is written together, so one install reads and
  * writes the configuration once rather than once per package.
  */
-const addPluginGrants = (path: string, requests: ReadonlyMap<string, string[]>): void => {
+export const addPluginGrants = (path: string, requests: ReadonlyMap<string, string[]>): void => {
   const held = readEntry(path);
   const list = Array.isArray(held.plugins) ? [...held.plugins] : [];
   for (const [name, grants] of requests) {

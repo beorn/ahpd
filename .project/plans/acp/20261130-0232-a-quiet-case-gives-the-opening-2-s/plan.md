@@ -1,7 +1,7 @@
 ---
 title: A quiet case gives the opening 2 s
 domain: acp
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -38,7 +38,7 @@ The facts were checked at `8e23a22a6`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-opening-has-2-s](task-01-the-opening-has-2-s.md) | implemented | - |
+| [01 - the-opening-has-2-s](task-01-the-opening-has-2-s.md) | done | - |
 
 ## Risks and tradeoffs
 

@@ -1,6 +1,6 @@
 ---
 title: An own turn reads its open tool
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

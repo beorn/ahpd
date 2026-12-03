@@ -1,6 +1,6 @@
 ---
 title: The case waits for the pause
-status: implemented
+status: done
 depends: []
 layer: "agent-cofold tests"
 refs:

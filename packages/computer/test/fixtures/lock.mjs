@@ -3,10 +3,11 @@
  *
  * `docker.mjs` and `devcontainer.mjs` each write one state file a call at a
  * time, and both hold it by making the same kind of folder. This module keeps
- * that lock and the wait for a folder being let go in one place.
+ * that lock, the wait for a folder being let go, and the rename that puts a
+ * written state in place, in one place.
  */
 
-import { mkdirSync, rmdirSync, statSync } from 'node:fs';
+import { mkdirSync, renameSync, rmdirSync, statSync } from 'node:fs';
 
 /*
  * How long a `mkdir` refused with EPERM or EACCES is tried again. Windows
@@ -35,6 +36,28 @@ export const makeFolder = (path) => {
       if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
       if (Date.now() > refusedUntil) throw error;
       Atomics.wait(pause, 0, 0, 2);
+    }
+  }
+};
+
+/**
+ * Rename over a file, again on a refusal: Windows will not rename over a file
+ * another process has open, and a test reading the state between calls is one.
+ * Linux never refuses, so this loop runs once there.
+ *
+ * Here rather than in each fake: the copy in `docker.mjs` lost its `pause` when
+ * the lock moved into this module, and every refusal threw a ReferenceError
+ * that failed the call - the Windows-only attachments hang.
+ */
+export const replaceFile = (from, to) => {
+  for (let tries = 0; ; tries++) {
+    try {
+      renameSync(from, to);
+      return;
+    }
+    catch (error) {
+      if ((error.code !== 'EPERM' && error.code !== 'EBUSY' && error.code !== 'EACCES') || tries >= 100) throw error;
+      Atomics.wait(pause, 0, 0, 10);
     }
   }
 };

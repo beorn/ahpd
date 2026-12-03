@@ -128,6 +128,14 @@ THEN every 60 seconds the host reads again each pull request it holds there that
 AND a change sends `session/metaChanged`
 AND the poll stops when no client watches the folder.
 
+### Agent Merge's saved choices stay Agent Merge's
+
+WHEN the root key `artifactIntegrations` is on
+THEN ahpd turns no saved Agent Merge choice of a session into an artifact integration rule, as VS Code at `9f04a0193e28` turns none either
+AND the choice stays where Agent Merge keeps it.
+ahpd serves no artifact integration yet: it declares `artifactIntegrations` and reads it nowhere, on Softov's word of 2026-12-03 ("for now it does not").
+See [research/vscode-artifact-integrations.md](../research/vscode-artifact-integrations.md).
+
 ### Where worktrees live
 
 WHEN the host makes a worktree for a session

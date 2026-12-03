@@ -1014,6 +1014,12 @@ export interface RestoredSubagent {
   description?: string;
   /** The worker's own conversation, in the protocol's shape. */
   turns: Bag[];
+  /**
+   * The other calls of the same chat that ran this worker again, such as
+   * Claude's `SendMessage` to it, each linked to the worker's chat as the
+   * spawning call is.
+   */
+  resumedBy?: string[];
 }
 
 /**

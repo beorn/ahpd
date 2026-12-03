@@ -60,10 +60,13 @@ export const holdCallToFolders = async (
   names: readonly string[] | undefined,
   input: Record<string, unknown>,
   log?: Logger,
+  namesFolders?: readonly string[],
 ): Promise<void> => {
   if (names === undefined || !bounded(options, who)) return;
   const reach = mustReach(options, who, log, { tool });
   for (const { name, path } of pathsOfCall(names, input)) {
+    // A name the tool resolves itself, such as a project name: the tool holds the folder it resolves.
+    if (!isAbsolute(path) && namesFolders?.includes(name) === true) continue;
     if (!isAbsolute(path)) {
       accessLine(log, 'deny', actorOfConnection(who), { action: 'folder', tool, input: name, rule: 'folders', reason: 'relative-path' });
       throw new Error(`Invalid ${tool} input: ${name} must be an absolute path or a file URI.`);

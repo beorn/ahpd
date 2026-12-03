@@ -1,6 +1,6 @@
 ---
 title: The case keeps its rows for 60 s
-status: implemented
+status: done
 depends: []
 layer: "test"
 refs:

@@ -148,12 +148,14 @@ export function createHistory(ctx: HostContext): History {
         const call = (part.toolCall ?? {}) as Bag;
         const callId = typeof call.toolCallId === 'string' ? call.toolCallId : undefined;
         if (callId === undefined) return part;
-        const one = workers.find((held) => String(held.toolCallId ?? '') === callId);
+        // The call that spawned the worker, or one that ran it again.
+        const one = workers.find((held) => String(held.toolCallId ?? '') === callId)
+          ?? workers.find((held) => Array.isArray(held.resumedBy) && (held.resumedBy as unknown[]).includes(callId));
         // The link rides the call's content, which a call that never finished
         // does not carry; its worker's chat names the call from its origin.
         if (one === undefined || call.status === 'cancelled') return part;
         touched = true;
-        const resource = ctx.mintSubagentChatUri(session, ctx.defaultChatFor(session), callId);
+        const resource = ctx.mintSubagentChatUri(session, ctx.defaultChatFor(session), String(one.toolCallId));
         const held = (Array.isArray(call.content) ? call.content as Bag[] : [])
           .filter((block) => !(block.type === 'subagent' && block.resource === resource));
         const content = {

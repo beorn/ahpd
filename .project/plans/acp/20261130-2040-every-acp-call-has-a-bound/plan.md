@@ -1,7 +1,7 @@
 ---
 title: Every ACP call has a bound
 domain: acp
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -56,11 +56,11 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-host-call-holds-the-silence](task-01-a-host-call-holds-the-silence.md) | implemented | - |
-| [02 - every-opening-call-has-a-bound](task-02-every-opening-call-has-a-bound.md) | implemented | - |
-| [03 - a-turn-can-have-a-limit](task-03-a-turn-can-have-a-limit.md) | implemented | - |
-| [04 - a-withdrawn-question-is-skipped](task-04-a-withdrawn-question-is-skipped.md) | implemented | - |
-| [05 - small-acp-fixes](task-05-small-acp-fixes.md) | implemented | - |
+| [01 - a-host-call-holds-the-silence](task-01-a-host-call-holds-the-silence.md) | done | - |
+| [02 - every-opening-call-has-a-bound](task-02-every-opening-call-has-a-bound.md) | done | - |
+| [03 - a-turn-can-have-a-limit](task-03-a-turn-can-have-a-limit.md) | done | - |
+| [04 - a-withdrawn-question-is-skipped](task-04-a-withdrawn-question-is-skipped.md) | done | - |
+| [05 - small-acp-fixes](task-05-small-acp-fixes.md) | done | - |
 
 ## Risks and tradeoffs
 

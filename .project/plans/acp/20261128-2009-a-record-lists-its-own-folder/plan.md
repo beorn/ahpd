@@ -1,7 +1,7 @@
 ---
 title: A record lists its own folder
 domain: acp
-status: planned
+status: active
 priority: medium
 created: 2026-11-28
 revalidated: 2026-11-28

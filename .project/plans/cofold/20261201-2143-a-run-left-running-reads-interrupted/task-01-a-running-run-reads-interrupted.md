@@ -1,6 +1,6 @@
 ---
 title: A running run reads interrupted
-status: implemented
+status: done
 depends: []
 layer: "agent-cofold"
 refs:

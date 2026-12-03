@@ -95,6 +95,18 @@ export interface SubagentChat {
    * `why` is the failure's own sentence and is only read for `error`.
    */
   end(state: 'complete' | 'error' | 'cancelled', why?: string): void;
+  /**
+   * Open the chat's next turn, with `prompt` as the worker's message, and
+   * hand back the chat for that turn.
+   *
+   * A harness can run the same worker again once its turn ended - Claude's
+   * `SendMessage` to an agent that finished - and the worker's conversation is
+   * still the one chat, as the harness keeps it, so each run is a turn of it.
+   * Asked while a turn is open, it opens nothing and answers that turn.
+   *
+   * Optional. A host without it gives a worker one turn.
+   */
+  next?(prompt: string): SubagentChat;
 }
 
 /**

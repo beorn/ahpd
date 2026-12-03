@@ -1,6 +1,6 @@
 ---
 title: A lapsed sign-in leaves the call
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

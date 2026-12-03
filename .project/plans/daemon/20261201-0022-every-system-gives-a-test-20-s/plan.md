@@ -1,7 +1,7 @@
 ---
 title: Every system gives a test 20 s
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -40,7 +40,7 @@ The facts were checked at `e380fa397`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - every-system-gives-a-test-20-s](task-01-every-system-gives-a-test-20-s.md) | implemented | - |
+| [01 - every-system-gives-a-test-20-s](task-01-every-system-gives-a-test-20-s.md) | done | - |
 
 ## Risks and tradeoffs
 

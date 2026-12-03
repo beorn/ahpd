@@ -105,6 +105,14 @@ Paging is by `limit` and `cursor`. A `limit` is capped at 500 however many were 
 
 A caller that wants only its own sessions sends `_meta: {'ahpd.owner': 'me'}`. The rows are kept to those whose owner is that connection's principal, as `user:<id>` or `plugin:<name>`. That happens before the cursor and the limit apply, so a page is a page of the caller's own. A connection with no principal owns nothing, and the filter answers no rows. Any other value is refused with `-32602`, the way a wrong param is.
 
+## Agent Merge per folder
+
+Each folder of a session runs Agent Merge on its own: its own branch, pull request and watch. A folder's choice is its entry in the session's `agentMerge.folders`, keyed by the folder's key, which `_meta.workingDirectoryKeys` names. An entry holds `enabled`, `overrides`, `chat` and `readyIgnoredChecks`. A VS Code window writes the entry, the `setAgentMergeEnabled` tool writes the same entry for its chat's folder, and so does a pull request created with Agent Merge on. A write from a window is laid over the folders the host holds, entry by entry. An entry for a folder the session does not work in is dropped, and so is a `chat` that is not one of the session's chats. A legacy `agentMerge` value stands for the session's own folder until that folder has an entry.
+
+A repair turn runs in the entry's chat, else the session's default chat, else the first chat on the folder, and never in a tool chat. When a pull request is merged, closed, or out of repair attempts, the folder's entry is turned off.
+
+While the root key `artifactIntegrations` is on, Agent Merge is paused: every watch stops, its four tools are not offered, and no entry is changed. When the key goes off, the folders whose entries are still on start again. A restart of the host does not start a watch by itself; the next change to the session's entries does.
+
 ## Configuration keys
 
 A session's config is the backend's schema, plus what this host answers, plus what a plugin contributed. The values are read back on the session, so a client draws its controls from the session and not from its own memory of what it sent.

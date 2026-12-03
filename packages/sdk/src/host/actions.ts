@@ -516,6 +516,8 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // VS Code reconciles its listing on a change of mode.
         // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L1560-L1571
         if (rootConfig.showExternalSessions !== showing) void ctx.reconcileExternalSessions();
+        // The root key `artifactIntegrations` moved: Agent Merge pauses, or the folders left on resume.
+        if (Object.hasOwn(config, 'artifactIntegrations') || action.replace === true) ctx.agentMerge.rootConfigChanged();
         // A merged sessions key moved: the pass runs now, with the new days.
         if (Object.prototype.hasOwnProperty.call(config, AUTO_ARCHIVE_KEY) || Object.prototype.hasOwnProperty.call(config, AUTO_DELETE_KEY)) ctx.scheduleSessionLifecycle();
         log.debug(`root config: ${Object.entries(echoConfig).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(', ') || '(nothing)'}`);

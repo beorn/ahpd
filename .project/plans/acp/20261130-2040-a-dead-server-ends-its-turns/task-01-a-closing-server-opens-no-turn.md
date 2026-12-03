@@ -1,6 +1,6 @@
 ---
 title: A closing server opens no turn
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

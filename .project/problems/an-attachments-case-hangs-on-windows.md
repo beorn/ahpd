@@ -7,9 +7,11 @@ refs:
   - "[code://packages/computer/test/computer-attachments.test.ts#L96-L131](../../packages/computer/test/computer-attachments.test.ts#L96-L131) - `until` and `advanceUntil`, the waits every case shares"
   - "[code://packages/computer/test/computer-attachments.test.ts#L215](../../packages/computer/test/computer-attachments.test.ts#L215) - `room`, the host each case opens"
   - "[code://packages/computer/test/fixtures/docker.mjs](../../packages/computer/test/fixtures/docker.mjs) - the fake Docker CLI whose state file the cases read"
+  - "[code://packages/computer/test/fixtures/lock.mjs](../../packages/computer/test/fixtures/lock.mjs) - `replaceFile`, the rename both fakes put their state in place with"
   - https://github.com/ahpio/ahpd/actions/runs/46862671354 - #590's run, `windows (2/4)`
   - https://github.com/ahpio/ahpd/actions/runs/46874557823 - #595's run, `windows (2/4)`
   - https://github.com/ahpio/ahpd/actions/runs/46879529967 - #598's run, `windows (2/4)`
+  - https://github.com/ahpio/ahpd/actions/runs/47064791016/job/144108914654 - main's run at `af6f59fd1`, the first to record the fake CLI's state
 ---
 
 ## Symptom
@@ -24,7 +26,25 @@ Every other case of the file passed in the same run, each in about a second. In 
 
 ## Cause
 
-Not known. A case that passes in a second and otherwise runs out its whole 20 s is waiting on something that never comes, rather than running slowly. Each case waits through `until`, on the fake Docker CLI's state file, and the disposable case also drives fake timers through `advanceUntil`. A state file read while the fake CLI is writing it, or a write lost to another process holding it on Windows, would leave the wait looking for a command that is never recorded. Likely, not proven: no run recorded what the case was waiting for.
+The fake Docker CLI failed the call it was answering.
+`keep` in `docker.mjs` writes the state beside the file and renames it over, and tries the rename again when Windows refuses it because a test is reading the file.
+The retry waited on `pause`, which [cfa12f60d](https://github.com/ahpio/ahpd/commit/cfa12f60d) took out of `docker.mjs` when the lock moved into `lock.mjs`.
+So every refused rename threw `ReferenceError: pause is not defined`, the call exited 1, and the host's call through it failed: a `putIn`, a listing or a removal, whichever was answering at the time.
+The case then waited for a command that never came.
+Linux never refuses the rename, so it never reached the line.
+The first sightings were on 2026-12-02, the day after cfa12f60d.
+
+Main's run 47064791016 at `af6f59fd1` recorded one on 2026-12-03, in "takes back out only the paths it copied into a machine that stays", job 144108914654.
+The fake CLI's state showed session two's write never reached `exec`, and the case did not print the host's log, which said why.
+With the host's log printed, a local Windows run showed it:
+
+```
+[error] computers: putting a message's attachments into ahpd-computer-<id> for ahp-session:/one failed: ... docker.mjs ps -a --filter label=ahpd.computer=1 ... exited 1:
+ReferenceError: pause is not defined
+    at keep (.../packages/computer/test/fixtures/docker.mjs:104:20)
+```
+
+On that Windows machine the file failed 4 runs in 10 before the fix, across "writes it into a dev container the same way", "writes each session's own file into the machine the two share" and "takes back out only the paths it copied into a machine that stays".
 
 ## Impact
 
@@ -36,4 +56,10 @@ Run the failed job again, or push the next commit.
 
 ## Fix
 
-Planned in [container/20261202-2042-an-attachments-wait-names-its-state](../plans/container/20261202-2042-an-attachments-wait-names-its-state/plan.md): the waits end by the clock and name what they waited for, with what the scripted CLIs held. The cause gets its own fix once a run records it. The rename the second candidate named is built already in `docker.mjs`.
+The rename and its retry are now one helper, `replaceFile` in `lock.mjs`, which `docker.mjs` and `devcontainer.mjs` both import, so a fake cannot keep a retry whose wait was moved away.
+After the fix the file passed 15 runs in 15 on the same Windows machine, and `packages/computer/test` passed whole there.
+
+The waits still end by the clock and print what the scripted CLIs held and what the host and the plugin said, as [container/20261202-2042-an-attachments-wait-names-its-state](../plans/container/20261202-2042-an-attachments-wait-names-its-state/plan.md) planned.
+The host's `putIn` also says when it skips a session set to a machine it has not entered yet.
+
+Delete this file once `check-windows` has run 14 days with no attachments case timing out.

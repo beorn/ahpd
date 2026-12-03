@@ -555,8 +555,18 @@ it('gives a leftover disposable machine the delay again at startup', async () =>
   await until(() => lines.some((one) => one.includes('left behind')));
   expect(held(state).machines.map((one) => one.name)).toEqual(['leftover']);
 
-  await vi.advanceTimersByTimeAsync(1000);
-  await until(() => held(state).machines.length === 0);
+  /*
+   * The clock is moved past the delay again while the case waits, by the real
+   * clock: a removal that refused once arms the delay again, and a faked timer
+   * set after a single advance never fires. Seen on Windows, where the removal
+   * is a real subprocess. A wait that runs out says what the plugin said.
+   */
+  const end = Date.now() + WAIT_MS;
+  while (held(state).machines.length > 0 && Date.now() < end) {
+    await vi.advanceTimersByTimeAsync(1000);
+    await wait(20);
+  }
+  expect(held(state).machines, lines.join('\n')).toEqual([]);
   expect(held(state).calls.some((one) => one[0] === 'rm')).toBe(true);
 });
 

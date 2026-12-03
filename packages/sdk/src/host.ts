@@ -2276,9 +2276,15 @@ export function createHost(options: HostOptions): Host {
    * Why a fold cannot be taken live, or nothing.
    *
    * A store the host was built over is one every area reads and writes
-   * through, and a scheme names URIs a client has already been handed, so a
-   * fold that brings or moves either is a host rebuilt at its next start
-   * rather than swapped under the sessions using it.
+   * through, so a fold that brings or moves one is a host rebuilt at its next
+   * start rather than swapped under the sessions using it.
+   *
+   * A scheme names URIs a client has already been handed, so one added or
+   * taken away is refused too. A scheme served by a new object is a plugin
+   * imported again or given new options, and is taken: every area finds a
+   * provider at each call, and `replace` moves the watches running on it.
+   * That the same plugin serves it is the loader's to check, since only it
+   * knows whose each provider is.
    */
   const portMoved = (folded: HostOptions): string | undefined => {
     const before = options as unknown as Record<string, unknown>;
@@ -2286,13 +2292,44 @@ export function createHost(options: HostOptions): Host {
     for (const key of PORTS) {
       if (before[key] !== after[key]) return `${key} is a port the host was built over; restart the daemon to load the change.`;
     }
-    const was = options.resourceProviders ?? {};
-    const is = folded.resourceProviders ?? {};
-    const schemes = [...new Set([...Object.keys(was), ...Object.keys(is)])]
-      .filter((scheme) => (was as Record<string, unknown>)[scheme] !== (is as Record<string, unknown>)[scheme]);
+    const was = Object.keys(options.resourceProviders ?? {});
+    const is = Object.keys(folded.resourceProviders ?? {});
+    const schemes = [...was.filter((scheme) => !is.includes(scheme)), ...is.filter((scheme) => !was.includes(scheme))];
     if (schemes.length > 0)
-      return `The change moves the resource scheme ${schemes.join(', ')}; restart the daemon to load it.`;
+      return `The change adds or removes the resource scheme ${schemes.join(', ')}; restart the daemon to load it.`;
     return undefined;
+  };
+
+  /**
+   * Move the watches running on the schemes a fold served by a new object.
+   *
+   * A watcher belongs to the provider that started it, which the plugin's
+   * closers have already ended or left without a reader. Each one is closed,
+   * and started again on the new provider for a reader still subscribed, so a
+   * client keeps its subscription and hears changes from the new code. A
+   * watcher the new provider will not start is dropped, as a first subscribe
+   * it would not start answers nothing.
+   */
+  const moveWatches = async (schemes: ReadonlySet<string>): Promise<void> => {
+    for (const [channel, held] of [...watches]) {
+      const descriptor = parseResourceWatchChannelUri(channel);
+      if (descriptor === undefined || !schemes.has(schemeOf(descriptor.root))) continue;
+      const readers = [...held.watchers.keys()];
+      for (const [, one] of held.watchers) {
+        clearTimeout(one.grace);
+        try {
+          one.watcher.close();
+        }
+        catch (error) {
+          log.debug(`closing a watcher of ${channel} the old provider held: ${reason(error)}`);
+        }
+      }
+      watches.delete(channel);
+      for (const reader of readers) {
+        const by = [...connections].find((connection) => connection.activeSubscriptions.has(channel) && (connection.principal?.id ?? '') === reader);
+        if (by !== undefined) await attachWatch(channel, by.principal);
+      }
+    }
   };
 
   /**
@@ -2389,6 +2426,9 @@ export function createHost(options: HostOptions): Host {
        */
       const moved = portMoved(folded);
       if (moved !== undefined) return moved;
+      // The schemes this fold serves by a new object, whose watches move once it is taken.
+      const swapped = new Set(Object.keys(folded.resourceProviders ?? {})
+        .filter((scheme) => options.resourceProviders?.[scheme] !== folded.resourceProviders?.[scheme]));
       const clash = agentsProblem(folded.agents);
       if (clash !== undefined) return clash;
       /*
@@ -2441,6 +2481,7 @@ export function createHost(options: HostOptions): Host {
       }
       // One event, so a client reading the root lists the agents it holds now.
       ctx.publishAgentInfos();
+      if (swapped.size > 0) void moveWatches(swapped);
       return undefined;
     },
     endSessionsOf: async (agent) => {

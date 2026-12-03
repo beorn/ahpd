@@ -232,7 +232,21 @@ export function createMachines(ctx: HostContext): Machines {
   const putIn = async (named: string, paths: string[]): Promise<void> => {
     const id = enteredIn.get(named);
     const into = options.computers?.putIn;
-    if (id === undefined || into === undefined || paths.length === 0) return;
+    if (into === undefined || paths.length === 0) return;
+    if (id === undefined) {
+      /*
+       * A session set to run in a machine that has entered none here yet: its
+       * files are not written into one, and the model's next turn will not
+       * find them at the path the message names. Said, because a write that
+       * silently did not happen is a file a person sees attached and the agent
+       * never reads.
+       */
+      const configured = ctx.sessions.get(named)?.config.computer;
+      if (typeof configured === 'string' && configured !== '' && configured !== 'host') {
+        ctx.log.warn(`computers: ${named} names the machine ${configured} but has entered none yet, so ${String(paths.length)} attached file(s) were not written into it`);
+      }
+      return;
+    }
     try {
       await into.call(options.computers, id, paths);
     }

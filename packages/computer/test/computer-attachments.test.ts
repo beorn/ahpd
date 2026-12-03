@@ -49,6 +49,7 @@ const PNG = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000
 /** Temporary directories, removed after the test that made them. */
 const loose: string[] = [];
 afterEach(async () => {
+  logged.length = 0;
   // Real timers first: a close waits for work that a faked clock would never
   // let finish.
   vi.useRealTimers();
@@ -124,9 +125,23 @@ const account = (states: readonly string[]): string => states.map((state) => {
   return lines.join('\n');
 }).join('\n');
 
-/** The error of a wait that ran out, naming what it waited for and what the CLIs held. */
+/**
+ * Every line the host and the plugin said in the case that is running.
+ *
+ * Kept for a wait that runs out: a write into a machine that failed, or that
+ * was never asked, is said in the host's log and nowhere else, and the CLI's
+ * state alone could not say which (#647's run on Windows).
+ */
+const logged: string[] = [];
+
+/** The error of a wait that ran out, naming what it waited for, what the CLIs held and what the host said. */
 const ranOut = (ms: number, what: string, states: readonly string[]): Error =>
-  new Error([`still waiting after ${ms} ms for ${what}`, ...(states.length === 0 ? [] : [account(states)])].join('\n'));
+  new Error([
+    `still waiting after ${ms} ms for ${what}`,
+    ...(states.length === 0 ? [] : [account(states)]),
+    `host said (${logged.length} lines, the last 30):`,
+    ...logged.slice(-30).map((line) => `  ${line}`),
+  ].join('\n'));
 
 /**
  * Yield for real milliseconds until the check holds, for `ms` by the clock.
@@ -238,11 +253,15 @@ const load = async (
   const result = await loadPlugins(
     [{ name: SOURCE, options: pluginOptions }],
     {
-      base: { path: '/tmp/ahpd-attachments-computer', agents, resources: fileResources(), sessions },
+      base: {
+        path: '/tmp/ahpd-attachments-computer', agents, resources: fileResources(), sessions,
+        // The host's own lines, which a wait that runs out prints.
+        onEvent: (line: string, level?: string) => { logged.push(`[${level ?? 'info'}] ${line}`); },
+      },
       configDir: temp(),
       cwd: REPO,
       // Every line the plugin says, which is where a refusal is read from.
-      log: (line: string) => { lines.push(line); },
+      log: (line: string) => { lines.push(line); logged.push(`[plugin] ${line}`); },
     },
   );
   keeping(result.options);

@@ -1,7 +1,7 @@
 ---
 title: A plugin import case has a Windows budget
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -41,7 +41,7 @@ The facts were checked at `a2377ad7a`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-import-budget-is-60-s-on-windows](task-01-the-import-budget-is-60-s-on-windows.md) | implemented | - |
+| [01 - the-import-budget-is-60-s-on-windows](task-01-the-import-budget-is-60-s-on-windows.md) | done | - |
 
 ## Risks and tradeoffs
 

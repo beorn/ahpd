@@ -1,6 +1,6 @@
 ---
 title: A session no bot holds is not read
-status: implemented
+status: done
 depends: []
 layer: "plugin"
 refs:

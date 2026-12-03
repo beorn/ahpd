@@ -2147,6 +2147,21 @@ export function createTooling(ctx: HostContext): Tooling {
     return known === undefined ? undefined : { principal: known };
   };
 
+  /**
+   * A path a tool resolved itself, held to the folders of whom its call acts
+   * for, as a declared path input is: the session's owner, or a sessionless
+   * caller. An owner the users file does not name reaches no folder.
+   */
+  const reachFor = async (who: Pick<Connection, 'root' | 'principal'> | undefined, owner: string | undefined, path: string): Promise<void> => {
+    if (who !== undefined) {
+      await holdCallToFolders(options, who, 'the tool', ['path'], { path }, ctx.log);
+      return;
+    }
+    if (!bounded(options, {})) return;
+    accessLine(ctx.log, 'deny', actorOfConnection(undefined), { action: 'folder', owner: owner ?? 'nobody', rule: 'folders', reason: 'owner-not-in-users-file' });
+    throw new Error(`The call acts for ${owner ?? 'nobody'}, whom this host's users file does not name, so it reaches no folder.`);
+  };
+
   const activeTurnOf = (chatUri: string): string | undefined => {
     const chat = byChat.get(chatUri)?.chat;
     const active = chat === undefined ? undefined : (chat.chatState() as { activeTurn?: { id?: unknown } }).activeTurn;
@@ -2760,6 +2775,10 @@ export function createTooling(ctx: HostContext): Tooling {
     ...(call?.toolCallId === undefined ? {} : { toolCallId: call.toolCallId }),
     ...(call?.opened === undefined ? {} : { opened: call.opened }),
     turn: () => activeTurnOf(chatUri),
+    reach: async (path) => {
+      const owner = kept.owner(idOf(uri));
+      await reachFor(await actingFor(owner), owner, path);
+    },
     person: () => personOfCall(uri, chatUri),
     may: (grant) => mayDo(chatUri, grant),
     refusal: (grant) => refusalOf(chatUri, grant),
@@ -3152,6 +3171,7 @@ export function createTooling(ctx: HostContext): Tooling {
     const sent = (turnId: string): void => { if (sender !== undefined) senders.set(turnId, sender); };
     return {
       turn: () => undefined,
+      reach: (path) => reachFor(caller, undefined, path),
       person: () => person,
       may: (grant) => callerMay(caller, grant),
       refusal: (grant) => refusalReason(person ?? 'host', grant),
@@ -3315,7 +3335,7 @@ export function createTooling(ctx: HostContext): Tooling {
               accessLine(ctx.log, 'deny', actorOfConnection(caller), { action: 'tool', tool: definition.name, rule: 'eligibleForAutoApproval', reason: 'asks-every-time' });
               throw new Error(`${definition.name} asks every time: eligibleForAutoApproval names host/${definition.name}, and /mcp has no session to ask in`);
             }
-            await holdCallToFolders(options, caller, definition.name, paths, input, ctx.log);
+            await holdCallToFolders(options, caller, definition.name, paths, input, ctx.log, one.namesFolders);
             const answer = await one.run(input, sessionlessContext(caller));
             void fire({ type: 'tool_call', tool: definition.name, ok: true, ...(person === undefined ? {} : { person }) });
             return answer;
@@ -3517,7 +3537,7 @@ export function createTooling(ctx: HostContext): Tooling {
             if (paths !== undefined) {
               const owner = kept.owner(idOf(uri));
               const who = await actingFor(owner);
-              if (who !== undefined) await holdCallToFolders(options, who, definition.name, paths, input, ctx.log);
+              if (who !== undefined) await holdCallToFolders(options, who, definition.name, paths, input, ctx.log, one.namesFolders);
               else if (bounded(options, {}) && pathsOfCall(paths, input).length > 0) {
                 accessLine(ctx.log, 'deny', actorOfConnection(undefined), { action: 'folder', tool: definition.name, owner: owner ?? 'nobody', rule: 'folders', reason: 'owner-not-in-users-file' });
                 throw new Error(`${definition.name} acts for ${owner ?? 'nobody'}, whom this host's users file does not name, so it reaches no folder.`);

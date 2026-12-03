@@ -30,6 +30,8 @@ import type {
   PullRequestJob, PullRequestMergeMethod, PullRequestReview, PullRequestReviewThread, PullRequests,
 } from '../types/github.js';
 import { runGit } from '../repo/hardened.js';
+import { folderKeyOf, localPath, uriOf } from '../resources/fileuri.js';
+import { idOf } from '../sessions/catalog.js';
 import { GitHubSsoRefusal } from '../repo/github.js';
 import type { Bag } from '../types/common.js';
 import { appendEscapedMarkdownInlineCode, escapeMarkdownLinkLabel, escapeMarkdownSyntaxTokens } from '../utils/markdown.js';
@@ -74,6 +76,8 @@ export interface AgentMergeFolderState {
   /** The chat that turned it on, and the one a repair turn runs in. */
   chat?: string;
   overrides?: AgentMergeOverrides;
+  /** The check names the window leaves out of readiness, as it wrote them. */
+  readyIgnoredChecks?: string[];
   target?: AgentMergeTarget;
   lastPromptFingerprint?: string;
   lastPromptAt?: string;
@@ -128,7 +132,8 @@ export interface AgentMergeTurn {
 export interface AgentMerge {
   /**
    * Turn Agent Merge on for a chat's folder, or update its options when it is
-   * already on. The state is kept with the session.
+   * already on. The folder's entry in the session's `agentMerge.folders` is
+   * written, so a window reads it and a restart of the watch finds it.
    */
   enable(chat: string, sender: Owner | undefined, overrides?: AgentMergeOverrides): Promise<AgentMergeFolderState>;
   /**
@@ -138,11 +143,28 @@ export interface AgentMerge {
    * host has read the folder's branch again; the operation's own answer is
    * the target, so the watch does not start on the branch the tree was on.
    */
-  enableFor(chat: string, target: { branchName: string; pullRequestUrl?: string }, sender?: Owner): AgentMergeFolderState;
+  enableFor(chat: string, target: { branchName: string; pullRequestUrl?: string; folder?: string }, sender?: Owner): AgentMergeFolderState;
   /** Turn it off for a chat's folder. Answers whether it was on. */
   disable(chat: string): boolean;
-  /** One chat's folder state, when Agent Merge is on there. */
+  /** The state of the folder a chat works in, when Agent Merge is on there. */
   stateOf(chat: string): AgentMergeFolderState | undefined;
+  /**
+   * Make a session's watches the ones its folder entries ask for: a folder
+   * turned on starts its watch, a folder turned off or gone stops it. Nothing
+   * is written, so the entries are only read.
+   */
+  sync(session: string): void;
+  /**
+   * A window's write of `agentMerge.folders` laid over the folders the session
+   * holds, entry by entry, under the key each folder it names has here.
+   */
+  mergeClientFolders(session: string, clientFolders: unknown): Record<string, unknown>;
+  /**
+   * The root key `artifactIntegrations` may have moved. While it is on, every
+   * watch is stopped and no folder entry is touched; when it goes off, the
+   * folders still turned on resume.
+   */
+  rootConfigChanged(): void;
   /** Ask the folder's pull request again now, as the backstop does. */
   refresh(chat: string): Promise<void>;
   /** The repair turn running in a chat, for the three restricted tools. */
@@ -161,6 +183,94 @@ export interface AgentMerge {
   /** Stop every watch, for a host that is closing. */
   stop(): void;
 }
+
+/** The session config keys of a folder's Agent Merge choice, as VS Code's `SessionConfigKey` names them. */
+const FOLDERS_KEY = 'agentMerge.folders';
+const LEGACY_KEY = 'agentMerge';
+
+const recordMap = (value: unknown): Map<string, Record<string, unknown>> =>
+  new Map(isRecord(value) ? Object.entries(value).filter((one): one is [string, Record<string, unknown>] => isRecord(one[1])) : []);
+
+/** A folder's options as VS Code's `readOverrides` reads them: booleans for the actions, a boolean merge as `always` or `never`. */
+const readOverrides = (value: unknown): AgentMergeOverrides | undefined => {
+  if (!isRecord(value)) return undefined;
+  const result: AgentMergeOverrides = {};
+  for (const action of ['addressReviews', 'fixCI', 'resolveConflicts'] as const) {
+    const one = value[action];
+    if (typeof one === 'boolean') result[action] = one;
+  }
+  const merge = value.mergePullRequest;
+  if (typeof merge === 'boolean') result.mergePullRequest = merge ? 'always' : 'never';
+  else if (merge === 'always' || merge === 'ifUnchanged' || merge === 'never') result.mergePullRequest = merge;
+  return Object.keys(result).length > 0 ? result : undefined;
+};
+
+/** One window-written entry: `enabled`, `overrides`, `chat` and `readyIgnoredChecks`, or nothing for a value that is not one. */
+const readEntry = (value: unknown): AgentMergeFolderState | undefined => {
+  if (!isRecord(value) || typeof value.enabled !== 'boolean') return undefined;
+  const overrides = readOverrides(value.overrides);
+  const ignored = value.readyIgnoredChecks;
+  return {
+    enabled: value.enabled,
+    ...(overrides !== undefined ? { overrides } : {}),
+    ...(typeof value.chat === 'string' ? { chat: value.chat } : {}),
+    ...(Array.isArray(ignored) && ignored.every((one) => typeof one === 'string') ? { readyIgnoredChecks: ignored as string[] } : {}),
+  };
+};
+
+/**
+ * Each folder's entry in a session's config, by folder key.
+ *
+ * The entries of `agentMerge.folders`, and a legacy `agentMerge` value as the
+ * session folder's own until it has an entry, which is what a session of an
+ * earlier build wrote.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentMerge.ts#L612-L635
+ */
+export const readAgentMergeFolderEntries = (values: Record<string, unknown> | undefined, sessionFolderKey: string | undefined): Map<string, AgentMergeFolderState> => {
+  const result = new Map<string, AgentMergeFolderState>();
+  for (const [key, value] of recordMap(values?.[FOLDERS_KEY])) {
+    const entry = readEntry(value);
+    if (entry !== undefined) result.set(key, entry);
+  }
+  if (sessionFolderKey !== undefined && !result.has(sessionFolderKey)) {
+    const legacy = readEntry(values?.[LEGACY_KEY]);
+    if (legacy !== undefined) result.set(sessionFolderKey, legacy);
+  }
+  return result;
+};
+
+/** The value one entry is written as: the same four fields a window writes. */
+const entryValue = (entry: AgentMergeFolderState): Record<string, unknown> => ({
+  enabled: entry.enabled,
+  ...(entry.overrides !== undefined ? { overrides: entry.overrides } : {}),
+  ...(entry.chat !== undefined ? { chat: entry.chat } : {}),
+  ...(entry.readyIgnoredChecks !== undefined ? { readyIgnoredChecks: entry.readyIgnoredChecks } : {}),
+});
+
+/**
+ * A window's write of the per-folder entries laid over the current ones, entry
+ * by entry. A window sends only the folders it changed, and names each by its
+ * working directory, so the key is derived here. An entry for a folder that is
+ * not the session's is dropped, and so is a `chat` that is not one of the
+ * session's chats.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/agentMerge.ts#L718-L738
+ */
+export const mergeClientAgentMergeFolders = (
+  values: Record<string, unknown> | undefined,
+  clientFolders: unknown,
+  isSessionFolder: (folderKey: string) => boolean,
+  isSessionChat: (chat: string) => boolean,
+): Record<string, unknown> => {
+  const merged = new Map<string, unknown>(recordMap(values?.[FOLDERS_KEY]));
+  for (const [workingDirectory, value] of recordMap(clientFolders)) {
+    const entry = readEntry(value);
+    const folderKey = folderKeyOf(workingDirectory);
+    if (entry === undefined || !isSessionFolder(folderKey)) continue;
+    const { chat, ...settings } = entry;
+    merged.set(folderKey, { ...entryValue(settings), ...(chat !== undefined && isSessionChat(chat) ? { chat } : {}) });
+  }
+  return Object.fromEntries(merged);
+};
 
 /** How often the pull request is read again. VS Code's backstop interval. */
 const BACKSTOP = 60_000;
@@ -481,8 +591,13 @@ const buildPrompt = (actions: AgentMergeRepairAction[], context: PromptContext):
   'Do not wait or poll for CI in this turn.',
 ].join('\n');
 
-/** One chat's watch, while it runs. */
+/** One folder's watch, while it runs. */
 interface Watch {
+  /** The session and the folder's key, which is what the watch is held under. */
+  key: string;
+  /** The folder's key, as the session's `agentMerge.folders` names it. */
+  folderKey: string;
+  /** The chat a repair runs in now, chosen again at each read. */
   chat: string;
   session: string;
   folder: string;
@@ -519,7 +634,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     return { cancel: () => { clearTimeout(handle); } };
   });
 
-  /** The watches by chat. One chat turns Agent Merge on for one folder. */
+  /** The watches by session and folder key: each folder of a session has its own. */
   const watches = new Map<string, Watch>();
   /** The repair turns running, by chat. */
   const turns = new Map<string, AgentMergeTurn>();
@@ -546,34 +661,123 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       || (Array.isArray(state.queuedMessages) && state.queuedMessages.length > 0);
   };
 
-  const folderOf = (chat: string): { session: string; folder: string } | undefined => {
+  const watchKeyOf = (session: string, folderKey: string): string => `${session}\n${folderKey}`;
+  const folderKeyOfPath = (folder: string): string => folderKeyOf(uriOf(folder));
+
+  /** The session and the folder a chat works in: its first folder, else the session's. */
+  const folderOf = (chat: string): { session: string; folder: string; folderKey: string } | undefined => {
     const session = ctx.sessionOfChat(chat);
     if (session === undefined) return undefined;
-    const folder = ctx.byChat.get(chat)?.chat.workingDirectories()[0] ?? ctx.dirOf(session);
-    return folder === undefined ? undefined : { session, folder };
+    const first = ctx.byChat.get(chat)?.chat.workingDirectories()[0];
+    const folder = first === undefined ? ctx.dirOf(session) : localPath(first);
+    return folder === undefined ? undefined : { session, folder, folderKey: folderKeyOfPath(folder) };
+  };
+
+  /** The watch of the folder a chat works in. */
+  const watchOf = (chat: string): Watch | undefined => {
+    const where = folderOf(chat);
+    return where === undefined ? undefined : watches.get(watchKeyOf(where.session, where.folderKey));
+  };
+
+  /** Whether artifact integrations hold Agent Merge off, as VS Code's `isAgentMergeEnabled` reads it. */
+  const paused = (): boolean => rootConfig.artifactIntegrations === true;
+
+  /** Each folder a session works in, by its key. */
+  const foldersOf = (session: string): Map<string, string> => {
+    const found = new Map<string, string>();
+    const add = (path: string | undefined): void => {
+      if (path === undefined || path === '') return;
+      const folder = localPath(path);
+      found.set(folderKeyOfPath(folder), folder);
+    };
+    const held = ctx.sessions.get(session);
+    for (const chat of held?.chats.values() ?? []) for (const one of chat.workingDirectories()) add(one);
+    add(held?.workingDirectory);
+    for (const one of held?.additional ?? []) add(one);
+    add(ctx.dirOf(session));
+    return found;
+  };
+
+  /** The session folder's own key, which a legacy `agentMerge` value belongs to. */
+  const sessionFolderKeyOf = (session: string): string | undefined => {
+    const dir = ctx.dirOf(session);
+    return dir === undefined ? undefined : folderKeyOfPath(dir);
+  };
+
+  /** The entry a session's config holds for a folder. */
+  const entryOf = (session: string, folderKey: string): AgentMergeFolderState | undefined =>
+    readAgentMergeFolderEntries(ctx.sessions.get(session)?.config, sessionFolderKeyOf(session)).get(folderKey);
+
+  /**
+   * Write one folder's entry into the session's config, said to the clients
+   * and kept for a restart, so a window and a restarted host read what this
+   * host chose. Only the four fields a window writes are kept.
+   */
+  const writeEntry = (session: string, folderKey: string, state: AgentMergeFolderState | undefined): void => {
+    const held = ctx.sessions.get(session);
+    if (held === undefined) return;
+    const folders = Object.fromEntries(recordMap(held.config[FOLDERS_KEY]));
+    if (state === undefined) delete folders[folderKey];
+    else folders[folderKey] = entryValue(state);
+    held.config[FOLDERS_KEY] = folders;
+    const id = idOf(session);
+    ctx.kept.setConfig(id, { ...ctx.kept.config(id), [FOLDERS_KEY]: folders });
+    ctx.dispatch(session, { type: 'session/configChanged', config: { [FOLDERS_KEY]: folders } } as never);
+  };
+
+  /** A chat a repair may run in: one the host holds, and not a tool's. */
+  const usable = (chat: string | undefined): string | undefined =>
+    chat !== undefined && ctx.byChat.get(chat) !== undefined && ctx.getChatOrigin(chat).kind !== 'tool' ? chat : undefined;
+
+  /**
+   * The chat a folder's repair runs in, in VS Code's order: the entry's chat,
+   * else the default chat, else the first chat on the folder. Never a tool chat.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/AGENTS.md#L685
+   */
+  const repairChatOf = (watch: Watch): string | undefined => {
+    const first = (): string | undefined => {
+      for (const [uri, chat] of ctx.sessions.get(watch.session)?.chats ?? []) {
+        if (chat.workingDirectories()[0] !== undefined && folderKeyOfPath(localPath(chat.workingDirectories()[0] as string)) === watch.folderKey && usable(uri) !== undefined) return uri;
+      }
+      return undefined;
+    };
+    return usable(watch.state.chat) ?? usable(ctx.defaultChatFor(watch.session)) ?? first();
   };
 
   /** The pull request URL and branch the folder's facts last named. */
   const targetOf = async (watch: Watch): Promise<{ branchName?: string; pullRequestUrl?: string }> => {
-    const facts = ctx.describes(watch.session)._meta as { git?: Record<string, unknown>; github?: Record<string, unknown> } | undefined;
-    const branchName = typeof facts?.git?.branchName === 'string' ? facts.git.branchName : undefined;
-    const urls = strings(facts?.github?.pullRequestUrls);
+    const meta = ctx.describes(watch.session)._meta as { git?: Record<string, unknown>; github?: Record<string, unknown>; githubData?: Record<string, Record<string, unknown>> } | undefined;
+    const own = watch.folderKey === sessionFolderKeyOf(watch.session);
+    // The session's own folder is what `git` and `github` say; another folder
+    // has its pull requests under its key, and its branch is read from it.
+    const github = own ? meta?.github : meta?.githubData?.[watch.folderKey];
+    const branchName = own
+      ? typeof meta?.git?.branchName === 'string' ? meta.git.branchName : undefined
+      : await branchOf(watch.folder);
+    const urls = strings(github?.pullRequestUrls);
     return {
       ...(branchName !== undefined ? { branchName } : {}),
       ...(urls[0] !== undefined ? { pullRequestUrl: urls[0] } : {}),
     };
   };
 
+  /** The branch a folder has checked out, or nothing when it has none or is not a repository. */
+  const branchOf = (folder: string): Promise<string | undefined> => new Promise((settle) => {
+    runGit(folder, ['symbolic-ref', '--short', '-q', 'HEAD'], { timeout: 10_000, windowsHide: true }, (error, out) => {
+      const branch = out.trim();
+      settle(error === null && branch !== '' ? branch : undefined);
+    });
+  });
+
   const disarm = (watch: Watch): void => {
     watch.timer?.cancel();
     watch.timer = undefined;
   };
 
-  const forget = (chat: string): void => {
-    const watch = watches.get(chat);
-    if (watch !== undefined) disarm(watch);
-    watches.delete(chat);
-    turns.delete(chat);
+  const forget = (watch: Watch): void => {
+    disarm(watch);
+    if (watches.get(watch.key) === watch) watches.delete(watch.key);
+    turns.delete(watch.chat);
   };
 
   /**
@@ -584,7 +788,9 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
    */
   const stop = (watch: Watch, why: string, level: 'info' | 'warn' = 'warn'): void => {
     log[level](`Agent Merge of ${watch.folder} stopped: ${why}`);
-    forget(watch.chat);
+    forget(watch);
+    // Off for the windows too, with the person's other choices left as they were.
+    writeEntry(watch.session, watch.folderKey, { ...watch.state, enabled: false });
   };
 
   /** The folder's local commit, or nothing when the folder cannot be read. */
@@ -610,7 +816,8 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     log.warn(`Agent Merge of ${watch.folder} is monitoring only: a repair turn changed the worktree`);
     const { repairBaseCommit: _base, ...rest } = watch.state;
     watch.state = { ...rest, overrides: { ...watch.state.overrides, mergePullRequest: 'never' } };
-    watches.set(watch.chat, watch);
+    watches.set(watch.key, watch);
+    writeEntry(watch.session, watch.folderKey, watch.state);
     return true;
   };
 
@@ -822,8 +1029,27 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       // Before anything is acted on: work a repair turn committed demotes
       // `ifUnchanged`, so this read cannot merge it.
       await demoteIfChanged(watch);
+      const chat = repairChatOf(watch);
+      if (chat === undefined) {
+        log.warn(`Agent Merge of ${watch.folder} has no chat to run a repair in`);
+        return;
+      }
+      watch.chat = chat;
       await ctx.refreshPullRequests(watch.folder).catch(() => false);
       const facts = await targetOf(watch);
+      if (watch.state.target === undefined) {
+        // Turned on by a window's entry: the branch and page are the folder's now.
+        if (facts.branchName === undefined) {
+          log.warn(`Agent Merge of ${watch.folder} needs a Git branch checked out in the folder`);
+          return;
+        }
+        const at = now().toISOString();
+        watch.state = {
+          ...watch.state,
+          target: { branchName: facts.branchName, ...(facts.pullRequestUrl !== undefined ? { pullRequestUrl: facts.pullRequestUrl } : {}), enabledAt: at, commentWatermark: at },
+        };
+        watches.set(watch.key, watch);
+      }
       if (facts.branchName !== watch.state.target?.branchName) {
         // During a turn the stop waits for the turn's end, so the running
         // turn's tools still find the watch; the read after it stops the watch.
@@ -841,7 +1067,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       watch.missingPullRequestNoticed = false;
       if (watch.state.target !== undefined && watch.state.target.pullRequestUrl === undefined) {
         watch.state = { ...watch.state, target: { ...watch.state.target, pullRequestUrl: url } };
-        watches.set(watch.chat, watch);
+        watches.set(watch.key, watch);
       }
       const github = options.github;
       if (github?.detail === undefined) return;
@@ -878,7 +1104,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
         // controller holds an unchanged merge fingerprint to the same interval.
         if (held.lastPromptFingerprint === evaluation.fingerprint && since < BACKSTOP) return;
         watch.state = { ...held, lastPromptFingerprint: evaluation.fingerprint, lastPromptAt: now().toISOString() };
-        watches.set(watch.chat, watch);
+        watches.set(watch.key, watch);
         await mergeNow(watch, url, token);
         return;
       }
@@ -886,7 +1112,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
         // Nothing asked for: a repair turn that was running has made all the
         // progress it can be measured by, so the next blocker starts fresh.
         watch.state = { ...watch.state, repeatedPromptCount: 0, totalPromptCount: 0 };
-        watches.set(watch.chat, watch);
+        watches.set(watch.key, watch);
         return;
       }
       const repeated = held.lastPromptFingerprint === evaluation.fingerprint;
@@ -921,7 +1147,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
         lifetimePromptCount: lifetime,
         repairBaseCommit,
       };
-      watches.set(watch.chat, watch);
+      watches.set(watch.key, watch);
       turns.set(watch.chat, {
         session: watch.session,
         folder: watch.folder,
@@ -956,10 +1182,17 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     watch.timer = arm(() => {
       watch.timer = undefined;
       void evaluateNow(watch).finally(() => {
-        if (watches.get(watch.chat) === watch && watch.state.enabled) rearm(watch);
+        if (watches.get(watch.key) === watch && watch.state.enabled) rearm(watch);
       });
     }, BACKSTOP);
   };
+
+  /** One watch, not yet armed. */
+  const newWatch = (where: { session: string; folder: string; folderKey: string }, chat: string, sender: Owner | undefined, state: AgentMergeFolderState): Watch => ({
+    key: watchKeyOf(where.session, where.folderKey), folderKey: where.folderKey,
+    chat, session: where.session, folder: where.folder, sender, state, reading: false, timer: undefined,
+    deferredReruns: new Map(), ssoNoticedAt: new Map(), missingPullRequestNoticed: false, pendingNotices: [],
+  });
 
   /**
    * Keep a watch on one target, carrying over what the folder's last one knew.
@@ -967,17 +1200,22 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
    * The target is the caller's: `enable` reads it from the session's facts, and
    * `enableFor` is given the branch and page a create has just opened. The
    * prompt counters of a watch already running survive an update, as VS Code's
-   * do, so turning an option on does not reset the cooldown.
+   * do, so turning an option on does not reset the cooldown. The folder's
+   * entry is written, and no watch runs while artifact integrations hold
+   * Agent Merge off.
    */
-  const begin = (chat: string, target: AgentMergeTarget, sender: Owner | undefined, overrides?: AgentMergeOverrides): AgentMergeFolderState => {
-    const where = folderOf(chat);
-    if (where === undefined) throw new Error("Agent Merge needs a chat whose folder this host knows.");
-    const before = watches.get(chat)?.state;
+  const begin = (
+    chat: string, where: { session: string; folder: string; folderKey: string }, target: AgentMergeTarget, sender: Owner | undefined, overrides?: AgentMergeOverrides,
+  ): AgentMergeFolderState => {
+    const key = watchKeyOf(where.session, where.folderKey);
+    const existing = watches.get(key);
+    const before = existing?.state ?? entryOf(where.session, where.folderKey);
     const state: AgentMergeFolderState = {
       enabled: true,
       chat,
       target,
       ...(overrides !== undefined ? { overrides: { ...before?.overrides, ...overrides } } : before?.overrides !== undefined ? { overrides: before.overrides } : {}),
+      ...(before?.readyIgnoredChecks !== undefined ? { readyIgnoredChecks: before.readyIgnoredChecks } : {}),
       ...(before?.lastPromptFingerprint !== undefined ? { lastPromptFingerprint: before.lastPromptFingerprint } : {}),
       ...(before?.lastPromptAt !== undefined ? { lastPromptAt: before.lastPromptAt } : {}),
       ...(before?.lastPromptHeadSha !== undefined ? { lastPromptHeadSha: before.lastPromptHeadSha } : {}),
@@ -994,11 +1232,11 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       && before !== undefined
       && configurationOf(before).mergePullRequest !== 'ifUnchanged';
     if (before?.repairBaseCommit !== undefined && !reselected) state.repairBaseCommit = before.repairBaseCommit;
-    const watch: Watch = {
-      chat, session: where.session, folder: where.folder, sender: sender ?? watches.get(chat)?.sender, state, reading: false, timer: undefined,
-      deferredReruns: new Map(), ssoNoticedAt: new Map(), missingPullRequestNoticed: false, pendingNotices: [],
-    };
-    watches.set(chat, watch);
+    writeEntry(where.session, where.folderKey, state);
+    if (existing !== undefined) forget(existing);
+    if (paused()) return state;
+    const watch = newWatch(where, chat, sender ?? existing?.sender, state);
+    watches.set(key, watch);
     // The tool call that turned it on is inside a turn, so the first read is
     // the end of that turn: `turnEnded` asks then.
     rearm(watch);
@@ -1008,25 +1246,26 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
   const enable = async (chat: string, sender: Owner | undefined, overrides?: AgentMergeOverrides): Promise<AgentMergeFolderState> => {
     const where = folderOf(chat);
     if (where === undefined) throw new Error("Agent Merge needs a chat whose folder this host knows.");
-    const facts = ctx.describes(where.session)._meta as { git?: Record<string, unknown>; github?: Record<string, unknown> } | undefined;
-    const branchName = typeof facts?.git?.branchName === 'string' ? facts.git.branchName : undefined;
-    if (branchName === undefined) throw new Error('Agent Merge needs a Git branch checked out in this folder.');
-    const urls = strings(facts?.github?.pullRequestUrls);
-    const before = watches.get(chat)?.state;
+    const facts = await targetOf(newWatch(where, chat, sender, { enabled: true }));
+    if (facts.branchName === undefined) throw new Error('Agent Merge needs a Git branch checked out in this folder.');
+    const before = watches.get(watchKeyOf(where.session, where.folderKey))?.state;
     // A second call updates the options and keeps the target, as VS Code's
     // tool does, so a pull request that was found once stays watched.
     const target: AgentMergeTarget = before?.target ?? {
-      branchName,
-      ...(urls[0] !== undefined ? { pullRequestUrl: urls[0] } : {}),
+      branchName: facts.branchName,
+      ...(facts.pullRequestUrl !== undefined ? { pullRequestUrl: facts.pullRequestUrl } : {}),
       enabledAt: now().toISOString(),
       commentWatermark: now().toISOString(),
     };
-    return begin(chat, target, sender, overrides);
+    return begin(chat, where, target, sender, overrides);
   };
 
-  const enableFor = (chat: string, target: { branchName: string; pullRequestUrl?: string }, sender?: Owner): AgentMergeFolderState => {
-    const before = watches.get(chat)?.state;
-    return begin(chat, before?.target ?? {
+  const enableFor = (chat: string, target: { branchName: string; pullRequestUrl?: string; folder?: string }, sender?: Owner): AgentMergeFolderState => {
+    const own = folderOf(chat);
+    if (own === undefined) throw new Error("Agent Merge needs a chat whose folder this host knows.");
+    const where = target.folder === undefined ? own : { session: own.session, folder: target.folder, folderKey: folderKeyOfPath(target.folder) };
+    const before = watches.get(watchKeyOf(where.session, where.folderKey))?.state;
+    return begin(chat, where, before?.target ?? {
       branchName: target.branchName,
       ...(target.pullRequestUrl !== undefined ? { pullRequestUrl: target.pullRequestUrl } : {}),
       enabledAt: now().toISOString(),
@@ -1036,15 +1275,14 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
 
   const turnEnded = (chat: string): void => {
     const turn = turns.get(chat);
+    const watch = [...watches.values()].find((one) => one.chat === chat);
     if (turn !== undefined) {
       turns.delete(chat);
       if (turn.pendingReviewReply) {
-        const watch = watches.get(chat);
         if (watch !== undefined) stop(watch, "a review reply is unpublished in the person's pending review");
         return;
       }
     }
-    const watch = watches.get(chat);
     if (watch !== undefined) {
       flushNotices(watch);
       void evaluateNow(watch);
@@ -1052,9 +1290,72 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
   };
 
   const disable = (chat: string): boolean => {
-    const had = watches.has(chat);
-    forget(chat);
-    return had;
+    const where = folderOf(chat);
+    if (where === undefined) return false;
+    const watch = watches.get(watchKeyOf(where.session, where.folderKey));
+    const entry = entryOf(where.session, where.folderKey);
+    if (watch !== undefined) forget(watch);
+    // Off in the entry too, so a window shows it and a restart does not resume it.
+    if (entry?.enabled === true) writeEntry(where.session, where.folderKey, { ...entry, ...(watch !== undefined ? { overrides: watch.state.overrides } : {}), enabled: false });
+    return watch !== undefined || entry?.enabled === true;
+  };
+
+  /**
+   * Make a session's watches the ones its folder entries ask for: a folder
+   * turned on starts its watch, one turned off or gone stops it, and a watch
+   * that stays takes the entry's chat and options. Nothing is written.
+   */
+  const sync = (session: string): void => {
+    if (paused()) return;
+    const held = ctx.sessions.get(session);
+    if (held === undefined) return;
+    const entries = readAgentMergeFolderEntries(held.config, sessionFolderKeyOf(session));
+    for (const watch of [...watches.values()]) {
+      if (watch.session !== session) continue;
+      const entry = entries.get(watch.folderKey);
+      if (entry?.enabled !== true) {
+        forget(watch);
+        continue;
+      }
+      const { chat: _chat, overrides: _overrides, readyIgnoredChecks: _ignored, ...kept } = watch.state;
+      watch.state = {
+        ...kept,
+        ...(entry.chat !== undefined ? { chat: entry.chat } : {}),
+        ...(entry.overrides !== undefined ? { overrides: entry.overrides } : {}),
+        ...(entry.readyIgnoredChecks !== undefined ? { readyIgnoredChecks: entry.readyIgnoredChecks } : {}),
+      };
+    }
+    const folders = foldersOf(session);
+    for (const [folderKey, entry] of entries) {
+      const folder = folders.get(folderKey);
+      if (!entry.enabled || folder === undefined || watches.has(watchKeyOf(session, folderKey))) continue;
+      const state: AgentMergeFolderState = {
+        enabled: true,
+        ...(entry.chat !== undefined ? { chat: entry.chat } : {}),
+        ...(entry.overrides !== undefined ? { overrides: entry.overrides } : {}),
+        ...(entry.readyIgnoredChecks !== undefined ? { readyIgnoredChecks: entry.readyIgnoredChecks } : {}),
+      };
+      const watch = newWatch({ session, folder, folderKey }, entry.chat ?? '', undefined, state);
+      watches.set(watch.key, watch);
+      // The folder's branch and page are read by this first evaluation.
+      rearm(watch);
+      void evaluateNow(watch);
+    }
+  };
+
+  const mergeClientFolders = (session: string, clientFolders: unknown): Record<string, unknown> => {
+    const held = ctx.sessions.get(session);
+    const folders = foldersOf(session);
+    return mergeClientAgentMergeFolders(held?.config, clientFolders, (key) => folders.has(key), (chat) => held?.chats.has(chat) === true);
+  };
+
+  const rootConfigChanged = (): void => {
+    if (paused()) {
+      // The entries stay as they are: only the runtime stops, as VS Code's gate does.
+      for (const watch of [...watches.values()]) forget(watch);
+      return;
+    }
+    for (const session of ctx.sessions.keys()) sync(session);
   };
 
   /** The token this host's GitHub port reads with, when one was lent. */
@@ -1226,7 +1527,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
 
   /** The four tools, bound to one chat and to the person whose turn began the watch. */
   const accessor = (chat: string, sender: Owner | undefined): AgentMergeToolAccessor => ({
-    isEnabled: () => options.github?.detail !== undefined,
+    isEnabled: () => options.github?.detail !== undefined && !paused(),
     setEnabled: async (enabled, overrides) => {
       if (!enabled) {
         const was = disable(chat);
@@ -1299,7 +1600,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       if (jobs.some((job) => String(job.status ?? '').toLowerCase() !== 'completed')) {
         // Deferred until the current attempt finishes, asked once and no more.
         // Kept on the watch, so it runs when the attempt ends.
-        watches.get(chat)?.deferredReruns.set(runId, { runId, headSha: detail.core.headSha, failedJobsOnly });
+        watchOf(chat)?.deferredReruns.set(runId, { runId, headSha: detail.core.headSha, failedJobsOnly });
         return JSON.stringify({ outcome: 'deferred', runId, headSha: detail.core.headSha });
       }
       const asked = await github.rerunWorkflow(turn.pullRequestUrl, runId, failedJobsOnly, token, turn.folder).catch(() => false);
@@ -1311,9 +1612,12 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     enable,
     enableFor,
     disable,
-    stateOf: (chat) => watches.get(chat)?.state,
+    stateOf: (chat) => watchOf(chat)?.state,
+    sync,
+    mergeClientFolders,
+    rootConfigChanged,
     refresh: async (chat) => {
-      const watch = watches.get(chat);
+      const watch = watchOf(chat);
       if (watch !== undefined) await evaluateNow(watch);
     },
     turnOf: (chat) => turns.get(chat),
@@ -1323,7 +1627,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     },
     turnEnded,
     forgetSession: (session) => {
-      for (const [chat, watch] of [...watches]) if (watch.session === session) forget(chat);
+      for (const watch of [...watches.values()]) if (watch.session === session) forget(watch);
       for (const [chat, turn] of [...turns]) if (turn.session === session) turns.delete(chat);
     },
     accessor,

@@ -204,7 +204,7 @@ const peer = (): Peer & { notes: { method: string; params: unknown }[] } => {
  * the contributions the host was built over, and `apply` is exactly what the
  * channel, root config and the command line ask for after they write the file.
  */
-const daemon = async (over: Partial<HostOptions> = {}) => {
+const daemon = async (over: Partial<HostOptions> = {}, specs: PluginSpec[] = []) => {
   const base: HostOptions = {
     path: home,
     agents: [{ ...echo({ path: home, pace: 0 }), provider: 'base', displayName: 'Base backend' }],
@@ -212,7 +212,8 @@ const daemon = async (over: Partial<HostOptions> = {}) => {
   };
   const where = { configDir: REPO, cwd: REPO, log: () => {} };
   const set = pluginSet({ base, ...where });
-  const first = await loadPlugins([], { base, ...where, set });
+  // A plugin with a port or a URI scheme is loaded as the host starts, as the daemon does.
+  const first = await loadPlugins(specs, { base, ...where, set });
   expect(first.problems).toEqual([]);
   const host = createHost(first.options);
   const apply = (reload?: string[]): Promise<Applied> => applyPlugins({
@@ -457,6 +458,149 @@ it('imports a plugin again from a new URL when the code it points at changed', a
   // The closers of the code that went ran before the code on disk applied.
   expect(readFileSync(marker, 'utf8').split('\n').filter((one) => one !== ''))
     .toEqual(['applied one', 'closed one', 'applied one']);
+  await close();
+});
+
+it('keeps a plugin\'s old code running when its new code does not import', async () => {
+  const { host, apply, close } = await daemon();
+  const { said } = await session(host);
+  const file = toolPlugin('live-tool', 'live_tool');
+  configured(spec(file, 'one'));
+  expect((await apply()).restart).toBe(false);
+  await settle();
+
+  writeFileSync(file, 'export const name = ;\n');
+  const answer = await apply(['live-tool']);
+
+  expect(answer.restart).toBe(false);
+  expect(answer.problems.join('\n')).toMatch(/plugin live-tool could not be imported again, so its old code still runs/);
+  expect(answer.loaded.map((one) => one.name)).toEqual(['live-tool']);
+  expect(answer.alerts['live-tool']?.map((one) => one.ref)).toContain('reload');
+  await settle();
+  expect(told(said)).toContain('live_tool');
+  // The old plugin was never closed.
+  expect(marked()).toEqual(['applied one']);
+  await close();
+});
+
+it('applies a plugin\'s old code again when its new code throws in apply', async () => {
+  const { host, apply, close } = await daemon();
+  const { said } = await session(host);
+  const file = toolPlugin('live-tool', 'live_tool');
+  configured(spec(file, 'one'));
+  expect((await apply()).restart).toBe(false);
+  await settle();
+
+  writeFileSync(file, 'export const name = \'live-tool\';\nexport function apply() { throw new Error(\'the new code is broken\'); }\n');
+  const answer = await apply(['live-tool']);
+
+  expect(answer.restart).toBe(false);
+  expect(answer.problems.join('\n')).toMatch(/the new code is broken/);
+  expect(answer.loaded.map((one) => one.name)).toEqual(['live-tool']);
+  const alert = answer.alerts['live-tool']?.find((one) => one.ref === 'reload');
+  expect(alert?.text).toMatch(/new code did not load, so its old code runs again: .*the new code is broken/);
+  await settle();
+  expect(told(said)).toContain('live_tool');
+  // Closed for the new code, then applied again from the old module.
+  expect(marked()).toEqual(['applied one', 'closed one', 'applied one']);
+  await close();
+});
+
+it('takes a plugin that closed and did not load again out of the host', async () => {
+  const { host, apply, close } = await daemon();
+  const { said } = await session(host);
+  const file = pluginFile('live-tool');
+  writeFileSync(file, `
+export const name = 'live-tool';
+export function apply(host, options) {
+  if (options.tag === 'bad') throw new Error('these options are wrong');
+  host.registerTool({
+    definition: { name: 'live_tool', description: 'A tool', inputSchema: { type: 'object', properties: {} } },
+    run: () => 'ran',
+  });
+}
+`);
+  configured(spec(file, 'one'));
+  expect((await apply()).restart).toBe(false);
+  await settle();
+  expect(told(said)).toContain('live_tool');
+
+  configured(spec(file, 'bad'));
+  const answer = await apply();
+
+  expect(answer.restart).toBe(false);
+  expect(answer.changed).toBe(true);
+  expect(answer.loaded).toEqual([]);
+  await settle();
+  // Its closers ran, so the host does not serve what it registered.
+  expect(told(said)).not.toContain('live_tool');
+  await close();
+});
+
+/**
+ * A plugin that serves `livep:` and reads `word` and its `tag` option, or
+ * serves no scheme when `scheme` is false.
+ */
+const schemePlugin = (word: string, scheme = true): string => {
+  const file = pluginFile('live-scheme');
+  writeFileSync(file, `
+export const name = 'live-scheme';
+export function apply(host, options) {
+  ${scheme ? `host.registerResourceProvider('livep', { read: async () => ({ data: ${JSON.stringify(word)} + (options.tag ?? ''), encoding: 'utf-8' }) });` : ''}
+}
+`);
+  return file;
+};
+
+/** What a client of `host` reads at `uri`. */
+const readAt = async (host: Host, uri: string): Promise<unknown> => {
+  const client = host.accept(peer());
+  await client.handle({ method: 'initialize', params: { clientId: 'reader', protocolVersions: ['0.9.0'], initialSubscriptions: [] } });
+  return ((await client.handle({ method: 'resourceRead', params: { channel: 'ahp-root://', uri } })) as { data?: unknown }).data;
+};
+
+it('reloads a plugin that serves a URI scheme with no restart, and reads through its new code', async () => {
+  const file = schemePlugin('one');
+  configured({ name: file, options: { tag: '' } });
+  const { host, apply, close } = await daemon({}, [{ name: file, options: { tag: '' } }]);
+  expect(await readAt(host, 'livep:/x')).toBe('one');
+
+  schemePlugin('two');
+  const answer = await apply(['live-scheme']);
+
+  expect(answer.problems).toEqual([]);
+  expect(answer.restart).toBe(false);
+  expect(await readAt(host, 'livep:/x')).toBe('two');
+  await close();
+});
+
+it('gives a plugin that serves a URI scheme new options with no restart', async () => {
+  const file = schemePlugin('word-');
+  configured({ name: file, options: { tag: 'a' } });
+  const { host, apply, close } = await daemon({}, [{ name: file, options: { tag: 'a' } }]);
+  expect(await readAt(host, 'livep:/x')).toBe('word-a');
+
+  configured({ name: file, options: { tag: 'b' } });
+  const answer = await apply();
+
+  expect(answer.restart).toBe(false);
+  expect(await readAt(host, 'livep:/x')).toBe('word-b');
+  await close();
+});
+
+it('asks for a restart when a reload drops a URI scheme, and runs the old code again', async () => {
+  const file = schemePlugin('one');
+  configured({ name: file, options: { tag: '' } });
+  const { host, apply, close } = await daemon({}, [{ name: file, options: { tag: '' } }]);
+
+  schemePlugin('two', false);
+  const answer = await apply(['live-scheme']);
+
+  expect(answer.restart).toBe(true);
+  expect(answer.problems.join('\n')).toMatch(/plugin live-scheme serves other URI schemes than it did, which cannot change while the daemon runs/);
+  expect(answer.loaded.map((one) => one.name)).toEqual(['live-scheme']);
+  // The scheme a client holds a URI on is still served, by the code that ran before.
+  expect(await readAt(host, 'livep:/x')).toBe('one');
   await close();
 });
 

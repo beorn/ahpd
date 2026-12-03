@@ -1,6 +1,6 @@
 ---
 title: Every system gives a test 20 s
-status: implemented
+status: done
 depends: []
 layer: "tools"
 refs:

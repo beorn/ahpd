@@ -162,6 +162,20 @@ export const HOSTS_OWN = [
 ];
 
 /**
+ * The session config keys Agent Merge keeps, which this host takes itself.
+ *
+ * `agentMerge.folders` is a window's own choice per working directory,
+ * `agentMerge` is the same for the session folder as earlier builds wrote it,
+ * and the two `controller` keys are the host's lifecycle state. A backend has
+ * never heard of any of them, so none is handed on, and none decides a
+ * restart: they are not in `HOSTS_OWN`, whose keys start a session again.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/AGENTS.md#L685
+ */
+export const AGENT_MERGE_SESSION_KEYS = [
+  'agentMerge', 'agentMerge.folders', 'agentMerge.controller', 'agentMerge.controller.folders',
+];
+
+/**
  * The config properties this host takes on a running session and reads
  * itself, each with the property every session's schema declares.
  *

@@ -1,8 +1,9 @@
 import type { ToolCallCompletedState, ToolCallRunningState, ToolResultContent } from '@microsoft/agent-host-protocol';
 import type { StringOrMarkdown } from '@microsoft/agent-host-protocol';
+import { steerPart } from '@ahpd/sdk';
 import type { Bag, OnWire } from '@ahpd/sdk';
 import { bag, list, str } from './common.js';
-import type { SessionContext } from './context.js';
+import type { Scope, SessionContext } from './context.js';
 import { createTasks } from './tasks.js';
 import { getClaudeInvocationMessage, getClaudePastTenseMessage, getClaudeToolInputString, titleOf, writeOf } from '../input.js';
 import { claudeToolDenialCode, getClaudeToolDisplayName, resultContent, toolMetaOf } from '../kinds.js';
@@ -68,6 +69,48 @@ export type Contributor = { kind: 'client'; clientId: string } | { kind: 'mcp'; 
 
 export function createStream(ctx: SessionContext): Stream {
   const tasks = createTasks(ctx);
+  /**
+   * The messages whose blocks a stream drew, by message id.
+   *
+   * The CLI writes one API message as one `assistant` frame per content
+   * block, each holding its one block at index 0. A message a stream drew has
+   * its parts keyed by the stream's own index, and its frames only fill in
+   * what the stream left out. A message no stream drew - every subagent's,
+   * because the CLI streams only the session's own agent - is built from the
+   * frames alone, so each frame's blocks go after the ones its earlier frames
+   * placed, by `placed`.
+   */
+  const streamedIds = new Set<string>();
+  /** How many blocks the earlier frames of a message no stream drew placed, by scope and message id. */
+  const placed = new WeakMap<Scope, Map<string, number>>();
+  /** What each `SendMessage` call was sent with, by the call's id, until its result. */
+  const sent = new Map<string, Bag>();
+
+  /**
+   * A message the lead sent a running subagent, as a steer in the agent's turn.
+   *
+   * The CLI hands such a message to the agent at its next tool call and says
+   * nothing of it in the stream: the only account of it is the `SendMessage`
+   * call and its result, which says the message was queued. So the steer is
+   * drawn in the agent's running turn when that result comes, which can be a
+   * call before the agent reads it. A result naming `resumedAgentId` ran a
+   * finished agent again instead, and that run opened a turn on the message
+   * already. `to` names the agent by its id, which is its task's id; an agent
+   * named some other way, or one with no turn open, gets nothing.
+   */
+  const steerWorker = (callId: string, input: Bag, result: string | undefined): void => {
+    const to = str(input?.to);
+    const text = str(input?.message);
+    if (to === undefined || text === undefined || result === undefined) return;
+    let said: Bag;
+    try { said = bag(JSON.parse(result)); }
+    catch { return; }
+    if (said.success !== true || said.resumedAgentId !== undefined) return;
+    const first = ctx.agentOfTask.get(to);
+    const scope = first === undefined ? undefined : ctx.scopes.get(first);
+    if (scope?.chat === undefined || scope.turn === undefined || ctx.completed.has(first as string)) return;
+    ctx.addPart(scope, steerPart(callId, text));
+  };
   /**
    * The MCP server a tool belongs to, out of its name.
    *
@@ -215,6 +258,7 @@ export function createStream(ctx: SessionContext): Stream {
     if (type === 'message_start') {
       const message = bag(event.message);
       scope.streaming = str(message.id) ?? 'm';
+      streamedIds.add(scope.streaming);
       // A new round: whatever the last one said, this one has said nothing.
       ctx.rounds.set(parent, { answered: false });
       /*
@@ -447,10 +491,17 @@ export function createStream(ctx: SessionContext): Stream {
     // a different one and is not what the session reports.
     if (scope === ctx.mainScope) ctx.ran = ranOn(message.model) ?? ctx.ran;
     const blocks = list(message.content);
+    // Where this frame's blocks start in their message: after what the
+    // message's earlier frames placed, for a message no stream drew.
+    const counts = placed.get(scope) ?? new Map<string, number>();
+    placed.set(scope, counts);
+    const offset = streamedIds.has(of) ? 0 : counts.get(of) ?? 0;
+    if (!streamedIds.has(of)) counts.set(of, offset + blocks.length);
 
-    for (let index = 0; index < blocks.length; index++) {
-      const block = bag(blocks[index]);
+    for (let at = 0; at < blocks.length; at++) {
+      const block = bag(blocks[at]);
       const kind = str(block.type);
+      const index = offset + at;
 
       if (kind === 'text' || kind === 'thinking') {
         // Already opened and already filled by the deltas. Writing the complete
@@ -485,6 +536,7 @@ export function createStream(ctx: SessionContext): Stream {
         // Claude's own task tools, as the session's plan. After the guard
         // above, so a message that arrives more than once writes once.
         tasks.called(str(turn.id) ?? '', id, name, bag(block.input));
+        if (name === 'SendMessage') sent.set(id, bag(block.input));
         /*
          * The host draws the turn's Plan call from its own list, so Claude's
          * own list is not a row of its own. The call still runs and its result
@@ -710,6 +762,10 @@ export function createStream(ctx: SessionContext): Stream {
        */
       const ok = block.is_error !== true;
       const text = resultText(block.content);
+      // A `SendMessage`, which may have steered a running agent.
+      const sending = sent.get(id);
+      sent.delete(id);
+      if (sending !== undefined) steerWorker(id, sending, ok ? text : undefined);
       if (!ok && ctx.onServer.has(id)) refused = true;
       // Finished, so it is no longer waiting on anything - including a
       // sign-in nobody ever did.
@@ -782,7 +838,8 @@ export function createStream(ctx: SessionContext): Stream {
        * so its worker is opened here and the completion names it.
        */
       if (ctx.spawning.get(id)?.foreground === false) ctx.scopeFor(id);
-      const workerContent = ctx.subagentBlock(id);
+      // The agent's chat, for the call that spawned it or a `SendMessage` to it.
+      const workerContent = ctx.subagentBlock(id) ?? (sending === undefined ? undefined : ctx.agentBlock(str(sending.to)));
       /*
        * The terminal that shows a `Bash` output too large to send, after the
        * notice that stands in for that output in the text, which is where the

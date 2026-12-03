@@ -23,11 +23,11 @@ import type { Alert, Bag, Catalogs, Grant, Loaded, PluginMethod, PluginSpec, Plu
 import type { Applied } from './applyplugins.js';
 import { maskOption, withoutSpecSecrets, withoutUserinfoIn } from './commands/config.js';
 import {
-  enableNames, installPlugins, isPackageName, NpmFailure, oneAtATime, packageOf, pluginRoot, removePlugins, run as runProgram, setPluginEnabled, setPluginOption,
-  specsIn, updatePlugins,
+  addPluginGrants, enableNames, installPlugins, isPackageName, NpmFailure, oneAtATime, packageOf, pluginRoot, removePlugins, run as runProgram, setPluginEnabled, setPluginOption,
+  specsIn, unheldRefusal, updatePlugins,
 } from './install.js';
 import type { Moved, Runner } from './install.js';
-import { describePlugin, sourceOf, loadProblemOf, optionsSchemaLoaded, optionsSchemaOf, packageDirOf, pluginIdOf, runPlugins } from './plugins.js';
+import { describePlugin, grantsOfSpec, sourceOf, loadProblemOf, optionsSchemaLoaded, optionsSchemaOf, packageDirOf, pluginIdOf, runPlugins, ungrantedOf } from './plugins.js';
 import type { Where } from './plugins.js';
 import type { Fetch } from './update.js';
 import { availableAnswer } from './commands/plugin.js';
@@ -41,6 +41,8 @@ const DOMAIN = 'x-ahpd/plugins';
 
 /** The code a wrong param is refused with, which the protocol calls `INVALID_PARAMS`. */
 const INVALID_PARAMS = -32602;
+/** The code the host's gate answers a caller it refuses with, for a refusal this channel makes itself. */
+const REFUSED = -32009;
 
 /**
  * The refusal of an install, update or remove that failed: InternalError where
@@ -273,6 +275,20 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
   const catalogsByName = new Map<string, Catalogs>();
 
   /** One configured plugin, as a client lists it. */
+  /** `ungranted` for a row or an answer, absent when the entry holds every grant asked for. */
+  const ungrantedField = (asked: readonly string[] | undefined, spec: PluginSpec): { ungranted?: string[] } => {
+    const ungranted = ungrantedOf(asked, grantsOfSpec(spec));
+    return ungranted.length === 0 ? {} : { ungranted };
+  };
+
+  /** What a configured plugin's row says its entry lacks, read now; nothing for an id the file does not hold. */
+  const ungrantedNow = async (id: string): Promise<{ ungranted?: string[] }> => {
+    const spec = specOf(id);
+    if (spec === undefined) return {};
+    const ungranted = (await rowOf(spec)).record.ungranted;
+    return Array.isArray(ungranted) ? { ungranted: ungranted as string[] } : {};
+  };
+
   const rowOf = async (spec: PluginSpec): Promise<{ id: string; record: Record<string, unknown> }> => {
     // The id read before the row, because the schema the options are masked
     // with is the one the daemon holds under that id.
@@ -331,6 +347,9 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
         // would import; absent for one switched off, which is never imported.
         ...(schema === undefined ? {} : { optionsSchema: schema }),
         ...(manifest === undefined ? {} : { manifest }),
+        // What the manifest asks for and the entry does not grant yet, so a
+        // client can ask a person, and `x-ahpd/plugins/grant` writes.
+        ...ungrantedField(manifest?.grants, row.spec),
         // A plugin with no contracts is listed all the same, and said to be
         // undeclared: it is the listing's only way to tell the two apart.
         ...(loaded !== undefined && manifest?.contracts === undefined ? { undeclared: true } : {}),
@@ -518,13 +537,16 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
           throw failedWith(error);
         }
         return {};
-      }).then((answer) => {
+      }).then(async (answer) => {
         /*
          * The id is read once the apply has run: a module names itself, so the
          * id the new row is listed under is known only after the daemon has
          * imported it. A package name is what npm wrote, not what the row says.
+         * A served install writes no grants, so what the plugin asks for is in
+         * the answer, for a client to ask the person and send a grant.
          */
-        return { ...answer, id: withoutUserinfoIn(pluginIdOf(packages[0] ?? source, where)) };
+        const id = withoutUserinfoIn(pluginIdOf(packages[0] ?? source, where));
+        return { ...answer, id, ...await ungrantedNow(id) };
       });
     },
   };
@@ -725,7 +747,7 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
     grant: 'plugin:options' as Grant,
     describe: () => ({
       title: "Write one of a plugin's options",
-      description: 'Takes `id`, `key` and a `value` checked against the plugin\'s own schema, and writes it as `ahpd plugin config set` does. The daemon applies it at once, unless the plugin holds a port or a URI scheme. A `value` left out takes the option out, as `unset` does.',
+      description: 'Takes `id`, `key` and a `value` checked against the plugin\'s own schema, and writes it as `ahpd plugin config set` does. The daemon applies it at once, unless the plugin holds a port. A `value` left out takes the option out, as `unset` does.',
     }),
     handle: (params) => changed(async () => {
       const name = `${DOMAIN}/options`;
@@ -812,19 +834,64 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
    * Nothing in the file says so: the entry and its options are as they were,
    * and only the module behind them changed. The apply does the unload and the
    * load; this method is the way to say which plugin, since comparing specs
-   * would find nothing to do. A plugin with a port or a URI scheme cannot be
-   * swapped, and answers `restart: true` as the other changes do.
+   * would find nothing to do. A plugin with a port cannot be swapped, and
+   * answers `restart: true` as the other changes do; one with a URI scheme is
+   * swapped when its new code serves the same schemes.
    */
   const reloadMethod: PluginMethod = {
     grant: 'plugin:reload' as Grant,
     describe: () => ({
       title: 'Import a plugin again',
-      description: 'Takes `id`, the plugin whose code changed, and loads it from its module as it is now. Its closers run first, so what it opened is closed before the new code applies. A plugin with a port or a URI scheme answers `restart: true`.',
+      description: 'Takes `id`, the plugin whose code changed, and loads it from its module as it is now. Its closers run first, so what it opened is closed before the new code applies. A plugin with a port, or new code that serves other URI schemes than it did, answers `restart: true`.',
     }),
-    handle: (params) => {
+    handle: async (params) => {
       const name = `${DOMAIN}/reload`;
       const id = idParam(name, params);
-      return changed(async () => ({ id }), [id]);
+      const answer = await changed(async () => ({ id }), [id]);
+      // A new version may ask for more than the entry holds.
+      return { ...answer, ...await ungrantedNow(id) };
+    },
+  };
+
+  /**
+   * Give a plugin the grants its manifest asks for and its entry does not hold.
+   *
+   * What `ahpd plugin install --grant` writes, for a client: a client reads the
+   * row's `ungranted`, or an install's or a reload's, asks the person, and
+   * sends this on their yes. Only the grants the entry lacks are written, and
+   * the entry keeps the ones it has. The apply that follows takes the new
+   * grants, because the entry changed.
+   *
+   * The grant is `plugin:install`, because a grant widens what the plugin's
+   * code may do on the host, as an install does. A caller gives only what it
+   * holds itself, as an install over HTTP does, or `plugin:install` would hand
+   * out every grant a manifest asks for; one grant refused writes none.
+   */
+  const grantMethod: PluginMethod = {
+    grant: 'plugin:install' as Grant,
+    describe: () => ({
+      title: 'Grant a plugin what it asks for',
+      description: 'Takes `id`. Writes into the plugin\'s entry every grant its manifest asks for and the entry does not hold, then applies the plugin. A caller gives only grants it holds. Answers `{ id, granted, restart }`, with `granted` the grants written.',
+    }),
+    handle: async (params, reader) => {
+      const name = `${DOMAIN}/grant`;
+      const id = idParam(name, params);
+      return changed(async () => {
+        const spec = filedSpecOf(id);
+        if (spec === undefined) throw new RpcError(INVALID_PARAMS, `${id} is not in plugins in ${configFile}.`);
+        const { ungranted } = await ungrantedNow(id);
+        if (ungranted === undefined) return { id, granted: [] };
+        const asked = new Map([[sourceOf(spec), ungranted]]);
+        const refused = unheldRefusal(asked, reader === undefined ? undefined : (grant) => reader.can(grant));
+        if (refused !== undefined) throw new RpcError(REFUSED, refused);
+        try {
+          addPluginGrants(configFile, asked);
+        }
+        catch (error) {
+          throw new RpcError(INVALID_PARAMS, reason(error));
+        }
+        return { id, granted: ungranted };
+      });
     },
   };
 
@@ -951,6 +1018,7 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
       [`${DOMAIN}/options`]: optionsMethod,
       [`${DOMAIN}/apply`]: applyMethod,
       [`${DOMAIN}/reload`]: reloadMethod,
+      [`${DOMAIN}/grant`]: grantMethod,
       [`${DOMAIN}/update`]: updateMethod,
     },
     refresh: channel.refresh,

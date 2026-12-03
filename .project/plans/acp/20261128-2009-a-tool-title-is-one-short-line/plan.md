@@ -1,7 +1,7 @@
 ---
 title: A tool title is one short line
 domain: acp
-status: planned
+status: active
 priority: low
 created: 2026-11-28
 revalidated: 2026-11-28

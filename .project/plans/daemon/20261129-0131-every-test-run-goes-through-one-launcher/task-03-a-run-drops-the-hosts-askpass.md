@@ -1,6 +1,6 @@
 ---
 title: A run drops the host's askpass
-status: implemented
+status: done
 depends: [task-02-every-test-script-calls-the-launcher.md]
 layer: "tools"
 refs:

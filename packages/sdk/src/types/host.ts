@@ -1627,6 +1627,13 @@ interface HostToolCommon {
    */
   paths?: string[];
   /**
+   * The inputs of `paths` whose relative value is a name the tool resolves to
+   * a folder itself, such as `create_session`'s `workspace`, which takes a
+   * project name. A relative value of one of these is not refused before the
+   * tool runs: the tool holds the folder it resolves with `ToolCall.reach`.
+   */
+  namesFolders?: string[];
+  /**
    * The wording of the question a person is asked before this tool runs,
    * computed from the call's input, as VS Code's `IServerToolDisplay` words one.
    *
@@ -1993,6 +2000,13 @@ export interface ToolCall {
    * and so never says this.
    */
   refusal(grant: Grant): string;
+  /**
+   * Refuse a path the person this call acts for does not reach, under
+   * `fileAccess: controlled`, as a declared path input is refused before the
+   * tool runs. For a folder the tool resolved itself, from a name that
+   * `namesFolders` let through. Absent on a call no host builds.
+   */
+  reach?(path: string): Promise<void>;
   /**
    * The teams the person behind this call is on.
    *

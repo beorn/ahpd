@@ -1,6 +1,6 @@
 ---
 title: A held worker fails its file
-status: implemented
+status: done
 depends: [task-01-the-install-cases-run-pwsh-async.md]
 layer: "tools"
 refs:

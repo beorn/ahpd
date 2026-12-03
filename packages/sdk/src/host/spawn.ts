@@ -975,43 +975,71 @@ export function createSpawn(ctx: HostContext): Spawn {
         else dispatch(parentChat, link);
       }
     }
-    const held = ref;
-    return {
-      uri,
-      turnId: held.turnId,
-      emit: (action: Bag) => sendSubagent(uri, action),
-      end: (state: 'complete' | 'error' | 'cancelled', why?: string) => {
-        const held = subagents.get(uri);
-        if (held === undefined || endedWorkers.has(uri)) return;
-        endedWorkers.add(uri);
-        const duration = Math.max(0, Date.now() - held.openedAt);
-        const turnId = held.turnId;
-        if (state === 'complete') sendSubagent(uri, { type: 'chat/turnComplete', turnId, duration });
-        else if (state === 'cancelled') sendSubagent(uri, { type: 'chat/turnCancelled', turnId, duration });
-        else {
-          // VS Code's error type for a failed subagent, with the failure's own
-          // words, or VS Code's where it has none.
-          // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L2983-L2998
-          sendSubagent(uri, {
-            type: 'chat/error',
-            turnId,
-            duration,
-            part: { kind: 'error', error: { errorType: 'subagentFailed', message: why ?? 'Subagent failed.' } },
-          });
-        }
-        // Something new to read in the worker's chat, which a turn's end says
-        // unread, whatever its bit, as the reference host's markUnread says
-        // every chat's. A worker's chat is a tool's, so its end leaves the
-        // session's bit as it is.
-        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/markUnread/markUnreadContribution.ts#L27-L49
-        // https://github.com/microsoft/vscode/blob/1306698e328e5e531f5e632301d30020aa994eff/src/vs/platform/agentHost/common/state/sessionState.ts#L2063-L2070
-        if (sessions.has(held.session)) {
-          kept.setChatFlags(idOf(held.session), uri, kept.chatFlags(idOf(held.session), uri) & ~Status.IsRead);
-          dispatch(uri, { type: 'chat/isReadChanged', isRead: false });
-        }
-      },
-    };
+    return workerTurn(uri, ref.turnId);
   };
+
+  /**
+   * The chat a backend writes one turn of a worker through.
+   *
+   * Each turn has its own: `end` closes the turn it was handed for and no
+   * other, so a backend still holding a turn that ended cannot end the turn
+   * that runs now.
+   */
+  const workerTurn = (uri: string, turnId: string): SubagentChat => ({
+    uri,
+    turnId,
+    emit: (action: Bag) => sendSubagent(uri, action),
+    /*
+     * The worker's next run, as a turn of the same chat.
+     *
+     * The record takes the new turn, so the row, its duration and `end` follow
+     * it, and the chat is no longer one whose turn has ended.
+     */
+    next: (prompt: string): SubagentChat => {
+      const held = subagents.get(uri);
+      if (held === undefined) return workerTurn(uri, turnId);
+      if (!endedWorkers.has(uri)) return workerTurn(uri, held.turnId);
+      endedWorkers.delete(uri);
+      held.turnId = `turn-${crypto.randomUUID()}`;
+      held.openedAt = Date.now();
+      sendSubagent(uri, {
+        type: 'chat/turnStarted',
+        turnId: held.turnId,
+        startedAt: new Date().toISOString(),
+        message: { text: prompt, origin: { kind: 'tool' } },
+      });
+      return workerTurn(uri, held.turnId);
+    },
+    end: (state: 'complete' | 'error' | 'cancelled', why?: string) => {
+      const held = subagents.get(uri);
+      if (held === undefined || endedWorkers.has(uri) || held.turnId !== turnId) return;
+      endedWorkers.add(uri);
+      const duration = Math.max(0, Date.now() - held.openedAt);
+      if (state === 'complete') sendSubagent(uri, { type: 'chat/turnComplete', turnId, duration });
+      else if (state === 'cancelled') sendSubagent(uri, { type: 'chat/turnCancelled', turnId, duration });
+      else {
+        // VS Code's error type for a failed subagent, with the failure's own
+        // words, or VS Code's where it has none.
+        // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgentSession.ts#L2983-L2998
+        sendSubagent(uri, {
+          type: 'chat/error',
+          turnId,
+          duration,
+          part: { kind: 'error', error: { errorType: 'subagentFailed', message: why ?? 'Subagent failed.' } },
+        });
+      }
+      // Something new to read in the worker's chat, which a turn's end says
+      // unread, whatever its bit, as the reference host's markUnread says
+      // every chat's. A worker's chat is a tool's, so its end leaves the
+      // session's bit as it is.
+      // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/markUnread/markUnreadContribution.ts#L27-L49
+      // https://github.com/microsoft/vscode/blob/1306698e328e5e531f5e632301d30020aa994eff/src/vs/platform/agentHost/common/state/sessionState.ts#L2063-L2070
+      if (sessions.has(held.session)) {
+        kept.setChatFlags(idOf(held.session), uri, kept.chatFlags(idOf(held.session), uri) & ~Status.IsRead);
+        dispatch(uri, { type: 'chat/isReadChanged', isRead: false });
+      }
+    },
+  });
 
   /**
    * A default or worker chat of a session held as `<provider>:/<id>`, built

@@ -1,7 +1,7 @@
 ---
 title: A grant follows the answer
 domain: plugin
-status: planned
+status: active
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30
@@ -47,9 +47,9 @@ The facts were checked at `1eb903fb9`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-caller-grants-only-what-it-holds](task-01-a-caller-grants-only-what-it-holds.md) | implemented | - |
-| [02 - an-entry-holds-only-what-it-lists](task-02-an-entry-holds-only-what-it-lists.md) | implemented | - |
-| [03 - a-package-not-put-back-gets-no-grant](task-03-a-package-not-put-back-gets-no-grant.md) | implemented | - |
+| [01 - a-caller-grants-only-what-it-holds](task-01-a-caller-grants-only-what-it-holds.md) | done | - |
+| [02 - an-entry-holds-only-what-it-lists](task-02-an-entry-holds-only-what-it-lists.md) | done | - |
+| [03 - a-package-not-put-back-gets-no-grant](task-03-a-package-not-put-back-gets-no-grant.md) | done | - |
 
 ## Risks and tradeoffs
 

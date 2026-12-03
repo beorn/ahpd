@@ -1,7 +1,7 @@
 ---
 title: A run left running reads interrupted
 domain: cofold
-status: planned
+status: active
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -57,8 +57,8 @@ The facts were checked at `da2af9b01`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-running-run-reads-interrupted](task-01-a-running-run-reads-interrupted.md) | implemented | - |
-| [02 - the-case-waits-for-the-pause](task-02-the-case-waits-for-the-pause.md) | implemented | - |
+| [01 - a-running-run-reads-interrupted](task-01-a-running-run-reads-interrupted.md) | done | - |
+| [02 - the-case-waits-for-the-pause](task-02-the-case-waits-for-the-pause.md) | done | - |
 
 ## Risks and tradeoffs
 

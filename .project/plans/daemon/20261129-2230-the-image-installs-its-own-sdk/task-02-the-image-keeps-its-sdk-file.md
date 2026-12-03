@@ -1,6 +1,6 @@
 ---
 title: The image keeps its sdk file
-status: implemented
+status: done
 depends:
   - task-01-an-install-takes-the-sdk-from-a-folder.md
 layer: "image"

@@ -1,6 +1,6 @@
 ---
 title: The waits take the default
-status: implemented
+status: done
 depends: []
 layer: "test"
 refs:

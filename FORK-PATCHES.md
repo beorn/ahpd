@@ -74,6 +74,20 @@ Upstream status is one of:
   [PR #563](https://github.com/ahpio/ahpd/pull/563) at `ad79ec294`. Its commit `e52ddb49b` matches
   fork `f5643b378` and supplies the same ACP image-reference diagnostics. The original fork commit
   remains in history.
+- Upstream advanced during integration to `8f79f6f90` with two documentation commits in
+  [PR #661](https://github.com/ahpio/ahpd/pull/661). The integration includes all 394 commits
+  past the common release and preserves the prior fork tip in its first-parent history.
+
+Small changes to verify on an upstream-only checkout before proposing:
+
+- Pass the startup `queueAfterOwnCancel` setting to the SDK host. Use the daemon startup and
+  cancellation-policy tests. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601)
+- Keep the review snapshot's temporary Git index beside its staging directory. Use the
+  staged-subdirectory review acceptance test. [Upstream PR #604](https://github.com/ahpio/ahpd/pull/604)
+- Apply the credential-name filter to inherited names from both the direct SDK call and the
+  default child environment families. Use the environment and shell fixtures. [Upstream PR #596](https://github.com/ahpio/ahpd/pull/596)
+- Keep folder declarations out of `askRules` and use the authorized path for the final
+  no-follow read. Check the users-file, full read and ranged read paths. [Upstream PR #637](https://github.com/ahpio/ahpd/pull/637)
 
 ## Patches
 

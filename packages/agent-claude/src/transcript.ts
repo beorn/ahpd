@@ -441,6 +441,7 @@ export function subagentsOf(sessionId: string, mainTurns: WireTurn<Turn>[], titl
   catch { return []; }
 
   const out: RestoredSubagent[] = [];
+  const agents = new Map<RestoredSubagent, string>();
   for (const name of names) {
     if (!name.endsWith('.jsonl') || name.startsWith('.')) continue;
     const agentId = name.slice(0, -'.jsonl'.length);
@@ -470,6 +471,7 @@ export function subagentsOf(sessionId: string, mainTurns: WireTurn<Turn>[], titl
       ...(description !== undefined ? { description } : {}),
       turns: buildTurns(readJsonl(join(folder, name))) as unknown as Bag[],
     });
+    agents.set(out[out.length - 1] as RestoredSubagent, agentId.replace(/^agent-/, ''));
   }
   /*
    * A worker spawned from inside another worker: its call is in that worker's
@@ -481,7 +483,36 @@ export function subagentsOf(sessionId: string, mainTurns: WireTurn<Turn>[], titl
     const parent = out.find((other) => other !== one && callsIn(other.turns).has(one.toolCallId));
     if (parent !== undefined) one.parentToolCallId = parent.toolCallId;
   }
+  withResumes(out, agents, mainTurns as unknown as Bag[]);
   return out;
+}
+
+/**
+ * The calls of the session's own chat that sent each worker a message: its
+ * `SendMessage` calls, by the agent id they name, which ran the worker again
+ * or steered it, and which link the worker's chat as its spawning call does.
+ * Only a worker spawned from that chat: a nested worker's messages are sent
+ * from another worker's chat.
+ */
+function withResumes(out: RestoredSubagent[], agents: Map<RestoredSubagent, string>, mainTurns: Bag[]): void {
+  const byAgent = new Map<string, string[]>();
+  for (const turn of mainTurns) {
+    for (const part of list(turn.responseParts)) {
+      const call = bag(bag(part).toolCall);
+      const id = str(call.toolCallId);
+      if (id === undefined || call.toolName !== 'SendMessage') continue;
+      let input: Bag = {};
+      try { input = bag(JSON.parse(str(call.toolInput) ?? '{}')); }
+      catch { input = {}; }
+      const to = str(input.to);
+      if (to !== undefined) byAgent.set(to, [...(byAgent.get(to) ?? []), id]);
+    }
+  }
+  for (const one of out) {
+    const agentId = agents.get(one);
+    const calls = agentId === undefined || one.parentToolCallId !== undefined ? undefined : byAgent.get(agentId);
+    if (calls !== undefined) one.resumedBy = calls;
+  }
 }
 
 /** VS Code's Claude's `agentId:` line at the end of a spawning call's result. */
@@ -539,6 +570,7 @@ export async function subagentsBySdk(sessionId: string, mainTurns: WireTurn<Turn
   }
   const files = sessionFiles(sessionId);
   const out: RestoredSubagent[] = [];
+  const agents = new Map<RestoredSubagent, string>();
   const claimed = new Set<string>();
   const pending: { turns: Bag[]; parent?: string }[] = [{ turns: mainTurns as unknown as Bag[] }];
   for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
@@ -584,10 +616,12 @@ export async function subagentsBySdk(sessionId: string, mainTurns: WireTurn<Turn
           turns,
           ...(next.parent === undefined ? {} : { parentToolCallId: next.parent }),
         });
+        agents.set(out[out.length - 1] as RestoredSubagent, agentId);
         pending.push({ turns, parent: toolCallId });
       }
     }
   }
+  withResumes(out, agents, mainTurns as unknown as Bag[]);
   return out;
 }
 
@@ -673,6 +707,23 @@ function buildTurns(messages: unknown[], forkAnchorUuids?: Map<string, string>):
     const at = str(frame.timestamp) ?? new Date(0).toISOString();
     const before = previous;
     previous = str(frame.timestamp) ?? previous;
+
+    /*
+     * A message the lead sent a subagent while it ran, which the CLI writes in
+     * the agent's file as a `queued_command` attachment from the coordinator
+     * where the agent took it in. It is no turn of its own: the turn it came
+     * in shows it as a steer, as the live turn draws it. The lead's own file
+     * holds such attachments for task notifications, which are no steers.
+     */
+    if (role === 'attachment') {
+      const attached = bag(frame.attachment);
+      const text = str(attached.prompt);
+      const open = built[built.length - 1];
+      if (str(attached.type) === 'queued_command' && str(bag(attached.origin).kind) === 'coordinator' && text !== undefined && open !== undefined) {
+        open.responseParts = [...(open.responseParts as Bag[]), steerPart(str(frame.uuid) ?? `${String(open.id)}:${String((open.responseParts as Bag[]).length)}`, text)];
+        continue;
+      }
+    }
 
     if (role === 'user') {
       const said = typeof message.content === 'string'

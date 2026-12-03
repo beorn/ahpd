@@ -92,7 +92,7 @@ restart before a turn ends -> wake resumes <host id> -> -32002
 - A session opened from the ACP catalogue is named after its native id, so its host session id equals that id. If the server deleted that conversation, task 03 opens a new one instead of failing. The turns stay on screen, so this is accepted.
 - On a record written by 0.15 or 0.16, the agent forgets the earlier turns, and the old native conversation stays on the server. Finding it would mean a guess, which the answer in task 03 rejects.
 - `onHandshake` can run inside `create`, before the chat is held. The shared function does nothing then, and the turn end writes the id.
-- Pi names its own id too. Tasks 01 and 02 fix its record; task 03 does not cover a pi record that names no conversation.
+- A pi wake does not fail as an ACP one did. Pi takes the chat id or the host session id as its own for a new conversation. It opens a new one under an id it has no file for ([code://packages/agent-pi/src/backend.ts#L610-L618](../../../../packages/agent-pi/src/backend.ts#L610-L618)). Tasks 01 and 02 keep the id pi picks where it refuses the one offered.
 
 ## Resume state
 

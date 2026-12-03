@@ -1,7 +1,7 @@
 ---
 title: A test file never holds its worker
 domain: daemon
-status: planned
+status: active
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -55,8 +55,8 @@ The facts were checked at `7d7140c21`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-install-cases-run-pwsh-async](task-01-the-install-cases-run-pwsh-async.md) | implemented | - |
-| [02 - a-held-worker-fails-its-file](task-02-a-held-worker-fails-its-file.md) | implemented | 01 |
+| [01 - the-install-cases-run-pwsh-async](task-01-the-install-cases-run-pwsh-async.md) | done | - |
+| [02 - a-held-worker-fails-its-file](task-02-a-held-worker-fails-its-file.md) | done | 01 |
 
 ## Risks and tradeoffs
 

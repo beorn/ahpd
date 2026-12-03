@@ -58,6 +58,7 @@ agent calls a host tool -> tooling.ts run -> declared path inputs -> reaches(own
 | A host tool declares its inputs that hold a path, and a bounded role's call is held to its rules | Softov, 2026-12-01, in the brief | 01, 02 |
 | This part comes first of the three left, before access lines and the start line | Softov, 2026-12-01: "Paths, lines, start line (Recommended)" | - |
 | A relative declared path is refused | (defaulted: as `git://aa1ae6469`) | 02 |
+| A relative value of an input the tool resolves itself, `create_session`'s `workspace` as a project name, is not refused before the tool runs; the tool holds the folder it resolved through `ToolCall.reach` (`namesFolders`) | Softov, 2026-12-03: "Resolve, then check" | 02 |
 | The rules are the session owner's, as for the person's own commands | (defaulted: the agent acts for the session's owner) | 02 |
 | A path under an ask rule makes the call a managed ask, as in plan A | (defaulted: one rule for every path a person's work names) | 02 |
 | A plugin's tool declares its own path inputs through the same field | (defaulted: one field for every host tool) | 01 |

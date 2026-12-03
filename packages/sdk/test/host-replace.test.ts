@@ -7,6 +7,7 @@ import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
 import { sdkVersion } from '../src/version.js';
 import type { HostOptions, HostTool } from '../src/types/host.js';
 import type { LoaderContext, PluginHost } from '../src/types/plugin.js';
+import type { ResourceChange, ResourceProvider } from '../src/types/resources.js';
 import {
   actions, claude, createHost, echo, hello, machine, peer, resetSdk, settle,
 } from './support/host.js';
@@ -171,6 +172,77 @@ describe('host.replace', () => {
  * serves its root so a client can fix it, refuses each session start, and
  * serves the agent a later fold adds.
  */
+/**
+ * A provider for `probe:` that reads `word`, and keeps each watch it started
+ * so a case can say whether it was closed and can report a change through it.
+ */
+const probe = (word: string) => {
+  const watching: { onChange: (changes: ResourceChange[]) => void; closed: boolean }[] = [];
+  const provider: ResourceProvider = {
+    read: async () => ({ data: word, encoding: 'utf-8' }),
+    watch: async (_uri, _options, onChange) => {
+      const one = { onChange, closed: false };
+      watching.push(one);
+      return { close: () => { one.closed = true; } };
+    },
+  };
+  return { provider, watching };
+};
+
+/** A fold whose plugin `probe` serves each provider under the scheme its key names. */
+const serving = (aBase: HostOptions, providers: Record<string, ResourceProvider>) => foldHostOptions(aBase, [
+  contributed('probe', (one) => { for (const [scheme, provider] of Object.entries(providers)) one.registerResourceProvider(scheme, provider); }),
+]).options;
+
+describe('host.replace, for a plugin that serves a URI scheme', () => {
+  it('takes a fold that serves a scheme by a new object, and reads through the new one', async () => {
+    const aBase = base();
+    const host = createHost(serving(aBase, { probe: probe('one').provider }));
+    const { client } = await clientOf(host, 'reader');
+    const read = () => client.handle({ method: 'resourceRead', params: { channel: 'ahp-root://', uri: 'probe:/x' } });
+    expect(await read()).toMatchObject({ data: 'one' });
+
+    // The plugin imported again: the same scheme, a new provider.
+    expect(host.replace(serving(aBase, { probe: probe('two').provider }))).toBeUndefined();
+
+    expect(await read()).toMatchObject({ data: 'two' });
+  });
+
+  it('refuses a fold that adds or removes a scheme, and keeps the provider it has', async () => {
+    const aBase = base();
+    const host = createHost(serving(aBase, { probe: probe('one').provider }));
+    const { client } = await clientOf(host, 'reader');
+
+    expect(host.replace(serving(aBase, {}))).toMatch(/adds or removes the resource scheme probe/);
+    expect(host.replace(serving(aBase, { probe: probe('two').provider, other: probe('other').provider })))
+      .toMatch(/adds or removes the resource scheme other/);
+
+    expect(await client.handle({ method: 'resourceRead', params: { channel: 'ahp-root://', uri: 'probe:/x' } })).toMatchObject({ data: 'one' });
+  });
+
+  it('moves a watch running on a swapped scheme to the new provider, and the subscriber hears it', async () => {
+    const aBase = base();
+    const first = probe('one');
+    const host = createHost(serving(aBase, { probe: first.provider }));
+    const { p, client } = await clientOf(host, 'watcher');
+    const { channel } = await client.handle({ method: 'createResourceWatch', params: { channel: 'ahp-root://', uri: 'probe:/x' } }) as { channel: string };
+    await client.handle({ method: 'subscribe', params: { channel } });
+    expect(first.watching).toHaveLength(1);
+
+    const second = probe('two');
+    expect(host.replace(serving(aBase, { probe: second.provider }))).toBeUndefined();
+    await settle();
+
+    // The old provider's watcher is closed, and one runs on the new provider.
+    expect(first.watching[0]?.closed).toBe(true);
+    expect(second.watching).toHaveLength(1);
+    second.watching[0]?.onChange([{ uri: 'probe:/x', type: 'updated' }]);
+    await settle();
+    const heard = actions(p, channel).filter((one) => one.action.type === 'resourceWatch/changed');
+    expect(heard.map((one) => one.action.changes)).toEqual([{ items: [{ uri: 'probe:/x', type: 'updated' }] }]);
+  });
+});
+
 describe('a host with no agent', () => {
   const empty = (): HostOptions => ({ path: HERE, agents: [], ...machine() });
 

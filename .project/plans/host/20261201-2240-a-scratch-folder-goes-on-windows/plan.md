@@ -1,7 +1,7 @@
 ---
 title: A scratch folder goes on Windows
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-01
 revalidated: 2026-12-01
@@ -51,7 +51,7 @@ The facts were checked at `7d7140c21`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-scratch-folder-is-removed-again](task-01-a-scratch-folder-is-removed-again.md) | implemented | - |
+| [01 - a-scratch-folder-is-removed-again](task-01-a-scratch-folder-is-removed-again.md) | done | - |
 
 ## Risks and tradeoffs
 

@@ -1,6 +1,6 @@
 ---
 title: A start has 40 s on Windows
-status: implemented
+status: done
 depends: []
 layer: "test"
 refs:

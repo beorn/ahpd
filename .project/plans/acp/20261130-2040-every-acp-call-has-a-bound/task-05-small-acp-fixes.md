@@ -1,6 +1,6 @@
 ---
 title: Small ACP fixes
-status: implemented
+status: done
 depends: []
 layer: "agent-acp"
 refs:

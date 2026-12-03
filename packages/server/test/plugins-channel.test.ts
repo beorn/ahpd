@@ -46,6 +46,9 @@ const WARNS = './fixtures/plugin-warns-secret/index.ts';
 const REF = './fixtures/plugin-secret-ref/index.ts';
 /** The plugin whose module leaves a file behind when it is imported. */
 const MARKER_OFF = './fixtures/plugin-marker-off';
+/** The package whose manifest asks its entry for `session:create`, `session:read` and `chat:send`. */
+const ASKS = './fixtures/plugin-asks';
+const ASKED = ['session:create', 'session:read', 'chat:send'];
 
 type Bag = Record<string, any>;
 
@@ -76,6 +79,8 @@ beforeEach(() => {
       writer: ['plugin:read', 'plugin:write'],
       enabler: ['plugin:enable'],
       installer: ['plugin:read', 'plugin:install'],
+      // May install, and holds what the grant cases give a plugin.
+      granter: ['plugin:read', 'plugin:write', 'plugin:install', 'session:*', 'chat:*'],
       'config-reader': ['config:read'],
       'config-writer': ['config:write'],
     },
@@ -89,6 +94,7 @@ beforeEach(() => {
       { id: 'jo', roles: ['installer'] },
       { id: 'ka', roles: ['member'] },
       { id: 'lu', roles: ['installer'] },
+      { id: 'mo', roles: ['granter'] },
     ],
   }));
 });
@@ -1788,5 +1794,90 @@ it('answers an installed plugin\'s own files with installed: true, and refuses a
   // The fixture's package has no README, changelog or license, so the answer is its id alone.
   expect(await ana.call('x-ahpd/plugins/details', { id: 'declared', installed: true })).toEqual({ result: { id: 'declared' } });
   expect(await ana.call('x-ahpd/plugins/details', { id: 'nowhere', installed: true })).toMatchObject({ code: -32602, message: 'nowhere is not a configured plugin' });
+  await close();
+});
+
+it('lists what a plugin asks for, and which of it its entry does not grant', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [ASKS, DECLARED] }));
+  const { host, users, close } = await served();
+  const ana = await as(host, users, 'ana');
+
+  let rows = await ana.rows();
+  expect((rows['asks'] as Bag)['manifest']['grants']).toEqual(ASKED);
+  expect((rows['asks'] as Bag)['ungranted']).toEqual(ASKED);
+  expect(((rows['asks'] as Bag)['alerts'] as Bag[]).map((one) => one.text).join('\n')).toMatch(/its manifest asks for session:create, session:read, chat:send/);
+  // A plugin that asks for nothing has nothing ungranted.
+  expect((rows['declared'] as Bag)['ungranted']).toBeUndefined();
+
+  // A wildcard the entry gives holds each operation it covers.
+  writeFileSync(config, JSON.stringify({ plugins: [{ name: ASKS, grants: ['session:*'] }, DECLARED] }));
+  rows = await ana.rows();
+  expect((rows['asks'] as Bag)['ungranted']).toEqual(['chat:send']);
+
+  writeFileSync(config, JSON.stringify({ plugins: [{ name: ASKS, grants: ['session:*', 'chat:send'] }, DECLARED] }));
+  rows = await ana.rows();
+  expect((rows['asks'] as Bag)['ungranted']).toBeUndefined();
+  await close();
+});
+
+it('grants a plugin what its entry lacks, as a caller that holds it, and applies it', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [{ name: ASKS, grants: ['session:read'] }] }));
+  const { host, users, close } = await live();
+  const mo = await as(host, users, 'mo');
+
+  expect(await mo.call('x-ahpd/plugins/grant', { id: 'asks' })).toEqual({
+    result: { id: 'asks', granted: ['session:create', 'chat:send'], restart: false },
+  });
+  // Only what the entry lacked is added, and what it had stays. The writer
+  // names the entry by `source`, as an install's grant does.
+  expect(held().plugins).toEqual([{ source: ASKS, grants: ['session:read', 'session:create', 'chat:send'] }]);
+  const rows = await mo.rows();
+  expect((rows['asks'] as Bag)['ungranted']).toBeUndefined();
+  // The plugin applied again with them, so its row no longer says they are missing.
+  expect(((rows['asks'] as Bag)['alerts'] as Bag[]).map((one) => one.text).join('\n')).not.toMatch(/asks for/);
+
+  // A second grant has nothing left to write.
+  expect(await mo.call('x-ahpd/plugins/grant', { id: 'asks' })).toEqual({ result: { id: 'asks', granted: [], restart: false } });
+  await close();
+});
+
+it('refuses a grant the caller does not hold, a caller without plugin:install, and an id the file lacks', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [ASKS] }));
+  const { host, users, close } = await live();
+
+  // jo may install, but holds none of what the plugin asks for, so nothing is written.
+  const jo = await as(host, users, 'jo');
+  const refused = await jo.call('x-ahpd/plugins/grant', { id: 'asks' });
+  expect(refused).toMatchObject({ code: -32009 });
+  expect((refused as Bag)['message']).toMatch(/Nothing was granted: the caller does not hold session:create, session:read, chat:send/);
+  expect(held().plugins).toEqual([ASKS]);
+
+  // cy may change plugins, and not grant them.
+  const cy = await as(host, users, 'cy');
+  expect(await cy.call('x-ahpd/plugins/grant', { id: 'asks' })).toMatchObject({ code: -32009 });
+
+  const mo = await as(host, users, 'mo');
+  expect(await mo.call('x-ahpd/plugins/grant', { id: 'nothing-here' })).toMatchObject({ code: -32602 });
+  expect(held().plugins).toEqual([ASKS]);
+  await close();
+});
+
+it('answers a reload and an install with what the plugin asks for and its entry lacks', async () => {
+  writeFileSync(config, JSON.stringify({ plugins: [ASKS] }));
+  const { runner } = fakeNpm({ asker: '1.0.0' }, {
+    esm: true,
+    manifests: { asker: { ahpd: { entry: './index.mjs', title: 'asker', contracts: {}, grants: ['chat:send'] } } },
+  });
+  const { host, users, close } = await live({ run: runner });
+  const mo = await as(host, users, 'mo');
+
+  expect(await mo.call('x-ahpd/plugins/reload', { id: 'asks' })).toEqual({
+    result: { id: 'asks', restart: false, ungranted: ASKED },
+  });
+  // A served install writes no grants: the answer says what to ask the person.
+  expect(await mo.call('x-ahpd/plugins/install', { source: 'github:someone/asker' })).toEqual({
+    result: { id: 'asker', restart: false, ungranted: ['chat:send'] },
+  });
+  expect(held().plugins).toEqual([ASKS, 'asker']);
   await close();
 });

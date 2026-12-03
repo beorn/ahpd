@@ -1060,6 +1060,8 @@ export const sessionTools = (): HostTool[] => [
   {
     definition: CREATE_SESSION,
     paths: ['workspace'],
+    // A project name is a workspace too: it is resolved below, and its folder is held there.
+    namesFolders: ['workspace'],
     /*
      * The `agent` input is one caller's list, so the definition is shaped for
      * the caller each time it is offered: an agent held by somebody else is
@@ -1148,6 +1150,8 @@ export const sessionTools = (): HostTool[] => [
         return `Chat created in the current session (${openLink(calling, agent ?? mine?.provider ?? 'claude', idOf(made.chat))}).${allowedMore(made)}`;
       }
       const workspace = workspaceMeant(required(input.workspace, 'workspace', tool), rows, tool);
+      // The folder a project name resolved to, held to the caller's folders as a path given outright is.
+      await at.reach?.(workspace);
       const worktree = flag(input.worktree, 'worktree', tool);
       const model = modelMeant(at, optional(input.model, 'model', tool), tool, agent);
       /*

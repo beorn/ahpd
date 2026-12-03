@@ -1,6 +1,6 @@
 ---
 title: Agent Merge reads folder settings
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
@@ -34,3 +34,7 @@ ahpd reads `agentMerge.folders` from a session's config, one entry per folder ke
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Step 1 is answered: the research note says artifact integrations do not move Agent Merge's state, and Softov's answer of 2026-12-03 keeps saved choices as Agent Merge's. Built the pause with it, as the plan's *Answers* says.
+Steps 2 to 6 are in `packages/sdk/src/host/agentmerge.ts` (`readAgentMergeFolderEntries`, `mergeClientAgentMergeFolders`, `writeEntry`), `common.ts` (`AGENT_MERGE_SESSION_KEYS`, in place of `HOSTS_OWN`), `chatactions.ts`, `actions.ts`, `resourcemethods.ts` and `tools/agentmerge.ts`.
+Tests: `packages/sdk/test/agentmerge-folders.test.ts`.
