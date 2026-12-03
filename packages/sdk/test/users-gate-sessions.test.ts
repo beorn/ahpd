@@ -13,6 +13,7 @@ import {
 import type { Agent, Start } from '../src/types/agent.js';
 import type { ChangesetSource } from '../src/types/changes.js';
 import type { Session } from '../src/types/session.js';
+import type { Owner } from '../src/types/usage.js';
 
 it('reads a session held under its provider\'s scheme as a session, and a file as a file', async () => {
   const made = host({
@@ -516,7 +517,7 @@ it('gives a session to the person who owns it, and to session:others', async () 
 });
 
 it('checks session ownership using the recorded principal kind', () => {
-  const mine = { id: 'ana', can: () => false };
+  const mine = { id: 'ana', roles: [], can: () => false };
   expect(ownsSession('user:ana', mine)).toBe(true);
   const plugin = { ...mine, plugin: 'ana' };
   expect(ownsSession('user:ana', plugin)).toBe(false);
