@@ -58,6 +58,7 @@
     "test": "cd ../.. && node tools/test-run.mjs packages/agent-pi/test"
   },
   "dependencies": {
+    "@cofold/mcp-client": "^0.3.0",
     "@earendil-works/pi-ai": "^1.5.2",
     "@earendil-works/pi-coding-agent": "^1.5.2"
   },

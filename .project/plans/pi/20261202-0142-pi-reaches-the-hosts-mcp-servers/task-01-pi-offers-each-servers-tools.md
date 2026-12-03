@@ -1,6 +1,6 @@
 ---
 title: pi offers each server's tools
-status: todo
+status: done
 depends: []
 layer: "agent-pi"
 refs:
@@ -43,3 +43,4 @@ Each server shows as an MCP server customization with its state, and a malformed
 
 ## Resume
 
+`@cofold/mcp-client@^0.3.0` is in agent-pi only. `packages/agent-pi/src/mcp.ts` connects each server with `connectMcp`, names its tools with `toolNameOf` and hands them to pi as host tools with `effects` from the server's hints, so `askBefore` asks as it does for any host tool. `session.ts` opens the servers in `build`, joins the rows to the customizations and rebuilds pi when the tool list changes. `stdio` servers start from `Start.childEnv`, else `childEnvironment(process.env)`. A malformed reply fails with the client's own message, which names the server.

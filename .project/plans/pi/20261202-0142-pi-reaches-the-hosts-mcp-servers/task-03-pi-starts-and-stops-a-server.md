@@ -1,6 +1,6 @@
 ---
 title: pi starts and stops a server
-status: todo
+status: done
 depends: [task-01-pi-offers-each-servers-tools.md]
 layer: "agent-pi, sdk"
 refs:
@@ -35,3 +35,4 @@ refs:
 
 ## Resume
 
+`startMcpServer` and `stopMcpServer` call `mcp.start` and `mcp.stop`. The doc of `Start.mcpServers`, the agent-pi README and `docs/updates/v0_17.md` say pi takes the servers.

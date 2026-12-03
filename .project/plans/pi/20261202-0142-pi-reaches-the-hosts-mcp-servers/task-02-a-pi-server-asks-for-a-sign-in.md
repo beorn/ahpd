@@ -1,6 +1,6 @@
 ---
 title: A pi server asks for a sign-in
-status: todo
+status: done
 depends: [task-01-pi-offers-each-servers-tools.md]
 layer: "agent-pi"
 refs:
@@ -35,3 +35,4 @@ A targeted token reaches it through `authenticated` on the next request, and `ex
 
 ## Resume
 
+`mcp.ts` sends the kept token from the client's `headersFor` on each request, and the client's `onRefusal` draws the row. `authenticated` and `expired` on the session call `mcp.authenticated` and `mcp.expired`, by the row's id.

@@ -1,7 +1,7 @@
 ---
 title: pi reaches the host's MCP servers
 domain: pi
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -35,7 +35,7 @@ The facts were checked at `56177b1ec`.
 ### Searches performed
 
 - `rg "mcpServers" packages/agent-pi/src` - nothing reads `Start.mcpServers`.
-- `npm view @cofold/mcp-client versions` - 0.0.1, 0.1.0 and 0.2.0; none has a header function or a refusal error.
+- `npm view @cofold/mcp-client versions` - 0.0.1, 0.1.0 and 0.2.0; none has a header function or a refusal error. 0.3.0 has them.
 
 ### Runtime path
 
@@ -82,9 +82,9 @@ Start.mcpServers -> @cofold/mcp-client (header function, refusal callback) -> ea
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - pi-offers-each-servers-tools](task-01-pi-offers-each-servers-tools.md) | todo | - |
-| [02 - a-pi-server-asks-for-a-sign-in](task-02-a-pi-server-asks-for-a-sign-in.md) | todo | 01 |
-| [03 - pi-starts-and-stops-a-server](task-03-pi-starts-and-stops-a-server.md) | todo | 01 |
+| [01 - pi-offers-each-servers-tools](task-01-pi-offers-each-servers-tools.md) | done | - |
+| [02 - a-pi-server-asks-for-a-sign-in](task-02-a-pi-server-asks-for-a-sign-in.md) | done | 01 |
+| [03 - pi-starts-and-stops-a-server](task-03-pi-starts-and-stops-a-server.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -95,8 +95,8 @@ Start.mcpServers -> @cofold/mcp-client (header function, refusal callback) -> ea
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-pi-offers-each-servers-tools.md](task-01-pi-offers-each-servers-tools.md), once the client release is out.
+- **Done so far:** tasks 01, 02 and 03, built against `@cofold/mcp-client@0.3.0`.
+- **Next action:** review, then close the plan with `implemented.md`.
 - **Open questions:** none.
 - **Watch out for:** a rebuild of pi's tools (`setTools`) must keep the servers' tools; read `agent-pi-tools.test.ts` first.
 

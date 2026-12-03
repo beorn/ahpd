@@ -129,7 +129,7 @@ Upstream status is one of:
 - `47af0c017` · report updates received outside a turn under `ahpd/unshownUpdateCount`. [Upstream PR #621](https://github.com/ahpio/ahpd/pull/621) adds `ahpd.droppedUpdates` for updates from a superseded connection or from another conversation. The counters describe different cases. · #38163
 
 ### MCP credential lifetime
-- `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers · #39198 · upstream #557 and upstream ACP both passed the first protected call to the Hightea HTTP fixture at `3f3f4f80`. Keep the declaration for fork Pi and the managed Hightea path: upstream Pi delegates MCP to extensions, and the fleet prepare code declares `requiresClientToken` and `Hightea-Host` together to select delivery-scoped credentials in fork ACP and Pi. The distinct delivery scope is recorded in `1b3f2981c`.
+- `03f86b0e4`, `8fc4f7dd0` · accept and stage client tokens for declared servers · #39198 · upstream #557 and upstream ACP both passed the first protected call to the Hightea HTTP fixture at `3f3f4f80`. [Upstream PR #643](https://github.com/ahpio/ahpd/pull/643) adds host-connected MCP servers to Pi. The fleet still declares `requiresClientToken` and `Hightea-Host` together to select the delivery-scoped credential contract in ACP and Pi. The distinct delivery scope is recorded in `1b3f2981c`.
 - `52ddd2bba`, `08ee423a2` · targeted revocation drops the backend's copy. The HTTP proxy reads the current credential after the request body arrives · #39554 · upstream ask not written (both changes use the existing MCP credential hooks)
 - `1b3f2981c` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
 
@@ -217,7 +217,7 @@ Upstream status is one of:
 - `86d8dd111` · a permission rule that can match nothing (unparsable, or a bare MCP tool glob) is warned once by name · #38499 · upstream ask not written
 
 ### agent-pi: Streamable HTTP MCP and per-turn auth
-- `073976a5a`, `a37e97a74`, `383873685`, `ba60537b5` · agent-pi gets a Streamable HTTP MCP client with per-turn auth; a malformed MCP reply throws; vault header secrets are redacted through one credential-header predicate in `access/vault.ts`; its test fixtures clear through the shared helper · no issue named in the first three commits (`ba60537b5`: #39788) · upstream ask not written
+- `073976a5a`, `a37e97a74`, `383873685`, `ba60537b5` · agent-pi gets a Streamable HTTP MCP client with per-turn auth; a malformed MCP reply throws; vault header secrets are redacted through one credential-header predicate in `access/vault.ts`; its test fixtures clear through the shared helper · no issue named in the first three commits (`ba60537b5`: #39788) · [upstream PR #643](https://github.com/ahpio/ahpd/pull/643) adds standard I/O, start/stop and log customizations. Both transports share the upstream lifecycle. The fork uses its existing HTTP client for secret redaction, typed content and stable HTTP tool names.
 
 ### Plugins: channel operations
 - `682418ef5` · `invokeOperation` tells a channel's `run` who sent the command (`caller: { client, owner }`) · #38277 · upstream ask not written (`OperationCaller` absent upstream)

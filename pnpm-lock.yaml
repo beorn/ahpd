@@ -181,6 +181,9 @@ importers:
 
   packages/agent-pi:
     dependencies:
+      '@cofold/mcp-client':
+        specifier: ^0.3.0
+        version: 0.3.0(@cofold/agents@0.4.1)
       '@earendil-works/pi-ai':
         specifier: ^1.5.2
         version: 1.5.2(@aws-sdk/credential-provider-node@3.972.84)(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(@smithy/signature-v4@5.7.3)(bufferutil@4.1.0)(undici@8.12.3)(utf-8-validate@5.0.10)(ws@8.21.3(bufferutil@4.1.0)(utf-8-validate@5.0.10))(zod@4.6.7)
@@ -669,6 +672,12 @@ packages:
 
   '@cofold/mcp-client@0.2.0':
     resolution: {integrity: sha512-xCN8nSzXnHG/MJ/GzLy8hMETTuk7BiTe4X9kHSNLn1Xu4OGvKK2dxdJXsZYAOeH+C9XbwE+VPEKBC106QCtWIQ==}
+    engines: {node: '>=22'}
+    peerDependencies:
+      '@cofold/agents': '>=0.4 <0.5'
+
+  '@cofold/mcp-client@0.3.0':
+    resolution: {integrity: sha512-kJoW+eddMzNITb3njeOEky7zgYKVdRU9F9a//U6EnMS4ds9kdigkiK9lUoJbOxShM9HT5BFzby8U8lUUR3Gqeg==}
     engines: {node: '>=22'}
     peerDependencies:
       '@cofold/agents': '>=0.4 <0.5'
@@ -3586,6 +3595,10 @@ snapshots:
       '@cofold/commands': 0.3.0
 
   '@cofold/mcp-client@0.2.0(@cofold/agents@0.4.1)':
+    dependencies:
+      '@cofold/agents': 0.4.1
+
+  '@cofold/mcp-client@0.3.0(@cofold/agents@0.4.1)':
     dependencies:
       '@cofold/agents': 0.4.1
 
