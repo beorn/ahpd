@@ -115,7 +115,7 @@ export function gitBranches(): DirectoryFacts {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostGitService.ts#L225-L270
    */
   const refreshProject = async (dir: string): Promise<boolean> => (read.has(dir) ? false : readProject(dir));
-  const refresh = async (dir: string): Promise<boolean> => {
+  const refresh = async (dir: string, baseRef?: string): Promise<boolean> => {
     const placed = await readProject(dir);
     const said = await git(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const branchName = said === undefined || said === '' || said === 'HEAD' ? undefined : said;
@@ -151,8 +151,18 @@ export function gitBranches(): DirectoryFacts {
     const lines = (status ?? '').split('\n');
     const head = lines[0] ?? '';
     const upstream = /^## [^.]*\.\.\.(\S+)/.exec(head)?.[1];
-    const ahead = Number(/\[.*?ahead (\d+)/.exec(head)?.[1] ?? 0);
     const behind = Number(/\[.*?behind (\d+)/.exec(head)?.[1] ?? 0);
+    /*
+     * Ahead is read against the upstream by default. A base ref given is what a
+     * session's Branch Changes compares against, so commits ahead are counted
+     * against it instead: a worktree branch tracks nothing, and its own work is
+     * what the base lacks, not what the upstream does.
+     */
+    let ahead = Number(/\[.*?ahead (\d+)/.exec(head)?.[1] ?? 0);
+    if (baseRef !== undefined) {
+      const counted = await git(dir, ['rev-list', '--count', `${baseRef}..HEAD`]);
+      if (counted !== undefined) ahead = Number(counted) || 0;
+    }
     const owner = github(origin);
     const now: Record<string, unknown> = {
       branchName,
@@ -161,12 +171,14 @@ export function gitBranches(): DirectoryFacts {
        *
        * A branch with no upstream is not zero ahead and zero behind, it is
        * neither - and a client draws these as arrows beside the branch, so a
-       * pair of zeroes is two arrows saying nothing. The reference host omits
-       * them the same way.
+       * pair of zeroes is two arrows saying nothing. A base ref given is a
+       * drift from the base, so ahead is said even where no upstream is.
        */
-      ...(upstream === undefined ? {} : {
-        upstreamBranchName: upstream,
-        incomingChanges: behind,
+      ...(upstream === undefined && baseRef === undefined ? {} : {
+        ...(upstream === undefined ? {} : {
+          upstreamBranchName: upstream,
+          incomingChanges: behind,
+        }),
         outgoingChanges: ahead,
       }),
       uncommittedChanges: lines.slice(1).filter((one) => one.trim() !== '').length,

@@ -339,8 +339,10 @@ const CONFLICT = -32011;
         throw new RpcError(INVALID_PARAMS, `Operation '${operationId}' is disabled on changeset ${channel}`);
       // The agent is writing to this tree while a turn runs, and an operation
       // that rewrote a file underneath it would race the work the changeset
-      // is about.
-      if ((statusOf(at.owner) & Status.InProgress) !== 0)
+      // is about. The base-branch pair changes only what the rows compare
+      // against, so they run during a turn.
+      if ((statusOf(at.owner) & Status.InProgress) !== 0
+        && operationId !== 'list-base-branches' && operationId !== 'set-base-branch')
         throw new RpcError(INVALID_PARAMS, `Operation '${operationId}' is disabled while a turn is active on changeset ${channel}`);
 
       const raw = params.target as Record<string, unknown> | undefined;
@@ -441,6 +443,9 @@ const CONFLICT = -32011;
           ctx.operationStatusSaid(channel, { type: 'changeset/operationStatusChanged', operationId, status: 'idle' });
           // Before the refresh, so GitHub's later answer is what survives.
           if (result.pullRequest !== undefined) recordPullRequest(at.owner, at.dir, result.pullRequest);
+          // The base the operation chose, recorded before the Git state and
+          // the rows are read again below.
+          if (result.baseBranchRef !== undefined) ctx.baseSet(channel, result.baseBranchRef);
           /*
            * And Agent Merge, where the create asked for it.
            *

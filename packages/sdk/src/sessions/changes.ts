@@ -6,13 +6,14 @@ import { lstat, readFile, readlink, realpath, rm, writeFile } from 'node:fs/prom
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
-  ChangeWords, ChangesSummary, ChangesUnknown, ChangesetFile, ChangesetOperation, ChangesetOperationResult, ChangesetScope, ChangesetSource, ChangesetState,
+  ChangeWords, ChangesSummary, ChangesUnknown, ChangesetFile, ChangesetOperation, ChangesetOperationContext, ChangesetOperationResult, ChangesetScope, ChangesetSource, ChangesetState,
 } from '../types/changes.js';
 import type { PullRequests } from '../types/github.js';
 import { commitPrompt, cutDiff, pullRequestPrompt, splitWords } from './changewords.js';
 import { removeAll, sessionTrees, type CheckpointEnds } from './checkpoints.js';
 import { runGit } from '../repo/hardened.js';
 import { githubRemoteOf } from '../repo/git.js';
+import { baseCandidates } from '../repo/worktrees.js';
 import { uriOf } from '../resources/fileuri.js';
 import { INVALID_PARAMS } from '../rpc.js';
 
@@ -540,6 +541,51 @@ const CHECKOUT: ChangesetOperation = {
   writes: true,
 };
 
+/*
+ * The reference host's base-branch pair, under its ids and its group.
+ *
+ * `list-base-branches` answers the branches a person can pick, as a
+ * `data:application/json` follow-up the reference client reads into its picker
+ * (`agentBaseBranchOperationMeta.ts`). `set-base-branch` is the picker's
+ * submit: the chosen full ref arrives under `_meta['vscode.baseBranchRef']`,
+ * and the host records it and reads the rows and the Git state again. Both
+ * change only what the rows compare against, so they run during a turn.
+ */
+// The labels and descriptions are VS Code's, at `9f04a0193e28`
+// (`agentHostBaseBranchOperationProvider.ts`).
+const LIST_BASE_BRANCHES: ChangesetOperation = {
+  id: 'list-base-branches',
+  label: 'List Base Branches',
+  description: 'List the branches that Branch Changes can compare against.',
+  scopes: ['changeset'],
+  icon: 'git-branch',
+  group: 'base-branch',
+};
+
+const SET_BASE_BRANCH: ChangesetOperation = {
+  id: 'set-base-branch',
+  label: 'Change Base Branch',
+  description: 'Compare Branch Changes against another branch.',
+  scopes: ['changeset'],
+  icon: 'git-branch',
+  group: 'base-branch',
+  writes: true,
+};
+
+/**
+ * Whether a session works on its base branch with nothing left to push, which
+ * is when Branch Changes offers Commit: the Branch rows are the uncommitted
+ * changes then, so the commit is the one on Uncommitted. A local base is the
+ * checked-out branch; a remote base is the branch's upstream with nothing
+ * outgoing.
+ */
+const onBaseWithoutOutgoing = (base: string, context: ChangesetOperationContext): boolean => {
+  const checked = context.branchName;
+  if (checked === undefined) return false;
+  if (base === checked) return true;
+  return context.upstreamBranchName === base && context.outgoingChanges === 0;
+};
+
 /** The reference client's key for the pull request form's fields. */
 const PR_META = 'vscode.pullRequest';
 
@@ -1006,23 +1052,18 @@ export function gitChanges(): ChangesetSource {
    * The commit a branch's changes are read from: where it left its base.
    *
    * The fork point, which is what makes the difference the branch's own work:
-   * everything the base has done since is on both sides of it. The remote's
-   * copy of the base is preferred where there is one, because a local `main` is
-   * often behind what the person actually forked from, and then the local name,
-   * and then `HEAD` - a base this repository has never had, or one with no
-   * history in common, leaves the working tree as the only side there is. The
-   * empty tree is the last of them, for a repository with no commit at all,
-   * where every file is new.
+   * everything the base has done since is on both sides of it. The base is
+   * taken exactly as it was recorded - a local base is the local branch and a
+   * remote base the remote one - and `HEAD` is the fallback for a base this
+   * repository has never had, or one with no history in common, which leaves
+   * the working tree as the only side there is. The empty tree is the last of
+   * them, for a repository with no commit at all, where every file is new.
    *
    * Always a commit-ish, so a branch scope that was offered is always one that
    * can be answered.
    */
   const mergeBaseOf = async (dir: string, base: string): Promise<string> => {
-    const remote = `refs/remotes/origin/${base}`;
-    const named = /^[0-9a-f]{40}$/i.test(base) || await git(dir, ['show-ref', '--verify', '--quiet', remote]) === undefined
-      ? base
-      : `origin/${base}`;
-    for (const against of [named, 'HEAD']) {
+    for (const against of [base, 'HEAD']) {
       const found = (await git(dir, ['merge-base', 'HEAD', against]))?.trim();
       if (found !== undefined && found !== '') return found;
     }
@@ -1555,13 +1596,13 @@ export function gitChanges(): ChangesetSource {
         }]
         : [];
       /*
-       * Branch Changes, for a session that was cut from a branch.
+       * Branch Changes, for a session on a branch.
        *
        * It goes beside the working tree rather than among the scopes below,
        * because it is not the conversation's: a session that has not said
        * anything yet is still on a branch, and the branch is what its work will
-       * be judged by. A session in a directory rather than a worktree passes no
-       * base and is offered none - there is no branch of its own to show.
+       * be judged by. A worktree session carries the branch it was cut from,
+       * and a folder session the base ref recorded at its start.
        */
       if (base !== undefined && held.has(dir)) {
         scopes.push({
@@ -1915,6 +1956,21 @@ export function gitChanges(): ChangesetSource {
         ];
       }
       const files = capturedFor(session, scope);
+      if (scope === 'branch') {
+        /*
+         * Commit on the branch, under the reference host's check: the session
+         * works on its base branch with nothing outgoing, where the Branch rows
+         * are the uncommitted changes, so the commit is the one on Uncommitted.
+         * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostCommitOperationProvider.ts#L76-L100
+         */
+        const onBase = dirty && context?.base !== undefined && onBaseWithoutOutgoing(context.base, context);
+        return [
+          ...(onBase ? [{ ...COMMIT, confirmation: commitConfirmation(held.get(dir)?.files ?? [], context?.subject) }] : []),
+          LIST_BASE_BRANCHES,
+          SET_BASE_BRANCH,
+          ...pr,
+        ];
+      }
       return [...(files && files.size > 0 ? [REVERT] : []), ...pr];
     },
 
@@ -1927,6 +1983,29 @@ export function gitChanges(): ChangesetSource {
      * and saying what git said when it did not work.
      */
     invoke: async ({ dir, session, scope, operationId, target, subject, meta, base, github, changeWords, conversation }) => {
+      if (operationId === 'list-base-branches') {
+        const answer = await baseCandidates(dir);
+        return {
+          followUp: {
+            content: {
+              uri: `data:application/json,${encodeURIComponent(JSON.stringify(answer))}`,
+              contentType: 'application/json',
+            },
+          },
+        };
+      }
+      if (operationId === 'set-base-branch') {
+        /*
+         * The chosen ref, under the reference client's own key. A ref the
+         * picker could not have offered is refused, and the store keeps the
+         * base it had: the list is the whole of what a client may set.
+         */
+        const ref = meta?.['vscode.baseBranchRef'];
+        if (typeof ref !== 'string' || ref === '') throw new OperationError('Select a base branch.', INVALID_PARAMS);
+        const { refs } = await baseCandidates(dir);
+        if (!refs.includes(ref)) throw new OperationError(`Branch Changes cannot compare against '${ref}'.`, INVALID_PARAMS);
+        return { baseBranchRef: ref };
+      }
       if (operationId === 'checkout') return checkout(dir, meta ?? {});
       if (operationId === 'prepare-pull-request' || operationId === 'create-pr') {
         if (github === undefined) throw new Error('This directory has no GitHub remote to open a pull request on.');

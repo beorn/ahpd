@@ -93,9 +93,11 @@ export interface DirectoryFacts {
    *
    * Asked once per served directory at startup and again whenever a turn
    * ends. Only a true answer reaches a client, so a directory that has not
-   * changed costs nothing but the look.
+   * changed costs nothing but the look. A `baseRef` is the full ref a
+   * session's Branch Changes compares against, handed over so commits ahead
+   * are counted against it rather than the branch's upstream.
    */
-  refresh?(dir: string): Promise<boolean>;
+  refresh?(dir: string, baseRef?: string): Promise<boolean>;
 }
 
 /** The files under a working directory, as a listing answers them. */
@@ -1009,6 +1011,15 @@ export interface HostOptions {
    */
   archiveDirtyWorktree?: 'keep' | 'commit';
   /**
+   * Which base Branch Changes diffs against when nobody set one.
+   *
+   * `ref`, the default, diffs against the full ref recorded when the session's
+   * tree was cut, as VS Code does. `cut` diffs against the commit the tree was
+   * cut from, which is what this host did before a base could be picked. A
+   * base a person set wins over both.
+   */
+  branchChangesBase?: 'ref' | 'cut';
+  /**
    * How the pass that archives and deletes merged sessions learns the state
    * of a pull request.
    *
@@ -1745,6 +1756,8 @@ export interface AskedOption {
   label: string;
   /** What choosing it means. */
   description?: string;
+  /** Whether a client draws it as the one to pick. */
+  recommended?: boolean;
 }
 
 /** What `ToolCall.ask` answers: what the person did, and what they said. */
@@ -1823,6 +1836,12 @@ export interface SendMessageRequest {
  * call named. This is the part the host knows, which is what the chat's queue
  * and its running turn hold.
  */
+/** What a call says when a person allowed it more room than the budget held. */
+export interface AllowedMore {
+  /** A sentence saying what the person allowed; absent when they allowed nothing. */
+  userAllowedMore?: string;
+}
+
 export type SendMessageAnswer =
   | { action: 'started' | 'queued'; messageId: string; revision: number; status: 'pending' | 'processing' }
   | { action: 'steered'; messageId: string; revision: number; status: 'processing' }
@@ -1993,7 +2012,7 @@ export interface ToolCall {
    * where from (`_meta`), and rides on the message so a client can draw it as
    * delegated rather than typed. Answers in the reference host's own terms.
    */
-  send(session: string, chatId: string | undefined, request: SendMessageRequest, from: Bag): Promise<SendMessageAnswer>;
+  send(session: string, chatId: string | undefined, request: SendMessageRequest, from: Bag): Promise<SendMessageAnswer & AllowedMore>;
   /**
    * A new session, started with its first message.
    *
@@ -2019,7 +2038,7 @@ export interface ToolCall {
     title: string;
     prompt: string;
     from: Bag;
-  }): Promise<{ session: string; chat: string }>;
+  }): Promise<{ session: string; chat: string } & AllowedMore>;
   /**
    * The isolation a directory takes: `'worktree'` where this host can cut a
    * tree from it, and `'folder'` where it cannot.
@@ -2052,7 +2071,7 @@ export interface ToolCall {
     config?: Record<string, unknown>;
     prompt: string;
     from: Bag;
-  }): Promise<{ chat: string }>;
+  }): Promise<{ chat: string } & AllowedMore>;
   /** A chat's title. On the default chat it is the session's title too. */
   rename(session: string, chat: string, title: string): void;
   /** A session gone, with its chats, terminals and a clean worktree. */

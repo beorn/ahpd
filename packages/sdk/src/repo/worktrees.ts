@@ -110,6 +110,73 @@ const isGitLfsMissing = (line: string): boolean =>
 const isGitLfsMissingError = (stderr: string): boolean =>
   stderr.split(/[\r\n]+/).some(isGitLfsMissing);
 
+/** Whether `ref` names an existing ref, as `show-ref --verify` answers. */
+const refExists = (repository: string, ref: string): Promise<boolean> =>
+  git(repository, ['show-ref', '--verify', '--quiet', ref], 5_000).then(() => true, () => false);
+
+/**
+ * The repository's default branch, named as VS Code's host names it: the
+ * upstream of the local branch the remote's `HEAD` points at, the local branch
+ * where that tracks nothing, or the remote branch where there is no local one.
+ * Nothing for a repository with no remote default. The `defaultBranch` port
+ * method is this, and so is the default ref `baseCandidates` answers.
+ */
+const defaultBranchOf = async (repository: string): Promise<string | undefined> => {
+  const remotes = (await git(repository, ['remote'], 5_000).catch(() => '')).split('\n').map((one) => one.trim()).filter((one) => one !== '');
+  const remote = remotes.includes('origin') ? 'origin' : remotes[0];
+  if (remote === undefined) return undefined;
+  const prefix = `refs/remotes/${remote}/`;
+  const pointed = (await git(repository, ['symbolic-ref', '--quiet', `${prefix}HEAD`], 5_000).catch(() => '')).trim();
+  if (!pointed.startsWith(prefix)) return undefined;
+  const name = pointed.slice(prefix.length);
+  const local = await git(repository, ['show-ref', '--verify', '--quiet', `refs/heads/${name}`], 5_000).then(() => true, () => false);
+  if (!local) {
+    const remoteBranch = await git(repository, ['show-ref', '--verify', '--quiet', pointed], 5_000).then(() => true, () => false);
+    return remoteBranch ? `${remote}/${name}` : undefined;
+  }
+  const upstream = (await git(repository, ['rev-parse', '--abbrev-ref', `${name}@{upstream}`], 5_000).catch(() => '')).trim();
+  return upstream === '' ? name : upstream;
+};
+
+/**
+ * The full ref `base` names, as git reads a short name: `refs/heads/<base>`
+ * where that ref exists, else `refs/remotes/<base>` where that does. A base
+ * that is already a full ref is answered as itself where it resolves. Nothing
+ * for `HEAD`, and for a base that names no existing ref. The `baseRefOf` port
+ * method is this.
+ */
+const refOfBase = async (repository: string, base: string): Promise<string | undefined> => {
+  if (base === 'HEAD') return undefined;
+  if (base.startsWith('refs/')) return await refExists(repository, base) ? base : undefined;
+  if (await refExists(repository, `refs/heads/${base}`)) return `refs/heads/${base}`;
+  /*
+   * A remote branch: the name starts with a remote `git remote` lists, and the
+   * longest name wins so a remote named like a prefix of another is not read as
+   * the shorter one.
+   */
+  const remotes = (await git(repository, ['remote'], 5_000))
+    .split('\n').map((one) => one.trim()).filter((one) => one !== '');
+  const remote = remotes
+    .filter((one) => base.startsWith(`${one}/`))
+    .sort((a, b) => b.length - a.length)[0];
+  return remote === undefined ? undefined : `refs/remotes/${base}`;
+};
+
+/**
+ * The base branches a person can pick, as full refs, newest commit first, with
+ * the default one named separately. What `list-base-branches` answers.
+ *
+ * A remote's `HEAD` is left out: it is a symbolic ref rather than a branch, and
+ * choosing it would be a detached head instead of the branch somebody meant.
+ */
+export const baseCandidates = async (repository: string): Promise<{ refs: string[]; defaultRef?: string }> => {
+  const said = (await git(repository, ['for-each-ref', '--sort=-committerdate', '--format=%(refname)', 'refs/heads', 'refs/remotes'], 10_000).catch(() => ''));
+  const refs = said.split('\n').map((one) => one.trim()).filter((one) => one !== '' && !one.endsWith('/HEAD'));
+  const named = await defaultBranchOf(repository);
+  const defaultRef = named === undefined ? undefined : await refOfBase(repository, named);
+  return { refs, ...(defaultRef === undefined ? {} : { defaultRef }) };
+};
+
 /**
  * The plain message for a known `git worktree add` failure, or nothing for one
  * the host does not know, in VS Code's words. The known failures are a path
@@ -340,22 +407,7 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostGitService.ts#L107-L137
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/worktreeIsolation.ts#L1036-L1044
      */
-    defaultBranch: async (repository) => {
-      const remotes = (await git(repository, ['remote'], 5_000).catch(() => '')).split('\n').map((one) => one.trim()).filter((one) => one !== '');
-      const remote = remotes.includes('origin') ? 'origin' : remotes[0];
-      if (remote === undefined) return undefined;
-      const prefix = `refs/remotes/${remote}/`;
-      const pointed = (await git(repository, ['symbolic-ref', '--quiet', `${prefix}HEAD`], 5_000).catch(() => '')).trim();
-      if (!pointed.startsWith(prefix)) return undefined;
-      const name = pointed.slice(prefix.length);
-      const local = await git(repository, ['show-ref', '--verify', '--quiet', `refs/heads/${name}`], 5_000).then(() => true, () => false);
-      if (!local) {
-        const remoteBranch = await git(repository, ['show-ref', '--verify', '--quiet', pointed], 5_000).then(() => true, () => false);
-        return remoteBranch ? `${remote}/${name}` : undefined;
-      }
-      const upstream = (await git(repository, ['rev-parse', '--abbrev-ref', `${name}@{upstream}`], 5_000).catch(() => '')).trim();
-      return upstream === '' ? name : upstream;
-    },
+    defaultBranch: async (repository) => defaultBranchOf(repository),
 
     /*
      * A remote branch is fetched before a tree is cut from it, so the tree
@@ -368,10 +420,8 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
      */
     fetchBranch: async (repository, base) => {
       if (base === 'HEAD') return 'local';
-      const exists = (ref: string): Promise<boolean> =>
-        git(repository, ['show-ref', '--verify', '--quiet', ref], 5_000).then(() => true, () => false);
-      if (await exists(`refs/heads/${base}`)) return 'local';
-      if (!await exists(`refs/remotes/${base}`)) return 'local';
+      if (await refExists(repository, `refs/heads/${base}`)) return 'local';
+      if (!await refExists(repository, `refs/remotes/${base}`)) return 'local';
       /*
        * The remote and the branch, split by the names `git remote` lists
        * rather than at the first slash: a remote may hold a slash, and
@@ -392,6 +442,16 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
       await git(repository, ['fetch', '--quiet', remote, base.slice(remote.length + 1)], 60_000);
       return 'fetched';
     },
+
+    /*
+     * The full ref a recorded base names, which is what a session's Branch
+     * Changes is recorded and compared against. A local branch wins over a
+     * remote branch of the same name, as git reads a short name, and a base
+     * that is already a full ref is taken as it is where it resolves. `HEAD`
+     * names no ref of its own; its base is the repository's default branch,
+     * read by `defaultBranch` above.
+     */
+    baseRefOf: async (repository, base) => refOfBase(repository, base),
 
     create: async (worktree: Worktree) => {
       await mkdir(dirname(worktree.path), { recursive: true });

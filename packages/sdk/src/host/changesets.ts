@@ -48,6 +48,14 @@ export interface Changesets {
   catalogueOf(uri: string, dir: string): Bag[];
   changesetAt(channel: string): { owner: string; scope: string; dir: string; base?: string } | undefined;
   changesetOf(channel: string, uri: string): boolean;
+  /** The base a session's changes diff against: the set base, else the recorded ref or the cut commit. */
+  changesBaseOf(uri: string): string | undefined;
+  /**
+   * Record the base a `set-base-branch` chose, with the session or with the
+   * chat that owns the changeset. The re-read of the Git state and the rows is
+   * the invoke's own, after this.
+   */
+  baseSet(channel: string, ref: string | undefined): void;
   operationsOf(channel: string): Bag[];
   operationsMoved(uri: string): void;
   contentMoved(uri: string): Promise<void>;
@@ -76,7 +84,7 @@ export interface Changesets {
 }
 
 export function createChangesets(ctx: HostContext): Changesets {
-  const { options, connections, sessions, leadOf, wheres, worktreeOf, githubFacts, getAuthToken, dispatch } = ctx;
+  const { options, connections, sessions, leadOf, wheres, worktreeOf, kept, githubFacts, getAuthToken, dispatch } = ctx;
 
   /**
    * The directory a session works in, as a path.
@@ -93,25 +101,61 @@ export function createChangesets(ctx: HostContext): Changesets {
   };
 
   /**
-   * The branch a session's worktree was cut from, where it has one.
+   * The branch a session's worktree was cut from, where it has one, and a
+   * folder session's base as a short name with its remote, from the ref
+   * recorded at its start.
    *
    * `HEAD` is what this host records for a session it gave no base to - the
    * tree continues whatever the repository was on - and it names a branch to
-   * compare against no more than an empty string would.
+   * compare against no more than an empty string would. The short name a
+   * client sent, kept as Create PR's base branch name.
    */
+  const shortNameOf = (ref: string): string =>
+    ref.startsWith('refs/remotes/') ? ref.slice('refs/remotes/'.length)
+      : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
   const baseOf = (uri: string): string | undefined => {
     const base = worktreeOf(uri)?.base;
-    return base === undefined || base === 'HEAD' ? undefined : base;
+    if (base !== undefined && base !== 'HEAD') return base;
+    const recorded = kept.baseRef?.(idOf(uri));
+    return recorded === undefined ? undefined : shortNameOf(recorded);
   };
 
   /**
    * The commit a session's work is counted from, which is what its branch
    * scope diffs against: the commit its tree was cut from, where the record
-   * kept one. A tree is cut from the local branch, so a commit that was on it
-   * and never pushed is not the session's work. A record that kept none -
-   * written before this was recorded - falls back to the base's name.
+   * kept one. A record that kept none - written before this was recorded -
+   * falls back to the base's name.
    */
   const cutOf = (uri: string): string | undefined => worktreeOf(uri)?.commit ?? baseOf(uri);
+
+  /**
+   * The base handed to a session's changes: the base a person set, else the
+   * full ref recorded when the tree was cut under `ref`, else the cut commit
+   * under `cut`, as the live key `branchChangesBase` says. A folder session
+   * records its base ref into the same slot the set base uses, so its Branch
+   * Changes compares against that unless a person picks another.
+   */
+  const changesBaseOf = (uri: string): string | undefined => {
+    const set = kept.baseRef?.(idOf(uri));
+    if (set !== undefined) return set;
+    const recorded = worktreeOf(uri)?.baseRef;
+    if (ctx.branchChangesBase !== 'cut' && recorded !== undefined) return recorded;
+    return cutOf(uri);
+  };
+
+  /**
+   * The store write `set-base-branch` leaves behind. The session, or the chat
+   * that owns the changeset: a worktree session's changes are the session's,
+   * and a folder's are its chat's. The invoke's own re-read then picks the new
+   * base up, in the rows and in the Git state.
+   */
+  const baseSet = (channel: string, ref: string | undefined): void => {
+    const at = changesetAt(channel);
+    if (at === undefined) return;
+    const session = sessionOfOwner(at.owner);
+    const chat = sessions.has(at.owner) ? undefined : chatIdFor(session, at.owner);
+    kept.setBaseRef?.(idOf(session), chat, ref);
+  };
 
   /**
    * The changesets a session advertises, as catalogue entries.
@@ -122,7 +166,7 @@ export function createChangesets(ctx: HostContext): Changesets {
    * that vanished when anything changed.
    */
   const catalogueOf = (uri: string, dir: string): Bag[] =>
-    (options.changes?.scopes(dir, idOf(uri), cutOf(uri)) ?? []).map((scope) => ({
+    (options.changes?.scopes(dir, idOf(uri), changesBaseOf(uri)) ?? []).map((scope) => ({
       label: scope.label,
       uriTemplate: `${uri}/changeset/${scope.id}`,
       changeKind: scope.changeKind,
@@ -157,7 +201,7 @@ export function createChangesets(ctx: HostContext): Changesets {
     const owner = sessionOfOwner(channel.slice(0, cut));
     const dir = dirOf(owner);
     if (dir === undefined) return undefined;
-    const base = cutOf(owner);
+    const base = changesBaseOf(owner);
     return { owner, scope: channel.slice(cut + '/changeset/'.length), dir, ...(base === undefined ? {} : { base }) };
   };
 
@@ -464,6 +508,10 @@ export function createChangesets(ctx: HostContext): Changesets {
       ...(lead !== undefined ? { subject: lead.title() } : {}),
       ...(words !== undefined ? { changeWords: words } : {}),
       ...(conversation !== undefined ? { conversation } : {}),
+      // The directory's own Git facts, for the Commit-on-Branch check.
+      ...(typeof git?.branchName === 'string' ? { branchName: git.branchName } : {}),
+      ...(typeof git?.upstreamBranchName === 'string' ? { upstreamBranchName: git.upstreamBranchName } : {}),
+      ...(typeof git?.outgoingChanges === 'number' ? { outgoingChanges: git.outgoingChanges } : {}),
     };
   };
 
@@ -502,7 +550,9 @@ export function createChangesets(ctx: HostContext): Changesets {
       ...(operation.confirmation !== undefined ? { confirmation: operation.confirmation } : {}),
       ...(operation.icon !== undefined ? { icon: operation.icon } : {}),
       ...(operation.group !== undefined ? { group: operation.group } : {}),
-      status: busy ? 'disabled' : 'idle',
+      // The base-branch pair runs during a turn, where every other operation
+      // is disabled while the agent writes the tree.
+      status: busy && operation.id !== 'list-base-branches' && operation.id !== 'set-base-branch' ? 'disabled' : 'idle',
     }));
   };
 
@@ -814,7 +864,7 @@ export function createChangesets(ctx: HostContext): Changesets {
   };
 
   return {
-    dirOf, catalogueOf, changesetAt, changesetOf, operationsOf, operationsMoved, contentMoved, editingMoved,
+    dirOf, catalogueOf, changesetAt, changesetOf, changesBaseOf, baseSet, operationsOf, operationsMoved, contentMoved, editingMoved,
     changesetsOf, chatChangesetsOf, chatChangesetsMoved, relaysChangesets, relayedChannel, operationContext, opKey, operationLanes, inFlightOperations, shown, operationStatusSaid,
   };
 }

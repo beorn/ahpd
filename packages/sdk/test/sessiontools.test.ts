@@ -94,6 +94,23 @@ describe('the names a tool has for a session', () => {
   });
 });
 
+describe('the session tools a backend is offered', () => {
+  /*
+   * Every one is deferred, as VS Code's are: a backend with tool search loads
+   * it on demand rather than carrying the whole list on every turn.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L293-L371
+   */
+  it('are all deferred, so a backend with tool search loads them on demand', () => {
+    const tools = sessionTools();
+    expect(tools.map((one) => one.definition.name)).toEqual([
+      'list_sessions', 'list_agents', 'list_models', 'get_current_session', 'set_workspace', 'isolate_session',
+      'create_session', 'create_chat', 'rename_chat', 'archive_chat', 'send_message', 'get_session_context',
+      'delete_session', 'move_session',
+    ]);
+    for (const tool of tools) expect(tool.deferLoading, tool.definition.name).toBe(true);
+  });
+});
+
 describe('the words a status answers to', () => {
   it('names the activity once, and the flags beside it', () => {
     expect(statusWords(Status.Idle)).toEqual(['idle']);
@@ -1094,6 +1111,12 @@ describe("VS Code's limits on spawning and messaging", () => {
     + ' Retry after \\d+ seconds, or turn off agent orchestration limits in settings\\.$',
   );
 
+  /** VS Code's refusal for a tree whose person answered "Don't Allow". */
+  const notAllowed = (action: string, max: number): RegExp => new RegExp(
+    `^Refusing to ${action}: this session tree reached its limit of ${max} in 60 minutes`
+    + ' and the user did not allow more\\. Do not retry unless the user asks you to\\.$',
+  );
+
   /*
    * The reference host's create carries the session, chat and turn it was
    * made from on the new session's summary, under `agentHost/createdBySession`,
@@ -1328,6 +1351,90 @@ describe("VS Code's limits on spawning and messaging", () => {
     }
     expect(said(await telling(from.at, to.held, 'one more')))
       .toMatch(outOfRoom('send more messages', 5));
+  });
+
+  /*
+   * A place is taken before a call acts and spent once it has, so two calls
+   * racing at the last one cannot both act. The call that finds the place
+   * taken waits for it to end while its own turn runs, and the call that finds
+   * the place spent asks the person, whose "Don't Allow" is its refusal.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/sessionActionLimiter.ts#L46-L90
+   */
+  it('lets one of two calls racing at the last place act, and refuses the other once it commits', async () => {
+    const { client, p } = await topped({ orchestrationLimits: { messages: 1 } });
+    const from = await started(client, 'from');
+    const to = await started(client, 'to');
+    // A turn in the calling chat is what lets the second call wait: a call
+    // with no turn of its own has nothing to come back to.
+    const chat = await mintedChat(client, from.held);
+    await turning(client, chat);
+
+    const first = telling(from.at, to.held, 'one');
+    const second = telling(from.at, to.held, 'two');
+    expect(answered(await first).action).toMatch(/^(started|queued)$/);
+    // The place is spent, so the call behind it asks rather than waits.
+    await settle(8);
+    const request = p.notes
+      .filter((note) => note.method === 'action')
+      .map((note) => note.params as { channel: string; action: { type?: string; request?: { id?: string } } })
+      .find((one) => one.channel === chat && one.action.type === 'chat/inputRequested');
+    expect(request?.action.request?.id).toBeTruthy();
+    await client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chat,
+        action: {
+          type: 'chat/inputCompleted',
+          requestId: request?.action.request?.id,
+          response: 'accept',
+          answers: { limit: { state: 'submitted', value: { kind: 'selected', value: "Don't Allow" } } },
+        },
+      },
+    });
+    await settle(8);
+
+    const refused = await second;
+    expect(said(refused)).toMatch(notAllowed('send more messages', 1));
+    expect(refused.isError).toBe(true);
+  });
+
+  it('gives a failed call\'s place back, so the call waiting on it acts', async () => {
+    const client = await top({ orchestrationLimits: { messages: 1 } });
+    const from = await started(client, 'from');
+    const to = await started(client, 'to');
+    await turning(client, await mintedChat(client, from.held));
+
+    // The link names a chat the target does not run, so the send fails after
+    // it took the only place. A place kept by a failure would refuse the
+    // message behind it for an hour.
+    const missed = telling(from.at, openLink(to.held, 'claude', 'nope'), 'nowhere');
+    const one = telling(from.at, to.held, 'one');
+    expect(said(await missed)).toContain('is not a session this host is running');
+    expect(answered(await one).action).toMatch(/^(started|queued)$/);
+  });
+
+  /*
+   * A call with no turn of its own cannot wait for a running call to end, so
+   * it is refused as it was before there were places to wait on - and the
+   * place held by the call in progress counts as used.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/orchestrationLimitGate.ts#L48-L114
+   */
+  it('counts the calls in progress in its refusal', async () => {
+    const client = await top({ orchestrationLimits: { messages: 1 } });
+    const from = await started(client, 'from');
+    const to = await started(client, 'to');
+    // No turn runs here, so nothing is coming back for the second call.
+    const first = telling(from.at, to.held, 'one');
+    const second = telling(from.at, to.held, 'two');
+
+    const refused = await second;
+    expect(said(refused)).toMatch(new RegExp(
+      '^Refusing to send more messages: this session tree already used 1 of 1 allowed in the last 60 minutes\\.'
+      + ' The limit applies to each session tree separately and frees up as older actions leave that window\\.'
+      + ' Retry after \\d+ seconds, or turn off agent orchestration limits in settings\\.$',
+    ));
+    expect(refused.isError).toBe(true);
+    expect(answered(await first).action).toMatch(/^(started|queued)$/);
   });
 
   it('counts messages sent to any session against the sender, not the target', async () => {

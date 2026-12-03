@@ -39,6 +39,13 @@ export const openLink = (session: string, provider: string, chatId?: string): st
   `${LINK}://${provider}/${idOf(session)}${chatId !== undefined ? `?chat=${encodeURIComponent(chatId)}` : ''}`;
 
 /**
+ * What a made call says the person allowed, when they allowed it more room
+ * than the limit held: the host's own sentence, on its own line.
+ */
+const allowedMore = (made: { userAllowedMore?: string }): string =>
+  (made.userAllowedMore === undefined ? '' : `\n${made.userAllowedMore}`);
+
+/**
  * The session a tool named, by its URI or by an `agent-host-session://` link.
  *
  * A link carries the agent and the id, and a row is matched on the id alone,
@@ -680,7 +687,13 @@ const moveRefused = (error: unknown, wholeSession: boolean): unknown => {
   return sentence === undefined ? error : new Error(`Cannot move: ${sentence}`);
 };
 
-/** VS Code's session tools, in its order. */
+/**
+ * VS Code's session tools, in its order.
+ *
+ * Each is deferred, as VS Code's are: a backend with tool search loads it on
+ * demand rather than carrying the whole list on every turn.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L293-L371
+ */
 export const sessionTools = (): HostTool[] => [
   {
     definition: {
@@ -718,6 +731,7 @@ export const sessionTools = (): HostTool[] => [
      */
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'list_sessions';
       /*
@@ -758,6 +772,7 @@ export const sessionTools = (): HostTool[] => [
      */
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: (_input, at) => {
       const models = at.models();
       return JSON.stringify({
@@ -789,6 +804,7 @@ export const sessionTools = (): HostTool[] => [
     }),
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: (input, at) => {
       const tool = 'list_models';
       const asked = optional(input.agent, 'agent', tool);
@@ -823,6 +839,7 @@ export const sessionTools = (): HostTool[] => [
       inputSchema: { type: 'object', properties: {} },
       annotations: { title: 'Get Current Session', readOnlyHint: true, openWorldHint: false },
     },
+    deferLoading: true,
     run: async (_input, at) => {
       allowed(at, 'session:read');
       const row = await self(at);
@@ -967,6 +984,7 @@ export const sessionTools = (): HostTool[] => [
      * names no workspace is refused rather than guessed at (#39713).
      */
     resourceInputs: ['workspace'],
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'create_session';
       allowed(at, 'session:write');
@@ -1002,7 +1020,7 @@ export const sessionTools = (): HostTool[] => [
           ...(modelOptions !== undefined ? { modelOptions } : {}),
           from: delegated(at),
         });
-        return `Chat created in the current session (${openLink(calling, agent ?? mine?.provider ?? 'claude', idOf(made.chat))}).`;
+        return `Chat created in the current session (${openLink(calling, agent ?? mine?.provider ?? 'claude', idOf(made.chat))}).${allowedMore(made)}`;
       }
       const workspace = workspaceMeant(required(input.workspace, 'workspace', tool), rows, tool);
       const worktree = flag(input.worktree, 'worktree', tool);
@@ -1035,7 +1053,7 @@ export const sessionTools = (): HostTool[] => [
         prompt,
         from: delegated(at),
       });
-      return `New session created (${openLink(made.session, agent ?? model?.provider ?? mine?.provider ?? 'claude')}).`;
+      return `New session created (${openLink(made.session, agent ?? model?.provider ?? mine?.provider ?? 'claude')}).${allowedMore(made)}`;
     },
   },
   {
@@ -1057,6 +1075,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'create_chat';
       allowed(at, 'session:write');
@@ -1072,7 +1091,7 @@ export const sessionTools = (): HostTool[] => [
         prompt: required(input.prompt, 'prompt', tool),
         from: delegated(at),
       });
-      return `Chat created (${openLink(session, provider, idOf(made.chat))}).`;
+      return `Chat created (${openLink(session, provider, idOf(made.chat))}).${allowedMore(made)}`;
     },
   },
   {
@@ -1231,6 +1250,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'send_message';
       allowed(at, 'session:write');
@@ -1286,6 +1306,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:read',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'get_session_context';
       allowed(at, 'session:read');
@@ -1355,6 +1376,7 @@ export const sessionTools = (): HostTool[] => [
     },
     sessionless: true,
     grant: 'session:write',
+    deferLoading: true,
     run: async (input, at) => {
       const tool = 'delete_session';
       allowed(at, 'session:write');

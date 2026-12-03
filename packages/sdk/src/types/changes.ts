@@ -278,6 +278,21 @@ export interface ChangesetOperationContext {
    * about the diff alone.
    */
   conversation?: string;
+  /**
+   * The branch checked out in the directory, as the directory's Git facts say
+   * it, for the Commit-on-Branch check: a local base is the checked-out branch.
+   */
+  branchName?: string;
+  /**
+   * The checked-out branch's upstream, short, for the Commit-on-Branch check:
+   * a remote base is the branch's upstream.
+   */
+  upstreamBranchName?: string;
+  /**
+   * Commits ahead of the base, for the Commit-on-Branch check: nothing
+   * outgoing is what qualifies a remote base.
+   */
+  outgoingChanges?: number;
 }
 
 /** One invocation, as the host hands it to the source. */
@@ -333,6 +348,13 @@ export interface ChangesetOperationResult {
    * watch should start on, which the host takes from `pullRequest` beside this.
    */
   agentMerge?: true;
+  /**
+   * The base branch the operation chose, as a full ref, so the host records it
+   * with the session (or the chat that owns the changeset) and re-reads the
+   * rows and the Git state against it. `set-base-branch` is the case: the
+   * source validates the ref, and the host is the one that holds the store.
+   */
+  baseBranchRef?: string;
   /**
    * The agent's changes to files that the operation undid, so the session's
    * agent is told before it edits them again, as VS Code's host reports the

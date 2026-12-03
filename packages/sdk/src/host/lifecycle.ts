@@ -1884,6 +1884,18 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         log.warn(`could not fetch ${base} before cutting ${path}: ${error instanceof Error ? error.message : String(error)}`);
       });
     }
+    /*
+     * The full ref the base names, recorded beside the short name so a later
+     * read can compare against it exactly. A session that named no base gets
+     * the default branch's remote branch, else the default branch. The short
+     * name above stays as the client sent it: `fetchBranch` read it, and
+     * `config.branch` is what a restart resolves the picker from.
+     */
+    const baseRef = port.baseRefOf === undefined
+      ? undefined
+      : typeof config.branch === 'string'
+        ? await port.baseRefOf(repository, config.branch)
+        : await port.baseRefOf(repository, await port.defaultBranch?.(repository) ?? 'HEAD');
     const made = await port.create({
       repository,
       base,
@@ -1905,8 +1917,21 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       repository, path, base,
       ...(branch !== undefined ? { branch } : {}),
       ...(commit !== undefined ? { commit } : {}),
+      ...(baseRef !== undefined ? { baseRef } : {}),
       ...(made?.gitLfsPointerFiles === true ? { gitLfsPointerFiles: true } : {}),
     };
+  };
+
+  /**
+   * The base ref a folder session records, which is what its Branch Changes
+   * compares against: the default branch's remote branch, else the default
+   * branch. The same fallback a worktree session gets when it names no base.
+   */
+  const recordFolderBase = async (uri: string, port: Worktrees, where: string): Promise<void> => {
+    const repository = await port.repository(where);
+    if (repository === undefined || port.baseRefOf === undefined) return;
+    const baseRef = await port.baseRefOf(repository, await port.defaultBranch?.(repository) ?? 'HEAD');
+    if (baseRef !== undefined) kept.setBaseRef?.(idOf(uri), undefined, baseRef);
   };
 
   /**
@@ -1924,7 +1949,15 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     before?: BeforeWorktree,
   ): Promise<string | undefined> => {
     const port = options.worktrees;
-    if (!port || config.isolation !== 'worktree' || where === undefined) return where;
+    if (!port || config.isolation !== 'worktree' || where === undefined) {
+      // A folder session records its base once, so a base a person set later
+      // is kept across a restart.
+      if (port !== undefined && where !== undefined && config.isolation !== 'worktree'
+        && kept.baseRef?.(idOf(uri)) === undefined) {
+        await recordFolderBase(uri, port, where).catch(() => undefined);
+      }
+      return where;
+    }
     const made = await cutTree(port, idOf(uri), config, where, before);
     if (made.gitLfsPointerFiles === true) {
       // Said in the chat that started it, and told to the agent on its next
@@ -1983,6 +2016,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
   // What archive does with a dirty tree, from the host's own option: set here
   // because `requestSessionWorktreeRemoval` is where it is read.
   ctx.archiveDirtyWorktree = options.archiveDirtyWorktree ?? 'keep';
+  // And which base Branch Changes diffs against when nobody set one, read as
+  // each changeset is composed.
+  ctx.branchChangesBase = options.branchChangesBase ?? 'ref';
 
   /** One step on a session's chain, run once the step before it has settled. */
   const runExclusive = <T,>(uri: string, step: () => Promise<T>): Promise<T> => {
@@ -3188,6 +3224,16 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     }
     // Its row goes out whole once it is added, and moves from then on.
     markSessionProvisional(uri);
+    /*
+     * A folder session records its base once, as a worktree session's tree
+     * records its own: the default branch's remote ref, else the default
+     * branch. Written before the backend starts, and only where none is set,
+     * so a base a person picked later is kept across a restart.
+     */
+    if (where !== undefined && config.isolation !== 'worktree' && options.worktrees !== undefined
+      && kept.baseRef?.(idOf(uri)) === undefined) {
+      await recordFolderBase(uri, options.worktrees, where).catch(() => undefined);
+    }
     try {
       /*
        * The backend is handed everything but this host's own keys, and the

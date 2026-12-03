@@ -96,6 +96,17 @@ export interface StoredWorktree {
   branch?: string;
   commit?: string;
   /**
+   * The base Branch Changes compares against, as a full ref such as
+   * `refs/heads/main` or `refs/remotes/origin/main`.
+   *
+   * The short name is `base` above, kept as the client sent it because
+   * `cutTree` and `fetchBranch` read it; this is the second record, resolved
+   * from that name, and it is what a diff is made against exactly. Absent on a
+   * record written before it was kept, which compares against the base's short
+   * name as it did before.
+   */
+  baseRef?: string;
+  /**
    * The tree was checked out with the LFS filters off, so its Git LFS files
    * are pointer files rather than their contents. True only where the cut had
    * to fall back because git-lfs was missing.
@@ -485,6 +496,20 @@ export interface SessionStore {
   worktree?(id: string): StoredWorktree | undefined;
   /** Record it, or forget it with `undefined`. */
   setWorktree?(id: string, value: StoredWorktree | undefined): void;
+  /**
+   * The base ref a person set for the session, or for one of its chats, as a
+   * full ref. Nothing for a session whose base was never set.
+   *
+   * Keyed by session and by chat: a chat the changeset belongs to has its own
+   * base, which wins over the session's for that chat's Branch Changes. Kept
+   * beside the worktree record, because it outlives the process that cut the
+   * tree, and a restart reads it back with the session.
+   *
+   * Optional: a store without it forgets every set base when the host stops.
+   */
+  baseRef?(id: string, chat?: string): string | undefined;
+  /** Record it for the session, or for `chat` where one is named, or forget it with `undefined`. */
+  setBaseRef?(id: string, chat: string | undefined, ref: string | undefined): void;
   /**
    * The other worktrees the session keeps: each tree it worked in before a
    * move took it to another folder, kept on disk as the session's, and

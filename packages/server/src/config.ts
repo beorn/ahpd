@@ -363,6 +363,14 @@ export interface Config {
    */
   archiveDirtyWorktree?: 'keep' | 'commit';
   /**
+   * Which base Branch Changes diffs against when nobody set one.
+   *
+   * `ref`, the default, diffs against the recorded full ref, as VS Code does.
+   * `cut` diffs against the commit the tree was cut from, which is what ahpd
+   * did before a base could be picked.
+   */
+  branchChangesBase?: 'ref' | 'cut';
+  /**
    * What a session on a joined node does when that node's `ahpd join` restarts.
    *
    * `end`, the default, ends the session with a sentence naming the node, and

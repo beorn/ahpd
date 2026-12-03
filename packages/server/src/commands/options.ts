@@ -115,6 +115,8 @@ export interface Options {
   agentOrchestrationLimitsScope: 'sessionTree' | 'session';
   /** What archiving a session does with a working tree that has changes nobody committed. */
   archiveDirtyWorktree: 'keep' | 'commit';
+  /** Which base Branch Changes diffs against when nobody set one. */
+  branchChangesBase: 'ref' | 'cut';
   /** What a session on a joined node does when that node's `ahpd join` restarts. */
   nodeRestart: 'end' | 'reconnect';
   /** The times a node asks the hub to confirm the sender of relayed work, and drains it again. */
@@ -786,6 +788,11 @@ export const serverFields = {
     type: 'string',
     enum: ['keep', 'commit'],
     description: 'What archiving a session does with a working tree that has uncommitted changes: keep leaves the tree, commit commits the changes on its branch and removes the tree.',
+  },
+  branchChangesBase: {
+    type: 'string',
+    enum: ['ref', 'cut'],
+    description: 'Which base Branch Changes diffs against when nobody set one: ref, the default, diffs against the recorded full ref, as VS Code does; cut diffs against the commit the tree was cut from.',
   },
   nodeRestart: {
     type: 'string',
@@ -1657,6 +1664,7 @@ const noCwd = input['noCwd'] === true;
     backendBackgroundWork: given('backendBackgroundWork') ?? 'drop',
     agentOrchestrationLimitsScope: given('agentOrchestrationLimitsScope') ?? 'sessionTree',
     archiveDirtyWorktree: given('archiveDirtyWorktree') ?? 'keep',
+    branchChangesBase: given('branchChangesBase') ?? 'ref',
     nodeRestart: given('nodeRestart') ?? 'end',
     pullRequestLookup: given('pullRequestLookup') ?? 'url',
     silentClients: given('silentClients') ?? 'close',

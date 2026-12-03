@@ -1175,7 +1175,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
         try {
           const tree = ctx.worktreeOf(uri);
           read = branch
-            ? await source?.branchSummary?.(dir, tree?.commit ?? tree?.base)
+            ? await source?.branchSummary?.(dir, ctx.changesBaseOf(uri) ?? tree?.commit ?? tree?.base)
             : await source?.sessionSummary?.(dir, idOf(uri), whileRunning);
         }
         catch { /* a count that could not be read is the count that was there */ }

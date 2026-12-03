@@ -1,6 +1,6 @@
 ---
 title: A call reserves room before it acts
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
@@ -36,3 +36,8 @@ A call that finds the budget full only of calls in progress waits for one to end
 - `node tools/test-run.mjs packages/sdk/test/sessiontools.test.ts` passes.
 
 ## Resume
+
+- **Done so far:** `room` in `packages/sdk/src/host/tooling.ts` is async and takes the calling chat. It counts the calls in progress with the committed times, takes a place before the call acts, and waits for a running call to end where only places fill the budget. A call with no running turn cannot wait and is refused at once, with the place in progress counted as used. `send`, `openChat` and `create` commit on success and give the place back in a `finally`. Three cases in `packages/sdk/test/sessiontools.test.ts`: two calls racing at the last place, a failed call's place given back, and a refusal counting the call in progress.
+- **Next action:** [task-02-a-full-budget-asks-in-the-chat.md](task-02-a-full-budget-asks-in-the-chat.md).
+- **Open questions:** none.
+- **Watch out for:** the call with no running turn refuses rather than waits, the reading of the brief's "no running turn" rule that keeps the refusal reachable. `openChat` and `create` take their place after their own input checks, just before the act.

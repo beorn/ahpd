@@ -1,6 +1,6 @@
 ---
 title: Branch Changes diffs its base
-status: todo
+status: done
 depends: [task-01-the-base-is-recorded-as-a-full-ref.md]
 layer: "sdk sessions, sdk host, server"
 refs:
@@ -54,3 +54,13 @@ The Git state carries `baseBranchRef` and `baseBranchFullName`.
 - Run the sdk and server suites through the test queue. They pass.
 
 ## Resume
+
+Done on 2026-12-02.
+
+- `mergeBaseOf` takes the base exactly as given, with no `origin/` swap. It falls back to `HEAD` for a base the repository never had.
+- `changesBaseOf(uri)` in `changesets.ts` picks the set base, else the recorded `baseRef` under `ref`, else the cut commit under `cut`. Both `catalogueOf` and `changesetAt` hand it to the changes port. The Branch rows, their review baseline and Create PR's diff share it, and it is on the returned interface.
+- `baseNamesOf(ref)` in `facts.ts` writes `baseBranchRef`, `baseBranchFullName` and `baseBranchName`. `metaOf` overlays all three on a worktree session's git facts when a base is recorded.
+- `gitBranches().refresh(dir, baseRef?)` counts ahead against the base ref when one is given. It also reports outgoing changes without an upstream. `readFacts` passes the directory's recorded base ref through.
+- `branchChangesBase` flows from the host option through the context and the live read in `actions.ts`. It goes through the server config, the command option and default, `run.ts`, and `DAEMON_KEYS` + `LIVE`.
+- Tests pass: `changes-branch.test.ts` (local base, remote base, unresolved base, cut), `git.test.ts`, `worktrees.test.ts`, `sessions.test.ts`. `server-root-config.test.ts` is updated for the twenty-sixth key and its live no-restart read.
+- Typecheck and `pnpm boundary` pass. The `branchChangesBase` key is in `docs/sdk/HOST.md`, and `docs/updates/v0_17.md` has one line.

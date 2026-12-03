@@ -1,6 +1,6 @@
 ---
 title: The base is listed and set
-status: todo
+status: done
 depends: [task-02-branch-changes-diffs-its-base.md]
 layer: "sdk sessions, sdk host"
 refs:
@@ -44,3 +44,14 @@ They run during a turn, and are not offered on a scope of several folders.
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done on 2026-12-02.
+
+- `baseCandidates(repository)` in `repo/worktrees.ts` answers `{ refs, defaultRef? }`: `for-each-ref --sort=-committerdate` over `refs/heads` and `refs/remotes`, each remote's `HEAD` left out. The default is the default branch as a full ref. The `defaultBranch` and `baseRefOf` logic is now module-level `defaultBranchOf` and `refOfBase`, shared by the port methods and `baseCandidates`.
+- `list-base-branches` answers the candidates as the `data:application/json,` follow-up. `set-base-branch` reads `_meta['vscode.baseBranchRef']`, refuses a ref the picker could not have listed with `INVALID_PARAMS`, and returns `{ baseBranchRef }`.
+- `ChangesetOperationResult.baseBranchRef` carries the choice to the host. `changesets.baseSet(channel, ref)` writes `kept.setBaseRef` with the session or the chat that owns the changeset. `resourcemethods.ts` records it before the invoke's own re-read of the Git state and the rows.
+- Both run during a turn: `operationsOf` leaves them `idle` while a session is busy. The invoke gate lets the two ids through where every other operation is refused.
+- The store's memory `rowOf` now writes `baseRef` and `chatBaseRefs`, which the file store's `rowOf` and `load` already handled. The restart test caught that the round trip was half done.
+- Tests pass: `changes-base-branch.test.ts` (list, set, a refused ref, the rows moving to the chosen base, restart). `operations`, `sessions`, `changes-branch`, `git`, `worktrees`, `changes-review`, `changes-refresh` and `chat-changesets` still pass.
+- Typecheck and `pnpm boundary` pass. `docs/sdk/SESSIONS.md` names the two operations.
+- Review fix, 2026-12-02: the labels, descriptions and refusals are VS Code's at `9f04a0193e28` (`agentHostBaseBranchOperationProvider.ts`): "List Base Branches", "Change Base Branch", "Select a base branch." and "Branch Changes cannot compare against '<ref>'."

@@ -1,7 +1,7 @@
 ---
 title: Branch Changes picks its base
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -89,11 +89,11 @@ set-base-branch -> recorded base ref -> Git state baseBranchRef -> window label 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-base-is-recorded-as-a-full-ref](task-01-the-base-is-recorded-as-a-full-ref.md) | todo | - |
-| [02 - branch-changes-diffs-its-base](task-02-branch-changes-diffs-its-base.md) | todo | 01 |
-| [03 - the-base-is-listed-and-set](task-03-the-base-is-listed-and-set.md) | todo | 02 |
-| [04 - branch-changes-offers-commit-on-base](task-04-branch-changes-offers-commit-on-base.md) | todo | 02 |
-| [05 - a-folder-session-gets-branch-changes](task-05-a-folder-session-gets-branch-changes.md) | todo | 02 |
+| [01 - the-base-is-recorded-as-a-full-ref](task-01-the-base-is-recorded-as-a-full-ref.md) | done | - |
+| [02 - branch-changes-diffs-its-base](task-02-branch-changes-diffs-its-base.md) | done | 01 |
+| [03 - the-base-is-listed-and-set](task-03-the-base-is-listed-and-set.md) | done | 02 |
+| [04 - branch-changes-offers-commit-on-base](task-04-branch-changes-offers-commit-on-base.md) | done | 02 |
+| [05 - a-folder-session-gets-branch-changes](task-05-a-folder-session-gets-branch-changes.md) | done | 02 |
 
 ## Risks and tradeoffs
 
@@ -102,8 +102,8 @@ set-base-branch -> recorded base ref -> Git state baseBranchRef -> window label 
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-base-is-recorded-as-a-full-ref.md](task-01-the-base-is-recorded-as-a-full-ref.md), after the remote-base plan is built.
+- **Done so far:** all five tasks are done.
+- **Next action:** none. The plan is built and waits for review.
 - **Open questions:** none.
 - **Watch out for:** `config.branch` stays the short name a client sends, because `cutTree` and `fetchBranch` read it; the full ref is a second record.
 

@@ -460,6 +460,13 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    */
   archiveDirtyWorktree: 'keep' | 'commit';
   /**
+   * The base Branch Changes diffs against when nobody set one: the recorded
+   * full `ref`, or the `cut` commit the tree was cut from, as ahpd did before
+   * a base could be picked. A daemon key that takes hold while the daemon
+   * runs, read as each changeset is composed.
+   */
+  branchChangesBase: 'ref' | 'cut';
+  /**
    * How the merged sessions pass learns the state of a pull request: `url`
    * asks for each related pull request by its page, `branch` asks for the
    * session's branch. A daemon key that takes hold while the daemon runs.

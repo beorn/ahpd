@@ -1,6 +1,6 @@
 ---
 title: A folder session gets Branch Changes
-status: todo
+status: done
 depends: [task-02-branch-changes-diffs-its-base.md]
 layer: "sdk host, sdk sessions"
 refs:
@@ -36,3 +36,13 @@ It compares with the base the session recorded, else with the default branch's r
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done on 2026-12-02.
+
+- `recordFolderBase` in `lifecycle.ts` records a folder session's base ref from the default branch. `defaultBranch` then `baseRefOf`, the same fallback `cutTree` uses when a worktree names no base.
+- It is written in `createProviderSession` (a new session) and `isolated` (an imported or moved one). Both guard on `kept.baseRef` being unset, so a base a person picked later survives a restart.
+- `baseOf` in `changesets.ts` falls back to the recorded ref as a short name for a session with no worktree record. That keeps `context.base` for the Commit-on-Branch check and Create PR.
+- `changesBaseOf` already reads `kept.baseRef` first, so the folder session's recorded ref is what its Branch Changes diffs against.
+- The `scopes` comment in `changes.ts` no longer says a folder session has no branch; it names the base ref recorded at its start.
+- Tests pass: `changes-branch.test.ts` gains a folder session on `feature` listing its files since `origin/main`, and one on `main` listing its uncommitted files and offering Commit. The worktree, sessions, base-branch, operations, review and refresh suites still pass.
+- Typecheck and `pnpm boundary` pass. `docs/sdk/SESSIONS.md` says a folder session now offers Branch Changes while its row counts stay Session Changes.

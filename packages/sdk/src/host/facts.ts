@@ -49,6 +49,20 @@ export const PULL_REQUEST_BODY_LIMIT = 1000;
  */
 export const PULL_REQUEST_POLL_MS = 60_000;
 
+/**
+ * The three names the Git state reports for a recorded base ref: the full ref
+ * itself, the same base with its remote and no `refs/` prefix, and the branch
+ * name with no remote. A local base answers its own name for the last two.
+ */
+const baseNamesOf = (ref: string): { baseBranchRef: string; baseBranchFullName: string; baseBranchName: string } => {
+  const fullName = ref.startsWith('refs/remotes/')
+    ? ref.slice('refs/remotes/'.length)
+    : ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+  const cut = fullName.indexOf('/');
+  const name = ref.startsWith('refs/remotes/') && cut !== -1 ? fullName.slice(cut + 1) : fullName;
+  return { baseBranchRef: ref, baseBranchFullName: fullName, baseBranchName: name };
+};
+
 /** What a session's directory says about it, and what the host asks to move it. */
 export interface Facts {
   describes(uri: string): Bag;
@@ -136,9 +150,15 @@ export function createFacts(ctx: HostContext): Facts {
     const git = typeof (meta as { git?: unknown } | undefined)?.git === 'object'
       ? (meta as { git: Record<string, unknown> }).git
       : undefined;
-    const told = base !== undefined && base !== 'HEAD' && git !== undefined
-      ? { ...meta, git: { ...git, baseBranchName: base } }
-      : meta;
+    // The recorded full ref, or the base a person set, names all three Git
+    // state keys; an older record with only a short name keeps `baseBranchName`
+    // alone, as it did before a base was recorded.
+    const recorded = kept.baseRef?.(idOf(uri)) ?? worktreeOf(uri)?.baseRef;
+    const told = git !== undefined && recorded !== undefined
+      ? { ...meta, git: { ...git, ...baseNamesOf(recorded) } }
+      : base !== undefined && base !== 'HEAD' && git !== undefined
+        ? { ...meta, git: { ...git, baseBranchName: base } }
+        : meta;
     const github = githubFacts.get(dir);
     const artifacts = kept.artifacts(idOf(uri));
     const baseline = kept.pullRequests(idOf(uri));
@@ -544,6 +564,14 @@ export function createFacts(ctx: HostContext): Facts {
 
   /** Every session in a directory, since a fact is the directory's. */
   const inThere = (dir: string): string[] => [...sessions.keys()].filter((uri) => dirOf(uri) === dir);
+  /** The base ref of the sessions in a directory, for a facts read to count commits ahead against. */
+  const baseRefFor = (dir: string): string | undefined => {
+    for (const uri of inThere(dir)) {
+      const ref = kept.baseRef?.(idOf(uri)) ?? worktreeOf(uri)?.baseRef;
+      if (ref !== undefined) return ref;
+    }
+    return undefined;
+  };
   /** `_meta` changed: every session in the directory says so, and its row, as VS Code's producers dispatch `session/metaChanged`. */
   const metaChanged = (dir: string): void => {
     for (const uri of inThere(dir)) {
@@ -881,7 +909,7 @@ export function createFacts(ctx: HostContext): Facts {
    */
   const readFacts = async (dir: string): Promise<boolean> => {
     const facts = (async () => {
-      if (await options.directories?.refresh?.(dir) === true) metaChanged(dir);
+      if (await options.directories?.refresh?.(dir, baseRefFor(dir)) === true) metaChanged(dir);
       if (await refreshPullRequests(dir)) metaChanged(dir);
     })().catch(() => {});
 

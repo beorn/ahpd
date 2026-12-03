@@ -1,6 +1,6 @@
 ---
 title: Branch Changes offers Commit on its base
-status: todo
+status: done
 depends: [task-02-branch-changes-diffs-its-base.md]
 layer: "sdk sessions"
 refs:
@@ -34,3 +34,11 @@ In that case the Branch rows are the uncommitted changes, so Commit commits what
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done on 2026-12-02.
+
+- `ChangesetOperationContext` gained `branchName`, `upstreamBranchName` and `outgoingChanges`. `operationContext` fills them from the directory's Git facts. The Commit-on-Branch check is a pure answer over the host's cached facts.
+- `onBaseWithoutOutgoing(base, context)` in `changes.ts` names the reference host's check. A local base qualifies when it is the checked-out branch. A remote base qualifies when it is the branch's upstream with nothing outgoing.
+- `operations` offers Commit on the Branch scope when the tree is dirty and the check holds. It carries the same confirmation as on Uncommitted, so the commit takes the rows the Branch scope shows.
+- Tests pass: `changes-branch.test.ts` gains the local-base, remote-base and one-outgoing cases. `operations`, `changes-base-branch`, `changes-review` and `changes-refresh` still pass.
+- Typecheck and `pnpm boundary` pass. No docs step is in this task's file list.

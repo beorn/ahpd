@@ -1,6 +1,6 @@
 ---
 title: The base is recorded as a full ref
-status: todo
+status: done
 depends: []
 layer: "sdk repo, sdk host"
 refs:
@@ -42,3 +42,13 @@ One parser in the git port turns a recorded base and the remotes into a local or
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Done on 2026-12-02.
+
+- `Worktrees.baseRefOf?` answers a full ref. A local branch wins as git reads a short name. A remote branch is named when its name starts with a listed remote. A full ref is taken as it is where it resolves. `HEAD` and an unknown name answer nothing.
+- `gitWorktrees().baseRefOf` reuses the `fetchBranch` split's precedence, with a shared `refExists` helper. `fetchBranch` calls `refExists` too rather than its own `exists`.
+- `StoredWorktree.baseRef` holds the full ref beside the short `base`. The file reader `worktreeOf` round-trips it.
+- The store keeps a set base beside the worktree record, keyed by session and by chat. `SessionStore.baseRef?(id, chat?)` reads and `setBaseRef?(id, chat, ref)` writes. Both stores keep it, and it survives a restart.
+- `cutTree` records `baseRefOf(config.branch)`, or the default branch's ref for a session that named none, after the fetch. `config.branch` stays the short name.
+- `packages/sdk/test/worktrees.test.ts` passes the parser cases and the recorded-ref-after-restart case. The existing `store.worktree` `toEqual` assertion was updated for the new field.
+- Typecheck and `pnpm boundary` pass. The sdk suite is the reviewer's.

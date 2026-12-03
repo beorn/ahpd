@@ -247,7 +247,7 @@ const runningCommand = (ctx: HostContext, chat: string): string | undefined => {
  * prompt would wait for nobody; the same setting VS Code's host reads before
  * it asks one.
  */
-const unattended = (ctx: HostContext, chat: string): boolean => {
+export const unattended = (ctx: HostContext, chat: string): boolean => {
   if (ctx.rootConfig.autoReplyEnabled === true || ctx.rootConfig.globalAutoApproveEnabled === true) return true;
   const session = ctx.byChat.get(chat)?.uri;
   return session !== undefined && ctx.rootConfig.autoApprovePolicyRestricted !== true

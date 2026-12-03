@@ -499,6 +499,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
           for (const key of Object.keys(rootConfig)) delete rootConfig[key];
         }
         into(rootConfig, ours);
+        // Turning the limits off ends every question they asked: a call
+        // waiting on one goes ahead, as it would where they were never on.
+        if (ours['agentOrchestrationLimits'] === 'off') ctx.orchestrationLimitsOff();
         // The shell authentication setting moved: a socket that was open is
         // closed, and one that was closed opens, before anything new starts.
         if (Object.hasOwn(config, 'shellAuthentication') || action.replace === true) void ctx.shellAuth.update();
@@ -658,6 +661,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         // And what archive does with a dirty tree, read the same way: when a tree is given back.
         const dirtyTree = theirs['archiveDirtyWorktree'];
         if (dirtyTree === 'keep' || dirtyTree === 'commit') ctx.archiveDirtyWorktree = dirtyTree;
+        // And which base Branch Changes diffs against when nobody set one, read as each changeset is composed.
+        const baseMode = theirs['branchChangesBase'];
+        if (baseMode === 'ref' || baseMode === 'cut') ctx.branchChangesBase = baseMode;
         // And how the merged sessions pass looks a pull request up, read at its next pass.
         const lookup = theirs['pullRequestLookup'];
         if (lookup === 'url' || lookup === 'branch') ctx.pullRequestLookup = lookup;

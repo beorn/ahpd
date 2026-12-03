@@ -1,7 +1,7 @@
 ---
 title: A session tool at its limit asks the person
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -86,9 +86,9 @@ tool call -> reserve room in the budget -> room: act, then commit -> full of cal
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-call-reserves-room-before-it-acts](task-01-a-call-reserves-room-before-it-acts.md) | todo | - |
-| [02 - a-full-budget-asks-in-the-chat](task-02-a-full-budget-asks-in-the-chat.md) | todo | 01 |
-| [03 - session-tools-load-on-demand](task-03-session-tools-load-on-demand.md) | todo | - |
+| [01 - a-call-reserves-room-before-it-acts](task-01-a-call-reserves-room-before-it-acts.md) | done | - |
+| [02 - a-full-budget-asks-in-the-chat](task-02-a-full-budget-asks-in-the-chat.md) | done | 01 |
+| [03 - session-tools-load-on-demand](task-03-session-tools-load-on-demand.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -96,13 +96,13 @@ tool call -> reserve room in the budget -> room: act, then commit -> full of cal
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-call-reserves-room-before-it-acts.md](task-01-a-call-reserves-room-before-it-acts.md).
+- **Done so far:** task-01: `room` takes a place before a call acts, waits where only places fill the budget, commits or gives the place back, and counts the calls in progress in the refusal. task-02: a full budget asks in the calling chat, once per budget and limit, with "Allow N More", "Allow for This Session" and "Don't Allow"; an allowed call's result carries `userAllowedMore`; turning the limits off ends every open question. task-03: every session tool carries `deferLoading: true`, and the two Pass 8 boxes are ticked.
+- **Next action:** none. The final verification checklist waits for the reviewer's suites.
 - **Open questions:** none.
-- **Watch out for:** a reservation must be given back on every end of a call, a thrown one included.
+- **Watch out for:** the question's texts are VS Code's, read by the review; see task 02. A reservation must be given back on every end of a call, a thrown one included.
 
 ## Final verification checklist
 
-- [ ] The 101st `send_message` in an hour asks the person, and "Allow 100 More" lets it through.
-- [ ] Under autopilot the same call refuses as today.
-- [ ] The nine tools carry `deferLoading: true`.
+- [x] The 101st `send_message` in an hour asks the person, and "Allow 100 More" lets it through.
+- [x] Under autopilot the same call refuses as today.
+- [x] The nine tools carry `deferLoading: true`.

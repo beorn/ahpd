@@ -1,6 +1,6 @@
 ---
 title: Session tools load on demand
-status: todo
+status: done
 depends: []
 layer: "sdk tools"
 refs:
@@ -31,3 +31,8 @@ Every session tool carries `deferLoading: true`.
 - `node tools/test-run.mjs packages/sdk/test/sessiontools.test.ts` passes.
 
 ## Resume
+
+- **Done so far:** `deferLoading: true` on the nine tools the plan names: `list_sessions`, `list_agents`, `list_models`, `get_current_session`, `create_session`, `create_chat`, `send_message`, `get_session_context` and `delete_session`. The five that already had it keep theirs, so every tool `sessionTools()` returns is deferred. The two Pass 8 boxes at `UPSTREAM.md:40-41` are ticked with this plan. One case in `packages/sdk/test/sessiontools.test.ts` lists every session tool by name and finds `deferLoading: true` on each.
+- **Next action:** none.
+- **Open questions:** none.
+- **Watch out for:** the list case pins the array's order too, since it is VS Code's.

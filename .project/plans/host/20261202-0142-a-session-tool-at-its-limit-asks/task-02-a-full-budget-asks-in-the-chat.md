@@ -1,6 +1,6 @@
 ---
 title: A full budget asks in the chat
-status: todo
+status: done
 depends: [task-01-a-call-reserves-room-before-it-acts.md]
 layer: "sdk host"
 refs:
@@ -44,3 +44,8 @@ Calls at one limit of one budget share the question.
 - `node tools/test-run.mjs packages/sdk/test/orchestration-ask.test.ts` passes.
 
 ## Resume
+
+- **Done so far:** `room` in `packages/sdk/src/host/tooling.ts` asks the person when the committed times have spent a budget, through `ctx.asks` on the calling chat. One question is shared per budget and limit, and each call goes ahead only while its own turn runs. "Allow N More" adds the limit's own maximum to the budget once per shared answer, "Allow for This Session" lifts it until this host restarts, and "Don't Allow" refuses with "Do not retry unless the user asks you to." A person is not asked under `unattended` or with no running turn: the call is refused as before. An allowed call's result carries `userAllowedMore`, which `send_message` answers in its JSON and the create tools append to their text. `orchestrationLimitsOff` settles every open question, and `actions.ts` calls it when a root push turns `agentOrchestrationLimits` off. `unattended` is exported from `shellauth.ts`, the protocol's option carries `recommended`, and the three `ToolCall` results intersect `AllowedMore`. Seven cases in `packages/sdk/test/orchestration-ask.test.ts`; task-01's racing case in `sessiontools.test.ts` now has the second call ask and answers "Don't Allow".
+- **Next action:** [task-03-session-tools-load-on-demand.md](task-03-session-tools-load-on-demand.md).
+- **Open questions:** none.
+- **Watch out for:** the texts are VS Code's at `9f04a0193e28`, read by the review on 2026-12-02 from `orchestrationLimitGate.ts` L83-L90 and L176-L224: the title ("Message Limit Reached", "Session Limit Reached", "Chat Limit Reached"), the message with its three bullets and the `chat.agentHost.agentOrchestrationLimits` line, the `userAllowedMore` sentence, and the refusal after "Don't Allow". The host says "session tree" where its budget is the tree, as its other refusals do. A cancel of the question is a "Don't Allow", as VS Code reads any answer but an accept; a question whose asking turn ended asks again in another chat whose turn still runs, as VS Code's `unanswered` does.

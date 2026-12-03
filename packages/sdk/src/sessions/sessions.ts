@@ -38,6 +38,8 @@ interface Held {
   setWorkingDirectory(id: string, value: string | undefined): void;
   worktree(id: string): StoredWorktree | undefined;
   setWorktree(id: string, value: StoredWorktree | undefined): void;
+  baseRef(id: string, chat?: string): string | undefined;
+  setBaseRef(id: string, chat: string | undefined, value: string | undefined): void;
   additionalWorktrees(id: string): StoredWorktree[];
   setAdditionalWorktrees(id: string, value: StoredWorktree[]): void;
   autoArchivedAt(id: string): string | undefined;
@@ -168,6 +170,19 @@ export function memorySessions(): SessionStore & Held {
     setMultiRoot: (id, value) => { patch(id, { multiRoot: value }); },
     worktree: (id) => rows.get(id)?.worktree,
     setWorktree: (id, value) => { patch(id, { worktree: value }); },
+    baseRef: (id, chat) => (chat === undefined ? rows.get(id)?.baseRef : rows.get(id)?.chatBaseRefs?.get(chat)),
+    setBaseRef: (id, chat, value) => {
+      // By chat where one is named, else by session: the two are different
+      // answers, a chat's own base winning over the session's for that chat.
+      if (chat !== undefined) {
+        const held = new Map(rows.get(id)?.chatBaseRefs);
+        if (value === undefined) held.delete(chat);
+        else held.set(chat, value);
+        patch(id, { chatBaseRefs: held.size === 0 ? undefined : held });
+        return;
+      }
+      patch(id, { baseRef: value === '' ? undefined : value });
+    },
     additionalWorktrees: (id) => rows.get(id)?.additionalWorktrees ?? [],
     setAdditionalWorktrees: (id, value) => { patch(id, { additionalWorktrees: value.length === 0 ? undefined : value }); },
     autoArchivedAt: (id) => rows.get(id)?.autoArchivedAt,
@@ -334,6 +349,8 @@ export function memorySessions(): SessionStore & Held {
         ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
         ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
         ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
+        ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
+        ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: held.chatBaseRefs }),
         ...(held.additionalWorktrees === undefined ? {} : { additionalWorktrees: held.additionalWorktrees }),
         ...(held.autoArchivedAt === undefined ? {} : { autoArchivedAt: held.autoArchivedAt }),
         ...(held.changes === undefined ? {} : { changes: held.changes }),
@@ -426,12 +443,14 @@ const worktreeOf = (value: unknown): StoredWorktree | undefined => {
   if (!text(held.repository) || !text(held.path) || !text(held.base)) return undefined;
   if (held.branch !== undefined && !text(held.branch)) return undefined;
   const commit = typeof held.commit === 'string' && /^[0-9a-f]{40}$/i.test(held.commit) ? held.commit : undefined;
+  const baseRef = typeof held.baseRef === 'string' && held.baseRef !== '' ? held.baseRef : undefined;
   return {
     repository: held.repository,
     path: held.path,
     base: held.base,
     ...(held.branch === undefined ? {} : { branch: held.branch }),
     ...(commit === undefined ? {} : { commit }),
+    ...(baseRef === undefined ? {} : { baseRef }),
   };
 };
 
@@ -570,6 +589,10 @@ interface Row {
   multiRoot?: MultiRoot | undefined;
   workingDirectory?: string | undefined;
   worktree?: StoredWorktree | undefined;
+  /** The base ref a person set for the session, as a full ref. */
+  baseRef?: string | undefined;
+  /** The base refs a person set for the session's chats, by the chat's URI. */
+  chatBaseRefs?: Map<string, string> | undefined;
   additionalWorktrees?: StoredWorktree[] | undefined;
   autoArchivedAt?: string | undefined;
   changes?: ChangesSummary | undefined;
@@ -605,7 +628,8 @@ const empty = (row: Row): boolean =>
   && row.chatFlags === undefined && row.chatChanges === undefined && row.chatDrafts === undefined && row.annotations === undefined
   && row.parent === undefined && row.nested === undefined && row.chats === undefined
   && row.remoteOrigin === undefined && row.createdBy === undefined && row.automationOrigin === undefined && row.multiRoot === undefined
-  && row.worktree === undefined && row.additionalWorktrees === undefined && row.autoArchivedAt === undefined && row.changes === undefined;
+  && row.worktree === undefined && row.baseRef === undefined && row.chatBaseRefs === undefined
+  && row.additionalWorktrees === undefined && row.autoArchivedAt === undefined && row.changes === undefined;
 
 /**
  * What is persisted for one session: a `Row` as the file holds it.
@@ -665,6 +689,10 @@ interface Saved {
   workingDirectory?: string;
   /** The worktree this host made for the session. */
   worktree?: StoredWorktree;
+  /** The base ref a person set for the session, as a full ref. */
+  baseRef?: string;
+  /** The base refs a person set for the session's chats, by the chat's URI. */
+  chatBaseRefs?: Record<string, string>;
   /** The trees the session worked in before a move, kept as its own. */
   additionalWorktrees?: StoredWorktree[];
   /** When the host archived the session because its pull requests were merged. */
@@ -907,6 +935,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
       ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
       ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
+      ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
+      ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: Object.fromEntries(held.chatBaseRefs) }),
       ...(held.additionalWorktrees === undefined ? {} : { additionalWorktrees: held.additionalWorktrees }),
       ...(held.autoArchivedAt === undefined ? {} : { autoArchivedAt: held.autoArchivedAt }),
       ...(held.changes === undefined ? {} : { changes: held.changes }),
@@ -1143,6 +1173,15 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') inner.setWorkingDirectory(row.id, row.workingDirectory);
       const worktree = worktreeOf(row.worktree);
       if (worktree !== undefined) inner.setWorktree(row.id, worktree);
+      // A base ref is a full ref string, and anything that is not one is
+      // ignored rather than guessed at, as every other field here is.
+      if (typeof row.baseRef === 'string' && row.baseRef !== '') inner.setBaseRef(row.id, undefined, row.baseRef);
+      // A record of string base refs, one per chat, read as the session's own is.
+      if (typeof row.chatBaseRefs === 'object' && row.chatBaseRefs !== null && !Array.isArray(row.chatBaseRefs)) {
+        for (const [chatUri, ref] of Object.entries(row.chatBaseRefs)) {
+          if (typeof ref === 'string' && ref !== '') inner.setBaseRef(row.id, chatUri, ref);
+        }
+      }
       // Each read as the session's own tree is, and one that is not a tree
       // is left out, since this record decides which trees a host takes away.
       if (Array.isArray(row.additionalWorktrees)) {
@@ -1268,6 +1307,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     setMultiRoot: (id, value) => { touched(id, () => { inner.setMultiRoot?.(id, value); }); },
     worktree: (id) => inner.worktree(id),
     setWorktree: (id, value) => { touched(id, () => { inner.setWorktree(id, value); }); },
+    baseRef: (id, chat) => inner.baseRef(id, chat),
+    setBaseRef: (id, chat, value) => { touched(id, () => { inner.setBaseRef(id, chat, value); }); },
     additionalWorktrees: (id) => inner.additionalWorktrees(id),
     setAdditionalWorktrees: (id, value) => { touched(id, () => { inner.setAdditionalWorktrees(id, value); }); },
     autoArchivedAt: (id) => inner.autoArchivedAt(id),

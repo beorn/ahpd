@@ -104,6 +104,7 @@ const questionOf = (one: AskedQuestion): Bag => {
       id: option.label,
       label: option.label,
       ...(option.description === undefined ? {} : { description: option.description }),
+      ...(option.recommended === undefined ? {} : { recommended: option.recommended }),
     })),
     // The protocol's default is the same as cofold's, so only a refusal of
     // free text is said.
