@@ -110,13 +110,16 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
        * read, the channel would hand one person's server log to another.
        */
       const logs = parseMcpServerLogsChannel(channel);
-      if (logs !== undefined) return [readOf(logs.session)];
       /*
        * What the channel is spelt as and what it resolves to, both: the
        * snapshot is taken of the resolved channel, so the root under another
        * spelling is asked for what the root needs.
        */
-      return [...new Set([readOf(channel), readOf(ctx.meantBy(channel))])];
+      return [...new Set([
+        readOf(channel),
+        readOf(ctx.meantBy(channel)),
+        ...(logs === undefined ? [] : [readOf(logs.session)]),
+      ])];
     }
     /*
      * Completions in a session are the session's commands, so they need

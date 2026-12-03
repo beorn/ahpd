@@ -120,23 +120,31 @@ it('accepts a subscription to a server\'s log as a stateless channel', async () 
     .toEqual({ result: {} });
 });
 
-it('refuses a subscriber who may not read the session the log names', async () => {
+it('requires both log-channel access and access to the session the log names', async () => {
   const made = host({
     users: directory({
-      ana: ['session:read', 'session:write'],
-      bo: ['session:read', 'session:write'],
+      ana: ['session:read', 'session:write', 'file:watch'],
+      bo: ['session:read', 'file:watch'],
+      cy: ['session:read', 'session:write'],
+      dee: ['file:watch'],
     }),
   });
   const ana = await withRole(made, 'ana');
   await call(ana.client, 'createSession', { channel: 'base:/mine', provider: 'base' });
   const channel = channelOf('base:/mine', 'one', 'trace');
 
-  // The owner may read her server's log with her session grant alone.
   expect(await call(ana.client, 'subscribe', { channel })).toEqual({ result: {} });
 
-  // Bo holds the session read group, so the grant alone would let him in; it
-  // is the session's owner that refuses, as it does for the session itself.
   const bo = await withRole(made, 'bo');
   expect(await call(bo.client, 'subscribe', { channel }))
     .toMatchObject({ code: -32009, message: expect.stringContaining('@gate/session-others') });
+
+  const cy = await withRole(made, 'cy');
+  expect(await call(cy.client, 'createSession', { channel: 'base:/cy', provider: 'base' })).toHaveProperty('result');
+  expect(await call(cy.client, 'subscribe', { channel: channelOf('base:/cy', 'one', 'trace') }))
+    .toMatchObject({ code: -32009, message: expect.stringContaining('file:watch') });
+
+  const dee = await withRole(made, 'dee');
+  expect(await call(dee.client, 'subscribe', { channel }))
+    .toMatchObject({ code: -32009, message: expect.stringContaining('session:state') });
 });
