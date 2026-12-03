@@ -12,10 +12,11 @@
  * reported - so the commands, and what they answer, belong to the Docker fixture.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'jsonc-parser';
+import { makeFolder, takeLock } from './lock.mjs';
 
 const state = process.env.DEVCONTAINER_FAKE_STATE;
 if (state === undefined) {
@@ -37,16 +38,7 @@ const locked = (write) => {
   const docker = process.env.DOCKER_FAKE_STATE;
   if (docker === undefined) return write();
   const lock = `${docker}.lock`;
-  const pause = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
-    try { mkdirSync(lock); break; }
-    catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      try { if (Date.now() - statSync(lock).mtimeMs > 10_000) rmdirSync(lock); }
-      catch {}
-      Atomics.wait(pause, 0, 0, 2);
-    }
-  }
+  takeLock(lock, 10_000);
   try { return write(); }
   finally {
     try { rmdirSync(lock); }
@@ -142,13 +134,8 @@ if (verb === 'up') {
    * overlapped, said by a file beside the state that nothing else writes.
    */
   const running = `${state}.up`;
-  let alone = true;
-  try { mkdirSync(running); }
-  catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    alone = false;
-    writeFileSync(`${state}.overlapped`, '');
-  }
+  const alone = makeFolder(running);
+  if (!alone) writeFileSync(`${state}.overlapped`, '');
   process.on('exit', () => {
     if (!alone) return;
     try { rmdirSync(running); }

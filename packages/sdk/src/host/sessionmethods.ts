@@ -13,7 +13,7 @@ import { agentRefusal, CLOSING, noProvider } from './common.js';
 import { defaultAgentFor } from './defaultagent.js';
 import { heldToGrants, refusalReason } from './gate.js';
 import {
-  newChatScratchFolder, readCreateChatWorkspaceMeta, removeChatScratchFolder, requireNonScratchChatFolder,
+  newChatScratchFolder, readCreateChatWorkspaceMeta, removeScratchFolder, requireNonScratchChatFolder,
   requireWorkspaceAuthority,
 } from './chatworkspace.js';
 import { mayUseAgent, ownershipOf } from '../agents/usable.js';
@@ -1998,7 +1998,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           });
         }
         catch (error) {
-          if (workspace.kind === 'scratch') await removeChatScratchFolder(directory);
+          if (workspace.kind === 'scratch') await removeScratchFolder(directory);
           await methods.disposeChat({ channel: chatUri });
           throw error;
         }

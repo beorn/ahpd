@@ -341,10 +341,16 @@ it('refuses the package when its @ahpd/sdk peer range is not satisfied', async (
   expect(problems[0]).toContain(sdkVersion());
 });
 
+/** How long `pausedRun` waits for a turn to pause before it fails the case. */
+const PAUSE_WAIT_MS = 10_000;
+/** How often `pausedRun` asks the store whether the turn has paused. */
+const PAUSE_POLL_MS = 10;
+
 /** Wait until the store says a session's newest run is waiting on a person. */
 const pausedRun = async (root: string, sessionId: string): Promise<void> => {
   const store = createFileStore({ root });
-  for (let i = 0; i < 400; i++) {
+  const limit = Date.now() + PAUSE_WAIT_MS;
+  for (;;) {
     // The session directory does not exist until the turn writes something,
     // and asking for its runs before then is an error rather than an empty
     // list, so the record is what says the store is ready to be read.
@@ -352,8 +358,12 @@ const pausedRun = async (root: string, sessionId: string): Promise<void> => {
     if (record !== undefined) {
       const runs = await store.runs.list({ sessionId });
       if (runs[0]?.status === 'awaiting') return;
+      if (Date.now() > limit)
+        throw new Error(`the run did not pause: the newest run is ${runs[0]?.status ?? 'none'}`);
     }
-    await new Promise((r) => { setTimeout(r, 0); });
+    else if (Date.now() > limit)
+      throw new Error('the run did not pause: the session has no record');
+    await new Promise((r) => { setTimeout(r, PAUSE_POLL_MS); });
   }
 };
 
@@ -387,8 +397,8 @@ it('resumes a paused run and shows the open turn once to a client that subscribe
   await initialize(clientA);
   const opened = await open(clientA, 'cofold', 'one');
   begin(clientA, opened.chatUri, 't1', 'hi');
-  // A record keeps its store under the plugin's folder, in a folder of its own.
-  await pausedRun(join(root, 'cofold'), 'one');
+  // The store the plugin was given, where its session wrote the run.
+  await pausedRun(root, 'one');
   /*
    * The first host is abandoned rather than closed: `close()` denies the open
    * request, and the point is a process that went away leaving the run

@@ -99,9 +99,13 @@ export const newChatScratchFolder = async (): Promise<string> => {
   return folder;
 };
 
-/** A scratch folder made for a chat, removed where its move did not complete. */
-export const removeChatScratchFolder = async (folder: string): Promise<void> => {
-  await rm(folder, { recursive: true, force: true });
+/**
+ * A scratch folder, a session's or a chat's, removed with Node's retries
+ * where another process holds a file in it for a moment.
+ * https://nodejs.org/api/fs.html#fspromisesrmpath-options
+ */
+export const removeScratchFolder = async (folder: string): Promise<void> => {
+  await rm(folder, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 };
 
 /**

@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, parse, resolve as resolvePath } from 'node:path';
 import { echo } from '../../../examples/echo/agent.js';
 import { uriOf } from '../src/resources/resources.js';
+import { removeScratchFolder } from '../src/host/chatworkspace.js';
 import type { Start } from '../src/types/agent.js';
 import type { ComputerPort, MachineSource } from '../src/types/computers.js';
 import type { GitDir, Worktrees } from '../src/types/worktrees.js';
@@ -134,6 +135,31 @@ describe('where the agent works', () => {
     expect(existsSync(folder)).toBe(true);
 
     await client.handle({ method: 'disposeSession', params: { channel: 'ahp-session:/a' } });
+    expect(existsSync(folder)).toBe(false);
+  });
+
+  /*
+   * Windows keeps a file another process holds, and its folder with it, until
+   * the handle closes; Node's `rm` tries again through that moment.
+   * https://nodejs.org/api/fs.html#fspromisesrmpath-options
+   */
+  it.runIf(process.platform === 'win32')('removes a scratch folder whose file is held open for a moment', async () => {
+    const folder = mkdtempSync(join(tmpdir(), 'ahpd-scratch-'));
+    const file = join(folder, 'held.txt');
+    writeFileSync(file, 'held');
+    const handle = openSync(file, 'r');
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      closeSync(handle);
+    };
+    setTimeout(close, 300);
+    onTestFinished(async () => {
+      close();
+      await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    });
+    await removeScratchFolder(folder);
     expect(existsSync(folder)).toBe(false);
   });
 

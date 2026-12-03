@@ -34,6 +34,11 @@ export default defineConfig({
      * pass of their own, after this one: `vitest.manifests.config.ts`.
      */
     exclude: [...configDefaults.exclude, ...MANIFEST_PASS],
+    /*
+     * A file that holds its worker for more than 30 s fails with its name,
+     * rather than a `Timeout calling "onTaskUpdate"` that names nothing.
+     */
+    setupFiles: ['./tools/test-held.ts'],
     // Shards by how long each file took, so no shard is given all the slow ones.
     sequence: { sequencer: TimedSequencer },
     /*

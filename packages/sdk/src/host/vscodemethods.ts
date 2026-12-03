@@ -15,7 +15,7 @@ import { ROOT, spaceOf } from './channels.js';
 import { need, reason } from './common.js';
 import { ARCHIVE_COMMIT_MESSAGE, symlinkFolders } from './lifecycle.js';
 import {
-  isChatScratchFolder, newChatScratchFolder, readChatWorkspaceValue, removeChatScratchFolder,
+  isChatScratchFolder, newChatScratchFolder, readChatWorkspaceValue, removeScratchFolder,
   requireChatForWorkspace, requireNonScratchChatFolder, requireWorkspaceAuthority,
 } from './chatworkspace.js';
 import { createSessionMover } from './sessionmethods.js';
@@ -988,7 +988,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
             ctx.dispatch(session, { type: 'session/workingDirectoryRemoved', directory: uriOf(folder) });
             released = true;
           }
-          if (isChatScratchFolder(folder)) await removeChatScratchFolder(folder);
+          if (isChatScratchFolder(folder)) await removeScratchFolder(folder);
         }
         if (released) {
           // The session's backend starts again in its folders at the next turn
@@ -1003,7 +1003,7 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
         }
       }
       catch (error) {
-        if (made !== undefined) await removeChatScratchFolder(made);
+        if (made !== undefined) await removeScratchFolder(made);
         throw error;
       }
       finally { ctx.chatWorkspaceMoves.delete(chat); }

@@ -65,11 +65,17 @@ Upstream status is one of:
   (plugin channel operations, ahpio/ahpd#474, which upstream carries under its own hash). A row naming a PR merge commit
   counts that merge's `^1..^2` commits as rowed.
 
+### Re-measured 2026-12-03 (#40063)
+
+- Fork `main` at `586b8b455` and upstream `main` at `3e0571ea7` share the `v0.16.0` release
+  commit `ed9ca3252`. Git counts 392 upstream-only commits and 747 fork-only commits, including
+  merges. `git cherry` finds 504 fork-only non-merge commits with one exact patch-id match.
+- The first integration checkpoint takes upstream through `d64804043`, including
+  [PR #563](https://github.com/ahpio/ahpd/pull/563) at `ad79ec294`. Its commit `e52ddb49b` matches
+  fork `f5643b378` and supplies the same ACP image-reference diagnostics. The original fork commit
+  remains in history.
+
 ## Patches
-
-### ACP: explain why an image was sent as a reference
-
-- `f5643b378` · log `IMAGE_UNSUPPORTED` or `OVER_SIZE_CAP` when ACP sends an image as a reference. The warning names the attachment ID when supplied, otherwise the label, and reports the existing size limit when exceeded. · #39931 · [upstream PR #563 merged](https://github.com/ahpio/ahpd/pull/563) as `ad79ec294`; carry the exact source delta until the fork takes that merge.
 
 ### SDK: changeset reads preserve the checkout index
 - (detached #39705 candidate) · disable Git's porcelain diff index refresh for host reads. A stat-only change rewrote the index even with optional locks disabled. The changeset reports edits without touching the index. Upstream ask not written.

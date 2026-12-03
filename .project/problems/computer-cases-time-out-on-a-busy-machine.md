@@ -6,7 +6,7 @@ severity: minor
 blocks: []
 refs:
   - "[code://packages/computer/test/computer-devcontainer.test.ts#L1616](../../packages/computer/test/computer-devcontainer.test.ts#L1616) - three connects through the fake CLIs, under the default 5 s limit"
-  - "[problems/a-disposable-machine-case-fails-at-random.md](a-disposable-machine-case-fails-at-random.md) - the disposable case of the same run"
+  - git://7d7140c21 - the last commit that holds `problems/a-disposable-machine-case-fails-at-random.md`, the disposable case of the same run
   - git://0e0fea92b - main when the problem was read
 ---
 
