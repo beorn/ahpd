@@ -78,6 +78,17 @@ it('anchors a path rule where the host anchors it, in Claude Code\'s absolute fo
 });
 
 /*
+ * An owner's ask rules reach the CLI as managed `Read` and `Write` rules, and
+ * Claude Code's grammar reads them as a read and an edit rule on the same
+ * absolute path.
+ */
+it('hands a folder and a file ask rule as Read and Edit rules on their absolute path', () => {
+  expect(asked(['Read(//srv/x/**)', 'Write(//srv/x/**)', 'Read(//srv/x/a.txt)', 'Write(//srv/x/a.txt)'])).toEqual([
+    'Read(//srv/x/**)', 'Edit(//srv/x/**)', 'Read(//srv/x/a.txt)', 'Edit(//srv/x/a.txt)',
+  ]);
+});
+
+/*
  * Brackets and braces read apart in VS Code's glob and gitignore patterns, a
  * trailing `/` is a folder to gitignore, and a drive letter is a path Claude
  * Code spells otherwise.

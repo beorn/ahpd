@@ -1,6 +1,6 @@
 ---
 title: Claude is handed the ask rules
-status: todo
+status: done
 depends: [task-02-an-ask-path-is-a-managed-ask.md]
 layer: "sdk host"
 refs:

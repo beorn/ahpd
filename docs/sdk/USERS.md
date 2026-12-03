@@ -180,21 +180,37 @@ refusal tells you what to add - the `-32009` message is
 try it once and read the answer.
 
 Define your own in the same file; a file role overrides a built-in of the same
-name. A role of operations sits beside one of groups, and the two mix:
+name. A role of operations sits beside one of groups, and the two mix. A role is
+a record of `id`, `grants`, and, when it bounds or asks, `folders` and `ask`; a
+team, a project and a person take the same two lists, so every record has one
+shape:
 
 ```json
 {
-  "roles": {
-    "viewer": ["*:read"],
-    "editor": ["file:read", "file:put", "session:write"],
-    "senders": ["session:read", "chat:send", "file:get"]
-  },
+  "roles": [
+    { "id": "viewer", "grants": ["*:read"] },
+    { "id": "editor", "grants": ["file:read", "file:put", "session:write"], "folders": ["/srv/app"], "ask": ["folder:/srv/app"] },
+    { "id": "senders", "grants": ["session:read", "chat:send", "file:get"] }
+  ],
+  "teams": [{ "id": "backend", "ask": ["folder:/srv/backend"] }],
+  "projects": [{ "id": "ahpd", "ask": ["folder:/srv/ahpd"] }],
   "users": [
-    { "id": "ana", "roles": ["admin"], "token": "sha256:…" },
+    { "id": "ana", "roles": ["admin"], "token": "sha256:…", "ask": ["folder:/srv/ana"] },
     { "id": "sam", "roles": ["viewer"], "token": "sha256:…" }
   ]
 }
 ```
+
+An older file writes `roles` as a map of grants, the shape this page used to
+show. The directory reads both forms, and the next command that writes the file
+turns the map into a list.
+
+The `ask` list holds rules of one shape: `folder:<path>` for a folder and
+everything under it, and `file:<path>` for one file, each with an absolute path.
+A rule of another shape is reported once and dropped. A person's rules are the
+union of their roles', their teams', their projects' and their own record's,
+read on every question; a `Principal` answers them as `askRules`. What a rule
+does is [server/USERS.md](../server/USERS.md#ask-rules-on-a-folder-or-a-file).
 
 A role name that is neither built in nor defined in the file is refused when the
 person is added, so a typo is a refusal rather than a person who may do nothing.
@@ -308,10 +324,10 @@ computers.
 
 | Scheme | A record is | A body carries |
 | --- | --- | --- |
-| `user://<id>` | One person's record | `roles`, `issuer`, `rolesFrom`, `memberships`, `primary` |
-| `team://<id>` | A team and its title | `title` |
-| `project://<id>` | A project and its title | `title` |
-| `role://<id>` | A role's grants, which are the whole of it | `grants` |
+| `user://<id>` | One person's record | `roles`, `issuer`, `rolesFrom`, `memberships`, `primary`, `folders`, `ask` |
+| `team://<id>` | A team and its title | `title`, `folders`, `ask` |
+| `project://<id>` | A project and its title | `title`, `folders`, `ask` |
+| `role://<id>` | A role's grants, beside its folders and ask rules | `grants`, `folders`, `ask` |
 
 The root lists what the file holds, a read answers the record as JSON, and a
 write to `<scheme>://<id>` makes it or edits it; `write` covers the removal as

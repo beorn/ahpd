@@ -172,6 +172,19 @@ export const coveringSelector = (
   targetRealpath: string,
 ): ResourceSelector | undefined => selectors?.find((selector) => selectorCovers(selector, targetRealpath));
 
+/** Whether a configured ask rule covers a path, including a file still to be created. */
+export const asksFor = (rules: readonly string[] | undefined, path: string): boolean => {
+  if (rules === undefined || rules.length === 0) return false;
+  const target = resolveTarget(path);
+  if (!target.ok) return false;
+  return rules.some((one) => {
+    const parsed = parseResourceSelector(one);
+    if (!parsed.ok) return false;
+    const rule = resolveTarget(parsed.selector.realpath);
+    return rule.ok && selectorCovers({ ...parsed.selector, realpath: rule.value }, target.value);
+  });
+};
+
 /** Whether any of a role's selectors covers a resolved target; no selectors covers nothing. */
 export const coversRealpath = (
   selectors: readonly ResourceSelector[] | undefined,

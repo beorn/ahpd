@@ -1,7 +1,7 @@
 ---
 title: A folder's ask rule outranks Allow All
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -88,10 +88,10 @@ users file -> fileUsers reads roles, teams, projects, users -> Principal of the 
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-record-holds-ask-rules](task-01-a-record-holds-ask-rules.md) | todo | - |
-| [02 - an-ask-path-is-a-managed-ask](task-02-an-ask-path-is-a-managed-ask.md) | todo | 01 |
-| [03 - claude-is-handed-the-ask-rules](task-03-claude-is-handed-the-ask-rules.md) | todo | 02 |
-| [04 - the-docs-name-ask-rules](task-04-the-docs-name-ask-rules.md) | todo | 03 |
+| [01 - a-record-holds-ask-rules](task-01-a-record-holds-ask-rules.md) | done | - |
+| [02 - an-ask-path-is-a-managed-ask](task-02-an-ask-path-is-a-managed-ask.md) | done | 01 |
+| [03 - claude-is-handed-the-ask-rules](task-03-claude-is-handed-the-ask-rules.md) | done | 02 |
+| [04 - the-docs-name-ask-rules](task-04-the-docs-name-ask-rules.md) | done | 03 |
 
 ## Risks and tradeoffs
 
@@ -100,10 +100,10 @@ users file -> fileUsers reads roles, teams, projects, users -> Principal of the 
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-record-holds-ask-rules.md](task-01-a-record-holds-ask-rules.md).
+- **Done so far:** tasks 01, 02, 03 and 04.
+- **Next action:** Softov's review. The reviewer ran the sdk, agent-claude, server and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
-- **Watch out for:** the role list also overrides a built-in role of the same `id`, as the map does today.
+- **Watch out for:** the role list also overrides a built-in role of the same `id`, as the map does today. A Windows path is handed to Claude as written, such as `Read(C:\x/**)`, since `agent-claude/src/managed.ts` reads only POSIX paths; whether Claude on Windows reads that form is not checked, and the host's own check covers Windows either way.
 
 ## Final verification checklist
 

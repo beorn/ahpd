@@ -285,6 +285,8 @@ const inside = (path: string, folder: string, ignoreCase: boolean): boolean => {
   return at === parent || at.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`);
 };
 
+export { asksFor } from '../access/resourcerules.js';
+
 /** The request's own name for a shell rule's language. */
 const shellOf = (approval: ToolApproval): 'bash' | 'powershell' => approval.request.shellLanguage ?? 'bash';
 

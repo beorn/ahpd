@@ -1,6 +1,6 @@
 ---
 title: The docs name ask rules
-status: todo
+status: done
 depends: [task-03-claude-is-handed-the-ask-rules.md]
 layer: "docs"
 refs:

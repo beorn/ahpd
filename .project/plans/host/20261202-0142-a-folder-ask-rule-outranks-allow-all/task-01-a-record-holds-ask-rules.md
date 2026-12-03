@@ -1,6 +1,6 @@
 ---
 title: A record holds ask rules
-status: todo
+status: done
 depends: []
 layer: "sdk access"
 refs:

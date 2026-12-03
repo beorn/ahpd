@@ -89,6 +89,42 @@ At a terminal `--user <id>` names whose tokens they are, and `--team <team>` nam
 
 You can define your own roles in the file. See [sdk/USERS.md](../sdk/USERS.md).
 
+## Ask rules on a folder or a file
+
+A `folder:` or a `file:` entry on a role, a team, a project or a person's own
+record makes every tool call there a question for a person:
+
+```json
+{
+  "roles": [
+    { "id": "editor", "grants": ["file:read", "file:put"], "ask": ["folder:/srv/app", "file:/srv/app/secret.txt"] }
+  ],
+  "users": [
+    { "id": "ana", "roles": ["editor"], "token": "sha256:…", "ask": ["folder:/srv/ana"] }
+  ]
+}
+```
+
+`folder:/srv/app` asks for a read or a write of anything under `/srv/app`, and
+`file:/srv/app/secret.txt` asks for that file. A path is under a rule by its
+real path, so a link or a `..` that leaves the folder is outside it, and one
+that enters is inside.
+
+The question offers Allow Once and Skip alone. Allow All and the session's
+`autoApprove` cannot answer it, and a deny rule on the same path still refuses
+the call first. The rules are the session owner's: the ones on their roles,
+their teams, their projects and their own record.
+
+Rules that hold for everyone stay where they always were, in the
+configuration's `managedSettingsPermissions.ask`. See [Configure](CONFIGURE.md).
+
+A Claude session asks for a read or a write there even inside its working
+folder. An ACP, pi or cofold agent asks the host only when it chooses to, so an
+ask rule covers what that agent asks about and nothing more.
+
+An older users file writes `roles` as a map of grants; the host reads it, and
+the next `ahpd` command that writes the file turns it into a list.
+
 ## Whose turns are approved
 
 A session's approvals are its owner's: the permission allow rules, the terminal rules, the edit patterns, the reads in its working folders, auto-approve and workspace trust. A turn its owner sends gets them. A turn another person sends into the session gets none, so each call its agent asks about asks, and a person whose role holds `chat:answer` may answer it. A turn nobody at a keyboard sent, such as an automation's run or a resumed turn, gets the owner's approvals while `unattendedAutoApprove` is on, the default. See [Configure](CONFIGURE.md).

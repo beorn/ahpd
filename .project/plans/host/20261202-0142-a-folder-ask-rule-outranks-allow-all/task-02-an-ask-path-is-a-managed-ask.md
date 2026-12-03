@@ -1,6 +1,6 @@
 ---
 title: An ask path is a managed ask
-status: todo
+status: done
 depends: [task-01-a-record-holds-ask-rules.md]
 layer: "sdk host"
 refs:
