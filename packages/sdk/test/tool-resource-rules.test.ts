@@ -14,7 +14,7 @@ import { clearFolder } from '../../../tools/holders.ts';
  * A bounded caller's tool call, held to the same rules as its `file:*` requests
  * (#39713 slice 2, ADR-0037).
  *
- * A tool publishes `resourceInputs`: the input properties that hold a path. The
+ * A tool declares path inputs in `paths` or `resourceInputs`. The
  * server resolves each of those at call time and refuses a call whose path is
  * outside the caller's folders - and refuses a bounded caller outright for a
  * tool that does not say what it touches, because a path guessed out of an
@@ -171,15 +171,19 @@ it('refuses every tool of a role whose rule itself is broken', async () => {
   expect(written).toEqual(['access deny actor=alice tool=peek resource=- rule=- reason=broken-rule']);
 });
 
-it('hands the resolved paths to mayRun as its fourth argument', async () => {
+it('checks both declared path lists and hands their resolved union to mayRun', async () => {
   const inside = join(open, 'inside.txt');
+  const other = join(open, 'other.txt');
   const asked: unknown[][] = [];
-  const { servers, endpoint } = serving([tool('peek', true)], {
+  const { servers, endpoint } = serving([{ ...tool('peek', true), paths: ['other', 'path'] }], {
     caller: () => ({ who: 'alice', reach: boundedReach() }),
     mayRun: async (_one, _input, _meta, resources) => { asked.push([...(resources ?? [])]); return true; },
   });
-  await call(servers, endpoint, 'peek', { path: inside });
-  expect(asked).toEqual([[inside]]);
+  const refused = await call(servers, endpoint, 'peek', { path: inside, other: join(base, 'secret.txt') });
+  expect(refused.isError).toBe(true);
+  expect(asked).toEqual([]);
+  expect((await call(servers, endpoint, 'peek', { path: inside, other })).isError).toBe(false);
+  expect(asked).toEqual([[other, inside]]);
 });
 
 it('leaves an unbounded caller exactly as it was', async () => {
@@ -200,7 +204,7 @@ it('never allows one of this host\'s own tools to a bounded caller without a dec
   for (const one of tools) {
     const name = one.definition.name;
     const said = await call(servers, endpoint, name, {});
-    if (one.resourceInputs === undefined) {
+    if (one.paths === undefined && one.resourceInputs === undefined) {
       // Undeclared: refused for exactly that reason, never run.
       expect(said.isError, `${name} ran for a bounded caller without declaring a resource`).toBe(true);
       expect(said.text).toContain(`cannot find the resource ${name} touches`);

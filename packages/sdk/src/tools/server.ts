@@ -30,7 +30,7 @@ import { coveringSelector, pathOfFileUri, resolveTarget, selectorText } from '..
 import { actorFields } from '../access/actor.js';
 import type { ActorRecord } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
-import { valueAt } from '../host/toolpaths.js';
+import { declaredToolPaths, valueAt } from '../host/toolpaths.js';
 import { toMcpContent } from './mcpcontent.js';
 import type { LogLevel } from '../log.js';
 import type { BoundTool } from '../types/agent.js';
@@ -896,7 +896,7 @@ const heldToRules = (
       resources: [],
     };
   }
-  const declared = found.resourceInputs;
+  const declared = declaredToolPaths(found);
   if (declared === undefined) {
     return {
       refused: `${name} is refused: cannot find the resource ${name} touches, so a bounded role is refused`,

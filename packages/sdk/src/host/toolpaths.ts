@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 import { localPath } from '../resources/fileuri.js';
 import { bounded, mustReach } from './reach.js';
+import type { BoundTool } from '../types/agent.js';
 import type { Connection, HostOptions } from '../types/host.js';
 import type { Logger } from '../log.js';
 import { accessLine, actorOfConnection } from './accesslines.js';
@@ -8,10 +9,12 @@ import { accessLine, actorOfConnection } from './accesslines.js';
 /**
  * The inputs of a host tool call that name a place on this machine.
  *
- * A tool says which of its inputs hold a path in `paths`, and this reads them
- * off one call. The reach check itself is `reach.ts`'s: this file only finds
- * the paths and asks it.
+ * Tools can declare path inputs in `paths` or `resourceInputs`. Both folder
+ * scope and resource rules check every declared input.
  */
+
+export const declaredToolPaths = ({ paths, resourceInputs }: Pick<BoundTool, 'paths' | 'resourceInputs'>): readonly string[] | undefined =>
+  paths === undefined && resourceInputs === undefined ? undefined : Object.freeze([...new Set([...(paths ?? []), ...(resourceInputs ?? [])])]);
 
 /** A scheme of two letters or more; one letter is a Windows drive. */
 const SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]+:/;

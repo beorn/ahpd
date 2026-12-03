@@ -171,6 +171,18 @@ it('reads a file under the person\'s folder, and refuses one beside it', async (
   })).toMatchObject({ code: -32009 });
 });
 
+it('gives an SDK directory with no folder declarations an empty controlled reach', async () => {
+  users = fileUsers({ path: join(base, 'sdk-users.json') });
+  await users.add('ana', ['member']);
+  token = await users.mint('ana');
+  const uri = uriOf(join(root, 'a.txt'));
+
+  expect(await read(await signedIn(), uri)).toMatchObject({
+    code: -32009, message: expect.stringContaining('outside the folders of ana'),
+  });
+  expect(await read(await signedIn({ fileAccess: 'full' }), uri)).toMatchObject({ result: { data: 'inside' } });
+});
+
 it.skipIf(!posix)('refuses a link out of the folders, and reads a .. that lands back in them', async () => {
   mkdirSync(join(root, 'sub'));
   symlinkSync(outside, join(root, 'out'), 'dir');
@@ -435,22 +447,31 @@ it('does not bound the tools of a host with fileAccess full or no users file', a
   expect((await ran(full.tool('create_session'), { relationship: 'independent', workspace: 'relative', prompt: 'x' })).refused ?? '').not.toContain('absolute path');
 });
 
-it('holds a sessionless tool to the caller\'s folders', async () => {
-  const host = hosting({
-    tools: [{
-      definition: { name: 'reads_path', description: 'reads', inputSchema: { type: 'object' as const, properties: { where: { type: 'string' } } } },
-      sessionless: true,
-      paths: ['where', 'nested.folder'],
-      run: () => 'read',
-    }],
-  });
+it('holds both declarations to the caller\'s folders in session and sessionless tools', async () => {
+  const tools = [{
+    definition: { name: 'reads_path', description: 'reads', inputSchema: { type: 'object' as const, properties: { where: { type: 'string' } } } },
+    sessionless: true,
+    paths: ['where', 'nested.folder'],
+    resourceInputs: ['legacy', 'where'],
+    run: () => 'read',
+  }];
+  const host = hosting({ tools });
   const principal = await users.verify(token);
-  const bound = host.sessionlessTools(principal === undefined ? {} : { principal }).find((one) => one.definition.name === 'reads_path');
-  expect(await ran(bound as BoundTool, { where: join(root, 'a.txt') })).toEqual({ said: 'read' });
-  expect((await ran(bound as BoundTool, { where: join(outside, 'secret.txt') })).refused).toContain('outside the folders of ana');
-  expect((await ran(bound as BoundTool, { nested: { folder: outside } })).refused).toContain('outside the folders of ana');
-  expect((await ran(bound as BoundTool, { where: 'a.txt' })).refused).toContain('where');
-  expect(await ran(bound as BoundTool, { where: 3 })).toEqual({ said: 'read' });
+  if (principal === undefined) throw new Error('ana did not sign in');
+  const sessionless = host.sessionlessTools({ principal }).find((one) => one.definition.name === 'reads_path');
+  if (sessionless === undefined) throw new Error('reads_path was not offered outside a session');
+  const session = (await withTools({ tools })).tool('reads_path');
+  for (const bound of [session, sessionless]) {
+    expect(await ran(bound, { where: join(root, 'a.txt'), legacy: join(root, 'a.txt') })).toEqual({ said: 'read' });
+    expect((await ran(bound, { where: join(outside, 'secret.txt') })).refused).toContain('outside the folders of ana');
+    expect((await ran(bound, { nested: { folder: outside } })).refused).toContain('outside the folders of ana');
+    expect(await ran(bound, { legacy: join(outside, 'secret.txt') }))
+      .toMatchObject({ refused: expect.stringContaining('outside the folders of ana') });
+    expect((await ran(bound, { where: 'a.txt' })).refused).toContain('where');
+    expect(await ran(bound, { where: 3 })).toEqual({ said: 'read' });
+    expect(bound.paths).toEqual(['where', 'nested.folder', 'legacy']);
+    expect(bound.resourceInputs).toEqual(['where', 'nested.folder', 'legacy']);
+  }
 });
 
 it('reads a declared input as a path, dotted into objects, and skips what names none', () => {

@@ -1492,15 +1492,15 @@ export function fileUsers(options: FileUserOptions): FileUsers {
        * project are resolved through the memberships, as the ask rules read
        * them.
        */
-      get folders(): readonly string[] | undefined {
+      get folders(): readonly string[] {
         const { file } = read();
         const one = (file.users ?? []).find((now) => now.id === record.id);
         if (one === undefined) return [];
         const { teams, projects } = spellingOf(file);
         const { memberships } = settledOf(one, teams, projects);
-        let held: string[] | undefined;
+        const held: string[] = [];
         const add = (source: string, folders: readonly string[] | undefined): void => {
-          if (folders !== undefined) (held ??= []).push(...resolvedFolders(source, folders));
+          if (folders !== undefined) held.push(...resolvedFolders(source, folders));
         };
         add(`user ${one.id}`, one.folders);
         for (const role of one.roles) {
@@ -1518,10 +1518,7 @@ export function fileUsers(options: FileUserOptions): FileUsers {
           }
         }
         add('the host', options.paths);
-        if (held !== undefined) return [...new Set(held)];
-        const declared = [file.users, file.roles, file.teams, file.projects]
-          .some((rows) => rows?.some((row) => row.folders !== undefined) === true);
-        return declared ? [] : undefined;
+        return [...new Set(held)];
       },
       /*
        * The team and project the key signed in with is charged to.
