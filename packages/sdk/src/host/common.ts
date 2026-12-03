@@ -6,6 +6,33 @@ import type { Owner } from '../types/usage.js';
 export { reason } from '../utils/values.js';
 
 /**
+ * A path as compared with another: folded where the file system ignores
+ * case, and as it stands elsewhere.
+ */
+export const pathKey = (one: string): string =>
+  process.platform === 'win32' || process.platform === 'darwin' ? one.toLowerCase() : one;
+
+/**
+ * `work` over `items`, at most `limit` at once, the answers in order.
+ *
+ * Read-only lookups of several folders run side by side this way, as VS
+ * Code's host limits them: a repository lookup is a git process, and one per
+ * folder with no limit is a process per folder at once.
+ */
+export const mapAtMost = async <T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> => {
+  const answers = new Array<R>(items.length);
+  let next = 0;
+  const run = async (): Promise<void> => {
+    while (next < items.length) {
+      const index = next++;
+      answers[index] = await work(items[index] as T);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  return answers;
+};
+
+/**
  * A turn's start carrying who sent it, under `ahpd.sender` on the action and
  * on its message: `chat/turnStarted` is one of the few actions that declares a
  * `_meta`, and the message is what a chat's state keeps, so a turn read back
@@ -118,19 +145,19 @@ export const bangCommand = (text: string): string | undefined => {
  * The config properties this host owns, rather than the backend.
  *
  * The protocol's schema is deliberately generic - a backend advertises
- * whatever names it likes - and these seven are the conventional ones the
+ * whatever names it likes - and these eight are the conventional ones the
  * *host* answers, named in the reference client's `sessionConfigKeys.ts` as
  * host-owned and "not passed to agents". So they are merged over what the
  * backend said and stripped back out before it is handed anything.
  *
- * `scope` is an eighth of the same kind, and is offered whenever there is a
- * person rather than only under a `worktrees` port. `connectors` is a ninth:
+ * `scope` is a ninth of the same kind, and is offered whenever there is a
+ * person rather than only under a `worktrees` port. `connectors` is a tenth:
  * the aliases this session's connectors go by, which this host resolves and
  * never hands to a backend.
  */
 export const HOSTS_OWN = [
   'isolation', 'branch', 'worktreeIncludeFiles', 'worktreeSymlinkFolders',
-  'worktreeBranchPrefix', 'worktreeCreateNewBranch', 'worktreeBranchTrack',
+  'worktreeBranchPrefix', 'worktreeFolders', 'worktreeCreateNewBranch', 'worktreeBranchTrack',
   'scope', 'connectors',
 ];
 

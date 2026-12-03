@@ -4,9 +4,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { daemonRootConfig } from '../src/rootconfig.js';
 import { loadPlugins, optionsSchemaLoaded, pluginIdOf } from '../src/plugins.js';
+import { fileRootConfigStore } from '../src/rootconfigstore.js';
 import { optionsFrom } from '../src/commands/options.js';
 import { echo } from '../../../examples/echo/agent.js';
-import type { PluginSpec } from '@ahpd/sdk';
+import type { PluginHost, PluginSpec, RootConfigStore } from '@ahpd/sdk';
 import type { RootConfigPort } from '@ahpd/sdk';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -540,6 +541,43 @@ describe('a credential in a plugin key', () => {
       source: COFOLD,
       options: { tools: { web: { search: { tavily: { apiKey: 'tv-1' }, duckduckgo: false } } } },
     }]);
+  });
+});
+
+describe('the client forwarding key a plugin reads', () => {
+  /** The host the last `AFTER` load kept, which is where a case reads the value from. */
+  const keptHost = (): PluginHost => {
+    const host = (globalThis as Record<string, unknown>).__pluginAfterHost;
+    expect(host).toBeDefined();
+    return host as PluginHost;
+  };
+
+  const loadAfter = async (store?: RootConfigStore): Promise<void> => {
+    delete (globalThis as Record<string, unknown>).__pluginAfterHost;
+    const { problems } = await loadPlugins([AFTER], {
+      base: { path: home, agents: [echo({ path: home })], ...(store === undefined ? {} : { rootConfigStore: store }) },
+      configDir: import.meta.dirname,
+      cwd: import.meta.dirname,
+      log: () => {},
+    });
+    expect(problems).toEqual([]);
+  };
+
+  it('answers the live value, and follows a change', async () => {
+    const store = fileRootConfigStore({ file: join(home, 'root-config.json') });
+    store.write({ clientForwarding: false });
+    await loadAfter(store);
+    const host = keptHost();
+    expect(host.clientForwarding?.()).toBe(false);
+    store.write({ clientForwarding: true });
+    expect(host.clientForwarding?.()).toBe(true);
+    store.write({ clientForwarding: false });
+    expect(host.clientForwarding?.()).toBe(false);
+  });
+
+  it('answers off when the host keeps no root config', async () => {
+    await loadAfter();
+    expect(keptHost().clientForwarding?.()).toBe(false);
   });
 });
 

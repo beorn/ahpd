@@ -2102,6 +2102,15 @@ export interface ToolCall {
    */
   isolation(directory: string): Promise<'folder' | 'worktree' | undefined>;
   /**
+   * The folders of the calling chat that `isolate_session` can move.
+   *
+   * Each is a local Git checkout that is not in a worktree of the session
+   * yet, as a local path. `primary` is the chat's first folder when it is one
+   * of them, so a call that passes it moves the chat; absent otherwise, and a
+   * call then moves the other folders alone.
+   */
+  isolatableFolders(): Promise<{ folders: string[]; primary?: string }>;
+  /**
    * A second chat in a running session, started with its first message.
    *
    * `provider` names the backend that serves this chat, where it is not the
@@ -2150,11 +2159,15 @@ export interface ToolCall {
    * Move the calling session to a directory once the running turn ends.
    *
    * `isolation` asks for a worktree made from the directory rather than the
-   * directory itself. Held until the turn is over, because the agent is
-   * restarted in the new place and a restart mid-turn would lose the turn;
-   * the host then continues the conversation there with a notice turn.
+   * directory itself. `folders` names the chat's other folders to give
+   * worktrees of their own once the turn is over, each path being one of
+   * `isolatableFolders`; an empty array keeps the chat's folders it did not
+   * name, while leaving it out makes `directory` the whole of where the chat
+   * works. Held until the turn is over, because the agent is restarted in the
+   * new place and a restart mid-turn would lose the turn; the host then
+   * continues the conversation there with a notice turn.
    */
-  setWorkspace(directory: string, isolation: boolean): void;
+  setWorkspace(directory: string, isolation: boolean, folders?: string[]): void;
   /**
    * The folders the calling chat works in, as `file://` URIs.
    *

@@ -7,6 +7,7 @@ import { bag, str } from '../utils/values.js';
 import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
 import { SCHEDULED_CHAT_EXISTING_CONVERSATION } from '../vscode/scheduledchat.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
+import { CLIENT_FORWARDING_CAPABILITY } from './forwarding.js';
 import { dispatchNeeds, heldToGrants } from './gate.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
 import { acceptFlowControl, createWindow, deliver, hold, release } from './windowed.js';
@@ -385,6 +386,14 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        */
       connection.clientId = typeof params.clientId === 'string' ? params.clientId : '';
       /*
+       * Whether this client serves the Git credentials and agents a process
+       * here may ask it for. Kept against the connection, because a request
+       * goes to it, and read again on a `reconnect`, which carries no
+       * capabilities of its own.
+       */
+      const saidForwarding = bag(params._meta)[CLIENT_FORWARDING_CAPABILITY] === true;
+      ctx.forwarding.clientArrived(connection, saidForwarding);
+      /*
        * What this connection agreed to, kept for every later delivery: an
        * action introduced after this version is not sent to it, live or in a
        * replay. Read before the snapshots below, which are answered whole.
@@ -672,6 +681,15 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
             'vscode.agentHostTiming': true,
             'vscode.chatUserInteractionTiming': true,
           } : {}),
+          /*
+           * The client's Git credentials and agents, answered only to a client
+           * that said the capability, and only while the root key that opens
+           * the sockets is on. A window that reads none serves none.
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostClientForwardingMeta.ts#L8-L17
+           */
+          ...(saidForwarding && ctx.rootConfig.clientForwarding === true
+            ? { [CLIENT_FORWARDING_CAPABILITY]: true }
+            : {}),
           // A run of this host's automations needs no client connected. The
           // reference client offers a host's automations only where it says
           // so, so it goes with the `automations` capability above.
@@ -823,6 +841,8 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
       }
       connection.clientId = clientId;
       attached(clientId);
+      // The capability it said at `initialize` is not said again here.
+      ctx.forwarding.clientResumed(connection, bag(params._meta)[CLIENT_FORWARDING_CAPABILITY] === true);
       // Held to the version this client agreed at `initialize`, which a
       // `reconnect` offers none of, live and in its replay.
       const agreed = clientVersions.get(clientId);

@@ -50,6 +50,7 @@ import type { SessionLifecycle } from './sessionlifecycle.js';
 import type { Canvases } from './canvases.js';
 import type { Sandbox } from './sandbox.js';
 import type { Asking } from './asking.js';
+import type { ClientForwarding } from './forwarding.js';
 import type { ShellAuthentication } from './shellauth.js';
 import type { PendingCheck } from './pendingcheck.js';
 import type { Logger } from '../log.js';
@@ -628,10 +629,11 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   markRestart: () => void;
   /** What this host has learned about a backend, made on first asking. */
   about: (provider: string) => Learned;
-  /** The isolation schema and defaults for a session created in a directory. */
+  /** The isolation schema and defaults for a session created in a directory, and how many folders it starts with. */
   isolating: (
     where: string | undefined,
     chosen?: string,
+    folderCount?: number,
   ) => Promise<{ schema: Bag; defaults: Record<string, unknown>; repository?: string }>;
   /** A token any connected client authenticated for a resource and the scopes asked for, unexpired, for the host's own work. */
   getAuthToken: (resource: string, scopes?: readonly string[]) => string | undefined;
@@ -685,6 +687,11 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
    * each chat's processes carry, and the helper's files.
    */
   shellAuth: ShellAuthentication;
+  /**
+   * The folder, sockets and helper a client's Git credentials and SSH and GPG
+   * agents are forwarded through, and the clients that offer them.
+   */
+  forwarding: ClientForwarding;
   /**
    * Let the state this host holds of a session go, its own and its chats',
    * for a session the residency lets go.

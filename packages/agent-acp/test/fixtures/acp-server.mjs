@@ -2324,6 +2324,12 @@ const onLine = (line) => {
      * conversation.
      */
     case 'session/resume': {
+      // `--resume-missing`: the server holds no such conversation, ACP's
+      // resource not found.
+      if (process.argv.includes('--resume-missing')) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32002, message: 'Resource not found' } });
+        return;
+      }
       session = String(message.params?.sessionId ?? nextSession());
       if (typeof message.params?.cwd === 'string' && message.params.cwd !== '') cwd = message.params.cwd;
       hostTools = named(message.params?.mcpServers);

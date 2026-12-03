@@ -1,6 +1,6 @@
 ---
 title: The host serves client forwarding
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -53,4 +53,6 @@ The processes it starts then reach the client's Git credentials and its SSH and 
 - `pnpm --filter @ahpd/sdk test` and `pnpm typecheck`, both green.
 
 ## Resume
+
+Done 2026-12-02. The capability, the variables, the sandbox rule, the owner rule, the fallback and the sockets have tests in `packages/sdk/test/host-forwarding.test.ts`. They pass, and so do the typecheck and the boundary check.
 

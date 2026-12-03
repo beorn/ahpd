@@ -1,6 +1,6 @@
 ---
 title: The client's Git configuration is copied
-status: todo
+status: done
 depends: [task-01-the-host-serves-client-forwarding.md]
 layer: "sdk"
 refs:
@@ -39,4 +39,6 @@ It copies the whole global configuration where the home has none, as VS Code doe
 - `pnpm --filter @ahpd/sdk test`, green.
 
 ## Resume
+
+Done 2026-12-02. `packages/sdk/src/host/clientgitconfig.ts` ports VS Code's copy, its marker, the identity and the dropped helpers. `forwarding.ts` asks `vscode/forwarding/gitConfig` and `vscode/forwarding/gpgKeys` when a client registers. The five cases in `packages/sdk/test/clientgitconfig.test.ts` pass, with a real Git in a home folder of the case's own. Typecheck and boundary pass.
 

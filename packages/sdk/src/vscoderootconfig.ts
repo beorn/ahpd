@@ -15,7 +15,7 @@ import type { ConfigPropertySchema } from '@microsoft/agent-host-protocol';
  * contributes the literal it resolves to. The two keys whose default comes
  * from `src/vs/platform/chat/common/chatSettings.ts` name that file as a URL.
  *
- * This host acts on twelve of them, each one setting for every connection:
+ * This host acts on thirteen of them, each one setting for every connection:
  * `globalAutoApproveEnabled`, `autoApprovePolicyRestricted` and
  * `permissions`, which a tool question is decided by,
  * `terminalAutoApproveEnabled`, `terminalAutoApproveRules` and
@@ -25,8 +25,10 @@ import type { ConfigPropertySchema } from '@microsoft/agent-host-protocol';
  * reach the store, `chatMoves.enabled`, which a chat's move is offered and
  * made by, `enableCustomTerminalTool`, which decides whether a session is
  * offered the host's own shell tools, and `artifactTools`, which decides
- * whether it is offered the artifact tools, and `shellAuthentication`, which
- * decides whether a process is given the helper a prompt comes through, and
+ * whether it is offered the artifact tools, `shellAuthentication`, which
+ * decides whether a process is given the helper a prompt comes through,
+ * `clientForwarding`, which decides whether a process is given the sockets a
+ * client's Git credentials and agents are reached through, and
  * `diagnosticTiming`, which decides whether a window's timing records are
  * taken and exported as spans. The
  * rest are declared so that a client
@@ -52,10 +54,12 @@ export const MULTIPLE_CHAT_PROVIDERS = 'multipleChatProviders.enabled';
  * `host/catalogue.ts` asks before it offers a move and
  * `host/sessionmethods.ts` before it makes one; and `enableCustomTerminalTool`
  * and `artifactTools`, which `host/tooling.ts` asks when it lists a session's
- * tools; and `shellAuthentication`, which `host/shellauth.ts` follows: on, a
+ * tools; `shellAuthentication`, which `host/shellauth.ts` follows: on, a
  * process gets the helper's variables and the chat's token, and off, nothing
- * is listening; and `diagnosticTiming`, which `host/vscodemethods.ts` asks
- * before it takes a window's timing record.
+ * is listening; `clientForwarding`, which `host/forwarding.ts` follows the
+ * same way for the client's Git credentials and agents; and
+ * `diagnosticTiming`, which `host/vscodemethods.ts` asks before it takes a
+ * window's timing record.
  *
  * `workspaceTrust` is not here: it is declared beside `defaultShell` in
  * `host/root.ts`.
@@ -278,6 +282,19 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
     type: 'boolean',
     title: 'Shell Authentication',
     description: 'Whether commands an agent runs may ask the window for a password or a passphrase.',
+    default: false,
+  },
+  /*
+   * This host's own key: while it is on, `initialize` answers
+   * `vscode.clientForwarding` to a client that said it, and `host/forwarding.ts`
+   * gives the processes of that client's sessions the sockets its Git
+   * credentials and SSH and GPG agents are reached through. Off, nothing is
+   * listening.
+   */
+  clientForwarding: {
+    type: 'boolean',
+    title: 'Client Forwarding',
+    description: 'Whether a process an agent runs may use the window\'s Git credentials and SSH and GPG agents. While it is on, a process in the container can read a password the window forwards.',
     default: false,
   },
   /*

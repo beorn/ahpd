@@ -1,6 +1,6 @@
 ---
 title: Other folders get worktrees
-status: todo
+status: done
 depends: [task-01-isolate-session-takes-folders.md]
 layer: "sdk host"
 refs:
@@ -39,3 +39,11 @@ The chat keeps every folder it did not pass, and a folder whose tree fails stays
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- `moveChatWorkspace` reads the call's other folders, looks each repository up five at a time, and groups the folders by checkout.
+- A folder of the chat's own checkout moves into the chat's new tree; every other checkout gets one tree, cut from its own `HEAD` and recorded in the session's `additionalWorktrees`.
+- The chat shows `Creating a worktree for <name> (n of m)` while each checkout's tree is cut, as VS Code's host does.
+- Each folder is replaced by its path inside its tree; a folder whose cut failed logs one line and stays where it was.
+- The chat keeps the folders the call did not name, in `beside`; the continuation names each new path.
+- `isolate-folders.test.ts`: two checkouts, two folders of one checkout, a checkout whose cut fails, a folder not named, and a dispose that removes every tree.
+- `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `isolate-folders.test.ts`, `host-tools.test.ts` and `sessiontools.test.ts` pass.

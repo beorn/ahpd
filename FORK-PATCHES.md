@@ -137,7 +137,7 @@ Upstream status is one of:
 - [Upstream PR #631](https://github.com/ahpio/ahpd/pull/631) adds per-server MCP logs. The fork keeps the existing caller rules on host endpoints and the named refusals for batched calls, and checks log subscriptions against the encoded session's grants and owner.
 
 ### Host: chat binding and conversation provenance
-- `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · upstream ask not written (generic host ordering bug; no ask prepared)
+- `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · [upstream PR #635](https://github.com/ahpio/ahpd/pull/635) starts persisting native ids even on failed first turns and restores a missing legacy placeholder. The fork still commits the eager handshake and gates the first prompt on persistence. ACP only treats missing host ids as placeholders when the record lacks conversation provenance.
 - `daa329f08`, `46db0cb63`, `5e9bb697c` · chat conversation provenance is persisted with the session, projected by the host at startup, and preserved across the chat lifecycle · #32996 (context; no issue names this patch) · upstream ask not written (the `sessionConversation` type is generic)
 
 ### Host: session store, owned creation and reservations

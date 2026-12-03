@@ -270,12 +270,16 @@ export function createShells(ctx: HostContext): HostShells {
        */
       const machine = machineOf(session);
       /*
-       * The shell authentication variables this chat's commands run with.
+       * The shell authentication and client forwarding variables this chat's
+       * commands run with.
        *
-       * A shell on this host reaches the host's socket; one in a machine does
+       * A shell on this host reaches the host's sockets; one in a machine does
        * not, and the host inside the machine gives its own.
        */
-      const helperEnv = machine === undefined ? ctx.shellAuth.envFor(claim.chat, childEnvironment(process.env, options.childEnvPass).env) : {};
+      const childBase = machine === undefined ? childEnvironment(process.env, options.childEnvPass).env : undefined;
+      const helperEnv = childBase === undefined
+        ? {}
+        : { ...ctx.shellAuth.envFor(claim.chat, childBase), ...ctx.forwarding.envFor(claim.chat, childBase) };
       let asked: HeldShellOptions = {
         uri: ctx.nonPtyShellTerminalUri(session, claim.chat, key),
         cwd: whereOf(session, chat),

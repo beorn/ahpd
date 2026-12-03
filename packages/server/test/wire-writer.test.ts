@@ -192,6 +192,40 @@ describe('a capture line that carries a credential', () => {
     expect(readFileSync(at, 'utf8')).not.toContain('sesame');
   });
 
+  it('writes the data of a forwarded agent connection as VS Code redacts it, both ways', () => {
+    const write = writerFor(at);
+    write(said(JSON.stringify({ jsonrpc: '2.0', method: 'vscode/forwarding/data', params: { connection: 1, data: 'c2VzYW1l' } })));
+    write(answered(JSON.stringify({ jsonrpc: '2.0', method: 'vscode/forwarding/data', params: { connection: 1, data: 'c2VzYW1l' } })));
+    const [toHost, toClient] = lines(at);
+    expect(toHost).toMatchObject({ method: 'vscode/forwarding/data', params: { connection: 1, data: '<redacted channel payload>' } });
+    expect(toClient).toMatchObject({ method: 'vscode/forwarding/data', params: { connection: 1, data: '<redacted channel payload>' } });
+    expect(readFileSync(at, 'utf8')).not.toContain('c2VzYW1l');
+  });
+
+  it('writes the input of a Git credential request as VS Code redacts it, and keeps the operation', () => {
+    const write = writerFor(at);
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'vscode/forwarding/gitCredential', params: { operation: 'get', input: 'protocol=https\npassword=sesame\n' } })));
+    const [asked] = lines(at);
+    expect(asked).toMatchObject({ method: 'vscode/forwarding/gitCredential', params: { operation: 'get', input: '<redacted>' } });
+    expect(readFileSync(at, 'utf8')).not.toContain('sesame');
+  });
+
+  it('writes the Git credential of a result as VS Code redacts it', () => {
+    const write = writerFor(at);
+    write(answered(JSON.stringify({ jsonrpc: '2.0', id: 9, result: { gitCredential: 'username=me\npassword=sesame\n' } })));
+    const [answer] = lines(at);
+    expect(answer?.result).toEqual({ gitCredential: '<redacted>' });
+    expect(readFileSync(at, 'utf8')).not.toContain('sesame');
+  });
+
+  it('writes the client Git configuration of a result as VS Code redacts it, and keeps the identity', () => {
+    const write = writerFor(at);
+    write(answered(JSON.stringify({ jsonrpc: '2.0', id: 10, result: { user: { name: 'Me' }, gitGlobalConfig: { config: 'c2VzYW1l' } } })));
+    const [answer] = lines(at);
+    expect(answer?.result).toEqual({ user: { name: 'Me' }, gitGlobalConfig: '<redacted>' });
+    expect(readFileSync(at, 'utf8')).not.toContain('c2VzYW1l');
+  });
+
   it('writes a canvas source as VS Code redacts it, in an action and in a canvas snapshot', () => {
     const write = writerFor(at);
     const canvas = 'ahp-canvas:/Y2hhdA/board';

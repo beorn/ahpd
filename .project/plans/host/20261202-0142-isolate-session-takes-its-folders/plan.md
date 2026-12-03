@@ -1,7 +1,7 @@
 ---
 title: isolate_session takes the folders it moves
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -81,10 +81,10 @@ first send with worktreeFolders: all -> a tree for each other Git folder
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - isolate-session-takes-folders](task-01-isolate-session-takes-folders.md) | todo | - |
-| [02 - other-folders-get-worktrees](task-02-other-folders-get-worktrees.md) | todo | 01 |
-| [03 - the-summary-lists-chat-worktrees](task-03-the-summary-lists-chat-worktrees.md) | todo | 02 |
-| [04 - worktree-folders-all-on-first-send](task-04-worktree-folders-all-on-first-send.md) | todo | 02 |
+| [01 - isolate-session-takes-folders](task-01-isolate-session-takes-folders.md) | done | - |
+| [02 - other-folders-get-worktrees](task-02-other-folders-get-worktrees.md) | done | 01 |
+| [03 - the-summary-lists-chat-worktrees](task-03-the-summary-lists-chat-worktrees.md) | done | 02 |
+| [04 - worktree-folders-all-on-first-send](task-04-worktree-folders-all-on-first-send.md) | done | 02 |
 
 ## Risks and tradeoffs
 
@@ -93,8 +93,9 @@ first send with worktreeFolders: all -> a tree for each other Git folder
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-isolate-session-takes-folders.md](task-01-isolate-session-takes-folders.md), after the host-tool wording plan is built.
+- **Done so far:** task 01: `isolate_session` takes `folders`, with VS Code's description, refusals, answers and display; the host lists the folders the chat can pass. Task 02: after the turn, each other checkout gets one tree and each folder moves into its tree; the chat keeps the folders it did not pass, and a failed cut stays in place. Task 03: every tree a chat's move made is marked with that chat, the session summary lists the marks in `vscode.isolatedChatWorktrees`, and a chat moved to another session takes its marks with it.
+- Task 04: `worktreeFolders` is offered unless the session is known to start with fewer than two folders. With worktree isolation and `all`, the first send cuts a tree for each other Git checkout, and a failed cut stays in place.
+- **Next action:** every task is done, and the plan stays `active` for the reviewer.
 - **Open questions:** none.
 - **Watch out for:** the brief *session-tools-at-their-limit-ask-the-person* changes `deferLoading` in the same file.
 

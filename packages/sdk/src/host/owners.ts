@@ -50,7 +50,7 @@ export interface Owners {
   keepKeys(turn: string, keys: readonly string[]): void;
   forgetKeys(turn: string): void;
   scoping(principal: Principal | undefined): { properties: Bag; defaults: Record<string, string> };
-  resolveCreatedSessionConfig(uri: string, where: string | undefined, config: Record<string, unknown>, principal?: Principal, restoring?: boolean): Promise<void>;
+  resolveCreatedSessionConfig(uri: string, where: string | undefined, config: Record<string, unknown>, principal?: Principal, restoring?: boolean, folderCount?: number): Promise<void>;
 }
 
 export function createOwners(ctx: HostContext): Owners {
@@ -293,6 +293,12 @@ export function createOwners(ctx: HostContext): Owners {
    * VS Code's host resolves a restored session's before a client reads its
    * state; what it is charged to and its project were settled when it was
    * made, so a restore resolves the config alone.
+   *
+   * `folderCount` is how many folders the session starts with, when that is
+   * known: `worktreeFolders` is offered unless it is fewer than two. A create
+   * names its own folders, and a restore leaves it out, since the folders it
+   * will open with are not known until they are read.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/worktreeIsolation.ts#L486-L493
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L14877-L14911
    */
   const resolveCreatedSessionConfig = async (
@@ -301,8 +307,9 @@ export function createOwners(ctx: HostContext): Owners {
     config: Record<string, unknown>,
     principal?: Principal,
     restoring = false,
+    folderCount?: number,
   ): Promise<void> => {
-    const mine = await ctx.isolating(where, typeof config.isolation === 'string' ? config.isolation : undefined);
+    const mine = await ctx.isolating(where, typeof config.isolation === 'string' ? config.isolation : undefined, folderCount);
     const scoped = scoping(principal);
     const properties = (typeof mine.schema.properties === 'object' && mine.schema.properties !== null
       ? mine.schema.properties

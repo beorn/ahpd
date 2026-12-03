@@ -608,3 +608,268 @@ it('opens no turn for a steering message the CLI holds when its turn stops at a 
   await settle();
   await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([LIMITED, steered, GAMMA]); }, { timeout: 10_000 });
 });
+
+/*
+ * A steering message sent through the host to a turn that runs a tool call.
+ *
+ * The host's `handSteering` gives the pending message to the session, which
+ * hands the CLI the message at once: the capture of the bundled CLI 2.1.325
+ * (`claude-steer-tool-call-2-1-325.jsonl`) shows the CLI never holds a
+ * `priority: 'now'` message until the turn ends, it preempts. So a message
+ * still waiting for the turn's result was held before the CLI.
+ */
+it('hands the CLI a steering message the host holds for a turn at its tool call', async () => {
+  sdk.reset();
+  const { claude } = await import('../src/claude.js');
+  const { createHost } = await import('../../sdk/src/host.js');
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-steer-host-'));
+  const host = createHost({ path: dir, agents: [claude({ paths: [dir] })] });
+  const client = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} } as never);
+  await client.handle({ method: 'initialize', params: { clientId: 'steer', protocolVersions: ['0.9.0'] } });
+  const uri = 'ahp-session:/steer-host';
+  await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude', workingDirectory: dir } });
+  const opened = await client.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { defaultChat: string } } };
+  const chatUri = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+
+  const TURN = '63ae2f36-36e1-4397-b47d-abad29bf0290';
+  const STEER = 'eee4ba54-4a65-4255-aaf9-66d69c71fd9a';
+  const [first, rest] = splitAfter(fixture('claude-steer-tool-call-2-1-325.jsonl'), isToolCall);
+  void client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 1, action: { type: 'chat/turnStarted', turnId: TURN, startedAt: new Date().toISOString(), message: { text: SLEEP_DONE_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+  sdk.push(...first);
+  await settle(100);
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 2, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: STEER, message: { text: BETA2_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+
+  // The turn has not ended, and the CLI was handed the steering message under its id.
+  expect(sdk.handed.map((one) => one.uuid)).toEqual([TURN, STEER]);
+
+  // The CLI preempts the turn and answers the steer: all of it is one turn, ended at the steer's result.
+  sdk.push(...rest);
+  await settle(100);
+  const state = ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as { snapshot: { state: Bag } }).snapshot.state;
+  const turns = (state.turns as Bag[]) ?? [];
+  expect(turns.map((one) => [one.id, one.state])).toEqual([[TURN, 'complete']]);
+  expect(state.activeTurn).toBeUndefined();
+  expect(state.steeringMessage).toBeUndefined();
+});
+
+/*
+ * A steering message sent through the host to a turn that runs a tool call.
+ *
+ * The host's `handSteering` gives the pending message to the session, which
+ * hands the CLI the message at once: the capture of the bundled CLI 2.1.325
+ * (`claude-steer-tool-call-2-1-325.jsonl`) shows the CLI never holds a
+ * `priority: 'now'` message until the turn ends, it preempts. So a message
+ * still waiting for the turn's result was held before the CLI.
+ */
+it('hands the CLI a steering message the host holds for the second turn of a session', async () => {
+  sdk.reset();
+  const { claude } = await import('../src/claude.js');
+  const { createHost } = await import('../../sdk/src/host.js');
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-steer-host-'));
+  const host = createHost({ path: dir, agents: [claude({ paths: [dir] })] });
+  const client = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} } as never);
+  await client.handle({ method: 'initialize', params: { clientId: 'steer', protocolVersions: ['0.9.0'] } });
+  const uri = 'ahp-session:/steer-host-two';
+  await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude', workingDirectory: dir } });
+  const opened = await client.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { defaultChat: string } } };
+  const chatUri = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+
+  const ONE = '11111111-2222-4333-8444-555555555555';
+  const TURN = '63ae2f36-36e1-4397-b47d-abad29bf0290';
+  const STEER = 'eee4ba54-4a65-4255-aaf9-66d69c71fd9a';
+  const [first, rest] = splitAfter(fixture('claude-steer-tool-call-2-1-325.jsonl'), isToolCall);
+  void client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 9, action: { type: 'chat/turnStarted', turnId: ONE, startedAt: new Date().toISOString(), message: { text: ALPHA_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+  sdk.push({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, stop_reason: 'end_turn', user_message_uuids: [ONE] });
+  await settle(100);
+  void client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 1, action: { type: 'chat/turnStarted', turnId: TURN, startedAt: new Date().toISOString(), message: { text: SLEEP_DONE_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+  sdk.push(...first);
+  await settle(100);
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 2, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: STEER, message: { text: BETA2_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+
+  // The turn has not ended, and the CLI was handed the steering message under its id.
+  expect(sdk.handed.map((one) => one.uuid)).toEqual([ONE, TURN, STEER]);
+
+  // The CLI preempts the turn and answers the steer: all of it is one turn, ended at the steer's result.
+  sdk.push(...rest);
+  await settle(100);
+  const state = ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as { snapshot: { state: Bag } }).snapshot.state;
+  const turns = (state.turns as Bag[]) ?? [];
+  expect(turns.map((one) => [one.id, one.state])).toEqual([[ONE, 'complete'], [TURN, 'complete']]);
+  expect(state.activeTurn).toBeUndefined();
+  expect(state.steeringMessage).toBeUndefined();
+});
+
+
+/*
+ * The same at the first text delta, where the CLI 2.1.325 aborts the stream.
+ *
+ * The host's `handSteering` gives the pending message to the session, which
+ * hands the CLI the message at once: the capture of the bundled CLI 2.1.325
+ * (`claude-steer-first-delta-2-1-325.jsonl`) shows the CLI never holds a
+ * `priority: 'now'` message until the turn ends, it preempts. So a message
+ * still waiting for the turn's result was held before the CLI.
+ */
+it('hands the CLI a steering message the host holds for a turn at its first text delta', async () => {
+  sdk.reset();
+  const { claude } = await import('../src/claude.js');
+  const { createHost } = await import('../../sdk/src/host.js');
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-steer-host-d-'));
+  const host = createHost({ path: dir, agents: [claude({ paths: [dir] })] });
+  const client = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} } as never);
+  await client.handle({ method: 'initialize', params: { clientId: 'steer', protocolVersions: ['0.9.0'] } });
+  const uri = 'ahp-session:/steer-host-delta';
+  await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude', workingDirectory: dir } });
+  const opened = await client.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { defaultChat: string } } };
+  const chatUri = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+
+  const TURN = '3500e740-9ade-43ef-90f4-76a1d572c999';
+  const STEER = '95b3d8db-5dfe-4c0b-87ff-71be5dca5b60';
+  const [first, rest] = splitAfter(fixture('claude-steer-first-delta-2-1-325.jsonl'), isDelta);
+  void client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 1, action: { type: 'chat/turnStarted', turnId: TURN, startedAt: new Date().toISOString(), message: { text: ALPHA_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+  sdk.push(...first);
+  await settle(100);
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 2, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: STEER, message: { text: BETA_TEXT, origin: { kind: 'user' } } } },
+  });
+  await settle(100);
+
+  // The turn has not ended, and the CLI was handed the steering message under its id.
+  expect(sdk.handed.map((one) => one.uuid)).toEqual([TURN, STEER]);
+
+  // The CLI preempts the turn and answers the steer: all of it is one turn, ended at the steer's result.
+  sdk.push(...rest);
+  await settle(100);
+  const state = ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as { snapshot: { state: Bag } }).snapshot.state;
+  const turns = (state.turns as Bag[]) ?? [];
+  expect(turns.map((one) => [one.id, one.state])).toEqual([[TURN, 'complete']]);
+  expect(state.activeTurn).toBeUndefined();
+  expect(state.steeringMessage).toBeUndefined();
+});
+
+/** A host with the Claude agent and one chat, and a way to dispatch to it. */
+async function hosted(name: string) {
+  sdk.reset();
+  const { claude } = await import('../src/claude.js');
+  const { createHost } = await import('../../sdk/src/host.js');
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-steer-host-'));
+  const host = createHost({ path: dir, agents: [claude({ paths: [dir] })] });
+  const client = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} } as never);
+  await client.handle({ method: 'initialize', params: { clientId: 'steer', protocolVersions: ['0.9.0'] } });
+  const uri = `ahp-session:/${name}`;
+  await client.handle({ method: 'createSession', params: { channel: uri, provider: 'claude', workingDirectory: dir } });
+  const opened = await client.handle({ method: 'subscribe', params: { channel: uri } }) as { snapshot: { state: { defaultChat: string } } };
+  const chatUri = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+  let seq = 0;
+  const dispatch = (action: Bag) => client.handle({ method: 'dispatchAction', params: { channel: chatUri, clientSeq: ++seq, action } });
+  const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as { snapshot: { state: Bag } }).snapshot.state;
+  return {
+    state,
+    start: (turnId: string, text: string) => { void dispatch({ type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text, origin: { kind: 'user' } } }); },
+    steer: async (id: string, text: string) => { await dispatch({ type: 'chat/pendingMessageSet', kind: 'steering', id, message: { text, origin: { kind: 'user' } } }); },
+  };
+}
+
+/*
+ * A steering message pushed at `message_start`, before the model wrote anything.
+ *
+ * The CLI 2.1.325 aborts the request, and its first result is an
+ * `error_during_execution` with `terminal_reason: aborted_streaming` that names
+ * the turn's prompt. The steering message is with the CLI, so that result ends
+ * nothing and shows nothing, as a `success` result of the same abort ends
+ * nothing; the turn ends at the result that names the steering message.
+ */
+it('keeps the turn open through the error result of a steering preempt before the model wrote anything', async () => {
+  const live = await hosted('steer-start');
+  const TURN = '276e5653-eacc-4ccc-a758-e844c30c59ae';
+  const STEER = '8069a7d8-b22c-4b05-b780-de7f2da81a8b';
+  const [first, rest] = splitAfter(fixture('claude-steer-message-start-2-1-325.jsonl'), (frame) => frame.type === 'stream_event' && (frame.event as Bag).type === 'message_start');
+  live.start(TURN, ALPHA_TEXT);
+  await settle(100);
+  sdk.push(...first);
+  await settle(100);
+  await live.steer(STEER, BETA_TEXT);
+  await settle(100);
+  expect(sdk.handed.map((one) => one.uuid)).toEqual([TURN, STEER]);
+
+  const result = rest.findIndex((frame) => frame.type === 'result');
+  sdk.push(...rest.slice(0, result + 1));
+  await settle(100);
+  // The abort ended nothing, and said nothing.
+  const during = await live.state();
+  expect((during.activeTurn as Bag | undefined)?.id).toBe(TURN);
+  expect(JSON.stringify(during)).not.toContain('ede_diagnostic');
+
+  sdk.push(...rest.slice(result + 1));
+  await settle(100);
+  const state = await live.state();
+  const turns = (state.turns as Bag[]) ?? [];
+  expect(turns.map((one) => [one.id, one.state])).toEqual([[TURN, 'complete']]);
+  expect(JSON.stringify(turns)).not.toContain('"kind":"error"');
+  expect(state.activeTurn).toBeUndefined();
+});
+
+it('still fails the turn on an error result that is no steering preempt', async () => {
+  const live = await hosted('steer-error');
+  const TURN = '276e5653-eacc-4ccc-a758-e844c30c59ae';
+  live.start(TURN, ALPHA_TEXT);
+  await settle(100);
+  sdk.push({ type: 'result', subtype: 'error_during_execution', is_error: true, terminal_reason: 'aborted_streaming', errors: ['boom'], user_message_uuids: [TURN] });
+  await settle(100);
+  const turns = ((await live.state()).turns as Bag[]) ?? [];
+  expect(turns.map((one) => [one.id, one.state])).toEqual([[TURN, 'error']]);
+});
+
+/*
+ * A turn whose CLI runs a command of its own for a background task's
+ * notification. The command's `result` names no prompt, and it must not end the
+ * host's turn, which would make the session decline every steering message
+ * until the CLI's real end.
+ */
+it('keeps the turn open through a result that names no prompt, and hands the CLI a steer after it', async () => {
+  const live = await hosted('steer-background');
+  const TURN = '1d4cb0b7-81c5-4122-9498-431be2c0ae6d';
+  const STEER = '98cbe69a-d2c0-4c61-9176-44186ba64471';
+  const frames = fixture('claude-steer-background-2-1-325.jsonl');
+  const [first] = splitAfter(frames, isToolCall);
+  const notification = frames.slice(frames.findIndex((frame, at) => at > 57 && frame.type === 'system' && frame.subtype === 'init'));
+  live.start(TURN, SLEEP_DONE_TEXT);
+  await settle(100);
+  sdk.push(...first);
+  await settle(100);
+  sdk.push(...notification);
+  await settle(100);
+  expect(((await live.state()).activeTurn as Bag | undefined)?.id).toBe(TURN);
+
+  await live.steer(STEER, BETA_TEXT);
+  await settle(100);
+  expect(sdk.handed.map((one) => one.uuid)).toEqual([TURN, STEER]);
+});

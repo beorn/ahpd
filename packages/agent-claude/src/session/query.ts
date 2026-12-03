@@ -1126,6 +1126,11 @@ export function createQuery(ctx: SessionContext): Query {
   };
 
   const consume = async (mine: ReturnType<typeof query>): Promise<void> => {
+    // Whether the command being answered named its prompts, as its `status`
+    // frame or first message said; unknown until one says.
+    let commandNamed: boolean | undefined;
+    // Whether any command of this CLI has named its prompts.
+    let namesPrompts = false;
     try {
       for await (const raw of mine) {
         // A CLI put away for the next send to start again is read no further,
@@ -1134,6 +1139,10 @@ export function createQuery(ctx: SessionContext): Query {
         if (ctx.rebind === mine || ctx.query !== mine || isClosed(mine)) break;
         const message = bag(raw as unknown);
         const type = str(message.type);
+        if ((type === 'system' && str(message.subtype) === 'status') || (type === 'stream_event' && str(bag(message.event).type) === 'message_start')) {
+          commandNamed = list(message.user_message_uuids).length > 0 || str(message.user_message_uuid) !== undefined;
+          if (commandNamed) namesPrompts = true;
+        }
         // Every message carries it, so this needs no particular one to arrive.
         // The CLI is kept under the id it writes as well, which a CLI that
         // named its own conversation says here first.
@@ -1491,7 +1500,24 @@ export function createQuery(ctx: SessionContext): Query {
            * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeMapSessionEvents.ts#L568-L577
            */
           const subtype = str(message.subtype);
-          const errorText = subtype === 'success'
+          /*
+           * The abort of a steering preempt, which is not a failure.
+           *
+           * A steering message sent at `priority: 'now'` aborts the request in
+           * flight, and a request aborted before the model wrote anything ends
+           * in an `error_during_execution` that names the turn's prompt. While a
+           * steering message of that turn is with the CLI, such a result ends
+           * nothing and shows nothing, as the `success` result of the same
+           * abort already does: the turn ends at the result that names the
+           * steering message. Any other error still fails the turn.
+           */
+          const named = list(message.user_message_uuids).map(String);
+          if (str(message.user_message_uuid) !== undefined) named.push(String(message.user_message_uuid));
+          const owners = named.map((uuid) => ctx.yielded.get(uuid)?.turnId);
+          const preempted = subtype === 'error_during_execution' && message.terminal_reason === 'aborted_streaming'
+            && running !== undefined && owners.includes(running)
+            && [...ctx.toYield, ...ctx.yielded.values()].some((pending) => pending.turnId === running && pending.steeringPendingId !== undefined);
+          const errorText = preempted ? undefined : subtype === 'success'
             ? (message.is_error === true ? str(message.result) ?? '' : undefined)
             : subtype === 'error_during_execution' ? list(message.errors).map(String).join('\n') : undefined;
           /*
@@ -1512,9 +1538,17 @@ export function createQuery(ctx: SessionContext): Query {
            * result that names none comes from a CLI that names nothing, and
            * answers every yielded entry.
            */
-          const named = list(message.user_message_uuids).map(String);
-          if (str(message.user_message_uuid) !== undefined) named.push(String(message.user_message_uuid));
-          const owners = named.map((uuid) => ctx.yielded.get(uuid)?.turnId);
+          /*
+           * A result that names no prompt, for a command whose own frames named
+           * none while the CLI names the prompts of the others, is a command of
+           * the CLI's own, such as the answer to a background
+           * task's notification. It answers no prompt of this host's, so it
+           * ends no turn and clears no yielded entry: a turn it ended while the
+           * CLI went on would leave steering declined until the CLI's real end.
+           */
+          const own = named.length === 0 && namesPrompts && commandNamed === false;
+          commandNamed = undefined;
+          if (own) continue;
           if (named.length === 0) ctx.yielded.clear();
           for (const uuid of named) ctx.yielded.delete(uuid);
           ctx.parentSdkUuid = undefined;
@@ -1649,7 +1683,7 @@ export function createQuery(ctx: SessionContext): Query {
           ctx.interrupted = false;
           // About the session rather than the turn: it reads into
           // `Status.Error` and into the summary, and the next turn clears it.
-          if (message.is_error === true && !stopped) ctx.failed = wrong ?? 'The turn failed';
+          if (message.is_error === true && !stopped && !preempted) ctx.failed = wrong ?? 'The turn failed';
           /*
            * The account's own answer for every window, asked once the turn has
            * ended and at most once a minute for each login. It is not awaited:

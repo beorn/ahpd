@@ -17,7 +17,9 @@ import { createHost } from '../src/host.js';
 import { memorySessions } from '../src/sessions/sessions.js';
 import { hostTools } from '../src/tools/index.js';
 import { echo } from '../../../examples/echo/agent.js';
-import type { Agent, BoundTool, Start } from '../src/types/agent.js';
+import type { Turn } from '@microsoft/agent-host-protocol';
+import type { Agent, BoundTool, Listed, Start } from '../src/types/agent.js';
+import type { WireTurn } from '../src/types/wire.js';
 import type { AutomationStore } from '../src/types/automations.js';
 import type { Bag } from '../src/types/common.js';
 import type { HostOptions } from '../src/types/host.js';
@@ -85,6 +87,16 @@ interface Counts {
   running?: Map<string, number>;
   /** What the backend's probe waits on before it answers what it offers. */
   probing?: Promise<void>;
+  /** The conversation id the backend names, where it differs from the one the host chose. */
+  nativeId?: string;
+  /** Whether a turn sent now ends in a failure, before the backend has answered it. */
+  failTurn?: boolean;
+  /** Turns the backend keeps under its native id, answered where the transcript has none. */
+  keptTurns?: Bag[];
+  /** Whether the backend handshakes when a turn is sent, as one that names its conversation at the prompt. */
+  handshakeOnTurn?: boolean;
+  /** Whether the backend handshakes inside `create`, before the host holds the chat. */
+  handshakeInCreate?: boolean;
 }
 
 /** The echo backend, counting the sessions it starts and resumes. */
@@ -99,10 +111,25 @@ const counted = (dir: string, counts: Counts): Agent => {
         return await (base.probe as NonNullable<Agent['probe']>)();
       },
     }),
-    transcript: async (id: string) => {
+    transcript: async (id: string): Promise<WireTurn<Turn>[] | undefined> => {
       if (counts.slowTranscript !== undefined && counts.starts.length > counts.slowTranscript.after) await counts.slowTranscript.until;
-      return await base.transcript?.(id);
+      const turns = await base.transcript?.(id);
+      // The failed turns this backend keeps are assembled as `Bag`s, as an
+      // example's are; the port's own literals are checked where they are built.
+      return turns === undefined || turns.length === 0 ? counts.keptTurns as WireTurn<Turn>[] | undefined : turns;
     },
+    /*
+     * The conversation the backend named, asked for by its own id, as an ACP
+     * server answers a load: it exists from the moment the backend started it,
+     * a turn that failed or none.
+     */
+    ...(counts.nativeId === undefined ? {} : {
+      find: async (id: string): Promise<Listed | undefined> => {
+        if (id !== counts.nativeId) return undefined;
+        const at = new Date().toISOString();
+        return { id, title: 'Echo session', createdAt: at, modifiedAt: at, workingDirectories: [] };
+      },
+    }),
     create: (start: Start): Session => {
       if (start.resume !== undefined && counts.failResume === true) throw new Error('The conversation could not be loaded');
       counts.starts.push(start.resume);
@@ -110,11 +137,40 @@ const counted = (dir: string, counts: Counts): Agent => {
       counts.tools?.set(start.chatUri, start.tools ?? []);
       const running = counts.running ??= new Map<string, number>();
       running.set(start.uri, (running.get(start.uri) ?? 0) + 1);
-      const session = base.create(start);
+      if (counts.handshakeInCreate === true) start.onHandshake?.();
+      const native = counts.nativeId;
+      // The fake backend keeps the conversation under the name it named, as a
+      // real one does: a first start told no native id is named one anyway.
+      const session = base.create(native === undefined || start.resume !== undefined ? start : { ...start, resume: native });
       const holds = (turnId: string): boolean => session.allTurns().some((turn) => turn.id === turnId);
+      // The turns this fake refused, which its conversation still holds: a
+      // chat with no conversation yet is one the host never sleeps.
+      const failed: Bag[] = [];
       return {
         ...session,
+        // A backend that names its conversation its own way, as an ACP server
+        // does, so the id a restart resumes is not the one this host chose.
+        ...(native === undefined ? {} : { agentId: () => native }),
         ...(counts.forks === true ? { forkPoint: (turnId: string) => (holds(turnId) ? `end:${turnId}` : undefined) } : {}),
+        ...(counts.failTurn !== true && counts.handshakeOnTurn !== true ? {} : {
+          sendMessage: (turnId: string, text: string): void => {
+            if (counts.handshakeOnTurn === true) start.onHandshake?.();
+            if (counts.failTurn !== true) {
+              session.sendMessage(turnId, text);
+              return;
+            }
+            const turn: Bag = { id: turnId, startedAt: new Date().toISOString(), message: { text }, state: 'error' };
+            failed.push(turn);
+            (counts.keptTurns ??= []).push(turn);
+            start.emit('chat', {
+              type: 'chat/error',
+              turnId,
+              duration: 0,
+              part: { kind: 'error', error: { errorType: 'turnFailed', message: 'the turn failed' } },
+            });
+          },
+        }),
+        ...(counts.failTurn !== true ? {} : { allTurns: () => [...session.allTurns(), ...failed] }),
         close: (reason?: 'dispose' | 'stopping') => {
           counts.closes += 1;
           running.set(start.uri, (running.get(start.uri) ?? 1) - 1);
@@ -230,6 +286,89 @@ it('wakes a sleeping session on a prompt and answers with the earlier conversati
   expect(counts.starts).toEqual([undefined, 'one']);
   const turns = await turnsOf(one.chat);
   expect(turns.map((turn) => (turn.message as Bag).text)).toEqual(['hello one', 'again']);
+});
+
+it('keeps the native id a backend named when a session wakes with no turn between', async () => {
+  const counts: Counts = { starts: [], closes: 0, nativeId: 'native-one' };
+  const { client, open, sleep, kept } = await serving(counts);
+  const one = await open('one');
+  const rowId = (): string | undefined => kept.chats('one').find((chat) => chat.uri === one.chat)?.backendId;
+  // The backend named its conversation at the turn's end, which is the id a
+  // restart resumes.
+  expect(rowId()).toBe('native-one');
+
+  // A rename wakes the session and runs no turn in it.
+  await sleep(one);
+  const wakeByTitle = async (title: string): Promise<void> => {
+    const before = counts.starts.length;
+    await client.handle({ method: 'dispatchAction', params: { channel: one.channel, clientSeq: 50, action: { type: 'session/titleChanged', title } } });
+    await until(() => counts.starts.length > before, 'the wake');
+    // The session's own chat is resumed as the conversation the backend
+    // named, not as the id this host chose.
+    expect(counts.starts[before]).toBe('native-one');
+    expect(rowId()).toBe('native-one');
+  };
+  await wakeByTitle('one again');
+
+  // Asleep again with no turn between, and woken the same way: the row still
+  // names the backend's conversation, so the second wake resumes it.
+  await sleep(one);
+  await wakeByTitle('one once more');
+});
+
+it('gives a new session\'s default chat the host session id before its first turn', async () => {
+  const counts: Counts = { starts: [], closes: 0 };
+  const { client, read, kept } = await serving(counts);
+  const channel = 'ahp-session:/fresh';
+  await client.handle({ method: 'createSession', params: { channel, provider: 'echo' } });
+  const chat = String((await read(channel)).defaultChat);
+  // The backend has named nothing yet, so a resume of this chat is the id the
+  // host chose.
+  expect(kept.chats('fresh').find((one) => one.uri === chat)?.backendId).toBe('fresh');
+});
+
+it('keeps the id a backend named when its first turn fails, and a wake resumes it', async () => {
+  const counts: Counts = { starts: [], closes: 0, nativeId: 'native-one', failTurn: true };
+  const { client, sleep, prompt, kept, read } = await serving(counts);
+  const channel = 'ahp-session:/one';
+  await client.handle({ method: 'createSession', params: { channel, provider: 'echo' } });
+  const chat = String((await read(channel)).defaultChat);
+  const rowId = (): string | undefined => kept.chats('one').find((one) => one.uri === chat)?.backendId;
+
+  await prompt(chat, 'hello');
+  await until(() => rowId() === 'native-one', 'the id from the failed turn');
+
+  // The failed turn wrote the id the backend named; a wake resumes that, not
+  // the one this host chose.
+  await sleep({ channel, chat });
+  counts.failTurn = false;
+  const before = counts.starts.length;
+  await prompt(chat, 'again');
+  await until(() => counts.starts.length > before, 'the wake');
+  expect(counts.starts[before]).toBe('native-one');
+});
+
+it('writes the id at a handshake during a first turn, before the turn ends', async () => {
+  const counts: Counts = { starts: [], closes: 0, nativeId: 'native-one', handshakeOnTurn: true, pace: 200 };
+  const { client, read, kept, prompt } = await serving(counts);
+  const channel = 'ahp-session:/one';
+  await client.handle({ method: 'createSession', params: { channel, provider: 'echo' } });
+  const chat = String((await read(channel)).defaultChat);
+
+  await prompt(chat, 'hello');
+  // The turn is still running, and the row already names the conversation the
+  // backend said it is.
+  expect(((await read(chat)).turns ?? []) as Bag[]).toHaveLength(0);
+  expect(kept.chats('one').find((one) => one.uri === chat)?.backendId).toBe('native-one');
+});
+
+it('keeps the native id from a handshake inside create before the first prompt', async () => {
+  const counts: Counts = { starts: [], closes: 0, nativeId: 'native-one', handshakeInCreate: true };
+  const { client, read, kept } = await serving(counts);
+  const channel = 'ahp-session:/fresh';
+  await client.handle({ method: 'createSession', params: { channel, provider: 'echo' } });
+  const chat = String((await read(channel)).defaultChat);
+  expect(kept.chats('fresh').find((one) => one.uri === chat)?.backendId).toBe('native-one');
 });
 
 it('gives the turn that woke a session the origin of the prompt that woke it', async () => {

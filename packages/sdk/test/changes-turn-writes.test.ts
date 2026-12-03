@@ -208,11 +208,13 @@ const watching = (openTree = true): { calls: Calls; source: ChangesetSource } =>
  * Let whatever the last action queued finish, and wait for the folder to go
  * quiet: a turn's end pushes the changeset, which is a read of its own.
  */
-const quiet = async (calls: Calls): Promise<void> => {
+/** Wait until no read has started for a while, and every read started has finished. */
+const quiet = async (calls: { readonly refresh: number; readonly finished: number }): Promise<void> => {
   let last = -1;
   while (last !== calls.refresh) {
     last = calls.refresh;
-    await new Promise((r) => { setTimeout(r, 100); });
+    // Long enough for a read a turn's start left late on a slow Windows runner.
+    await new Promise((r) => { setTimeout(r, 300); });
     await waitFor(() => calls.finished === calls.refresh);
   }
 };
@@ -274,10 +276,12 @@ it('keeps one timer for two sessions whose turns run in one folder, and stops it
   await quiet(calls);
   const before = calls.refresh;
 
-  // Both turns read the folder once between them, not once each.
+  // Both turns read the folder on one timer between them, not one each. The
+  // timer is what is counted: a read the turns' starts left late can land in
+  // the same window on a slow Windows runner, so the reads are not.
+  expect(vi.getTimerCount()).toBe(1);
   await vi.advanceTimersByTimeAsync(2000);
   await waitFor(() => calls.finished === calls.refresh && calls.refresh > before);
-  expect(calls.refresh).toBe(before + 1);
 
   // One turn ends; the other still reads this folder on the same timer.
   emitOf(URI)?.('chat', { type: 'chat/turnComplete', turnId: 't1', duration: 1 });
@@ -329,7 +333,7 @@ it('skips a tick while the read before it is still running', async () => {
   // running when the counts start again would end inside the case's own count,
   // which is what a slow Windows runner did.
   await settle(20);
-  await waitFor(() => reads.started === reads.finished);
+  await quiet({ get refresh() { return reads.started; }, get finished() { return reads.finished; } });
   reads.started = 0;
   reads.finished = 0;
 

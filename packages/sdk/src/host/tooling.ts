@@ -28,7 +28,7 @@ import { withCustomizationSourceUri } from '../vscode/customizationsourceuri.js'
 import { filterChatConfigValues } from './chatconfig.js';
 import type { ConfigSchema } from './chatconfig.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
-import { agentRefusal, need, noProvider } from './common.js';
+import { agentRefusal, mapAtMost, need, noProvider, pathKey } from './common.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { asksForTool } from './permissions.js';
 import { HOST_ASK } from './asking.js';
@@ -2681,6 +2681,34 @@ export function createTooling(ctx: HostContext): Tooling {
   };
 
   /**
+   * The folders of a chat that `isolate_session` can move, and its first
+   * folder when it is one of them.
+   *
+   * A folder is passable where it is a local Git checkout and no worktree of
+   * the session was cut from its checkout yet, which is VS Code's rule. The
+   * repository lookups run side by side, five at a time, as its host's do.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L13730-L13762
+   */
+  const isolatableFoldersOf = async (uri: string, chatUri: string): Promise<{ folders: string[]; primary?: string }> => {
+    const folders = (sessions.get(uri)?.chats.get(chatUri)?.workingDirectories() ?? []).map(localPath);
+    if (folders.length === 0) return { folders: [] };
+    const treeRoots = new Set([ctx.worktreeOf(uri), ...(kept.additionalWorktrees?.(idOf(uri)) ?? [])]
+      .flatMap((one) => (one === undefined ? [] : [pathKey(one.path)])));
+    const port = options.worktrees;
+    const roots: (string | undefined)[] = port === undefined
+      ? folders.map(() => undefined)
+      : await mapAtMost(folders, 5, (folder) => port.repository(folder).catch(() => undefined));
+    const isolatable = folders.filter((_folder, index) => {
+      const root = roots[index];
+      return root !== undefined && !treeRoots.has(pathKey(root));
+    });
+    return {
+      folders: isolatable,
+      ...(isolatable[0] === folders[0] ? { primary: folders[0] } : {}),
+    };
+  };
+
+  /**
    * Archive a chat, or the whole session for its default chat or a session link.
    *
    * The host's own bit, through the same function a client's archive action
@@ -2789,6 +2817,7 @@ export function createTooling(ctx: HostContext): Tooling {
       }
     },
     isolation: isolationOf,
+    isolatableFolders: () => isolatableFoldersOf(uri, chatUri),
     create: async (asked) => {
       /*
        * The chain this session is part of, and the budget it spends.
@@ -2856,7 +2885,7 @@ export function createTooling(ctx: HostContext): Tooling {
         // the first send. None named, the daemon's `workspacelessFolder` says
         // where it works.
         const where = asked.workingDirectory ?? await scratchFolder(made);
-        await resolveCreatedSessionConfig(made, where, config);
+        await resolveCreatedSessionConfig(made, where, config, undefined, false, 1);
         // The owner of the session this one was made inside, which is what a
         // tool acting for somebody means: the work is theirs whichever session
         // it ends up running in. And the session, chat and turn it was made
@@ -2926,7 +2955,7 @@ export function createTooling(ctx: HostContext): Tooling {
       await removeSession(session, by?.principal ?? by?.owner);
     },
     archive: async (session, chat) => archiveOf(session, chat),
-    setWorkspace: (directory, isolation) => {
+    setWorkspace: (directory, isolation, folders) => {
       /*
        * The connection that asked, kept beside the move.
        *
@@ -2941,6 +2970,7 @@ export function createTooling(ctx: HostContext): Tooling {
         chat: chatUri,
         directory: localPath(directory),
         isolation,
+        ...(folders === undefined ? {} : { folders: folders.map(localPath) }),
         ...(sender === undefined ? {} : { sender }),
       });
       // Whether its chats may move, which a session changing its workspace's may not.
@@ -3139,6 +3169,8 @@ export function createTooling(ctx: HostContext): Tooling {
         }
       },
       isolation: isolationOf,
+      // No session, so no chat with folders of its own that this call could move.
+      isolatableFolders: async () => ({ folders: [] }),
       create: async (asked) => {
         // No chain and no budget: a session made here belongs to the caller,
         // has no parent, and spends nothing a budget keeps.
@@ -3163,7 +3195,7 @@ export function createTooling(ctx: HostContext): Tooling {
         };
         // None named, the daemon's `workspacelessFolder` says where it works.
         const where = asked.workingDirectory ?? await scratchFolder(made);
-        await resolveCreatedSessionConfig(made, where, config);
+        await resolveCreatedSessionConfig(made, where, config, undefined, false, 1);
         await createProviderSession(made, provider, config, where, undefined, undefined, undefined, asked.title,
           sender === undefined ? undefined : forWhom(sender, caller.principal));
         ctx.oweTree(made, {}, () => ({}));

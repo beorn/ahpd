@@ -1,7 +1,7 @@
 ---
 title: A client forwards its Git setup and agents into a dev container
 domain: container
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -64,6 +64,7 @@ agent in the container -> SSH_AUTH_SOCK / git credential helper -> nested host s
 | ahpd serves `vscode.clientForwarding` and asks the client through `vscode/forwarding/*` | Softov, 2026-11-30, in the brief | 01, 02 |
 | Only the nested host of a relayed dev container serves it; the outer host and other computers get nothing | Softov, 2026-12-01: "Dev container's nested host" | 01, 04 |
 | One root key, for root only, copied into the nested host's config | Softov, 2026-12-01: "Root only" | 01, 04 |
+| The key reaches the nested host as the start flag `--client-forwarding`, held by the root config store and not written to the file | Softov, 2026-12-02: "Start flag" | 04 |
 | The key is off by default | Softov, 2026-11-30, in the brief | 01 |
 | Forwarding wins while the key is on; the rule of the brief "A machine never holds the git token" holds while it is off | Softov, 2026-12-01: "Forwarding wins while on" | 01, 04 |
 | The client's whole global Git configuration is copied where the container has none, as VS Code does | Softov, 2026-12-01: "As VS Code" | 02 |
@@ -72,6 +73,7 @@ agent in the container -> SSH_AUTH_SOCK / git credential helper -> nested host s
 | The capture redacts forwarded credentials, Git configuration and agent data | Softov, 2026-11-30, in the brief | 03 |
 | The method names, shapes and capability key are VS Code's | (defaulted: `clientForwardingProtocol.ts` L18-L77) | 01 |
 | The root key is `clientForwarding`, a boolean beside `shellAuthentication` | (defaulted: the sibling's shape; VS Code's host starts with `--client-forwarding`) | 01 |
+| A plugin reads only whether `clientForwarding` is on, through a narrow reader on its context | Softov, 2026-12-02: "Narrow reader" | 04 |
 | The variables reach the processes the host starts, agents and shells, through the seam shell authentication uses | [code://packages/sdk/src/host/spawn.ts#L1196](../../../../packages/sdk/src/host/spawn.ts#L1196) | 01 |
 | A command the outer host runs by `docker exec` gets none | [code://packages/sdk/src/host/shells.ts#L268](../../../../packages/sdk/src/host/shells.ts#L268) | 01 |
 | The sockets live in an owner-only folder under `/tmp`, removed when the key goes off | (defaulted: shell authentication and VS Code `_getFolder`) | 01 |
@@ -92,10 +94,10 @@ agent in the container -> SSH_AUTH_SOCK / git credential helper -> nested host s
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - The host serves client forwarding](task-01-the-host-serves-client-forwarding.md) | todo | - |
-| [02 - The client's Git configuration is copied](task-02-the-clients-git-config-is-copied.md) | todo | 01 |
-| [03 - The capture redacts forwarding](task-03-the-capture-redacts-forwarding.md) | todo | 01 |
-| [04 - A dev container's host forwards](task-04-a-dev-container-host-forwards.md) | todo | 01, 02 |
+| [01 - The host serves client forwarding](task-01-the-host-serves-client-forwarding.md) | done | - |
+| [02 - The client's Git configuration is copied](task-02-the-clients-git-config-is-copied.md) | done | 01 |
+| [03 - The capture redacts forwarding](task-03-the-capture-redacts-forwarding.md) | done | 01 |
+| [04 - A dev container's host forwards](task-04-a-dev-container-host-forwards.md) | done | 01, 02 |
 
 ## Risks and tradeoffs
 
@@ -105,16 +107,16 @@ agent in the container -> SSH_AUTH_SOCK / git credential helper -> nested host s
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-host-serves-client-forwarding.md](task-01-the-host-serves-client-forwarding.md).
+- **Done so far:** 01, the host serves client forwarding. That is the root key, the sockets, the helper, the client registry, the sandbox and owner rules, and the tests. 02, the client's Git configuration is copied. That is the identity, the copy marker, the dropped helpers and the GPG keys. 03, the capture redacts forwarding. That is the data, the credential input and the two results. 04, a dev container's host forwards. That is the narrow reader, the `--client-forwarding` start flag with the store's held key, the docs and the hand check.
+- **Next action:** the hand check in [.project/pending/client-forwarding-checks.md](../../../pending/client-forwarding-checks.md) with container/02 task 01.
 - **Open questions:** none.
-- **Watch out for:** [host/20261202-0142-credentials-stay-out-of-logs](../../host/20261202-0142-credentials-stay-out-of-logs/plan.md) edits the same replacer in `wire.ts`. [host/20261202-0142-a-spawned-agent-gets-an-allowlisted-env](../../host/20261202-0142-a-spawned-agent-gets-an-allowlisted-env/plan.md) filters the daemon's environment. The variables this plan adds are the host's own, and go on after that filter.
+- **Watch out for:** the key reaches the nested host only as the `--client-forwarding` start flag, because a host's root config comes only from its `root-config.json` store and client pushes. The hand check must show that the nested host applies it. [host/20261202-0142-credentials-stay-out-of-logs](../../host/20261202-0142-credentials-stay-out-of-logs/plan.md) edits the same replacer in `wire.ts`. [host/20261202-0142-a-spawned-agent-gets-an-allowlisted-env](../../host/20261202-0142-a-spawned-agent-gets-an-allowlisted-env/plan.md) filters the daemon's environment. The variables this plan adds are the host's own, and go on after that filter.
 
 ## Final verification checklist
 
 - [ ] A test: a client that says `vscode.clientForwarding` is answered with it only while the root key is on.
 - [ ] A test: a process the host starts gets `SSH_AUTH_SOCK` and the credential helper, and a sandboxed session makes both answer nothing.
 - [ ] A test: the capture of a forwarding exchange holds no credential, configuration or agent data.
-- [ ] A test: the nested host's config carries the outer root key.
+- [ ] A test: the nested host's start line carries `--client-forwarding` while the outer root key is on.
 - [ ] The hand check in `.project/pending/` passes with a 1.148 window.
 - [ ] `pnpm typecheck`, `pnpm boundary`, and the sdk, server and computer suites, one at a time.

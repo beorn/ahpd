@@ -52,6 +52,11 @@ export interface Options {
   host: string;
   /** Serve one connection over this process's own stdin and stdout. */
   stdio: boolean;
+  /**
+   * Start with the root key `clientForwarding` on, as a host of a dev
+   * container is started. The key is held, not written to the state file.
+   */
+  clientForwarding: boolean;
   /** The directories whose sessions this host serves, the first being the default. */
   paths: string[];
   /**
@@ -677,6 +682,11 @@ export const serverFields = {
     type: 'boolean',
     description: 'Serve one connection over stdin and stdout instead of binding a port. This is how a host runs inside a container for another host to carry: one line of JSON per frame, no token, and the connection is this host itself.',
   },
+  clientForwarding: {
+    type: 'boolean',
+    description: 'Start with the root key clientForwarding on, so this host forwards its client\'s Git configuration, Git credentials and SSH and GPG agents. A window that changes the key afterwards wins. This is how the host of a dev container is started while the outer host has the key on.',
+    cli: { negatable: false },
+  },
   paths: {
     type: 'array',
     title: 'Folders',
@@ -1174,7 +1184,7 @@ export const serverFields = {
 const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'childEnvPass', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs'] as const;
 
 /** The flags that mean something only when typed, which the file does not set. */
-const TYPED_ONLY = ['stdio', 'configFile', 'noPlugins', 'noCwd', 'pluginOptions'] as const;
+const TYPED_ONLY = ['stdio', 'configFile', 'noPlugins', 'noCwd', 'clientForwarding', 'pluginOptions'] as const;
 
 /** A copy of `fields` without the keys named. */
 const without = <T extends Record<string, Field>, K extends keyof T>(fields: T, keys: readonly K[]): Omit<T, K> =>
@@ -1682,6 +1692,7 @@ const noCwd = input['noCwd'] === true;
     port: given('port') ?? 9187,
     host: given('host') ?? '127.0.0.1',
     stdio: input['stdio'] === true,
+    clientForwarding: input['clientForwarding'] === true,
     paths,
     ...(startFolder === undefined ? {} : { startFolder }),
     noCwd,

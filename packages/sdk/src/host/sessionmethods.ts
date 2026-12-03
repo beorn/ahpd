@@ -249,6 +249,20 @@ export function createChatMover(ctx: HostContext): (
     ctx.keepChatOwnConfigValues(into, chatUri, ownValues);
     // The peers it works beside, which are the chat's own from here on.
     if (folders !== undefined) beside.set(chatUri, folders);
+    /*
+     * The trees the chat's own move made go with it: a tree left with the
+     * session the chat left would keep the one it joined from offering it as
+     * a folder, and would be removed with a session nobody works in it from.
+     * A chat moved back keeps the record it already has once.
+     */
+    const sourceTrees = kept.additionalWorktrees?.(idOf(found.uri)) ?? [];
+    const carriedTrees = sourceTrees.filter((one) => one.chat === chatUri);
+    if (carriedTrees.length > 0) {
+      kept.setAdditionalWorktrees?.(idOf(found.uri), sourceTrees.filter((one) => one.chat !== chatUri));
+      const destinationTrees = kept.additionalWorktrees?.(idOf(into)) ?? [];
+      const knownTrees = new Set(destinationTrees.map((one) => one.path));
+      kept.setAdditionalWorktrees?.(idOf(into), [...destinationTrees, ...carriedTrees.filter((one) => !knownTrees.has(one.path))]);
+    }
     ctx.chatRelaunches.set(chatUri, {
       credentials: tokensFor(serving.provider),
       directory: ctx.chatRelaunches.get(chatUri)?.directory ?? held.workingDirectory,
@@ -1594,7 +1608,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           // The folder an agent trusted, kept before the backend starts, as a
           // plugin's trusted start keeps it, so a restart trusts it again.
           if (placed?.trusted === true) kept.setTrustedFolder?.(idOf(uri), where);
-          await resolveCreatedSessionConfig(uri, where, config, connection.principal);
+          await resolveCreatedSessionConfig(uri, where, config, connection.principal, false, peers.length + 1);
           /*
            * Checked before the machine is made, so a refused session makes
            * none, against the computer the client asked for and the scope the
@@ -2300,9 +2314,20 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       const asked = one ?? (Array.isArray(params.workingDirectories)
         ? params.workingDirectories.find((entry) => typeof entry === 'string')
         : undefined);
+      /*
+       * How many folders the session will start with, when this form names
+       * them: `worktreeFolders` is offered unless that is fewer than two. A
+       * form that names no folder leaves the count out, as a session not yet
+       * created does not know its other folders.
+       */
+      const named = Array.isArray(params.workingDirectories)
+        ? params.workingDirectories.filter((entry) => typeof entry === 'string').length
+        : undefined;
+      const folderCount = named ?? (typeof one === 'string' ? 1 : undefined);
       const mine = await isolating(
         typeof asked === 'string' ? localPath(asked) : dir,
         typeof answered.isolation === 'string' ? answered.isolation : undefined,
+        folderCount,
       );
       /*
        * The same picker a session of this host's own is created with, asked

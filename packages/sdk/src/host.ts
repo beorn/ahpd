@@ -95,6 +95,7 @@ import { localPath, uriOf } from './resources/fileuri.js';
 import { createLifecycle } from './host/lifecycle.js';
 import { createTooling } from './host/tooling.js';
 import { createAsking } from './host/asking.js';
+import { createClientForwarding, FORWARDING_CLOSE, FORWARDING_DATA } from './host/forwarding.js';
 import { createShellAuthentication } from './host/shellauth.js';
 import { createTerminalMethods, createTerminals } from './host/terminals.js';
 import { createShells } from './host/shells.js';
@@ -1955,6 +1956,14 @@ export function createHost(options: HostOptions): Host {
    */
   ctx.shellAuth = createShellAuthentication(ctx);
   void ctx.shellAuth.update();
+  /*
+   * The sockets and helper a client's Git credentials and agents are reached
+   * through. Built after the root and the owners, which say whether it is on
+   * and whose clients may serve; off until the setting is on, so the default
+   * has nothing listening.
+   */
+  ctx.forwarding = createClientForwarding(ctx);
+  void ctx.forwarding.update();
   Object.assign(ctx, createCatalogue(ctx));
   ctx.keepAwake = createKeepAwake(options.keepAwake, () => ctx.rootConfig[KEEP_AWAKE_KEY], () => ctx.activeCount() > 0);
   // Under its own name, because a config change in `dispatch` starts it, which
@@ -2522,6 +2531,8 @@ export function createHost(options: HostOptions): Host {
         // The helpers first: a prompt waits on a person the closing host will
         // not ask, and the socket and the files go with it.
         going.push(step('shell authentication', () => ctx.shellAuth.close()));
+        // Every forwarded agent connection goes with the sockets it came through.
+        going.push(step('client forwarding', () => ctx.forwarding.close()));
         // Stopped rather than disposed: a daemon going down is a host that
         // comes back, and it resumes these sessions from the store. A backend
         // running nested in a machine is told to end its transport alone, so
@@ -2874,6 +2885,9 @@ export function createHost(options: HostOptions): Host {
         'tcp/data': (params) => { conn.tcp.received('tcp/data', params); },
         'tcp/eof': (params) => { conn.tcp.received('tcp/eof', params); },
         'tcp/reset': (params) => { conn.tcp.received('tcp/reset', params); },
+        /** What a client's Git credential helper or agent says, in the protocol's base64. */
+        [FORWARDING_DATA]: (params) => { ctx.forwarding.receiveData(connection, params); },
+        [FORWARDING_CLOSE]: (params) => { ctx.forwarding.receiveClose(connection, params); },
       };
       const handle = async (request: Request, defer?: Defer): Promise<unknown> => {
           /*
@@ -3026,6 +3040,8 @@ export function createHost(options: HostOptions): Host {
             }
           }
           const departed = connections.delete(connection);
+          // What it forwarded is not served by a connection that is gone.
+          ctx.forwarding.clientGone(connection);
           if (departed) updateUsersWatch();
           // Said once, however often the close is asked for.
           if (departed && connection.socket !== undefined) clientsChanged({ socket: connection.socket, joined: false });

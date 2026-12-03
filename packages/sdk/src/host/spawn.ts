@@ -1285,15 +1285,18 @@ export function createSpawn(ctx: HostContext): Spawn {
     const machine = computerId(config.computer);
     const offHost = machine !== undefined && options.computers?.remote?.(machine) === true;
     /*
-     * The shell authentication variables this chat's agent process is given.
+     * The shell authentication and client forwarding variables this chat's
+     * agent process is given.
      *
-     * Only a chat on this host: the helper reaches a socket here, and a
-     * process in a machine cannot. A host inside a machine gives its own when
-     * its own setting is on.
+     * Only a chat on this host: the helper and the forwarded sockets are this
+     * host's, and a process in a machine cannot reach them. A host inside a
+     * machine gives its own when its own settings are on.
      */
     // The base an agent program is spawned from, built once for this session.
     const childBase = childEnvironment(process.env, options.childEnvPass);
-    const helperEnv = machine === undefined ? ctx.shellAuth.envFor(chatUri, childBase.env) : {};
+    const helperEnv = machine === undefined
+      ? { ...ctx.shellAuth.envFor(chatUri, childBase.env), ...ctx.forwarding.envFor(chatUri, childBase.env) }
+      : {};
     /*
      * A machine whose port can hand over a socket, which is a node that dialled
      * this host: the host inside it is reached over that socket instead of a
@@ -2019,24 +2022,10 @@ export function createSpawn(ctx: HostContext): Spawn {
           raiseTurnEnd({ session: uri, channel: chatUri, turnId: turn, reason: endingOf(chatUri, action), ...(sender === undefined ? {} : { sender }) });
         }
         /*
-         * The harness a transcript is written under, kept as soon as the
-         * backend has said what that id is.
-         *
-         * Claude names the transcript from the stream, so a fork, and a
-         * session whose id the host chose and the backend did not, have no id
-         * of their own until a turn has run - and a fork has none at all,
-         * because `recordSessionProvider` is called before anything is said. Only when
-         * the store does not already say it: a row rewritten on every turn is
-         * a store written to for nothing.
-         *
-         * And the chat's own record, from the same answer: a chat whose URI
-         * names no id the backend took, and a fork that was asked for a copy
-         * under a name of its own, run under an id this host never chose. What
-         * a restart resumes is read from the record, so a record holding the
-         * name that was asked for instead is a resume of a conversation that
-         * does not exist.
+         * The name the backend keeps the conversation under, kept wherever the
+         * backend says it: at the handshake and at every turn's end.
          */
-        if (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled') {
+        if (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled' || action.type === 'chat/error') {
           keepBackendId();
         }
         /*
@@ -2423,12 +2412,14 @@ export function createSpawn(ctx: HostContext): Spawn {
      *
      * The store is what knows a session's chats: which session a chat's own
      * URI belongs to, which of them a client gets when it names none, and what
-     * a restart starts again. The backend id is the one this start was handed,
-     * and the session's own id for the chat that is the session - until the
-     * backend answers with its own, which the chat's own emit records.
+     * a restart starts again. A row that is already there keeps the id it
+     * holds, which is the backend's own once the backend has named it; a row
+     * that is new starts with the id this start was handed, and the session's
+     * own id for the chat that is the session. The store answers both from
+     * what it holds, so only an id a caller actually named is passed here.
      */
     ctx.keepChat(
-      uri, chatUri, chatId ?? idOf(uri), held.defaultChat === chatUri,
+      uri, chatUri, chatId, held.defaultChat === chatUri,
       foreign ? agent.provider : undefined, foreign ? config : undefined,
       conversation,
     );

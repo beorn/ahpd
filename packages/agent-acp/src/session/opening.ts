@@ -1,6 +1,6 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
-import { childEnvironment, highteaTools, machineAsked, machineBase, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef, withMcpServerLogs } from '@ahpd/sdk';
+import { childEnvironment, highteaTools, idOf, machineAsked, machineBase, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef, withMcpServerLogs } from '@ahpd/sdk';
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
@@ -605,6 +605,11 @@ const AUTH_REQUIRED = RequestError.authRequired().code;
 
 /** How long past the kill grace an opening waits for a predecessor's custody before refusing (#34599). */
 const ADMIT_MARGIN_MS = 2000;
+/**
+ * The code ACP answers a load or a resume of a session the server does not hold
+ * with, read off the SDK for the same reason as `AUTH_REQUIRED`.
+ */
+const NOT_FOUND = RequestError.resourceNotFound().code;
 
 export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions): Opening {
   const { options, provider, start, cwd, replay } = ctx;
@@ -1091,6 +1096,29 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       const died = ctx.acpSessionId !== undefined;
       const reopen = ctx.acpSessionId ?? start.resume;
       /*
+       * A conversation this server starts rather than one it is handed.
+       *
+       * Two places want one: a session with none to continue, and a session
+       * whose legacy placeholder id the server does not hold. The second keeps the host's
+       * turns on screen, because they are this bridge's record and the new
+       * conversation is what the turns from here on are said into.
+       */
+      let openingMeta: Record<string, unknown> | undefined;
+      const startConversation = async (): Promise<void> => {
+        const created = await connection.newSession({
+          cwd: told,
+          mcpServers: servers,
+          ...extra,
+        });
+        assertCurrent();
+        ctx.acpSessionId = created.sessionId;
+        openingMeta = openedMetaOf(created);
+        ctx.learnModes(created.modes);
+        ctx.learnConfigOptions(created.configOptions);
+        ctx.learnModels(created);
+        await ctx.sendAsked({ connection, sessionId: created.sessionId }, values);
+      };
+      /*
        * A fork copies the conversation into a new one of its own.
        *
        * Asked first, because it is the one case where the session the server
@@ -1105,7 +1133,6 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        * Only the first open forks. A reopen after a death continues the copy
        * the fork made, and never forks again.
        */
-      let openingMeta: Record<string, unknown> | undefined;
       if (start.forkAt !== undefined && !died) {
         if (start.resume === undefined) {
           throw new Error(`${provider}: a fork names the conversation it copies, and this one named no session`);
@@ -1158,35 +1185,42 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           mcpServers: servers,
           ...extra,
         };
-        let sessionId = reopen;
-        const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch(async (why: unknown) => {
-          if (!ctx.neverSpoken || held.length > 0 || ctx.turns.length > 0 || replay.length > 0 || !isNoRollout(why, reopen)) throw why;
-          const created = await connection.newSession({ cwd: told, mcpServers: servers, ...extra });
-          sessionId = created.sessionId;
-          return created;
+        /*
+         * A record written before this backend named its own conversation holds
+         * the host's session id, and a server answering a load or a resume with
+         * "no such session" for that id is answering for a name this bridge
+         * derived rather than one a person chose. Opening a new conversation
+         * keeps the host's turns on screen, and the new id goes into the record
+         * at the handshake. Every other missing id stays the failure it was:
+         * a native id that names nothing is a conversation lost, and a new one
+         * would hide it.
+         */
+        const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch((why: unknown) => {
+          const neverUsed = ctx.neverSpoken && held.length === 0 && ctx.turns.length === 0 && replay.length === 0 && isNoRollout(why, reopen);
+          if (neverUsed) return undefined;
+          const legacy = start.sessionConversation === undefined && !died && reopen === idOf(start.uri);
+          if (!legacy || bag(why).code !== NOT_FOUND) throw why;
+          options.log?.(`${provider}: this server holds no conversation named "${reopen}", which is the host's own id for this session, so a new conversation is opened and the host's turns stay on screen`, 'warn');
+          return undefined;
         });
         assertCurrent();
-        ctx.acpSessionId = sessionId;
-        openingMeta = openedMetaOf(taken);
-        ctx.learnModes(taken.modes);
-        ctx.learnConfigOptions(taken.configOptions);
-        ctx.learnModels(taken);
-        await ctx.sendAsked({ connection, sessionId }, values);
+        if (taken === undefined) {
+          await startConversation();
+        }
+        else {
+          ctx.acpSessionId = reopen;
+          openingMeta = openedMetaOf(taken);
+          ctx.learnModes(taken.modes);
+          ctx.learnConfigOptions(taken.configOptions);
+          ctx.learnModels(taken);
+          await ctx.sendAsked({ connection, sessionId: reopen }, values);
+        }
       }
       else {
-        const created = await connection.newSession({
-          cwd: told,
-          mcpServers: servers,
-          ...extra,
-        });
-        assertCurrent();
-        ctx.acpSessionId = created.sessionId;
-        openingMeta = openedMetaOf(created);
-        ctx.learnModes(created.modes);
-        ctx.learnConfigOptions(created.configOptions);
-        ctx.learnModels(created);
-        await ctx.sendAsked({ connection, sessionId: created.sessionId }, values);
+        await startConversation();
       }
+      const nativeId = ctx.acpSessionId;
+      if (nativeId === undefined) throw new Error(`${provider}: ACP opened a conversation without a session id`);
       /*
        * The server has now said what it serves, so the host can read
        * `Session.models` and put the list on the agent, as agent-claude and
@@ -1220,7 +1254,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       }
       ctx.record = watchSession({
         provider,
-        id: ctx.acpSessionId,
+        id: nativeId,
         cwd,
         additional: start.additional ?? [],
         title: ctx.title,
@@ -1235,7 +1269,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       replay.length = 0;
       if (ctx.watchedTurn !== undefined && !ctx.record.turns.includes(ctx.watchedTurn)) ctx.record.turns.push(ctx.watchedTurn);
-      return { connection, sessionId: ctx.acpSessionId };
+      return { connection, sessionId: nativeId };
     });
     ctx.opening = pending;
     /*

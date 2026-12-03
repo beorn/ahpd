@@ -120,6 +120,13 @@ export interface StoredWorktree {
    * to fall back because git-lfs was missing.
    */
   gitLfsPointerFiles?: boolean;
+  /**
+   * The chat whose move made the tree, where one chat's move made it rather
+   * than the session's own start. The session's summary lists these as its
+   * `vscode.isolatedChatWorktrees`, and a chat moved to another session takes
+   * its trees' records with it.
+   */
+  chat?: string;
 }
 
 /**

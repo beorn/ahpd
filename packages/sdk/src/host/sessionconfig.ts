@@ -11,6 +11,7 @@ export interface SessionConfig {
   isolating: (
     where: string | undefined,
     chosen?: string,
+    folderCount?: number,
   ) => Promise<{ schema: Bag; defaults: Record<string, unknown>; repository?: string }>;
   mergedConfig(uri: string, theirs: unknown, mine: Record<string, unknown>): Bag;
   formOrdered(properties: Bag, hosts: string[]): Bag;
@@ -38,7 +39,7 @@ export const SEEDS = 20;
 export function createSessionConfig(ctx: HostContext): SessionConfig {
   const { options, kept } = ctx;
 
-  const isolating = async (where: string | undefined, chosen?: string): Promise<{
+  const isolating = async (where: string | undefined, chosen?: string, folderCount?: number): Promise<{
     schema: Bag;
     defaults: Record<string, unknown>;
     repository?: string;
@@ -80,6 +81,14 @@ export function createSessionConfig(ctx: HostContext): SessionConfig {
      */
     const head = (await port.branches(repository).catch(() => [] as string[]))[0];
     const base = chosen === 'worktree' ? await port.defaultBranch?.(repository).catch(() => undefined) ?? head : head;
+    /*
+     * Whether the session may start with more than one folder, which is when
+     * `worktreeFolders` is a question: a session that starts with one folder
+     * has nothing beyond it to isolate. No count is a session not yet created,
+     * whose other folders are not known yet.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/worktreeIsolation.ts#L1145-L1163
+     */
+    const manyFolders = folderCount === undefined || folderCount > 1;
     return {
       repository,
       defaults: {
@@ -93,6 +102,7 @@ export function createSessionConfig(ctx: HostContext): SessionConfig {
         worktreeBranchPrefix: '',
         worktreeIncludeFiles: [],
         worktreeSymlinkFolders: [],
+        ...(manyFolders ? { worktreeFolders: 'primary' } : {}),
         worktreeCreateNewBranch: 'true',
         worktreeBranchTrack: 'false',
       },
@@ -199,6 +209,31 @@ export function createSessionConfig(ctx: HostContext): SessionConfig {
             readOnly: true,
             sessionMutable: false,
           },
+          /*
+           * Which folders of the session a worktree session isolates, as VS
+           * Code's host asks it. With `primary`, only the folder the session
+           * was made in is cut into a tree and the agent asks before changing
+           * another folder; with `all`, the first send cuts one for every
+           * other Git repository the session starts with too. Declared only
+           * for a Git folder, and only while the session may start with more
+           * than one, which is the rule the reference host applies.
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/worktreeIsolation.ts#L1145-L1163
+           */
+          ...(manyFolders ? {
+            worktreeFolders: {
+              type: 'string',
+              title: 'Worktree Folders',
+              description: 'Which folders of the session get a Git worktree of their own',
+              enum: ['primary', 'all'],
+              enumLabels: ['Main Folder', 'All Folders'],
+              enumDescriptions: [
+                'Create a worktree for the main folder; the agent asks before changing another folder',
+                'Create a worktree for the main folder and for every other Git repository the session starts with; the agent asks before changing a Git folder without a worktree',
+              ],
+              default: 'primary',
+              sessionMutable: false,
+            },
+          } : {}),
           /*
            * Two more a client seeds rather than a person picks: how somebody
            * wants a branch made, which the client already holds. `readOnly`

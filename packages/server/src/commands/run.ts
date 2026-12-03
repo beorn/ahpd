@@ -1780,6 +1780,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      */
     rootConfigStore: fileRootConfigStore({
       file: rootConfigPath(),
+      ...(options.clientForwarding ? { held: { clientForwarding: true } } : {}),
       onProblem: (message) => { stamp(message, 'warn'); },
     }),
     // The comments on files outside any session, kept between restarts beside the root config.

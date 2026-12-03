@@ -192,8 +192,11 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
     const next: StoredChat = {
       uri: chatUri,
       // The name the backend keeps this conversation under: the id it was
-      // handed, and the session's own id for the chat that is the session.
-      backendId: backendId ?? was?.backendId ?? chatIdFor(uri, chatUri) ?? id,
+      // handed, the one the row already holds, and the session's own id for
+      // the chat that is the session. A new row for the session's own chat
+      // starts with the session's id, which is the name its backend derives
+      // until it answers one of its own.
+      backendId: backendId ?? was?.backendId ?? (isDefault ? undefined : chatIdFor(uri, chatUri)) ?? id,
       ...(conversation === undefined ? {} : { sessionConversation: conversation }),
       ...(unspoken === undefined ? {} : { neverSpoken: unspoken }),
       ...(served === undefined ? {} : { provider: served }),

@@ -45,6 +45,14 @@ export const NON_REPOSITORY_FOLDERS_META = 'vscode.nonRepositoryFolders';
 /** A session's `_meta` key: the repositories found in each folder, by folder key. */
 export const SESSION_REPOSITORIES_META = 'vscode.sessionRepositories';
 
+/**
+ * A session's `_meta` key: the worktrees its chats' own moves made, as `file`
+ * URIs, which a client may offer as locations of its folder. VS Code's
+ * convention on the protocol's `_meta`: a client that ignores it lists none.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/state/sessionState.ts#L2203-L2227
+ */
+export const SESSION_ISOLATED_CHAT_WORKTREES_META = 'vscode.isolatedChatWorktrees';
+
 /** A session's `_meta` key: the repositories each changeset of several could not read, by changeset URI. */
 export const CHANGESET_FOLDER_FAILURES_META = 'vscode.changesetFolderFailures';
 
@@ -478,6 +486,10 @@ export function createFacts(ctx: HostContext): Facts {
       });
     }
     const folderFailures = ctx.folderFailuresOf(uri);
+    // The trees a chat's own move made: the session's own tree is not one.
+    const isolatedTrees = (kept.additionalWorktrees?.(idOf(uri)) ?? [])
+      .filter((one) => one.chat !== undefined)
+      .map((one) => uriOf(one.path));
     return {
       // A plugin's keys first, so the directory's facts win a collision: the
       // plugin's key is its own name and this host's answer about where the
@@ -511,6 +523,7 @@ export function createFacts(ctx: HostContext): Facts {
        */
       ...(repositories === undefined ? {} : { [SESSION_REPOSITORIES_META]: repositories }),
       ...(nonRepository.length === 0 ? {} : { [NON_REPOSITORY_FOLDERS_META]: nonRepository }),
+      ...(isolatedTrees.length === 0 ? {} : { [SESSION_ISOLATED_CHAT_WORKTREES_META]: isolatedTrees }),
       // The repositories each changeset of a session of several could not
       // read, by changeset URI, as the window names them beside the rows that
       // did load. Empty when every repository answered, or when the owner has

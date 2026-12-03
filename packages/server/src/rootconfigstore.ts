@@ -10,6 +10,7 @@
  * config's schema; the file holds what the host gave it.
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { bag, readJson, reason, writeJsonAtomic } from '@ahpd/sdk';
 import type { RootConfigStore } from '@ahpd/sdk';
 
@@ -17,6 +18,13 @@ import type { RootConfigStore } from '@ahpd/sdk';
 export interface FileRootConfigStoreOptions {
   /** The file the root config is written to and read from. */
   file: string;
+  /**
+   * Values this start holds on, over the file's: `read()` answers them, and
+   * `write()` leaves one out of the file while its value has not changed. A
+   * push that changes one is written like any other, and the key is held no
+   * more. Nothing held is written to the file by itself.
+   */
+  held?: Record<string, unknown>;
   /** Somewhere to say that the file could not be read or written. */
   onProblem?(message: string): void;
 }
@@ -50,11 +58,23 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
     else told(`${options.file} is not a root config this version can read, and was left alone`);
   }
 
+  // What is held is read over the file's, until a push changes it.
+  const held: Record<string, unknown> = { ...options.held };
+  let shown: Record<string, unknown> = { ...kept, ...held };
+
   return {
-    read: () => kept,
+    read: () => shown,
     write: (values) => {
-      kept = values;
-      const file: StateFile = { version: 1, values };
+      shown = values;
+      const written: Record<string, unknown> = { ...values };
+      for (const key of Object.keys(held)) {
+        // A value the file already held stays in it: the flag holds a key on
+        // for this run, and does not take away what a push saved before.
+        if (!isDeepStrictEqual(values[key], held[key])) delete held[key];
+        else if (!Object.hasOwn(kept, key)) delete written[key];
+      }
+      kept = written;
+      const file: StateFile = { version: 1, values: written };
       try {
         writeJsonAtomic(options.file, file);
       }

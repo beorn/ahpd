@@ -682,6 +682,15 @@ export interface DevContainerOptions {
    * made again on every connect and is not the daemon's record of anything.
    */
   environmentCache?: string;
+  /**
+   * Whether the outer host's root config has `clientForwarding` on, read at
+   * each connect.
+   *
+   * A reader rather than a value because a client may turn the key on or off
+   * while the daemon runs, and the nested host's start line is made again on
+   * every connect. Absent reads as off.
+   */
+  clientForwarding?: () => boolean;
   /** Lines worth keeping. Nothing is logged without one. */
   log?: (line: string, level?: LogLevel) => void;
 }
@@ -1352,7 +1361,12 @@ export const devContainer = (options: DevContainerOptions = {}): DevContainerPor
      * removes the CLI's own lookup by `devcontainer.local_folder` - decision
      * `a-dev-container-is-reached-by-docker-exec`.
      */
-    const line = [...host, '--stdio', '--path', remote, '--config-file', at].map(quote).join(' ');
+    // A start flag, not a config key: a host's root config comes only from its
+    // own store and its clients, so the flag is what holds the key on there.
+    // Read at each connect, so the nested host gets the key as the outer one
+    // holds it now.
+    const forwarding = options.clientForwarding?.() === true ? ['--client-forwarding'] : [];
+    const line = [...host, '--stdio', ...forwarding, '--path', remote, '--config-file', at].map(quote).join(' ');
     const { argv, env: values } = execArgv(reached, ['/bin/sh', '-c', line], given);
     // Echoed without values: this stream goes to the connecting client, and a
     // need's value is not the client's to read.

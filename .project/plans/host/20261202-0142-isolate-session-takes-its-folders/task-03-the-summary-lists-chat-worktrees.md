@@ -1,6 +1,6 @@
 ---
 title: The summary lists chat worktrees
-status: todo
+status: done
 depends: [task-02-other-folders-get-worktrees.md]
 layer: "sdk host"
 refs:
@@ -31,3 +31,10 @@ The session summary lists in `_meta['vscode.isolatedChatWorktrees']` the trees m
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- `StoredWorktree` has an optional `chat`, the chat whose move made the tree.
+- `moveChatWorkspace` records the chat's own new tree and each other checkout's tree with that chat.
+- The session summary writes `_meta['vscode.isolatedChatWorktrees']`, each marked tree as a `file` URI, and no session tree.
+- `movedTo` takes a moved chat's trees out of the session it left and puts them in the one it joined, once.
+- `isolate-folders.test.ts`: the list after a move (and not the session's own tree), after the chat moves to another session, and the trees removed with the session.
+- `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; `isolate-folders.test.ts` passes.

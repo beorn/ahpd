@@ -595,6 +595,28 @@ it.skipIf(!posix)('installs a host when the image has none, and configures it ei
 
 // POSIX-only: the scripted docker stands in for a Linux container by running
 // the command with `/bin/sh` on this host, and the line is quoted for it.
+it.skipIf(!posix)('starts the nested host with --client-forwarding while the outer key is on, read at each connect', async () => {
+  wrote({ hostPresent: false, passthrough: [process.execPath] });
+  let on = false;
+  const port = launcher({ clientForwarding: () => on });
+  await port.connect({ ...connect, connectionId: 'a', workspaceFolder: workspace() }, sink());
+  on = true;
+  await port.connect({ ...connect, connectionId: 'b', workspaceFolder: workspace() }, sink());
+  // One start line per connect, the ones that carry the host's own flags.
+  const started = () => shell().filter((one) => one.includes('--stdio'));
+  await until(() => started().length >= 2);
+  const lines = started();
+  expect(lines).toHaveLength(2);
+  // Off leaves the flag out, which is the default the key starts from.
+  expect(lines[0]).not.toContain('--client-forwarding');
+  // A later connect reads it again, so a client that turned it on is seen.
+  expect(lines[1]).toContain("'--stdio' '--client-forwarding'");
+  // The key is not a config-file value: that file never carries it.
+  expect(shell().filter((one) => one.includes('base64 -d')).every((one) => !one.includes('clientForwarding'))).toBe(true);
+});
+
+// POSIX-only: the scripted docker stands in for a Linux container by running
+// the command with `/bin/sh` on this host, and the line is quoted for it.
 it.skipIf(!posix)('pins the host it installs to the version it was given', async () => {
   wrote({ hostPresent: false, passthrough: [process.execPath] });
   const where = sink();

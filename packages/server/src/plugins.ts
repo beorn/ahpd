@@ -1022,6 +1022,14 @@ export interface LoadOneOptions {
   /** The base an agent program is spawned from, handed to each plugin's context. */
   childEnv?: () => Readonly<Record<string, string>>;
   /**
+   * Whether the root config has `clientForwarding` on, read when asked.
+   *
+   * A function so a plugin sees the key as it is now rather than as it was
+   * when it applied; the daemon answers it from the live root config store.
+   * A loader that has no store answers `false`.
+   */
+  clientForwarding?: () => boolean;
+  /**
    * Whether the host verifies people, read from the base's `users` port.
    *
    * A fact about the host rather than about the plugin, and one the loader
@@ -1732,6 +1740,7 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     ...(options.users === true ? { hasUsers: true } : {}),
     ...(options.hostId === undefined ? {} : { hostId: options.hostId }),
     ...(options.childEnv === undefined ? {} : { childEnv: options.childEnv }),
+    ...(options.clientForwarding === undefined ? {} : { clientForwarding: options.clientForwarding }),
     log: loggerOf(options.log),
     say: options.say ?? (() => {}),
     // The host's own YAML subset, so a plugin needs no YAML dependency of its own.
@@ -2473,6 +2482,10 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       ...(options.base.hostName === undefined ? {} : { hostName: options.base.hostName }),
       ...(options.hostId === undefined ? {} : { hostId: options.hostId }),
       childEnv: () => childEnvironment(process.env, options.base.childEnvPass).env,
+      // The store keeps what a client wrote and answers it live, so a plugin
+      // reads the key as it is now. No store is a host that kept none, which
+      // reads as off.
+      clientForwarding: () => options.base.rootConfigStore?.read().clientForwarding === true,
       ...(options.base.users === undefined ? {} : { users: true }),
       usage: () => reached?.usage,
       vault: vaultInForce,

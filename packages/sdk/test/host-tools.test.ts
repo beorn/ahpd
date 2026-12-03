@@ -788,15 +788,17 @@ describe('tools the host contributes', () => {
       // A first turn, ended, so the session's backend is up and it is at rest.
       await atRest(client, uri);
       await settle(8);
-      // No turn, and any argument at all, are VS Code's refusals.
-      expect(await call('isolate_session', {})).toContain('requires an active turn');
+      // No turn, and any other argument, are VS Code's refusals.
+      expect(await call('isolate_session', { folders: [repo] })).toContain('requires an active turn');
       client.handle({
         method: 'dispatchAction',
         params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'continue this task without changing the checkout' } } },
       });
       await settle();
-      expect(await call('isolate_session', { workspaceFolder: repo })).toBe('isolate_session takes no arguments.');
-      expect(await call('isolate_session', {}))
+      const refusal = `isolate_session takes 'folders': the absolute paths, each once, of folders of this chat that are local Git checkouts not in a worktree yet, and no other arguments. Folders you can pass: ${JSON.stringify(repo)}.`;
+      expect(await call('isolate_session', {})).toBe(refusal);
+      expect(await call('isolate_session', { folders: [repo], workspaceFolder: repo })).toBe(refusal);
+      expect(await call('isolate_session', { folders: [repo] }))
         .toBe('Moving this chat to a new worktree is scheduled. End this turn now without calling more tools or replying. The host will move only this chat to a new worktree, update the session workspace, and continue the original task automatically. Other chats remain unchanged.');
       // Nothing is cut while the turn runs.
       expect(actions(p, uri).some((one) => one.action.type === 'session/workingDirectorySet')).toBe(false);

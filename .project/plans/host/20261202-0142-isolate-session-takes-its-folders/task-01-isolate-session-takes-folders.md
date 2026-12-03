@@ -1,6 +1,6 @@
 ---
 title: isolate_session takes folders
-status: todo
+status: done
 depends: []
 layer: "sdk tools"
 refs:
@@ -35,3 +35,11 @@ refs:
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+- Built VS Code's required `folders` array with its description, checks, refusals and answers at `9f04a0193e28`.
+- Added `ToolCall.isolatableFolders()`, which lists the chat's local Git checkouts not in a session worktree; repository lookups run five at a time.
+- Extended `ToolCall.setWorkspace` and `Move` with the chat's other folders, which task 02 moves.
+- The tool carries VS Code's display: title, invocation and completion sentences, full paths in the question, and the hidden input.
+- `sessiontools.test.ts`: the schema, the question, each refusal, the chat's folder, another folder, and both. `host-tools.test.ts`: the new input and refusals.
+- `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass; both test files pass.
+- Ticked the `isolate_session` box in `UPSTREAM.md`, naming this plan.

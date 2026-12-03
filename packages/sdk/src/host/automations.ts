@@ -942,7 +942,7 @@ export function createAutomations(ctx: HostContext): Automations {
     // not the backend's to read, and a worktree is made at the first send,
     // which a run makes at once.
     const where = wanted.workingDirectory ?? await scratchFolder(uri);
-    await resolveCreatedSessionConfig(uri, where, config);
+    await resolveCreatedSessionConfig(uri, where, config, undefined, false, 1);
     /*
      * The two checks a client's `createSession` makes, asked here too and before
      * anything runs in the machine - an automation is nobody at the keyboard to

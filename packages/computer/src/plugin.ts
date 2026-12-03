@@ -2583,6 +2583,9 @@ export const apply: Plugin['apply'] = (host, options) => {
       label,
       // The daemon's version, which the server installed inside is pinned to.
       version: host.version,
+      // The outer root key, read by the launcher at every connect rather than
+      // here, because a client may turn it on or off while the daemon runs.
+      clientForwarding: host.clientForwarding ?? (() => false),
       existing: machineFor,
       // A container the CLI made for this folder before the labels above were
       // on it, which a listing cannot answer for because the listing is what

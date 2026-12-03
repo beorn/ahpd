@@ -1,6 +1,6 @@
 ---
 title: The capture redacts forwarding
-status: todo
+status: done
 depends: [task-01-the-host-serves-client-forwarding.md]
 layer: "server"
 refs:
@@ -31,4 +31,6 @@ The traffic capture holds no forwarded credential, Git configuration or agent da
 - `pnpm --filter @ahpd/server test`, green.
 
 ## Resume
+
+Done 2026-12-02. The tests are in `packages/server/test/wire-writer.test.ts`, which is the existing file for the writer's replacer; `packages/server/test/wire.test.ts` does not exist. Four cases cover the data of `vscode/forwarding/data` both ways, the `input` of a `gitCredential` request, the `gitCredential` result and the `gitGlobalConfig` result, with the method, connection and operation kept. They pass, and so do typecheck and boundary.
 

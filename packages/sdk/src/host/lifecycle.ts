@@ -11,7 +11,7 @@ import { joinedSessionId } from '../sessions/sessions.js';
 import { mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { worktreeFor, worktreesOf } from '../repo/worktrees.js';
 import { ROOT, chatIdFor, named } from './channels.js';
 import { mintDefaultChatUri } from '../vscode/chatminting.js';
@@ -22,7 +22,7 @@ import { mayUseAgent, mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import { keepChatAttachment, resolveChatAttachment } from './chatattachment.js';
 import { openLink } from '../tools/session.js';
 import { readCreatedBy, readMultiRoot, readOrigin } from '../sessions/remotesession.js';
-import { agentRefusal, HOSTS_OWN, bangCommand, noProvider, REMOVED_TURN } from './common.js';
+import { agentRefusal, HOSTS_OWN, bangCommand, mapAtMost, noProvider, pathKey, REMOVED_TURN } from './common.js';
 import { BINDINGS_KEY, checkBindings } from '../connectors/bindings.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import type { Bag } from '../types/common.js';
@@ -47,6 +47,14 @@ export interface Move {
   directory: string;
   /** Whether a worktree is made from it rather than working in it directly. */
   isolation: boolean;
+  /**
+   * The chat's other folders to give worktrees of their own, as local paths.
+   *
+   * Absent where the move names none. Each is a folder the chat already works
+   * in, and one of `isolatableFolders`; a folder that is the chat's own is
+   * never named here, since `isolation` says whether the chat moves.
+   */
+  folders?: string[];
   /**
    * The window whose turn asked for it, which is the one to ask about trust.
    *
@@ -1138,6 +1146,96 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     log(`ended ${uri}: its chat moved under another session`);
   };
 
+  /**
+   * A tree for every other Git checkout a session starts with, when its config
+   * asked for all of them.
+   *
+   * The session's own tree is cut before this, and a folder of that checkout
+   * moves into it rather than into a second tree. The other checkouts are
+   * looked up five at a time and cut one at a time, as VS Code's host runs
+   * them, and each is recorded among the session's additional worktrees so it
+   * is removed with the session. A folder that is not in a Git repository, or
+   * whose tree cannot be cut, stays where it is.
+   *
+   * The folders that changed are returned as the folder each was and the
+   * folder it is, and `held.additional` is replaced: the chats this restart
+   * starts are handed the new set, which is what the session works in from
+   * here. The caller says the replacements after the session is back.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L2051-L2178
+   */
+  const isolateOtherFolders = async (
+    uri: string,
+    held: Held,
+    config: Record<string, unknown>,
+  ): Promise<[string, string][]> => {
+    const port = options.worktrees;
+    if (port === undefined) return [];
+    const folders = [...new Set(held.additional ?? [])];
+    if (folders.length === 0) return [];
+    const id = idOf(uri);
+    /*
+     * The trees the session already has, by the checkout each was cut from:
+     * its own, just cut, and any a move left it. A folder of one of those
+     * checkouts moves into that tree rather than a second one being made.
+     */
+    const treesByCheckout = new Map<string, string>();
+    for (const tree of treesOf(uri)) treesByCheckout.set(pathKey(tree.repository), tree.path);
+    const roots = await mapAtMost(folders, 5, (folder) => port.repository(folder).catch((error: unknown) => {
+      log.warn(`could not find the Git repository of ${folder} of ${uri}: ${error instanceof Error ? error.message : String(error)}; it stays in place`);
+      return undefined;
+    }));
+    // One group per checkout, in the order the folders are in.
+    const groups = new Map<string, { root: string; folders: string[] }>();
+    folders.forEach((folder, index) => {
+      const root = roots[index];
+      if (root === undefined) return;
+      const key = pathKey(root);
+      const group = groups.get(key);
+      if (group === undefined) groups.set(key, { root, folders: [folder] });
+      else group.folders.push(folder);
+    });
+    const toCut = [...groups.keys()].filter((key) => !treesByCheckout.has(key)).length;
+    if (toCut === 0) return [];
+    const replaced: [string, string][] = [];
+    let made = 0;
+    try {
+      for (const [key, group] of groups) {
+        let treePath = treesByCheckout.get(key);
+        if (treePath === undefined) {
+          made++;
+          dispatch(held.defaultChat, {
+            type: 'chat/activityChanged',
+            activity: `Creating a worktree for ${basename(group.root)} (${made} of ${toCut})`,
+          });
+          try {
+            // Cut from that checkout's own HEAD: the session's branch belongs
+            // to the repository it was chosen in.
+            const tree = await cutTree(port, id, { ...config, branch: undefined }, group.root);
+            kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), tree]);
+            log(`made ${tree.path} on ${tree.branch ?? tree.base} for ${uri}`);
+            treesByCheckout.set(key, tree.path);
+            treePath = tree.path;
+          }
+          catch (error) {
+            log.warn(`could not make a worktree for ${group.folders.join(', ')} of ${uri}: ${error instanceof Error ? error.message : String(error)}; they stay in place`);
+            continue;
+          }
+        }
+        for (const folder of group.folders) {
+          const inside = relative(group.root, folder);
+          replaced.push([folder, inside === '' ? treePath : join(treePath, inside)]);
+        }
+      }
+    }
+    finally {
+      if (made > 0) dispatch(held.defaultChat, { type: 'chat/activityChanged' });
+    }
+    if (replaced.length === 0) return [];
+    const byFolder = new Map(replaced);
+    held.additional = folders.map((folder) => byFolder.get(folder) ?? folder);
+    return replaced;
+  };
+
   const restart = async (
     uri: string,
     credentials: Record<string, string>,
@@ -1194,6 +1292,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         });
     }
     const to = await isolated(uri, mine, from, before);
+    /*
+     * Every other Git checkout, when the session asked for a tree for all of
+     * them: its own was just cut, and the first send is what makes the rest.
+     * A folder whose tree fails stays where it is.
+     */
+    const besideTrees = was === undefined && mine.isolation === 'worktree' && mine.worktreeFolders === 'all'
+      ? await isolateOtherFolders(uri, held, mine)
+      : [];
     const wasAt = held.workingDirectory;
     // The first folder every client holds the session at, as its backend reports it.
     const shown = leadOf(held)?.workingDirectories()[0];
@@ -1379,6 +1485,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     finally {
       respawning.delete(uri);
     }
+    /*
+     * Each other folder whose place changed, said with the protocol's action
+     * for a folder put in place of one, so a client that held the session
+     * before its first send draws the workspace it now has.
+     */
+    for (const [folder, tree] of besideTrees) {
+      dispatch(uri, { type: 'session/workingDirectoryReplaced', directory: uriOf(folder), replacement: uriOf(tree) });
+    }
     log(`restarted ${uri}${to === undefined ? '' : ` in ${to}`}`);
     /*
      * The machine it is in was told by `spawn`, which the restart above reached.
@@ -1505,8 +1619,18 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // written from local paths as every other move's are.
     const was = (held.chats.get(chatUri)?.workingDirectories() ?? []).map(localPath);
     const besideWas = beside.get(chatUri);
+    /*
+     * A folder move names the chat's other folders; without one, the folder
+     * it was sent to is the whole of where it works, as `set_workspace`
+     * asks. `folders: []` is a move that names none and keeps the rest.
+     */
+    const folderMove = move.folders !== undefined;
+    const id = idOf(uri);
     let at = move.directory;
     let inTree = false;
+    // The folders the chat will work in, and each other folder replaced.
+    let next: string[] = [];
+    const replaced = new Map<string, string>();
     try {
       /*
        * The window that asked is asked about the folder, before anything is
@@ -1515,34 +1639,107 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
        */
       const vouched = move.trust !== false;
       if (vouched) await requireTrust({ folder: move.directory, sender: move.sender, autoApproved: auto });
+      const config = {
+        ...(decided.get(uri) ?? {}),
+        isolation: 'worktree',
+        ...(move.baseBranch === undefined ? {} : { branch: move.baseBranch }),
+      };
+      const port = options.worktrees;
+      /*
+       * The session's trees by the checkout each was cut from, so a folder of
+       * a checkout that already has one moves into that tree rather than a
+       * second one being made from the same place.
+       */
+      const treesByCheckout = new Map<string, string>();
+      for (const tree of treesOf(uri)) treesByCheckout.set(pathKey(tree.repository), tree.path);
       /*
        * The tree the chat works in from here, cut from the folder it was asked
        * for and kept with the session's trees: a chat's worktree is the
        * session's in everything but the chat it serves, and the session is what
        * a person disposes of, which is what removes it.
        */
-      if (move.isolation && options.worktrees !== undefined) {
-        const config = {
-          ...(decided.get(uri) ?? {}),
-          isolation: 'worktree',
-          ...(move.baseBranch === undefined ? {} : { branch: move.baseBranch }),
-        };
-        const made = await cutTree(options.worktrees, idOf(chatUri), config, move.directory, vouched
+      if (move.isolation && port !== undefined) {
+        const made = await cutTree(port, idOf(chatUri), config, move.directory, vouched
           ? (repository, path) => requireWorktreeTrust({ folder: move.directory, repository, path, sender: move.sender, autoApproved: auto })
           : undefined);
-        const id = idOf(uri);
-        kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), made]);
+        kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), { ...made, chat: chatUri }]);
         log(`made ${made.path} on ${made.branch ?? made.base} for ${chatUri}`);
-        at = made.path;
         inTree = true;
+        treesByCheckout.set(pathKey(made.repository), made.path);
+        // The chat's folder inside the tree, which is the tree itself when the
+        // folder is the checkout.
+        const inside = relative(made.repository, move.directory);
+        at = inside === '' ? made.path : join(made.path, inside);
       }
       /*
-       * The folder it was sent to is the whole of where it works, as a moved
-       * chat of the reference host takes the one folder it chose, and the
-       * session's folders are not beside it.
+       * Each other folder the call named, one tree per checkout and one at a
+       * time as the trees are written down. A folder whose checkout has a tree
+       * already moves into it; a folder whose tree fails stays in place.
        */
-      beside.set(chatUri, []);
-      await relaunchChat(uri, chatUri, {}, at);
+      const asked = folderMove
+        ? [...new Set((move.folders ?? []).filter((folder) => folder !== move.directory && was.includes(folder)))]
+        : [];
+      if (asked.length > 0 && port !== undefined) {
+        const roots = await mapAtMost(asked, 5, (folder) => port.repository(folder).catch(() => undefined));
+        // One group per checkout, in the order the folders were asked for.
+        const groups = new Map<string, { root: string; folders: string[] }>();
+        asked.forEach((folder, index) => {
+          const root = roots[index];
+          if (root === undefined) return;
+          const key = pathKey(root);
+          const group = groups.get(key);
+          if (group === undefined) groups.set(key, { root, folders: [folder] });
+          else group.folders.push(folder);
+        });
+        const toCut = [...groups.keys()].filter((key) => !treesByCheckout.has(key)).length;
+        let made = 0;
+        try {
+          for (const [key, group] of groups) {
+            let treePath = treesByCheckout.get(key);
+            if (treePath === undefined) {
+              made++;
+              dispatch(chatUri, {
+                type: 'chat/activityChanged',
+                activity: `Creating a worktree for ${basename(group.root)} (${made} of ${toCut})`,
+              });
+              try {
+                // Cut from that checkout's own HEAD: the session's branch
+                // belongs to the repository it was chosen in.
+                const tree = await cutTree(port, idOf(chatUri), { ...config, branch: undefined }, group.root, vouched
+                  ? (repository, path) => requireWorktreeTrust({ folder: group.root, repository, path, sender: move.sender, autoApproved: auto })
+                  : undefined);
+                kept.setAdditionalWorktrees?.(id, [...(kept.additionalWorktrees?.(id) ?? []), { ...tree, chat: chatUri }]);
+                log(`made ${tree.path} on ${tree.branch ?? tree.base} for ${chatUri}`);
+                treesByCheckout.set(key, tree.path);
+                treePath = tree.path;
+              } catch (error) {
+                log.warn(`could not make a worktree for ${group.folders.join(', ')} of ${chatUri}: ${error instanceof Error ? error.message : String(error)}; they stay in place`);
+                continue;
+              }
+            }
+            for (const folder of group.folders) {
+              const inside = relative(group.root, folder);
+              replaced.set(folder, inside === '' ? treePath : join(treePath, inside));
+            }
+          }
+        } finally {
+          if (made > 0) dispatch(chatUri, { type: 'chat/activityChanged' });
+        }
+      }
+      /*
+       * The chat's folders once it is in its new place: the folder it moved
+       * for, each other folder in the tree its checkout was given, and every
+       * folder it did not name where it was.
+       */
+      const base = move.isolation ? [move.directory, ...was.filter((folder) => folder !== move.directory)] : was;
+      next = folderMove
+        ? base.map((folder) => {
+          if (move.isolation && folder === move.directory) return at;
+          return replaced.get(folder) ?? folder;
+        })
+        : [at];
+      beside.set(chatUri, next.slice(1));
+      await relaunchChat(uri, chatUri, {}, next[0] ?? at);
     }
     catch (error) {
       if (besideWas === undefined) beside.delete(chatUri);
@@ -1577,30 +1774,55 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     /*
      * Said after the chat is held in its new place, so a client that hears of
      * the folder has a chat to draw in it. The session's set first, which the
-     * chat's is a subset of, then the chat's own: every folder it had leaves
-     * it, and the one it moved for enters it.
+     * chat's is a subset of, then the chat's own: every folder it left is
+     * removed and every folder it entered is set.
      */
     const known = [held.workingDirectory, ...(held.additional ?? [])].filter((one): one is string => one !== undefined);
-    if (!known.includes(at)) {
-      held.additional = [...(held.additional ?? []), at];
-      dispatch(uri, { type: 'session/workingDirectorySet', directory: uriOf(at) });
+    if (folderMove) {
+      for (const one of next) {
+        if (known.includes(one)) continue;
+        held.additional = [...(held.additional ?? []), one];
+        known.push(one);
+        dispatch(uri, { type: 'session/workingDirectorySet', directory: uriOf(one) });
+      }
+      for (const one of was) {
+        if (!next.includes(one)) dispatch(chatUri, { type: 'chat/workingDirectoryRemoved', directory: uriOf(one) });
+      }
+      for (const one of next) {
+        if (!was.includes(one)) dispatch(chatUri, { type: 'chat/workingDirectorySet', directory: uriOf(one) });
+      }
+      dispatch(uri, { type: 'session/chatUpdated', chat: chatUri, changes: { workingDirectories: next.map(uriOf) } });
     }
-    for (const one of was) dispatch(chatUri, { type: 'chat/workingDirectoryRemoved', directory: uriOf(one) });
-    dispatch(chatUri, { type: 'chat/workingDirectorySet', directory: uriOf(at) });
-    dispatch(uri, { type: 'session/chatUpdated', chat: chatUri, changes: { workingDirectories: [uriOf(at)] } });
+    else {
+      if (!known.includes(at)) {
+        held.additional = [...(held.additional ?? []), at];
+        dispatch(uri, { type: 'session/workingDirectorySet', directory: uriOf(at) });
+      }
+      for (const one of was) dispatch(chatUri, { type: 'chat/workingDirectoryRemoved', directory: uriOf(one) });
+      dispatch(chatUri, { type: 'chat/workingDirectorySet', directory: uriOf(at) });
+      dispatch(uri, { type: 'session/chatUpdated', chat: chatUri, changes: { workingDirectories: [uriOf(at)] } });
+    }
     const lead = byChat.get(chatUri);
     if (lead === undefined || move.continuation === false) return;
+    const moved = [...replaced].map(([from, to]) => `${from} at ${to}`);
     /*
-     * The continuation in VS Code's words and under its label, the chat alone
-     * moved.
+     * The continuation in VS Code's words and under its label: the chat alone
+     * moved, and the folders whose checkouts were given trees are named with
+     * their new paths.
      * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/chatContributions/sessionWorkspaceConversion/sessionWorkspaceConversionService.ts#L1107-L1116
      */
     void startTurn(
       lead.chat,
       crypto.randomUUID(),
-      inTree
-        ? `Only this chat now uses the worktree at ${at}. Other chats and their folders are unchanged. The session workspace includes this worktree. Continue the user's original task here without requesting another worktree.`
-        : `Only this chat now uses the workspace at ${at}. Other chats and their folders are unchanged. Continue the user's original task here. Do not change this workspace again unless the user explicitly asks.`,
+      folderMove && !move.isolation
+        ? moved.length > 0
+          ? `The folders now have worktrees of their own: ${moved.join('; ')}. Other chats and their folders are unchanged. The session workspace includes their worktrees. Continue the user's original task there, and make every change to those folders in their worktrees.`
+          : 'No folder could be given a worktree of its own, so they stay where they were. Continue the user\'s original task here.'
+        : inTree
+          ? moved.length > 0
+            ? `Only this chat now uses the worktree at ${at}; the other folders now have worktrees of their own: ${moved.join('; ')}. Other chats and their folders are unchanged. The session workspace includes these worktrees. Continue the user's original task here without requesting another worktree.`
+            : `Only this chat now uses the worktree at ${at}. Other chats and their folders are unchanged. The session workspace includes this worktree. Continue the user's original task here without requesting another worktree.`
+          : `Only this chat now uses the workspace at ${at}. Other chats and their folders are unchanged. Continue the user's original task here. Do not change this workspace again unless the user explicitly asks.`,
       undefined,
       {
         origin: { kind: 'systemNotification' },

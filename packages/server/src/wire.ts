@@ -95,12 +95,14 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /**
  * The replacer VS Code's traffic log writes every line through, which keeps a
  * credential or a payload out of the file wherever in the line it sits: an
- * `authorization` string, any `password` string, the data of a `channel/frame`
- * or a `tcp/data`, the `certificates` of a result, the token and the ID token
- * of an `authenticate` (one already written as a redaction marker is left as
- * it is), the `answer` of a `vscode/answerShellAuthentication`, and a canvas's
- * source URL, in a `canvas/stateChanged` action and in the state of an
- * `ahp-canvas:` resource.
+ * `authorization` string, any `password` string, the data of a `channel/frame`,
+ * a `tcp/data` or a `vscode/forwarding/data`, the `certificates` of a result,
+ * the `token` and the ID token of an `authenticate` (one already written as a
+ * redaction marker is left as it is), the `answer` of a
+ * `vscode/answerShellAuthentication`, the `input` of a
+ * `vscode/forwarding/gitCredential` and its and a
+ * `vscode/forwarding/gitConfig` result, and a canvas's source URL, in a
+ * `canvas/stateChanged` action and in the state of an `ahp-canvas:` resource.
  *
  * VS Code's replacer also writes a URI object back as its string, which an
  * in-process message carries; a line here is parsed from the frame's text,
@@ -113,7 +115,8 @@ const redacted = (_key: string, value: unknown): unknown => {
   if (_key === 'password' && typeof value === 'string') return redactedSecret(value);
   if (!isRecord(value)) return value;
   if (typeof value.authorization === 'string') return { ...value, authorization: '<redacted>' };
-  if ((value.method === 'channel/frame' || value.method === 'tcp/data') && isRecord(value.params)) {
+  if ((value.method === 'channel/frame' || value.method === 'tcp/data' || value.method === 'vscode/forwarding/data')
+    && isRecord(value.params)) {
     return { ...value, params: { ...value.params, data: '<redacted channel payload>' } };
   }
   if (isRecord(value.result) && Array.isArray(value.result.certificates)) {
@@ -134,6 +137,17 @@ const redacted = (_key: string, value: unknown): unknown => {
   // A command's answer, which never belongs in a capture.
   if (value.method === 'vscode/answerShellAuthentication' && isRecord(value.params) && value.params.answer !== undefined) {
     return { ...value, params: { ...value.params, answer: '<redacted>' } };
+  }
+  // Git credentials and configuration forwarded to an agent host, which can hold tokens.
+  if (value.method === 'vscode/forwarding/gitCredential' && isRecord(value.params)
+    && value.params.input !== undefined && value.params.input !== '<redacted>') {
+    return { ...value, params: { ...value.params, input: '<redacted>' } };
+  }
+  if (isRecord(value.result) && value.result.gitCredential !== undefined && value.result.gitCredential !== '<redacted>') {
+    return { ...value, result: { ...value.result, gitCredential: '<redacted>' } };
+  }
+  if (isRecord(value.result) && value.result.gitGlobalConfig !== undefined && value.result.gitGlobalConfig !== '<redacted>') {
+    return { ...value, result: { ...value.result, gitGlobalConfig: '<redacted>' } };
   }
   // A canvas's source as AHP 1.1.0's `uri` and as the old `url` the host sends beside it.
   if (value.type === 'canvas/stateChanged' && isRecord(value.canvas) && (value.canvas.uri !== undefined || value.canvas.url !== undefined)) {

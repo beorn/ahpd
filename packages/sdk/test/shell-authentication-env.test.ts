@@ -131,6 +131,8 @@ const host = async (over: { enables?: boolean; computer?: boolean } = {}): Promi
     parentOf: async () => ({ pid: 1, name: 'sudo' }),
   });
   ctx.shellAuth = auth;
+  // Client forwarding is off here, so it adds no variables.
+  ctx.forwarding = { envFor: () => ({}) } as unknown as typeof ctx.forwarding;
   await auth.update();
   ctx.shells = createShells(ctx);
   opened.push({ auth, folder });

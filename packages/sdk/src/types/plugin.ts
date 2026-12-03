@@ -815,6 +815,15 @@ export interface PluginContext {
    * A function, read when the spawn is made, so it holds the daemon's environment of that moment. Absent on a loader that built none, which is read as the default list.
    */
   readonly childEnv?: () => Readonly<Record<string, string>>;
+  /**
+   * Whether the root config has `clientForwarding` on, read when asked.
+   *
+   * One root key and no other: a plugin that needs this value is not handed
+   * the rest of the root config. Read live, so a change a client writes while
+   * the daemon runs is seen by the next connect. Absent on a loader with no
+   * root config, which reads as off.
+   */
+  readonly clientForwarding?: () => boolean;
   /** The daemon's log: called as a function it writes at info, and each method at its own level. */
   log: Logger;
   /**

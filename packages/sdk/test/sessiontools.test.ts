@@ -520,14 +520,19 @@ describe('the set itself', () => {
   });
 
   /*
-   * VS Code's `isolate_session`: no input at all, deferred, for the session's
-   * own chats alone, and offered only where the agent keeps a folder per chat.
-   * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts
+   * VS Code's `isolate_session`: a required `folders` list, deferred, for the
+   * session's own chats alone, and offered only where the agent keeps a
+   * folder per chat.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/sessionIsolationTools.ts
    */
   it('offers isolate_session only to an agent that keeps a folder per chat', () => {
     const isolate = sessionTools().find((one) => one.definition.name === 'isolate_session');
-    expect(isolate?.definition.inputSchema).toEqual({ type: 'object', properties: {} });
-    expect(isolate?.definition.description).toContain('Requires a chat working in one local Git folder.');
+    expect(isolate?.definition.inputSchema).toMatchObject({
+      type: 'object',
+      properties: { folders: { type: 'array', items: { type: 'string' }, minItems: 1 } },
+      required: ['folders'],
+    });
+    expect(isolate?.definition.description).toContain('Pass only the folders you are about to change');
     expect(isolate?.deferLoading).toBe(true);
     expect(isolate?.topLevelChatOnly).toBe(true);
     expect(isolate?.isEnabledForSession?.({ titleStrategy: 'deferred', multipleDirectories: true })).toBe(true);
@@ -535,11 +540,22 @@ describe('the set itself', () => {
     expect(isolate?.isEnabledForSession?.({ titleStrategy: 'deferred' })).toBe(false);
   });
 
-  /*
-   * The refusals, in VS Code's words where it has them: no turn, an argument,
-   * a chat this host does not hold - a worker chat - and a folder it cannot
-   * cut a tree from.
-   */
+  it('asks for isolate_session in VS Code\'s words, with no raw input', () => {
+    const isolate = sessionTools().find((one) => one.definition.name === 'isolate_session');
+    const one = '/tmp/ahpd-isolate/one';
+    const two = '/tmp/ahpd-isolate/two';
+    const shown = isolate?.display?.({ folders: [one] });
+    expect(shown).toMatchObject({
+      displayName: 'Move to a New Worktree',
+      confirmationTitle: 'Move to a New Worktree?',
+      hideConfirmationInput: true,
+    });
+    expect(shown?.confirmationMessage).toContain(one);
+    const both = isolate?.display?.({ folders: [one, two] });
+    expect(both?.confirmationTitle).toBe('Move Folders to New Worktrees?');
+    expect(both?.confirmationMessage).toContain(`${one}, ${two}`);
+  });
+
   it('lets a subagent send_message to the chat it runs under, and refuses the chat a call is made in', async () => {
     const send = sessionTools().find((one) => one.definition.name === 'send_message');
     if (send?.run === undefined) throw new Error('no send_message');
@@ -561,33 +577,52 @@ describe('the set itself', () => {
     expect(sent).toHaveBeenCalledTimes(1);
   });
 
-  it('refuses isolate_session with no turn, with an argument, or from a chat it cannot move', async () => {
+  /*
+   * The refusals, in VS Code's words where it has them: no turn, no `folders`
+   * or a malformed list, a path the chat has not, and a path already in a
+   * worktree. Each names the folders the chat can pass.
+   */
+  it('refuses isolate_session with no turn, no folders, or a folder it cannot move', async () => {
     const isolate = sessionTools().find((one) => one.definition.name === 'isolate_session');
     if (isolate?.run === undefined) throw new Error('no isolate_session');
     const moved = vi.fn();
-    const folder = localPath(uriOf('/tmp'));
+    const one = '/tmp/ahpd-isolate/one';
+    const two = '/tmp/ahpd-isolate/two';
+    const tree = '/tmp/ahpd-isolate/tree';
+    const elsewhere = '/tmp/ahpd-isolate/elsewhere';
     const at = (over: Partial<ToolCall>): ToolCall => ({
       session: 'ahp-session:/one', chat: 'ahp-chat:/one', turn: () => 't1',
       may: () => true, refusal: () => 'refused', teams: () => [],
-      workingDirectories: () => [uriOf('/tmp')], isolation: async () => 'worktree',
+      workingDirectories: () => [uriOf(one), uriOf(two), uriOf(tree)],
+      isolatableFolders: async () => ({ folders: [one, two], primary: one }),
       setWorkspace: moved,
       ...over,
     } as unknown as ToolCall);
-    await expect(isolate.run({}, at({ turn: () => undefined })))
-      .rejects.toThrow('Changing a chat\'s workspace with this tool requires an active turn.');
-    await expect(isolate.run({ workspaceFolder: '/tmp' }, at({})))
-      .rejects.toThrow('isolate_session takes no arguments.');
-    // A chat a call spawned is not one of the session's, so it has no folder.
-    await expect(isolate.run({}, at({ workingDirectories: () => [] })))
-      .rejects.toThrow('isolate_session: it needs a chat working in one local Git folder.');
-    // A folder this host cuts no tree from.
-    await expect(isolate.run({}, at({ isolation: async () => 'folder' })))
-      .rejects.toThrow(`this host cannot cut a Git worktree from ${uriOf('/tmp')}`);
+    const passable = `Folders you can pass: ${JSON.stringify(one)}, ${JSON.stringify(two)}.`;
+    await expect(isolate.run({ folders: [one] }, at({ turn: () => undefined })))
+      .rejects.toThrow('Moving folders to worktrees with this tool requires an active turn.');
+    // No `folders`, an extra property, and a folder twice are malformed calls.
+    await expect(isolate.run({}, at({}))).rejects.toThrow(passable);
+    await expect(isolate.run({ folders: [one], workspaceFolder: one }, at({}))).rejects.toThrow(passable);
+    await expect(isolate.run({ folders: [one, one] }, at({}))).rejects.toThrow(passable);
+    await expect(isolate.run({ folders: ['relative/path'] }, at({}))).rejects.toThrow(passable);
+    // A folder the chat does not work in, and one already in a worktree.
+    await expect(isolate.run({ folders: [elsewhere] }, at({})))
+      .rejects.toThrow(`Not a folder you can pass: ${JSON.stringify(elsewhere)}. ${passable}`);
+    await expect(isolate.run({ folders: [tree] }, at({})))
+      .rejects.toThrow(`Not a folder you can pass: ${JSON.stringify(tree)}. ${passable}`);
+    await expect(isolate.run({ folders: [one] }, at({ isolatableFolders: async () => ({ folders: [] }) })))
+      .rejects.toThrow('This chat has no folder to move into a worktree.');
     expect(moved).not.toHaveBeenCalled();
-    // And a call it may make keeps the move for the chat it came from.
-    const said = await isolate.run({}, at({}));
-    expect(said).toContain('Moving this chat to a new worktree is scheduled.');
-    expect(moved).toHaveBeenCalledWith(folder, true);
+    // The chat's folder moves the chat; the other folder does not.
+    expect(await isolate.run({ folders: [one] }, at({}))).toContain('Moving this chat to a new worktree is scheduled.');
+    expect(moved).toHaveBeenLastCalledWith(one, true, []);
+    expect(await isolate.run({ folders: [one, two] }, at({})))
+      .toContain(`Moving this chat to a new worktree of ${JSON.stringify(one)}, and ${JSON.stringify(two)} into worktrees of their own, is scheduled.`);
+    expect(moved).toHaveBeenLastCalledWith(one, true, [two]);
+    expect(await isolate.run({ folders: [two] }, at({})))
+      .toContain(`Moving ${JSON.stringify(two)} into worktrees of their own is scheduled.`);
+    expect(moved).toHaveBeenLastCalledWith(one, false, [two]);
   });
 
   /*

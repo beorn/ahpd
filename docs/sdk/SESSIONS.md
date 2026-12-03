@@ -23,7 +23,7 @@ A session made fresh is provisional until its first message, as VS Code's host k
 
 The session is stored under the id the client named and the backend is told that name, so its transcript is written where this host can find it again. Left to itself the backend invents an id, and a host that did not pass the client's own down answers to two names while it runs and loses the client's the moment it restarts - `No agent for session`, about a session that is still there.
 
-An ACP server may assign its own conversation id rather than accept the client's. The host records that id on the chat and uses it to discover and read the conversation after a restart, while keeping the session and chat URIs the client already holds. A chat's backend conversation is not also listed as a separate session.
+An ACP server may assign its own conversation id rather than accept the client's. The host records that id on the chat and uses it to discover and read the conversation after a restart, while keeping the session and chat URIs the client already holds. When a legacy record has no conversation provenance and the server cannot load or resume its host-derived id, the host opens a new conversation and keeps its turns on screen. A missing conversation with known provenance returns the server's error. A chat's backend conversation is not also listed as a separate session.
 
 `disposeSession` checks first, then tears the running half down, then asks the backend for its own copy, then drops the row and tells every client with `root/sessionRemoved`. A session this host only lists has nothing to tear down and goes straight to the same delete.
 
@@ -118,6 +118,7 @@ The properties come in the order VS Code's agent host composes them, which is th
 | `worktreeBranchPrefix` | a string | empty | Prepended to the branch the worktree creates |
 | `worktreeIncludeFiles` | a list of patterns, in `.gitignore` syntax | none | Git-ignored files to copy into a worktree, such as `.env` |
 | `worktreeSymlinkFolders` | the same | none | Git-ignored folders to link into a worktree, such as `node_modules` |
+| `worktreeFolders` | `primary` or `all` | `primary` | With worktree isolation, whether the first send cuts a tree for the main folder alone, or for every other Git checkout the session starts with too. Offered unless the session is known to start with fewer than two folders. A folder whose tree fails stays in place |
 | `worktreeCreateNewBranch` | `true` or `false` | `true` | Make a branch for the worktree, or check out the chosen one as it is |
 | `worktreeBranchTrack` | `true` or `false` | `false` | Whether the branch it creates tracks the upstream of the one it started from |
 | `scope` | one of the person's memberships | their primary | Which team and project the session charges its work to. Offered only when there is a person to ask |

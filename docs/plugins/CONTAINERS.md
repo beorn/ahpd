@@ -200,6 +200,21 @@ docker exec -i -u <user> -e <each of the derived environment> -w <remoteWorkspac
 
 The id is the one `up` answered with, never the folder and never the name, and the user and the environment are the definition's own, so the backend runs as the config's `remoteUser` with the file's environment - decision [a dev container is reached by docker exec](../../.project/decisions/a-dev-container-is-reached-by-docker-exec.md).
 
+## What a window forwards
+
+The nested host is started with `--client-forwarding`, and only while this host's root config has that key on. It is a start flag and not a config file key, because a host's root config comes only from its own store and its clients. The key is off by default: a relayed host with it off forwards nothing, and no credential reaches the container.
+
+With it on, the window the relay serves hands over:
+
+- Its Git identity and, where the container's home has no global Git configuration of its own, the whole of the window's global configuration. Each `credential.*.helper` the container cannot run is removed, and a marker line lets a later window replace a copied file and never a person's own.
+- Its GPG public keys and their owner trust, imported into the container when it has no keyring of its own.
+- Its Git credentials, so an HTTPS `git push` in the container uses the window's sign-in.
+- Its SSH agent and its GPG agent, reached through sockets the nested host writes in an owner-only folder.
+
+Nothing is forwarded while any session on the nested host has its sandbox on. A sandboxed session gets only the identity, and a credential that arrives after the sandbox turns on is dropped. The key applies to a relayed dev container only: this host's own processes and every other computer get nothing.
+
+While the key is on, any process in the container can use a forwarded password or agent. The key is off by default for that reason.
+
 ## `ahpd --stdio`
 
 The transport the step above needs, and the second one this daemon has: one frame per line of JSON on stdin and stdout, and no port.

@@ -5,10 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
 import { uriOf } from '@ahpd/sdk';
-import type { Agent, Session, Start, StartTerminals } from '@ahpd/sdk';
+import type { Agent, Bag, Emit, Session, Start, StartTerminals } from '@ahpd/sdk';
 import { createHost } from '../../sdk/src/host.js';
 import { acpAgent } from '../src/index.js';
 import { clearFolderSoon } from '../../../tools/holders.ts';
+import { WAIT_MS } from '../../../tools/wait.ts';
 
 /*
  * The ACP backend's identity, mostly without starting anything.
@@ -51,7 +52,7 @@ const backend = (flags: string[]): Agent<Promise<Session>> => acpAgent({
 });
 
 /** The start a session is handed, without the host that would normally build it. */
-const opening = (id: string): Start => ({
+const opening = (id: string, over: Partial<Start> = {}): Start => ({
   uri: `ahp-session:/${id}`,
   chatUri: `ahp-chat:/${id}`,
   settings: {},
@@ -62,6 +63,7 @@ const opening = (id: string): Start => ({
   // the host starts one only in a folder it can vouch for. Nothing here is
   // about trust, and the folder is this test's own.
   trusted: () => true,
+  ...over,
 });
 
 it('registers the acp provider and display name by default', () => {
@@ -198,4 +200,109 @@ it('is busy while an acp terminal runs', async () => {
   exit?.();
   for (let i = 0; i < 400 && session.busy?.() === true; i++) await new Promise((r) => { setTimeout(r, 5); });
   expect(session.busy?.()).toBe(false);
+});
+
+type Watcher = {
+  emit: Emit;
+  actions: { channel: string; action: Bag }[];
+  endings(): string[];
+};
+
+/** A session's emitted actions, which is how a case knows a turn has settled. */
+const watcher = (): Watcher => {
+  const actions: { channel: string; action: Bag }[] = [];
+  const types = (): string[] => actions.map((one) => String(one.action.type));
+  return {
+    actions,
+    emit: (channel, action) => { actions.push({ channel, action }); },
+    endings: () => types().filter((type) => type === 'chat/turnComplete' || type === 'chat/turnCancelled' || type === 'chat/error'),
+  };
+};
+
+/** Wait for `check` by the clock, which the fixture never makes long. */
+const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (check()) return;
+    await new Promise((resolve) => { setTimeout(resolve, 1); });
+  }
+  throw new Error(`still waiting after ${ms} ms`);
+};
+
+/** Run one turn and wait for the action that ends it. */
+const runTurn = async (session: Session, watch: Watcher, turnId: string, text: string): Promise<void> => {
+  const before = watch.endings().length;
+  session.sendMessage(turnId, text);
+  await until(() => watch.endings().length > before);
+};
+
+/**
+ * The turns a host holds when it asks for a conversation back.
+ *
+ * The wire turns a chat had, which is what `Start.seed` carries on a resume.
+ */
+const HELD: Bag[] = [{
+  id: 'seed-1',
+  startedAt: '2026-01-01T00:00:00.000Z',
+  message: { text: 'where were we?', origin: { kind: 'user' } },
+  responseParts: [{ kind: 'text', id: 'seed-1-p1', content: 'at the fast one' }],
+  state: 'complete',
+}];
+
+/*
+ * A record written before the backend named its own conversation holds the
+ * host's session id, and the server answers that id with resource not found.
+ * That id is a name this bridge derived rather than one a person chose, so the
+ * session opens a new conversation instead of failing every turn; the host's
+ * turns stay on screen.
+ */
+it('opens a new conversation when the host\'s id names none on the server', async () => {
+  const watch = watcher();
+  const session = await backend(['--load-missing']).create(opening('named-none', { resume: 'named-none', emit: watch.emit }));
+  started.push(session);
+
+  // A new conversation has an id of its own, and it is the one the session
+  // answers: the host's turns are said into it from here on.
+  const named = session.agentId();
+  expect(named).toBeDefined();
+  expect(named).not.toBe('named-none');
+
+  await runTurn(session, watch, 't1', 'hi');
+  expect(watch.endings()).toEqual(['chat/turnComplete']);
+  expect(session.agentId()).toBe(named);
+});
+
+it('opens a new conversation when a resume of the host\'s id is the one that names none', async () => {
+  // A host holding turns takes the conversation back rather than loading it,
+  // so this is the resume branch answering the same way.
+  const watch = watcher();
+  const session = await backend(['--resume-missing']).create(opening('resumed-none', {
+    resume: 'resumed-none',
+    seed: HELD,
+    emit: watch.emit,
+  }));
+  started.push(session);
+
+  const named = session.agentId();
+  expect(named).toBeDefined();
+  expect(named).not.toBe('resumed-none');
+
+  await runTurn(session, watch, 't1', 'hi');
+  expect(watch.endings()).toEqual(['chat/turnComplete']);
+  // The turns the host held are still there, and the one this process ran joins them.
+  expect(session.allTurns().map((one) => (one.message as { text?: string }).text)).toEqual(['where were we?', 'hi']);
+});
+
+it('fails a resume of another missing id with the server\'s error', async () => {
+  // An id that is not the host's own is a native conversation the server no
+  // longer has, and a new one would hide its loss.
+  await expect(backend(['--load-missing']).create(opening('keeping', { resume: 'acp-session-gone' })))
+    .rejects.toThrow('Resource not found');
+});
+
+it('fails a missing native conversation even when its id matches the host id', async () => {
+  await expect(backend(['--load-missing']).create(opening('known-native', {
+    resume: 'known-native',
+    sessionConversation: true,
+  }))).rejects.toThrow('Resource not found');
 });
