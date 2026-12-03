@@ -1,6 +1,6 @@
 ---
 title: Checks are classified as VS Code classifies them
-status: todo
+status: done
 depends:
   - task-01-github-reads-the-checks-that-count.md
 layer: "sdk"

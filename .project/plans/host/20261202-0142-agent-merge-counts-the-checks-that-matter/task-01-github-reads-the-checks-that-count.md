@@ -1,6 +1,6 @@
 ---
 title: GitHub reads the checks that count
-status: todo
+status: done
 depends: []
 layer: "sdk, server"
 refs:
@@ -42,4 +42,6 @@ It also answers the jobs each required check waits for, and the check suites exp
 - A refused check-suites read says so.
 
 ## Resume
+
+- The workflow jobs of a run are kept per head and run, so a poll that finds a required check still pending rereads neither the run nor its file.
 

@@ -1,6 +1,6 @@
 ---
 title: A targeted revoke tells the backend
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -34,4 +34,12 @@ A revoke with a target that took a token calls `expiredOnServer` for that target
 - The sdk and agent-acp suites pass.
 
 ## Resume
+
+Done. The revoke branch calls `expiredOnServer(resource, target)` when it deleted a token and the revoke named a target, and ignores its answer. The comment now says which revokes tell a backend and which do not.
+
+Two cases were added to `packages/sdk/test/authenticate-target.test.ts`. A targeted revoke asks the session's chat for the resource and the server, and sends no `auth/required`. An untargeted revoke asks no chat.
+
+The ACP case is in `packages/agent-acp/test/agent-acp-targeted-token.test.ts`. It mounts the host's pass-through on a loopback listener, sends a token upstream, then revokes it. The next pass-through request carries no `authorization`, and the server reads `authRequired` with reason `expired`.
+
+`pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass. The reviewer's suite runs pass.
 

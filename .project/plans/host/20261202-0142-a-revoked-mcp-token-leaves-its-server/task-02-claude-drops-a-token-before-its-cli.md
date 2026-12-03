@@ -1,6 +1,6 @@
 ---
 title: Claude drops a token before its CLI starts
-status: todo
+status: done
 depends: []
 layer: "agent-claude"
 refs:
@@ -32,4 +32,10 @@ The header leaves `ctx.mcpServers`, and the server waits for a sign-in under wha
 - The agent-claude suite passes.
 
 ## Resume
+
+Done. `expired` no longer refuses a session with no CLI. It takes the header off the server's config, moves the server to `wanted` and `lapsed`, and answers true. `setMcpServers` and `refreshMcp` run only when a CLI is there. The session's first CLI starts with the header-less set, and its first status read draws the server `authRequired` with reason `expired`.
+
+The test is in `packages/agent-claude/test/agent-claude-mcp-sign-in.test.ts`. It takes a token before the first send, then expires it. It starts the CLI, and checks its options carry no `Authorization`. The server's row then reads `authRequired` with reason `expired`.
+
+`pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` pass. The reviewer's suite runs pass.
 

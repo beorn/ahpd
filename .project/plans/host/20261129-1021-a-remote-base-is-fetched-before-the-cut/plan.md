@@ -1,7 +1,7 @@
 ---
 title: A remote base is fetched before the cut
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -42,7 +42,7 @@ The facts were checked at `5ccfae62e`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-remote-base-is-fetched-first](task-01-a-remote-base-is-fetched-first.md) | todo | - |
+| [01 - a-remote-base-is-fetched-first](task-01-a-remote-base-is-fetched-first.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -50,8 +50,8 @@ The facts were checked at `5ccfae62e`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-remote-base-is-fetched-first.md](task-01-a-remote-base-is-fetched-first.md), on Softov's word to build.
+- **Done so far:** task-01, on 2026-12-02. A remote base is fetched before the cut, a local branch and `HEAD` are cut as they stand, and a failed fetch is one warning line.
+- **Next action:** the reviewer runs the sdk suite and `check-windows`, and completes *Final verification checklist*.
 - **Open questions:** none.
 - **Watch out for:** the base is also what the session's changes are compared with; the fetch changes only where the tree starts.
 

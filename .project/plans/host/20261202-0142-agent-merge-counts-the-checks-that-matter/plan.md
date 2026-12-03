@@ -1,7 +1,7 @@
 ---
 title: Agent Merge counts the checks that matter
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -76,8 +76,8 @@ watch tick -> checksIn (branches/<base>, rulesets, workflow needs:, check suites
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - github-reads-the-checks-that-count](task-01-github-reads-the-checks-that-count.md) | todo | - |
-| [02 - classify-checks-as-vscode](task-02-classify-checks-as-vscode.md) | todo | 01 |
+| [01 - github-reads-the-checks-that-count](task-01-github-reads-the-checks-that-count.md) | done | - |
+| [02 - classify-checks-as-vscode](task-02-classify-checks-as-vscode.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -86,8 +86,8 @@ watch tick -> checksIn (branches/<base>, rulesets, workflow needs:, check suites
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-github-reads-the-checks-that-count.md](task-01-github-reads-the-checks-that-count.md).
+- **Done so far:** tasks 01 and 02 done: the port reads the checks that count, and the classifier counts them as VS Code does. Typecheck, boundary and the two focused SDK suites pass.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass.
 - **Open questions:** none.
 - **Watch out for:** a required check that has finished decides by its own result, since an aggregate gate may tolerate a failed job.
 

@@ -131,7 +131,7 @@ Upstream status is one of:
 - `52ddd2bba`, `08ee423a2` · targeted revocation drops the backend's copy. The HTTP proxy reads the current credential after the request body arrives · #39554 · upstream ask not written (both changes use the existing MCP credential hooks)
 - `1b3f2981c` · the configured Hightea endpoint keeps each targeted bearer in its session, forwards it during the matching delivery's prompt, and drops it when that turn ends. The advertised server address stays stable across turns. The endpoint carries no configured host authorization fallback · #39554 · not upstreamable as written (uses the fork's Hightea host declaration)
 
-- `f22959b41` · a targeted MCP token is also revoked at its backend from the handshake (`host/handshake.ts`) · no issue named in the commit (the #39554 work) · upstream ask not written
+- `f22959b41` · a targeted MCP token is also revoked at its backend from the handshake (`host/handshake.ts`) · #39554 · [upstream PR #571](https://github.com/ahpio/ahpd/pull/571) calls the same expiry hook in the background. The fork still waits for that call before acknowledging revocation. The merged test checks one backend call and no extra sign-in notification.
 
 ### Host: chat binding and conversation provenance
 - `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · upstream ask not written (generic host ordering bug; no ask prepared)

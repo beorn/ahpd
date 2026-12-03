@@ -1,7 +1,7 @@
 ---
 title: A revoked MCP token leaves its server
 domain: host
-status: planned
+status: active
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -67,8 +67,8 @@ authenticate { token: "", target } -> handshake.ts revoke -> connection.tokens.d
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-targeted-revoke-tells-the-backend](task-01-a-targeted-revoke-tells-the-backend.md) | todo | - |
-| [02 - claude-drops-a-token-before-its-cli](task-02-claude-drops-a-token-before-its-cli.md) | todo | - |
+| [01 - a-targeted-revoke-tells-the-backend](task-01-a-targeted-revoke-tells-the-backend.md) | done | - |
+| [02 - claude-drops-a-token-before-its-cli](task-02-claude-drops-a-token-before-its-cli.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -77,10 +77,10 @@ authenticate { token: "", target } -> handshake.ts revoke -> connection.tokens.d
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-targeted-revoke-tells-the-backend.md](task-01-a-targeted-revoke-tells-the-backend.md).
+- **Done so far:** both tasks are done; the code and the tests they name are in place.
+- **Next action:** Softov's review, and what the *Final verification checklist* checks by hand. No task is left.
 - **Open questions:** none.
-- **Watch out for:** `expiredOnServer` logs once per session when no chat takes an expiry; that line fits a revoke too.
+- **Watch out for:** the reviewer ran the sdk, agent-claude, agent-acp and computer suites on 2026-12-02, and all pass. `expiredOnServer` still logs once per session when no chat takes an expiry, which a revoke can reach too.
 
 ## Final verification checklist
 

@@ -889,6 +889,9 @@ export function createServers(ctx: SessionContext): Servers {
      * published, drawn `authRequired` with reason `expired` until a token
      * arrives. Only a server of that resource that a token signed in, or one
      * already waiting for it again, takes the expiry.
+     *
+     * Before the CLI starts, publish the provisional customizations. The
+     * first CLI starts with the updated server set.
      */
     expired: async (resource, server) => {
       const named = serverNamed(server);

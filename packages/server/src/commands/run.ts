@@ -1523,7 +1523,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * wants, and the daemon sets it from `worktreesRoot` or --worktrees-root.
      */
     ...(options.worktreesRoot === undefined ? {} : { worktreesRoot: options.worktreesRoot }),
-    github: githubPullRequests(),
+    github: githubPullRequests({ parseYaml }),
     /*
      * The directory built above, handed to the host as its `users` port.
      *

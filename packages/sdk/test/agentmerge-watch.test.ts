@@ -61,7 +61,12 @@ const core: PullRequestDetail['core'] = {
 /** A pull request with nothing wrong with it. */
 const clean = (): PullRequestDetail => ({
   core,
-  checks: { checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'success', required: true }], requirednessComplete: true },
+  checks: {
+    checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'success', required: true }],
+    requirednessComplete: true,
+    expectedSuites: [],
+    expectedSuitesComplete: true,
+  },
   mergeability: { mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', viewerCanMerge: true, allowedMergeMethods: ['SQUASH', 'MERGE', 'REBASE'] },
   reviewThreads: [],
   submittedReviews: [],
@@ -71,7 +76,12 @@ const clean = (): PullRequestDetail => ({
 /** The same pull request with one failed required check. */
 const failedCheck = (): PullRequestDetail => ({
   ...clean(),
-  checks: { checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'failure', required: true }], requirednessComplete: true },
+  checks: {
+    checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'failure', required: true }],
+    requirednessComplete: true,
+    expectedSuites: [],
+    expectedSuitesComplete: true,
+  },
 });
 
 /** The same pull request with one failed required check, on a workflow run the turn may read. */
@@ -83,6 +93,8 @@ const failedRun = (): PullRequestDetail => ({
       detailsUrl: 'https://github.com/softov/ahpd/actions/runs/77/job/12',
     }],
     requirednessComplete: true,
+    expectedSuites: [],
+    expectedSuitesComplete: true,
   },
 });
 
@@ -231,6 +243,131 @@ describe('a folder with Agent Merge on', () => {
     await host.merge.enable(CHAT, undefined, { addressReviews: false });
     await host.merge.refresh(CHAT);
     expect(host.wake).not.toHaveBeenCalled();
+  });
+
+  it('does not merge a failed check when the base requires none', async () => {
+    const host = watch();
+    host.setConfig('agentMerge.mergePullRequest', 'always');
+    host.setDetail({
+      ...clean(),
+      checks: {
+        checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'failure', required: false }],
+        requirednessComplete: true,
+        requiredContexts: [],
+        expectedSuites: [],
+        expectedSuitesComplete: true,
+      },
+    });
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).toHaveBeenCalledTimes(1);
+    expect(promptOf(host.wake)).toContain('build');
+    expect(host.mergeCalls).toEqual([]);
+  });
+
+  it('counts a suite that has not reported when the base requires none', async () => {
+    const host = watch();
+    host.setConfig('agentMerge.mergePullRequest', 'always');
+    host.setDetail({
+      ...clean(),
+      checks: {
+        checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'success', required: false }],
+        requirednessComplete: true,
+        requiredContexts: [],
+        expectedSuites: [{ id: '5', name: 'CI', status: 'queued', checkRunsReported: false }],
+        expectedSuitesComplete: true,
+      },
+    });
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).not.toHaveBeenCalled();
+    expect(host.mergeCalls).toEqual([]);
+    expect(host.merge.stateOf(CHAT)).toBeDefined();
+  });
+
+  it('counts a failed job a required gate still needs', async () => {
+    const host = watch();
+    host.setDetail({
+      ...clean(),
+      checks: {
+        checks: [
+          { id: '1', name: 'gate', type: 'checkRun', status: 'in_progress', required: true },
+          { id: '2', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'failure', required: false, requiredBy: ['gate'] },
+        ],
+        requirednessComplete: true,
+        requiredContexts: ['gate'],
+        expectedSuites: [],
+        expectedSuitesComplete: true,
+      },
+    });
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).toHaveBeenCalledTimes(1);
+    expect(promptOf(host.wake)).toContain('build');
+    expect(host.merge.turnOf(CHAT)?.actions).toEqual(['fixCI']);
+    expect(host.mergeCalls).toEqual([]);
+  });
+
+  it('lets a finished gate decide by its own result, even with a failed job', async () => {
+    const host = watch();
+    host.setConfig('agentMerge.mergePullRequest', 'always');
+    host.setDetail({
+      ...clean(),
+      checks: {
+        checks: [
+          { id: '1', name: 'gate', type: 'checkRun', status: 'completed', conclusion: 'success', required: true },
+          { id: '2', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'failure', required: false },
+        ],
+        requirednessComplete: true,
+        requiredContexts: ['gate'],
+        expectedSuites: [],
+        expectedSuitesComplete: true,
+      },
+    });
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).not.toHaveBeenCalled();
+    expect(host.mergeCalls).toEqual([{ method: 'SQUASH', headSha: 'abc123' }]);
+  });
+
+  it('waits while a required context has not reported', async () => {
+    const host = watch();
+    host.setConfig('agentMerge.mergePullRequest', 'always');
+    host.setDetail({
+      ...clean(),
+      checks: {
+        checks: [],
+        requirednessComplete: true,
+        requiredContexts: ['gate'],
+        expectedSuites: [],
+        expectedSuitesComplete: true,
+      },
+    });
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).not.toHaveBeenCalled();
+    expect(host.mergeCalls).toEqual([]);
+    expect(host.merge.stateOf(CHAT)).toBeDefined();
+  });
+
+  it('stays pending without the suites, and still repairs a known failure', async () => {
+    const host = watch();
+    host.setConfig('agentMerge.mergePullRequest', 'always');
+    host.setDetail({
+      ...clean(),
+      checks: {
+        checks: [{ id: '1', name: 'build', type: 'checkRun', status: 'completed', conclusion: 'failure', required: false }],
+        requirednessComplete: true,
+        requiredContexts: [],
+        expectedSuites: [],
+        expectedSuitesComplete: false,
+      },
+    });
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).toHaveBeenCalledTimes(1);
+    expect(promptOf(host.wake)).toContain('build');
+    expect(host.mergeCalls).toEqual([]);
   });
 
   it('never merges, whatever else the pull request would allow', async () => {

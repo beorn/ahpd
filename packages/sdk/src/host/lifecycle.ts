@@ -1872,6 +1872,18 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // be given, and a folder that does not exist yet is vouched for by the
     // repository it is cut from.
     await before?.(repository, path);
+    /*
+     * A remote base is fetched before the tree is cut from it, so the tree
+     * starts from what the remote holds now rather than from the last fetch.
+     * A local branch and `HEAD` are cut as they stand. A fetch that fails is
+     * said once and the cut goes on from the ref as it is: a session whose
+     * remote cannot be reached still has a tree to work in.
+     */
+    if (port.fetchBranch !== undefined) {
+      await port.fetchBranch(repository, base).catch((error: unknown) => {
+        log.warn(`could not fetch ${base} before cutting ${path}: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }
     await port.create({
       repository,
       base,

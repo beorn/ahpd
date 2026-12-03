@@ -141,6 +141,17 @@ export interface Worktrees {
    */
   defaultBranch?(repository: string): Promise<string | undefined>;
 
+  /**
+   * Fetch the branch `base` names from its remote, before a tree is cut from
+   * it, so the tree starts from what the remote holds now.
+   *
+   * `local` for a base that names a local branch, `HEAD`, or no remote branch:
+   * a local branch is cut as it stands. `fetched` when a fetch ran. A
+   * rejection is the fetch's own failure, in git's words. Optional, so a port
+   * that cannot fetch cuts as today.
+   */
+  fetchBranch?(repository: string, base: string): Promise<'fetched' | 'local'>;
+
   /** Make one. Answers the path it made, which is where the session runs. */
   create(worktree: Worktree): Promise<void>;
 

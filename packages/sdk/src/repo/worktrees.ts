@@ -201,6 +201,42 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
       return upstream === '' ? name : upstream;
     },
 
+    /*
+     * A remote branch is fetched before a tree is cut from it, so the tree
+     * starts where the remote is now rather than where the last fetch left it.
+     *
+     * A local branch wins over a remote branch of the same name, as git reads
+     * the name: `refs/heads/<base>` is what `git worktree add` checks out, so
+     * fetching `refs/remotes/<base>` would change nothing. `HEAD` and a name
+     * with neither ref are cut as they stand.
+     */
+    fetchBranch: async (repository, base) => {
+      if (base === 'HEAD') return 'local';
+      const exists = (ref: string): Promise<boolean> =>
+        git(repository, ['show-ref', '--verify', '--quiet', ref], 5_000).then(() => true, () => false);
+      if (await exists(`refs/heads/${base}`)) return 'local';
+      if (!await exists(`refs/remotes/${base}`)) return 'local';
+      /*
+       * The remote and the branch, split by the names `git remote` lists
+       * rather than at the first slash: a remote may hold a slash, and
+       * `origin/feature/x` is the branch `feature/x` of `origin`. The longest
+       * name wins, so a remote named like a prefix of another is not read as
+       * the shorter one.
+       */
+      const remotes = (await git(repository, ['remote'], 5_000))
+        .split('\n').map((one) => one.trim()).filter((one) => one !== '');
+      const remote = remotes
+        .filter((one) => base.startsWith(`${one}/`))
+        .sort((a, b) => b.length - a.length)[0];
+      // A remote ref nothing names a remote for is one that was removed from
+      // the configuration: there is nothing to fetch it from.
+      if (remote === undefined) return 'local';
+      // A fetch reaches the network, so it gets the longest limit a git call
+      // here is given rather than the five seconds a local read is.
+      await git(repository, ['fetch', '--quiet', remote, base.slice(remote.length + 1)], 60_000);
+      return 'fetched';
+    },
+
     create: async (worktree: Worktree) => {
       await mkdir(dirname(worktree.path), { recursive: true });
       /*

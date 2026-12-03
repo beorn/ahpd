@@ -1,6 +1,6 @@
 ---
 title: A remote base is fetched first
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -40,3 +40,10 @@ refs:
 - The sdk suite passes through the test queue.
 
 ## Resume
+
+Done on 2026-12-02.
+
+- `Worktrees.fetchBranch?` answers `'fetched' | 'local'`, and a rejection is the fetch's own failure.
+- `gitWorktrees().fetchBranch` answers `local` for `HEAD`, for a base with `refs/heads/<base>`, and for one with no `refs/remotes/<base>`. Otherwise it splits the base at the longest name `git remote` lists and runs `git fetch --quiet <remote> <branch>` with a 60 s limit. A remote ref no listed remote names is answered `local`, because there is nothing to fetch it from; the plan did not say, and this is the reading that keeps the cut going from the ref as it is.
+- `cutTree` calls it after `before` and before `port.create`, and a failure is one `log.warn` naming the base and the path.
+- `packages/sdk/test/worktree-remote-base.test.ts` passes all three cases; typecheck and `pnpm boundary` pass. The sdk suite and `check-windows` are the reviewer's.
