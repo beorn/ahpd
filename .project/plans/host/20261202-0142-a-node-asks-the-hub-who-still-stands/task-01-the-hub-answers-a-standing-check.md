@@ -1,6 +1,6 @@
 ---
 title: The hub answers a standing check
-status: todo
+status: done
 depends: []
 layer: "sdk sessions"
 refs:

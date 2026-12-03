@@ -1,6 +1,6 @@
 ---
 title: A plugin's commands are prompts
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -34,3 +34,9 @@ Each `commands/*.md` file of a plugin is a `prompt` child, named by its file nam
 
 ## Resume
 
+Built 2026-12-02.
+`partsOf` reads `commands/*.md` through `placesFor(dir, 'commands', manifest.commands)` and skips a dotfile.
+It adds a `prompt` part after the agents and the skills, named without the file's `.md`.
+The part is described by the file's frontmatter.
+The Claude customizations plugin case now expects the command as a prompt beside the agent.
+No commands folder means no prompt part, which the existing exact part lists already check.

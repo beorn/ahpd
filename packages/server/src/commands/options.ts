@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { ArgumentError, CofoldError, check, type Field, type JsonSchema, type OptionSpec } from '@cofold/commands';
 import { habInstanceOf, isRecord, scopeOf, secretRef } from '@ahpd/sdk';
-import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv } from '@ahpd/sdk';
+import type { IssuerVerify, ManagedSettingsPermissions, ConfiguredMcpServer, PayOrder, PluginSpec, SessionSandboxPolicy, ShellEnv, StandingCheck } from '@ahpd/sdk';
 import type { Config, HttpSetting, RoutesSetting } from '../config.js';
 import { asSpec, configDir, configPath, eligibilityProblems, loadConfig, managedPermissionsProblems, shellEnvProblems } from '../config.js';
 import { READY_TIMEOUT_MS } from '../daemon.js';
@@ -117,6 +117,8 @@ export interface Options {
   archiveDirtyWorktree: 'keep' | 'commit';
   /** What a session on a joined node does when that node's `ahpd join` restarts. */
   nodeRestart: 'end' | 'reconnect';
+  /** The times a node asks the hub to confirm the sender of relayed work, and drains it again. */
+  standingCheck?: StandingCheck;
   /** How the merged sessions pass learns the state of a pull request. */
   pullRequestLookup: 'url' | 'branch';
   /** What becomes of a client that stays silent after a ping. */
@@ -787,6 +789,17 @@ export const serverFields = {
     type: 'string',
     enum: ['end', 'reconnect'],
     description: 'What a session on a joined node does when that node\'s "ahpd join" restarts: end ends it with a sentence, and the next turn resumes it by id; reconnect keeps it and opens it again on the socket the node dials when it comes back. Default end.',
+  },
+  standingCheck: {
+    type: 'object',
+    title: 'Standing check',
+    properties: {
+      askAfterMs: { type: 'array', items: { type: 'integer', minimum: 0 } },
+      askLimitMs: { type: 'integer', minimum: 0 },
+      drainAfterMs: { type: 'array', items: { type: 'integer', minimum: 0 } },
+    },
+    additionalProperties: false,
+    description: 'The times a node asks the hub whether the sender of a relayed queued or steering message still stands, and when it drains a message the hub did not confirm again. Default: ask at 0 ms, 250 ms and 1 s, each waiting up to 2 s; drain again after 30 s and 120 s. Set in the configuration file only.',
   },
   pullRequestLookup: {
     type: 'string',
@@ -1575,6 +1588,7 @@ const noCwd = input['noCwd'] === true;
   const shellEnv = given('shellEnv');
   const managedSettingsPermissions = given('managedSettingsPermissions');
   const managedSettingsSandbox = given('managedSettingsSandbox');
+  const standingCheck = given('standingCheck');
   const eligibleForAutoApproval = given('eligibleForAutoApproval');
   // File-only, and already absolute: `anchored` resolved it against the file.
   const commandParser = file.commandParser;
@@ -1651,6 +1665,7 @@ const noCwd = input['noCwd'] === true;
     ...(clientToolCallDisconnectTimeoutMs === undefined ? {} : { clientToolCallDisconnectTimeoutMs }),
     ...(shellEnv === undefined ? {} : { shellEnv }),
     terminalAutoApproveDefaults: given('terminalAutoApproveDefaults') ?? 'vscode',
+    ...(standingCheck === undefined ? {} : { standingCheck }),
     ...(managedSettingsPermissions === undefined ? {} : { managedSettingsPermissions }),
     ...(managedSettingsSandbox === undefined ? {} : { managedSettingsSandbox }),
     ...(eligibleForAutoApproval === undefined ? {} : { eligibleForAutoApproval }),

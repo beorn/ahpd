@@ -263,6 +263,22 @@ export interface ClientRegistry {
   drop(socket: number): boolean;
 }
 
+/**
+ * How a node asks its hub whether the sender of relayed work still stands.
+ *
+ * A node cannot read the person behind a queued or steering message the hub
+ * relayed, because the sender it sees is the hub itself. It asks the hub
+ * before the message starts, and holds the message while no answer comes.
+ */
+export interface StandingCheck {
+  /** Delays before each ask. An empty list checks once immediately. Default [0, 250, 1000]. */
+  askAfterMs?: readonly number[] | undefined;
+  /** How long one ask may take before the hub is taken as silent. Default 2000. */
+  askLimitMs?: number | undefined;
+  /** When a held message is drained again. Default [30000, 120000]. */
+  drainAfterMs?: readonly number[] | undefined;
+}
+
 /** How to construct a host. */
 /** Where a resource's comments are kept: the protocol's annotations state, one per resource URI. */
 export interface ResourceAnnotationsStore {
@@ -644,6 +660,16 @@ export interface HostOptions {
    * comes back.
    */
   nodeRestart?: 'end' | 'reconnect';
+  /**
+   * How a node asks its hub whether the sender of a relayed queued or
+   * steering message still stands.
+   *
+   * Left out, the defaults are the ones the daemon uses: ask at 0, 250 and
+   * 1000 ms and take up to 2 s for each, and drain held work again after 30 s
+   * and 120 s. A hub and its nodes update together: a node refuses work from
+   * a hub that does not answer the check.
+   */
+  standingCheck?: StandingCheck;
   /**
    * How this host runs another host inside a container, and carries its frames.
    *

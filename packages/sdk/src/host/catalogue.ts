@@ -310,6 +310,9 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     modifiedAt: String(state.modifiedAt ?? ''),
     ...(state.activity !== undefined ? { activity: state.activity } : {}),
     interactivity: state.interactivity ?? 'full',
+    ...(Array.isArray(state.workingDirectories)
+      ? { workingDirectories: (state.workingDirectories as unknown[]).map(String) }
+      : {}),
     ...(state.movable === true ? { movable: true } : {}),
   });
 

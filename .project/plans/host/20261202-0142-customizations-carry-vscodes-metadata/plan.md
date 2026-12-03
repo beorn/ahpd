@@ -1,7 +1,7 @@
 ---
 title: Customizations carry VS Code's metadata
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -75,9 +75,9 @@ synced plugin -> partsOf(host copy) -> childrenAt -> child._meta['vscode.sourceU
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-custom-agent-carries-its-metadata](task-01-a-custom-agent-carries-its-metadata.md) | todo | - |
-| [02 - a-plugins-commands-are-prompts](task-02-a-plugins-commands-are-prompts.md) | todo | - |
-| [03 - a-synced-child-names-the-clients-file](task-03-a-synced-child-names-the-clients-file.md) | todo | 02 |
+| [01 - a-custom-agent-carries-its-metadata](task-01-a-custom-agent-carries-its-metadata.md) | done | - |
+| [02 - a-plugins-commands-are-prompts](task-02-a-plugins-commands-are-prompts.md) | done | - |
+| [03 - a-synced-child-names-the-clients-file](task-03-a-synced-child-names-the-clients-file.md) | done | 02 |
 
 ## Risks and tradeoffs
 
@@ -86,8 +86,8 @@ synced plugin -> partsOf(host copy) -> childrenAt -> child._meta['vscode.sourceU
 
 ## Resume state
 
-- **Done so far:** planned 2026-12-02 from the brief.
-- **Next action:** [task-01-a-custom-agent-carries-its-metadata.md](task-01-a-custom-agent-carries-its-metadata.md).
+- **Done so far:** tasks 01, 02 and 03 done.
+- **Next action:** none. The plan stays `active` for the reviewer.
 - **Open questions:** none.
 - **Watch out for:** the Claude CLI reads its own `effort` key, not VS Code's `reasoning-effort`. Both are read here, VS Code's first.
 

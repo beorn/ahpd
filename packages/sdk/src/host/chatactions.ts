@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { SESSION_META_WORKSPACELESS_KEY, idOf, Status } from '../sessions/catalog.js';
-import { localPath } from '../resources/fileuri.js';
+import { localPath, uriOf } from '../resources/fileuri.js';
 import { readMultiRoot } from '../sessions/remotesession.js';
 import { filesOf, needsAsyncRewrite, snapshot } from './attachments.js';
 import { chatUriFor, isRootChannel, RELAYED, ROOT, spaceOf, WORKER_ACTIONS } from './channels.js';
@@ -12,6 +12,7 @@ import { readAgentPermissionResponseMeta } from '../vscode/agentpermissionrespon
 import { filterChatConfigValues, validateChatConfigWrite } from './chatconfig.js';
 import { heldToGrants } from './gate.js';
 import { isNestedHub, pendingId } from '../queued-standing.js';
+import type { QueuedSource } from '../queued-standing.js';
 import type { ConfigSchema } from './chatconfig.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
@@ -559,10 +560,18 @@ export function chatAction(
   if (relaying?.relay !== undefined) {
     const kind = byChat.has(channel) ? 'chat' : 'session';
     if (type !== 'chat/turnStarted') {
-      const source = pendingId(action) === undefined || isNestedHub(connection) ? undefined
+      /*
+       * Who a relayed pending message came from, kept by the hub so its node
+       * can ask whether they still stand. The hub itself (`host`) is work that
+       * stands as long as it does; a person is kept as they are now. A message
+       * from another hub's nested client has no source here, because the person
+       * is on the far side of a hop this host cannot read.
+       */
+      const queuedSource: QueuedSource | undefined = pendingId(action) === undefined || isNestedHub(connection)
+        ? undefined
         : connection.root === true ? 'host'
           : connection.principal ?? (heldToGrants(connection, ctx.options.users !== undefined) ? undefined : 'host');
-      relaying.relay(kind, action, origin, source);
+      relaying.relay(kind, action, origin, queuedSource);
       return;
     }
     if ((kept.flags(idOf(relaying.uri)) & Status.IsArchived) !== 0) {
@@ -1200,15 +1209,18 @@ export function chatAction(
       break;
     }
     /*
-     * A folder a window adds to the session's set or takes from it, on VS
-     * Code's conditions and in its words: an editor window, on the session's
-     * channel, a session that is ready, was made from a multi-root workspace,
-     * is neither workspace-less nor isolated in a worktree and has its default
-     * chat alone, on a backend that works in more than one folder; the first
-     * folder
-     * stays, and so does a folder a chat is scoped to. The set and the removal
-     * are the protocol's reducers', and an action that changes nothing goes to
-     * every client of the session.
+     * A folder a client adds to the session's set or takes from it.
+     *
+     * An editor window is taken on VS Code's conditions and in its words: on
+     * the session's channel, a session that is ready, was made from a
+     * multi-root workspace, is neither workspace-less nor isolated in a
+     * worktree and has its default chat alone. Every other client gets the
+     * Agents window's rule: any session with a workspace, which a
+     * workspace-less one is not, whatever its chats and its isolation. A
+     * worktree's primary folder stays pinned for every client, on a backend
+     * that works in more than one folder, as does a folder a chat is scoped to.
+     * The set and the removal are the protocol's reducers', and an action that
+     * changes nothing goes to every client of the session.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13634-L13650
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L12669-L12703
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/state/sessionWorkingDirectories.ts#L67-L89
@@ -1226,10 +1238,7 @@ export function chatAction(
         no(`${channel} is not a session this host is running`);
         break;
       }
-      if (ctx.clientNames.get(connection.clientId) !== 'vscode-editor-window') {
-        no('Session working-directory actions require an Editor Window client.');
-        break;
-      }
+      const editorWindow = ctx.clientNames.get(connection.clientId) === 'vscode-editor-window';
       const uri = session.uri;
       if (channel !== uri) {
         no('Session working-directory actions require a session channel.');
@@ -1245,8 +1254,9 @@ export function chatAction(
       const chats = (Array.isArray(state.chats) ? state.chats : []) as Bag[];
       const values = (typeof state.config === 'object' && state.config !== null ? (state.config as Bag).values : undefined) as Bag | undefined;
       const meta = (typeof state._meta === 'object' && state._meta !== null ? state._meta : {}) as Bag;
-      if (readMultiRoot(state) === undefined || meta[SESSION_META_WORKSPACELESS_KEY] === true || values?.isolation === 'worktree'
-        || chats.length !== 1 || state.defaultChat !== chats[0]?.resource) {
+      if (meta[SESSION_META_WORKSPACELESS_KEY] === true
+        || (editorWindow && (readMultiRoot(state) === undefined || values?.isolation === 'worktree'
+          || chats.length !== 1 || state.defaultChat !== chats[0]?.resource))) {
         no(`Session does not support dynamic working-directory changes: ${uri}`);
         break;
       }
@@ -1304,6 +1314,109 @@ export function chatAction(
           no(error instanceof Error ? error.message : String(error));
         }
       })();
+      break;
+    }
+    /*
+     * A folder a client adds to one chat's set or takes from it.
+     *
+     * The chat's set is the subset of its session's folders the chat's agent
+     * has tool access to: an addition has to be a folder the session has, a
+     * chat never loses its primary folder - the one its agent runs in - and it
+     * keeps at least one. A chat that inherits the session's set takes the
+     * whole of it as its own before the change applies, which is what pins it:
+     * from then on it is a subset of its own and does not follow the session.
+     * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/state.ts#L88-L105
+     *
+     * The set and the removal are the protocol's reducers'. The chat's record
+     * keeps the new set, `session/chatUpdated` says it on the session, and the
+     * backend is started again in it, resumed, at the chat's next turn
+     * boundary, as the session's folder change is.
+     */
+    case 'chat/workingDirectorySet':
+    case 'chat/workingDirectoryRemoved': {
+      if (spaceOf(channel) !== 'chat') {
+        no('Chat working-directory actions require a chat channel.');
+        break;
+      }
+      const owner = sessions.get(sessionFor(channel));
+      if (owner === undefined) {
+        no(`${channel} is not a chat this host is running`);
+        break;
+      }
+      /*
+       * A chat `moveChatWorkspace` is giving a workspace to is between
+       * folders, and the move is what sets its list: a change here would be
+       * overwritten by the move's own.
+       */
+      if (ctx.chatWorkspaceMoves.has(channel)) {
+        no('The chat is being given a workspace.');
+        break;
+      }
+      const uri = session.uri;
+      const state = ctx.stateOf(uri);
+      const folders = (Array.isArray(state?.workingDirectories) ? state.workingDirectories : [])
+        .filter((entry): entry is string => typeof entry === 'string')
+        .map(localPath);
+      if (state === undefined || state.lifecycle !== 'ready' || folders.length === 0) {
+        no(`Session is not ready for working-directory changes: ${uri}`);
+        break;
+      }
+      const provider = getProviderForChat(owner, channel);
+      if (provider.multipleDirectories !== true) {
+        no(`Provider does not support dynamic working-directory changes: ${provider.provider}`);
+        break;
+      }
+      const named = String(action.directory ?? '');
+      if (!URL.canParse(named) || new URL(named).protocol !== 'file:') {
+        no(`Working directory must be a file URI: ${named}`);
+        break;
+      }
+      const one = localPath(named);
+      const chatState = ctx.stateOf(channel);
+      const own = (Array.isArray(chatState?.workingDirectories) ? chatState.workingDirectories : [])
+        .filter((entry): entry is string => typeof entry === 'string')
+        .map(localPath);
+      // Inherited where the chat's state names no set of its own.
+      const was = own.length > 0 ? own : folders;
+      // In VS Code's words, which name the chat
+      // (https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L13590-L13603).
+      if (type === 'chat/workingDirectorySet' && !folders.includes(one)) {
+        no(`Cannot add ${named} to chat ${channel}: it is not a folder of the session.`);
+        break;
+      }
+      // The first folder is the one the chat's agent runs in, so it stays; a
+      // chat's only folder is its first, which is why no other check is needed.
+      if (type === 'chat/workingDirectoryRemoved' && was.indexOf(one) === 0) {
+        no(`Cannot remove the primary folder of chat ${channel}.`);
+        break;
+      }
+      const next = type === 'chat/workingDirectorySet'
+        ? (was.includes(one) ? was : [...was, one])
+        : was.filter((other) => other !== one);
+      if (isDeepStrictEqual(next, was)) {
+        dispatch(channel, action, origin);
+        break;
+      }
+      /*
+       * Pinned before the action is reduced: a chat whose state named no set
+       * would have its first folder made the whole of one, and the action that
+       * followed would drop the folders it inherits.
+       */
+      if (chatState !== undefined && !Array.isArray(chatState.workingDirectories)) {
+        chatState.workingDirectories = was.map(uriOf);
+      }
+      ctx.setChatWorkingDirectories(uri, channel, next);
+      beside.set(channel, next.slice(1));
+      dispatch(channel, action, origin);
+      dispatch(uri, {
+        type: 'session/chatUpdated',
+        chat: channel,
+        changes: { workingDirectories: next.map(uriOf) },
+      });
+      ctx.chatRelaunches.set(channel, {
+        credentials: conn.tokensFor(provider.provider),
+        directory: next[0],
+      });
       break;
     }
     /*

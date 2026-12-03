@@ -122,7 +122,7 @@ const WAITING_CALL = new Set(['pending-confirmation', 'pending-result-confirmati
 
 export function createSleep(ctx: HostContext): Sleep {
   const {
-    options, sessions, byChat, connections, restarting, kept, owners, wheres, moves,
+    options, sessions, byChat, beside, connections, restarting, kept, owners, wheres, moves,
     hasActiveTurn, log, activeSessionsChanged, markSummaryDirty, getOverlaySessionSummaries, dirOf, stopUnwatched, sessionFor, sessionHolding,
     unavailableProvider, restoreSession, adoptListed, nameOf, storedConfig, charged, charge, recordedChats, spawn, recordSessionProvider, dispatch, leadOf,
     heldStates,
@@ -581,8 +581,12 @@ export function createSleep(ctx: HostContext): Sleep {
     // Back where it ran. A session continued in another directory is a
     // conversation whose second half cannot see the files its first half was
     // about.
-    const first = wheres.get(named)?.[0];
+    const where = wheres.get(named) ?? [];
+    const first = where[0];
     const ran = first === undefined ? undefined : localPath(first);
+    // The session's folders after its first, which every chat that works in a
+    // subset of its own starts from.
+    const extra = where.slice(1).map(localPath);
     // Where its chats' transcripts are looked for: the folder its record
     // names, or else the one its row was listed in.
     const at = ctx.launchWorkingDirectory(id) ?? (ran === undefined ? undefined : { workingDirectory: ran });
@@ -657,8 +661,15 @@ export function createSleep(ctx: HostContext): Sleep {
      * Each chat of the session's backend on the session's config with the
      * values it set for itself laid over it, as it ran before it slept; a
      * chat of another backend on its own.
+     *
+     * The chat it comes back as starts in the folders its record names, where
+     * it kept its own: the session's root and extras are what `Held` holds,
+     * and what a chat of its own is handed is the subset it worked in.
      */
     let session: Session;
+    const leadFolders = lead?.one.workingDirectories;
+    const leadRan = leadFolders === undefined ? ran : leadFolders[0];
+    const leadBeside = leadFolders === undefined ? extra : leadFolders.slice(1);
     try {
       session = await spawn(
         other?.agent ?? owner,
@@ -669,13 +680,19 @@ export function createSleep(ctx: HostContext): Sleep {
         other === undefined
           ? { resume: lead?.one.backendId ?? id, seed }
           : { resume: other.one.backendId, seed: (back ?? []) as unknown as Bag[] },
-        ran,
+        leadRan,
         undefined,
-        undefined,
+        leadBeside.length === 0 ? undefined : leadBeside,
         sender,
         undefined,
-        { agent: owner, config: restored },
+        {
+          agent: owner,
+          config: restored,
+          ...(ran === undefined ? {} : { workingDirectory: ran }),
+          ...(extra.length === 0 ? {} : { additional: extra }),
+        },
       );
+      if (leadFolders !== undefined) beside.set(lead?.one.uri ?? chatUriFor(named), leadBeside);
       /*
        * Which harness the session is, recorded under the session's own name and
        * the id of the chat it started as. A lead chat on another backend says
@@ -700,6 +717,7 @@ export function createSleep(ctx: HostContext): Sleep {
       if (one.default === true) continue;
       const own = await ctx.transcriptOf(agent, one.backendId, at, named, one.uri);
       if (ctx.closed) throw new Error(CLOSING);
+      const ownFolders = one.workingDirectories;
       await spawn(
         agent,
         named,
@@ -707,11 +725,12 @@ export function createSleep(ctx: HostContext): Sleep {
         one.backendId,
         one.config ?? { ...restored, ...one.configValues },
         { resume: one.backendId, seed: (own ?? []) as unknown as Bag[] },
-        ran,
+        ownFolders === undefined ? ran : ownFolders[0],
         undefined,
-        undefined,
+        ownFolders === undefined || ownFolders.length <= 1 ? undefined : ownFolders.slice(1),
         sender,
       );
+      if (ownFolders !== undefined) beside.set(one.uri, ownFolders.slice(1));
     }
     /*
      * A session that comes back with another chat, a peer or a worker its

@@ -882,8 +882,10 @@ describe('more than one directory', () => {
   it('takes a folder change from an editor window, on the session channel, for a session made from a multi-root workspace', async () => {
     const { host, client, uri, chatUri, peer: p } = await windowed([ONE]);
     const before = sessionQueries().length;
-    // A client that is no editor window.
+    // A client that is no editor window, on a session that has a workspace:
+    // the Agents window's rule, which is any session with a workspace.
     const other = peer();
+    other.request = async () => ({ trusted: true });
     const plain = host.accept(other);
     await plain.handle(hello(['0.9.0'], { clientId: 'plain' }));
     await plain.handle({ method: 'subscribe', params: { channel: uri } });
@@ -891,7 +893,11 @@ describe('more than one directory', () => {
     // The editor window, on the chat's channel.
     await client.handle({ method: 'dispatchAction', params: { channel: chatUri, clientSeq: 4, action: { type: 'session/workingDirectorySet', directory: uriOf(EXTRA) } } });
     await settle(8);
-    expect(folderActions(other, uri)).toEqual([['session/workingDirectorySet', 3, 'Session working-directory actions require an Editor Window client.']]);
+    expect(folderActions(other, uri)).toEqual([['session/workingDirectorySet', 3, undefined]]);
+    const state = (await plain.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { workingDirectories: string[] } };
+    }).snapshot.state;
+    expect(state.workingDirectories).toEqual([ONE, EXTRA].map(uriOf));
     expect(folderActions(p, chatUri)).toEqual([['session/workingDirectorySet', 4, 'Session working-directory actions require a session channel.']]);
 
     // A session the window made from no multi-root workspace.
@@ -977,12 +983,13 @@ describe('more than one directory', () => {
   });
 
   /*
-   * A chat's own folder actions are refused in VS Code's words, whatever they
-   * name, and start nothing: VS Code's host serves neither.
-   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L139-L142
-   * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2813-L2815
+   * A chat's own folder actions change that chat's subset of the session's
+   * folders: a folder the session has may be added and one the chat holds may
+   * be taken away, and the chat's CLI starts again in the new set at its next
+   * turn. Its first folder and its last are pinned, which the cases in
+   * `chat-folders.test.ts` cover.
    */
-  it('refuses a chat\'s own folder actions, as VS Code does, starting nothing', async () => {
+  it('applies a chat\'s own folder actions to that chat, and starts it again in them', async () => {
     const { client, peer: p, uri } = await wide();
     const chat = 'ahp-chat:/narrow';
     await client.handle({
@@ -990,6 +997,7 @@ describe('more than one directory', () => {
       params: { channel: uri, chat, workingDirectories: [uriOf(ONE), uriOf(THREE)] },
     });
     await client.handle({ method: 'subscribe', params: { channel: chat } });
+    await spoken(client, chat);
     const before = sessionQueries().length;
     await send(client, chat, 12, { type: 'chat/workingDirectorySet', directory: uriOf(TWO) });
     await send(client, chat, 13, { type: 'chat/workingDirectoryRemoved', directory: uriOf(THREE) });
@@ -997,10 +1005,28 @@ describe('more than one directory', () => {
 
     const answered = actions(p, chat).filter((one) => String(one.action.type).startsWith('chat/workingDirectory'));
     expect(answered.map((one) => [one.action.type, one.origin?.clientSeq, one.rejectionReason])).toEqual([
-      ['chat/workingDirectorySet', 12, 'Unsupported action: chat/workingDirectorySet'],
-      ['chat/workingDirectoryRemoved', 13, 'Unsupported action: chat/workingDirectoryRemoved'],
+      ['chat/workingDirectorySet', 12, undefined],
+      ['chat/workingDirectoryRemoved', 13, undefined],
     ]);
+    // Said at once, with nothing started yet.
+    expect(await foldersOf(client, chat)).toEqual([uriOf(ONE), uriOf(TWO)]);
     expect(sessionQueries().length).toBe(before);
+
+    // The chat's next turn is its next start, in the set it now works in.
+    await client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chat,
+        action: {
+          type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(),
+          message: { origin: { kind: 'user' }, text: 'go on' },
+        },
+      },
+    });
+    await settle(8);
+    expect(sessionQueries().length).toBe(before + 1);
+    expect(sessionQueries().at(-1)?.options.cwd).toBe(ONE);
+    expect(sessionQueries().at(-1)?.options.additionalDirectories).toEqual([TWO]);
   });
 
   /*

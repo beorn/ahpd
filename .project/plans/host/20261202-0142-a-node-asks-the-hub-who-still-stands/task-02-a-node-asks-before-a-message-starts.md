@@ -1,6 +1,6 @@
 ---
 title: A node asks before a message starts
-status: todo
+status: done
 depends: [task-01-the-hub-answers-a-standing-check.md]
 layer: "sdk host, server"
 refs:

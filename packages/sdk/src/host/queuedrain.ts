@@ -16,7 +16,7 @@
  */
 
 import { holdsTheQueue, idOf } from '../sessions/catalog.js';
-import { canCheckStanding, checkPendingStanding, isNestedHub } from '../queued-standing.js';
+import { canCheckStanding, checkPendingStanding, isNestedHub, standingTimesOf } from '../queued-standing.js';
 import type { StandingFailure } from '../queued-standing.js';
 import { agentRefusal } from './common.js';
 import type { Bag } from '../types/common.js';
@@ -108,6 +108,7 @@ export interface QueueDrain {
 }
 
 export function createQueueDrain(ctx: HostContext): QueueDrain {
+  const standingTimes = standingTimesOf(ctx.options.standingCheck);
   const { byChat, sessions, dispatch, log } = ctx;
   const chats = new Map<string, Kept>();
   const keptOf = (chat: string): Kept => {
@@ -154,7 +155,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     clearStandingHold(chat, kept);
     const hold: StandingHold = { id, sender, timers: [] };
     kept.standingHold = hold;
-    for (const delay of [30_000, 120_000]) {
+    for (const delay of standingTimes.drainAfterMs) {
       const timer = setTimeout(() => {
         if (chats.get(chat) !== kept || kept.standingHold !== hold || kept.senders.get(id) !== sender || !pending(chat, id)) return;
         drain(chat);
@@ -170,6 +171,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
    * taken, not yet, or handed back unsent, which steers the turn that runs
    * then or runs next once the chat is idle. A handoff settled while the chat
    * is idle and steering still waits drains again.
+   *
+   * A message the hub relayed is asked about first: the node has no principal
+   * of its own to read, so the hub's answer is what admits it or refuses it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L175-L243
    */
   const handSteering = (chat: string): void => {
@@ -229,7 +233,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       return chats.get(chat) === held && held.checking === reservation && byChat.get(chat)?.chat === session
         && now?.steeringMessage === steering && (now.activeTurn as Bag | undefined)?.id === turnId && senders.get(id) === sender;
     };
-    void checkPendingStanding(hub, owner.uri, id, current, (why) => { reportStanding(hub, chat, id, why); }).then((failure) => {
+    void checkPendingStanding(hub, owner.uri, id, standingTimes, current, (why) => { reportStanding(hub, chat, id, why); }).then((failure) => {
       const stillPending = current();
       if (stillPending && failure !== undefined && 'detail' in failure && sender !== undefined) holdStanding(chat, held, id, sender);
       else if (stillPending) clearStandingHold(chat, held, id);
@@ -252,9 +256,8 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
    * The head of the queue as a turn of this host's, once the chat runs
    * nothing: steering first, nothing while the backend holds steering it has
    * not started, nothing behind a failure a client can resume, and nothing
-   * on an agent turned off or paused. The start is said with the message as
-   * the chat holds it and the queued message's id, and the turn is then
-   * admitted and sent as a client's start is.
+   * on an agent turned off or paused. A message the hub relayed is asked about
+   * first, and starts only once the hub admits it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L245-L326
    */
   const tryConsume = (chat: string): void => {
@@ -377,7 +380,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     }
     const queuedAdmission = hub === undefined ? undefined : {
       allow: async (): Promise<boolean> => {
-        const failure = await checkPendingStanding(hub, owner.uri, id, current, (why) => { reportStanding(hub, chat, id, why); });
+        const failure = await checkPendingStanding(hub, owner.uri, id, standingTimes, current, (why) => { reportStanding(hub, chat, id, why); });
         if (failure === undefined && current()) return project();
         if (failure !== undefined && !('detail' in failure) && current()) {
           ended('rejected', failure.reason, standingMessages[failure.reason]);
@@ -430,7 +433,12 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       tryConsume(chat);
     },
     standingHubInitialized: (connection) => {
-      for (const [chat, kept] of chats) if (kept.standingHold?.sender.connection === connection) drain(chat);
+      for (const [chat, kept] of chats) {
+        const sender = kept.standingHold?.sender;
+        if (sender === undefined) continue;
+        if (sender.connection?.clientId === connection.clientId) sender.connection = connection;
+        if (sender.connection === connection) drain(chat);
+      }
     },
     enqueue: (chat, id, text, from, by, queued) => {
       const kept = keptOf(chat);

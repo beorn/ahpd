@@ -22,7 +22,7 @@ A new session's first chat is minted as VS Code's host mints one: `ahp-chat://de
 
 Closing a chat ends it here and moves `default` if it held it. What the backend keeps of that chat's conversation is the daemon's `closedChats` key: `hidden`, the default, leaves the conversation and the id it was written under, so it is never listed as a session again, and `delete` removes it.
 
-Every chat in a session works in the session's directories or in a subset of them, never in one from outside: a chat naming a directory its session does not have is refused rather than quietly widening the session through the chat. A change to a chat's directories starts that one chat again, resumed.
+Every chat in a session works in the session's directories or in a subset of them, never in one from outside: a chat naming a directory its session does not have is refused rather than quietly widening the session through the chat. A chat made with none inherits the session's set, and keeps inheriting it until its own set is first changed. `chat/workingDirectorySet` and `chat/workingDirectoryRemoved` then pin the set the chat had as its own, keep it on the chat's record and say it on the session as `session/chatUpdated`; from then on the chat no longer follows the session. It keeps the directory its agent runs in. A change to a chat's directories starts that one chat again, resumed, at its next turn.
 
 ## A chat made out of another
 

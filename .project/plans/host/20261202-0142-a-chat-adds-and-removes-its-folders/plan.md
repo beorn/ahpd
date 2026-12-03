@@ -1,7 +1,7 @@
 ---
 title: A chat adds and removes its folders
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -73,8 +73,8 @@ session/workingDirectorySet (session) -> chat/workingDirectorySet (chat) -> chec
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-client-changes-a-chats-folders](task-01-a-client-changes-a-chats-folders.md) | todo | - |
-| [02 - session-folder-actions-widen](task-02-session-folder-actions-widen.md) | todo | 01 |
+| [01 - a-client-changes-a-chats-folders](task-01-a-client-changes-a-chats-folders.md) | done | - |
+| [02 - session-folder-actions-widen](task-02-session-folder-actions-widen.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -83,10 +83,10 @@ session/workingDirectorySet (session) -> chat/workingDirectorySet (chat) -> chec
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-client-changes-a-chats-folders.md](task-01-a-client-changes-a-chats-folders.md).
+- **Done so far:** task 01, a client's chat folder actions with their checks, storage, `session/chatUpdated` and the chat's next-turn restart; task 02, session folder actions from an Agents window or any client with `session:folders`, with an editor window held to its own rule.
+- **Next action:** none. Both tasks are done and the plan waits for review.
 - **Open questions:** none.
-- **Watch out for:** an ACP agent has no `multipleDirectories`, so its sessions keep refusing folder actions; that is outside this plan.
+- **Watch out for:** an ACP agent has no `multipleDirectories`, so its sessions keep refusing folder actions; that is outside this plan. Task 01's *Resume* records two `NEEDS VS CODE TEXT` notes for wording it could not check.
 
 ## Final verification checklist
 

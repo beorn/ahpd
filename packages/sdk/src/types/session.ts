@@ -589,8 +589,9 @@ export interface Session {
    * A turn's start is admitted here first, its policy and its machine, and
    * carried once this host admits it. With no `origin` the action is this
    * host's own, said here already and carried as it is: a message it queues
-   * for the chat, which the host there runs. `queuedSource` is kept here for
-   * the check the host there asks for before a queued turn begins.
+   * for the chat, which the host there runs. `queuedSource` is the person, or
+   * the host itself, a relayed pending message came from; the hub keeps it for
+   * the check the host there makes before the message starts.
    */
   relay?(channel: 'session' | 'chat', action: Bag, origin?: ActionOrigin, queuedSource?: QueuedSource): void;
 

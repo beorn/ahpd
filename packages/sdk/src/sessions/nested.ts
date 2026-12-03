@@ -54,7 +54,7 @@ import { canvasResource, chatOfCanvas } from '../host/channels.js';
 import { STOP_FLAG } from '../host/background.js';
 import { ANSWER_TIMEOUT } from '../rpc.js';
 import { computerId } from '../machines/computers.js';
-import { NESTED_CLIENT_PREFIX, pendingId, STANDING_CHECK } from '../queued-standing.js';
+import { NESTED_CLIENT_PREFIX, pendingId, STANDING_CHECK, standingAnswer } from '../queued-standing.js';
 import type { QueuedSource } from '../queued-standing.js';
 import { bag } from '../utils/values.js';
 import type { Agent, Start } from '../types/agent.js';
@@ -1354,9 +1354,7 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
         const request = bag(params);
         const source = closed || ended !== undefined || client !== held || request.session !== innerSession || typeof request.id !== 'string'
           ? undefined : sources.get(request.id);
-        if (source === undefined) return { admit: false, reason: 'queued-origin-unknown' };
-        if (source !== 'host' && source.standing?.() === false) return { admit: false, reason: 'principal-removed' };
-        return { admit: true };
+        return standingAnswer(source);
       }
       log(`${provider} in computer://${id}: the host inside asked for ${method}, which this host does not serve it`, 'warn');
       throw new Error(`this host publishes no resources to the host inside computer://${id}, so ${method} is not answered`);

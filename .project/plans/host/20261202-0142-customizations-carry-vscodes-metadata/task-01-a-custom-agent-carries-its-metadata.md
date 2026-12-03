@@ -1,6 +1,6 @@
 ---
 title: A custom agent carries its metadata
-status: todo
+status: done
 depends: []
 layer: "sdk, agent-claude"
 refs:
@@ -44,3 +44,9 @@ An agent from a Claude file or a plugin carries VS Code's agent keys in its `_me
 
 ## Resume
 
+Built 2026-12-02.
+`agentMetaOf` lives in `packages/sdk/src/vscode/agentcustomizationmeta.ts` and is exported from the sdk.
+The plugin reader reads the two fields of a `vscode:` map and gives an agent part the helper's answer.
+`DiskFile.fields` keeps an agent's whole frontmatter, read through `parseYaml`, and the Claude agent leaf spreads the helper's answer.
+Tests: `packages/sdk/test/agentcustomizationmeta.test.ts`, a plugin parts case and a Claude customizations case.
+A named `effort` is the SDK's five levels (`low`, `medium`, `high`, `xhigh`, `max`); any other text is dropped with an integer.

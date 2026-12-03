@@ -1,6 +1,6 @@
 ---
 title: An older hub is refused
-status: todo
+status: done
 depends: [task-02-a-node-asks-before-a-message-starts.md]
 layer: "sdk host, docs"
 refs:

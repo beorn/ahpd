@@ -3,7 +3,7 @@
  *
  * A client hands a session a plugin as a URI and a revision, and the host copies
  * it to a directory here before any backend can open it. What the plugin holds
- * is read here: its agents, skills, rules, hooks and MCP servers, as the
+ * is read here: its agents, skills, prompts, rules, hooks and MCP servers, as the
  * `children` of its entry in the session's customizations. A client reads that
  * list to show what a plugin brings, and switches one of its servers off from it.
  *
@@ -31,6 +31,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, sep } from 'node:path';
 import { readJsonObject } from '../utils/jsonfile.js';
 import { isRecord, strings } from '../utils/values.js';
+import { agentMetaOf } from '../vscode/agentcustomizationmeta.js';
 import type { Bag } from '../types/common.js';
 import { mcpServerCustomization } from '../tools/mcpserver.js';
 
@@ -204,6 +205,12 @@ const FIELD = /^([A-Za-z_][\w.-]*):[ \t]*(.*)$/;
 /** One item of a list written down a line at a time, as `- value`, indented under the field it is for. */
 const ITEM = /^[ \t]+-[ \t]+(.*)$/;
 
+/** One field of a nested map, as `key: value` with the indent that says it is under another field. */
+const NESTED_FIELD = /^[ \t]+([A-Za-z_][\w.-]*):[ \t]*(.*)$/;
+
+/** The two fields an agent's `vscode:` map carries, which are the ones VS Code's parser reads out of one. */
+const VSCODE_FIELDS = new Set(['welcome-message', 'assisted-approval-instructions']);
+
 /** A written value without the quotes around it, where it is written with any. */
 const unquoted = (written: string): string => {
   const quoted = /^(['"])(.*)\1$/.exec(written);
@@ -232,6 +239,29 @@ const itemsUnder = (lines: readonly string[], from: number): string[] => {
   return items;
 };
 
+/**
+ * The fields a nested map writes directly under a field, keeping only the keys
+ * named and stopping where the map ends.
+ *
+ * The reader is line-based and reads no nested map in general: an agent's
+ * `vscode:` block is the one it reads, and only the two fields VS Code's parser
+ * reads out of one. Every other nested field is ignored.
+ */
+const nestedFields = (lines: readonly string[], from: number, keep: ReadonlySet<string>): Bag => {
+  const fields: Bag = {};
+  for (const line of lines.slice(from)) {
+    if (line.trim() === '') continue;
+    if (!/^[ \t]/.test(line)) break;
+    const field = NESTED_FIELD.exec(line);
+    if (field === null) continue;
+    const key = field[1] as string;
+    if (!keep.has(key)) continue;
+    const written = (field[2] as string).trim();
+    if (written !== '') fields[key] = valueOf(written);
+  }
+  return fields;
+};
+
 /** The fields a run of frontmatter lines writes, each with the value under it. */
 const fieldsIn = (lines: readonly string[]): Bag => {
   const fields: Bag = {};
@@ -241,9 +271,14 @@ const fieldsIn = (lines: readonly string[]): Bag => {
     const key = field[1] as string;
     const written = (field[2] as string).trim();
     // A field with nothing after its colon holds the list written under it, or
-    // nothing at all where no list follows - which is a comment, or a mapping
-    // this host reads none of.
+    // the map written under it where it is the `vscode:` block, or nothing at
+    // all where neither follows.
     if (written === '') {
+      if (key === 'vscode') {
+        const nested = nestedFields(lines, at + 1, VSCODE_FIELDS);
+        if (Object.keys(nested).length > 0) fields[key] = nested;
+        continue;
+      }
       const items = itemsUnder(lines, at + 1);
       if (items.length > 0) fields[key] = items;
       continue;
@@ -275,6 +310,9 @@ const readRule = (path: string): { fields: Bag; body: string } => {
   return { fields: fieldsIn(lines.slice(1, closes)), body: lines.slice(closes + 1).join('\n').trim() };
 };
 
+/** The frontmatter fields of a file, read the same way a rule's are and with its body unused. */
+const fieldsAt = (path: string): Bag => readRule(path).fields;
+
 /** The fields a rule's part carries, off the frontmatter it wrote and only where it wrote one. */
 const ruleFields = (fields: Bag): Bag => ({
   ...(typeof fields.description === 'string' ? { description: fields.description } : {}),
@@ -288,6 +326,10 @@ const rulesIn = (places: readonly string[]): Rule[] =>
     const suffix = ruleSuffix(path);
     return suffix === undefined ? undefined : basename(path).slice(0, -suffix.length);
   }).map((one) => ({ ...one, ...readRule(one.path) }));
+
+/** The fields a prompt's part carries: the description its file's frontmatter writes, where it writes one. */
+const promptFields = (fields: Bag): Bag =>
+  (typeof fields.description === 'string' && fields.description !== '' ? { description: fields.description } : {});
 
 /**
  * The skills a plugin holds, each named after the directory its `SKILL.md` is in.
@@ -457,8 +499,8 @@ export function rulesOf(dir: string, uri: string): { part: Bag; body: string }[]
  * has read yet.
  *
  * The order is VS Code's, which is the order a client reads a plugin in: agents,
- * skills, rules, hooks, then servers. Two parts with one id are one part, so a
- * file reached by two of the manifest's places is listed once.
+ * skills, prompts, rules, hooks, then servers. Two parts with one id are one
+ * part, so a file reached by two of the manifest's places is listed once.
  */
 export function partsOf(dir: string, uri: string): Bag[] | undefined {
   const held = heldFormat(dir);
@@ -480,6 +522,9 @@ export function partsOf(dir: string, uri: string): Bag[] | undefined {
 
   const agents = markdownIn(placesFor(dir, 'agents', manifest.agents));
   const skills = skillsOf(dir, placesFor(dir, 'skills', manifest.skills));
+  // A prompt is a `.md` file of the commands folder under its own name, and a
+  // file whose name starts with a dot is not a command VS Code lists.
+  const prompts = markdownIn(placesFor(dir, 'commands', manifest.commands)).filter((one) => !one.name.startsWith('.'));
   // A rule's part is built where its body is read, so that the two are read off
   // the file once and a rule part is built in one place only.
   const rules = rulesWith(dir, manifest, at);
@@ -493,8 +538,9 @@ export function partsOf(dir: string, uri: string): Bag[] | undefined {
     listed.add(one.id as string);
     parts.push(one);
   };
-  for (const one of agents) add(partOf('agent', one, at));
+  for (const one of agents) add(partOf('agent', one, at, agentMetaOf(fieldsAt(one.path))));
   for (const one of skills) add(partOf('skill', one, at));
+  for (const one of prompts) add(partOf('prompt', one, at, promptFields(fieldsAt(one.path))));
   for (const one of rules) add(one.part);
   for (const one of hooks) add(partOf('hook', one, at));
   for (const one of servers) add(server(one));

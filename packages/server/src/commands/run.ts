@@ -1695,6 +1695,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     agentOffSessions: options.agentOffSessions,
     // What a session on a joined node does when that node's join restarts.
     nodeRestart: options.nodeRestart,
+    // The times a node asks the hub whether a relayed sender still stands, left to the host's own defaults when absent.
+    ...(options.standingCheck === undefined ? {} : { standingCheck: options.standingCheck }),
     /*
      * How long a session's client calls may wait, when this deployment said.
      *

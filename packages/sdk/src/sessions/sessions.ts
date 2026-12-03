@@ -497,6 +497,9 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
       ...(typeof configValues === 'object' && configValues !== null && !Array.isArray(configValues)
         ? { configValues: configValues as Record<string, unknown> }
         : {}),
+      ...(Array.isArray(held.workingDirectories) && held.workingDirectories.every(text) && held.workingDirectories.length > 0
+        ? { workingDirectories: [...held.workingDirectories] as string[] }
+        : {}),
       ...(typeof held.title === 'string' ? { title: held.title } : {}),
       ...(typeof origin === 'object' && origin !== null && !Array.isArray(origin)
         ? { origin: origin as Record<string, unknown> }

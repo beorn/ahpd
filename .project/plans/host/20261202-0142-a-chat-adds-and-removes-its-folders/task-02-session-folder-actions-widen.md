@@ -1,6 +1,6 @@
 ---
 title: Session folder actions widen
-status: todo
+status: done
 depends: [task-01-a-client-changes-a-chats-folders.md]
 layer: "sdk host"
 refs:
@@ -33,3 +33,13 @@ An editor window keeps its multi-root rule.
 - Run the sdk suite through the test queue. It passes.
 
 ## Resume
+
+Built on 2026-12-02, uncommitted on `host/20261202-0142-a-chat-adds-and-removes-its-folders`.
+
+- The editor-window refusal is gone. `editorWindow` is read once: that client keeps VS Code's rule (a multi-root record, not workspace-less, no worktree, and one chat which is the default), and every other client is refused only for a workspace-less session.
+- A worktree session's primary folder was already pinned for every client; the case that proves it now runs from a plain client, and an editor window is refused on the worktree altogether.
+- `chat-folders.test.ts` gained four cases: an Agents window and a plain client on a session of two chats, an editor window refused on that session, and a worktree session where an editor window is refused while an Agents window adds a folder and a plain client removes it with the primary pinned. The worktree case runs the echo backend with `multipleDirectories` against a real repository.
+- `host-files.test.ts` moved with the rule: its plain client is now accepted on a session with a workspace, and the session's folders say the addition.
+- `ahp-test-cases.test.ts` moved: with a plain client the session folder actions now reach the readiness and primary checks, so the editor-window rule in `REFUSALS` is replaced by "Session is not ready for working-directory changes: <uri>" and "The primary working directory cannot be removed." The other session folder cases now apply as the protocol expects.
+- `docs/sdk/AHP.md`'s `session/workingDirectorySet` row states both rules; the rest of the session rows already read "on the conditions a set is".
+- `chat-folders.test.ts` (11), `host-files.test.ts` (60 passed, 1 skipped) and `ahp-test-cases.test.ts` (771) pass. `pnpm exec tsc -p tsconfig.json --noEmit` and `pnpm boundary` are clean.

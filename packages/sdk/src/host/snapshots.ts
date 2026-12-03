@@ -2,6 +2,7 @@ import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { Status, idOf } from '../sessions/catalog.js';
 import { windowOf } from '../sessions/paging.js';
 import { RpcError } from '../rpc.js';
+import { uriOf } from '../resources/fileuri.js';
 import { runState } from './automations.js';
 import { ROOT, isRootChannel, isAutomations, automationOwner, queryOf, sessionOfAnnotations, chatUriFor, servedIn, schemeOf, spaceOf, toolCallOfSubagentChat } from './channels.js';
 import { NO_PROVIDER } from './catalogue.js';
@@ -760,6 +761,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
           status: Status.Idle | kept.chatFlags(id, channel),
           modifiedAt: stamp,
           turns: ctx.withSender(owning, ctx.stampedCalls(owning, channel, (own ?? []) as unknown as Bag[])),
+          ...(opened.workingDirectories === undefined ? {} : { workingDirectories: opened.workingDirectories.map(uriOf) }),
           ...(kept.chatDraft?.(id, channel) !== undefined ? { draft: kept.chatDraft?.(id, channel) } : {}),
           config,
         },
@@ -811,6 +813,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
           modifiedAt: stamp,
           origin: getChatOrigin(),
           turns: ctx.withSender(owning, ctx.stampedCalls(owning, channel, linkedTurns(owning, turns, workers))),
+          ...(opened?.workingDirectories === undefined ? {} : { workingDirectories: opened.workingDirectories.map(uriOf) }),
           // Kept in the session's record. A client that typed into this row
           // and came back finds what it typed, which is what a draft is for.
           ...(kept.chatDraft?.(id, channel) !== undefined ? { draft: kept.chatDraft?.(id, channel) } : {}),

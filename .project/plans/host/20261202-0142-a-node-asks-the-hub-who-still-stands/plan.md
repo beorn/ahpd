@@ -1,7 +1,7 @@
 ---
 title: A node asks the hub who still stands
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -78,9 +78,9 @@ person queues on the hub -> hub relays to the node, keeps the message's source -
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-hub-answers-a-standing-check](task-01-the-hub-answers-a-standing-check.md) | todo | - |
-| [02 - a-node-asks-before-a-message-starts](task-02-a-node-asks-before-a-message-starts.md) | todo | 01 |
-| [03 - an-older-hub-is-refused](task-03-an-older-hub-is-refused.md) | todo | 02 |
+| [01 - the-hub-answers-a-standing-check](task-01-the-hub-answers-a-standing-check.md) | done | - |
+| [02 - a-node-asks-before-a-message-starts](task-02-a-node-asks-before-a-message-starts.md) | done | 01 |
+| [03 - an-older-hub-is-refused](task-03-an-older-hub-is-refused.md) | done | 02 |
 
 ## Risks and tradeoffs
 
@@ -88,8 +88,8 @@ person queues on the hub -> hub relays to the node, keeps the message's source -
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-hub-answers-a-standing-check.md](task-01-the-hub-answers-a-standing-check.md).
+- **Done so far:** tasks 01, 02 and 03. The hub offers the check in `initialize` and answers it from the source it kept; the node asks before a relayed queued or steering message starts, starts it on `admit`, ends it `rejected` on a named refusal, holds it with the waiting activity until the hub answers or a drain time comes, and refuses queued work from a hub that did not offer the check. `packages/sdk/test/nested-standing.test.ts` passes, and v0.17's notes name the update-together rule.
+- **Next action:** Softov's review. The reviewer ran the sdk, server and computer suites on 2026-12-02, and all pass; the review classified the new read of `options.users` in `users-read-census.test.ts`. Merged as #588; main's `check-windows` then failed at `93186faff` on "the hub introducing itself again drains work it held", whose wait counted 600 tries of 5 ms and ran out after 8.9 s. The file's wait is now `WAIT_MS`, 15 s on every system. It failed again at 15 s on #590's run: the case's one ask had a 20 ms limit, the answer from the hub that came back arrived after it on Windows, and the message was held for the 60 s drain. The case's ask now has 1 s.
 - **Open questions:** none.
 - **Watch out for:** a computer's nested host runs the same transport as a joined node; both get the check.
 

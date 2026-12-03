@@ -6,7 +6,7 @@ import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolveConfig, type ResolvedConfig } from '@cofold/config';
-import { isManagedDomainBoundaryRule, isShellName, issuerKind, looksLikeCredentialName, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv } from '@ahpd/sdk';
+import { isManagedDomainBoundaryRule, isShellName, issuerKind, looksLikeCredentialName, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv, type StandingCheck } from '@ahpd/sdk';
 import type { ProxySetting } from './proxy/providers.js';
 
 /**
@@ -370,6 +370,13 @@ export interface Config {
    * opens it again on the socket the node dials when it comes back.
    */
   nodeRestart?: 'end' | 'reconnect';
+  /**
+   * The times a node asks the hub to confirm the sender of relayed work.
+   *
+   * An absent one asks at 0 ms, 250 ms and 1 s, each waiting up to 2 s, and
+   * drains a message the hub did not confirm again after 30 s and 120 s.
+   */
+  standingCheck?: StandingCheck;
   /**
    * How the pass that archives and deletes merged sessions learns the state of
    * a pull request.

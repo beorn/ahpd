@@ -168,7 +168,11 @@ describe('where a customization came from', () => {
       agents: [{ name: 'acme:acme-agent', description: 'A plugin agent' }],
     }, [], [], undefined, [acme]);
     const agent = uriOf(join(dir, 'agents', 'acme-agent.md'));
-    expect(children(byType(out, 'plugin'))).toEqual([{ type: 'agent', id: agent, uri: agent, name: 'acme-agent' }]);
+    const command = uriOf(join(dir, 'commands', 'acme-command.md'));
+    expect(children(byType(out, 'plugin'))).toEqual([
+      { type: 'agent', id: agent, uri: agent, name: 'acme-agent' },
+      { type: 'prompt', id: command, uri: command, name: 'acme-command' },
+    ]);
     expect(out.filter((one) => one.type === 'directory').map((one) => [one.id, children(one).map((child) => child.name)])).toEqual([
       ['agent-builtin:/skills', ['acme:acme-command']],
     ]);
@@ -333,6 +337,32 @@ describe('where an agent lives', () => {
       const out = customizationsOf({ agents: [{ name: 'Plan' }] }, [], [], undefined, [], undefined, [], diskOf({ configDir: join(home, '.claude') }));
       expect(agentNamed(out, 'Plan')).toMatchObject({
         type: 'agent', uri: uriOf(join(home, '.claude', 'agents', 'Plan.md')),
+      });
+    } finally { restore(); }
+  });
+
+  it('carries a file agent\'s model and the `_meta` keys VS Code\'s window reads', () => {
+    const { home, restore } = withHome(['reviewer']);
+    writeFileSync(join(home, '.claude', 'agents', 'reviewer.md'), [
+      '---',
+      'name: reviewer',
+      'model: [a, b]',
+      'reasoning-effort: high',
+      'argument-hint: Describe the change',
+      'vscode:',
+      '  welcome-message: What should I review?',
+      '---',
+    ].join('\n'));
+    try {
+      const out = customizationsOf({ agents: [{ name: 'reviewer' }] }, [], [], undefined, [], undefined, [], diskOf({ configDir: join(home, '.claude') }));
+      expect(agentNamed(out, 'reviewer')).toMatchObject({
+        model: 'a',
+        _meta: {
+          'vscode.models': ['a', 'b'],
+          'vscode.reasoningEffort': 'high',
+          'vscode.argumentHint': 'Describe the change',
+          'vscode.welcomeMessage': 'What should I review?',
+        },
       });
     } finally { restore(); }
   });

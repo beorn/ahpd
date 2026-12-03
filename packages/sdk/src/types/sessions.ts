@@ -185,6 +185,16 @@ export interface StoredChat {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/AGENTS.md#L340-L341
    */
   configValues?: Record<string, unknown>;
+  /**
+   * The folders this chat works in, where it does not work in all the session's.
+   *
+   * Local paths, the first the one its agent runs in. A chat's folders are a
+   * subset of its session's, never a set of its own, and it keeps at least one.
+   * Absent where the chat inherits the session's folders, which is every chat
+   * that never changed them: a list that is present is the chat's own, and an
+   * empty one is never written.
+   */
+  workingDirectories?: string[];
   /** The title it was given, or nothing where it was never named. */
   title?: string;
   /** What it was made from, as `session/chatAdded` carried it. */

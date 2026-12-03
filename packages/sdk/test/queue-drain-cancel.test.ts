@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { createQueueDrain } from '../src/host/queuedrain.js';
-import { checkPendingStanding, rememberStandingCapability, STANDING_CHECK } from '../src/queued-standing.js';
+import { checkPendingStanding, rememberStandingCapability, STANDING_CHECK, standingTimesOf } from '../src/queued-standing.js';
 import type { StandingFailure } from '../src/queued-standing.js';
 import type { HostContext } from '../src/host/context.js';
 import type { Bag } from '../src/types/common.js';
@@ -119,9 +119,22 @@ it('reports an invalid standing reply by name and waits for a valid admission', 
   rememberStandingCapability(hub, { [STANDING_CHECK]: true });
   const reports: StandingFailure[] = [];
 
-  await expect(checkPendingStanding(hub, 'session-1', 'q1', () => true, (failure) => { reports.push(failure); })).resolves.toBeUndefined();
+  await expect(checkPendingStanding(hub, 'session-1', 'q1', standingTimesOf(undefined), () => true,
+    (failure) => { reports.push(failure); })).resolves.toBeUndefined();
   expect(reports).toEqual([{ reason: 'hub-answer-invalid', detail: expect.stringContaining('unexpected') }]);
   expect(attempts).toBe(2);
+});
+
+it('checks standing even when the node configures no retries', async () => {
+  const hub = {
+    root: true,
+    clientId: 'ahpd-nested-fixture',
+    peer: { request: async () => ({ admit: false, reason: 'principal-removed' }) },
+  } as Connection;
+  rememberStandingCapability(hub, { [STANDING_CHECK]: true });
+
+  await expect(checkPendingStanding(hub, 'session-1', 'q1', standingTimesOf({ askAfterMs: [] }), () => true, () => {}))
+    .resolves.toEqual({ reason: 'principal-removed' });
 });
 
 it('refuses the revoked principal’s queued turn and drains the next message', async () => {

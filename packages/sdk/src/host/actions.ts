@@ -227,18 +227,14 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
       }
     }
     /*
-     * A type the protocol does not let a client send, a type it does not know
-     * included, and the two chat folder actions no host serves, refused in the
-     * reference host's words before anything reads them.
+     * A type the protocol does not let a client send, and a type it does not
+     * know included, refused in the reference host's words before anything
+     * reads them.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2811-L2815
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L139-L142
      */
     if (ownIn(dispatchable, type) !== true) {
       no(`Server-only action: ${type}`);
-      return;
-    }
-    if (type === 'chat/workingDirectorySet' || type === 'chat/workingDirectoryRemoved') {
-      no(`Unsupported action: ${type}`);
       return;
     }
     /*

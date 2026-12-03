@@ -22,6 +22,7 @@ import { teamsOf } from '../usage/scopes.js';
 import { enablementKeyOf } from '../plugins/enablement.js';
 import { chatIdFor, schemeOf } from './channels.js';
 import { chatUriFormatOf, mintPeerChatUri } from '../vscode/chatminting.js';
+import { withCustomizationSourceUri } from '../vscode/customizationsourceuri.js';
 import { filterChatConfigValues } from './chatconfig.js';
 import type { ConfigSchema } from './chatconfig.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
@@ -1030,6 +1031,11 @@ export function createTooling(ctx: HostContext): Tooling {
    * does not move, and a client reads the list far more often than a plugin is
    * copied.
    *
+   * A child with a file of its own carries `vscode.sourceUri`: the same path
+   * under the URI the client announced the plugin at, so the Customizations
+   * editor opens the client's file rather than this host's copy of it. An MCP
+   * server has no file of its own and carries none.
+   *
    * `childEnablement` is a client's decisions, keyed by a child's name, and the
    * protocol lets one hang on an MCP server alone: a skill, an agent, a rule
    * and a hook load with the plugin they arrived in. So a server the client
@@ -1042,14 +1048,28 @@ export function createTooling(ctx: HostContext): Tooling {
    * contributes nothing.
    */
   const childrenAt = (one: HeldPlugin, path: string): Bag[] | undefined => {
-    const parts = partsOf(path, uriOf(path));
+    const copyUri = uriOf(path);
+    const parts = partsOf(path, copyUri);
     if (parts === undefined) return undefined;
+    const copyRoot = copyUri.replace(/\/$/, '');
+    const clientRoot = str(one.announced.uri)?.replace(/\/$/, '');
+    /** The client's file a child came from, where the child has a file of its own. */
+    const sourceOf = (part: Bag): string | undefined => {
+      const where = str(part.uri);
+      if (clientRoot === undefined || where === undefined || !where.startsWith(`${copyRoot}/`)) return undefined;
+      return `${clientRoot}/${where.slice(copyRoot.length + 1)}`;
+    };
     const named = bag(one.announced.childEnablement);
     return parts.map((part) => {
       const name = str(part.name) ?? '';
-      if (part.type !== 'mcpServer' || !Object.hasOwn(named, name)) return part;
+      let child = part;
+      if (part.type !== 'mcpServer') {
+        const source = sourceOf(part);
+        if (source !== undefined) child = { ...part, _meta: withCustomizationSourceUri(bag(part._meta), source) };
+      }
+      if (part.type !== 'mcpServer' || !Object.hasOwn(named, name)) return child;
       const decisions = enablementOf(named[name]).sort((a, b) => specificityOf(a) - specificityOf(b));
-      return decisions.length === 0 ? part : { ...part, enablement: decisions };
+      return decisions.length === 0 ? child : { ...child, enablement: decisions };
     });
   };
 

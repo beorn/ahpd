@@ -69,6 +69,12 @@ export interface ChatRecord {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/AGENTS.md#L340
    */
   persistChatOwnConfigValues(uri: string, chatUri: string, values: Record<string, unknown>): void;
+  /**
+   * The folders a chat works in written into its row, which a restart starts it
+   * in again. None takes them off the row, which is a chat that inherits its
+   * session's folders once more.
+   */
+  setChatWorkingDirectories(uri: string, chatUri: string, folders: string[] | undefined): void;
   /** Write down a session's chats in a new order, which is the order a restart rebuilds them in. */
   orderChats(uri: string, order: string[]): void;
   /** A chat a session has dropped, kept in the record or gone from it. */
@@ -189,6 +195,7 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
       ...(served === undefined ? {} : { provider: served }),
       ...(settings === undefined ? {} : { config: settings }),
       ...(was?.configValues === undefined ? {} : { configValues: was.configValues }),
+      ...(was?.workingDirectories === undefined ? {} : { workingDirectories: [...was.workingDirectories] }),
       ...(title === undefined ? {} : { title }),
       ...(origin === undefined ? {} : { origin }),
       ...(interactivity === undefined ? {} : { interactivity }),
@@ -226,6 +233,19 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
       if (one.uri !== chatUri) return { ...one };
       const { configValues: _was, ...rest } = one;
       return Object.keys(values).length === 0 ? rest : { ...rest, configValues: { ...values } };
+    }));
+  };
+
+  const setChatWorkingDirectories = (uri: string, chatUri: string, folders: string[] | undefined): void => {
+    const id = idOf(uri);
+    const list = stored(id);
+    if (!list.some((one) => one.uri === chatUri)) return;
+    // A copy of every entry, as `persistChatOwnConfigValues` writes them, with
+    // this one's folders put on or taken off.
+    kept.setChats(id, list.map((one) => {
+      if (one.uri !== chatUri) return { ...one };
+      const { workingDirectories: _was, ...rest } = one;
+      return folders === undefined ? rest : { ...rest, workingDirectories: [...folders] };
     }));
   };
 
@@ -331,6 +351,6 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
     homeId: (chat) => chatHome.get(chat),
     chatBackings: () => chatBackings,
     recordedChats, recordedChat, sessionBackendId, ownChat, heldChats, keepChat, getChatOwnConfigValues, persistChatOwnConfigValues,
-    orderChats, dropChat, forgetChats,
+    setChatWorkingDirectories, orderChats, dropChat, forgetChats,
   };
 }

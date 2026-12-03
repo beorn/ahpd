@@ -1,6 +1,6 @@
 ---
 title: A synced child names the client's file
-status: todo
+status: done
 depends:
   - task-02-a-plugins-commands-are-prompts.md
 layer: "sdk"
@@ -35,3 +35,10 @@ Every child of a plugin a client synced, but an MCP server, carries `_meta['vsco
 
 ## Resume
 
+Built 2026-12-02.
+`withCustomizationSourceUri` lives in `packages/sdk/src/vscode/customizationsourceuri.ts` and keeps every key an open `_meta` bag already has.
+`childrenAt` takes each child of the host's copy, strips the copy's URI to get the path, and joins that path to `one.announced.uri`.
+An `mcpServer` child is left as it is.
+Only a client-synced plugin's children go through `childrenAt`, so a plugin the host installed itself carries no source URI.
+Tests: `packages/sdk/test/client-plugins-session.test.ts`, the case "names the client's own file for every child of a synced plugin, but a server".
+- Review fix, 2026-12-02: `disk.test.ts` expects the `fields` an agent file now carries. The `_meta` keys were checked against VS Code's `agentCustomizationMeta.ts` at `9f04a0193e28`; its `vscode.chatMode` marks the host's own Ask mode and is not one a file sets.

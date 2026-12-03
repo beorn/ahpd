@@ -1,7 +1,7 @@
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { McpServerState } from '@microsoft/agent-host-protocol';
-import { mcpServerCustomization, pluginPartsOf, uriOf, withSkillArgumentHintMeta } from '@ahpd/sdk';
+import { agentMetaOf, mcpServerCustomization, pluginPartsOf, uriOf, withSkillArgumentHintMeta } from '@ahpd/sdk';
 import type { Bag, OnWire } from '@ahpd/sdk';
 import { bag, list, str } from './common.js';
 import { frontmatterOf, projectDirOf } from './disk.js';
@@ -386,6 +386,12 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
       uri,
       enabled: true,
       ...(described ? { description: described } : {}),
+      /*
+       * The model and the keys VS Code's window reads, off the file the CLI
+       * ran the agent from. A CLI agent with no file carries none of them.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentPlugins/common/pluginParsers.ts#L393-L405
+       */
+      ...(file === undefined ? {} : agentMetaOf(file.fields ?? {})),
     };
     /*
      * An agent with no file among the personal agents, where VS Code's Claude

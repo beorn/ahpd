@@ -65,6 +65,7 @@ export {
 } from './vscode/reasoningeffort.js';
 export type { ReasoningEffortLevel } from './vscode/reasoningeffort.js';
 export { readSkillArgumentHint, withSkillArgumentHintMeta } from './vscode/skillcustomizationmeta.js';
+export { agentMetaOf } from './vscode/agentcustomizationmeta.js';
 export type { AgentPermissionDecisionSource } from './vscode/agentpermissionresponsemeta.js';
 export { managedRuleOf } from './host/permissions.js';
 export { hostTools } from './tools/index.js';
