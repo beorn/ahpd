@@ -66,10 +66,18 @@ const keySchema = (root: RootConfigPort, key: string): Record<string, unknown> =
   ((root.schema() as { properties: Record<string, { properties: Record<string, unknown> }> }).properties[key] ?? { properties: {} }).properties;
 
 describe('the daemon keys root config carries', () => {
-  it('are the twenty-six of them, and none of the others', () => {
+  it('reads an explicit queue policy at startup and leaves the fork default untouched when absent', () => {
+    put({});
+    expect(optionsFrom({ configFile: config }).queueAfterOwnCancel).toBeUndefined();
+    put({ queueAfterOwnCancel: 'start' });
+    expect(optionsFrom({ configFile: config }).queueAfterOwnCancel).toBe('start');
+    expect(optionsFrom({ configFile: config, queueAfterOwnCancel: 'wait' }).queueAfterOwnCancel).toBe('wait');
+  });
+
+  it('are the twenty-nine of them, and none of the others', () => {
     const { schema } = port();
     const properties = (schema() as { properties: Record<string, unknown> }).properties;
-    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'orphanSessions', 'wire', 'mcpServers']);
+    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
     for (const key of ['stdio', 'configFile', 'connectionToken', 'connectionTokenFile', 'requireIssuer', 'issuer', 'resource', 'users', 'automations', 'sessions']) {
       expect(Object.keys(properties)).not.toContain(key);
     }
@@ -111,7 +119,9 @@ describe('the schema a client reads', () => {
     expect(written['pullRequestLookup']).toMatchObject({ type: 'string', enum: ['url', 'branch'] });
     expect(written['silentClients']).toMatchObject({ type: 'string', enum: ['close', 'keep'] });
     expect(written['agentOffSessions']).toMatchObject({ type: 'string', enum: ['sleep', 'finish'] });
+    expect(written['sideChatSelection']).toMatchObject({ type: 'string', enum: ['send', 'omit'] });
     expect(written['orphanSessions']).toMatchObject({ type: 'string', enum: ['refuse', 'dispose'] });
+    expect(written['queueAfterOwnCancel']).toMatchObject({ type: 'string', enum: ['wait', 'start'] });
     expect(written['wire']).toMatchObject({ type: 'string', title: 'Wire capture' });
     expect(written['mcpServers']).toMatchObject({ type: 'object', title: 'MCP servers' });
   });
@@ -349,7 +359,7 @@ describe('the keys that apply while this daemon runs', () => {
     expect(await port().write({ host: '127.0.0.2' })).toEqual({ restartNeeded: true });
   });
 
-  it('answers no restart for the tool keys, closedChats, archiveDirtyWorktree, branchChangesBase, pullRequestLookup, silentClients and agentOffSessions, which apply here', async () => {
+  it('answers no restart for the tool keys, closedChats, archiveDirtyWorktree, branchChangesBase, pullRequestLookup, silentClients, agentOffSessions and sideChatSelection, which apply here', async () => {
     expect(await port().write({ advancedTools: true })).toEqual({ restartNeeded: false });
     expect(await port().write({ sessionTools: false })).toEqual({ restartNeeded: false });
     expect(await port().write({ sessionToolsProviders: ['claude'] })).toEqual({ restartNeeded: false });
@@ -359,7 +369,9 @@ describe('the keys that apply while this daemon runs', () => {
     expect(await port().write({ pullRequestLookup: 'branch' })).toEqual({ restartNeeded: false });
     expect(await port().write({ silentClients: 'keep' })).toEqual({ restartNeeded: false });
     expect(await port().write({ agentOffSessions: 'finish' })).toEqual({ restartNeeded: false });
+    expect(await port().write({ sideChatSelection: 'omit' })).toEqual({ restartNeeded: false });
     expect(await port().write({ orphanSessions: 'dispose' })).toEqual({ restartNeeded: false });
+    expect(await port().write({ queueAfterOwnCancel: 'start' })).toEqual({ restartNeeded: false });
   });
 });
 

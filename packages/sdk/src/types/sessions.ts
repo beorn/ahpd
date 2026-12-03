@@ -218,6 +218,15 @@ export interface StoredChat {
   title?: string;
   /** What it was made from, as `session/chatAdded` carried it. */
   origin?: Record<string, unknown>;
+  /**
+   * Whether this side chat was asked to leave the source turn's text out of
+   * its first prompt.
+   *
+   * The choice is a client's, sent on `createChat`, and it is kept here so a
+   * record read after a restart says what the chat was made with. Absent
+   * where the choice was not made or was `false`.
+   */
+  withoutSourceContext?: true;
   /** How a person may use it, where its maker said: `read-only` or `hidden`. Absent is `full`. */
   interactivity?: 'full' | 'read-only' | 'hidden';
   /** The opt-in host tools its maker asked for this chat alone, beside the session's. */

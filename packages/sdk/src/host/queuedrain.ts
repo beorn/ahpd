@@ -8,7 +8,8 @@
  * it; the queue's head becomes a turn of this host's once a turn ends well or
  * a local command ends, steering first, and never while the latest turn is a
  * failure a client can resume, nor while the chat's agent is turned off or
- * paused. A stop takes the pending steering out and starts nothing. The
+ * paused. A stop takes the pending steering out and starts nothing, unless it
+ * is a backend's own cancel and the host was told to start under it. The
  * pending messages of a chat whose session runs on another host are that
  * host's to drain.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L29-L326
@@ -66,6 +67,8 @@ interface Kept {
   submitted: Set<string>;
   /** The queued message each turn the drain admitted took up, by the turn's id, until it ends. */
   admitted: Map<string, string>;
+  /** The turns whose stop this host asked for, by id, until each ends. */
+  askedStops: Set<string>;
   /** What a message this host queued is told, by the message's id, until it is taken up or withdrawn. */
   hooks: Map<string, QueuedHooks>;
 }
@@ -97,8 +100,10 @@ export interface QueueDrain {
   dequeue(chat: string, id: string): void;
   /** The queued message the drain admitted as `turnId`, while that turn runs. */
   takenUp(chat: string, turnId: string): string | undefined;
-  /** A chat's active turn ended with `action`, said already. */
-  turnEnded(chat: string, action: Bag): void;
+  /** A turn's stop this host asked for, so the backend's own cancel starts nothing. */
+  askStop(chat: string, turnId: string): void;
+  /** A chat's active turn ended with `action`, said already, and the origin a client sent it with. */
+  turnEnded(chat: string, action: Bag, origin?: Origin): void;
   /** Start the head of a chat's queue where nothing holds it, for a chat whose agent is on again. */
   drainQueue(chat: string): void;
   /** Any other action said on a chat. */
@@ -112,7 +117,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   const { byChat, sessions, dispatch, log } = ctx;
   const chats = new Map<string, Kept>();
   const keptOf = (chat: string): Kept => {
-    const one: Kept = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), admitted: new Map<string, string>(), hooks: new Map<string, QueuedHooks>() };
+    const one: Kept = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), admitted: new Map<string, string>(), askedStops: new Set<string>(), hooks: new Map<string, QueuedHooks>() };
     chats.set(chat, one);
     return one;
   };
@@ -463,6 +468,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       hooks?.withdrawn?.();
     },
     takenUp: (chat, turnId) => chats.get(chat)?.admitted.get(turnId),
+    askStop: (chat, turnId) => {
+      keptOf(chat).askedStops.add(turnId);
+    },
     drainQueue: (chat) => {
       handSteering(chat);
       tryConsume(chat);
@@ -470,14 +478,20 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     /*
      * A stop takes every pending steering message out, the steering the
      * backend was handed among them, and starts nothing: stopping means stop.
+     * A cancel nobody asked for is a backend's own, and starts the head under
+     * `start` as a completion does; a cancel with a client's origin is a
+     * person's stop, and this host's own stop marks the turn it asked for.
      * A turn that ended well, a local command's among them, starts the head,
      * once the backend that ended it has finished saying so.
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L55-L69
      */
-    turnEnded: (chat, action) => {
+    turnEnded: (chat, action, origin) => {
       if (relayed(chat)) return;
       const kept = chats.get(chat);
-      kept?.admitted.delete(String(action.turnId ?? ''));
+      const turnId = String(action.turnId ?? '');
+      kept?.admitted.delete(turnId);
+      // A stop this host asked for ends its turn here, and starts nothing.
+      const asked = kept?.askedStops.delete(turnId) === true;
       if (action.type === 'chat/turnCancelled') {
         kept?.submitted.clear();
         const steering = (ctx.stateOf(chat)?.steeringMessage as Bag | undefined)?.id;
@@ -485,21 +499,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           kept?.senders.delete(steering);
           dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'steering', id: steering });
         }
-        /*
-         * #39357: a cancelled turn that was not the person's stop leaves the
-         * queue stranded — the head someone queued waits for a turn nothing
-         * starts. Drain it as a completion does. A stop still starts nothing:
-         * the fork's agent-acp stamps a cancel it did not stop with
-         * `reason: 'cancelled'` and one the person stopped with
-         * `reason: 'interrupted'`.
-         *
-         * Only a named `cancelled` drains. An absent reason is a stop too: an
-         * older agent-acp, or any emitter that does not stamp one, must not be
-         * able to start the next turn after a person stopped this one — and
-         * starting a turn the person stopped is the worse failure, so the
-         * unknown case drains nothing (@cto, #39380 review of PR #140).
-         */
-        if (String(action.reason ?? '') === 'cancelled') queueMicrotask(() => { tryConsume(chat); });
+        // Without a configured policy, trust only the existing ACP stamp.
+        const start = ctx.queueAfterOwnCancel === undefined ? action.reason === 'cancelled' : ctx.queueAfterOwnCancel === 'start';
+        if (start && origin === undefined && !asked && action.reason !== 'interrupted') queueMicrotask(() => { tryConsume(chat); });
         return;
       }
       if (action.type === 'chat/turnComplete') queueMicrotask(() => { tryConsume(chat); });

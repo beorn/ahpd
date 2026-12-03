@@ -399,10 +399,13 @@ export function createAutomations(ctx: HostContext): Automations {
    * has none, as one between turns has none.
    */
   const stopTurn = (session: string): boolean => {
-    const chat = byChat.get(ctx.defaultChatFor(session))?.chat;
+    const chatUri = ctx.defaultChatFor(session);
+    const chat = byChat.get(chatUri)?.chat;
     if (chat === undefined) return false;
     const active = (chat.chatState() as { activeTurn?: { id?: unknown } }).activeTurn;
     if (typeof active?.id !== 'string') return false;
+    // A stop this host asked for, so the backend's own cancel starts nothing.
+    ctx.askStop(chatUri, active.id);
     void chat.abort();
     return true;
   };

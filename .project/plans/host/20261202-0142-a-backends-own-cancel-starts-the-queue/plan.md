@@ -1,7 +1,7 @@
 ---
 title: A backend's own cancel can start the queue
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -83,8 +83,8 @@ backend chat/turnCancelled -> host.ts apply (origin undefined) -> ctx.turnEnded(
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - a-backends-cancel-can-start-the-queue](task-01-a-backends-cancel-can-start-the-queue.md) | todo | - |
-| [02 - a-refused-start-is-its-own-end](task-02-a-refused-start-is-its-own-end.md) | todo | - |
+| [01 - a-backends-cancel-can-start-the-queue](task-01-a-backends-cancel-can-start-the-queue.md) | done | - |
+| [02 - a-refused-start-is-its-own-end](task-02-a-refused-start-is-its-own-end.md) | done | - |
 
 ## Risks and tradeoffs
 
@@ -94,8 +94,8 @@ backend chat/turnCancelled -> host.ts apply (origin undefined) -> ctx.turnEnded(
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-a-backends-cancel-can-start-the-queue.md](task-01-a-backends-cancel-can-start-the-queue.md).
+- **Done so far:** tasks 01 and 02, with their sdk, server and docs changes, the problem file's cause and fix, and their tests passing.
+- **Next action:** the final verification checklist, which is the reviewer's.
 - **Open questions:** none.
 - **Watch out for:** a person's stop is said with the client's origin before the backend is told. The backend's own `chat/turnCancelled` that follows ends no turn, so it never reaches the drain.
 

@@ -410,6 +410,22 @@ export interface Config {
    */
   agentOffSessions?: 'sleep' | 'finish';
   /**
+   * Whether a side chat's first prompt carries the text of the selection it
+   * was made with.
+   *
+   * `send`, the default, adds it under a "Selected text:" line. `omit` leaves
+   * it out.
+   */
+  sideChatSelection?: 'send' | 'omit';
+  /**
+   * What a backend's own cancel does to the chat's queue.
+   *
+   * `wait` keeps the queue pending. `start` advances the queue after a backend
+   * cancel. When unset, the backend must stamp the cancel as `cancelled`.
+   * A person or host stop keeps the queue pending.
+   */
+  queueAfterOwnCancel?: 'wait' | 'start';
+  /**
    * What disposing a session whose recorded agent this host is not serving
    * does.
    *

@@ -127,6 +127,10 @@ export interface Options {
   silentClients: 'close' | 'keep';
   /** What turning an agent off does to the sessions running on it. */
   agentOffSessions: 'sleep' | 'finish';
+  /** Whether a side chat's first prompt carries the text of the selection it was made with. */
+  sideChatSelection: 'send' | 'omit';
+  /** What a backend's own cancel does to the chat's queue. */
+  queueAfterOwnCancel?: 'wait' | 'start';
   /** What disposing a session whose recorded agent this host is not serving does. */
   orphanSessions: 'refuse' | 'dispose';
   /** How the zsh folder shell integration points zsh at is taken when it is there already. */
@@ -847,6 +851,16 @@ export const serverFields = {
     type: 'string',
     enum: ['sleep', 'finish'],
     description: 'What turning an agent off does to its running sessions: sleep, the default, puts each to sleep at once and stops a running turn; finish lets a running turn finish, then puts the session to sleep. Either way a queued message waits, and runs when the agent is on again, which wakes the session into its conversation.',
+  },
+  sideChatSelection: {
+    type: 'string',
+    enum: ['send', 'omit'],
+    description: 'Whether a side chat\'s first prompt carries the text of the selection it was made with: send, the default, adds it under a "Selected text:" line; omit leaves it out.',
+  },
+  queueAfterOwnCancel: {
+    type: 'string',
+    enum: ['wait', 'start'],
+    description: 'What a backend\'s own cancel does to the chat\'s queue: wait keeps it pending, start takes the head. When unset, only a cancel stamped by the backend as cancelled takes the head. A person or host stop always keeps the queue pending.',
   },
   orphanSessions: {
     type: 'string',
@@ -1627,6 +1641,7 @@ const noCwd = input['noCwd'] === true;
   const clientToolCallDisconnectTimeoutMs = given('clientToolCallDisconnectTimeoutMs');
   const shellEnv = given('shellEnv');
   const childEnvPass = given('childEnvPass');
+  const queueAfterOwnCancel = given('queueAfterOwnCancel');
   const managedSettingsPermissions = given('managedSettingsPermissions');
   const managedSettingsSandbox = given('managedSettingsSandbox');
   const standingCheck = given('standingCheck');
@@ -1696,6 +1711,8 @@ const noCwd = input['noCwd'] === true;
     pullRequestLookup: given('pullRequestLookup') ?? 'url',
     silentClients: given('silentClients') ?? 'close',
     agentOffSessions: given('agentOffSessions') ?? 'sleep',
+    sideChatSelection: given('sideChatSelection') ?? 'send',
+    ...(queueAfterOwnCancel === undefined ? {} : { queueAfterOwnCancel }),
     orphanSessions: given('orphanSessions') ?? 'dispose',
     zshFolder: given('zshFolder') ?? 'owned',
     pluginEntryOutside: given('pluginEntryOutside') ?? 'refuse',

@@ -1,7 +1,7 @@
 ---
 title: A side chat can start empty
 domain: host
-status: planned
+status: active
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02
@@ -68,8 +68,8 @@ The facts were checked at `56177b1ec`.
 
 | Task | Status | Depends on |
 | --- | --- | --- |
-| [01 - the-host-offers-an-empty-side-chat](task-01-the-host-offers-an-empty-side-chat.md) | todo | - |
-| [02 - a-side-chat-carries-the-selection](task-02-a-side-chat-carries-the-selection.md) | todo | 01 |
+| [01 - the-host-offers-an-empty-side-chat](task-01-the-host-offers-an-empty-side-chat.md) | done | - |
+| [02 - a-side-chat-carries-the-selection](task-02-a-side-chat-carries-the-selection.md) | done | 01 |
 
 ## Risks and tradeoffs
 
@@ -79,8 +79,9 @@ The facts were checked at `56177b1ec`.
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** [task-01-the-host-offers-an-empty-side-chat.md](task-01-the-host-offers-an-empty-side-chat.md).
+- **Done so far:** task-01 - the `initialize` flag, the `createChat` flag and its two refusals, the empty context, and `withoutSourceContext` on the record.
+- **Done so far:** task-02 - the selection on the side chat's first prompt under `send`, and the `sideChatSelection` key on host, server and docs.
+- **Next action:** none - every task is done, and the plan waits for the reviewer.
 - **Open questions:** none.
 - **Watch out for:** the window seeds an empty selection for Explain, so the selection key does not change Explain.
 

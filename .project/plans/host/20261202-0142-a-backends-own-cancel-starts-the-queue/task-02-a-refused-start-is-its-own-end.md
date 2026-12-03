@@ -1,6 +1,6 @@
 ---
 title: A refused start is its own end
-status: todo
+status: done
 depends: []
 layer: "sdk host tests, docs, project record"
 refs:
@@ -38,3 +38,5 @@ The open problem names its cause, and points at ahpw's own fix.
 - The problem file's links resolve.
 
 ## Resume
+
+Done. The case in `host-chats.test.ts` holds that a guest's refused `chat/turnStarted` reaches both clients of the chat with `rejectionReason`, that no `chat/error` follows, and that the host keeps no turn. `AHP.md` says a client that did not send a refused action applies nothing of it, and the problem file now names ahpw's data bridge as the cause and ahpc's drop as its fix.

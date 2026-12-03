@@ -12,6 +12,7 @@ import { createPeer, receive } from '../src/rpc.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Agent, Start } from '../src/types/agent.js';
+import type { HostOptions } from '../src/types/host.js';
 import type { AgentOwner } from '../src/types/agents.js';
 import type { AutomationRun, AutomationStore, StartSession } from '../src/types/automations.js';
 import type { Principal, Users } from '../src/types/users.js';
@@ -53,11 +54,12 @@ const until = async (done: () => boolean | Promise<boolean>, ms = WAIT_MS): Prom
   throw new Error(`still waiting after ${ms} ms`);
 };
 
-async function connected(withStore = true, pace = 0, held = memoryAutomations()) {
+async function connected(withStore = true, pace = 0, held = memoryAutomations(), over: Partial<HostOptions> = {}) {
   const host = createHost({
     path: DIR,
     agents: [echo({ path: DIR, pace })],
     ...(withStore ? { automations: held } : {}),
+    ...over,
   });
   const p = peer();
   const client = host.accept(p);
@@ -1379,6 +1381,48 @@ it('stops a running run, and keeps the session it was running in', async () => {
 
   // Nothing was refused: the stop was taken.
   expect(refusals(p, run.resource)).toEqual([]);
+});
+
+it('starts nothing behind a run\'s stop under `start`', async () => {
+  /*
+   * The stop is a person's, though the turn it ends was begun by the host for
+   * the run: this host asked the backend to stop it, so its cancel starts
+   * nothing, even with the queue told to start behind a backend's own.
+   */
+  const { client } = await connected(true, 50, memoryAutomations(), { queueAfterOwnCancel: 'start' });
+  await client.handle({ method: 'subscribe', params: { channel: AUTOMATIONS } });
+  await write(client, {
+    ...DEFINITION,
+    message: { text: 'a message with enough words that the turn is still being streamed' },
+  });
+  const run = await client.handle({
+    method: 'runAutomation', params: { channel: AUTOMATIONS, automation: ONE, requestId: 'req-1' },
+  }) as { resource: string };
+  await until(async () => (await runState(client, run.resource)).sessions.length > 0);
+
+  const session = String((await runState(client, run.resource)).sessions[0] ?? '');
+  const chat = ((await client.handle({ method: 'subscribe', params: { channel: session } })) as {
+    snapshot: { state: { defaultChat: string } };
+  }).snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chat } });
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, action: { type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1', message: { text: 'second', origin: { kind: 'user' } } } },
+  });
+  await settle();
+
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: run.resource, clientSeq: 5, action: { type: 'automationRun/cancelRequested' } },
+  });
+  await until(async () => (await runState(client, run.resource)).lifecycle.status === 'cancelled');
+
+  const state = (await client.handle({ method: 'subscribe', params: { channel: chat } }) as {
+    snapshot: { state: { queuedMessages?: { id: string }[]; activeTurn?: unknown } };
+  }).snapshot.state;
+  expect(state.activeTurn).toBeUndefined();
+  // Still waiting, rather than begun behind the run's stopped turn.
+  expect(state.queuedMessages?.map((one) => one.id)).toEqual(['q1']);
 });
 
 it('refuses a run that has ended, and one the host does not hold', async () => {

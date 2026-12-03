@@ -111,7 +111,7 @@ Upstream status is one of:
 - `356bd7779` · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
 
 ### Host: a cancelled turn drains the chat's queue
-- `0b23f7638`, `51feab04a` · a cancelled turn ends as `chat/turnCancelled` with `reason: 'cancelled'` unless a person's stop asked for it (`reason: 'interrupted'`), and the queue drain starts the head after the first and nothing after the second; before, only `chat/turnComplete` drained, so a wake queued behind a cancelled turn waited for a turn nothing would start · #39357 · upstream ask not written (the reference host's queueDrainContribution has no cancel branch either; the ask needs the reason field first)
+- `0b23f7638`, `51feab04a` · a backend cancel advances the queue when it carries `reason: 'cancelled'`. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601) adds `queueAfterOwnCancel` and tracks stops by the client or host. The fork preserves its stamped-cancel behavior when unset and forwards explicit startup settings to the host. · #39357
 
 ### SDK: idle WebSocket client liveness
 - `ac2ff15b4` · keep clients that answer WebSocket Ping connected and give a real heartbeat timeout a close reason · #39178 · upstream ask not written (upstream `2dda46a83` still sends a reverse JSON-RPC ping from the listener)

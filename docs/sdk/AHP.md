@@ -444,7 +444,8 @@ nothing.
 Anything dispatched that this host will not act on is **refused**: an envelope
 carrying `rejectionReason` names the action and says what would not have it. A
 client applies an action before sending it, and the refusal is what tells it to
-put its own state back. The one action dropped is a session's read or archive
+put its own state back. A client that did not send a refused action applies
+nothing of it. The one action dropped is a session's read or archive
 toggle naming a session this host does not know, which no client holds pending:
 see [an action naming nothing here](#an-action-naming-nothing-here).
 

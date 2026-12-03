@@ -1,6 +1,6 @@
 ---
 title: A side chat carries the selection
-status: todo
+status: done
 depends: [task-01-the-host-offers-an-empty-side-chat.md]
 layer: "sdk host, server config, docs"
 refs:

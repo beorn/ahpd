@@ -1,6 +1,6 @@
 ---
 title: A backend's own cancel can start the queue
-status: todo
+status: done
 depends: []
 layer: "sdk host, server config, docs"
 refs:
@@ -61,3 +61,5 @@ A cancel with a client's origin, and a cancel of a turn whose stop this host ask
 - `pnpm typecheck` passes.
 
 ## Resume
+
+Done. The drain takes the action's origin, the asked stops, the key through the host, the daemon and the docs, and the cases in `host-input.test.ts` and `automations.test.ts` hold the five answers.

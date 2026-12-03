@@ -120,6 +120,7 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
       if (chat.closed === true) continue;
       chatHome.set(chat.uri, id);
       if (chat.origin !== undefined && !ctx.madeFrom.has(chat.uri)) ctx.madeFrom.set(chat.uri, chat.origin);
+      if (chat.withoutSourceContext === true) ctx.withoutSourceContext.add(chat.uri);
       if (chat.interactivity !== undefined && !ctx.chatInteractivity.has(chat.uri)) ctx.chatInteractivity.set(chat.uri, chat.interactivity);
       if (chat.tools !== undefined && !ctx.chatTools.has(chat.uri)) ctx.chatTools.set(chat.uri, chat.tools);
     }
@@ -171,6 +172,9 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
     // before its origin is written down, so the record takes it from the one
     // place both a live session and a browsed one are told it from.
     const origin = ctx.madeFrom.get(chatUri) ?? was?.origin;
+    // Whether this side chat leaves the source turn's text out, read from the
+    // same place and for the same reason as the origin.
+    const withoutSourceContext = ctx.withoutSourceContext.has(chatUri) || was?.withoutSourceContext === true;
     // How a person may use it and the tools it alone is offered, read from the
     // same place for the same reason.
     const interactivity = ctx.chatInteractivity.get(chatUri) ?? was?.interactivity;
@@ -198,6 +202,7 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
       ...(was?.workingDirectories === undefined ? {} : { workingDirectories: [...was.workingDirectories] }),
       ...(title === undefined ? {} : { title }),
       ...(origin === undefined ? {} : { origin }),
+      ...(withoutSourceContext ? { withoutSourceContext: true } : {}),
       ...(interactivity === undefined ? {} : { interactivity }),
       ...(tools === undefined ? {} : { tools }),
       ...(isDefault || was?.default === true ? { default: true } : {}),

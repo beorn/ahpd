@@ -78,7 +78,7 @@ it('ends a removed sender\'s queued message as rejected and starts the next', as
 
   standing = false;
   state.activeTurn = undefined;
-  drain.turnEnded('chat-1', { type: 'chat/turnComplete', turnId: 't1' });
+  drain.turnEnded('chat-1', { type: 'chat/turnComplete', turnId: 't1' }, undefined);
   await settle();
 
   const [refused, next] = dispatched.filter((action) => action.type === 'chat/turnStarted');

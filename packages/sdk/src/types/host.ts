@@ -1049,6 +1049,16 @@ export interface HostOptions {
    */
   pullRequestLookup?: 'url' | 'branch';
   /**
+   * What a backend's own cancel does to the chat's queue.
+   *
+   * `wait` keeps the queue pending. `start` starts its head once the chat is
+   * idle and its agent is on. When unset, only a backend cancel stamped as
+   * `cancelled` advances the queue. A person or host stop keeps it pending.
+   *
+   * Read at each turn's end, so a change applies to a running host.
+   */
+  queueAfterOwnCancel?: 'wait' | 'start';
+  /**
    * What becomes of a client that stays silent after a ping.
    *
    * `close`, which is the default, closes it, as VS Code's host does. `keep`
@@ -1067,6 +1077,16 @@ export interface HostOptions {
    * wakes the session into its conversation.
    */
   agentOffSessions?: 'sleep' | 'finish';
+  /**
+   * Whether a side chat's first prompt carries the text of the selection it
+   * was made with.
+   *
+   * `send`, which is the default, adds the selection under a "Selected text:"
+   * line, as VS Code's `injectSideChatContext` does, and a chat asked to
+   * leave the source turn's text out still carries it. `omit` adds nothing
+   * for the selection.
+   */
+  sideChatSelection?: 'send' | 'omit';
   /**
    * What disposing a session whose recorded agent this host is not serving
    * does.

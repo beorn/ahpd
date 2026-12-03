@@ -551,6 +551,7 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
       ...(typeof origin === 'object' && origin !== null && !Array.isArray(origin)
         ? { origin: origin as Record<string, unknown> }
         : {}),
+      ...(held.withoutSourceContext === true ? { withoutSourceContext: true } : {}),
       ...(held.interactivity === 'full' || held.interactivity === 'read-only' || held.interactivity === 'hidden'
         ? { interactivity: held.interactivity }
         : {}),

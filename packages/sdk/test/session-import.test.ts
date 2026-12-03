@@ -15,7 +15,7 @@ import { memorySessions } from '../src/sessions/sessions.js';
 import type { Bag } from '../src/types/common.js';
 import type { Grant, Users } from '../src/types/users.js';
 import {
-  actions, createHost, defaultChatOf, emit, hello, peer, resetSdk, sdk, serving, settle, showExternal, wrote,
+  actions, createHost, defaultChatOf, echo, emit, hello, machine, peer, resetSdk, sdk, serving, settle, showExternal, wrote,
 } from './support/host.js';
 import { WORK } from './support/work.js';
 
@@ -198,5 +198,18 @@ describe('importing a session', () => {
     expect(await ana.handle({ method: 'vscode/importSession', params: { session: 'ahp-session:/older' } }))
       .toEqual({ session: 'ahp-session:/older' });
     expect(store.owner('older')).toBe('user:bo');
+  });
+});
+
+describe('advertising a side chat without source context', () => {
+  it('says so while an agent can start a side chat, and not otherwise', async () => {
+    const ready = await serving(WORK).accept(peer()).handle(hello(['0.9.0'])) as Bag;
+    expect((ready._meta as Bag)['vscode.sideChatWithoutContext']).toBe(true);
+
+    // The example agent forks nothing and starts no side chat, so a window
+    // told otherwise would ask for one this host cannot make.
+    const echoed = createHost({ path: WORK, agents: [echo({ path: WORK })], ...machine() }).accept(peer());
+    const quiet = await echoed.handle(hello(['0.9.0'])) as Bag;
+    expect((quiet._meta as Bag)['vscode.sideChatWithoutContext']).toBeUndefined();
   });
 });

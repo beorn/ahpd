@@ -84,6 +84,15 @@ it("a person's stop still starts nothing", async () => {
   expect(started).toHaveLength(0);
 });
 
+it('keeps a marked host stop pending when the backend stamped it as cancelled', async () => {
+  const { state, drain, started } = fixture();
+  state.activeTurn = undefined;
+  drain.askStop('chat-1', 't1');
+  drain.turnEnded('chat-1', { type: 'chat/turnCancelled', turnId: 't1', duration: 5, reason: 'cancelled' });
+  await settle();
+  expect(started).toHaveLength(0);
+});
+
 it('refuses unclassified queued work on an older nested hub connection', async () => {
   const { state, drain, dispatched, started } = fixture();
   const nested = { root: true, clientId: 'ahpd-nested-fixture' } as Connection;

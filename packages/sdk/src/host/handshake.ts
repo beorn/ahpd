@@ -645,6 +645,12 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           ...([...agents.values()].some((one) => one.importConversation !== undefined)
             ? { 'vscode.createSessionImport': true }
             : {}),
+          // A side chat may leave out the text of the turn it was made from,
+          // where an agent of this host can start one at all.
+          // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/vscode/agentHostSideChatMeta.ts#L9-L24
+          ...([...agents.values()].some((one) => one.chats?.sideChat === true)
+            ? { 'vscode.sideChatWithoutContext': true }
+            : {}),
           'vscode.getAgentHostSessionStateFile.chat': true,
           // A debug-log collection its window follows may be called off.
           'vscode.debugLogsCancellation': true,

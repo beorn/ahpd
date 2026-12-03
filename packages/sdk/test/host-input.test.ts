@@ -7,9 +7,13 @@ import { checker } from '../../../tools/wire.mjs';
 import { fileSessions } from '../src/sessions/sessions.js';
 import { Status } from '../src/sessions/catalog.js';
 import {
-  resetSdk, actions, emit, sdk, sessionQueries, settle, running, peer, hello,
+  resetSdk, actions, emit, sdk, sessionQueries, settle, running, peer, hello, createHost, echo, machine,
 } from './support/host.js';
+import { WORK } from './support/work.js';
 import type { Bag } from '../src/types/common.js';
+import type { Agent, Start } from '../src/types/agent.js';
+import type { Session } from '../src/types/session.js';
+import type { HostOptions } from '../src/types/host.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -658,6 +662,143 @@ describe('a message typed while a turn is running', () => {
     queue(client, chatUri, 'q1', 'only');
     await settle();
     expect(sdk.said).toEqual(['only']);
+  });
+});
+
+describe('a stop with a message queued behind it', () => {
+  /**
+   * A host over echo, whose session's own stop the case can say.
+   *
+   * The queue's answer is a daemon key, so the root config here declares it:
+   * a value pushed while the daemon runs is read at the next turn's end.
+   */
+  const echoing = async (over: Partial<HostOptions> = {}, paused = new Set<string>()) => {
+    const made: { session?: Session } = {};
+    const base = echo({ path: WORK, pace: 1000 });
+    const agent: Agent = {
+      ...base,
+      create: (start: Start) => {
+        const session = base.create(start);
+        made.session = session;
+        return session;
+      },
+    };
+    const held: Record<string, unknown> = { queueAfterOwnCancel: 'wait' };
+    const rootConfig: NonNullable<HostOptions['rootConfig']> = {
+      schema: () => ({ type: 'object', properties: { queueAfterOwnCancel: { type: 'string', enum: ['wait', 'start'] } } }),
+      values: async () => ({ ...held }),
+      write: async (values) => { Object.assign(held, values); return {}; },
+    };
+    const host = createHost({
+      path: WORK,
+      agents: [agent],
+      ...machine(),
+      pausedAgents: () => paused,
+      rootConfig,
+      ...over,
+    });
+    const p = peer();
+    const client = host.accept(p);
+    await client.handle(hello(['0.9.0'], { initialSubscriptions: ['ahp-root://'] }));
+    const uri = 'ahp-session:/stop';
+    await client.handle({ method: 'createSession', params: { channel: uri, provider: 'echo' } });
+    const opened = await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { defaultChat: string } };
+    };
+    const chatUri = opened.snapshot.state.defaultChat;
+    await client.handle({ method: 'subscribe', params: { channel: chatUri } });
+    return { host, client, peer: p, chatUri, made };
+  };
+
+  /** A turn running on the chat, and a message queued behind it. */
+  const busyWith = async (over: Partial<HostOptions> = {}, paused = new Set<string>()) => {
+    const started = await echoing(over, paused);
+    started.client.handle({
+      method: 'dispatchAction',
+      params: { channel: started.chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'first' } } },
+    });
+    await settle();
+    started.client.handle({
+      method: 'dispatchAction',
+      params: { channel: started.chatUri, action: { type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1', message: { text: 'second', origin: { kind: 'user' } } } },
+    });
+    await settle();
+    return started;
+  };
+
+  /** The turns the host said started on the chat, in the order it said them. */
+  const turnsStarted = (p: ReturnType<typeof peer>, chatUri: string) => actions(p, chatUri)
+    .map((one) => one.action)
+    .filter((one) => one.type === 'chat/turnStarted');
+
+  it('starts nothing behind a backend\'s own cancel under `wait`', async () => {
+    const { client, peer: p, chatUri, made } = await busyWith();
+    made.session?.abort();
+    await settle();
+    // A cancel with no origin is the backend's own; the default starts
+    // nothing behind it, as a stop always has.
+    expect(turnsStarted(p, chatUri).map((one) => one.turnId)).toEqual(['t1']);
+    const state = (await client.handle({ method: 'subscribe', params: { channel: chatUri } }) as {
+      snapshot: { state: { queuedMessages: { id: string }[] } };
+    }).snapshot.state;
+    expect(state.queuedMessages.map((one) => one.id)).toEqual(['q1']);
+  });
+
+  it('starts the head behind a backend\'s own cancel under `start`', async () => {
+    const { client, peer: p, chatUri, made } = await busyWith({ queueAfterOwnCancel: 'start' });
+    made.session?.abort();
+    await settle();
+    const started = turnsStarted(p, chatUri).at(-1);
+    // Under its own id, which is the host's to mint, and named as the
+    // message it took out of the queue.
+    expect(started?.turnId).not.toBe('t1');
+    expect(started?.queuedMessageId).toBe('q1');
+  });
+
+  it('starts nothing behind a person\'s stop under `start`', async () => {
+    const { client, peer: p, chatUri } = await busyWith({ queueAfterOwnCancel: 'start' });
+    // A person's stop is said with the client's origin, which is the whole
+    // difference between it and the backend's own cancel.
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: chatUri, action: { type: 'chat/turnCancelled', turnId: 't1', duration: 0 } },
+    });
+    await settle();
+    expect(turnsStarted(p, chatUri).map((one) => one.turnId)).toEqual(['t1']);
+    const state = (await client.handle({ method: 'subscribe', params: { channel: chatUri } }) as {
+      snapshot: { state: { queuedMessages: { id: string }[] } };
+    }).snapshot.state;
+    expect(state.queuedMessages.map((one) => one.id)).toEqual(['q1']);
+  });
+
+  it('starts nothing behind a backend\'s own cancel while the agent is paused', async () => {
+    // Paused after the session exists: a paused agent serves what it has and
+    // refuses only what comes next, which is the queue's start here.
+    const paused = new Set<string>();
+    const { client, peer: p, chatUri, made } = await busyWith({ queueAfterOwnCancel: 'start' }, paused);
+    paused.add('echo');
+    made.session?.abort();
+    await settle();
+    // The queue waits while the agent is paused, however the turn ended.
+    expect(turnsStarted(p, chatUri).map((one) => one.turnId)).toEqual(['t1']);
+    const state = (await client.handle({ method: 'subscribe', params: { channel: chatUri } }) as {
+      snapshot: { state: { queuedMessages: { id: string }[] } };
+    }).snapshot.state;
+    expect(state.queuedMessages.map((one) => one.id)).toEqual(['q1']);
+  });
+
+  it('takes a root config change to `start` at the next turn end', async () => {
+    const { client, peer: p, chatUri, made } = await busyWith();
+    client.handle({
+      method: 'dispatchAction',
+      params: { channel: 'ahp-root://', action: { type: 'root/configChanged', config: { queueAfterOwnCancel: 'start' } } },
+    });
+    await settle();
+    made.session?.abort();
+    await settle();
+    // Read again at the turn's end, so a daemon key that moved while it ran
+    // needs no restart.
+    expect(turnsStarted(p, chatUri).at(-1)?.queuedMessageId).toBe('q1');
   });
 });
 

@@ -1695,6 +1695,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     pullRequestLookup: options.pullRequestLookup,
     silentClients: options.silentClients,
     agentOffSessions: options.agentOffSessions,
+    sideChatSelection: options.sideChatSelection,
+    ...(options.queueAfterOwnCancel === undefined ? {} : { queueAfterOwnCancel: options.queueAfterOwnCancel }),
     orphanSessions: options.orphanSessions,
     // What a session on a joined node does when that node's join restarts.
     nodeRestart: options.nodeRestart,

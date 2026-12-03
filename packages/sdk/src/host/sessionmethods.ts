@@ -559,6 +559,22 @@ export function createChatMover(ctx: HostContext): (
   };
 }
 
+/**
+ * The hidden context of a side chat: the person's selection under its own
+ * line, then the source turn's text, each where there is one.
+ *
+ * The selection is put under "Selected text:", and before the source, as VS
+ * Code's `injectSideChatContext` puts it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/chatContributions/sideChat/sideChatContext.ts#L82-L111
+ */
+const sideChatContext = (source: string | undefined, selection: string | undefined): string | undefined => {
+  const parts = [
+    selection === undefined ? undefined : `Selected text:\n\n${selection}`,
+    source === undefined || source === '' ? undefined : source,
+  ].filter((one): one is string => one !== undefined);
+  return parts.length === 0 ? undefined : parts.join('\n\n');
+};
+
 export function createSessionMethods(ctx: HostContext, conn: ConnectionContext): SessionMethods {
   const { connection } = conn;
   const {
@@ -1712,6 +1728,18 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * here; one that is well formed is checked against what the session and
        * the request allow before a chat exists to put in it.
        */
+      /*
+       * Whether a side chat is asked to leave out the text of the turn it was
+       * made from. Read before the source, and refused when the value is not
+       * a boolean or the source is not a side chat, in VS Code's words.
+       * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L2613-L2616
+       */
+      const withoutSourceContextFlag = bag(params._meta)['vscode.sideChatWithoutContext'];
+      if (withoutSourceContextFlag !== undefined && typeof withoutSourceContextFlag !== 'boolean')
+        throw new RpcError(INVALID_PARAMS, 'Invalid createChat side-chat context metadata');
+      if (withoutSourceContextFlag !== undefined && bag(params.source).kind !== 'sideChat')
+        throw new RpcError(INVALID_PARAMS, 'Invalid createChat side-chat context metadata');
+      const withoutSourceContext = withoutSourceContextFlag === true;
       const askedWorkspace = readCreateChatWorkspaceMeta(bag(params._meta));
       if (askedWorkspace === 'invalid') throw new RpcError(INVALID_PARAMS, 'Invalid chat workspace');
       const workspace = askedWorkspace;
@@ -1861,6 +1889,18 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
            * backend has never seen it.
            */
           const sourceAgent = getProviderForChat(held, from.chat.chatUri);
+          /*
+           * What the new chat says it was made from, kept for as long as it
+           * is: the summary is re-sent whole on every change, so an origin
+           * given only on `session/chatAdded` would be said once and then
+           * overwritten with `user`. A selection is kept as the protocol
+           * declares it, and only when it has text.
+           */
+          const picked = (source as { selection?: unknown }).selection as { text?: unknown; responsePartId?: unknown } | undefined;
+          const selection = kind === 'sideChat' && typeof picked === 'object' && picked !== null
+            && typeof picked.text === 'string' && picked.text !== ''
+            ? { text: picked.text, ...(typeof picked.responsePartId === 'string' ? { responsePartId: picked.responsePartId } : {}) }
+            : undefined;
           if (kind === 'fork') {
             if (sourceAgent.chats?.fork !== true)
               throw new RpcError(INVALID_PARAMS, `${sourceAgent.provider} cannot fork a chat from a turn`);
@@ -1893,20 +1933,14 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
             const said = typeof message === 'object' && message !== null
               ? (message as { text?: unknown }).text
               : undefined;
-            made = { context: typeof said === 'string' ? said : '' };
+            // The source turn's text, and the selection under `send`, each
+            // where there is one: a flagged chat takes only the selection.
+            const context = sideChatContext(
+              withoutSourceContext ? undefined : typeof said === 'string' ? said : '',
+              ctx.sideChatSelection === 'send' ? selection?.text : undefined,
+            );
+            made = context === undefined ? undefined : { context };
           }
-          /*
-           * What the new chat says it was made from, kept for as long as it
-           * is: the summary is re-sent whole on every change, so an origin
-           * given only on `session/chatAdded` would be said once and then
-           * overwritten with `user`. A selection is kept as the protocol
-           * declares it, and only when it has text.
-           */
-          const picked = (source as { selection?: unknown }).selection as { text?: unknown; responsePartId?: unknown } | undefined;
-          const selection = kind === 'sideChat' && typeof picked === 'object' && picked !== null
-            && typeof picked.text === 'string' && picked.text !== ''
-            ? { text: picked.text, ...(typeof picked.responsePartId === 'string' ? { responsePartId: picked.responsePartId } : {}) }
-            : undefined;
           origin = { kind, chat: String(source.chat ?? ''), turnId, ...(selection !== undefined ? { selection } : {}) };
         }
       }
@@ -1964,6 +1998,9 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
        * it on the next write.
        */
       if (origin !== undefined) madeFrom.set(chatUri, origin);
+      // And whether it leaves the source turn's text out, read by the record
+      // `spawn` writes as the origin is.
+      if (withoutSourceContext) ctx.withoutSourceContext.add(chatUri);
       /*
        * A fork's copied local turns, kept for the new chat before it opens, as
        * the reference records the forked ones before it creates the chat.
@@ -2012,6 +2049,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       }
       catch (error) {
         madeFrom.delete(chatUri);
+        ctx.withoutSourceContext.delete(chatUri);
         if (asked.length > 0) beside.delete(chatUri);
         if (fromChat !== undefined && made?.seed !== undefined) ctx.deleteLocalTurns(uri, chatUri, made.seed);
         kept.setChatFlags(idOf(uri), chatUri, 0);
@@ -2091,6 +2129,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       byChat.delete(chatUri);
       ctx.chatRelaunches.delete(chatUri);
       madeFrom.delete(chatUri);
+      ctx.withoutSourceContext.delete(chatUri);
       ctx.chatInteractivity.delete(chatUri);
       ctx.chatTools.delete(chatUri);
       ctx.links.forgetChat(chatUri);

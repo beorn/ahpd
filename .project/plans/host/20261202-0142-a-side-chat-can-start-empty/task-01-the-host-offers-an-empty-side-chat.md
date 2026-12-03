@@ -1,6 +1,6 @@
 ---
 title: The host offers an empty side chat
-status: todo
+status: done
 depends: []
 layer: "sdk host"
 refs:
