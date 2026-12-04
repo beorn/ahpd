@@ -7,6 +7,7 @@ import { localPath, uriOf } from '../resources/fileuri.js';
 import { childEnvironment } from './childenv.js';
 import { shellEnvOf, type ShellEnv } from './shellenv.js';
 import { osc633Of } from './osc633.js';
+import { PTY_CUSTODY, type PtyCustodyCapable, type PtyCustodyRequest } from './pty-custody.js';
 import type { Pty, Screen, ShellIntegration, SpawnPty, SpawnScreen, Terminal, TerminalOptions, TerminalStore } from '../types/terminals.js';
 
 /**
@@ -660,12 +661,38 @@ export function createTerminal(
    * gets the argv it was started with.
    */
   const ptyArgs: string[] | string = kind === 'cmd' && line !== undefined ? args.join(' ') : args;
-  const terminal: Pty | undefined = pty?.(shell, ptyArgs, {
+  const custody = (options as PtyCustodyRequest)[PTY_CUSTODY];
+  let ptyFile = shell;
+  let ptyArguments = ptyArgs;
+  if (custody !== undefined) {
+    if ((pty as PtyCustodyCapable | undefined)?.[PTY_CUSTODY] !== true
+      || options.command === undefined || options.args === undefined) {
+      throw new Error('Terminal custody requires a guarded Linux PTY and a direct command with argv');
+    }
+    // The PID must be the writer's own, so a guarded command does not start through a shell.
+    ptyFile = options.command;
+    ptyArguments = options.args;
+  }
+  const ptyOptions = {
     ...(cwd !== undefined ? { cwd } : {}),
     cols,
     rows,
     env: environment,
-  });
+    ...(custody === undefined ? {} : { inheritedFd: custody.inheritedFd }),
+  };
+  const terminal: (Pty & { readonly pid?: number }) | undefined = pty?.(ptyFile, ptyArguments, ptyOptions);
+  if (custody !== undefined) {
+    try {
+      const pid = terminal?.pid;
+      if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) {
+        throw new Error('The guarded terminal did not return its native process identity');
+      }
+      custody.spawned(pid);
+    } catch (error) {
+      terminal?.kill('SIGKILL');
+      throw error;
+    }
+  }
   /*
    * The screen, for a terminal a program draws on.
    *
@@ -1024,6 +1051,7 @@ export const shellTerminals = (
     screen?: SpawnScreen;
   } = {},
 ): TerminalStore => ({
+  ...((options.pty as PtyCustodyCapable | undefined)?.[PTY_CUSTODY] === true ? { [PTY_CUSTODY]: true } : {}),
   create: (asked) => createTerminal(
     asked,
     options.pty,

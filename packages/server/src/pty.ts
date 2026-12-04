@@ -199,8 +199,13 @@ export const pty = async (platform: string = process.platform): Promise<{ pty?: 
   }
   if (!loadable()) return {};
   try {
-    const found = await import(/* @vite-ignore */ MODULE) as { spawn?: unknown };
-    return typeof found.spawn === 'function' ? { pty: found.spawn as SpawnPty } : {};
+    const found = await import(/* @vite-ignore */ MODULE) as { spawn?: unknown; native?: { supportsInheritedFd?: boolean } };
+    if (typeof found.spawn !== 'function') return {};
+    const spawn = found.spawn as SpawnPty;
+    if (platform !== 'linux' || found.native?.supportsInheritedFd !== true) return { pty: spawn };
+    const guarded: SpawnPty = (file, args, options) => spawn(file, args, options);
+    Object.defineProperty(guarded, Symbol.for('@ahpd/pty-custody'), { value: true });
+    return { pty: guarded };
   }
   catch {
     return {};

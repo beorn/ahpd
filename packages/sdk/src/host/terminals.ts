@@ -10,6 +10,7 @@ import { textOf } from './outputs.js';
 import { toolCallDurationMs, withToolCallDuration } from '../utils/timing.js';
 import { DEFAULT_SHELL_COMMAND_TIMEOUT_MS, executeShellCommand, shellTypeForExecutable } from '../machines/shellcommand.js';
 import { shellOf } from '../machines/terminals.js';
+import { PTY_CUSTODY, type PtyCustodyCapable, type PtyCustodyRequest } from '../machines/pty-custody.js';
 import { reason } from '../utils/values.js';
 import type { Bag } from '../types/common.js';
 import type { Session } from '../types/session.js';
@@ -488,6 +489,7 @@ export function createTerminals(ctx: HostContext): Terminals {
    * exits: a call that names a released terminal names one the host rebuilds.
    */
   const heldTerminals = (shells: TerminalStore, sessionUri: string, chatUri: string): StartTerminals => ({
+    ...((shells as PtyCustodyCapable)[PTY_CUSTODY] === true ? { [PTY_CUSTODY]: true } : {}),
     open: (asked) => {
       if (ctx.closed) throw new Error(CLOSING);
       const key = crypto.randomUUID();
@@ -515,6 +517,9 @@ export function createTerminals(ctx: HostContext): Terminals {
         ...(asked.args !== undefined ? { args: asked.args } : {}),
         ...(asked.env !== undefined ? { env: asked.env } : {}),
         ...(asked.name !== undefined ? { name: asked.name } : {}),
+        ...((asked as PtyCustodyRequest)[PTY_CUSTODY] === undefined
+          ? {}
+          : { [PTY_CUSTODY]: (asked as PtyCustodyRequest)[PTY_CUSTODY] }),
         /*
          * No shell named, so the daemon's own is used.
          *
