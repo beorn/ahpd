@@ -1,6 +1,6 @@
-import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { clearFolder } from '../../../tools/holders.ts';
 import { WAIT_MS } from '../../../tools/wait.ts';
@@ -22,11 +22,11 @@ afterEach(() => {
 });
 
 /** What a spawned server saw as its environment. */
-const envSeenBy = async (options: { base?: Record<string, string>; env?: Record<string, string> }, log?: (line: string) => void): Promise<Record<string, string>> => {
+const envSeenBy = async (options: { base?: Record<string, string>; env?: Record<string, string> }, log?: (line: string) => void, command: string = process.execPath): Promise<Record<string, string>> => {
   dir = mkdtempSync(join(tmpdir(), 'acp-child-env-'));
   const out = join(dir, 'env.json');
   const connection = connectAcp({
-    command: process.execPath,
+    command,
     args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(out)}, JSON.stringify(process.env))`],
     handlers: { update: () => {} },
     ...options,
@@ -68,6 +68,24 @@ it('logs the names it held back and never a value', async () => {
   const told = lines.filter((line) => line.includes('held back'));
   expect(told.join('\n')).toContain('HELD_BACK_PROBE_KEY');
   expect(told.join('\n')).not.toContain('sk-never-printed');
+});
+
+it('says once which program a bare command runs, and names one it cannot find', async () => {
+  const bin = mkdtempSync(join(tmpdir(), 'acp-child-bin-'));
+  const name = `acp-probe-${String(process.pid)}-${String(Date.now())}`;
+  symlinkSync(process.execPath, join(bin, name));
+  const path = `${bin}${delimiter}${process.env['PATH'] ?? ''}`;
+  const lines: string[] = [];
+  await envSeenBy({ base: { PATH: path } }, (line) => lines.push(line), name);
+  await envSeenBy({ base: { PATH: path } }, (line) => lines.push(line), name);
+  expect(lines.filter((line) => line.startsWith(`${name}: runs `))).toEqual([`${name}: runs ${join(bin, name)}`]);
+
+  const missing = `${name}-absent`;
+  const told: string[] = [];
+  const connection = connectAcp({ command: missing, base: { PATH: path }, handlers: { update: () => {} }, log: (line) => told.push(line) });
+  connection.close();
+  clearFolder(bin);
+  expect(told).toContain(`${missing}: not found on this server's PATH, so it cannot start`);
 });
 
 it('gives the program that reaches a machine DOCKER_* and SSH_AUTH_SOCK, and the machine\'s own env over it', async () => {
