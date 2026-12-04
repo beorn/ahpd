@@ -760,6 +760,26 @@ export interface MemoryKill {
   readonly callFailed?: string;
   /** process-compose refused the restart: its answer, as the change log records it. The service may still be over its cap. */
   readonly refused?: string;
+  /** The kill was the kernel's, at the leaf's `memory.max`; process-compose restarted the row by its own policy. */
+  readonly kernel?: KernelOom;
+}
+
+/**
+ * A kill the KERNEL made, read from the capped leaf (#39512). A row whose command runs through `ahpd cgroup exec`
+ * lives in a leaf that counts its whole process tree and kills the group at `memory.max`; the poll cannot see that
+ * kill (the row restarts and its RSS drops), so the leaf's own `oom_kill` counter is what makes it loud.
+ */
+export interface KernelOom {
+  /** The service whose tree the kernel killed. */
+  readonly name: string;
+  /** The cgroup that enforced the cap, as the row's pid names it. */
+  readonly leaf: string;
+  /** `memory.events`' `oom_kill` total: monotonic for as long as the leaf exists. */
+  readonly oomKills: number;
+  /** How many of those are new since the last pass: the kills this pass reports. */
+  readonly newKills: number;
+  readonly peakBytes: number;
+  readonly maxBytes: number;
 }
 
 /** How long a kill waits for process-compose to report a new pid before it calls the restart unconfirmed (#39511, @cto ca318dc0). */
@@ -778,6 +798,8 @@ export type MemoryEpisode = {
   readonly pidAfter?: number;
   /** process-compose refused the restart, or reported no replacement pid. The episode is still live. */
   readonly restartRefused?: string;
+  /** The kill this episode holds was the kernel's, at the leaf's `memory.max`. */
+  readonly kernel?: KernelOom;
 } & (
   | {
       /** The demand the check measured for this service. */
@@ -833,6 +855,109 @@ function memoryCapsOf(machine: ComposeMachine): Map<string, { alarmBytes: number
 
 const memoryStateFile = (machine: Machine): string => join(machine.configDir, 'memory.json');
 
+/** The leaf counters the last pass saw, so a kernel kill is reported once, when it is new (#39512). */
+const kernelStateFile = (machine: Machine): string => join(machine.configDir, 'kernel-oom.json');
+
+/** The words a capped row's command carries: `…/bin/ahpd cgroup exec <service> …`. */
+const LAUNCHER = /(?:^|\s)(?:\S*\/bin\/ahpd|ahpd) cgroup exec (\S+) /u;
+
+/**
+ * The rows whose command runs through the cgroup launcher (#39512), by name. The driver wrote the line, so the line
+ * is where the cap is declared - whatever the row's `x-hh-memory` says - and a row the launcher starts without poll
+ * caps is a shape the driver refuses to write, reported rather than ignored.
+ */
+function launcherRowsOf(machine: ComposeMachine): Map<string, string> {
+  const file = machine.backend.files[machine.backend.files.length - 1]!;
+  const doc = parseDocument(readFileSync(file, 'utf8'));
+  const found = new Map<string, string>();
+  for (const item of processesOf(doc)?.items ?? []) {
+    const name = isScalar(item.key) ? String(item.key.value) : undefined;
+    const entry = item.value;
+    if (name === undefined || !isMap(entry)) continue;
+    const command = entry.get('command', true);
+    if (!isScalar(command) || typeof command.value !== 'string') continue;
+    const line = LAUNCHER.exec(command.value);
+    if (line !== null && line[1] === name) found.set(name, command.value);
+  }
+  return found;
+}
+
+/** What one kernel pass found: the new kills, and the launcher rows it could not read a leaf for. */
+export interface KernelPass {
+  readonly kills: readonly KernelOom[];
+  readonly unread: ReadonlyArray<{ readonly name: string; readonly pid: number; readonly why: string }>;
+}
+
+interface KernelState { oomKills: number; pid?: number; unread?: boolean }
+
+/**
+ * Read each launcher row's leaf and report the kills its `oom_kill` counter gained since the last pass. A leaf seen
+ * for the first time adopts its total: a kill that happened before the driver looked is history, not a new page, and
+ * re-reporting it after every driver restart would be noise. A row whose pid is not in its own leaf, or whose leaf
+ * counters cannot be read, is named once per pid - never silently watched.
+ */
+function kernelPass(machine: ComposeMachine, pids: ReadonlyMap<string, number>, read: (path: string) => string | undefined = readFileIfAny): KernelPass {
+  const launchers = launcherRowsOf(machine);
+  if (launchers.size === 0) return { kills: [], unread: [] };
+  const prior = readKernelState(kernelStateFile(machine));
+  const caps = memoryCapsOf(machine);
+  const kills: KernelOom[] = [];
+  const unread: Array<{ name: string; pid: number; why: string }> = [];
+  for (const name of launchers.keys()) {
+    const pid = pids.get(name);
+    if (pid === undefined) continue;
+    if (!caps.has(name)) {
+      if (prior[name]?.unread !== true || prior[name]?.pid !== pid) unread.push({ name, pid, why: 'it runs through the cgroup launcher but declares no x-hh-memory caps for the poll' });
+      prior[name] = { oomKills: prior[name]?.oomKills ?? 0, pid, unread: true };
+      continue;
+    }
+    const own = read(`/proc/${String(pid)}/cgroup`);
+    const path = own === undefined ? undefined : /^0::(\/.+)$/mu.exec(own)?.[1];
+    const leafName = path === undefined ? undefined : path.slice(path.lastIndexOf('/') + 1);
+    if (path === undefined || leafName === undefined || !leafName.startsWith(`ahpd-svc-${name}-`)) {
+      if (prior[name]?.unread !== true || prior[name]?.pid !== pid) unread.push({ name, pid, why: `pid ${String(pid)} is in ${path ?? 'an unreadable cgroup'}, not an ahpd-svc-${name}- leaf` });
+      prior[name] = { oomKills: prior[name]?.oomKills ?? 0, pid, unread: true };
+      continue;
+    }
+    const leaf = `/sys/fs/cgroup${path}`;
+    const events = read(`${leaf}/memory.events`);
+    const oom = events === undefined ? undefined : Number(/(?:^|\n)oom_kill (\d+)/u.exec(events)?.[1]);
+    if (oom === undefined || !Number.isFinite(oom)) {
+      if (prior[name]?.unread !== true || prior[name]?.pid !== pid) unread.push({ name, pid, why: `${leaf}/memory.events could not be read` });
+      prior[name] = { oomKills: prior[name]?.oomKills ?? 0, pid, unread: true };
+      continue;
+    }
+    const peak = Number(read(`${leaf}/memory.peak`)?.trim());
+    const max = Number(read(`${leaf}/memory.max`)?.trim());
+    const before = prior[name]?.oomKills ?? oom;
+    prior[name] = { oomKills: oom, pid };
+    if (oom > before) {
+      kills.push({ name, leaf, oomKills: oom, newKills: oom - before, peakBytes: Number.isFinite(peak) ? peak : 0, maxBytes: Number.isFinite(max) ? max : 0 });
+    }
+  }
+  writeFileSync(kernelStateFile(machine), `${JSON.stringify(prior, null, 2)}\n`, { mode: 0o600 });
+  return { kills, unread };
+}
+
+const readFileIfAny = (path: string): string | undefined => {
+  try {
+    return readFileSync(path, 'utf8');
+  }
+  catch {
+    return undefined;
+  }
+};
+
+const readKernelState = (file: string): Record<string, KernelState> => {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? parsed as Record<string, KernelState> : {};
+  }
+  catch {
+    return {};
+  }
+};
+
 /**
  * #39156 acceptance C, the memory half: a per-run cap with an alarm value and a kill value, as host-backup needs
  * (alarm 3G, kill 4G). process-compose reports each process's `mem` and enforces nothing, so the driver reads it:
@@ -844,11 +969,10 @@ const memoryStateFile = (machine: Machine): string => join(machine.configDir, 'm
  * stopped through its API, even under `restart: always`, so a stop left the service down for good after one alert.
  * A refused restart is recorded with the refusal and not retried in the same episode: the alert is the loud half.
  */
-export async function checkMemory(machine: Machine, caller: Caller): Promise<Answer<MemoryReport>> {
+export async function checkMemory(machine: Machine, caller: Caller, options: { readonly read?: (path: string) => string | undefined } = {}): Promise<Answer<MemoryReport>> {
   if (!isCompose(machine)) return unsupported('memory', machine);
   try {
     const caps = memoryCapsOf(machine);
-    if (caps.size === 0) return { ok: true, alarmed: [], killed: [], active: [] };
     const [method, path] = ROUTES.processes();
     const answer = await pcRequest(machine.backend.pc, method, path);
     if (answer.status !== 200) return refuse('PC_REFUSED', `memory: ${pcFailure(answer)}`);
@@ -913,6 +1037,29 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
       }
       delete state[name];
     }
+    // #39512: the cap the kernel enforces on a launcher row. Read after the poll so a kill the kernel made and
+    // process-compose restarted is reported in the pass that sees the counter move, and held as the row's live
+    // condition so the alert is raised the way a poll kill's is.
+    const kernel = kernelPass(machine, pids, options.read);
+    const kernelThisPass = new Map<string, KernelOom>();
+    for (const one of kernel.kills) {
+      const report: MemoryKill = { name: one.name, bytes: one.peakBytes, killBytes: one.maxBytes, kernel: one };
+      killed.push(report);
+      killedThisPass.set(report.name, report);
+      kernelThisPass.set(report.name, one);
+      state[report.name] = 'kill';
+      writeLog(machine.changeLog, {
+        principal: caller.principal, op: 'memory-kill', name: report.name, before: null, after: null,
+        fileHashBefore: null, fileHashAfter: null, memory: report,
+      });
+    }
+    for (const one of kernel.unread) {
+      writeLog(machine.changeLog, {
+        principal: caller.principal, op: 'memory-kernel-unread', name: one.name, before: null, after: null,
+        fileHashBefore: null, fileHashAfter: null,
+        refused: { code: 'DRIVER_FAILED' as const, message: `the kernel cap of ${one.name} is not watched: ${one.why}` },
+      });
+    }
     writeFileSync(memoryStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     const active: MemoryEpisode[] = [];
     for (const [name, condition] of Object.entries(state)) {
@@ -943,6 +1090,7 @@ export async function checkMemory(machine: Machine, caller: Caller): Promise<Ans
         ...(kill?.pidBefore === undefined ? {} : { pidBefore: kill.pidBefore }),
         ...(kill?.pidAfter === undefined ? {} : { pidAfter: kill.pidAfter }),
         ...(kill?.refused === undefined ? {} : { restartRefused: kill.refused }),
+        ...(kernelThisPass.get(name) === undefined ? {} : { kernel: kernelThisPass.get(name)! }),
       });
     }
     return { ok: true, alarmed, killed, active };

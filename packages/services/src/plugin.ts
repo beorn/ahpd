@@ -34,7 +34,7 @@ import {
   rpcError, servicesChannel, serviceProvider, servicesProvider, servicesState,
   type Driver, type ServicesChannel, type ServicesProvider, type ServicesState,
 } from './channel.js';
-import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type MemoryEpisode, type MemoryKill } from './compose.js';
+import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type KernelOom, type MemoryEpisode, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
 import { GAVE_UP_REF, readOutcomes, watchAlerts, writeOutcomes } from './watch.js';
@@ -74,6 +74,16 @@ export function memoryKillAlertText(one: MemoryKill): string {
   if (one.pidAfter === undefined) return `${passed}; restart asked, not confirmed: no new pid within ${RESTART_CONFIRM_MS} ms (see the change log)`;
   return `${passed} and was restarted (pid ${one.pidBefore ?? '?'} -> ${one.pidAfter})`;
 }
+/**
+ * A kill the kernel made (#39512): process-compose restarted the row, so the poll sees a small RSS and never the
+ * kill. The leaf's own counter is the record, and this text is what pages the row's owner.
+ */
+export function memoryKernelAlertText(one: KernelOom): string {
+  const gib = (bytes: number): string => (bytes / 1024 ** 3).toFixed(2);
+  const kills = `${String(one.newKills)} OOM kill${one.newKills === 1 ? '' : 's'}`;
+  return `${one.name} was killed by the kernel at its ${gib(one.maxBytes)} GiB memory.max (${kills} since the last pass; peak ${gib(one.peakBytes)} GiB); process-compose restarted it, and only this counter records the kill`;
+}
+
 /** How often missed cron slots are caught up: a slot is a minute, and the answer only changes at one. */
 export const SCHEDULES_EVERY_MS = 60 * 1000;
 
@@ -534,7 +544,9 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
           level: one.condition === 'kill' ? 'error' : 'warning',
           text:
             one.condition === 'kill'
-              ? memoryKillAlertText({ name: one.name, bytes: one.rssBytes, killBytes: one.killBytes, ...(one.pidBefore === undefined ? {} : { pidBefore: one.pidBefore }), ...(one.pidAfter === undefined ? {} : { pidAfter: one.pidAfter }), ...(one.restartRefused === undefined ? {} : { refused: one.restartRefused }) })
+              ? one.kernel !== undefined
+                ? memoryKernelAlertText(one.kernel)
+                : memoryKillAlertText({ name: one.name, bytes: one.rssBytes, killBytes: one.killBytes, ...(one.pidBefore === undefined ? {} : { pidBefore: one.pidBefore }), ...(one.pidAfter === undefined ? {} : { pidAfter: one.pidAfter }), ...(one.restartRefused === undefined ? {} : { refused: one.restartRefused }) })
               : `${one.name} is at ${(one.rssBytes / 1024 ** 3).toFixed(2)} GiB, over its ${(one.alarmBytes / 1024 ** 3).toFixed(2)} GiB alarm`,
         });
       }
