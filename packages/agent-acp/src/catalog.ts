@@ -1015,12 +1015,19 @@ const sharedListing = (
  */
 export async function findListed(options: AcpOptions, provider: string, id: string, folder?: string): Promise<Listed | undefined> {
   const own = listedFolder(options);
-  const recorded = own !== undefined && folder !== undefined && isAbsolute(folder) && folder !== own ? folder : undefined;
+  const recorded = folder !== undefined && isAbsolute(folder) ? folder : undefined;
+  const embeddedRestore = recorded !== undefined && embeddedClaudeEntry(options.command) !== undefined;
   const where = locations.get(options);
-  const rows = await catalogue(options, provider, where?.machines, where?.host, recorded === undefined ? id : undefined)
-    .catch(() => watchedRows(provider));
-  const row = rows.find((one) => one.id === id);
-  if (row !== undefined || recorded === undefined) return row;
+  // Embedded Claude can list a reserved ID in any directory. A row from the
+  // default directory would bind the restore to that directory's transcript.
+  if (!embeddedRestore) {
+    const scoped = recorded !== undefined && own !== undefined && recorded !== own;
+    const rows = await catalogue(options, provider, where?.machines, where?.host, scoped ? undefined : id)
+      .catch(() => watchedRows(provider));
+    const row = rows.find((one) => one.id === id);
+    if (row !== undefined || !scoped) return row;
+  }
+  if (recorded === undefined) return undefined;
   const due = hostRetry.get(options);
   if (due !== undefined && Date.now() < due.retryAt) return undefined;
   if (locations.get(options)?.host === false) return undefined;
