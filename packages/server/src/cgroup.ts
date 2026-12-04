@@ -179,7 +179,7 @@ export interface Placement {
  * Nothing is undone here: a refusal leaves whatever was made behind for the next start to reuse, and no process
  * has moved.
  */
-export function placeService(own: string, service: string, caps: CgroupCaps, pid: number, fs: CgroupFs): Placement | { readonly refused: string } {
+export function placeService(own: string, service: string, caps: CgroupCaps, pid: number, fs: CgroupFs, options: { readonly move?: boolean } = {}): Placement | { readonly refused: string } {
   if (!Number.isInteger(caps.maxBytes) || caps.maxBytes <= 0) {
     return { refused: `cgroup: ${service} declares a cap of ${String(caps.maxBytes)} bytes, which is not a positive whole number of bytes` };
   }
@@ -209,6 +209,7 @@ export function placeService(own: string, service: string, caps: CgroupCaps, pid
     const refused = setCap(fs, leaf, file, value, what);
     if (refused) return refused;
   }
+  if (options.move === false) return { leaf };
   try {
     fs.writeFile(join(leaf, 'cgroup.procs'), String(pid));
   }

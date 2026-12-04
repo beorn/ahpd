@@ -42,6 +42,7 @@ import {
 import { LayoutError, addEntry, editEntry, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
 import { ROUTES, pcFailure, pcRequest, type PcSocket } from './pc.js';
 import { isWrapperCommand } from './self-command.js';
+import { checkCgroupCap } from './cgroup-cap.js';
 import { cutCommand, cutReason } from './watch.js';
 import { previousSlot } from './cron.js';
 import { controlUnit, putUnit, removeUnit, unsupported, type SystemdMachine, type SystemdUserBackend } from './systemd.js';
@@ -68,7 +69,14 @@ export interface Machine {
 }
 
 /** A machine under process-compose: what the drift check and the services plugin take. */
-export type ComposeMachine = Machine & { readonly backend: ComposeBackend };
+export type ComposeMachine = Machine & {
+  readonly backend: ComposeBackend;
+  /**
+   * How a put asks this host whether it can enforce a kernel cap (#39512). The real answer is the launcher's own
+   * `--check`; a test supplies its own so a host that cannot place is a value, not this machine's cgroups.
+   */
+  readonly probeCap?: (service: string, maxBytes: number) => { readonly leaf: string } | { readonly refused: string };
+};
 
 const isCompose = (machine: Machine): machine is ComposeMachine => machine.backend.kind === 'process-compose';
 const isSystemd = (machine: Machine): machine is SystemdMachine => machine.backend.kind === 'systemd-user';
@@ -586,6 +594,12 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
       const after = applyPatch(before, params.service);
       const conflict = landingConflict(after);
       if (conflict !== undefined) return done(refuse('INVALID', conflict));
+      // #39512: a kernel cap the host cannot give is refused HERE, before anything is written, so the row is not
+      // written to fail on every start. The launcher's own --check is the probe; it starts nothing.
+      if (after.memory?.max !== undefined) {
+        const cap = (machine.probeCap ?? checkCgroupCap)(name, bytesOfSize(after.memory.max)!);
+        if ('refused' in cap) return done(refuse('NOT_SUPPORTED', `${name}: its kernel cap cannot be enforced on this host: ${cap.refused}`));
+      }
       intended = after;
       if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
       let wrapperCommand: string | undefined;
