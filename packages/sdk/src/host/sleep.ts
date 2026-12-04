@@ -904,7 +904,7 @@ export function createSleep(ctx: HostContext): Sleep {
     }
     for (const checkpoint of recovered) {
       for (const chat of checkpoint.chats) {
-        try { await ctx.recoverProfileInputs(chat.uri, chat.pending); }
+        try { await ctx.recoverProfileInputs(chat.uri, checkpoint.id); }
         catch { throw failed('admission'); }
       }
     }

@@ -102,7 +102,7 @@ export interface QueueDrain {
     queued?: QueuedHooks & { model?: Chosen | undefined },
   ): Promise<void> | undefined;
   /** Take a message this host queued out of the queue, as withdrawn. */
-  dequeue(chat: string, id: string): void;
+  dequeue(chat: string, id: string): Promise<void> | undefined;
   /** The queued message the drain admitted as `turnId`, while that turn runs. */
   takenUp(chat: string, turnId: string): string | undefined;
   /** A turn's stop this host asked for, so the backend's own cancel starts nothing. */
@@ -114,9 +114,11 @@ export interface QueueDrain {
   /** Capture a paused chat's pending inputs and their verified local senders. */
   profileInputs(chat: string): readonly ProfileHandoffInput[];
   /** Recover local sender standing before a paused chat can be enabled. */
-  recoverProfileInputs(chat: string, pending: readonly ProfileHandoffInput[]): Promise<void>;
+  recoverProfileInputs(chat: string, handoffId: string): Promise<void>;
   /** Save a tracked pending-message edit before echoing it to the client. */
   writeProfileQueue(chat: string, action: Bag, sender: Connection | undefined, apply: () => void): Promise<void> | undefined;
+  /** A tool mutates the exact pending message it was authorised to edit. */
+  editProfileToolMessage(chat: string, action: Bag, expected: Bag, apply: () => void): Promise<void> | undefined;
   /** Any other action said on a chat. */
   observed(chat: string, action: Bag, origin: Origin | undefined): void;
   /** Let go of what the drain keeps of a chat whose state is let go. */
@@ -169,16 +171,20 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   const changeProfileQueue = (
     chat: string,
     change: (pending: readonly ProfileHandoffInput[]) => readonly ProfileHandoffInput[],
-    applied: () => void,
+    applied: () => void | Promise<void>,
+    handoffId?: string,
   ): Promise<void> | undefined => {
     const id = profileSessionId(chat);
-    const expected = activeCheckpoint(id);
+    const writing = checkpointWrites.get(id);
+    const expected = writing !== undefined || handoffId !== undefined ? ctx.kept.profileHandoff?.(id) : activeCheckpoint(id);
     if (expected === undefined) return undefined;
-    const before = checkpointWrites.get(id) ?? Promise.resolve();
+    const before = writing ?? Promise.resolve();
     const result = before.catch(() => {}).then(async () => {
       const current = ctx.kept.profileHandoff?.(id);
       const save = ctx.kept.setProfileHandoff;
-      if (current?.id !== expected.id || save === undefined) throw new Error('The profile handoff checkpoint changed');
+      if (current?.id !== expected.id || save === undefined || (handoffId !== undefined && current.id !== handoffId)) {
+        throw new Error('The profile handoff checkpoint changed');
+      }
       const target = current.chats.find((entry) => entry.uri === chat);
       if (target === undefined) throw new Error('The profile handoff has no checkpoint for this chat');
       const pending = change(target.pending);
@@ -194,7 +200,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           throw error;
         }
       }
-      applied();
+      await applied();
     });
     checkpointWrites.set(id, result);
     const clear = (): void => { if (checkpointWrites.get(id) === result) checkpointWrites.delete(id); };
@@ -202,17 +208,21 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     return result;
   };
 
-  const editProfileQueue = (chat: string, action: Bag, sender: Sender | undefined, apply: () => void): Promise<void> | undefined =>
+  const editProfileQueue = (chat: string, action: Bag, sender: Sender | undefined, apply: () => void, expected?: Bag): Promise<void> | undefined =>
     changeProfileQueue(chat, (entries) => {
       if (action.kind === 'steering') throw new Error('Steering is unavailable during a profile handoff');
       const admitted = entries.filter((item) => item.admittedTurnId !== undefined);
       if (admitted.some((item) => item.id === action.id)) throw new Error('This queued input may already have reached the backend');
       const waiting = entries.filter((item) => item.admittedTurnId === undefined);
+      const selected = waiting.find((item) => item.id === action.id);
+      if (expected !== undefined && (selected === undefined || !isDeepStrictEqual(selected.message, expected))) {
+        throw new Error('The queued input changed before the edit could be saved');
+      }
       const state = { ...ctx.stateOf(chat), queuedMessages: waiting } as unknown as ChatState;
       const next = chatReducer(state, action as unknown as ChatAction);
       const previous = new Map(waiting.map((item) => [item.id, item]));
       if (action.type === 'chat/pendingMessageSet') {
-        const owner = profileInputOwner(sender);
+        const owner = expected === undefined ? profileInputOwner(sender) : selected?.sender;
         if (owner === undefined || typeof action.id !== 'string' || action.id === '') throw new Error('The host cannot verify the queued input sender');
         const message = action.message;
         if (typeof message !== 'object' || message === null || Array.isArray(message)) throw new Error('The queued input is not a message');
@@ -235,7 +245,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
 
   const drain = (chat: string): void => { handSteering(chat); tryConsume(chat); };
 
-  const dequeue = (chat: string, id: string, withdrawn?: () => void): void => {
+  const dequeue = (chat: string, id: string, withdrawn?: () => void): Promise<void> | undefined => {
     const action = { type: 'chat/pendingMessageRemoved', kind: 'queued', id };
     const apply = (): void => {
       const kept = chats.get(chat);
@@ -248,7 +258,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     const saved = editProfileQueue(chat, action, undefined, apply);
     if (saved === undefined) apply();
-    else void saved.catch(() => { log(`${chat}: could not save a queued input withdrawal`, 'error'); });
+    return saved;
   };
 
   const holdStanding = (chat: string, kept: Kept, id: string, sender: Sender): void => {
@@ -452,10 +462,11 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         if (!unchanged) {
           drain(chat);
         } else if (typeof reason === 'string' && reason.length > 0) {
-          dequeue(chat, id, () => {
+          const saved = dequeue(chat, id, () => {
             log(`${chat}: withdrew queued message ${id}: ${reason}`);
             drain(chat);
           });
+          void saved?.catch(() => { log(`${chat}: could not save a queued input withdrawal`, 'error'); });
         } else {
           tryConsume(chat, head);
         }
@@ -584,6 +595,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   return {
     writeProfileQueue: (chat, action, connection, apply) =>
       editProfileQueue(chat, action, { connection, owner: connection === undefined ? undefined : ctx.ownerFor(connection) }, apply),
+    editProfileToolMessage: (chat, action, expected, apply) => editProfileQueue(chat, action, undefined, apply, expected),
     profileInputs: (chat) => {
       const state = ctx.stateOf(chat);
       if (state?.steeringMessage !== undefined) throw new Error('Steering remains pending');
@@ -599,29 +611,37 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         return { id, sender, message: message as Bag };
       });
     },
-    recoverProfileInputs: async (chat, pending) => {
-      const held = keptOf(chat);
-      const observed = ctx.stateOf(chat)?.queuedMessages;
-      const present = Array.isArray(observed) ? observed as Bag[] : [];
-      if (present.length > 0 && (present.length !== pending.length || present.some((item, index) =>
-        item.id !== pending[index]?.id || !isDeepStrictEqual(item.message, pending[index]?.message)))) {
-        throw new Error('The live queue differs from its checkpoint');
-      }
-      // Resolve every sender before publishing any of the recovered messages.
-      const senders = new Map<string, Sender>();
-      for (const input of pending) {
-        if (input.admittedTurnId !== undefined) throw new Error('A queued input may already have run');
-        const root = input.sender === `root:${ctx.options.hostName ?? 'host'}`;
-        const peer = root || !input.sender.startsWith('user:') ? undefined : await ctx.actingFor(input.sender);
-        const principal = peer !== undefined && 'principal' in peer ? peer.principal : undefined;
-        if (!root && (principal === undefined || principal.standing?.() === false)) throw new Error('A queued input sender no longer stands');
-        const previous = held.senders.get(input.id);
-        senders.set(input.id, { connection: previous?.connection, owner: input.sender, principal });
-      }
-      for (const input of pending) {
-        held.senders.set(input.id, senders.get(input.id)!);
-        if (present.length === 0) dispatch(chat, { type: 'chat/pendingMessageSet', kind: 'queued', id: input.id, message: input.message });
-      }
+    recoverProfileInputs: async (chat, handoffId) => {
+      let pending: readonly ProfileHandoffInput[] = [];
+      const recovered = changeProfileQueue(chat, (saved) => {
+        pending = saved;
+        return saved;
+      }, async () => {
+        const held = keptOf(chat);
+        const observed = ctx.stateOf(chat)?.queuedMessages;
+        const present = Array.isArray(observed) ? observed as Bag[] : [];
+        if (present.length > 0 && (present.length !== pending.length || present.some((item, index) =>
+          item.id !== pending[index]?.id || !isDeepStrictEqual(item.message, pending[index]?.message)))) {
+          throw new Error('The live queue differs from its checkpoint');
+        }
+        // Resolve every sender before publishing any of the recovered messages.
+        const senders: [ProfileHandoffInput, Sender][] = [];
+        for (const input of pending) {
+          if (input.admittedTurnId !== undefined) throw new Error('A queued input may already have run');
+          const root = input.sender === `root:${ctx.options.hostName ?? 'host'}`;
+          const peer = root || !input.sender.startsWith('user:') ? undefined : await ctx.actingFor(input.sender);
+          const principal = peer !== undefined && 'principal' in peer ? peer.principal : undefined;
+          if (!root && (principal === undefined || principal.standing?.() === false)) throw new Error('A queued input sender no longer stands');
+          const previous = held.senders.get(input.id);
+          senders.push([input, { connection: previous?.connection, owner: input.sender, principal }]);
+        }
+        for (const [input, sender] of senders) {
+          held.senders.set(input.id, sender);
+          if (present.length === 0) dispatch(chat, { type: 'chat/pendingMessageSet', kind: 'queued', id: input.id, message: input.message });
+        }
+      }, handoffId);
+      if (recovered === undefined) throw new Error('The profile handoff checkpoint is missing');
+      await recovered;
     },
     pendingSet: (chat, id, connection) => {
       const owner = connection === undefined ? undefined : ctx.ownerFor(connection);

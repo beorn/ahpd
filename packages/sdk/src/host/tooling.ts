@@ -1944,8 +1944,14 @@ export function createTooling(ctx: HostContext): Tooling {
         };
       if (revision !== request.expectedRevision)
         return { action: 'rejected', reason: 'revisionConflict', messageId, actualRevision: revision };
+      const publish = async (action: Bag): Promise<void> => {
+        const apply = (): void => { dispatch(chatUri, action); };
+        const saved = ctx.editProfileToolMessage(chatUri, action, held.message, apply);
+        if (saved === undefined) apply();
+        else await saved;
+      };
       if (request.operation === 'cancel') {
-        dispatch(chatUri, { type: 'chat/pendingMessageRemoved', kind: held.kind, id: messageId });
+        await publish({ type: 'chat/pendingMessageRemoved', kind: held.kind, id: messageId });
         return { action: 'cancelled', messageId, revision, previousStatus: 'pending' };
       }
       const next = (request.expectedRevision ?? 0) + 1;
@@ -1957,7 +1963,7 @@ export function createTooling(ctx: HostContext): Tooling {
         origin: { kind: 'agent' },
         _meta: { ...(held.message._meta as Bag | undefined), ...(from._meta as Bag | undefined) },
       };
-      dispatch(chatUri, { type: 'chat/pendingMessageSet', kind: held.kind, id: messageId, message });
+      await publish({ type: 'chat/pendingMessageSet', kind: held.kind, id: messageId, message });
       return { action: 'replaced', messageId, revision: next, status: 'pending', replacedMessage: String(held.message.text ?? '') };
     }
     if (request.delivery === 'steer') {
@@ -1965,12 +1971,16 @@ export function createTooling(ctx: HostContext): Tooling {
       // The same refusal a client's steering message hears from a backend that
       // takes none.
       if (chat.sendSteeringMessage === undefined) throw new Error('The session provider does not support steering messages.');
-      dispatch(chatUri, {
+      const action = {
         type: 'chat/pendingMessageSet',
         kind: 'steering',
         id: request.messageId,
         message: ctx.messageOf(request.message ?? '', undefined, from as MessageFrom),
-      });
+      };
+      const apply = (): void => { dispatch(chatUri, action); };
+      const saved = ctx.writeProfileQueue(chatUri, action, source.by?.connection, apply);
+      if (saved === undefined) apply();
+      else await saved;
       return { action: 'steered', messageId: request.messageId, revision: 1, status: 'processing' };
     }
     const busy = state?.activeTurn !== undefined || state?.steeringMessage !== undefined
