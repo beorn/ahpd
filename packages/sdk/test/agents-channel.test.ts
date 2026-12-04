@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -22,6 +22,13 @@ import type { Vault } from '../src/types/vault.js';
 import type { Icon } from '@microsoft/agent-host-protocol';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
+import { fileURLToPath } from 'node:url';
+import { apply as accounts } from '../../accounts/src/index.js';
+import { acpAgent } from '../../agent-acp/src/index.js';
+import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
+import { loggerOf } from '../src/log.js';
+import { uriOf } from '../src/resources/fileuri.js';
+import type { Contribution } from '../src/types/plugin.js';
 
 /*
  * The agents channel over a store in memory and a vault that is a map.
@@ -261,6 +268,7 @@ async function served(options: {
   agentOffSessions?: HostOptions['agentOffSessions'];
   /** Tell the host which records are off and paused, as the daemon does. */
   modes?: boolean;
+  plugins?: Contribution[];
 } = {}) {
   const register = options.register ?? true;
   const collection: RecordCollection = await memoryRecords().collection('agents', { format: 'json' });
@@ -297,7 +305,7 @@ async function served(options: {
   let host: Host | undefined;
   let wire: ReturnType<typeof servedRecords>;
   /** The options the host is built over, with the records' agents beside the base. */
-  const hostOptions = (agents: Agent[]): HostOptions => ({
+  const hostOptions = (agents: Agent[]): HostOptions => foldHostOptions({
     path: home,
     agents: [baseAgent, ...agents],
     resources,
@@ -309,7 +317,7 @@ async function served(options: {
     agentOwners: () => lists.owners(),
     ...(options.agentOffSessions === undefined ? {} : { agentOffSessions: options.agentOffSessions }),
     ...(options.modes === true ? { disabledAgents: () => lists.disabled(), pausedAgents: () => lists.paused() } : {}),
-  });
+  }, options.plugins ?? []).options;
   const lists = agentsChannel({
     collection,
     engines: () => engines,
@@ -347,6 +355,7 @@ async function served(options: {
     }),
   });
   host = createHost(hostOptions([]));
+  for (const plugin of options.plugins ?? []) plugin.connects.host = host;
   await lists.openAll();
   return { host, users, collection, lists, engines, opened, ended, stopped, closes, problems, handles, vault, close: async () => { await host?.close(); } };
 }
@@ -402,10 +411,10 @@ const as = async (host: Host, users: Users, identity: string | Principal, locale
 };
 
 /** Wait until `check` holds, or give up: an action may land after the answer. */
-const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {
+const until = async (check: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<void> => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
-    if (check()) return;
+    if (await check()) return;
     await new Promise((done) => { setTimeout(done, 5); });
   }
   throw new Error(`still waiting after ${ms} ms`);
@@ -1331,6 +1340,88 @@ it.each(['exit', 'resume'])('lets an authorized plugin retain the paused queue a
     expect(completed['queuedMessages'] ?? []).toEqual([]);
     const recovered = stage === 'exit' ? ['close /profiles/first', resumed] : [resumed];
     expect(attempts).toEqual([...failed, ...recovered]);
+  } finally {
+    await close();
+  }
+});
+
+// #40639: the earlier handoff case calls each host method itself. This checks
+// that the real plugin reacts to an ACP limit through its own granted peer.
+it('hands a confirmed ACP limit to the accounts plugin and resumes its turn before the queue', async () => {
+  const logs: string[] = [];
+  const plugin = pluginHost('accounts', {
+    path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
+    log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
+  }, { grants: ['agent:list', 'agent:put', 'agent:host', 'session:state', 'chat:turns', 'chat:send'] });
+  await accounts(plugin.host, {});
+  const { host, users, collection, engines, close } = await served({ modes: true, plugins: [plugin.contribution] });
+  const a = join(home, 'profile-a');
+  const b = join(home, 'profile-b');
+  mkdirSync(a);
+  mkdirSync(b);
+  const requests = join(home, 'ag-requests.jsonl');
+  const chooser = join(home, 'ag-fixture.mjs');
+  // The Ag process boundary's fixed reply. Ag's own route contract suite
+  // owns classifier and selection coverage; this case owns the host caller.
+  writeFileSync(chooser, `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(requests)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'route') console.log(JSON.stringify({kind:'handover',to:{provider:'codex',account:'b'}}));
+else if (args[0] === 'profile') console.log(JSON.stringify({provider:'codex',account:args[3],profileDir:args[3]==='a'?${JSON.stringify(a)}:${JSON.stringify(b)}}));
+else throw new Error('unexpected Ag command');
+`);
+  const fixture = fileURLToPath(new URL('../../agent-acp/test/fixtures/acp-server.mjs', import.meta.url));
+  const protocol = join(home, 'acp.jsonl');
+  engines['acp'] = {
+    ...engines['checker']!, name: 'ACP',
+    schema: { type: 'object', properties: { command: { type: 'string' }, args: { type: 'array' }, env: { type: 'object' } } },
+    open: (record) => acpAgent({ provider: record.id, command: process.execPath, args: [fixture],
+      env: { ...(record.config['env'] as Record<string, string>), ACP_LOG: protocol },
+    }),
+  };
+  try {
+    const owner = await as(host, users, 'fa');
+    expect(await owner.call('x-ahpd/agents/put', { id: 'mine', engine: 'acp', owner: 'host', name: 'Mine',
+      config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: a } },
+    })).toMatchObject({ result: { id: 'mine' } });
+    const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
+    await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
+    const session = 'ahp-session:/quota';
+    await root.handle({ method: 'dispatchAction', params: { channel: ROOT, action: {
+      type: 'root/configChanged', config: { workspaceTrust: { enabled: true, trustedUris: [uriOf(home)] } },
+    } } });
+    await root.handle({ method: 'createSession', params: { channel: session, provider: 'mine', workingDirectories: [uriOf(home)] } });
+    const sessionState = (await root.handle({ method: 'subscribe', params: { channel: session } })) as Bag;
+    const chat = sessionState.snapshot.state.defaultChat;
+    const dispatch = (action: Bag) => root.handle({ method: 'dispatchAction', params: { channel: chat, action } });
+    const state = async (): Promise<Bag> => ((await root.handle({ method: 'subscribe', params: { channel: chat } })) as Bag).snapshot.state;
+    await dispatch({ type: 'chat/turnStarted', turnId: 'limit', startedAt: new Date().toISOString(), message: { text: 'quotaonce', origin: { kind: 'user' } } });
+    await until(async () => (await state()).turns?.at(-1)?.state === 'error');
+    expect((await state()).turns.at(-1).responseParts.at(-1)).toMatchObject({
+      resumable: true, error: { _meta: { 'ag.acpError': { codex_error_info: 'usage_limit_exceeded' } } },
+    });
+    await dispatch({ type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1', message: { text: 'after handover', origin: { kind: 'user' } } });
+    await until(async () => {
+      const held = await state();
+      return held.turns?.length === 2 && held.activeTurn == null;
+    }).catch(async (error: unknown) => { throw new Error(`${String(error)}: ${JSON.stringify({ state: await state(), logs, record: await collection.get('mine') })}`); });
+    expect(await collection.get('mine'), JSON.stringify({ state: await state(), logs })).toMatchObject({ mode: 'enabled', config: { env: { CODEX_HOME: b } } });
+    const final = await state();
+    expect(final.turns.map((one: Bag) => [one.id, one.message.text, one.state])).toEqual([
+      ['limit', 'quotaonce', 'complete'], [expect.any(String), 'after handover', 'complete'],
+    ]);
+    const calls = readFileSync(requests, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]);
+    expect(calls.filter((one) => one[0] === 'route')).toHaveLength(1);
+    const frames = readFileSync(protocol, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag);
+    const native = frames.find((one) => one.method === 'session/prompt')?.params.sessionId;
+    expect(native).toEqual(expect.any(String));
+    expect(frames.filter((one) => one.method === 'session/new')).toHaveLength(1);
+    expect(frames.filter((one) => one.method === 'session/resume').map((one) => one.params.sessionId)).toEqual([native]);
+    expect(frames.filter((one) => one.method === 'session/prompt').map((one) => [one.params.sessionId, one.params.prompt[0].text])).toEqual([
+      [native, 'quotaonce'], [native, 'quotaonce'], [native, 'after handover'],
+    ]);
+    expect(final._meta['ahpd/backendSessionId']).toBe(native);
+    expect(logs.filter((line) => line.includes('ERROR'))).toEqual([]);
   } finally {
     await close();
   }

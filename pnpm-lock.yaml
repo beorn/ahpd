@@ -61,6 +61,15 @@ importers:
         specifier: ^8.18.0
         version: 8.21.3(bufferutil@4.1.0)(utf-8-validate@5.0.10)
 
+  packages/accounts:
+    devDependencies:
+      '@ahpd/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+      '@microsoft/agent-host-protocol':
+        specifier: ^1.1.0
+        version: 1.1.0
+
   packages/activepieces:
     dependencies:
       '@activepieces/piece-airtable':

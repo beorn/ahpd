@@ -29,5 +29,10 @@ The ACP bridge now preserves only the confirmed limit code and discriminator.
 Its existing `resumeTurn` contract retries the same turn on the native conversation.
 The confirmed error holds queued messages until that retry completes.
 The real ACP fixture verifies retry order and the original turn identity.
-The plugin integration must still prove the profile replacement before claiming automatic rotation.
-User-owned record reads, plugin packaging and a confirmed-limit end-to-end fixture remain unproven.
+The plugin integration verifies profile replacement through its granted host connection.
+The ACP transcript retains confirmed failure metadata when the old backend closes.
+The fixture observes one native conversation, the same failed turn retried, then one queued message.
+The Ag process returns a fixed choice in this fixture; the complete installed Ag path remains unchecked.
+The plugin uses explicit current account arguments and verifies the declared profile root through Ag.
+An initial automatic selection does not prove the active account, so that configuration remains unsupported.
+User-owned record reads and the complete installed Ag-to-host fixture remain unproven.

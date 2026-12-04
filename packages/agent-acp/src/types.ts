@@ -47,7 +47,7 @@ import type {
   WriteTextFileRequest,
   WriteTextFileResponse,
 } from '@agentclientprotocol/sdk';
-import type { Account, Bag, MessageAttachment, MessageFrom, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
+import type { Account, Bag, MessageAttachment, MessageFrom, SecretRef, Seed, ToolsChanged, TurnEndReason } from '@ahpd/sdk';
 import type { LogLevel } from '@ahpd/sdk';
 
 /**
@@ -754,6 +754,8 @@ export interface WatchedTurn {
    * parts.
    */
   interrupted?: boolean;
+  /** A prompt failure is not an ACP update, so retain its retry evidence too. */
+  error?: Extract<TurnEndReason, { kind: 'error' }>;
   /** How long it took, in milliseconds, once it has ended. */
   duration?: number;
   /**

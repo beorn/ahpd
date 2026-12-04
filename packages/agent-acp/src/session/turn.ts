@@ -321,6 +321,7 @@ export function createTurn(ctx: SessionContext): Turn {
     ctx.cancelRequested = false;
     ctx.promptBegun = false;
     ctx.watchedTurn = ctx.record?.turns.find((one) => one.turnId === turnId);
+    if (ctx.watchedTurn !== undefined) delete ctx.watchedTurn.error;
     const prior = lastSend?.turnId === turnId ? lastSend : undefined;
     const instructions = (prior?.options?.instructions?.() ?? []).filter((one) => one.trim() !== '');
     void send(turnId, String(message.text ?? ''), prior?.model,
@@ -346,6 +347,7 @@ export function createTurn(ctx: SessionContext): Turn {
   ): void => {
     const turn = ctx.active;
     if (turn === undefined || String(turn.id) !== turnId) return;
+    const watched = ctx.watchedTurn;
     // A turn that ended here, however it ended, has no stop left to bound
     // (#38889).
     if (ctx.stopBound?.turnId === turnId) {
@@ -412,10 +414,11 @@ export function createTurn(ctx: SessionContext): Turn {
       if (!gone) ctx.error = message;
       const confirmedLimit = bag(failure._meta?.['ag.acpError']).codex_error_info === 'usage_limit_exceeded';
       const part = {
-        kind: 'error', error: { ...failure, message },
+        kind: 'error' as const, error: { ...failure, message },
         ...(confirmedLimit && (ctx.loads || ctx.resumes) ? { resumable: true } : {}),
       };
       (turn.responseParts as Bag[]).push(part);
+      if (watched !== undefined) watched.error = part;
       emit('chat', {
         type: 'chat/error',
         turnId,
