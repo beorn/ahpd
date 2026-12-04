@@ -100,7 +100,7 @@ function keptTool(tool: HostTool): HostTool {
 const PORT_KEYS = [
   'resources', 'terminals', 'changes', 'directories', 'worktrees',
   'github', 'automations', 'sessions', 'diagnostics', 'computers', 'containers', 'usage', 'policies', 'vault', 'records',
-  'commandParser',
+  'commandParser', 'queuedMessageWithdrawal',
 ] as const satisfies readonly PortKey[];
 
 /*
@@ -2305,6 +2305,7 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
     registerAutomations: (store, when) => { setPort('automations', 'registerAutomations', store, when); },
     registerSessions: (store, when) => { setPort('sessions', 'registerSessions', store, when); },
     registerDiagnostics: (diagnostics, when) => { setPort('diagnostics', 'registerDiagnostics', diagnostics, when); },
+    registerQueuedMessageWithdrawal: (check) => { setPort('queuedMessageWithdrawal', 'registerQueuedMessageWithdrawal', check); },
     registerComputers: (computers, when) => { setPort('computers', 'registerComputers', computers, when); },
     registerContainers: (containers, when) => { setPort('containers', 'registerContainers', containers, when); },
     registerUsage: (usage, when) => { setPort('usage', 'registerUsage', usage, when); },

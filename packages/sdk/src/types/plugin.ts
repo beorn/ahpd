@@ -670,7 +670,8 @@ export type PortKey =
   | 'policies'
   | 'vault'
   | 'records'
-  | 'commandParser';
+  | 'commandParser'
+  | 'queuedMessageWithdrawal';
 
 /**
  * What one port key holds.
@@ -1568,6 +1569,8 @@ export interface PluginHost extends PluginContext {
   registerSessions(store: PortOf<'sessions'>, when?: 'replace'): void;
   /** Set `HostOptions.diagnostics`, or take the daemon's over with `'replace'`. */
   registerDiagnostics(diagnostics: PortOf<'diagnostics'>, when?: 'replace'): void;
+  /** Register the host's optional local queued-message withdrawal check. */
+  registerQueuedMessageWithdrawal(check: PortOf<'queuedMessageWithdrawal'>): void;
   /**
    * Set `HostOptions.computers`, or take the daemon's over with `'replace'`.
    *

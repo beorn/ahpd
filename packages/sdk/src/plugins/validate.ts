@@ -256,6 +256,7 @@ const PORT_MEMBERS: Record<PortKey, Record<string, Kind>> = {
   // The value is the parser itself rather than an object with members, so the
   // kind is said in `PORT_ITSELF` below and there is nothing to list here.
   commandParser: {},
+  queuedMessageWithdrawal: {},
 };
 
 /**
@@ -266,6 +267,7 @@ const PORT_MEMBERS: Record<PortKey, Record<string, Kind>> = {
  */
 const PORT_ITSELF: Partial<Record<PortKey, Kind>> = {
   commandParser: 'function',
+  queuedMessageWithdrawal: 'function',
 };
 
 /** The method each port is reached through, for a message that names what was called. */
@@ -286,6 +288,7 @@ export const PORT_METHOD: Record<PortKey, string> = {
   vault: 'registerVault',
   records: 'registerRecords',
   commandParser: 'registerCommandParser',
+  queuedMessageWithdrawal: 'registerQueuedMessageWithdrawal',
 };
 
 /** Check one port registration against the contract its key names. */
