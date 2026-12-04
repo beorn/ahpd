@@ -1044,10 +1044,10 @@ it('turns an agent off: the row is disabled and the fold no longer gets it', asy
  * read and written through the host's own root connection, which its work is
  * charged to, with one turn running in its chat.
  */
-const running = async (host: Host, cy: Awaited<ReturnType<typeof as>>) => {
-  await cy.call('x-ahpd/agents/put', {
-    id: 'mine', engine: 'slow', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
-  });
+const running = async (host: Host, owner: Awaited<ReturnType<typeof as>>, record: Bag = {
+  engine: 'slow', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
+}) => {
+  expect(await owner.call('x-ahpd/agents/put', { ...record, id: 'mine' })).toMatchObject({ result: { id: 'mine' } });
   const uri = 'ahp-session:/on-mine';
   const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
   await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
@@ -1243,6 +1243,78 @@ it('runs a message queued while its agent is paused once the agent is resumed', 
   ]);
   expect(back['queuedMessages'] ?? []).toEqual([]);
   await close();
+});
+
+it('keeps the paused queue and native session when a profile resume fails and is retried', async () => {
+  const { host, users, collection, engines, close } = await served({ modes: true });
+  const owner = await as(host, users, 'fa');
+  const backend = echo({ path: home, pace: 30 });
+  const attempts: string[] = [];
+  let native: string | undefined;
+  let refuseResume = true;
+  engines['acp'] = {
+    ...engines['slow']!,
+    name: 'ACP',
+    open: (record) => ({
+      ...backend,
+      provider: record.id,
+      create: async (start) => {
+        const profile = (record.config['env'] as { CODEX_HOME: string }).CODEX_HOME;
+        if (start.resume !== undefined) {
+          attempts.push(`resume ${profile} ${start.resume}`);
+          if (refuseResume) throw new Error('The replacement refused the native session');
+        }
+        const session = await backend.create(start);
+        if (start.resume === undefined) native = session.agentId();
+        return {
+          ...session,
+          close: (reason) => {
+            attempts.push(`close ${profile}`);
+            return session.close(reason);
+          },
+        };
+      },
+    }),
+  };
+  const record = { engine: 'acp', owner: 'host', name: 'Mine' };
+  try {
+    const { reads, queue } = await running(host, owner, {
+      ...record, config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } },
+    });
+    const paused = await owner.call('x-ahpd/agents/pause', { id: 'mine' });
+    expect(paused).toMatchObject({ result: { mode: 'paused', revision: expect.any(Number) } });
+    await queue('q1', 'first queued message');
+    await queue('q2', 'second queued message');
+    await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
+    expect(native).toEqual(expect.any(String));
+
+    const changed = await owner.call('x-ahpd/agents/put', {
+      ...record, id: 'mine', ifRevision: paused.result?.['revision'],
+      config: { target: 'a', env: { CODEX_HOME: '/profiles/second' } },
+    });
+    expect(changed).toMatchObject({ result: { revision: expect.any(Number) } });
+
+    expect(await owner.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({
+      data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', profile: 'CODEX_HOME "second"' },
+    });
+    expect(await collection.get('mine')).toMatchObject({ mode: 'paused', revision: changed.result?.['revision'] });
+    const held = await reads(() => true);
+    expect((held['queuedMessages'] as Bag[]).map((one) => one['id'])).toEqual(['q1', 'q2']);
+    expect(held['turns']).toHaveLength(1);
+    expect(attempts).toEqual(['close /profiles/first', `resume /profiles/second ${native}`]);
+
+    refuseResume = false;
+    expect(await owner.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
+    const completed = await reads((state) => (state['turns'] as Bag[]).length === 3 && state['activeTurn'] == null);
+    expect((completed['turns'] as Bag[]).slice(1).map((one) => [one['message']['text'], one['state']])).toEqual([
+      ['first queued message', 'complete'],
+      ['second queued message', 'complete'],
+    ]);
+    expect(completed['queuedMessages'] ?? []).toEqual([]);
+    expect(attempts).toEqual(['close /profiles/first', `resume /profiles/second ${native}`, `resume /profiles/second ${native}`]);
+  } finally {
+    await close();
+  }
 });
 
 it('pauses an agent: it stays open, its row is paused and its alerts show', async () => {
