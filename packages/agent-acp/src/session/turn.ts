@@ -1,9 +1,11 @@
 import type { ContentBlock, StopReason, Usage } from '@agentclientprotocol/sdk';
-import type { Bag, Chosen, MessageAttachment, MessageFrom, TurnOptions } from '@ahpd/sdk';
+import type { Bag, Chosen, MessageAttachment, MessageFrom, TurnEndReason, TurnOptions } from '@ahpd/sdk';
 import { endedParts, partsOf, titleFrom } from '@ahpd/sdk';
 import type { AcpConnection, AcpTurn } from '../types.js';
 import { bag, messageOf, UNTITLED } from './common.js';
-import type { SessionContext } from './context.js';
+import type { PendingTurn, SessionContext } from './context.js';
+
+type TurnFailure = Extract<TurnEndReason, { kind: 'error' }>['error'];
 
 /**
  * What each stop reason that is not an answer says, by name: the model ran out
@@ -31,11 +33,13 @@ export interface Turn {
     attachments?: MessageAttachment[],
     options?: TurnOptions,
   ): Promise<void>;
+  /** Retry the latest resumable error without adding another host turn. */
+  resumeTurn(turnId: string): void;
   /** The running turn's end, VS Code's turn end, whoever ended it. */
   endTurn(
     turnId: string,
     ending: 'complete' | 'cancelled' | 'error',
-    failure?: { errorType: string; message: string },
+    failure?: TurnFailure,
   ): void;
   /** A turn the server started itself, as its mark says: opened, or ended. */
   /**
@@ -93,6 +97,8 @@ export const agentTurnOf = (update: { _meta?: { [key: string]: unknown } | null 
 
 export function createTurn(ctx: SessionContext): Turn {
   const { emit, start, inside, turns } = ctx;
+  let lastSend: PendingTurn | undefined;
+  let resumedFrom: { duration: number; at: number } | undefined;
 
   /**
    * The first message titles a session nobody has named, and replaces a title
@@ -229,6 +235,7 @@ export function createTurn(ctx: SessionContext): Turn {
     if (ctx.active !== undefined) return;
     const next = ctx.pendingTurns.shift();
     if (next === undefined) return;
+    lastSend = next;
     ctx.cancelRequested = false;
     ctx.error = undefined;
     titled(next.text);
@@ -295,6 +302,31 @@ export function createTurn(ctx: SessionContext): Turn {
     return settled;
   };
 
+  const resumeTurn: Turn['resumeTurn'] = (turnId) => {
+    const last = turns.at(-1);
+    const end = bag((last?.responseParts as Bag[] | undefined)?.at(-1));
+    if (ctx.disposed || ctx.active !== undefined || ctx.pendingTurns.length > 0
+      || last === undefined || String(last.id) !== turnId || last.state !== 'error'
+      || end.kind !== 'error' || end.resumable !== true) {
+      throw new Error(`${turnId} is not a turn this backend can run again`);
+    }
+    const message = bag(last.message);
+    turns.pop();
+    resumedFrom = { duration: typeof last.duration === 'number' ? last.duration : 0, at: Date.now() };
+    const reopened = { ...last };
+    delete reopened.state;
+    delete reopened.duration;
+    ctx.active = reopened;
+    ctx.error = undefined;
+    ctx.cancelRequested = false;
+    ctx.promptBegun = false;
+    ctx.watchedTurn = ctx.record?.turns.find((one) => one.turnId === turnId);
+    const prior = lastSend?.turnId === turnId ? lastSend : undefined;
+    const instructions = (prior?.options?.instructions?.() ?? []).filter((one) => one.trim() !== '');
+    void send(turnId, String(message.text ?? ''), prior?.model,
+      message.attachments as MessageAttachment[] | undefined, instructions);
+  };
+
   /**
    * End the running turn, whoever ended it.
    *
@@ -307,7 +339,7 @@ export function createTurn(ctx: SessionContext): Turn {
   const endTurn = (
     turnId: string,
     ending: 'complete' | 'cancelled' | 'error',
-    failure: { errorType: string; message: string } = {
+    failure: TurnFailure = {
       errorType: 'sendFailed',
       message: 'The ACP server did not answer',
     },
@@ -324,7 +356,11 @@ export function createTurn(ctx: SessionContext): Turn {
       ctx.agentTurnId = undefined;
       endedHere(turnId);
     }
-    const duration = Date.now() - Date.parse(String(turn.startedAt));
+    // The host adds the prior attempt to the emitted duration; the backend's
+    // snapshot keeps the total, excluding time spent waiting for a retry.
+    const attempt = Date.now() - (resumedFrom?.at ?? Date.parse(String(turn.startedAt)));
+    const duration = (resumedFrom?.duration ?? 0) + attempt;
+    resumedFrom = undefined;
     turn.state = ending;
     turn.duration = duration;
     // A turn a later one took the place of is in no history, as the reducer
@@ -367,18 +403,24 @@ export function createTurn(ctx: SessionContext): Turn {
     // action carries which it was.
     const stopped = ctx.cancelRequested;
     ctx.cancelRequested = false;
-    if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration });
+    if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration: attempt });
     else if (ending === 'cancelled') {
-      emit('chat', { type: 'chat/turnCancelled', turnId, duration, reason: stopped ? 'interrupted' : 'cancelled' });
+      emit('chat', { type: 'chat/turnCancelled', turnId, duration: attempt, reason: stopped ? 'interrupted' : 'cancelled' });
     }
     else {
       const message = failure.message === '' ? 'The ACP server did not answer' : failure.message;
       if (!gone) ctx.error = message;
+      const confirmedLimit = bag(failure._meta?.['ag.acpError']).codex_error_info === 'usage_limit_exceeded';
+      const part = {
+        kind: 'error', error: { ...failure, message },
+        ...(confirmedLimit && (ctx.loads || ctx.resumes) ? { resumable: true } : {}),
+      };
+      (turn.responseParts as Bag[]).push(part);
       emit('chat', {
         type: 'chat/error',
         turnId,
-        duration,
-        part: { kind: 'error', error: { errorType: failure.errorType, message } },
+        duration: attempt,
+        part,
       });
     }
     // A turn's end moves the stamp to its start plus its duration, as the
@@ -590,7 +632,7 @@ export function createTurn(ctx: SessionContext): Turn {
      * error first, which fails a session still being created, then as what
      * `sendMessage` returned.
      */
-    const failed = (failure: { errorType: string; message: string }): void => {
+    const failed = (failure: TurnFailure): void => {
       endTurn(turnId, 'error', failure);
       handed?.reject(new Error(failure.message));
     };
@@ -704,7 +746,15 @@ export function createTurn(ctx: SessionContext): Turn {
       // A server on this host that never opened the session is named by what it
       // ran, and not where the record keeps the trace from clients.
       const ran = opened?.path === undefined || ctx.options.stderrTail === 'log' ? '' : `\n${opened.command} was started with PATH ${opened.path}`;
-      failed({ errorType: 'sendFailed', message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}` });
+      const raw = bag(why);
+      const confirmedLimit = bag(raw.data).codex_error_info === 'usage_limit_exceeded';
+      failed({
+        errorType: 'sendFailed', message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}`,
+        ...(confirmedLimit ? { _meta: { 'ag.acpError': {
+          ...(typeof raw.code === 'number' && Number.isFinite(raw.code) ? { code: raw.code } : {}),
+          codex_error_info: 'usage_limit_exceeded',
+        } } } : {}),
+      });
     }
     finally {
       // A turn that ended any other way leaves its server holding the session.
@@ -777,5 +827,5 @@ export function createTurn(ctx: SessionContext): Turn {
     return false;
   };
 
-  return { sendMessage, endTurn, agentTurn };
+  return { sendMessage, resumeTurn, endTurn, agentTurn };
 }

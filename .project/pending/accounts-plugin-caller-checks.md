@@ -24,8 +24,10 @@ No live grant, account or credential changed.
 
 ## Still open
 
-The Ag process contract and structured provider-error metadata need the architecture ruling.
-An asynchronous event observer cannot guarantee that pause precedes admission of another queued message.
-ACP has no `resumeTurn`, so marking an error resumable alone would leave its queue held.
-The integration must prove real turn retry or another approved admission path before claiming automatic rotation.
+The architecture ruling approves Ag's read-only handover command and the `ag.acpError` metadata key.
+The ACP bridge now preserves only the confirmed limit code and discriminator.
+Its existing `resumeTurn` contract retries the same turn on the native conversation.
+The confirmed error holds queued messages until that retry completes.
+The real ACP fixture verifies retry order and the original turn identity.
+The plugin integration must still prove the profile replacement before claiming automatic rotation.
 User-owned record reads, plugin packaging and a confirmed-limit end-to-end fixture remain unproven.

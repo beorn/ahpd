@@ -1217,6 +1217,37 @@ it('ends a turn whose prompt failed as a failed send, in the failure\'s own word
   expect(part?.error).toEqual({ errorType: 'sendFailed', message: expect.stringContaining('the model gave up at the end') });
 });
 
+// #40639: generic-error and mock-backend queue tests miss the real ACP error
+// envelope, and a resumable flag without a backend retry leaves work held forever.
+it('retries a confirmed quota failure as the same turn before queued work', async () => {
+  const { client, peer: p, chatUri } = await talking();
+  begin(client, chatUri, 't1', 'quotaonce');
+  await until(() => types(p, chatUri).includes('chat/error'));
+  const failure = actions(p, chatUri).find((e) => e.action.type === 'chat/error')?.action.part;
+  expect(failure).toEqual({ kind: 'error', resumable: true, error: {
+    errorType: 'sendFailed', message: expect.stringContaining('quota reached'),
+    _meta: { 'ag.acpError': { code: -32603, codex_error_info: 'usage_limit_exceeded' } },
+  } });
+  await client.handle({ method: 'dispatchAction', params: { channel: chatUri, action: {
+    type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1',
+    message: { text: 'after the retry', origin: { kind: 'user' } },
+  } } });
+  const state = async () => ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as {
+    snapshot: { state: ChatState };
+  }).snapshot.state;
+  expect((await state()).queuedMessages?.map((one) => one.id)).toEqual(['q1']);
+  expect(types(p, chatUri).filter((one) => one === 'chat/turnStarted')).toHaveLength(1);
+  await client.handle({ method: 'dispatchAction', params: { channel: chatUri, action: { type: 'chat/turnResume', turnId: 't1' } } });
+  await until(() => finished(p, chatUri, 2));
+  const completed = actions(p, chatUri).filter((one) => one.action.type === 'chat/turnComplete');
+  expect(completed[0]?.action.turnId).toBe('t1');
+  const final = await state();
+  expect(final.turns.map((one) => one.message.text)).toEqual(['quotaonce', 'after the retry']);
+  expect(final.turns.filter((one) => one.id === 't1')).toHaveLength(1);
+  expect(final.turns[0]?.duration).toBe(completed[0]?.action.duration);
+  expect(final.queuedMessages ?? []).toEqual([]);
+});
+
 it('completes a turn whose stop reason this bridge does not know', async () => {
   // The protocol will name reasons a bridge built before it has not heard of,
   // and a stop it cannot describe is better read as an answer.

@@ -318,6 +318,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       error: {
         errorType: typeof failure.errorType === 'string' ? failure.errorType : 'turnFailed',
         message: typeof failure.message === 'string' ? failure.message : 'The turn failed',
+        ...(isRecord(failure._meta) ? { _meta: failure._meta } : {}),
       },
       resumable: part.resumable === true,
     };
