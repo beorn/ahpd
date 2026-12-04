@@ -33,7 +33,7 @@ import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
 import { createSessionEvents } from './host/sessionevents.js';
-import { prepareProfileHandoff, stageProfileHandoff } from './agents/profile-handoff.js';
+import { prepareProfileHandoff, profileHandoffComplete, stageProfileHandoff } from './agents/profile-handoff.js';
 import { idFor, idOf, mergeLogicalTurnUsage, uriFor, Status } from './sessions/catalog.js';
 import { memorySessions } from './sessions/sessions.js';
 import { meter } from './usage/meter.js';
@@ -2004,6 +2004,11 @@ export function createHost(options: HostOptions): Host {
     for (const [provider, agent] of agents) {
       prepareProfileHandoff.set(agent, (profile, replaceLive, handoff) => ctx.preparePausedProfile(provider, profile, replaceLive, handoff));
       stageProfileHandoff.set(agent, () => ctx.stagePausedProfile(provider));
+      profileHandoffComplete.set(agent, (handoff) => handoff.sessions.every((uri) => {
+        const checkpoint = ctx.kept.profileHandoff?.(idOf(uri));
+        return checkpoint?.id === handoff.id && checkpoint.provider === provider
+          && checkpoint.chats.length > 0 && checkpoint.chats.every((chat) => chat.pending.length === 0);
+      }));
     }
   };
   wireProfileHandoffs();

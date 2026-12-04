@@ -1078,7 +1078,7 @@ export function createAutomations(ctx: HostContext): Automations {
     const run = String(bag(wanted.origin)['run'] ?? '');
     const id = crypto.randomUUID();
     queuedRuns.set(run, { chat, id });
-    ctx.enqueue(chat, id, wanted.text, { origin: { kind: 'automation' } } as MessageFrom,
+    const saved = ctx.enqueue(chat, id, wanted.text, { origin: { kind: 'automation' } } as MessageFrom,
       wanted.owner === undefined ? undefined : { owner: wanted.owner },
       {
         model: modelIn(wanted.model),
@@ -1094,6 +1094,10 @@ export function createAutomations(ctx: HostContext): Automations {
           reject(new Error('The automation\'s queued message was withdrawn'));
         },
       });
+    void saved?.catch((error: unknown) => {
+      queuedRuns.delete(run);
+      reject(error);
+    });
     log(`${run} waits in the queue of ${chat}`);
   });
 

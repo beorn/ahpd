@@ -10,3 +10,4 @@ export interface ProfileHandoff {
 // this exact agent object, without adding a public host or engine operation.
 export const prepareProfileHandoff = new WeakMap<Agent, (profile: string, replaceLive: boolean, handoff?: ProfileHandoff) => Promise<void>>();
 export const stageProfileHandoff = new WeakMap<Agent, () => Promise<ProfileHandoff>>();
+export const profileHandoffComplete = new WeakMap<Agent, (handoff: ProfileHandoff) => boolean>();

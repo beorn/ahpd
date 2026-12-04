@@ -1913,13 +1913,13 @@ export function createTooling(ctx: HostContext): Tooling {
    * add, since it knows the provider the call named.
    * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1500-L1659
    */
-  const deliver = (
+  const deliver = async (
     chat: Session,
     request: SendMessageRequest & { messageId: string },
     from: Bag,
     source: { sourceChat: string | undefined; by?: { owner?: Owner | undefined; connection?: Connection | undefined } | undefined },
     onStart: (turnId: string) => void,
-  ): SendMessageAnswer => {
+  ): Promise<SendMessageAnswer> => {
     const chatUri = chat.chatUri;
     const state = (ctx.stateOf(chatUri) ?? chat.chatState()) as Bag | undefined;
     if (request.operation !== 'send') {
@@ -1976,7 +1976,7 @@ export function createTooling(ctx: HostContext): Tooling {
     const busy = state?.activeTurn !== undefined || state?.steeringMessage !== undefined
       || (Array.isArray(state?.queuedMessages) && state.queuedMessages.length > 0);
     if (busy) {
-      ctx.enqueue(chatUri, request.messageId, request.message ?? '', from as MessageFrom, source.by);
+      await ctx.enqueue(chatUri, request.messageId, request.message ?? '', from as MessageFrom, source.by);
       return { action: 'queued', messageId: request.messageId, revision: 1, status: 'pending' };
     }
     const turnId = crypto.randomUUID();
@@ -2817,7 +2817,7 @@ export function createTooling(ctx: HostContext): Tooling {
         if (found === undefined) throw new Error(`${at} is not a session this host is running`);
         // The chat's queued message, sent by whoever sent the calling turn.
         const calling = activeTurnOf(chatUri);
-        const answer = deliver(found.chat, { ...request, messageId: request.messageId ?? crypto.randomUUID() }, from, {
+        const answer = await deliver(found.chat, { ...request, messageId: request.messageId ?? crypto.randomUUID() }, from, {
           sourceChat: chatUri,
           by: calling === undefined ? undefined : { owner: senderOf(calling), connection: sentBy.get(calling) },
         }, (turnId) => { remember(chatUri, turnId); });

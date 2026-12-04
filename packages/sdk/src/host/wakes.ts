@@ -143,7 +143,7 @@ export function createWakes(ctx: HostContext): Wakes {
       const acting = sender;
       // A chat that is busy takes it as a queued message of this host's, which
       // the queue drain starts once the chat runs nothing.
-      if (busy) ctx.enqueue(woken.chat.chatUri, turnId, prompt, from, { owner: acting });
+      if (busy) await ctx.enqueue(woken.chat.chatUri, turnId, prompt, from, { owner: acting });
       else {
         if (acting !== undefined) senders.set(turnId, acting);
         const refused = await ctx.beginOrRun(woken.chat, provider, turnId, prompt, undefined, from);
