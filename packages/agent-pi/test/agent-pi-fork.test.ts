@@ -17,6 +17,9 @@ import { piSession } from '../src/session.js';
 import type { OpenPi } from '../src/session.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no pi session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * A fork asked for by a client, through the host.
  *
@@ -85,7 +88,7 @@ it('accepts a fork through the host and opens the new chat at that turn', async 
   };
   // The backend has to say it can, or the host refuses before it asks.
   expect(agent.chats?.fork).toBe(true);
-  const host = createHost({ path: join(root, 'host'), agents: [agent] });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},

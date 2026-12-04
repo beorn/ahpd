@@ -27,6 +27,9 @@ import { callsIn, openedFrom, replayed } from '../../sdk/test/support/replay.js'
 import { undeclaredIn } from '../../sdk/test/support/wire.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /** The space a command is typed after, which keeps it out of a POSIX shell's history; PowerShell, Windows' shell here, keeps none. */
 const HISTORY_SPACE = process.platform === 'win32' ? '' : ' ';
 
@@ -86,7 +89,7 @@ async function talking(
 ) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-'));
   const agent = cofoldAgent({ adapter: model, memory: true, ...extra });
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path,
     agents: [agent],
     ...(tools.length > 0 ? { tools } : {}),
@@ -231,7 +234,7 @@ it('runs a turn on the model the turn names, with no model in the session config
     );
   }) as typeof fetch;
   try {
-    const host = createHost({ path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-turn-picked-')), agents: [cofoldAgent({ memory: true })] });
+    const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-turn-picked-')), agents: [cofoldAgent({ memory: true })] });
     const p = peer();
     const client = host.accept(p);
     await client.handle({
@@ -281,7 +284,7 @@ it('sends the thinking level the turn\'s model selection carries', async () => {
     return json({ choices: [{ message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: {} });
   }) as typeof fetch;
   try {
-    const host = createHost({ path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-turn-level-host-')), agents: [cofoldAgent({ memory: true })] });
+    const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-turn-level-host-')), agents: [cofoldAgent({ memory: true })] });
     const p = peer();
     const client = host.accept(p);
     await client.handle({
@@ -952,7 +955,7 @@ it('leaves out a tool whose schema cofold refuses, and offers the rest', () => {
 
 it('runs a !command in a shell rather than asking a model', async () => {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-bang-'));
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path,
     agents: [cofoldAgent({ adapter: createFakeModel({ script: [{ text: 'never asked' }], stream: true }), memory: true })],
     terminals: shellTerminals(),
@@ -1003,7 +1006,7 @@ it('runs a !command in a shell rather than asking a model', async () => {
  */
 it('names a !command\'s terminal while it runs, and holds the call a watching client holds', async () => {
   const pty = fakePty();
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-bang-')),
     agents: [cofoldAgent({ adapter: createFakeModel({ script: [{ text: 'never asked' }], stream: true }), memory: true })],
     terminals: shellTerminals({ pty: pty.spawn }),
@@ -1062,7 +1065,7 @@ it('fails the turn, and not the daemon, when there is no model to run on', async
   const was = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = home;
   try {
-    const host = createHost({ path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-')), agents: [cofoldAgent({ memory: true })] });
+    const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-')), agents: [cofoldAgent({ memory: true })] });
     const p = peer();
     const client = host.accept(p);
     await client.handle({
@@ -1398,7 +1401,7 @@ it('resumes a conversation\'s first turn by dropping the session and starting it
   const root = join(dir, 'store');
   const work = join(dir, 'work');
   mkdirSync(work, { recursive: true });
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path: join(dir, 'host'),
     agents: [cofoldAgent({ adapter: failingModel(1), store: root })],
   });
@@ -1567,7 +1570,7 @@ it('clears a failure when the next turn starts', async () => {
 });
 
 it('announces the session idle with the turnComplete that ends a !command', async () => {
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-bang-')),
     agents: [cofoldAgent({ adapter: createFakeModel({ script: [{ text: 'never asked' }], stream: true }), memory: true })],
     terminals: shellTerminals(),

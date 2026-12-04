@@ -19,7 +19,7 @@
  */
 
 import type { ModelInfo, Store } from '@cofold/agents';
-import { bag, ensureWorkspacelessScratchDir, idOf, reason, str, uriOf } from '@ahpd/sdk';
+import { bag, childEnvironment, ensureWorkspacelessScratchDir, idOf, reason, str, uriOf } from '@ahpd/sdk';
 import type { Bag, BoundTool, Chosen, Session, Start } from '@ahpd/sdk';
 import { rowOf, storeOf } from './agent.js';
 import type { CofoldOptions, Held } from './agent.js';
@@ -28,6 +28,7 @@ import type { HarnessConfig } from './config.js';
 import type { OpenRequest } from './mapping.js';
 import type { SessionContext } from './context.js';
 import { createTurnAgent } from './turnagent.js';
+import { createCofoldMcp } from './mcp.js';
 import { createRuns } from './runs.js';
 import { createPauses } from './pauses.js';
 import { createTurns, partsFor } from './turns.js';
@@ -209,9 +210,35 @@ export function cofoldSession(
   const taken = (tools: BoundTool[]): BoundTool[] =>
     options.hostTools === false ? tools.filter((one) => one.owner !== undefined) : [...tools];
 
+  /** The customizations last said, so a change of a server's row is said once. */
+  let saidCustomizations = '';
+  /** The session's customizations: what the host seeded, then a row per MCP server. */
+  const customizations = (): Bag[] => [...(start.seedCustomizations ?? []), ...mcp.rows()];
+  /**
+   * The host's MCP servers, which cofold does not read from `Start.mcpServers`
+   * itself: each is connected here, its tools join each turn's capabilities,
+   * and its state is a row of the session's customizations, as agent-pi does.
+   */
+  const mcp = createCofoldMcp({
+    servers: start.mcpServers ?? {},
+    // The host's base, or the same allowlist read here, as the shell's: never
+    // the daemon's whole environment.
+    baseEnv: start.childEnv ?? childEnvironment(process.env).env,
+    cwd: where,
+    changed: () => {
+      const listing = customizations();
+      if (JSON.stringify(listing) === saidCustomizations) return;
+      saidCustomizations = JSON.stringify(listing);
+      start.emit('session', { type: 'session/customizationsChanged', customizations: listing });
+    },
+  });
+  saidCustomizations = JSON.stringify(customizations());
+  if (mcp.any) void mcp.open();
+
   const ctx = {
     options,
     start,
+    mcp,
     harness,
     provider,
     sessionId,
@@ -302,7 +329,7 @@ export function cofoldSession(
      */
     forkPoint: (turnId) => points.get(turnId),
     endPoint: (turnId) => points.get(turnId),
-    customizations: () => start.seedCustomizations ?? [],
+    customizations,
     allTurns: () => turns,
     status: ctx.status,
     /*
@@ -337,7 +364,7 @@ export function cofoldSession(
       defaultChat: start.chatUri,
       chats: [{ resource: start.chatUri, title: ctx.title }],
       workingDirectories: [uriOf(where)],
-      customizations: start.seedCustomizations ?? [],
+      customizations: customizations(),
       /*
        * What a client is being asked - the person's questions and the calls a
        * client has to run - so a session channel a client subscribed to
@@ -505,12 +532,23 @@ export function cofoldSession(
       return true;
     },
 
-    // Nothing here has a runtime switch and there are no MCP servers, so all
-    // three refuse. False is a real answer: a control that reported success
-    // and changed nothing would be worse than one that says no.
+    // Nothing here has a runtime switch, so this refuses. False is a real
+    // answer: a control that reported success and changed nothing would be
+    // worse than one that says no.
     setCustomizationEnabled: async () => false,
-    startMcpServer: async () => false,
-    stopMcpServer: async () => false,
+    /*
+     * The host's MCP servers this session connects. A name it does not hold
+     * is not its to start or stop.
+     */
+    startMcpServer: (name) => mcp.start(name),
+    stopMcpServer: (name) => mcp.stop(name),
+    /*
+     * A client's token for one of these servers, which its next request
+     * carries, and the end of that token. Only a token aimed at a server:
+     * one that names none is not this session's to spend.
+     */
+    authenticated: (_resource, token, server) => (server === undefined ? Promise.resolve(false) : mcp.authenticated(server, token)),
+    expired: (_resource, server) => mcp.expired(server),
 
     settings: () => ({ ...values }),
 
@@ -524,6 +562,7 @@ export function cofoldSession(
      */
     close: (reason = 'dispose') => {
       ctx.disposed = true;
+      void mcp.close();
       if (reason === 'stopping' && ctx.handle?.status() === 'awaiting') {
         ctx.handle.detach();
         return;

@@ -170,6 +170,12 @@ export interface AcpOptions {
    */
   honoursTrust?: boolean;
   /**
+   * The host's MCP servers left out of what a session is handed, by name,
+   * because the agent starts each of them on its own: a row's `ownServers`
+   * less the ones the record's own `mcpServers` list names.
+   */
+  leavesOutServers?: string[];
+  /**
    * How a session's agent hears that the tools it listed are not the ones there are.
    *
    * `notify` is the stream this host holds open and a

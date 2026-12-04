@@ -12,6 +12,9 @@ import type { Peer } from '../../sdk/src/types/rpc.js';
 import type { BoundTool } from '../../sdk/src/types/agent.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * A tool a connected client runs, driven through the real host.
  *
@@ -117,7 +120,7 @@ async function offering(
   given: { clientId?: string; clientToolTimeoutMs?: number } = {},
 ) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-'));
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path,
     agents: [cofoldAgent({ adapter: model, memory: true })],
     ...(given.clientToolTimeoutMs === undefined ? {} : { clientToolTimeoutMs: given.clientToolTimeoutMs }),

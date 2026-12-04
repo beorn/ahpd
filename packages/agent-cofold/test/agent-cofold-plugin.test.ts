@@ -18,6 +18,9 @@ import type { Peer } from '../../sdk/src/types/rpc.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * The package as a plugin: the manifest, the loader and a served turn.
  *
@@ -156,7 +159,7 @@ const viewOf = (id: string, held: () => Bag, name = id): AgentView => ({
 });
 
 /** A host that serves the daemon's own agents beside one record of the engine. */
-const withRecord = (options: HostOptions, id: string, held: () => Bag, name = id) => createHost({
+const withRecord = (options: HostOptions, id: string, held: () => Bag, name = id) => createHost({ rootConfigStore: NO_GITHUB_MCP,
   ...options,
   agents: [...options.agents, engineOf(options).open(viewOf(id, held, name))],
 });
@@ -417,7 +420,7 @@ it('resumes a paused run and shows the open turn once to a client that subscribe
    */
   const freshEngine = second.options.engines?.['cofold'];
   if (freshEngine === undefined) throw new Error('no cofold engine was registered');
-  const after = again.host({
+  const after = again.host({ rootConfigStore: NO_GITHUB_MCP,
     ...second.options,
     agents: [...second.options.agents, freshEngine.open(viewOf('cofold', () => ({}), 'Cofold'))],
   });

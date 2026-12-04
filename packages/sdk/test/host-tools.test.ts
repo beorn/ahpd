@@ -1412,6 +1412,13 @@ describe('the MCP servers a session is offered', () => {
     return { seen, agent };
   };
 
+  /**
+   * GitHub's MCP server turned off, as a start reads it back from root config,
+   * so a case here reads the host's configured servers and the plugins' alone.
+   * `github-mcp-server.test.ts` holds the cases about that server.
+   */
+  const githubOff = { rootConfigStore: { read: () => ({ githubMcpServerEnabled: false }), write: () => {} } };
+
   /** What one session's backend was given, on a host holding these servers. */
   const offered = async (mcpServers: Record<string, McpServer> | undefined) => {
     const { seen, agent } = recording();
@@ -1419,6 +1426,7 @@ describe('the MCP servers a session is offered', () => {
       path: WORK,
       agents: [agent],
       ...machine(),
+      ...githubOff,
       ...(mcpServers === undefined ? {} : { mcpServers }),
     });
     const client = host.accept(peer());
@@ -1458,6 +1466,7 @@ describe('the MCP servers a session is offered', () => {
       path: WORK,
       agents: [agent],
       ...machine(),
+      ...githubOff,
       get mcpServers() { return held; },
     });
     const client = host.accept(peer());
@@ -1577,6 +1586,7 @@ describe('the MCP servers a session is offered', () => {
       path: dir,
       agents: [agent],
       ...machine(),
+      ...githubOff,
       mcpServers: { a: { type: 'stdio', command: 'host-a' }, b: { type: 'stdio', command: 'host-b' } },
       clientPlugins: clientPluginsIn(join(dir, 'copies'), () => host.clients),
     });

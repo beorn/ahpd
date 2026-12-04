@@ -1800,7 +1800,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      */
     rootConfigStore: fileRootConfigStore({
       file: rootConfigPath(),
-      ...(options.clientForwarding ? { held: { clientForwarding: true } } : {}),
+      held: {
+        githubMcpServerEnabled: false,
+        ...(options.clientForwarding ? { clientForwarding: true } : {}),
+      },
       onProblem: (message) => { stamp(message, 'warn'); },
     }),
     // The bindings and runs of artifact integrations, kept between restarts beside the root config.

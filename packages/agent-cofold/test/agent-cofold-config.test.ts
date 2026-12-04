@@ -7,6 +7,9 @@ import { createHost } from '../../sdk/src/host.js';
 import { cofoldAgent, harnessConfig, harnessConfigPath, modelOf, resourceOf } from '../src/index.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * The harness's own configuration, read by the backend.
  *
@@ -211,7 +214,7 @@ it('runs a session in a project on that project\'s .cofold.json', async () => {
     );
   }) as typeof fetch;
   try {
-    const host = createHost({ path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-project-')), agents: [cofoldAgent({ memory: true })] });
+    const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-project-')), agents: [cofoldAgent({ memory: true })] });
     const notes: { method: string; params: unknown }[] = [];
     const client = host.accept({
       send: () => {}, notify: (method, params) => notes.push({ method, params }), request: async () => ({}), answered: () => {}, close: () => {},

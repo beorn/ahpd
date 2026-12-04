@@ -15,6 +15,9 @@ import type { HostTool } from '../../sdk/src/types/host.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * A cofold turn reads its message's attachments.
  *
@@ -143,7 +146,7 @@ const picked = (path: string, label: string, contentType: string): MessageAttach
 async function talking(model: ModelAdapter, tools: HostTool[] = []) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-attach-'));
   made.push(path);
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path,
     // The store answers `attachmentsDir`, which is the one thing that makes a
     // pasted picture a file the message names rather than bytes it carries.

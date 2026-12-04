@@ -158,6 +158,8 @@ Memory is per workspace and shared by the sessions in it, under `<store>/memory/
 
 The named providers are tried in the order the configuration lists them, and a failing one is skipped.
 
+The host's MCP servers join them. Each server in `Start.mcpServers`, `http` or `stdio`, is connected through `@cofold/mcp-client` when the session opens, and its tools are offered to the model as `mcp__<server>__<tool>`, deferred until the model loads them, with effects from each tool's hints so the permission mode decides on them as on cofold's own. A `stdio` server starts from the host's allowlisted environment. A server is a customization with its state: starting, ready, needing a sign-in, failed or stopped. A 401 or 403 draws it `authRequired`, a client's targeted token reaches its next request with no reconnect, and a token that runs out draws it `authRequired` again. A start or a stop acts on these servers from the next turn.
+
 ## Messages sent while a turn runs
 
 A steering message goes into the running turn: cofold appends it to the run's transcript before the model's next step. The session says it back as the chat's steering message as it takes it, and takes it out once cofold has written it. A run that ends before a step reads it leaves it to a turn of its own, which starts once the chat is idle, ahead of any queued message; a stop lets go of it.

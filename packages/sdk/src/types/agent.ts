@@ -549,10 +549,9 @@ export interface Start {
    * backend that is asked for nothing rather than one asked for an empty list.
    *
    * The Claude backend declares them to its CLI, and an agent that speaks ACP
-   * is handed the list on its `session/new`. The pi backend connects each
-   * server itself and offers its tools to pi's model. A backend that cannot take
-   * MCP servers ignores them, as cofold does: it reaches the same servers
-   * through its own configuration.
+   * is handed the list on its `session/new`. The pi and cofold backends connect
+   * each server themselves and offer its tools to their model. A backend that
+   * cannot take MCP servers ignores them.
    */
   mcpServers?: Record<string, McpServer>;
   /**

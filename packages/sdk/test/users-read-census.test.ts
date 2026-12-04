@@ -62,6 +62,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/handshake.ts', 'if (target === undefined && options.users !== undefined && resource === authenticationResource()) {', 'identity', 'sign-in'],
   ['host/handshake.ts', 'const held = await options.users.verify(token);', 'identity', 'sign-in'],
   ['host/handshake.ts', 'resources: [options.users.resource],', 'identity', 'where to sign in', 2],
+  ['host/handshake.ts', 'const lendsTo = (session: string): boolean => options.users === undefined || connection.root === true', 'grant', "who may lend a token to a session's MCP server, an owner rule; with no directory there is no second person"],
   ['host/lifecycle.ts', 'if (!heldToGrants(sender, options.users !== undefined)) return true;', 'grant', 'a transcript excerpt, through heldToGrants'],
   ['host/lifecycle.ts', 'const checked = { hasDirectory: ctx.options.users !== undefined };', 'grant', 'mayUseAgent; with no directory every agent is the host’s'],
   ['host/owners.ts', 'if (options.users === undefined) return undefined;', 'identity', 'a session records no owner with no directory'],

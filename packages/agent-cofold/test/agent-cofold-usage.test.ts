@@ -14,6 +14,9 @@ import { startedNow } from '../../sdk/test/support/started.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * What a cofold turn says it used, as the steps of that turn go by.
  *
@@ -152,7 +155,7 @@ async function watching(host: ReturnType<typeof createHost>) {
 
 /** The same, over an adapter rather than an endpoint. */
 async function talking(model: ModelAdapter, tools: HostTool[] = []) {
-  return watching(createHost({
+  return watching(createHost({ rootConfigStore: NO_GITHUB_MCP,
     path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-usage-')),
     agents: [cofoldAgent({ adapter: model, memory: true })],
     ...(tools.length > 0 ? { tools } : {}),
@@ -169,7 +172,7 @@ async function talking(model: ModelAdapter, tools: HostTool[] = []) {
 async function online() {
   const agent = cofoldAgent({ memory: true });
   await agent.probe?.();
-  return watching(createHost({
+  return watching(createHost({ rootConfigStore: NO_GITHUB_MCP,
     path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-usage-')),
     agents: [agent],
   }));
@@ -367,7 +370,7 @@ it('holds one provider for an endpoint and key, so a later turn keeps its transp
 async function holding(model: ModelAdapter, tools: HostTool[] = []) {
   const agent = cofoldAgent({ adapter: model, memory: true });
   const made: Session[] = [];
-  const watched = await watching(createHost({
+  const watched = await watching(createHost({ rootConfigStore: NO_GITHUB_MCP,
     path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-usage-')),
     agents: [{ ...agent, create: (start) => { const session = startedNow(agent.create(start)); made.push(session); return session; } }],
     ...(tools.length > 0 ? { tools } : {}),

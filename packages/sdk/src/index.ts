@@ -55,6 +55,7 @@ export { clientPluginsIn } from './plugins/clientplugins.js';
 export { partsOf as pluginPartsOf } from './plugins/pluginparts.js';
 export { highteaTools, managedTurnOf, mcpServerCustomization, mcpServerIdOf, offeredServers, protectedResource } from './tools/mcpserver.js';
 export type { ManagedTurn } from './tools/mcpserver.js';
+export { GITHUB_MCP_SERVER_NAME } from './host/githubmcp.js';
 export { MCP_SERVER_LOGS_META_KEY, mcpServerLogsTemplate, parseMcpServerLogsChannel, withMcpServerLogs } from './host/mcplogs.js';
 export type { McpServerLogChannel } from './host/mcplogs.js';
 export { shellTerminals } from './machines/terminals.js';

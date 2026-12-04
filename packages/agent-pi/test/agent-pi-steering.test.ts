@@ -8,6 +8,9 @@ import { piSession } from '../src/session.js';
 import { fakePi, root, streamed } from './fake-pi.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no pi session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * Steering and stops, through the host, in a pi session.
  *
@@ -34,7 +37,7 @@ it('refuses to take back a steering message pi holds, and keeps it in the chat',
   pi.hold();
   const base = piAgent({ sessionDir: join(root, 'pi') }, [root], async () => []);
   const agent: Agent = { ...base, create: (start) => piSession({ sessionDir: join(root, 'pi') }, start, pi.open) };
-  const host = createHost({ path: join(root, 'host'), agents: [agent] });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},
@@ -82,7 +85,7 @@ it('lets go of the steering pi holds when the turn it was sent into is stopped',
   pi.hold();
   const base = piAgent({ sessionDir: join(root, 'pi') }, [root], async () => []);
   const agent: Agent = { ...base, create: (start) => piSession({ sessionDir: join(root, 'pi') }, start, pi.open) };
-  const host = createHost({ path: join(root, 'host'), agents: [agent] });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP });
   const peer: Peer = { send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} };
   const client = host.accept(peer);
   await client.handle({
@@ -124,7 +127,7 @@ async function preparing() {
   const backend = { ...pi.backend, models: async () => { await gate; return pi.backend.models(); } };
   const base = piAgent({ sessionDir: join(root, 'pi') }, [root], async () => []);
   const agent: Agent = { ...base, create: (start) => piSession({ sessionDir: join(root, 'pi') }, start, async () => backend) };
-  const host = createHost({ path: join(root, 'host'), agents: [agent] });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP });
   const peer: Peer = { send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} };
   const client = host.accept(peer);
   await client.handle({

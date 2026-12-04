@@ -21,6 +21,7 @@ import { idOf, uriFor, Status } from '../sessions/catalog.js';
 import { accessLine, actorOfConnection } from './accesslines.js';
 import { meter } from '../usage/meter.js';
 import { rootServersFor } from './rootservers.js';
+import { GITHUB_MCP_SERVER_NAME, githubMcpServerOf, withGitHubMcpServer, withoutSecondGitHubMcpServer } from './githubmcp.js';
 import { linkIn } from '../automations/calllinks.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../tools/clientcalls.js';
 import { asSentAttachment } from './chatattachment.js';
@@ -1468,10 +1469,22 @@ export function createSpawn(ctx: HostContext): Spawn {
      */
     const whose = kept.owner(idOf(uri));
     const team = charged.get(uri)?.scope?.team;
+    /*
+     * GitHub's MCP server, one of the host's own while root config's
+     * `githubMcpServerEnabled` is not `false` and no configured server is
+     * GitHub's (`githubmcp.ts`). It joins before the record narrows the map,
+     * so a record that lists its servers names it to have it; a record that
+     * names it while the host holds none of that name is not refused for it,
+     * because a person who turned the key off has not broken their records.
+     */
+    const github = bare ? undefined : githubMcpServerOf(ctx.rootConfig);
+    const hostServers = withGitHubMcpServer(options.mcpServers, github);
+    const addedGitHub = hostServers === options.mcpServers ? undefined : github;
+    const named = options.agentMcpServers?.(agent.provider);
     const rootServers = bare ? {} : await rootServersFor({
-      servers: options.mcpServers,
+      servers: hostServers,
       agent: agent.provider,
-      named: options.agentMcpServers?.(agent.provider),
+      named: named?.filter((name) => name !== GITHUB_MCP_SERVER_NAME || hostServers?.[GITHUB_MCP_SERVER_NAME] !== undefined),
       vault: options.vault,
       work: {
         ...(whose === undefined ? {} : { owner: whose }),
@@ -1530,7 +1543,7 @@ export function createSpawn(ctx: HostContext): Spawn {
      * reach every backend through here, including the ones that cannot load a
      * plugin at all.
      */
-    const servers = bare ? {} : ctx.mcpFor(uri, rootServers);
+    const servers = bare ? {} : withoutSecondGitHubMcpServer(ctx.mcpFor(uri, rootServers), addedGitHub);
     /*
      * The client plugin copies this chat's agent is handed, and a note of
      * which they were.

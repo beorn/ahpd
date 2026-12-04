@@ -7,6 +7,7 @@ import { REMOTE_SESSIONS_META } from '../sessions/remotesession.js';
 import { sdkVersion } from '../version.js';
 import { accepts } from '../utils/configvalues.js';
 import { clientOwnedApprovalRootConfigKeys, vscodeRootProperties } from '../vscoderootconfig.js';
+import { GITHUB_MCP_SERVER_URL, GITHUB_MCP_SERVER_URL_KEY } from './githubmcp.js';
 import {
   CLIENT_QUEUE_BYTES, MINIMUM_LIMIT_BYTES, REPLAY_BYTES,
   TCP_CONNECTIONS_PER_CLIENT, TCP_CONNECTIONS_PER_HOST, TCP_CONNECTIONS_PER_PERSON,
@@ -415,11 +416,13 @@ export function createRoot(ctx: HostContext): Root {
    * `agentOrchestrationLimits` where the session tools count, `canvasesEnabled`
    * where a canvas opens, `chatMoves.enabled` where a chat moves, the two
    * merged sessions' days in `sessionlifecycle.ts`, and `showExternalSessions`
-   * where the catalogue lists; and this host's own `changeWords`, which says
+   * where the catalogue lists, `githubMcpServerEnabled` where `spawn.ts` hands
+   * a session its servers; and this host's own `changeWords`, which says
    * where a commit message and a pull request's words come from, with
    * `clientQueueBytes` and `replayBytes` beside it, which bound what this host
    * holds for a client that is not reading, and the three `tcpConnectionsPer*`
-   * keys, which bound the sockets it holds (`limits.ts`). The rest are
+   * keys, which bound the sockets it holds (`limits.ts`), and
+   * `githubMcpServerUrl`, where the GitHub MCP server is. The rest are
    * declared, which is what a client draws its controls from.
    */
   const ROOT_CONFIG_SCHEMA = {
@@ -596,6 +599,23 @@ export function createRoot(ctx: HostContext): Root {
         title: 'TCP Connections Per Person',
         description: 'The most TCP connections one person may hold open across their connections. At least 1; 0 sets no limit.',
         default: TCP_CONNECTIONS_PER_PERSON,
+      },
+      /*
+       * Where GitHub's MCP server is, which `githubMcpServerEnabled` offers
+       * every session (`githubmcp.ts`).
+       *
+       * This host's own key and not VS Code's: VS Code asks the Copilot API
+       * for the endpoint with a person's Copilot token, which this host does
+       * not hold, so the address is fixed and this moves it, for GitHub
+       * Enterprise or a data residency host. Read when a session opens. Only
+       * an `https:` URL, or `http:` on this machine's loopback, is used, since
+       * a person's token goes there.
+       */
+      [GITHUB_MCP_SERVER_URL_KEY]: {
+        type: 'string',
+        title: 'GitHub MCP Server URL',
+        description: `Where the GitHub MCP server is, for GitHub Enterprise or a data residency host. An https URL; ${GITHUB_MCP_SERVER_URL} when unset.`,
+        default: GITHUB_MCP_SERVER_URL,
       },
     },
   };
