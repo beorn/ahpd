@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { uriOf } from '../src/resources/fileuri.js';
 import { createHost as openHost } from '../src/host.js';
@@ -57,6 +57,47 @@ afterEach(async () => {
   for (const store of stores) store.close?.();
   stores.clear();
   clearFolder(root);
+});
+
+it('keeps a working directory inside its root relative, so a moved root still finds it (#40732)', async () => {
+  const home = join(root, 'host');
+  const dir = join(home, 'ahpd', 'sessions');
+  const first = fileSessions({ dir, root: home });
+  // A row with only a folder is not remembered, so each has an owner too.
+  for (const id of ['inside', 'outside']) first.setOwner(id, 'user:ana');
+  first.setWorkingDirectory?.('inside', join(home, 'work', 'one'));
+  first.setWorkingDirectory?.('outside', join(root, 'repo'));
+  await first.commit('inside');
+  await first.commit('outside');
+  first.close?.();
+  stores.delete(first);
+  const row = (folder: string, id: string) => JSON.parse(readFileSync(join(folder, `${id}.json`), 'utf8')) as { workingDirectory?: string };
+  expect(row(dir, 'inside').workingDirectory).toBe(`.${sep}${join('work', 'one')}`);
+  expect(row(dir, 'outside').workingDirectory).toBe(join(root, 'repo'));
+
+  const moved = join(root, 'moved');
+  renameSync(home, moved);
+  const second = fileSessions({ dir: join(moved, 'ahpd', 'sessions'), root: moved });
+  expect(second.workingDirectory?.('inside')).toBe(join(moved, 'work', 'one'));
+  expect(second.workingDirectory?.('outside')).toBe(join(root, 'repo'));
+});
+
+it('writes a row that kept its root\'s absolute path again relative (#40732)', async () => {
+  const home = join(root, 'host');
+  const dir = join(home, 'ahpd', 'sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'old.json'), JSON.stringify({ version: 1, id: 'old', owner: 'user:ana', workingDirectory: join(home, 'work', 'old') }));
+  writeFileSync(join(dir, 'dots.json'), JSON.stringify({ version: 1, id: 'dots', owner: 'user:ana', workingDirectory: join(home, '..x') }));
+  writeFileSync(join(dir, 'above.json'), JSON.stringify({ version: 1, id: 'above', owner: 'user:ana', workingDirectory: join(root, 'repo') }));
+  const said: string[] = [];
+  const store = fileSessions({ dir, root: home, onProblem: (line) => said.push(line) });
+  expect(store.workingDirectory?.('old')).toBe(join(home, 'work', 'old'));
+  expect(said).toEqual([`sessions: 2 working directories rewritten relative to ${home}`]);
+  await new Promise((done) => { setTimeout(done, 20); });
+  expect(JSON.parse(readFileSync(join(dir, 'old.json'), 'utf8')).workingDirectory).toBe(`.${sep}${join('work', 'old')}`);
+  // A folder inside the root whose name starts with two dots is inside it.
+  expect(JSON.parse(readFileSync(join(dir, 'dots.json'), 'utf8')).workingDirectory).toBe(`.${sep}..x`);
+  expect(JSON.parse(readFileSync(join(dir, 'above.json'), 'utf8')).workingDirectory).toBe(join(root, 'repo'));
 });
 
 it('holds the file-store writer across OS processes until close', async () => {

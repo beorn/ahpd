@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, fstatSync, lstatSync, mkdirSync, realpathSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tryAcquireFlock } from '@bearly/flock';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { asCreatedBy, asMultiRoot, asOrigin } from './remotesession.js';
 import type { Scope } from '../usage/scopes.js';
@@ -405,7 +405,32 @@ export interface FileSessionOptions {
   legacyFile?: string;
   /** Somewhere to say that it could not be read or written. */
   onProblem?(message: string): void;
+  /**
+   * The folder this store moves with, where it has one.
+   *
+   * A session's working directory inside it is written relative to it, as
+   * `./work/one`, and read back against wherever the folder is now, so the
+   * folder can be moved or copied and its sessions still find their work. A
+   * row written before this one, with the folder's absolute path, is read as
+   * it is and written again relative. A working directory outside it is kept
+   * absolute: that is the session's own setting, not this folder's.
+   */
+  root?: string;
 }
+
+/** A working directory as a row keeps it: relative to the root when it is inside it. */
+const storedDirectory = (root: string | undefined, path: string): string => {
+  if (root === undefined || !isAbsolute(path)) return path;
+  const inside = relative(root, path);
+  if (inside === '') return '.';
+  // Above the root is `..` itself or `..` and a separator; a folder inside it may be called `..x`.
+  if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return path;
+  return `.${sep}${inside}`;
+};
+
+/** A working directory as a row keeps it, back to a path: a relative one is read against the root. */
+const liveDirectory = (root: string | undefined, stored: string): string =>
+  root === undefined || isAbsolute(stored) ? stored : resolve(root, stored);
 
 /**
  * A nested session's record as the file wrote it, or nothing when it is not
@@ -882,6 +907,9 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
   if (writer === null) throw new Error(`Session store ${dir} already has a writer; close or stop that host before opening another`);
   const inner = memorySessions();
   const told = (message: string): void => { options.onProblem?.(message); };
+  const root = options.root === undefined ? undefined : resolve(options.root);
+  /** The rows load found with the root's absolute path, which the next save writes relative. */
+  let rewritten = 0;
   /**
    * The ids whose file is there and cannot be read, with the reason.
    *
@@ -1005,7 +1033,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.createdBy === undefined ? {} : { createdBy: held.createdBy }),
       ...(held.automationOrigin === undefined ? {} : { automationOrigin: held.automationOrigin }),
       ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
-      ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
+      ...(held.workingDirectory === undefined ? {} : { workingDirectory: storedDirectory(root, held.workingDirectory) }),
       ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
       ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
       ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: Object.fromEntries(held.chatBaseRefs) }),
@@ -1272,7 +1300,15 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       if (multiRoot !== undefined) inner.setMultiRoot?.(row.id, multiRoot);
       // A path, and anything that is not a non-empty string is ignored rather
       // than guessed at, as every other field here is.
-      if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') inner.setWorkingDirectory(row.id, row.workingDirectory);
+      // Relative to the root where the row was written with one, and an
+      // absolute path inside it is a row from before: written again relative.
+      if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') {
+        inner.setWorkingDirectory(row.id, liveDirectory(root, row.workingDirectory));
+        if (storedDirectory(root, row.workingDirectory) !== row.workingDirectory) {
+          dirty.add(row.id);
+          rewritten += 1;
+        }
+      }
       const worktree = worktreeOf(row.worktree);
       if (worktree !== undefined) inner.setWorktree(row.id, worktree);
       // A base ref is a full ref string, and anything that is not one is
@@ -1357,6 +1393,13 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     }
     owned();
     load();
+    // The rows load found written the old way, written again relative. An
+    // ahpd older than this one reads `./work/one` against its own working
+    // directory, so the line names what changed for whoever rolls one back.
+    if (rewritten > 0) {
+      told(`sessions: ${String(rewritten)} working directories rewritten relative to ${root ?? ''}`);
+      later();
+    }
     /*
      * Read once, with the rows. A file that cannot be read is a line and no
      * marks: a store that forgot its unlists lists the sessions again, which

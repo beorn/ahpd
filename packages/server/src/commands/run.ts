@@ -86,7 +86,7 @@ import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configHome, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
@@ -229,7 +229,7 @@ const oneLine = (problem: string): string => problem.replace(/\s*[\r\n]+\s*/gu, 
  */
 export function daemonSessions(told: (message: string) => void): SessionStore {
   migrateSessions({ dir: sessionsDir(), file: sessionsPath(), onProblem: told });
-  return fileSessions({ dir: sessionsDir(), onProblem: told });
+  return fileSessions({ dir: sessionsDir(), root: configHome(), onProblem: told });
 }
 
 /**
