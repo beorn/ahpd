@@ -791,6 +791,10 @@ it to the backend, so the backend writes its transcript under that id and the
 session's URI opens it after a restart. Only where the client named a UUID,
 which is what the backend will take.
 
+### A reserved session
+
+A session a plugin starts is written to the host's store as `reserved` before the plugin is told its URI, and moves to `admitted` and then `complete` as the host makes it. Until it is complete no backend knows the URI, so a client that subscribes to it gets `No agent for session`, and the catalogue does not drop it as gone. It is the plugin's to finish with `startSession({ owner, resume })`, and no client sees it before then.
+
 ### An older VS Code window
 
 A VS Code window names itself `vscode-editor-window` or `vscode-agents-window`
@@ -1244,6 +1248,9 @@ is described. A request in neither the package nor this table is refused
 | `vscode/deleteAgentHostDetachedWorktree` | The same flow, which takes a tree away once nothing uses it, its branch kept. [Worktrees the window manages](#worktrees-the-window-manages) |
 | `vscode/reconcileAgentHostDetachedWorktrees` | The same flow, which lets go of the trees the window has forgotten. [Worktrees the window manages](#worktrees-the-window-manages) |
 | `vscode/removeSessionArtifact` | The window takes an artifact pill off with its own request. [Sessions and the catalogue](#sessions-and-the-catalogue) |
+| `vscode/artifactIntegrations` | The window reads the status of a recorded artifact, by subscription: `acquire`, `details`, `release`, `history`, with the update the host notifies on `vscode/artifactIntegrations/update`. No integration is registered yet, so a snapshot carries none. [Sessions and the catalogue](#sessions-and-the-catalogue) |
+| `vscode/clientArtifactIntegrations/register` | The window offers the integrations it coordinates itself, as descriptors: the first 100 valid ones are kept under its client ID, an invalid one is dropped alone, and an empty list withdraws the offer. [Sessions and the catalogue](#sessions-and-the-catalogue) |
+| `vscode/clientArtifactIntegrations/update` | The window feeds the update of a subscription it serves. [Sessions and the catalogue](#sessions-and-the-catalogue) |
 | `vscode/detachSessionsFromWorkspace` | The window removes a multi-root workspace, and the sessions that named it stop naming it. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |
 | `vscode/stopBackgroundWork` | The Stop button on a background task's row, which the host answers by calling the backend that reported it. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |
 | `x-ahpd/backgroundToolCall` | This host's own "Run in background" on a running call that carries `_meta['ahpd.backgroundToolCall']`. [What the window asks a host about itself](#what-the-window-asks-a-host-about-itself) |

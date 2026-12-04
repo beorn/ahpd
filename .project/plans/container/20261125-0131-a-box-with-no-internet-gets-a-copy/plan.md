@@ -1,7 +1,7 @@
 ---
 title: A box with no internet gets a copy
 domain: container
-status: active
+status: built
 priority: medium
 created: 2026-11-25
 revalidated: 2026-11-25

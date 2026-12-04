@@ -459,6 +459,7 @@ const load = async (more: Record<string, unknown>, given: Given = {}) => {
     [{
       name: SOURCE,
       options: {
+        tools: true,
         command: process.execPath,
         args: [DOCKER_FIXTURE],
         env: { DOCKER_FAKE_STATE: join(dir, 'docker.json'), SSH_FAKE_LOG: log(), ...(given.env ?? {}) },
@@ -558,6 +559,7 @@ it('logs what takes the place of each box a configuration still names in ssh.mac
     [{
       name: SOURCE,
       options: {
+        tools: true,
         command: process.execPath,
         args: [DOCKER_FIXTURE],
         env: { DOCKER_FAKE_STATE: join(temp(), 'docker.json'), SSH_FAKE_LOG: log() },

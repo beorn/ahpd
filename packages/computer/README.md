@@ -74,6 +74,7 @@ Every option below is a key under `options` in the plugin's entry, and the daemo
 | `needs` | none | Values for any agent's machine needs, by need name. A value may be `{ "$secret": "<scope>:<name>" }`, read when the machine is made. See [Profiles](https://github.com/ahpio/ahpd/blob/main/docs/plugins/COMPUTERS.md#profiles) |
 | `mounts` | none | What every machine this plugin makes can see, each `<host path>:<machine path>` |
 | `profiles` | none | The named sets a person picks from when making a machine. See `profiles.<name>` below |
+| `tools` | `false` | Whether the computer tools are offered to every session and to a caller with no session, such as an MCP client. See [The computer tools](https://github.com/ahpio/ahpd/blob/main/docs/plugins/COMPUTERS.md#the-computer-tools) |
 | `bodyMounts` | `false` | Whether a person making a machine may name `mounts` or a `folder` of their own. With it on, `computer:write` is root on the host. See [Security](https://github.com/ahpio/ahpd/blob/main/docs/plugins/COMPUTERS.md#security) |
 | `imageMounts` | `true` | Whether a part may be mounted from its own image. `false` mounts every part from a volume filled once from it |
 | `images` | any image | The images a machine may be made from, as containers-policy.json image scopes, such as `docker.io/library/node` or `ghcr.io/acme` |

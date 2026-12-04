@@ -18,12 +18,14 @@
 import { spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
-import type { Owner, Spawn, SpawnOptions } from '@ahpd/sdk';
+import type { Owner, Spawn } from '@ahpd/sdk';
+import { forwardArgs } from './gateway.js';
+import type { GatewayForward } from './gateway.js';
 import { copyFolder, tarOf } from './hostcopy.js';
 import type { CopyOptions } from './hostcopy.js';
 import { copyCommand, HOST_INSTALL_COMMAND, hostInstallOf, isHostInstall } from './hostinstall.js';
 import type { Part, Tarball } from './parts.js';
-import type { ComputerRuntime, ExecResult, Machine, MachineStats, RuntimeCapabilities } from './runtime.js';
+import type { ComputerRuntime, ExecResult, Machine, MachineStats, RuntimeCapabilities, RuntimeSpawnOptions } from './runtime.js';
 import { checkServer, SERVER_CHECK } from './servercheck.js';
 import type { ServerReport } from './servercheck.js';
 import type { SshBoxRecord } from './owners.js';
@@ -317,7 +319,7 @@ export interface SshReach {
   /** Whether the destination answers `true`, and `ssh`'s last line when it does not. */
   reached(): Promise<Reached>;
   /** The program and arguments that run one command there. */
-  how(asked: SpawnOptions): Spawn;
+  how(asked: RuntimeSpawnOptions): Spawn;
   exec(command: string[], env?: Record<string, string>): Promise<ExecResult>;
   /**
    * One command, with its stdout and stderr apart and `input` on its stdin.
@@ -355,7 +357,7 @@ export const sshReach = (given: SshProgram, target: SshTarget): SshReach => {
   // that ends a command the box accepted and never finished.
   const bound = connect * 1000 + MARGIN_MS;
 
-  const argv = (remote: string): string[] => [
+  const argv = (remote: string, forward?: GatewayForward): string[] => [
     '-T',
     '-o', 'BatchMode=yes',
     '-o', `ConnectTimeout=${connect}`,
@@ -369,6 +371,9 @@ export const sshReach = (given: SshProgram, target: SshTarget): SshReach => {
     // A key named for this box is the only one offered to it, so a login's
     // key is never tried against another login's box.
     ...(target.identity === undefined ? [] : ['-i', target.identity, '-o', 'IdentitiesOnly=yes']),
+    // A forward to this host's model gateway, on this connection alone, and
+    // the end of it when the forward cannot be made.
+    ...(forward === undefined ? [] : forwardArgs(forward)),
     target.destination,
     '--',
     remote,
@@ -405,7 +410,7 @@ export const sshReach = (given: SshProgram, target: SshTarget): SshReach => {
       command: program.command ?? 'ssh',
       // A caller's `cwd` is a path on this host and is left out: the box's
       // own `workdir` is what a command starts in.
-      args: [...(program.args ?? []), ...argv(remote([asked.command, ...(asked.args ?? [])], asked.env))],
+      args: [...(program.args ?? []), ...argv(remote([asked.command, ...(asked.args ?? [])], asked.env), asked.forward)],
       // The box's own variables, its agent's socket among them, for the
       // `ssh` this host spawns.
       ...(target.env === undefined ? {} : { env: target.env }),

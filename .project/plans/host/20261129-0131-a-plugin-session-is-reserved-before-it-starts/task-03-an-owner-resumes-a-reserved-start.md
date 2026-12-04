@@ -1,6 +1,6 @@
 ---
 title: An owner resumes a reserved start
-status: todo
+status: done
 depends: [task-02-a-plugin-start-is-reserved-first.md]
 layer: "sdk"
 refs:
@@ -41,3 +41,5 @@ refs:
 - The sdk suite passes through the test queue.
 
 ## Resume
+
+`startSession({ owner, resume })` runs `resumeReserved`, which serializes behind the original start, refuses a stranger and an unknown URI alike, never mints a URI, and sends the first prompt only when it is `pending`. Tests in `plugin-start-session.test.ts` pass.

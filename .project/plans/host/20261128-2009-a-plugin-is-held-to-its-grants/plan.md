@@ -1,7 +1,7 @@
 ---
 title: A plugin is held to its grants
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-28
 revalidated: 2026-11-29

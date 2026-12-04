@@ -27,6 +27,7 @@ import type { AgentOwner, ServedEngine } from './agents.js';
 import type { ServedTunnelKind } from './tunnels.js';
 import type { ConnectorsChannel } from '../connectors/channel.js';
 import type { SessionStore } from './sessions.js';
+import type { SessionTokenHolder } from '../session-tokens.js';
 import type { ComputerPort, HandedAgent, NestedStart, NestedStarted } from './computers.js';
 import type { ContainerPort } from './containers.js';
 import type { ClientPlugins } from './clientplugins.js';
@@ -45,6 +46,8 @@ import type { Summary } from './catalog.js';
 import type { Bag } from './common.js';
 import type { SessionConfigAnswerer } from './completions.js';
 import type { ShellEnv } from '../machines/shellenv.js';
+import type { ArtifactIntegrationStorage } from './artifactintegrations.js';
+import type { ArtifactModel } from '../host/artifactintegrations.js';
 import type { CommandSplitter } from '../access/commandautoapprover.js';
 import type { Catalogs } from '../i18n.js';
 
@@ -674,6 +677,16 @@ export interface HostOptions {
    */
   computers?: ComputerPort;
   /**
+   * Where this host's model gateway answers on this host, as
+   * `http://127.0.0.1:<port>`, or nothing while it serves no model API.
+   *
+   * Read at each nested start on a machine whose port says `modelGateway`: a
+   * forward to such a machine reaches this address, and a start with nothing
+   * here is refused in a sentence. Read per start because the address is known
+   * once the listener is bound.
+   */
+  modelGatewayAt?(): string | undefined;
+  /**
    * The hosts that joined this one, and the socket a session in one runs on.
    *
    * Taken from the registry the daemon keeps, so a plugin lists the nodes as
@@ -815,7 +828,7 @@ export interface HostOptions {
    *
    * A tool left out is absent from `SessionState.serverTools` and is not bound
    * for a call, so a model is never offered it rather than being refused at
-   * call time - the same shape as `advancedTools`. A daemon's `sessionTools`
+   * call time. A daemon's `sessionTools`
    * key is this option, and it takes hold while the daemon runs.
    */
   sessionTools?: boolean;
@@ -932,15 +945,6 @@ export interface HostOptions {
     /** By provider, the catalogs of the plugin that registered the agent. */
     agents?: Record<string, Catalogs>;
   };
-  /**
-   * Whether the tools that declare they need advanced permission are offered.
-   *
-   * False, so a tool that marks itself `advancedPermission` is absent from
-   * every session until the host says otherwise: it is not reported in
-   * `serverTools` and it is not bound, so a model is never offered it. A tool
-   * that declares nothing is unaffected by this and by the flag.
-   */
-  advancedTools?: boolean;
   /**
    * What closing one chat of a session does to that chat's conversation.
    *
@@ -1383,6 +1387,19 @@ export interface HostOptions {
    */
   rootConfigStore?: RootConfigStore;
   /**
+   * Where the artifact integration ledger is kept between starts: every
+   * binding and run, as one text written whole, read when the first change
+   * or request needs it.
+   *
+   * VS Code's host keeps it in `artifact-integrations.json` beside its root
+   * config file, and in memory without one. The daemon does the same.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentServiceComposition.ts#L353-L354
+   *
+   * A text this host cannot read is never written over, and changes are
+   * refused until the host restarts.
+   */
+  artifactIntegrationStorage?: ArtifactIntegrationStorage;
+  /**
    * Where the comments on a resource outside any session are kept, one state
    * per resource URI. With none, they live in memory.
    */
@@ -1659,21 +1676,9 @@ interface HostToolCommon {
    */
   display?(input: Record<string, unknown>): ToolDisplay | undefined;
   /**
-   * Whether this tool does more than a session's ordinary work.
-   *
-   * The tool's own claim, and the host's permission decides: a tool that sets
-   * this is absent from every session unless `HostOptions.advancedTools` is
-   * true, so it is never reported and never bound. A tool that says nothing is
-   * unaffected, whoever contributed it. This is a different
-   * question from `effects`: one says what running the tool does, which a
-   * backend's policy reads, and this says whether the host offers it at all.
-   */
-  advancedPermission?: boolean;
-  /**
    * Whether the tool is offered only to a session that asks for it by name.
    *
-   * Where `advancedPermission` is one switch over every session, this is a
-   * question about one session: a tool that sets it is absent from every
+   * A question about one session: a tool that sets it is absent from every
    * session whose request does not name it in `tools`, and offered to the ones
    * that do. The names are kept with the session, so a restart offers the same
    * tools without the request being repeated. It is what a tool whose answer
@@ -1694,8 +1699,7 @@ interface HostToolCommon {
    * Whether one session supports this tool, as VS Code's
    * `isEnabledForSession`: a tool that answers false is neither offered to
    * that session nor bound for it, and one that says nothing is offered to
-   * every session. Asked beside the host's own switches - `advancedPermission`,
-   * `optIn` and the session tools' keys - each time a session's list is built,
+   * every session. Asked beside the host's own switches - `optIn` and the session tools' keys - each time a session's list is built,
    * so a session that came to support the tool is offered it at its next one.
    * It is how a strategy that does not rename chats withholds the tool rather
    * than offering one it would refuse, and how a tool offered only to a
@@ -1947,6 +1951,19 @@ export type SendMessageAnswer =
  * from here, a title, a deletion, a move. Each is the same operation a
  * client's command or dispatch performs, reached from inside a turn.
  */
+/**
+ * What `get_artifact_status` asks of the host, for one session.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/artifactIntegrationServerTools.ts#L44-L51
+ */
+export interface ArtifactStatusAccessor {
+  /** One recorded entry, held open until its model is disposed. */
+  acquire(artifactId: string): Promise<ArtifactModel>;
+  /** The kinds of resource this host reads, for the answer when no entry has one. */
+  integrations(): readonly { label: string; description?: string }[];
+  /** How a wait is armed: the host's own timer, so a clock that is handed in moves it. */
+  timer(fire: () => void, ms: number): { cancel(): void };
+}
+
 export interface ToolCall {
   /** The session channel URI the call was made in. */
   session: string;
@@ -2317,6 +2334,12 @@ export interface ToolCall {
    * whatever the model asks. Absent on a host with no Agent Merge.
    */
   agentMerge?(): AgentMergeToolAccessor | undefined;
+  /**
+   * The calling session's recorded artifacts, held open for a read of their status.
+   *
+   * Absent on a host that serves no artifact integrations; the tool that reads it refuses then.
+   */
+  artifactStatus?(): ArtifactStatusAccessor | undefined;
   /**
    * The calling chat's background rows, to set one and take it back.
    *
@@ -2710,11 +2733,22 @@ export interface Host {
    *
    * The other list, for the other place tools run: the tools that say
    * `sessionless: true`, less those the caller may not do by their `grant`,
-   * less the host's advanced ones unless `advancedTools` is on. Built for one
+   * Built for one
    * caller and meant for one request - the principal decides both what is
    * offered and who a tool answers to - so nothing here is kept between calls.
    */
   sessionlessTools(caller: ToolCaller): BoundTool[];
+  /**
+   * Who a token this host minted for a session off itself belongs to, or
+   * nothing for a token it does not hold.
+   *
+   * The model gateway's `whose`: a session in a machine whose profile sets
+   * `modelGateway` calls with its chat's own token, and the answer is the
+   * session, the chat, its owner, the owner's principal and the scope it is
+   * charged to. A token is held while the host inside that chat runs, and
+   * nothing answers it once the chat closes or the session is removed.
+   */
+  whose(token: string): SessionTokenHolder | undefined;
   /**
    * Take a new fold of the options, keeping every open session.
    *

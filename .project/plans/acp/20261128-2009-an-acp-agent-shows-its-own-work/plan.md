@@ -1,7 +1,7 @@
 ---
 title: An ACP agent shows its own work
 domain: acp
-status: active
+status: built
 priority: medium
 created: 2026-11-28
 revalidated: 2026-11-28

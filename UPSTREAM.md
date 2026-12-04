@@ -59,8 +59,8 @@ Each item waits for a published 1.1.0 package or for local types, as per-chat co
 
 New, behind root key `artifactIntegrations` (`aede08ac8b1b`). A recorded pull request artifact gets status, actions and an automation: the GitHub integration reads checks and mergeability, and can mark ready or repair (`1147fc07f4ba`, `558dec624d07`, `d844c7f5589c`). The window draws pills and a details view from it.
 
-- [ ] **The four tools** `get_artifact_status`, `run_artifact_action`, `set_artifact_automation`, `disable_artifact_automation` (`9b84104e1a56` gives the last two normal tool approval).
-- [ ] **The methods** `vscode/artifactIntegrations` with its `vscode/artifactIntegrations/update` notification, and `vscode/clientArtifactIntegrations`, `.../register`, `.../update`, by which a client contributes its own.
+- [ ] **The four tools** `get_artifact_status`, `run_artifact_action`, `set_artifact_automation`, `disable_artifact_automation` (`9b84104e1a56` gives the last two normal tool approval). `get_artifact_status` is served, offered while the root key is on; the other three wait for the actions and the automation.
+- [x] **The methods** `vscode/artifactIntegrations` with its `vscode/artifactIntegrations/update` notification, and `vscode/clientArtifactIntegrations`, `.../register`, `.../update`, by which a client contributes its own.
 - [ ] **Root keys `artifactIntegrations` and `githubArtifactMarkReadyIgnoredChecks`.** `packages/sdk/src/vscoderootconfig.ts`.
 
 These overlap the Agent Merge watch built today (`packages/sdk/src/host/agentmerge.ts`): both read checks and threads of one pull request. Decide which carries the other before planning.

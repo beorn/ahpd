@@ -1,7 +1,7 @@
 ---
 title: The host serves TCP channels
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

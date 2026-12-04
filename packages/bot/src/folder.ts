@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { readAgents, writeAgents } from './agents.js';
 import { AGENTS_TEMPLATE_FOLDER, agentsTemplatePath, DEFAULT_AGENTS_TEMPLATE } from './template.js';
 import type { AgentsParts, InstructionsIn, Yaml } from './agents.js';
+import { folderHere } from './record.js';
 import type { BotRecord, KeptBot } from './record.js';
 
 /**
@@ -204,11 +205,12 @@ const joined = (bot: KeptBot, first: Words, second: Words): BotRecord => {
  * The record's parts are the older copy - what a bot made before the file was
  * the one copy has - so they win where they are there, except for the
  * Instructions section: a file that has one is the bot's own writing, and the
- * copy in the record is dropped rather than written over it. A bot on a
- * computer has no folder here, and its record is all this host knows of it.
+ * copy in the record is dropped rather than written over it. A bot whose folder
+ * is inside its machine has no folder here, and its record is all this host
+ * knows of it.
  */
 export function withAgents(yaml: Yaml | undefined, bot: KeptBot, at: InstructionsIn = 'section'): BotRecord {
-  if (yaml === undefined || bot.computer !== undefined) return joined(bot, saidOf(bot), {});
+  if (yaml === undefined || !folderHere(bot)) return joined(bot, saidOf(bot), {});
   const file = partsIn(readAgentsFile(bot.workspace, yaml, at));
   const record = file !== undefined && nonEmpty(file.instructions) !== undefined
     ? { ...saidOf(bot), instructions: undefined }
@@ -224,7 +226,7 @@ export function withAgents(yaml: Yaml | undefined, bot: KeptBot, at: Instruction
  * to notice the write. A folder with no file answers the parts the record had.
  */
 export function fromAgents(yaml: Yaml, bot: BotRecord, at: InstructionsIn = 'section'): BotRecord {
-  if (bot.computer !== undefined) return bot;
+  if (!folderHere(bot)) return bot;
   const file = partsIn(readAgentsFile(bot.workspace, yaml, at));
   return file === undefined ? bot : joined(bot, file, saidOf(bot));
 }

@@ -1,7 +1,7 @@
 ---
 title: An undo keeps the person's own edits
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

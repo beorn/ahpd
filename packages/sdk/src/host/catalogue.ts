@@ -1676,6 +1676,9 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     // recorded after `claimed` was read, and is running.
     const servedNow = registeredAndBackingIds();
     const gone = (id: string): boolean => {
+      // A creation a crash cut is what a plugin finishes, and no backend lists it yet.
+      const made = kept.creation(id);
+      if (made !== undefined && made.phase !== 'complete') return false;
       if (claimed.has(id) || servedNow.has(id) || offered.has(id) || kept.nested?.(id) !== undefined)
         return false;
       const provider = kept.provider(id);

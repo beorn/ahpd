@@ -1,7 +1,7 @@
 ---
 title: The small VS Code fixes after 0.16
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

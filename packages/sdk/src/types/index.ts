@@ -17,7 +17,7 @@ export type { OnWire, WireTurn } from './wire.js';
 export type { Request, Wire, Peer, Handler } from './rpc.js';
 export type { Summary } from './catalog.js';
 export type { Emit, SessionOptions, Session, Chosen, ConfigTaken, MessageFrom, MessageAttachment, SteeringMessage, SubagentChat, SubagentRequest, HarnessPlanEntry, HarnessPlanChange, PlanUpdate, TurnOptions } from './session.js';
-export type { HostOptions, StandingCheck, Connection, ConnectedClient, ClientChange, ClientRegistry, Credential, Host, Diagnostics, HostTool, ToolSession, SessionlessToolCall, ToolCall, ToolCaller, AskedQuestion, AskedOption, AskedAnswers, RootConfigPort, RootConfigAnswer, RootConfigStore, ResourceAnnotationsStore, JoinedNode, NodeChange, NodeRegistry, WorkspaceFiles, WorkspaceFilesResult } from './host.js';
+export type { HostOptions, StandingCheck, Connection, ConnectedClient, ClientChange, ClientRegistry, Credential, Host, Diagnostics, HostTool, ToolSession, SessionlessToolCall, ToolCall, ArtifactStatusAccessor, ToolCaller, AskedQuestion, AskedOption, AskedAnswers, RootConfigPort, RootConfigAnswer, RootConfigStore, ResourceAnnotationsStore, JoinedNode, NodeChange, NodeRegistry, WorkspaceFiles, WorkspaceFilesResult } from './host.js';
 export type { AnnouncedPlugin, CapturedPlugin, ClientPlugins, HeldCopies, SyncedPlugin, TemplatePlugin } from './clientplugins.js';
 export type { Alert, GrantEntry, InstallAnswer, ChannelHandle, ChatRequest, ChannelSubscriber, ChatPreamble, OpenedChat, Loaded, LoaderContext, Plugin, PluginChannel, PluginConnects, PluginContext, PluginContracts, PluginHost, PluginLink, PluginManifest, PluginMethod, PluginPeer, PluginSpec, PluginStarts, ProviderConfiguration, Contribution, PortContribution, PortKey, PortOf, PublishOptions, Route, ServedChannel, ServedMethod, SessionRequest, TriggerTypeDefinition } from './plugin.js';
 export type {
@@ -40,7 +40,7 @@ export type {
 } from './sandbox.js';
 export type { DirectoryNeed, FileNeed, EnvNeed, CopyNeed, PartNeed, StateNeed, Seed, ResolvedSeed, StateMode, MachineNeed, NeedKind, ResolvedNeed } from './machine.js';
 export type { Entry, Metadata, Read, ResourceChange, ResourceProvider, ResourceStore, SchemeDescription, Watcher, WatchOptions, Write } from './resources.js';
-export type { BroughtBack, ComputerPort, HandedAgent, HandedRecord, MachineSource, NestedSpawn, SandboxedSpawn, Spawn, SpawnOptions } from './computers.js';
+export type { BroughtBack, ComputerPort, HandedAgent, HandedRecord, MachineFileRead, MachineKeeper, MachinePlace, MachinePlaceAsked, MachineSource, NestedEnded, NestedGateway, NestedSpawn, NestedStart, SandboxedSpawn, Spawn, SpawnOptions } from './computers.js';
 export type { ContainerConnect, ContainerConnectResult, ContainerConnectStage, ContainerEngineAsk, ContainerEngines, ContainerEnvironmentConnect, ContainerFolderContainer, ContainerPort, ContainerSink, ContainerUserState, ContainerUserStateStage } from './containers.js';
 export type { SessionConfigAnswerer, SessionConfigAsk } from './completions.js';
 export type { Claim, CommandTerminal, Terminal, TerminalOptions, SpawnPty, TerminalStore, OpenTerminal, OpenedTerminal, StartTerminals, OutputTerminal, OutputTerminals, TerminalOutputs, ShellIntegration, ShellIntegrationAnswer, Screen, ScreenOptions, SpawnScreen } from './terminals.js';
@@ -49,7 +49,8 @@ export type { BackgroundTask, BackgroundTaskKind, BackgroundTasks, CallMovable, 
 export type { GitDir, Worktree, Worktrees } from './worktrees.js';
 export type {
   NewPullRequest, PullRequest, PullRequestAuthor, PullRequestCheck, PullRequestChecks, PullRequestComment, PullRequestCore, PullRequestDetail,
-  PullRequestFeedbackComment, PullRequestJob, PullRequestJobLog, PullRequestJobStep, PullRequestMergeability, PullRequestReview,
+  PullRequestFeedbackComment, PullRequestJob, PullRequestJobLog, PullRequestJobStep, PullRequestMergeability, PullRequestMergeQueueEntry,
+  PullRequestMergeQueueRemoval, PullRequestReview,
   PullRequestReviewThread, PullRequests,
 } from './github.js';
 export type {
@@ -77,3 +78,12 @@ export type {
 export type {
   ReportTunnel, ServedTunnelKind, Tunnel, TunnelKind, TunnelPurpose, TunnelReport, TunnelStatus, TunnelSystemContext,
 } from './tunnels.js';
+export type {
+  ArtifactActor, ArtifactAuthority, ArtifactAutomationConfiguration, ArtifactAutomationDisablement, ArtifactAutomationOption, ArtifactAvailability,
+  ArtifactIntegrationState, ArtifactIntegrationStorage, ArtifactJsonValue, ArtifactOrigin, ArtifactPromptReceipt, ArtifactRecord, ArtifactRun,
+  ArtifactRunState, ArtifactStoredBinding,
+  ArtifactActionAvailability, ArtifactActionDescriptor, ArtifactActionView, ArtifactAuthenticationRequest, ArtifactContributionSnapshot,
+  ArtifactContributionView, ArtifactDetails, ArtifactDetailsItem, ArtifactDetailsLink, ArtifactDetailsList, ArtifactGroupPresentation,
+  ArtifactIcon, ArtifactIntegrationDescriptor, ArtifactIntegrationRequest, ArtifactIntegrationResponse, ArtifactIntegrationUpdate, ArtifactItemActionDescriptor,
+  ArtifactMainPresentation, ArtifactPartPresentation, ArtifactSectionPresentation, ArtifactSnapshot,
+} from './artifactintegrations.js';

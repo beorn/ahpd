@@ -89,7 +89,8 @@ Softov wants VS Code's artifact integrations researched, then planned, so ahpd s
 
 ## Questions for the plan
 
-- The plan must ask Softov which integration parts come first after the Agent Merge check fix.
+- Answered by Softov on 2026-12-03: a research note on the proposal's contracts comes first, and it also answers both items of *Open points*. "Yes, in the note".
+- Answered by Softov on 2026-12-03: the first plan is the framework and the pull request's status. That is the host side of the five methods, the binding ledger, and the read side of `github.pullRequest` (checks, review threads, merge state), with the tool `get_artifact_status`. Actions and automation come next. "Framework + PR status".
 
 ## Open points
 

@@ -1,7 +1,7 @@
 ---
 title: A new bot never takes a used folder
 domain: bots
-status: active
+status: built
 priority: high
 created: 2026-11-26
 revalidated: 2026-11-26

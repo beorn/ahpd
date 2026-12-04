@@ -1,7 +1,7 @@
 ---
 title: A grant follows the answer
 domain: plugin
-status: active
+status: built
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30

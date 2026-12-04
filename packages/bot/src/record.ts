@@ -86,6 +86,20 @@ export interface BotKept {
   /** The machine it runs in, where it names one. */
   computer?: string;
   /**
+   * Where its folder is in that machine, as the host answered when the bot
+   * named it: `mounted` is the folder on this host, mounted at the same path,
+   * and `inside` is a folder only the machine holds. Absent for a bot that
+   * names no machine, and for one named before the host was asked, which is a
+   * folder inside the machine.
+   */
+  machineFolder?: 'mounted' | 'inside';
+  /**
+   * Whether the parts this record keeps wait to be written into the bot's
+   * `AGENTS.md` in its machine: an edit made while the machine was offline,
+   * which the next start of a Back writes. Absent once nothing waits.
+   */
+  agentsWaiting?: true;
+  /**
    * The connectors its sessions may use, by alias.
    *
    * The same map a session's `connectors` config key holds: an alias a model
@@ -130,6 +144,15 @@ export interface BotRecord extends BotKept {
    */
   state?: 'unavailable';
 }
+
+/**
+ * Whether a bot's folder is on this host, where its `AGENTS.md` is read and
+ * written as a file: a bot that names no machine, and one whose machine mounts
+ * the folder at the same path. A folder inside a machine is reached only
+ * through it.
+ */
+export const folderHere = (bot: Pick<BotKept, 'computer' | 'machineFolder'>): boolean =>
+  bot.computer === undefined || bot.machineFolder === 'mounted';
 
 /** A record as it was written, with whatever parts an older one kept, before its file is read. */
 export type KeptBot = BotKept & Partial<Pick<BotRecord, 'name' | 'description' | 'instructions'>>;
@@ -190,6 +213,12 @@ const FIELDS = [
   // The reader's own session with the bot, which a read answers beside the
   // record, and the back session's name an older record held. Neither is kept.
   'session',
+  // Where its folder is in its machine, which the host answers and a body
+  // that carries it back does not change.
+  'machineFolder',
+  // Whether an edit waits for the machine, which the host answers and a body
+  // that carries it back does not change.
+  'agentsWaiting',
 ];
 
 /** An owner, as the four kinds the usage rules spell. */

@@ -1,7 +1,7 @@
 ---
 title: The Working Set keeps and undoes an agent's edits
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

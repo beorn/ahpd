@@ -814,6 +814,17 @@ describe('the pull request a create-pr recorded', () => {
     expect((meta?.github as { pullRequestUrls?: string[] } | undefined)?.pullRequestUrls?.[0]).toBe(URL);
   });
 
+  it('Create PR records the operation\'s chat', async () => {
+    const { client, peer: p, uri, changeset } = await withRepo();
+    await create(client, changeset);
+    await settle(8);
+    const moved = actions(p, uri).filter((one) => one.action.type === 'session/metaChanged').at(-1);
+    const held = (moved?.action._meta as Record<string, unknown> | undefined)?.[KEY] as { origin?: { chat: string } }[] | undefined;
+    // The session's own changeset names no other chat, so the session's default chat opened it.
+    expect(typeof held?.[0]?.origin?.chat).toBe('string');
+    expect(held?.[0]?.origin?.chat).not.toBe('');
+  });
+
   /*
    * The session's lists under the URL VS Code's host writes, its host in lower
    * case and no trailing slash, and the artifact under the link as opened.

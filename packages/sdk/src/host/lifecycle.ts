@@ -712,6 +712,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     // and its backend id is the backend's business again.
     forgetChats(idOf(uri));
     kept.forget(idOf(uri));
+    // The bindings and settled runs of artifact integrations go with the session, as VS Code's host deletes them with its data.
+    // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/artifactIntegrations/common/artifactIntegrationService.ts#L272-L300
+    void ctx.artifactLedger.forgetSession(uri).catch(() => undefined);
     offered.delete(uri);
     owners.delete(uri);
     lives.delete(uri);
@@ -910,6 +913,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    */
   const removeSession = async (uri: string, acting?: Principal | Owner, removal?: Removal): Promise<Unlisted | DisposedOrphan | undefined> => {
     mayDispose(acting, uri);
+    // Its timer as an unused draft is called off: it goes now, by this road.
+    ctx.cancelSessionGc(uri);
+    // A removed session's machines call the model gateway no more, whatever
+    // the rest of the removal does.
+    ctx.sessionTokens.dropSession(uri);
     const held = sessions.get(uri);
     const id = idOf(uri);
     // The joined store can identify its one recorded session even when its backend does not list it.
@@ -1131,6 +1139,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     const held = sessions.get(uri);
     if (held === undefined) return;
     flushDeltas();
+    ctx.cancelSessionGc(uri);
     worktrees.delete(uri);
     kept.setWorktree?.(idOf(uri), undefined);
     kept.setAdditionalWorktrees?.(idOf(uri), []);
@@ -3503,6 +3512,8 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       // The session never existed, so what was written for it before its
       // backend started goes whole: its origin, and the flags and title kept.
       origins.delete(uri);
+      // A reserved creation is the one record of a start a plugin may finish,
+      // so it stays, with what was written beside it.
       if (kept.creation(idOf(uri)) === undefined) kept.forget(idOf(uri));
       removeNotifiedSummary(uri);
       // The backend's own words. It is the thing that knows which
@@ -3518,6 +3529,12 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      */
     if (dirOf(uri) !== undefined && githubFacts.has(dirOf(uri) as string)) captureBaseline(uri);
     log(`created ${uri}${where ? ` in ${where}` : ''}`);
+    /*
+     * And removed in a while where nobody watches it and nothing is sent to it,
+     * which a client that made it and went, `ahpc session new` among them,
+     * leaves behind. A client that subscribes, or a first message, calls it off.
+     */
+    ctx.sessionCreated(uri);
     /*
      * Provisional until its first message: its state is here for the client
      * that made it to subscribe to, and it is announced and then said ready

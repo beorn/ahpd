@@ -381,7 +381,7 @@ describe('a first-party plugin', { timeout: IMPORT_CASE_MS }, () => {
     ['bot', ['root', 'mainTurnPostMessageAbsent', 'instructionsIn', 'contextIn', 'askIn', 'secondSession', 'agentChange']],
     ['computer', [
       'runtime', 'command', 'args', 'ssh', 'libvirt', 'proxmox', 'env', 'image', 'cpus', 'memory', 'max', 'label',
-      'prefix', 'sessionSetting', 'sessionDefault', 'needs', 'mounts', 'profiles', 'bodyMounts', 'imageMounts',
+      'prefix', 'tools', 'sessionSetting', 'sessionDefault', 'needs', 'mounts', 'profiles', 'bodyMounts', 'imageMounts',
       'images', 'devcontainer',
     ]],
     ['push', ['accessToken', 'webPushHosts', 'relayHosts', 'contact', 'retryWaits']],

@@ -39,6 +39,9 @@
  */
 
 import { spawn as startProcess } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { AhpClient, RpcError } from '@microsoft/agent-host-protocol/client';
 import type { AhpTransport, Subscription, TransportFrame } from '@microsoft/agent-host-protocol/client';
@@ -60,7 +63,7 @@ import { bag } from '../utils/values.js';
 import type { Agent, Start } from '../types/agent.js';
 import type { BackgroundTask } from '../types/background.js';
 import type { Bag } from '../types/common.js';
-import type { ComputerPort, HandedAgent, HandedRecord, NestedHost, NestedStarted } from '../types/computers.js';
+import type { ComputerPort, HandedAgent, HandedRecord, NestedGateway, NestedHost, NestedSpawn, NestedStarted } from '../types/computers.js';
 import type { Chosen, MessageAttachment, MessageFrom, Session, SessionChannel, SteeringMessage, SubagentChat } from '../types/session.js';
 import type { LogLevel } from '../log.js';
 
@@ -133,8 +136,24 @@ export interface NestedAsked {
   cwd?: string;
   /** The record the host inside serves, for an agent made from a record. */
   record?: HandedRecord;
+  /** This host's model gateway, for a machine that reaches its models through it. */
+  gateway?: NestedGateway;
   /** The session's port, which is where the default `start` asks. */
   computers?: ComputerPort;
+}
+
+/**
+ * How a nested session is handed this host's model gateway.
+ *
+ * `open` is asked at each start of the host inside, before it starts, and
+ * answers the gateway that start carries, or nothing for a machine that uses
+ * its own harness. It may throw a sentence, which ends the start as any other
+ * failure does. `close` is told the token once nothing can use it any more: the
+ * host inside ended, its start failed, or the session closed.
+ */
+export interface NestedGatewayOptions {
+  open(id: string): Promise<NestedGateway | undefined>;
+  close(token: string): void;
 }
 
 /** How one session of this backend runs nested. */
@@ -167,6 +186,8 @@ export interface NestedOptions {
   start?: (asked: NestedAsked) => NestedHost | NestedStarted | undefined | Promise<NestedHost | NestedStarted | undefined>;
   /** One line worth keeping. Nothing is logged without one. */
   log?: (line: string, level?: LogLevel) => void;
+  /** This host's model gateway, for a session in a machine that reaches its models through it. */
+  gateway?: NestedGatewayOptions;
   /**
    * What the session does when a host that `start` answered goes while it is ready.
    *
@@ -205,11 +226,118 @@ export const nestedAgent = (provider: Agent | string, options: NestedOptions): A
 const innerConfig = (settings: Record<string, unknown>): Record<string, unknown> =>
   Object.fromEntries(Object.entries(settings).filter(([key]) => key !== 'computer'));
 
+/** One process for one descriptor, its stdio piped. */
+const spawned = (spawn: NestedSpawn): ChildProcessWithoutNullStreams => startProcess(spawn.command, spawn.args, {
+  stdio: ['pipe', 'pipe', 'pipe'],
+  // On Windows the command is a console program - `ssh.exe`, `docker.exe` -
+  // and a daemon has no console, so without this each session opens a window
+  // that stays for as long as the session runs.
+  windowsHide: true,
+  ...(spawn.env === undefined ? {} : { env: { ...process.env, ...spawn.env } }),
+  ...(spawn.cwd === undefined ? {} : { cwd: spawn.cwd }),
+});
+
+/** How much of a host's stderr is kept for `again` to read. */
+const ENDED_STDERR = 8_192;
+
+/**
+ * A host that may be started more than once before it says anything.
+ *
+ * The descriptor's `input` is written first, then whatever the caller writes.
+ * Until the host's first byte on stdout, what the caller wrote is kept, so a
+ * host that ends then - an ssh whose forward found its port taken - is started
+ * again from `again`, sent the new `input` and the same bytes, and the caller
+ * reads one host that took a little longer to answer. Once it has spoken, or
+ * when `again` answers nothing, its end is the caller's to see.
+ *
+ * Stopping it stops whichever process runs then, and starts no other.
+ */
+const restartable = (first: NestedSpawn): NestedHost => {
+  const events = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const kept: Buffer[] = [];
+  let spoke = false;
+  let stopped = false;
+  let child: ChildProcessWithoutNullStreams;
+  stdin.on('data', (chunk: Buffer) => {
+    if (!spoke) kept.push(chunk);
+    if (child.stdin.writable) child.stdin.write(chunk);
+  });
+  stdin.on('end', () => { child.stdin.end(); });
+  const run = (spawn: NestedSpawn): void => {
+    const one = spawned(spawn);
+    child = one;
+    let said = '';
+    let final = false;
+    let closed: [number | null, NodeJS.Signals | null] | undefined;
+    const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
+      stdout.end();
+      stderr.end();
+      events.emit('close', code, signal);
+    };
+    // A host that went before reading its input is an end, not a crash here.
+    one.stdin.on('error', () => { /* the exit says what happened */ });
+    if (spawn.input !== undefined) one.stdin.write(spawn.input);
+    for (const chunk of kept) one.stdin.write(chunk);
+    one.stdout.on('data', (chunk: Buffer) => {
+      if (!spoke) kept.length = 0;
+      spoke = true;
+      stdout.write(chunk);
+    });
+    one.stderr.on('data', (chunk: Buffer) => {
+      if (!spoke && said.length < ENDED_STDERR) said += chunk.toString('utf8');
+      stderr.write(chunk);
+    });
+    one.on('error', (error) => {
+      final = true;
+      events.emit('error', error);
+      if (closed !== undefined) finish(...closed);
+    });
+    one.on('exit', (code, signal) => {
+      void (async () => {
+        const next = !spoke && !stopped && spawn.again !== undefined
+          ? await spawn.again({ code, stderr: said }).catch(() => undefined)
+          : undefined;
+        if (next !== undefined && !stopped) {
+          run(next);
+          return;
+        }
+        final = true;
+        events.emit('exit', code, signal);
+        if (closed !== undefined) finish(...closed);
+      })();
+    });
+    one.on('close', (code, signal) => {
+      closed = [code, signal];
+      if (final) finish(code, signal);
+    });
+  };
+  run(first);
+  const host = {
+    stdin,
+    stdout,
+    stderr,
+    on: (event: string, listener: (...args: unknown[]) => void) => {
+      events.on(event, listener);
+      return host;
+    },
+    kill: (signal?: NodeJS.Signals | number) => {
+      stopped = true;
+      return child.kill(signal);
+    },
+  };
+  return host as unknown as NestedHost;
+};
+
 /**
  * The command the default `start` runs: the port's spawn, on this host.
  *
  * The descriptor is the port's; this owns the process and its stdio, which is
- * the same division every backend that spawns through the port keeps.
+ * the same division every backend that spawns through the port keeps. A
+ * descriptor with an `input` or an `again` is a host that may be started more
+ * than once, which `restartable` runs.
  */
 const startInside = async (asked: NestedAsked): Promise<NestedStarted> => {
   if (asked.computers?.nested === undefined) {
@@ -219,17 +347,12 @@ const startInside = async (asked: NestedAsked): Promise<NestedStarted> => {
     plugins: asked.plugins,
     ...(asked.cwd === undefined ? {} : { cwd: asked.cwd }),
     ...(asked.record === undefined ? {} : { record: asked.record }),
+    ...(asked.gateway === undefined ? {} : { gateway: asked.gateway }),
   });
   if (spawn === undefined) throw new Error(`There is no computer called computer://${asked.id}`);
-  const host = startProcess(spawn.command, spawn.args, {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    // On Windows the command is a console program - `ssh.exe`, `docker.exe` -
-    // and a daemon has no console, so without this each session opens a window
-    // that stays for as long as the session runs.
-    windowsHide: true,
-    ...(spawn.env === undefined ? {} : { env: { ...process.env, ...spawn.env } }),
-    ...(spawn.cwd === undefined ? {} : { cwd: spawn.cwd }),
-  }) as unknown as NestedHost;
+  const host = spawn.input === undefined && spawn.again === undefined
+    ? spawned(spawn) as unknown as NestedHost
+    : restartable(spawn);
   return { host, ...(spawn.workingDirectory === undefined ? {} : { workingDirectory: spawn.workingDirectory }) };
 };
 
@@ -431,7 +554,16 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
   /** The provider the inner host serves this session as. */
   let innerProvider = provider;
   let client: AhpClient | undefined;
-  // Kept only for the current transport. Reopening a session starts with no queued authority.
+  /** The token the current start carries to the model gateway, while it has one. */
+  let gatewayToken: string | undefined;
+  /**
+   * The source of each pending message this host relayed to the node, by the
+   * message's id.
+   *
+   * Kept for the transport that carries the messages and no other: a session
+   * opened again on a new socket inherits nothing from the old one, because a
+   * message relayed there is not one the node can be told about.
+   */
   let queuedSources = new Map<string, QueuedSource>();
   const queuedTurns = new Map<string, string>();
   let nodeChecksStanding = false;
@@ -1309,24 +1441,41 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
     const handed = options.plugins.length === 0 ? await options.handed?.() : undefined;
     if (handed !== undefined) plugins = [handed.plugin];
     if (plugins.length === 0) throw new Error(`this host does not know which plugin serves ${provider}, so it cannot start one there`);
+    /*
+     * The gateway this start carries, with a token of its own: a start after
+     * a restart or a lost host is minted a new one, and the old one goes with
+     * the host that held it.
+     */
+    const gateway = await options.gateway?.open(id);
+    const token = gateway?.token;
+    const release = (): void => { if (token !== undefined) options.gateway?.close(token); };
+    gatewayToken = token;
     const asked: NestedAsked = {
       id,
       innerId: sessionId,
       plugins,
       ...(start.workingDirectory === undefined ? {} : { cwd: start.workingDirectory }),
       ...(handed === undefined ? {} : { record: handed.record }),
+      ...(gateway === undefined ? {} : { gateway }),
       ...(start.computers === undefined ? {} : { computers: start.computers }),
     };
-    const offered = options.start === undefined ? undefined : await options.start(asked);
-    answered = offered !== undefined;
-    const answer = offered ?? await startInside(asked);
+    let answer: NestedHost | NestedStarted;
+    try {
+      const offered = options.start === undefined ? undefined : await options.start(asked);
+      answered = offered !== undefined;
+      answer = offered ?? await startInside(asked);
+    }
+    catch (error) {
+      release();
+      throw error;
+    }
     const started: NestedStarted = 'stdin' in answer ? { host: answer } : answer;
     const opened = started.host;
     host = opened;
     gone = new Promise<void>((resolve) => { onGone = resolve; });
     exited = false;
-    opened.on('close', () => { exited = true; onGone(); });
-    opened.on('error', () => { exited = true; onGone(); });
+    opened.on('close', () => { exited = true; release(); onGone(); });
+    opened.on('error', () => { exited = true; release(); onGone(); });
     /*
      * And the process's own end, which `close` can be a long way behind: a
      * child that started something holding its stdout - a machine's own daemon,
@@ -1335,8 +1484,9 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
      * `close` waits with it. `exit` is the process being gone, which is what
      * the session after this one has to wait for.
      */
-    opened.on('exit', () => { exited = true; onGone(); });
+    opened.on('exit', () => { exited = true; release(); onGone(); });
     if (closed) {
+      release();
       stop();
       return;
     }
@@ -1975,6 +2125,8 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
     close: (reason = 'dispose'): Promise<void> => {
       closing ??= (async () => {
         closed = true;
+        // Nothing this session ran may call the gateway from here on.
+        if (gatewayToken !== undefined) options.gateway?.close(gatewayToken);
         queuedSources.clear();
         queuedTurns.clear();
         const removing = reason === 'dispose';

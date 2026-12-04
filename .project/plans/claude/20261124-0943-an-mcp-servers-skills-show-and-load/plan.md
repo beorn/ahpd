@@ -1,7 +1,7 @@
 ---
 title: An MCP server's skills show and load
 domain: claude
-status: active
+status: built
 priority: high
 created: 2026-11-24
 revalidated: 2026-11-24

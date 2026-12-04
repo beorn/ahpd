@@ -1,7 +1,7 @@
 ---
 title: Dev Containers answer the rest of VS Code
 domain: container
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

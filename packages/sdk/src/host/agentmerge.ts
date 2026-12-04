@@ -21,6 +21,7 @@
  * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/agentMergeController.ts
  */
 
+import { artifactIntegrationsOn } from '../vscoderootconfig.js';
 import { normalizeScopes } from './auth.js';
 import { pullRequestCheckState } from '../types/github.js';
 import type { Owner } from '../types/usage.js';
@@ -33,6 +34,9 @@ import { runGit } from '../repo/hardened.js';
 import { folderKeyOf, localPath, uriOf } from '../resources/fileuri.js';
 import { idOf } from '../sessions/catalog.js';
 import { GitHubSsoRefusal } from '../repo/github.js';
+import { isPullRequestFeedbackAuthor } from '../repo/pullrequestfeedback.js';
+import { classifyChecks } from '../repo/requiredchecks.js';
+import type { RequiredChecks } from '../repo/requiredchecks.js';
 import type { Bag } from '../types/common.js';
 import { appendEscapedMarkdownInlineCode, escapeMarkdownLinkLabel, escapeMarkdownSyntaxTokens } from '../utils/markdown.js';
 import type { HostContext } from './context.js';
@@ -315,68 +319,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const strings = (value: unknown): string[] => Array.isArray(value) ? value.filter((one): one is string => typeof one === 'string') : [];
 const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
-/** Whether a comment's author is a person whose feedback a repair turn acts on. */
-const isFeedbackAuthor = (author: string | undefined): boolean =>
-  author !== undefined && !author.endsWith('[bot]') && author !== 'github-actions';
-
-/** The checks the pull request's base branch requires, classified. */
-type RequiredChecks =
-  | { kind: 'ready'; failed: PullRequestCheck[]; pending: boolean }
-  | { kind: 'indeterminate'; reason: string };
-
-/** A check suite that has not reported yet, as a check that is still pending. */
-const unreportedSuiteCheck = (suite: PullRequestCheckSuite): PullRequestCheck => ({
-  id: `suite:${suite.id}`,
-  name: suite.name,
-  type: 'checkRun',
-  ...(suite.status !== undefined ? { status: suite.status } : {}),
-  ...(suite.conclusion !== undefined ? { conclusion: suite.conclusion } : {}),
-});
-
-/** The counted checks that failed, and whether any counted check is pending or a required check is missing. */
-const summarizeChecks = (checks: PullRequestCheck[], missing: string[]): { failed: PullRequestCheck[]; pending: boolean } => ({
-  failed: checks.filter((check) => pullRequestCheckState(check) === 'failed'),
-  pending: missing.length > 0 || checks.some((check) => pullRequestCheckState(check) === 'pending'),
-});
-
-/**
- * The checks Agent Merge acts on, as VS Code's classifier finds them.
- *
- * A required check counts, and so does every check it needs while it has not
- * finished, so a failure surfaces before the gate reports. Once a required
- * check has finished, its own result decides: an aggregate gate may tolerate
- * the failure of a job it needs. A required check that has not reported is
- * pending. When the base requires no check at all every check counts,
- * including a check suite that has not reported yet, and a refused suites
- * read keeps the checks pending while the known failures are still repaired.
- */
-const classifyChecks = (checks: PullRequestChecks): RequiredChecks => {
-  if (!checks.requirednessComplete) return { kind: 'indeterminate', reason: 'required check classification is incomplete' };
-  if (checks.checks.some((check) => check.required === undefined)) return { kind: 'indeterminate', reason: 'a check has unknown requiredness' };
-  const required = new Set(checks.requiredContexts ?? []);
-  for (const check of checks.checks) if (check.required === true) required.add(check.name);
-  if (required.size === 0) {
-    const counted = [
-      ...checks.checks,
-      ...checks.expectedSuites.filter((suite) => !suite.checkRunsReported).map(unreportedSuiteCheck),
-    ];
-    const { failed, pending } = summarizeChecks(counted, []);
-    return { kind: 'ready', failed, pending: pending || !checks.expectedSuitesComplete };
-  }
-  const counted = new Set<PullRequestCheck>();
-  const missing: string[] = [];
-  for (const name of required) {
-    const own = checks.checks.filter((check) => check.name === name && check.required !== false);
-    for (const check of own) counted.add(check);
-    if (own.length > 0 && own.every((check) => pullRequestCheckState(check) !== 'pending')) continue;
-    if (own.length === 0) missing.push(name);
-    for (const check of checks.checks) {
-      if (check.requiredBy?.includes(name) === true) counted.add(check);
-    }
-  }
-  return { kind: 'ready', ...summarizeChecks(checks.checks.filter((check) => counted.has(check)), missing) };
-};
-
 interface Feedback {
   reviewThreads: PullRequestReviewThread[];
   changesRequested: PullRequestReview[];
@@ -386,7 +328,7 @@ interface Feedback {
 /** The review threads, reviews and comments a repair turn would act on. */
 const feedbackOf = (detail: PullRequestDetail, commentWatermark: string): Feedback => {
   const reviewThreads = detail.reviewThreads.filter((thread) =>
-    !thread.isResolved && thread.comments.some((comment) => isFeedbackAuthor(comment.author)));
+    !thread.isResolved && thread.comments.some((comment) => isPullRequestFeedbackAuthor(comment)));
   const latest = new Map<string, PullRequestReview>();
   for (const review of detail.submittedReviews) {
     const state = review.state.toUpperCase();
@@ -396,10 +338,10 @@ const feedbackOf = (detail: PullRequestDetail, commentWatermark: string): Feedba
     if (current === undefined || (review.submittedAt ?? '') >= (current.submittedAt ?? '')) latest.set(key, review);
   }
   const changesRequested = [...latest.values()].filter((review) =>
-    review.state.toUpperCase() === 'CHANGES_REQUESTED' && isFeedbackAuthor(review.author));
+    review.state.toUpperCase() === 'CHANGES_REQUESTED' && isPullRequestFeedbackAuthor(review));
   const watermark = Date.parse(commentWatermark);
   const newComments = detail.topLevelComments.filter((comment) =>
-    isFeedbackAuthor(comment.author)
+    isPullRequestFeedbackAuthor(comment)
     && comment.createdAt !== undefined
     && Date.parse(comment.createdAt) > watermark);
   return { reviewThreads, changesRequested, newComments };
@@ -473,7 +415,7 @@ const evaluate = (detail: PullRequestDetail, configuration: AgentMergeConfigurat
       ...(thread.path !== undefined ? { path: thread.path } : {}),
       ...(thread.line !== undefined ? { line: thread.line } : {}),
       comments: thread.comments
-        .filter((comment) => isFeedbackAuthor(comment.author))
+        .filter((comment) => isPullRequestFeedbackAuthor(comment))
         .slice(-MAXIMUM_COMMENTS_PER_THREAD)
         .map((comment) => budget.take(comment.author, comment.body)),
     })),
@@ -680,7 +622,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
   };
 
   /** Whether artifact integrations hold Agent Merge off, as VS Code's `isAgentMergeEnabled` reads it. */
-  const paused = (): boolean => rootConfig.artifactIntegrations === true;
+  const paused = (): boolean => artifactIntegrationsOn(rootConfig);
 
   /** Each folder a session works in, by its key. */
   const foldersOf = (session: string): Map<string, string> => {

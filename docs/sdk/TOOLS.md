@@ -16,7 +16,7 @@ Terms, one line each:
 
 ## The four sources
 
-**This host's own**, from `hostTools()`: the reference host's eleven session tools, its three artifact tools, its six comment tools, its four Agent Merge tools, and this host's own three. They are the protocol's `serverTools`, reported on `SessionState.serverTools`, offered to every backend that can take tools (the artifact tools only while root config sets `artifactTools` to `true`), and replaced whole - which is what `session/serverToolsChanged` means.
+**This host's own**, from `hostTools()`: the reference host's eleven session tools, its three artifact tools, `get_artifact_status` (offered only while root config sets `artifactIntegrations` to `true`), its six comment tools, its four Agent Merge tools, and this host's own three. They are the protocol's `serverTools`, reported on `SessionState.serverTools`, offered to every backend that can take tools (the artifact tools only while root config sets `artifactTools` to `true`), and replaced whole - which is what `session/serverToolsChanged` means.
 
 **A plugin's**, through `host.registerTool(tool)`, which appends one to the same set. The computer plugin contributes three this way - [PLUGINS.md](../plugins/PLUGINS.md#what-you-can-register).
 
@@ -126,15 +126,13 @@ An agent record may name the servers its sessions are offered, with `mcpServers`
 
 The map is read at each session's start rather than once when the host was built, so a change reaches the next session opened and a running one keeps the servers it started with. It is absent rather than empty when the host holds none. A server a client plugin contributes is merged over the host's, a client plugin winning a name clash. The Claude backend hands the map to its CLI as the SDK's own servers, beside the ones the CLI's own files name: the person's `~/.claude.json`, and a trusted project's `.mcp.json`. A name both use is handed over as the host's, and the CLI's own precedence settles it against its files, as VS Code's agent host leaves it. A stdio server whose `cwd` is not the session's folder is left out there and logged, because the CLI starts a stdio server in the session's folder. An ACP agent is handed the map on its `session/new`. A backend that cannot take MCP servers ignores it, which is what pi and cofold do - they reach the same servers through their own configuration.
 
-## Advanced permission
+## Tools behind a plugin option
 
-`advancedPermission` is a tool's own statement that it does more than a session's ordinary work, and `advancedTools` is the operator's answer to it. A tool that declares one is absent from every session unless the host permits them: not reported in `serverTools`, not bound for a call, so a model is never offered it rather than being refused at call time.
+A tool that does more than a session's ordinary work is offered by the plugin that owns it, and only when that plugin's own option turns it on. The computer plugin's tools are behind its option `tools`, off by default. See [Computers](../plugins/COMPUTERS.md#the-computer-tools).
 
-Off by default. Turned on with `advancedTools` in the configuration, `--advanced-tools` on the command line, or a root config push, which takes hold while the daemon runs./HOST.md).
+The daemon key `advancedTools` and the tool field `advancedPermission` are gone. In 0.17 `advancedTools: true` still sets the computer plugin's `tools`, and 0.18 drops it. A plugin that set `advancedPermission` on its own tool keeps the tool out of sessions itself, by not registering it.
 
-The three that declare it are the computer's: `request_disposable_computer`, which makes a machine, `release_computer`, which destroys one, and `run_in_computer`, which runs a command inside one. `ahpd plugin list` is unaffected either way: it says what would load, which is a different question from what a session is offered.
-
-`effects` is a different claim and is not a permission. `reads`, `writes`, `network` and `destructive` say what running the tool does, and a backend's policy reads them to decide what to ask a person about. The computer's three declare both: `effects` for the policy, `advancedPermission` for whether the host offers them at all.
+`effects` is a different claim and is not a permission. `reads`, `writes`, `network` and `destructive` say what running the tool does, and a backend's policy reads them to decide what to ask a person about. The computer's tools declare `effects` for the policy.
 
 ## Which sessions are offered the session tools
 
@@ -144,7 +142,7 @@ They are two keys rather than one because a key carries one type, and one key ca
 
 What it covers is the eleven and nothing else. The three artifact tools, the six comment tools, `ahp_resource`, `ahp_terminals` and `schedule_wakeup` are this host's own rather than the reference host's session tools, so they are offered whatever the option says - an install can keep a person's artifacts, comments and wakeups without giving its agents the catalogue of the sessions beside them.
 
-A tool left out is absent from `SessionState.serverTools` and is not bound for a call, the same shape as `advancedPermission`: a model is never offered it rather than being refused at call time. The answer is worked out per session, from the provider that session runs, so a list offers the tools to some sessions and not to others. A session whose provider this host is only browsing, with no agent of its own, is one a list does not name.
+A tool left out is absent from `SessionState.serverTools` and is not bound for a call, the same shape as a tool a plugin does not register: a model is never offered it rather than being refused at call time. The answer is worked out per session, from the provider that session runs, so a list offers the tools to some sessions and not to others. A session whose provider this host is only browsing, with no agent of its own, is one a list does not name.
 
 Both are daemon keys and apply while the daemon runs: a root config push to either rebuilds what every running session is offered and tells each of them. The command line takes both, each spelled as its key: `--session-tools` and `--no-session-tools` for the switch, and `--session-tools-providers claude --session-tools-providers echo` for the list, which is repeatable.
 
@@ -152,7 +150,7 @@ Both are daemon keys and apply while the daemon runs: a root config push to eith
 
 A tool says whether a session supports it, and three things shape it per session.
 
-`isEnabledForSession` is the first, as [VS Code's host](https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/agentServerToolHost.ts#L90-L95) asks each tool: a tool that answers `false` for a session is neither offered to it nor bound for it, and one that says nothing is offered to every session. It is asked beside the host's own switches, `advancedPermission`, `optIn` and the session tools' keys. `rename_chat` answers `false` under the `utility` title strategy, which names chats itself, `isolate_session` answers `false` for a session whose agent has no `multipleDirectories`, whose chats have no folder of their own, and a connector's action tool answers `false` for a session that binds no connector of its adapter.
+`isEnabledForSession` is the first, as [VS Code's host](https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/agentServerToolHost.ts#L90-L95) asks each tool: a tool that answers `false` for a session is neither offered to it nor bound for it, and one that says nothing is offered to every session. It is asked beside the host's own switches, `optIn` and the session tools' keys. `rename_chat` answers `false` under the `utility` title strategy, which names chats itself, `isolate_session` answers `false` for a session whose agent has no `multipleDirectories`, whose chats have no folder of their own, and a connector's action tool answers `false` for a session that binds no connector of its adapter.
 
 Every tool may carry an `instruction`, which a backend that can add to its system prompt adds while the tool is offered. A description says what a tool does; an instruction says when a tool nothing asks for is worth calling. The artifact tools carry none: the add tool's description says when to record one, as the reference host's does.
 
@@ -176,7 +174,6 @@ A backend that cannot - an ACP agent, which asks its client for tools - is hande
 
 | Key | Values | Default | What changes |
 | --- | --- | --- | --- |
-| `advancedTools` | `true` or `false` | `false` | Offer the tools that declare `advancedPermission` to every session's model. Applies live |
 | `sessionTools` | `true` or `false` | `true` | Whether the eleven session tools are offered at all. Applies live, and is worked out per session |
 | `sessionToolsProviders` | a list of provider ids | none | Offer the session tools to the sessions of these providers alone. Empty offers them to every provider. Applies live, and is worked out per session |
 | `mcpServers` | an object of server entries | none | The MCP servers every session is offered, or the ones its agent record names. Applies live, and is read again for each session opened |
@@ -265,4 +262,4 @@ Only the tools are counted. A client's own `createSession`, and a message it sen
 | [TERMINALS.md](TERMINALS.md) | `ahp_terminals`, and the shells it lists |
 | [PLUGINS.md](../plugins/PLUGINS.md) | Registering a tool, and the endpoint a backend without in-process tools is handed |
 | [BUILD-A-HOST.md](BUILD-A-HOST.md#the-tools) | `hostTools()`, and building a host with a set of its own |
-| [COMPUTERS.md](../plugins/COMPUTERS.md) | The three tools that declare advanced permission |
+| [COMPUTERS.md](../plugins/COMPUTERS.md) | The computer tools and the option that turns them on |

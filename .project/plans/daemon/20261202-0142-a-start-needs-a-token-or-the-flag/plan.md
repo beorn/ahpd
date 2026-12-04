@@ -1,7 +1,7 @@
 ---
 title: A start needs a token or the flag
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02

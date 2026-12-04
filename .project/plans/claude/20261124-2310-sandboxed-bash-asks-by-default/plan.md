@@ -1,7 +1,7 @@
 ---
 title: A sandboxed Bash command asks by default
 domain: claude
-status: active
+status: built
 priority: medium
 created: 2026-11-24
 revalidated: 2026-11-24

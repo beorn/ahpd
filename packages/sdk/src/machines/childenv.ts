@@ -63,19 +63,28 @@ const selects = (entry: string, name: string): boolean =>
  * A child's base: the default names, plus the pass entries, minus each `!NAME`.
  *
  * Credential names are held back even when a default or configured entry
- * selects them. A name the base does not hold is absent, never an empty string.
+ * selects them. Fork (#38120, decision pending @cto): a `=NAME` entry is one the
+ * host itself trusts - the names `gatewayInside` hands its agents inside a
+ * machine - and passes as is; `childEnvPassProblems` refuses that spelling, so
+ * no configured entry can make one. A name the base does not hold is absent,
+ * never an empty string.
  * The caller puts the record's own `env` over the result.
  */
 export const childEnvironment = (
   base: Readonly<Record<string, string | undefined>>,
   pass: readonly string[] = [],
 ): ChildEnvironment => {
-  const added = pass.filter((entry) => !entry.startsWith('!'));
+  const trusted = pass.filter((entry) => entry.startsWith('=')).map((entry) => entry.slice(1));
+  const added = pass.filter((entry) => !entry.startsWith('!') && !entry.startsWith('='));
   const removed = pass.filter((entry) => entry.startsWith('!')).map((entry) => entry.slice(1));
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(base)) {
-    if (value === undefined || looksLikeCredentialName(name)) continue;
-    if (removed.includes(name)) continue;
+    if (value === undefined || removed.includes(name)) continue;
+    if (trusted.includes(name)) {
+      env[name] = value;
+      continue;
+    }
+    if (looksLikeCredentialName(name)) continue;
     const byDefault = DEFAULT_CHILD_ENV.some((entry) => selects(entry, name));
     if (!byDefault && !added.some((entry) => selects(entry, name))) continue;
     env[name] = value;

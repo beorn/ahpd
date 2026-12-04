@@ -11,12 +11,10 @@ covers:
 decisions:
   - decisions/the-host-puts-each-tool-question-and-keeps-the-sessions-answer.md
 refs:
-  - "[code://packages/sdk/src/types/host.ts#L676-L728](../../packages/sdk/src/types/host.ts#L676-L728) - `HostTool`, with `effects`, `advancedPermission`, `instruction`, `forSession` and `deferLoading`"
-  - "[code://packages/sdk/src/types/host.ts#L420-L427](../../packages/sdk/src/types/host.ts#L420-L427) - `HostOptions.advancedTools`"
+  - "[code://packages/sdk/src/types/host.ts#L676-L728](../../packages/sdk/src/types/host.ts#L676-L728) - `HostTool`, with `effects`, `instruction`, `forSession` and `deferLoading`"
   - "[code://packages/sdk/src/types/agent.ts#L60-L69](../../packages/sdk/src/types/agent.ts#L60-L69) - `ToolEffects`"
-  - "[code://packages/sdk/src/host/tooling.ts#L336-L343](../../packages/sdk/src/host/tooling.ts#L336-L343) - `permitted`, the filter on advanced tools"
-  - "[code://packages/server/src/commands/options.ts#L485-L489](../../packages/server/src/commands/options.ts#L485-L489) - the daemon's `advancedTools` key"
-  - "[code://packages/computer/src/tools.ts#L69](../../packages/computer/src/tools.ts#L69) - a computer tool that needs advanced permission"
+  - "[code://packages/server/src/commands/options.ts#L485-L489](../../packages/server/src/commands/options.ts#L485-L489) - the daemon's `advancedTools` key, an alias of the computer plugin's `tools` for 0.17"
+  - "[code://packages/computer/src/tools.ts#L69](../../packages/computer/src/tools.ts#L69) - a computer tool, behind the plugin option `tools`"
   - "[code://packages/sdk/src/tools/index.ts#L5-L30](../../packages/sdk/src/tools/index.ts#L5-L30) - `hostTools`, the tools this package gives every session"
   - "[code://packages/sdk/src/tools/artifacts.ts#L125-L148](../../packages/sdk/src/tools/artifacts.ts#L125-L148) - `recordArtifact`, add, promote or already recorded"
   - "[code://packages/sdk/src/tools/artifacts.ts#L205-L222](../../packages/sdk/src/tools/artifacts.ts#L205-L222) - the answer of `add_artifact_or_reference`"
@@ -47,14 +45,13 @@ THEN its `effects` can say that it reads, writes, uses the network or is destruc
 AND a backend that runs the tool reads `effects` for its approvals.
 The `effects` are the tool's own claim, and a tool that says nothing has none.
 
-### A tool that needs advanced permission
+### A tool behind a plugin option
 
-WHEN a tool sets `advancedPermission`
-AND the daemon's `advancedTools` key is not true
-THEN the tool is in no session, in `serverTools` or in a bound list.
-WHEN `advancedTools` is set to true
-THEN the tool is offered, and the change takes effect while the daemon runs.
-The computer's three tools set `advancedPermission`, and `advancedTools` is false by default.
+WHEN the computer plugin's option `tools` is not true
+THEN the plugin registers no tool, so none is in a session, in `serverTools` or in a bound list.
+WHEN `tools` is true
+THEN the plugin registers them, and the sessionless ones are served to a caller with no session.
+In 0.17 the daemon's `advancedTools: true` sets `tools` for a computer plugin entry that sets none, and 0.18 drops the key.
 WHEN root config `artifactTools` is not `true`
 THEN no session is offered the three artifact tools.
 `artifactTools` is false by default, as in VS Code's host, and is read when a chat's tools are bound.

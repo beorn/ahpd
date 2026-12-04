@@ -237,6 +237,25 @@ export interface Profile {
    * for a machine somebody works in by hand and comes back to.
    */
   nestedDelete?: 'inside' | 'record';
+  /**
+   * Whether a session in a machine from this profile reaches its models
+   * through this host's model gateway. Absent, and `false`, are the machine's
+   * own harness and configuration.
+   *
+   * Taken by a profile whose machines are off this host: another box's Docker
+   * and a VM. Its agents' variables marked `gateway` are given no value from
+   * the profile, the plugin or this host; each session's host inside gets the
+   * session's own token in the `key` ones and the gateway's URL in the `url`
+   * ones, and the agent's record without its secret fields.
+   */
+  modelGateway?: boolean;
+  /**
+   * The URL a container on another box's Docker reaches this host's model
+   * gateway at, for a profile with `modelGateway: true`. A VM is reached over
+   * ssh and given a forward instead, so it needs none. The token is sent to
+   * it, in clear unless it is https.
+   */
+  modelGatewayUrl?: string;
 }
 
 /** What the provider holds, and what a manifest may leave out. */
@@ -1165,7 +1184,7 @@ export const manifestOf = (name: string, content: Write, defaults: ManifestDefau
       throw new RpcError(-32602, `profile ${picked ?? ''} prepares a machine for ${provider}, and this host has no agent called ${provider}`);
     }
     try {
-      const own = resolveNeeds(needs, {
+      const all = resolveNeeds(needs, {
         // What arrives here is what was written as a value; a value that named
         // a secret was read by the caller, for the machine's owner, and only
         // if an agent on this machine declares its need. So these are the
@@ -1173,6 +1192,10 @@ export const manifestOf = (name: string, content: Write, defaults: ManifestDefau
         ...(profile.needs === undefined ? {} : { profile: profile.needs as Record<string, string> }),
         ...(defaults.needValues === undefined ? {} : { option: defaults.needValues as Record<string, string> }),
       }, homedir(), profile.state ?? 'volume');
+      // A machine that reaches its models through the gateway is given no
+      // value for a variable that holds a key or the base URL: its sessions
+      // are handed the token and the URL at each start instead.
+      const own = profile.modelGateway === true ? all.filter((one) => one.gateway === undefined) : all;
       // A state need's volume is named by the agent that declared it.
       declared.push(...own.map((one) => (one.kind === 'state' ? { ...one, provider } : one)));
       for (const one of own) if (!needOwners.has(one.name)) needOwners.set(one.name, provider);

@@ -13,7 +13,7 @@ import type { Owner } from './usage.js';
 import type { CommandTerminal, StartTerminals, OutputTerminals, TerminalOutputs } from './terminals.js';
 import type { BackgroundTasks, MovableCalls } from './background.js';
 import type { MayRunTool, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
-import type { ComputerPort } from './computers.js';
+import type { ComputerPort, MachineKeeper } from './computers.js';
 import type { MachineNeed } from './machine.js';
 import type { ShellEnv } from '../machines/shellenv.js';
 import type { SessionConfigAnswerer } from './completions.js';
@@ -320,6 +320,13 @@ export interface SessionPlace {
   userSettings?: boolean;
   /** The session's `computer` setting, in place of the client's. */
   computer?: string;
+  /**
+   * The record the session's machine is kept for, where `computer` names a
+   * source: every session of that record runs in the one machine the port
+   * keeps for it, and its owner pays for it. Absent is a machine of the
+   * session's own.
+   */
+  machine?: MachineKeeper;
 }
 
 /**

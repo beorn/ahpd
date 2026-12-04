@@ -1,7 +1,7 @@
 ---
 title: A test file never holds its worker
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01

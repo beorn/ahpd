@@ -1,7 +1,7 @@
 ---
 title: A plugin serves a list and its kinds
 domain: plugin
-status: active
+status: built
 priority: high
 created: 2026-11-25
 revalidated: 2026-11-25

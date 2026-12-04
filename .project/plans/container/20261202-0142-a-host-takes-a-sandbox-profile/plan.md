@@ -1,7 +1,7 @@
 ---
 title: A host takes a sandbox profile
 domain: container
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

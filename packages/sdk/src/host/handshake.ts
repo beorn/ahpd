@@ -646,6 +646,17 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // The node answers this check, and says so, so a hub knows it can relay work that depends on a person.
           ...(standingCheck ? { [STANDING_CHECK]: true } : {}),
           'vscode.removeSessionArtifact': true,
+          /*
+           * This host coordinates its artifacts: the window asks it for each
+           * one's status instead of running a coordinator of its own. Said
+           * whatever the root key is, as the reference host's server exists
+           * whatever it says; the key refuses `acquire` instead. No
+           * `vscode.artifactIntegrationNotices`: client automation notices
+           * belong to the plan that serves automation.
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4752-L4756
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/agentHostArtifactIntegrationMeta.ts#L15-L32
+           */
+          'vscode.artifactIntegrations': 1,
           'vscode.detachedWorktrees': true,
           // The worktree cleanup four, where this host makes worktrees at all.
           // https://github.com/microsoft/vscode/blob/ddbdd50a9ed1/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1258-L1261
@@ -999,7 +1010,9 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
 
       // Whatever it did not ask back for, it has left.
       for (const channel of before) {
-        if (!connection.activeSubscriptions.has(channel)) releaseActiveClientForSession(channel, clientId);
+        if (connection.activeSubscriptions.has(channel)) continue;
+        releaseActiveClientForSession(channel, clientId);
+        ctx.sessionUnwatched(channel, connection);
       }
 
       /*

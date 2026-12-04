@@ -13,9 +13,9 @@ import type { ToolCall } from '../src/types/host.js';
  */
 
 /** A `ToolCall` that holds artifacts and nothing else. */
-const holding = (start: Bag[] = [], rootConfig: Bag = {}) => {
+const holding = (start: Bag[] = [], rootConfig: Bag = {}, chat = 'chat:/one', turn: string | null = 'turn-1') => {
   let held = start;
-  const at = { artifacts: () => [...held], setArtifacts: (list: Bag[]) => { held = list; }, rootConfig: () => rootConfig } as unknown as ToolCall;
+  const at = { chat, turn: () => turn ?? undefined, artifacts: () => [...held], setArtifacts: (list: Bag[]) => { held = list; }, rootConfig: () => rootConfig } as unknown as ToolCall;
   return { at, held: () => held };
 };
 const tool = (name: string) => {
@@ -97,6 +97,28 @@ describe('the three tools', () => {
     expect(down).toBe(`Already recorded: ${id}`);
     expect(held()).toHaveLength(1);
     expect(held()[0]).toMatchObject({ id, label: 'The docs', isArtifact: true });
+  });
+
+  it('the add tool records the calling chat and turn as the origin', async () => {
+    const turned = holding([], {}, 'chat:/two', 'turn-7');
+    await tool('add_artifact_or_reference').run({ type: 'website', label: 'Docs', isArtifact: false, link: 'https://example.com/docs' }, turned.at);
+    expect(turned.held()[0]).toMatchObject({ origin: { chat: 'chat:/two', turnId: 'turn-7' } });
+    // Between turns there is no turn to name; the chat alone is the origin.
+    const idle = holding([], {}, 'chat:/two', null);
+    await tool('add_artifact_or_reference').run({ type: 'website', label: 'Docs', isArtifact: false, link: 'https://example.com/docs' }, idle.at);
+    expect(idle.held()[0]).toMatchObject({ origin: { chat: 'chat:/two' } });
+    expect((idle.held()[0] as Bag).origin).not.toHaveProperty('turnId');
+    expect(artifactsIn(turned.held())[0]).toMatchObject({ origin: { chat: 'chat:/two', turnId: 'turn-7' } });
+  });
+
+  it('a promoted reference keeps its origin and its ID', async () => {
+    const first = holding([], {}, 'chat:/first', 'turn-1');
+    await tool('add_artifact_or_reference').run({ type: 'website', label: 'Docs', isArtifact: false, link: 'https://example.com/docs' }, first.at);
+    const id = (first.held()[0] as Bag).id;
+    const later = { ...first.at, chat: 'chat:/later', turn: () => 'turn-9' } as unknown as ToolCall;
+    await tool('add_artifact_or_reference').run({ type: 'website', label: 'Docs', isArtifact: true, link: 'https://example.com/docs' }, later);
+    expect(first.held()).toHaveLength(1);
+    expect(first.held()[0]).toMatchObject({ id, isArtifact: true, origin: { chat: 'chat:/first', turnId: 'turn-1' } });
   });
 
   it('lists with ids, and removes by one', async () => {

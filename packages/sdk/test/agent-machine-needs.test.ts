@@ -21,7 +21,11 @@ const temp = (): string => mkdtempSync(join(tmpdir(), 'ahpd-agent-needs-'));
 it('Claude declares its state, its host configuration for state host, and its part', () => {
   const agent = claude({ paths: [temp()] });
   const needs = agent.machine?.() ?? {};
-  expect(Object.keys(needs)).toEqual(['claudeState', 'claudeConfigDirectory', 'claudeConfigJson', 'claudePart']);
+  expect(Object.keys(needs)).toEqual(['claudeState', 'claudeConfigDirectory', 'claudeConfigJson', 'anthropicApiKey', 'anthropicBaseUrl', 'claudePart']);
+  // The key and the base URL are marked for the model gateway, with no value of their own.
+  expect(needs.anthropicApiKey).toMatchObject({ name: 'ANTHROPIC_API_KEY', gateway: 'key' });
+  expect(needs.anthropicBaseUrl).toMatchObject({ name: 'ANTHROPIC_BASE_URL', gateway: 'url' });
+  expect('default' in needs.anthropicApiKey!).toBe(false);
   expect(needs.claudeState).toMatchObject({ state: '/ahpd/claude' });
   // `~` is the agent's default, expanded when a machine is made, so the same
   // declaration works for whoever runs the daemon. The host's own home is
@@ -66,7 +70,7 @@ it.skipIf(!posix)('Claude follows the CLI symlink when asked, so a host update i
 it('Claude leaves the configuration alone when the image carries it', () => {
   const agent = claude({ paths: [temp()], computerConfigDir: false });
   const needs = agent.machine?.() ?? {};
-  expect(Object.keys(needs)).toEqual(['claudePart']);
+  expect(Object.keys(needs)).toEqual(['anthropicApiKey', 'anthropicBaseUrl', 'claudePart']);
 });
 
 it('cofold declares its harness configuration, wherever it is read from', () => {

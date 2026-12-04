@@ -1,7 +1,7 @@
 ---
 title: A renewed token is not said expired
 domain: claude
-status: active
+status: built
 priority: medium
 created: 2026-11-30
 revalidated: 2026-11-30

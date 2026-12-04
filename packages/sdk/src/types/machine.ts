@@ -100,6 +100,14 @@ export interface FileNeed extends Need {
 export interface EnvNeed extends Need<string | SecretRef> {
   /** The variable's name. Its value is the profile's, the option's or the default. */
   name: string;
+  /**
+   * What the variable holds when the machine reaches its models through this
+   * host's model gateway: `key`, the session's own token in place of a
+   * provider's key, or `url`, where the gateway answers. On such a machine no
+   * profile, option or default gives it a value; elsewhere it is an ordinary
+   * variable.
+   */
+  gateway?: 'key' | 'url';
 }
 
 /** A host path copied into the machine rather than made visible in it. */
@@ -220,6 +228,8 @@ export interface ResolvedNeed {
   named?: boolean;
   /** One line from the need. */
   description?: string;
+  /** On an environment variable: what it holds on a machine that uses the model gateway, as its need says. */
+  gateway?: 'key' | 'url';
   /**
    * A need marked `credential` whose source is the agent's own default on this
    * host, rather than a value a profile or the plugin option gave it. On a

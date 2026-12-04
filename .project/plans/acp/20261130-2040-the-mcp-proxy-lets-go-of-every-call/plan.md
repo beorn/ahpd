@@ -1,7 +1,7 @@
 ---
 title: The MCP proxy lets go of every call
 domain: acp
-status: active
+status: built
 priority: medium
 created: 2026-11-30
 revalidated: 2026-11-30

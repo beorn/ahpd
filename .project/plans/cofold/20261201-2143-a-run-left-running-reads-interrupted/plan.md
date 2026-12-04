@@ -1,7 +1,7 @@
 ---
 title: A run left running reads interrupted
 domain: cofold
-status: active
+status: built
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01

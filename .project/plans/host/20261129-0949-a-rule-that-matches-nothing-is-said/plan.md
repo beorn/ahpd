@@ -1,7 +1,7 @@
 ---
 title: A rule that matches nothing is said
 domain: host
-status: active
+status: built
 priority: low
 created: 2026-11-29
 revalidated: 2026-11-29

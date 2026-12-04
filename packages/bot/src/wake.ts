@@ -6,6 +6,7 @@ import { backTitle, CHAT_PROVIDER, namedBy, NOT_ITS_OWN_FRONT, userOf } from './
 import type { Bag, ChatRequest, Owner } from '@ahpd/sdk';
 import type { ChatMessage, TurnHandle } from './chat.js';
 import type { BackSessions, FrontSessions, CurrentBacks } from './names.js';
+import { folderHere } from './record.js';
 import type { BotRecord } from './record.js';
 import type { BotStore } from './store.js';
 
@@ -86,6 +87,12 @@ export interface WakeSeams {
    * later, and the default one is a file that is read when it is asked for.
    */
   agents(bot: BotRecord): Promise<string>;
+  /**
+   * Bring the `AGENTS.md` in a bot's machine and its record into step before a
+   * Back starts there: the provider's `sync`. Absent where no bot has its
+   * folder in a machine, as in a test of the wake alone.
+   */
+  sync?(bot: BotRecord): Promise<void>;
   /**
    * The Back chat of one Front: the chat of the session whose `tool` origin
    * names the Front chat, or nothing where the session has none yet. Read off
@@ -501,10 +508,13 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
        * The folder before the chat, because the chat starts in it and reads
        * what is there: a bot whose `AGENTS.md` has not been written yet is one
        * that starts without its rules. `prepareFolder` leaves a file that is
-       * there alone, and writes one where there is none. Not for a bot that
-       * works in a computer: its folder is the machine's.
+       * there alone, and writes one where there is none. Not for a bot whose
+       * folder is inside its machine: that folder is the machine's.
        */
-      if (bot.computer === undefined) prepareFolder(bot.workspace, await seams.agents(bot));
+      if (folderHere(bot)) prepareFolder(bot.workspace, await seams.agents(bot));
+      // A folder inside the bot's machine gets an edit that waited, or gives
+      // the record the parts it says now.
+      else await seams.sync?.(bot);
       const back = await seams.startChat(message.session, {
         ...(provider === undefined ? {} : { provider }),
         ...(bot.preset !== undefined || bot.model === undefined ? {} : { model: bot.model }),

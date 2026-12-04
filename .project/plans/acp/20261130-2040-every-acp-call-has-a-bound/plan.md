@@ -1,7 +1,7 @@
 ---
 title: Every ACP call has a bound
 domain: acp
-status: active
+status: built
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30

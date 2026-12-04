@@ -1,7 +1,7 @@
 ---
 title: An MCP answer is bound to its last byte
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

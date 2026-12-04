@@ -164,6 +164,7 @@ const listed = async (state: string, count: number): Promise<void> => {
  * the launcher and the maker, and both state files pointed at the same run.
  */
 const optionsOf = (devState: string, dockerState: string, more: Record<string, unknown> = {}): Record<string, unknown> => ({
+  tools: true,
   command: process.execPath,
   args: [DOCKER],
   env: { DOCKER_FAKE_STATE: dockerState },
@@ -203,7 +204,7 @@ const load = async (pluginOptions: Record<string, unknown>, agents: Agent[] = []
   const dockerState = (pluginOptions['env'] as Record<string, string> | undefined)?.['DOCKER_FAKE_STATE'];
   const before = dockerState === undefined ? 0 : listings(dockerState);
   const result = await loadPlugins(
-    [{ name: SOURCE, options: pluginOptions }],
+    [{ name: SOURCE, options: { ...pluginOptions, tools: true } }],
     {
       base: {
         path: '/tmp/computer-devcontainer',
@@ -1282,7 +1283,7 @@ const holding = (values: Record<string, string>): Vault & { asked: string[] } =>
 const loadVaulted = async (pluginOptions: Record<string, unknown>, agents: Agent[], configDir: string, vault: Vault) => {
   const lines: string[] = [];
   const { options, problems } = await loadPlugins(
-    [{ name: SOURCE, options: pluginOptions }],
+    [{ name: SOURCE, options: { ...pluginOptions, tools: true } }],
     {
       base: { path: '/tmp/computer-devcontainer', agents, resources: fileResources(), vault },
       configDir,

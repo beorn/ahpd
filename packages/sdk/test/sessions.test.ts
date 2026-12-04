@@ -22,7 +22,7 @@ import { fileSessions as openFileSessions, memorySessions } from '../src/session
 import { echo } from '../../../examples/echo/agent.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { Bag } from '../src/types/common.js';
-import type { SessionStore } from '../src/types/sessions.js';
+import type { SessionCreation, SessionStore } from '../src/types/sessions.js';
 import type { Principal, Users } from '../src/types/users.js';
 import type { Agent, Listed } from '../src/types/agent.js';
 import type { MessageAttachment, MessageFrom } from '../src/types/session.js';
@@ -1956,7 +1956,7 @@ it('reports background write failure and strictly commits the same pending row a
   expect(row(join(root, 'blocked', 'sessions'), 'a')).toEqual({ version: 1, id: 'a', flags: ARCHIVED });
   store.close?.();
   expect(fileSessions({ dir }).flags('a')).toBe(ARCHIVED);
-  await expect(store.commit('a')).rejects.toThrow(/closed session store/);
+  await expect(store.commit('a')).rejects.toThrow(/session store is closed/);
 });
 
 /**
@@ -2050,4 +2050,67 @@ it('refuses an owner filter that is not me', async () => {
     method: 'listSessions',
     params: { channel: ROOT, _meta: { 'ahpd.owner': 'team:x' } },
   })).rejects.toMatchObject({ code: -32602 });
+});
+
+const reserved: SessionCreation = { phase: 'reserved', initialPrompt: 'pending', prompt: 'hello', instructions: ['be brief'] };
+
+it('keeps a creation in the row, and reads it back on a reopen', async () => {
+  const dir = join(root, 'sessions');
+  const store = fileSessions({ dir });
+  store.setCreation('a', reserved);
+  await store.commit('a');
+  expect((row(dir, 'a') as { creation: unknown }).creation).toEqual(reserved);
+  store.close?.();
+  const again = fileSessions({ dir });
+  expect(again.creation('a')).toEqual(reserved);
+  again.setCreation('a', { ...reserved, phase: 'complete', initialPrompt: 'settled' });
+  await again.commit('a');
+  // Fork (#37472): one writer per folder, so the reopen follows the close.
+  again.close?.();
+  expect(fileSessions({ dir }).creation('a')).toMatchObject({ phase: 'complete', initialPrompt: 'settled' });
+});
+
+it('keeps a creation in memory, and commits at once', async () => {
+  const store = memorySessions();
+  store.setCreation('a', reserved);
+  await store.commit('a');
+  expect(store.creation('a')).toEqual(reserved);
+  store.setCreation('a', undefined);
+  expect(store.creation('a')).toBeUndefined();
+  expect(store.sessions()).toEqual([]);
+});
+
+it('reads a row with a creation it cannot read as damaged', () => {
+  const dir = join(root, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ version: 1, id: 'a', creation: { phase: 'soon', initialPrompt: 'none' } }));
+  const store = fileSessions({ dir, onProblem: () => {} });
+  expect(store.damaged?.().get('a')).toContain('creation');
+  expect(store.creation('a')).toBeUndefined();
+});
+
+it('rejects a refused commit, keeps the change and still writes the other rows', async () => {
+  const dir = join(root, 'sessions');
+  const said: string[] = [];
+  const store = fileSessions({ dir, onProblem: (message) => said.push(message) });
+  store.setCreation('a', reserved);
+  store.setFlags('b', READ);
+  // A folder where the file goes, with something in it: the write cannot replace it.
+  mkdirSync(join(dir, 'a.json', 'held'), { recursive: true });
+  await expect(store.commit('a')).rejects.toThrow('Could not write');
+  expect(store.creation('a')).toEqual(reserved);
+  expect(row(dir, 'b')).toMatchObject({ flags: READ });
+  rmSync(join(dir, 'a.json'), { recursive: true, force: true });
+  await store.commit('a');
+  expect((row(dir, 'a') as { creation: unknown }).creation).toEqual(reserved);
+});
+
+it('rejects a commit of a damaged row and leaves its file', async () => {
+  const dir = join(root, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), 'broken');
+  const store = fileSessions({ dir, onProblem: () => {} });
+  store.setCreation('a', reserved);
+  await expect(store.commit('a')).rejects.toThrow('left as it is');
+  expect(readFileSync(join(dir, 'a.json'), 'utf8')).toBe('broken');
 });

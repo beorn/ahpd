@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import type { GatewayForward } from './gateway.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createWriteStream, existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,6 +29,13 @@ import type { ArchiveEntry, MadePart, Tarball } from './parts.js';
 import type { Cli, CliOptions, DevContainerConfiguration, Reach } from './devcontainer.js';
 import type { ServerReport } from './servercheck.js';
 import type { LogLevel } from '@ahpd/sdk';
+
+
+/**
+ * What a runtime is asked to run: the SDK's options, and the forward to this
+ * host's model gateway a VM reached over ssh carries on that ssh.
+ */
+export type RuntimeSpawnOptions = SpawnOptions & { forward?: GatewayForward };
 
 /**
  * What a machine is, and what a runtime does with one.
@@ -144,6 +152,10 @@ const volumePiece = (said: string): string => said.toLowerCase().replace(/[^a-z0
  * nothing, and the provider, or the id and the provider - so two machines whose
  * readable names meet, `user:a` with `b-claude` and `user:a-b` with `claude`,
  * still get two volumes.
+ *
+ * A machine kept for a record names the record in the owner's place,
+ * `ahpd-state-<profile>-bot-<slug>-<provider>`, so a bot keeps its own state
+ * apart from its owner's other bots.
  */
 export const stateVolumeOf = (
   machine: { profile?: string; owner?: string; id: string; scope?: 'owner' | 'shared' },
@@ -460,6 +472,14 @@ export interface MachineSpec {
    */
   session?: string;
   /**
+   * The record this machine is kept for, `bot:<slug>`, recorded as a label.
+   *
+   * What a later session of the same record finds the machine by, and what a
+   * release of the record removes; a machine with it carries no disposable
+   * label, so no delay after a session removes it.
+   */
+  keeper?: string;
+  /**
    * The daemon making this machine, recorded as a label beside the session.
    *
    * The daemon's own id rather than a name a person chose, because it is what a
@@ -631,7 +651,7 @@ export interface ComputerRuntime {
    * because "there is no such machine" and "the runtime is not answering" are
    * different answers.
    */
-  how(id: string, asked: SpawnOptions): Promise<Spawn | undefined>;
+  how(id: string, asked: RuntimeSpawnOptions): Promise<Spawn | undefined>;
   /**
    * The URL a machine uses for an address of this host's, or nothing when this
    * runtime has no such address for it.
@@ -1190,6 +1210,17 @@ export const MACHINE_SESSION = 'ahpd.session';
 export const MACHINE_HOST = 'ahpd.host';
 
 /**
+ * The label a machine kept for a record carries, naming that record.
+ *
+ * A bot from a profile runs in one machine for as long as it exists, so the
+ * machine is found again by the bot rather than by a session: every talk with
+ * the bot runs in it, and no delay after a talk removes it. The value is the
+ * record as a keeper is spelled, `bot:<slug>`, and a machine with no such label
+ * is kept for nobody.
+ */
+export const MACHINE_KEEPER = 'ahpd.keeper';
+
+/**
  * A typed reference a label held, or nothing when it names no kind.
  *
  * The shared reader under this file's own word for it: a machine's label said
@@ -1685,6 +1716,15 @@ export const disposableOf = (found: Record<string, unknown>): { profile: string;
 export const sessionOf = (found: Record<string, unknown>): string | undefined => {
   const session = labelsOf(found)[MACHINE_SESSION];
   return typeof session === 'string' && session !== '' ? session : undefined;
+};
+
+/**
+ * The record a machine is kept for, from the record `inspect` answered, or
+ * nothing for a machine kept for none.
+ */
+export const keeperOf = (found: Record<string, unknown>): string | undefined => {
+  const said = labelsOf(found)[MACHINE_KEEPER];
+  return typeof said === 'string' && said !== '' ? said : undefined;
 };
 
 /**
@@ -3446,6 +3486,11 @@ export function dockerRuntime(options: DockerOptions): ComputerRuntime {
       // alone machine answers for.
       if (spec.session !== undefined && spec.session !== '') {
         flags.push('--label', `${MACHINE_SESSION}=${spec.session}`);
+      }
+      // And the record it is kept for, which is how every later session of that
+      // record finds it, and how the record's removal finds it to remove.
+      if (spec.keeper !== undefined && spec.keeper !== '') {
+        flags.push('--label', `${MACHINE_KEEPER}=${spec.keeper}`);
       }
       // And the daemon that is making it, which is the other half of the same
       // question: a leftover has to be matched against this daemon before it is

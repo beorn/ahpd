@@ -1431,6 +1431,9 @@ export function botChatAgent(
         trusted: true,
         userSettings: false,
         ...(bot.computer === undefined ? {} : { computer: bot.computer }),
+        // A source is the bot's own machine, which every talk with it runs in
+        // and its owner pays for; a named machine is shared, and kept for none.
+        ...(bot.computer === undefined || !bot.computer.startsWith('disposable:') ? {} : { machine: { keeper: `bot:${bot.id}`, owner: bot.owner } }),
       };
     },
 

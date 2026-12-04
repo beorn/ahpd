@@ -1,7 +1,7 @@
 ---
 title: A spawned agent gets an allowlisted environment
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02

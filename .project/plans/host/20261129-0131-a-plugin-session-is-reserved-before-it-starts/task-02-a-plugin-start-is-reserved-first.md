@@ -1,6 +1,6 @@
 ---
 title: A plugin start is reserved first
-status: todo
+status: done
 depends: [task-01-a-session-row-keeps-its-creation.md]
 layer: "sdk"
 refs:
@@ -41,3 +41,5 @@ A plugin's start writes a `reserved` row before `named` is called, waits for `na
 - The sdk suite passes through the test queue.
 
 ## Resume
+
+`beginSession` writes the `reserved` row and commits it before `named`, awaits `named`, then moves the phase to `admitted` and `complete`, and the first prompt to `admitted` and `settled`. A rejecting `named` makes no backend and leaves the row reserved. `plugin-start-session.test.ts` and `plugin-session-owner.test.ts` pass.

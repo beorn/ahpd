@@ -1,7 +1,7 @@
 ---
 title: A plugin adds operations to kinds it did not register
 domain: plugin
-status: active
+status: built
 priority: high
 created: 2026-11-26
 revalidated: 2026-11-26

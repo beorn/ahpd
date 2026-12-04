@@ -113,13 +113,9 @@ export function memorySessions(): SessionStore & Held {
   };
 
   return {
-    commit: async () => {},
     creation: (id) => rows.get(id)?.creation,
-    setCreation: (id, value) => {
-      const creation = creationOf(value);
-      if (creation === undefined) throw new Error(`Invalid creation intent for session ${id}`);
-      patch(id, { creation: structuredClone(creation) });
-    },
+    setCreation: (id, value) => { patch(id, { creation: value === undefined ? undefined : structuredClone(value) }); },
+    commit: async () => {},
     flags: (id) => rows.get(id)?.flags ?? 0,
     setFlags: (id, value) => { patch(id, { flags: value === 0 ? undefined : value }); },
     config: (id) => rows.get(id)?.config,
@@ -672,6 +668,7 @@ const empty = (row: Row): boolean =>
 interface Saved {
   version: 1;
   id: string;
+  /** How far a plugin-started session's creation got. */
   creation?: SessionCreation;
   flags?: number;
   config?: Record<string, unknown>;
@@ -737,7 +734,13 @@ interface Saved {
   changes?: ChangesSummary;
 }
 
-/** The creation facts must survive a write without dropping a request field. */
+/**
+ * A creation as a file holds it, or nothing where it is not one.
+ *
+ * A row whose creation this cannot read is damaged as a whole, because a
+ * creation guessed at could make a second session or send a first prompt twice.
+ * Fork: every request field is checked whole, so a write never drops one.
+ */
 const creationOf = (value: unknown): SessionCreation | undefined => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const held = value as Partial<SessionCreation>;
@@ -982,46 +985,71 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     };
   };
 
-  const save = (strict = false, ids?: readonly string[]): void => {
-    if (closed) {
-      if (strict) throw new Error(`Cannot commit closed session store ${dir}`);
+  /** Write or remove one session's file. It throws where the write fails. */
+  const writeOne = (id: string): void => {
+    const file = join(dir, fileNameOf(id));
+    if (damaged.has(id)) throw new Error(`Did not write ${file}: it cannot be read, so it is left as it is.`);
+    const row = rowOf(id);
+    // Nothing left to say about this one, which is a session disposed or a
+    // flag read and cleared: its file goes with it.
+    if (row === undefined) {
+      rmSync(file, { force: true });
       return;
     }
-    try { owned(); }
-    catch (error) {
-      if (strict) throw error;
-      const message = `Could not write session store ${dir}: ${error instanceof Error ? error.message : String(error)}`;
-      told(message);
-      return;
-    }
-    const waiting = ids === undefined ? [...dirty] : ids.filter((id) => dirty.has(id));
+    // The folder is made at 0700: every file under it holds a person's
+    // session, which is nobody else's business on a host with more than one
+    // person on it.
+    writeJsonAtomic(file, row, { dirMode: 0o700 });
+  };
+
+  /**
+   * Write every waiting row. A row that fails does not stop the others, and is
+   * left waiting where `keep` names it, so a commit can retry it.
+   */
+  const save = (keep?: string): Error | undefined => {
+    if (closed) return undefined;
+    const waiting = [...dirty];
+    dirty.clear();
+    let refused: Error | undefined;
     for (const id of waiting) {
-      const file = join(dir, fileNameOf(id));
+      try { writeOne(id); }
+      catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        const file = join(dir, fileNameOf(id));
+        // Fork (#37472): a row that failed stays waiting, so the next strict flush or commit retries it.
+        if (!damaged.has(id)) dirty.add(id);
+        if (id === keep) refused = damaged.has(id) ? failure : new Error(`Could not write ${file}: ${failure.message}`);
+        else told(damaged.has(id) ? failure.message : `Could not write ${file}: ${failure.message}`);
+      }
+    }
+    return refused;
+  };
+
+  /**
+   * Fork (#37472, FORK-PATCHES "session store, owned creation and reservations"): `flush` and `close` write every
+   * waiting row or throw, rather than only telling the diagnostic callback. A damaged file is told and left, as
+   * the timed write leaves it; a closed store or a lost folder lock refuses.
+   */
+  const saveAll = (): void => {
+    if (closed) throw new Error(`Cannot commit closed session store ${dir}`);
+    owned();
+    const failures: string[] = [];
+    for (const id of [...dirty]) {
       if (damaged.has(id)) {
-        told(`Did not write ${file}: it cannot be read, so it is left as it is.`);
+        told(`Did not write ${join(dir, fileNameOf(id))}: it cannot be read, so it is left as it is.`);
         continue;
       }
-      const row = rowOf(id);
       try {
-        // Nothing left to say about this one, which is a session disposed or a
-        // flag read and cleared: its file goes with it.
-        if (row === undefined) {
-          rmSync(file, { force: true });
-          dirty.delete(id);
-          continue;
-        }
-        // The folder is made at 0700: every file under it holds a person's
-        // session, which is nobody else's business on a host with more than one
-        // person on it.
-        writeJsonAtomic(file, row, { dirMode: 0o700 });
+        writeOne(id);
         dirty.delete(id);
       }
       catch (error) {
-        const message = `Could not write ${file}: ${error instanceof Error ? error.message : String(error)}`;
+        const message = `Could not write ${join(dir, fileNameOf(id))}: ${error instanceof Error ? error.message : String(error)}`;
         told(message);
-        if (strict) throw new Error(message, { cause: error });
+        failures.push(message);
       }
     }
+    if (failures.length > 0) throw new Error(failures.join('; '));
   };
 
   const later = (): void => {
@@ -1319,12 +1347,18 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     creation: (id) => inner.creation(id),
     setCreation: (id, value) => { touched(id, () => { inner.setCreation(id, value); }); },
     commit: async (id) => {
+      if (closed) throw new Error(`The session store is closed, so ${id} was not written.`);
       if (writing !== undefined) {
         clearTimeout(writing);
         writing = undefined;
       }
-      save(true, [id]);
-      if (dirty.size > 0) later();
+      // Written whether or not a timer already took it, so a retry after a
+      // refusal writes the row again.
+      if (heard.has(id) || damaged.has(id)) dirty.add(id);
+      // Rows that failed other than this one are told, as a timed write tells
+      // them, and are still written for the part that worked.
+      const refused = save(id);
+      if (refused !== undefined) throw refused;
     },
     flags: (id) => inner.flags(id),
     config: (id) => inner.config(id),
@@ -1458,7 +1492,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         clearTimeout(writing);
         writing = undefined;
       }
-      save(true);
+      saveAll();
     },
     close: () => {
       if (closed) return;
@@ -1471,7 +1505,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // this process is refused as a second writer. The error still reaches
       // the caller.
       try {
-        save(true);
+        saveAll();
         // The exact scope includes the session's backend and chat records.
         if (removeOnClose && joined !== undefined && inner.rowOf(joined.innerId) === undefined && damaged.size === 0) {
           rmSync(dir, { recursive: true });

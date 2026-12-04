@@ -146,7 +146,7 @@ describe('the flags of a run', () => {
     expect(said.stderr).toContain('automations in memory, schedules do not fire');
     expect(said.stderr).toContain('plugins echo-plugin');
     expect(said.stderr).toContain('token: from --connection-token');
-    expect(said.stderr).toContain('advanced tools: offered to every session');
+    expect(said.stderr).toContain('advancedTools is dropped in 0.18');
     expect(said.stderr).toContain('session tools: offered to claude');
     expect(said.stderr).toContain(`wire to ${wire}`);
     // The capture is opened as the run starts, so a `--wire` that was read is

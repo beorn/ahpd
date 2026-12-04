@@ -1,7 +1,7 @@
 ---
 title: An attachments wait names its state
 domain: container
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

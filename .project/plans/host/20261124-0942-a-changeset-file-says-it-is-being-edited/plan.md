@@ -1,7 +1,7 @@
 ---
 title: A changeset file says it is being edited
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-24
 revalidated: 2026-11-24

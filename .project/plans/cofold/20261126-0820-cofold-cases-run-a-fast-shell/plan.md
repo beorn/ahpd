@@ -1,7 +1,7 @@
 ---
 title: Cofold cases run their shell calls through a fast shell
 domain: cofold
-status: active
+status: built
 priority: high
 created: 2026-11-26
 revalidated: 2026-11-26

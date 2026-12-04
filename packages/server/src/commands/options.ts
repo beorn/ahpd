@@ -782,7 +782,7 @@ export const serverFields = {
   advancedTools: {
     type: 'boolean',
     title: 'Advanced tools',
-    description: "Offer the tools that declare they need advanced permission, such as the computer's three.",
+    description: "Deprecated, dropped in 0.18: turns on the computer plugin's tools. Set the option tools of @ahpd/computer instead.",
   },
   sessionTools: {
     type: 'boolean',

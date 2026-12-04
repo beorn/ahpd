@@ -1,13 +1,13 @@
 import { readdirSync, rmSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { RpcError } from '@ahpd/sdk';
-import { covers, ownerFilter, ownsSession } from '@ahpd/sdk';
-import { instructionsProblem } from './agents.js';
-import { AGENTS_FILE, fromAgents, makeFolder, partsOf, readAgentsFile, writeAgentsFile } from './folder.js';
-import { CHAT_PROVIDER, NOT_ITS_OWN_FRONT } from './names.js';
+import { computerId, covers, machinePathOf, ownerFilter, ownsSession, refusalReason } from '@ahpd/sdk';
+import { instructionsProblem, readAgents, writeAgents } from './agents.js';
+import { AGENTS_FILE, CLAUDE_FILE, fromAgents, makeFolder, partsOf, readAgentsFile, writeAgentsFile } from './folder.js';
+import { CHAT_PROVIDER, NOT_ITS_OWN_FRONT, namedBy } from './names.js';
 import { talkerOf } from './talks.js';
 import {
-  ALREADY_EXISTS, BOT_BODIES, BOT_COLORS, checkRecord, isSlug,
+  ALREADY_EXISTS, BOT_BODIES, BOT_COLORS, checkRecord, folderHere, isSlug,
 } from './record.js';
 import type { InstructionsIn, Yaml } from './agents.js';
 import type { BotCatalogue } from './catalogue.js';
@@ -16,7 +16,7 @@ import type { Talks } from './talks.js';
 import type { BotStore } from './store.js';
 import type { BotTemplates } from './template.js';
 import type {
-  Bag, Entry, Metadata, Owner, Principal, Read, ResourceChange, ResourceProvider, SchemeDescription,
+  Bag, Entry, MachineFileRead, MachinePlace, MachinePlaceAsked, Metadata, Owner, Principal, Read, ResourceChange, ResourceProvider, SchemeDescription,
   Watcher, WatchOptions, Write,
 } from '@ahpd/sdk';
 
@@ -140,7 +140,28 @@ export interface BotOptions {
    * alone.
    */
   talks?: Talks;
+  /**
+   * Whether a bot may name this value as its machine, and where its folder is
+   * there: the host's `placeMachine`, asked about the one value a write names.
+   * Absent on a host that cannot say, where a bot that names a machine is
+   * refused rather than kept unchecked.
+   */
+  placeMachine?(value: string, asked: MachinePlaceAsked): Promise<MachinePlace>;
+  /** Remove the machine kept for a bot that is gone, `bot:<slug>`; absent where nothing keeps one. */
+  releaseMachine?(keeper: string): Promise<void>;
+  /**
+   * Read and write one file in a bot's own machine: the host's
+   * `readMachineFile` and `writeMachineFile`, which refuse a machine kept for
+   * another bot. Absent on a host that cannot, where every edit of a bot whose
+   * folder is inside its machine waits.
+   */
+  readMachineFile?(value: string, keeper: string, path: string): Promise<MachineFileRead>;
+  writeMachineFile?(value: string, keeper: string, path: string, text: string): Promise<boolean>;
 }
+
+/** Whether a value has the shape of a bot's machine: a disposable profile, or a machine by its id. */
+const machineShaped = (value: string): boolean =>
+  (value.startsWith('disposable:') && value.slice('disposable:'.length).trim() !== '') || computerId(value) !== undefined;
 
 /**
  * What this provider implements.
@@ -169,6 +190,13 @@ export interface BotProvider extends ResourceProvider {
   watch(uri: string, options: WatchOptions, onChange: (changes: ResourceChange[]) => void, reader?: Principal): Promise<Watcher>;
   describe(): SchemeDescription;
   authorize(uri: string, reader: Principal | undefined): Promise<boolean>;
+  /**
+   * Bring a bot's `AGENTS.md` in its machine and its record into step, before
+   * a Back starts: a waiting edit is written, and otherwise the file's parts
+   * are kept as the last parts. Nothing for a bot whose folder is on this host,
+   * and nothing while the machine is offline.
+   */
+  sync(bot: BotRecord): Promise<void>;
 }
 
 /** A URI of this scheme, as a URL reads it. */
@@ -269,7 +297,7 @@ const manifest = (hostName: string) => ({
     model: { type: 'string', description: 'The model it asks for.' },
     preset: { type: 'string', description: 'The session preset it starts from.' },
     workspace: { type: 'string', description: 'The folder it works in, under the plugin root. Its own, and never moved.' },
-    computer: { type: 'string', description: 'The machine it runs in.' },
+    computer: { type: 'string', description: 'The machine it runs in for its whole life: disposable:<profile> for one of its own, or computer://<id> for one it shares. Needs computer:write.' },
     // Named here because a write takes it, and a schema a client follows says
     // every field the receiver accepts, as the schemas VS Code publishes do.
     connectors: {
@@ -498,8 +526,9 @@ export function botProvider(options: BotOptions): BotProvider {
    * A make that names no folder is refused when `<root>/<slug>` already has
    * files: the root is shared by every host of this user, and a folder with
    * files may be another host's bot, whose `AGENTS.md` is the one copy of its
-   * persona. A make that names the folder takes it on purpose. A bot on a
-   * computer has no folder on this host, so its make is not checked.
+   * persona. A make that names the folder takes it on purpose. A bot whose
+   * folder is inside its machine has no folder on this host, so its make is not
+   * checked.
    */
   const workspaceFor = (slug: string, asked: string | undefined, existing?: BotRecord, onComputer = false): string => {
     const workspace = asked ?? existing?.workspace ?? join(root, slug);
@@ -522,7 +551,89 @@ export function botProvider(options: BotOptions): BotProvider {
     return workspace;
   };
 
+  /** Where one of a bot's files is in its machine: its folder's own path there. */
+  const inMachine = (bot: BotRecord, file: string): string => machinePathOf(join(bot.workspace, file));
+
+  /**
+   * Write a bot's parts into its `AGENTS.md` in its machine, keeping what else
+   * the file says, or give it the file its template makes where it has none.
+   *
+   * `true` when it was written, and `false` for a machine the host cannot reach
+   * now. A machine that is not the bot's own is refused by the host, and that
+   * sentence is the refusal this throws.
+   */
+  const writeInMachine = async (bot: BotRecord): Promise<boolean> => {
+    const { readMachineFile, writeMachineFile } = options;
+    if (bot.computer === undefined || readMachineFile === undefined || writeMachineFile === undefined) return false;
+    const keeper = `bot:${bot.id}`;
+    try {
+      const read = await readMachineFile(bot.computer, keeper, inMachine(bot, AGENTS_FILE));
+      if (!read.online) return false;
+      const was = read.text ?? await options.agents(bot);
+      const text = writeAgents(options.yaml, was.endsWith('\n') ? was : `${was}\n`, partsOf(bot), options.instructionsIn);
+      if (!await writeMachineFile(bot.computer, keeper, inMachine(bot, AGENTS_FILE), text)) return false;
+      // Claude reads `CLAUDE.md`, which names the file, as a folder here has it.
+      if (read.text === undefined) await writeMachineFile(bot.computer, keeper, inMachine(bot, CLAUDE_FILE), '@AGENTS.md\n');
+      return true;
+    }
+    catch (error) {
+      throw new RpcError(-32009, error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  /** A bot whose record changed outside a write, told as a write is. */
+  const kept = async (bot: BotRecord, before: BotRecord): Promise<void> => {
+    await store.put(bot);
+    told('updated', bot);
+    options.catalogue?.put(bot, before);
+  };
+
   return {
+    sync: async (given) => {
+      const bot = store.get(given.id) ?? given;
+      if (folderHere(bot) || bot.computer === undefined || options.readMachineFile === undefined) return;
+      /*
+       * An edit made while the machine was offline is the newest word, so it
+       * is written over the file, and the record stops waiting.
+       */
+      if (bot.agentsWaiting === true) {
+        if (!await writeInMachine(bot)) return;
+        const { agentsWaiting: _waited, ...done } = bot;
+        await kept(done, bot);
+        return;
+      }
+      /*
+       * Otherwise the file is the bot's own writing, and its parts are what
+       * the record keeps as the last parts: what a read answers while the
+       * machine is offline. A machine with no file yet is given one.
+       */
+      let read: MachineFileRead;
+      try {
+        read = await options.readMachineFile(bot.computer, `bot:${bot.id}`, inMachine(bot, AGENTS_FILE));
+      }
+      catch (error) {
+        throw new RpcError(-32009, error instanceof Error ? error.message : String(error));
+      }
+      if (!read.online) return;
+      if (read.text === undefined) {
+        await writeInMachine(bot);
+        return;
+      }
+      const parts = readAgents(options.yaml, read.text, options.instructionsIn);
+      const said = (one: string): string | undefined => (one.trim() === '' ? undefined : one);
+      const { description: _description, instructions: _instructions, ...rest } = bot;
+      const description = said(parts.description);
+      const instructions = said(parts.instructions);
+      const last: BotRecord = {
+        ...rest,
+        name: said(parts.name) ?? bot.name,
+        ...(description === undefined ? {} : { description }),
+        ...(instructions === undefined ? {} : { instructions }),
+      };
+      if (last.name === bot.name && last.description === bot.description && last.instructions === bot.instructions) return;
+      await kept(last, bot);
+    },
+
     describe: (): SchemeDescription => ({
       title: 'Bot',
       description: 'A bot a person keeps on this host, with a workspace of its own.',
@@ -682,6 +793,36 @@ export function botProvider(options: BotOptions): BotProvider {
       if (named !== undefined && await options.templates.text(named) === undefined) {
         throw new RpcError(-32602, `The template ${named} does not exist.`);
       }
+      /*
+       * The machine a write names, checked before anything is kept: a make, and
+       * an edit that names another one. A bot runs in its machine for its whole
+       * life, so the person who names one is told here rather than whoever
+       * opens its first talk.
+       *
+       * The shape first, then the grant, which is the maker's whatever owner
+       * the bot is made for: a source is a machine made for the bot, and a
+       * named machine is one the bot's talks run in. A reader who is nobody is
+       * this host, which may name any. Then the host, about this one value:
+       * whether it is there, and whether the bot's folder is mounted there or
+       * inside it.
+       */
+      const workspace = draft.workspace ?? existing?.workspace ?? join(root, slug);
+      let machineFolder = draft.computer === undefined ? undefined : existing?.machineFolder;
+      if (draft.computer !== undefined && draft.computer !== existing?.computer) {
+        const value = draft.computer.trim();
+        if (!machineShaped(value)) {
+          throw new RpcError(-32602, `${value} is not a machine a bot runs in; name disposable:<profile> or computer://<id>`);
+        }
+        if (reader !== undefined && !reader.can('computer:write')) {
+          throw new RpcError(-32009, `${refusalReason(reader.id, 'computer:write')}, and a bot that names ${value} runs in a machine made or used for it`);
+        }
+        const placed = options.placeMachine === undefined
+          ? { refusal: `This host cannot say whether ${value} is a machine to run in, so a bot cannot name it here` }
+          : await options.placeMachine(value, { keeper: `bot:${slug}`, folder: resolve(workspace) });
+        if ('refusal' in placed) throw new RpcError(-32602, placed.refusal);
+        machineFolder = placed.folder;
+      }
+      const here = folderHere({ ...(draft.computer === undefined ? {} : { computer: draft.computer }), ...(machineFolder === undefined ? {} : { machineFolder }) });
       const now = new Date().toISOString();
       const record: BotRecord = {
         id: slug,
@@ -695,8 +836,9 @@ export function botProvider(options: BotOptions): BotProvider {
         ...(draft.provider === undefined ? {} : { provider: draft.provider }),
         ...(draft.model === undefined ? {} : { model: draft.model }),
         ...(draft.preset === undefined ? {} : { preset: draft.preset }),
-        workspace: workspaceFor(slug, draft.workspace, existing, draft.computer !== undefined),
+        workspace: workspaceFor(slug, draft.workspace, existing, !here),
         ...(draft.computer === undefined ? {} : { computer: draft.computer }),
+        ...(machineFolder === undefined ? {} : { machineFolder }),
         ...(draft.connectors === undefined ? {} : { connectors: draft.connectors }),
         owner: whose,
         createdAt: existing?.createdAt ?? now,
@@ -711,6 +853,19 @@ export function botProvider(options: BotOptions): BotProvider {
       const wrong = instructionsProblem(record.instructions ?? '', options.instructionsIn);
       if (wrong !== undefined) throw new RpcError(-32602, wrong);
       /*
+       * A machine of the bot's own is made from its profile and prepared for
+       * the agent it was made for, so an edit that names another agent - as
+       * the record resolves it, a preset before a provider - or another
+       * `computer` releases it: the next talk makes one from the new profile,
+       * for the new agent, and a bot moved to a shared machine leaves none
+       * behind. A shared `computer://` machine is no bot's to release. The
+       * folder this host mounts and the state volume stay; a folder that was
+       * inside the machine went with it, so its file waits for the next.
+       */
+      const remade = existing !== undefined && existing.computer?.startsWith('disposable:') === true
+        && (existing.computer !== record.computer || namedBy(existing).agent !== namedBy(record).agent);
+      if (remade) await options.releaseMachine?.(`bot:${slug}`);
+      /*
        * The file is written before the record, because the file is the one copy
        * of the persona: a record written over a file that never got the parts
        * would be the only copy of them, which is the thing this removes.
@@ -722,11 +877,11 @@ export function botProvider(options: BotOptions): BotProvider {
        * does a make that names a folder with a file already there. A make that
        * names no folder never gets here with one: `workspaceFor` refuses it.
        *
-       * A bot on a computer has no folder on this host, so it is the one bot
-       * whose record keeps the parts: its file is on a machine this write does
-       * not reach.
+       * A bot whose folder is inside its machine has no folder on this host,
+       * so it is the one bot whose record keeps the parts: its file is on a
+       * machine this write does not reach.
        */
-      if (record.computer === undefined) {
+      if (here) {
         // A file this host cannot read would be written over as if it were
         // empty, and its text is the bot's: the write is refused instead.
         const file = readAgentsFile(record.workspace, options.yaml, options.instructionsIn);
@@ -739,6 +894,14 @@ export function botProvider(options: BotOptions): BotProvider {
         else {
           writeAgentsFile(record.workspace, options.yaml, partsOf(record), options.instructionsIn);
         }
+      }
+      /*
+       * A bot whose folder is inside its machine has its file written there
+       * while the machine is online. Offline, the record keeps the edit as
+       * waiting, and the next start of a Back writes it.
+       */
+      else if (remade || !await writeInMachine(record)) {
+        record.agentsWaiting = true;
       }
       await store.put(record);
       told(existing === undefined ? 'added' : 'updated', record);
@@ -777,6 +940,9 @@ export function botProvider(options: BotOptions): BotProvider {
        * The work folder under the plugin root is not in here, so it survives.
        */
       rmSync(join(options.botsDir, held.slug), { recursive: true, force: true });
+      // And the machine kept for it, which lives as long as the bot and goes
+      // with it. A machine it shares is no bot's, and stays.
+      if (bot.computer !== undefined) await options.releaseMachine?.(`bot:${bot.id}`);
       told('deleted', bot);
       options.catalogue?.remove(bot);
     },

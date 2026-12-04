@@ -1,7 +1,7 @@
 ---
 title: A stdio host leaves out its listeners
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-11-27
 revalidated: 2026-11-27

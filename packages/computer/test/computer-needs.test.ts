@@ -108,7 +108,7 @@ const configHome = (): string =>
 
 const load = async (pluginOptions: Record<string, unknown>, agents: Agent[] = [], vault?: Vault) => {
   const result = await loadPlugins(
-    [{ name: SOURCE, options: pluginOptions }],
+    [{ name: SOURCE, options: { ...pluginOptions, tools: true } }],
     { base: base(agents, vault), configDir: configHome(), cwd: REPO, log: () => {} },
   );
   keeping(result.options);
@@ -893,6 +893,7 @@ it('reads an agent need whose default names a secret, for the machine\'s owner a
     [{
       name: SOURCE,
       options: {
+        tools: true,
         command: process.execPath,
         args: [FIXTURE],
         env: { DOCKER_FAKE_STATE: state },
@@ -1135,7 +1136,7 @@ const VAULTED: Record<string, MachineNeed> = {
 const loadLogged = async (pluginOptions: Record<string, unknown>, vault: Vault) => {
   const lines: string[] = [];
   const { options, problems } = await loadPlugins(
-    [{ name: SOURCE, options: pluginOptions }],
+    [{ name: SOURCE, options: { ...pluginOptions, tools: true } }],
     { base: base([agent('claude', VAULTED)], vault), configDir: configHome(), cwd: REPO, log: (line) => { lines.push(line); } },
   );
   expect(problems).toEqual([]);
@@ -1329,7 +1330,7 @@ const loadParts = async (
   const { options, problems } = await loadPlugins(
     [{
       name: SOURCE,
-      options: { command: process.execPath, args: [FIXTURE], env: { DOCKER_FAKE_STATE: state }, sessionSetting: false, profiles: { box: profile }, ...more },
+      options: { tools: true, command: process.execPath, args: [FIXTURE], env: { DOCKER_FAKE_STATE: state }, sessionSetting: false, profiles: { box: profile }, ...more },
     }],
     { base: base(agents), configDir: configHome(), cwd: REPO, log: (line) => { lines.push(line); } },
   );

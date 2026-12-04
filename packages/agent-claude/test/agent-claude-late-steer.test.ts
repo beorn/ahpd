@@ -873,3 +873,33 @@ it('keeps the turn open through a result that names no prompt, and hands the CLI
   await settle(100);
   expect(sdk.handed.map((one) => one.uuid)).toEqual([TURN, STEER]);
 });
+
+/*
+ * A command the CLI runs of its own while no turn of the host's is open, such
+ * as its answer to a background task's notification. The host shows it as a
+ * turn of its own, and that turn ends at the command's result, which names no
+ * prompt: only a result inside a host turn that still waits on its own prompt
+ * is skipped. Before, the turn stayed open for good and the session read busy.
+ */
+it('ends a turn the CLI opened for its own command at that command\'s result', async () => {
+  const live = await hosted('cli-own-turn');
+  const TURN = '1d4cb0b7-81c5-4122-9498-431be2c0ae6d';
+  const frames = fixture('claude-steer-background-2-1-325.jsonl');
+  const endOfTurn = frames.findIndex((frame) => frame.type === 'result') + 1;
+  const own = frames.slice(frames.findIndex((frame, at) => at > 57 && frame.type === 'system' && frame.subtype === 'init'));
+  live.start(TURN, SLEEP_DONE_TEXT);
+  await settle(100);
+  sdk.push(...frames.slice(0, endOfTurn));
+  await settle(100);
+  expect((await live.state()).activeTurn).toBeUndefined();
+
+  // The task's end, said while no turn is open, so the CLI's command opens one as its notice.
+  const notice = frames.find((frame) => frame.type === 'system' && frame.subtype === 'task_notification');
+  sdk.push(...(notice === undefined ? [] : [notice]), ...own);
+  await settle(100);
+  const state = await live.state();
+  expect(state.activeTurn).toBeUndefined();
+  const turns = (state.turns as Bag[]) ?? [];
+  expect(turns).toHaveLength(2);
+  expect(turns[1]?.state).toBe('complete');
+});
