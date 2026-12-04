@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { childEnvPassProblems, childEnvironment } from '@ahpd/sdk';
-import { gatewayInside, trustedPass } from '../src/gatewayrelay.js';
+import { gatewayInside } from '../src/gatewayrelay.js';
 import { posix } from '../../../tools/posix.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 import { WAIT_MS } from '../../../tools/wait.ts';
@@ -25,7 +25,11 @@ afterEach(async () => {
   for (const one of folders.splice(0)) clearFolder(one);
 });
 
-it('passes the variables it is told of to its agents, and takes the three out of its own environment', async () => {
+// Fork divergence (#38120, @cpo/host 7a7237d5): upstream #678 passes the gateway's token to the agents; the fork keeps
+// its strict credential hold-back (a94f0a94d), since nothing in a start proves an outer host's gateway made it. That
+// hold-back covers a provider's whole namespace (`looksLikeCredentialName`), so the base URL is held back as well; a
+// gateway name outside it still passes (gateway-child-env.test.ts).
+it('reads the variables it is told of, holds a provider\'s back from its agents, and takes the three out of its own environment', async () => {
   const env: NodeJS.ProcessEnv = {
     PATH: '/usr/bin',
     ANTHROPIC_API_KEY: TOKEN,
@@ -37,10 +41,9 @@ it('passes the variables it is told of to its agents, and takes the three out of
   const inside = await gatewayInside(env);
   expect(inside?.pass).toEqual(['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL']);
   expect(env.AHPD_GATEWAY_VARIABLES).toBeUndefined();
-  // Fork (#38120): the host passes them as its own trusted entries.
-  const child = childEnvironment(env, trustedPass(inside!)).env;
-  expect(child.ANTHROPIC_API_KEY).toBe(TOKEN);
-  expect(child.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:34567');
+  const child = childEnvironment(env, inside?.pass).env;
+  expect(child.ANTHROPIC_API_KEY).toBeUndefined();
+  expect(child.ANTHROPIC_BASE_URL).toBeUndefined();
 });
 
 it('still holds back a credential a configured entry names, and refuses the trusted spelling from configuration (fork, #38120)', () => {

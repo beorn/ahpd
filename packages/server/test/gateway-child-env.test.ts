@@ -1,7 +1,9 @@
 /*
- * Fork (#38120, @dev/6 b1a4c50c and 58f99735): what a nested host started
- * through the outer host's model gateway hands its agents, read through the
- * real daemon start - not a helper.
+ * Fork (#38120, @dev/6 b1a4c50c, @cpo/host 7a7237d5): what a host started
+ * with the outer host's model gateway variables hands its agents, read through
+ * the real daemon start - not a helper. The gateway's names reach the one
+ * effective list every consumer reads, and the fork's strict hold-back still
+ * keeps a credential-looking one out, as it keeps an ambient one out.
  *
  * The daemon is started over stdio, the shape every nested start has, with a
  * synthetic token and URL named in `AHPD_GATEWAY_VARIABLES`, an ambient
@@ -72,14 +74,14 @@ const host = (env: Record<string, string>, childEnvPass?: string[]): Promise<{ s
   });
 };
 
-it('hands its agents the gateway\'s own token and URL, and no ambient credential', async () => {
+it('hands its agents the gateway\'s URL, and neither the gateway\'s token nor an ambient credential', async () => {
   const { seen, said } = await host({
     [KEY]: TOKEN,
     [URL_NAME]: 'http://127.0.0.1:45678',
     [AMBIENT]: 'ambient-value',
     AHPD_GATEWAY_VARIABLES: `${KEY},${URL_NAME}`,
   });
-  expect(seen, said).toEqual({ [KEY]: TOKEN, [URL_NAME]: 'http://127.0.0.1:45678', [AMBIENT]: null });
+  expect(seen, said).toEqual({ [KEY]: null, [URL_NAME]: 'http://127.0.0.1:45678', [AMBIENT]: null });
 }, 30000);
 
 it('hands nothing of a credential-looking variable when no gateway names it', async () => {
@@ -87,9 +89,9 @@ it('hands nothing of a credential-looking variable when no gateway names it', as
   expect(seen, said).toEqual({ [KEY]: null, [URL_NAME]: null, [AMBIENT]: null });
 }, 30000);
 
-it('stops on a configured childEnvPass that spells a trusted entry', async () => {
-  const { seen, said, code } = await host({ [KEY]: TOKEN, AHPD_GATEWAY_VARIABLES: KEY }, [`=${KEY}`]);
+it.each([KEY, `=${KEY}`])('stops on a configured childEnvPass entry %s for the gateway\'s credential', async (entry) => {
+  const { seen, said, code } = await host({ [KEY]: TOKEN, AHPD_GATEWAY_VARIABLES: KEY }, [entry]);
   expect(code).not.toBe(0);
   expect(seen).toBeUndefined();
-  expect(said).toContain(`=${KEY}`);
+  expect(said).toContain(entry);
 }, 30000);

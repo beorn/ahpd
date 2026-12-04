@@ -10,7 +10,7 @@
 
 import { serviceIdentityEnvironment } from '../service-identity.js';
 import { ASK_INDEX_SIGN_METHOD, askIndexSigner, redactAskIndexSignerReply } from '../ask-index-signer.js';
-import { gatewayInside, trustedPass } from '../gatewayrelay.js';
+import { gatewayInside } from '../gatewayrelay.js';
 import { hostname } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -417,16 +417,16 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * to its agents, and a forwarded socket is relayed to a loopback port. Taken
    * out of the environment at once.
    *
-   * Fork (#38120, @dev/6 b1a4c50c and 58f99735): read before the one effective
-   * list below, so its names reach every consumer of that list - the host's
-   * options, the plugins' base, the terminals' base and the warnings. Only a
-   * host started over stdio, which is how every nested start is made
-   * (`@ahpd/computer` `--stdio`), passes them as trusted entries
-   * (`trustedPass`); a host started any other way passes them as plain ones,
-   * so a credential-looking name stays held back.
+   * Fork (#38120, @dev/6 b1a4c50c, @cpo/host 7a7237d5): read before the one
+   * effective list below, so its names reach every consumer of that list - the
+   * host's options, the plugins' base, the terminals' base and the warnings -
+   * as plain entries. The fork keeps its strict credential hold-back
+   * (`a94f0a94d`): nothing in a start proves it came from an outer host's
+   * gateway, so a credential-looking name is held back here too and upstream
+   * #678's token forwarding does not reach the agents.
    */
   const inside = await gatewayInside(process.env);
-  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass, ...(inside === undefined ? [] : options.stdio === true ? trustedPass(inside) : inside.pass)];
+  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass, ...(inside === undefined ? [] : inside.pass)];
   delete process.env[JOINED_SESSION_ENV];
   if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
     stop('A joined session needs a persistent stdio host');

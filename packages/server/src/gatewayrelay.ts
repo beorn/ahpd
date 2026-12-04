@@ -44,12 +44,6 @@ const namesIn = (value: string | undefined): string[] =>
  * the relay listening when a socket was forwarded. Nothing for a host started
  * any other way.
  */
-/**
- * Fork (#38120, decision pending @cto): the gateway's names as the host's own trusted `childEnvPass` entries,
- * which pass a credential-looking name a configured entry never can.
- */
-export const trustedPass = (inside: Pick<GatewayInside, 'pass'>): string[] => inside.pass.map((name) => `=${name}`);
-
 export const gatewayInside = async (env: NodeJS.ProcessEnv = process.env): Promise<GatewayInside | undefined> => {
   const pass = namesIn(env[GATEWAY_VARIABLES]);
   const socket = env[GATEWAY_SOCKET];
