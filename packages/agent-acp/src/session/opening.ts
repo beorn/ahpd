@@ -4,8 +4,9 @@ import { childEnvironment, highteaTools, idOf, machineAsked, machineBase, machin
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
+import { connectEmbeddedClaude, embeddedClaudeEntry } from '../embedded-claude.js';
 import { callPartOf, HOST_TOOLS, ready } from '../mapping.js';
-import type { AcpConnection, AcpOptions } from '../types.js';
+import type { AcpConnection, AcpConnectionOptions, AcpOptions } from '../types.js';
 import { bag, messageOf } from './common.js';
 import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
@@ -815,6 +816,13 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       const told = moved === undefined ? cwd : machinePathOf(cwd);
       const prefix = options.env?.HAB_ACP_PID_PREFIX;
+      const embedded = embeddedClaudeEntry(options.command);
+      if (embedded !== undefined && (moved !== undefined || start.terminals === undefined)) {
+        throw new Error(`${provider}: the embedded Claude bridge needs a local conversation terminal`);
+      }
+      if (embedded !== undefined && (prefix !== undefined || options.spawnGuard !== undefined)) {
+        throw new Error(`${provider}: the embedded Claude bridge cannot inherit child-process custody`);
+      }
       if (options.spawnGuard !== undefined && options.env?.HAB_ACP_SPAWN_GUARD !== undefined) {
         throw new Error(`${provider}: a record cannot configure HAB_ACP_SPAWN_GUARD; the host projects each occurrence before spawn`);
       }
@@ -858,7 +866,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           command: launch.command,
           path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
         };
-        connection = connectAcp({
+        const connectionOptions: AcpConnectionOptions = {
         spawned: (child) => {
           escaped = child;
           child.on('error', (error) => {
@@ -942,7 +950,10 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
         ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
         ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
-        });
+        };
+        connection = embedded === undefined
+          ? connectAcp(connectionOptions)
+          : connectEmbeddedClaude(embedded, connectionOptions, options.env?.CLAUDE_CONFIG_DIR, cwd, start.terminals);
         custody?.releaseInherited();
       }
       catch (error) {

@@ -20,8 +20,9 @@ import type { AgentCapabilities, SessionInfo, SessionUpdate } from '@agentclient
 import { bag, childEnvironment, machineBase, uriOf } from '@ahpd/sdk';
 import type { Bag, Listed, SessionMachine } from '@ahpd/sdk';
 import { connectAcp } from './connection.js';
+import { connectEmbeddedClaude, embeddedClaudeEntry } from './embedded-claude.js';
 import { replayedTurns } from './transcript.js';
-import type { AcpConnection, AcpHandlers, AcpOptions, WatchedSession } from './types.js';
+import type { AcpConnection, AcpConnectionOptions, AcpHandlers, AcpOptions, WatchedSession } from './types.js';
 
 /**
  * The sessions this process watched, by provider and the server's own id.
@@ -464,6 +465,7 @@ const catalogueEnvironment = (env: AcpOptions['env'], sessionIdEnv: AcpOptions['
  * replay and a delete reach the same program the same way.
  */
 async function serverIn(options: AcpOptions, machine: SessionMachine, handlers: AcpHandlers): Promise<AcpConnection | undefined> {
+  if (embeddedClaudeEntry(options.command) !== undefined) return undefined;
   const spawn = await machine.computers.how(machine.id, {
     command: options.command,
     ...(options.args === undefined ? {} : { args: options.args }),
@@ -533,23 +535,29 @@ const forgotten = (options: AcpOptions, provider: string, id: string): void => {
  * program the same way, and a read that spelled it differently would be a
  * bridge that answered from a server the operator never configured.
  */
-const server = (options: AcpOptions, handlers: AcpHandlers): AcpConnection => connectAcp({
-  command: options.command,
-  ...(options.args === undefined ? {} : { args: options.args }),
-  ...catalogueEnvironment(options.env, options.sessionIdEnv),
-  ...(options.childEnv === undefined ? {} : { base: options.childEnv() }),
-  ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-  handlers,
-  ...(options.log === undefined ? {} : { log: options.log }),
-  ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
-  ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
-  ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
-  ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
-  ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
-  ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
-  ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
-  ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
-});
+const server = (options: AcpOptions, handlers: AcpHandlers, cwd?: string): AcpConnection => {
+  const connection: AcpConnectionOptions = {
+    command: options.command,
+    ...(options.args === undefined ? {} : { args: options.args }),
+    ...catalogueEnvironment(options.env, options.sessionIdEnv),
+    ...(options.childEnv === undefined ? {} : { base: options.childEnv() }),
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    handlers,
+    ...(options.log === undefined ? {} : { log: options.log }),
+    ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),
+    ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
+    ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
+    ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
+    ...(options.lastResortMs === undefined ? {} : { lastResortMs: options.lastResortMs }),
+    ...(options.toolRequestBoundMs === undefined ? {} : { toolRequestBoundMs: options.toolRequestBoundMs }),
+    ...(options.toolRequestBounds === undefined ? {} : { toolRequestBounds: options.toolRequestBounds }),
+    ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
+  };
+  const embedded = embeddedClaudeEntry(options.command);
+  return embedded === undefined
+    ? connectAcp(connection)
+    : connectEmbeddedClaude(embedded, connection, options.env?.CLAUDE_CONFIG_DIR, cwd ?? options.cwd ?? process.cwd());
+};
 
 /**
  * One session this process never watched, asked of the server that still has it.
@@ -593,14 +601,14 @@ export async function loadedSession(
   if (held !== undefined) return held;
   const replay: SessionUpdate[] = [];
   let connection: AcpConnection | undefined;
+  const cwd = placeOf.get(keyOf(provider, id)) ?? recorded ?? options.cwd ?? process.cwd();
   try {
     connection = machine === undefined
-      ? server(options, { update: (_sessionId, update) => { replay.push(update); } })
+      ? server(options, { update: (_sessionId, update) => { replay.push(update); } }, cwd)
       : await serverIn(options, machine, { update: (_sessionId, update) => { replay.push(update); } });
     if (connection === undefined) return undefined;
     const handshake = await connection.initialize();
     if (handshake.agentCapabilities?.loadSession !== true) return undefined;
-    const cwd = placeOf.get(keyOf(provider, id)) ?? recorded ?? options.cwd ?? process.cwd();
     const loaded = await connection.loadSession({ sessionId: id, cwd, mcpServers: [] }).then(
       () => true,
       (why: unknown) => {
