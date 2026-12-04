@@ -5,6 +5,19 @@ import type { OpenedTerminal, StartTerminals } from '@ahpd/sdk';
 import { connectAcpTransport } from './connection.js';
 import type { AcpConnection, AcpConnectionOptions } from './types.js';
 
+// The rest of this private capability is implemented by the fork's terminal store.
+const PTY_CUSTODY = Symbol.for('@ahpd/pty-custody');
+type GuardedTerminalFactory = StartTerminals & { [PTY_CUSTODY]?: true };
+
+export const canGuardEmbeddedClaude = (terminals: StartTerminals | undefined): boolean =>
+  (terminals as GuardedTerminalFactory | undefined)?.[PTY_CUSTODY] === true;
+
+interface EmbeddedCustody {
+  inheritedFd: number;
+  spawned(pid: number): void;
+  leaveUnproved(): void;
+}
+
 /** The immutable bridge included in this host's own installation. */
 export const embeddedClaudeEntry = (command: string): string | undefined => {
   const root = process.env.AHPD_PLUGIN_ROOT;
@@ -31,6 +44,7 @@ export function connectEmbeddedClaude(
   configDir: string | undefined,
   cwd: string,
   terminals?: StartTerminals,
+  custody?: EmbeddedCustody,
 ): AcpConnection {
   if (configDir === undefined || !isAbsolute(configDir)) {
     throw new Error('The embedded Claude bridge needs an absolute CLAUDE_CONFIG_DIR from its agent record');
@@ -39,12 +53,26 @@ export function connectEmbeddedClaude(
   const output = new PassThrough();
   const diagnostics = new PassThrough();
   let closing = false;
+  let attempted = false;
   let terminal: OpenedTerminal | undefined;
   const scoped: StartTerminals | undefined = terminals === undefined ? undefined : {
     open(launch) {
       if (closing || terminal !== undefined) throw new Error('This Claude conversation already owns a terminal');
-      terminal = terminals.open(launch);
+      attempted = true;
+      let pid: number | undefined;
+      const guarded = custody === undefined ? launch : {
+        ...launch,
+        [PTY_CUSTODY]: {
+          inheritedFd: custody.inheritedFd,
+          spawned: (nativePid: number) => { pid = nativePid; },
+        },
+      };
+      terminal = terminals.open(guarded);
       if (terminal.isPty !== true) throw new Error('The Claude conversation needs a pseudoterminal');
+      if (custody !== undefined) {
+        if (pid === undefined) throw new Error('The guarded Claude terminal did not report its native process identity');
+        custody.spawned(pid);
+      }
       return terminal;
     },
   };
@@ -67,6 +95,9 @@ export function connectEmbeddedClaude(
     }
     closing = true;
     // A bridge returning is not evidence that the terminal writer exited.
+    if (custody !== undefined && attempted && terminal === undefined) {
+      throw new Error('The guarded Claude terminal launch did not return an exit witness', { cause: reason });
+    }
     if (terminal !== undefined) {
       terminal.release();
       await terminal.waitForExit();
@@ -79,6 +110,7 @@ export function connectEmbeddedClaude(
   const finishing = Promise.resolve().then(serve);
   void finishing.then(ended.resolve, (error: unknown) => {
     // Do not publish exit if closing could not establish that the PTY is gone.
+    custody?.leaveUnproved();
     options.log?.(`Could not establish that the Claude terminal exited: ${String(error)}`, 'error');
     output.end();
     diagnostics.end();

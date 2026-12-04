@@ -4,7 +4,7 @@ import { childEnvironment, highteaTools, idOf, machineAsked, machineBase, machin
 import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
 import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
-import { connectEmbeddedClaude, embeddedClaudeEntry } from '../embedded-claude.js';
+import { canGuardEmbeddedClaude, connectEmbeddedClaude, embeddedClaudeEntry } from '../embedded-claude.js';
 import { callPartOf, HOST_TOOLS, ready } from '../mapping.js';
 import type { AcpConnection, AcpConnectionOptions, AcpOptions } from '../types.js';
 import { bag, messageOf } from './common.js';
@@ -820,7 +820,8 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       if (embedded !== undefined && (moved !== undefined || start.terminals === undefined)) {
         throw new Error(`${provider}: the embedded Claude bridge needs a local conversation terminal`);
       }
-      if (embedded !== undefined && (prefix !== undefined || options.spawnGuard !== undefined)) {
+      if (embedded !== undefined && (prefix !== undefined || options.spawnGuard !== undefined)
+        && (options.spawnGuard !== 'inherited-fd-v1' || !canGuardEmbeddedClaude(start.terminals))) {
         throw new Error(`${provider}: the embedded Claude bridge cannot inherit child-process custody`);
       }
       if (options.spawnGuard !== undefined && options.env?.HAB_ACP_SPAWN_GUARD !== undefined) {
@@ -853,6 +854,12 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       let escaped: import('node:child_process').ChildProcess | undefined;
       let setupFailed = false;
       let escapedIdentity: CustodyIdentity | null = null;
+      let child: CustodyIdentity | null = null;
+      const stampWriter = (held: Custody, pid: number | undefined): void => {
+        if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) throw new Error(`${provider}: the ACP child has no live process identity`);
+        child = held.identify(pid);
+        if (!held.write('running', child)) throw new Error(`${provider}: could not record the running ACP child in its custody record`);
+      };
       try {
         const launch = moved === undefined && prefix !== undefined
           ? resolveManagedBundleSpawn(options, process.env.AHPD_PLUGIN_ROOT, (before, after) => {
@@ -893,7 +900,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
             : { env: {
               ...(options.env ?? {}),
               ...(start.env ?? {}),
-              ...(custody?.spawnGuard === undefined ? {} : { HAB_ACP_SPAWN_GUARD: JSON.stringify({
+              ...(embedded !== undefined || custody?.spawnGuard === undefined ? {} : { HAB_ACP_SPAWN_GUARD: JSON.stringify({
                 ...custody.spawnGuard, fd: 3, opening: custody.opening,
               }) }),
             } })),
@@ -951,10 +958,24 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ...(options.stderrBytes === undefined ? {} : { stderrBytes: options.stderrBytes }),
         ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
         };
-        connection = embedded === undefined
-          ? connectAcp(connectionOptions)
-          : connectEmbeddedClaude(embedded, connectionOptions, options.env?.CLAUDE_CONFIG_DIR, cwd, start.terminals);
-        custody?.releaseInherited();
+        if (embedded === undefined) {
+          connection = connectAcp(connectionOptions);
+          custody?.releaseInherited();
+        } else {
+          const held = custody;
+          if (held !== undefined && held.inheritedFd === undefined) throw new Error(`${provider}: the Claude terminal has no inherited custody descriptor`);
+          connection = connectEmbeddedClaude(
+            embedded, connectionOptions, options.env?.CLAUDE_CONFIG_DIR, cwd, start.terminals,
+            held?.inheritedFd === undefined ? undefined : {
+              inheritedFd: held.inheritedFd,
+              spawned(pid) {
+                try { stampWriter(held, pid); }
+                finally { held.releaseInherited(); }
+              },
+              leaveUnproved: () => { held.release(); },
+            },
+          );
+        }
       }
       catch (error) {
         setupFailed = true;
@@ -989,7 +1010,6 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       // A server that dies between turns is let go, so the next turn spawns
       // another rather than prompting a process that is no longer there.
       // The child as stamped once it has a live identity; until then, an end records no child.
-      let child: CustodyIdentity | null = null;
       void connection.ended.then(() => {
         custody?.end(child);
         if (ctx.successfulOpening?.connection === connection) ctx.successfulOpening = undefined;
@@ -1001,12 +1021,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         // it ends here, or no client would ever see it end.
         if (ctx.agentTurnId !== undefined) ctx.agentTurn({ turnId: ctx.agentTurnId, phase: 'end', reason: 'abandoned' });
       });
-      if (custody !== undefined) {
+      if (embedded === undefined && custody !== undefined) {
         // A failed stamp keeps `spawning` and the lock until the child's end is recorded: nothing manufactures `ended`.
-        const pid = childProcessOf(connection)?.pid;
-        if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 1) throw new Error(`${provider}: the ACP child has no live process identity`);
-        child = custody.identify(pid);
-        if (!custody.write('running', child)) throw new Error(`${provider}: could not record the running ACP child in its custody record`);
+        stampWriter(custody, childProcessOf(connection)?.pid);
       }
       const initializeResponse = await connection.initialize();
       assertCurrent();
@@ -1310,7 +1327,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       if (ctx.successfulOpening?.connection === made) ctx.successfulOpening = undefined;
       ctx.failedOpen = { connection: made, command: ran?.command ?? options.command, path: ran?.path };
       if (ctx.live === made) ctx.live = undefined;
-      void made.close();
+      void made.close().catch((error: unknown) => {
+        options.log?.(`${provider}: could not close the ACP opening: ${messageOf(error)}`, 'error');
+      });
     });
     return pending;
   };
