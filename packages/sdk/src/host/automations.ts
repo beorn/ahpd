@@ -1320,10 +1320,7 @@ export function createAutomations(ctx: HostContext): Automations {
       }
       const prompt = creation.initialPrompt === 'pending' ? creation.prompt ?? '' : '';
       const model = creation.model;
-      // Fork (#39008, Hab restore): only an open session answers at once. After a restart a resume reopens the
-      // session it names now - restored where the catalogue knows it, else rebuilt from its row under the same
-      // binding - so a refusal from the backend (process authority among them) reaches the caller.
-      if (creation.phase === 'complete' && prompt === '' && sessions.has(uri)) return uri;
+      if (creation.phase === 'complete' && prompt === '') return uri;
       if (await opensSession(uri)) {
         if (creation.phase !== 'complete') await advanceCreation(uri, { phase: 'complete' });
         if (prompt !== '') {
