@@ -105,6 +105,7 @@ import {
 import { isRecordSlug } from '../resources/records.js';
 import { recordsChannel, type RecordsChannel } from '../resources/recordschannel.js';
 import { recordViews } from '../plugins/views.js';
+import { prepareProfileHandoff } from './profile-handoff.js';
 import { alertList, dropOpenAlerts, raiseOpenAlerts } from '../plugins/alerts.js';
 import { bag, isRecord, reason } from '../utils/values.js';
 import { tagsOf, tagsProblem } from '../utils/tags.js';
@@ -323,6 +324,19 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   let pausedIds = new Set<string>();
   /** The ids a read found on again after they were off or paused, until the fold that serves them tells the host. */
   const onAgain = new Set<string>();
+  const profileChanges = new Map<string, { key: string; path: string }>();
+
+  const profileOf = (config: Record<string, unknown>): { key: string; path: string } | undefined => {
+    const env = bag(config.env);
+    for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) {
+      const path = env[key];
+      if (typeof path === 'string' && path !== '') return { key, path };
+    }
+    return undefined;
+  };
+
+  const profileLabel = (profile: { key: string; path: string }): string =>
+    `${profile.key} ${JSON.stringify(profile.path.split(/[\\/]/).filter(Boolean).at(-1) ?? '/')}`;
   /**
    * The ids a removal is taking out right now.
    *
@@ -1199,6 +1213,13 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     // Before anything of this write is prepared: a stale put has no business
     // moving secrets or opening a backend.
     if (ifRevision !== undefined) refuseStale(id, ifRevision, before);
+    const profile = before !== undefined && modeOf(before) === 'paused' && engineName === 'acp' ? profileOf(config) : undefined;
+    const previousProfile = profileOf(open.get(id)?.view.config ?? (before === undefined ? {} : configOf(before)));
+    const changedProfile = profile !== undefined && (profile.key !== previousProfile?.key || profile.path !== previousProfile?.path)
+      ? profile : undefined;
+    if (changedProfile !== undefined && ifRevision === undefined) {
+      throw new RpcError(INVALID_PARAMS, `${PUT} needs ifRevision to change the profile of paused agent ${id}`);
+    }
     const was = before === undefined ? undefined : asOwner(before.owner);
     /*
      * An id is unique across every agent, not only across the records: the
@@ -1274,6 +1295,10 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       }
     }
     await options.collection.put(record);
+    if (before !== undefined && modeOf(before) === 'paused' && engineName === 'acp') {
+      if (changedProfile !== undefined) profileChanges.set(id, changedProfile);
+      else if (profile === undefined) profileChanges.delete(id);
+    }
     noteDelegated(delegated);
     owners.set(id, owner);
     if (built !== undefined) open.set(id, built);
@@ -1334,6 +1359,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       await options.endSessionsOf(id);
       await forgetRecordSecrets(configOf(before), owner, id, AGENT_SECRETS, options.vault(), problem);
       await options.collection.remove(id);
+      profileChanges.delete(id);
       noteDelegated(delegated);
     } catch (error) {
       removing.delete(id);
@@ -1477,6 +1503,27 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     if (owner === undefined) {
       throw new RpcError(INVALID_PARAMS, `${id} names no owner, so it cannot be served`);
     }
+    if (mode === 'enabled' && modeOf(before) === 'paused' && before.engine === 'acp') {
+      const served = open.get(id);
+      const profile = profileOf(served?.view.config ?? configOf(before));
+      const changed = profileChanges.get(id);
+      if (changed !== undefined && (profile?.key !== changed.key || profile.path !== changed.path)) {
+        const label = profileLabel(changed);
+        throw new RpcError(INTERNAL_ERROR, `${id} remains paused: its launch record did not resolve profile ${label}`, {
+          reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'profile', profile: label,
+        });
+      }
+      const label = profile === undefined ? undefined : profileLabel(profile);
+      if (label !== undefined) {
+        const prepare = served === undefined ? undefined : prepareProfileHandoff.get(served.agent);
+        if (prepare !== undefined) await prepare(label, changed !== undefined);
+        else if (changed !== undefined) {
+          throw new RpcError(INTERNAL_ERROR, `${id} remains paused: no host can resume profile ${label}`, {
+            reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', profile: label,
+          });
+        }
+      }
+    }
     // A toggle is a write like any other: a form that turns an agent off from a
     // row it read is exactly as able to be stale as one that edits it.
     const record: StoredRecord = { ...before, mode, revision: revisionOf(before) + 1 };
@@ -1489,6 +1536,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       throw new RpcError(INTERNAL_ERROR, `${id} is ${mode}, but the host did not take the new list: ${reason(error)}`);
     }
     await channel.refresh();
+    if (mode !== 'paused') profileChanges.delete(id);
     return row(record);
   };
 
