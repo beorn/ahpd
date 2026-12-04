@@ -8,6 +8,7 @@ import {
   ownCgroup,
   placeService,
   releaseService,
+  type CgroupFs,
 } from '../src/cgroup.js';
 import { CONTROLLER, FakeCgroupFs, OWN, PID, hostHierarchy, leafName, leafOf } from './fixtures/cgroup-fs.js';
 
