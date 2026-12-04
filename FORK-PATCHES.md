@@ -375,6 +375,16 @@ are not in the patch count. None is waiting now.
   stderr tail · #38139 (@cto b1d6a0cf, amendment OK 491ba7d9) · posted
   https://github.com/ahpio/ahpd/pull/463 (merged 2026-11-25; `sendBringsUp` is on `upstream/main`)
 
+## Accounts plugin, replayed onto the #40641 replay (2026-12-04, @dev/16, #40639)
+
+- `7ae8b6d15`, `ad64f5d19`, `ea5c5c628`, `8a526bb0d`, `ba9e0e925` (@dev/2, `task/40639-accounts-caller` @ `e4359ced`; replayed by @dev/16 from `2c261484..e4359ced` onto `32f980ae`, @dev/6's #40641 replay on `ad42233c`). Three parts:
+  - `@hallohuman/hightea-accounts` takes a confirmed Codex limit from an ACP turn and hands the agent to the next profile through Ag. It works under its own plugin grants (`agent:list`, `agent:put`, `agent:host`).
+  - ACP retries a confirmed quota failure on the same turn and records that the retry was explicit.
+  - The declared profile is resolved through the host vault.
+- The range-diff shows commits 2 and 4 equal and commits 3 and 5 differing only by a hunk header. Commit 1 (`test(sdk): verify account handoff under plugin authority`) conflicted in `agents-channel.test.ts`. @dev/6's case is parameterised at exit and at resume with `refuseHandoff`, and @dev/2's case drives the handoff through the accounts plugin's `caller`. The resolution keeps both: one `it.each(['exit', 'resume'])` case called through `caller`.
+- Witnesses: `agents-channel.test.ts` "lets an authorized plugin retain the paused queue and native session when profile handoff fails at exit|resume and is retried", and "hands a confirmed ACP limit to the accounts plugin and resumes its turn before the queue". Plus `agent-acp-turn.test.ts` and `plugin-events-fire.test.ts`: 3 files, 171 tests pass. Typecheck exit 0.
+- Not upstreamable: `@hallohuman/hightea-accounts` is a Hightea package. The ACP retry disposition has no upstream ask written yet.
+
 ## Rework onto upstream #671's creation phases (2026-12-04, @dev/16, #38120)
 
 @cpo/host 84f6f87d and d0099dd5: "list-kinds" is #671's creation phase list (`reserved | admitted | complete`), and the fork keeps its own store only where upstream lacks a capability. Method for each item: swap upstream `ebcee539`'s file in, run the fork's witnesses, then census the source callers. The censuses include optional calls (`?.(`), because the first pass missed those. Evidence is in `/hh/var/@dev16/ahpd-208/rework/`. The pin candidate `2c3c0596`/`d52ed3d8` is untouched.
