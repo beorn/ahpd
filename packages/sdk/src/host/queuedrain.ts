@@ -49,6 +49,7 @@ const standingMessages = {
 } satisfies Record<Exclude<StandingFailure, { detail: string }>['reason'], string>;
 
 const WAITING_FOR_STANDING = 'Waiting for the hub to confirm standing';
+const QUEUED_WITHDRAWAL_TIMEOUT_MS = 1_000;
 
 interface StandingHold {
   id: string;
@@ -148,6 +149,15 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   };
 
   const drain = (chat: string): void => { handSteering(chat); tryConsume(chat); };
+
+  const dequeue = (chat: string, id: string): void => {
+    const kept = chats.get(chat);
+    const hooks = kept?.hooks.get(id);
+    kept?.hooks.delete(id);
+    kept?.senders.delete(id);
+    dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'queued', id });
+    hooks?.withdrawn?.();
+  };
 
   const holdStanding = (chat: string, kept: Kept, id: string, sender: Sender): void => {
     const existing = kept.standingHold;
@@ -265,7 +275,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
    * first, and starts only once the hub admits it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L245-L326
    */
-  const tryConsume = (chat: string): void => {
+  const tryConsume = (chat: string, checkedHead?: Bag): void => {
     if (relayed(chat)) return;
     const state = ctx.stateOf(chat);
     const owner = byChat.get(chat);
@@ -319,6 +329,43 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         && (now?.steeringMessage ?? (now?.queuedMessages as Bag[] | undefined)?.[0]) === head;
     };
     const release = (): void => { if (kept.checking === reservation) delete kept.checking; };
+    const withdrawal = ctx.options.queuedMessageWithdrawal;
+    const meta = message._meta;
+    if (withdrawal !== undefined && checkedHead !== head && steering === undefined && hub === undefined
+      && connection?.root === true && typeof meta === 'object' && meta !== null && !Array.isArray(meta)) {
+      kept.checking = reservation;
+      const abort = new AbortController();
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<undefined>((resolve) => {
+        deadline = setTimeout(() => {
+          log(`${chat}: queued message ${id} withdrawal check timed out`, 'warn');
+          resolve(undefined);
+          abort.abort();
+        }, QUEUED_WITHDRAWAL_TIMEOUT_MS);
+      });
+      const decision = Promise.resolve().then(() =>
+        withdrawal({ session: owner.uri, chat, id, meta: meta as Bag, signal: abort.signal }));
+      void Promise.race([decision, timeout]).catch((error: unknown) => {
+        log(`${chat}: queued message ${id} withdrawal check failed: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+        return undefined;
+      }).then((reason) => {
+        clearTimeout(deadline);
+        // A pending-message upsert replaces the head and its sender. Recheck
+        // both before acting on evidence for the earlier entry.
+        const unchanged = current();
+        release();
+        if (!unchanged) {
+          drain(chat);
+        } else if (typeof reason === 'string' && reason.length > 0) {
+          dequeue(chat, id);
+          log(`${chat}: withdrew queued message ${id}: ${reason}`);
+          drain(chat);
+        } else {
+          tryConsume(chat, head);
+        }
+      });
+      return;
+    }
     const project = (): boolean => {
       if (started) return true;
       const stillPending = current();
@@ -459,14 +506,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         byChat.get(chat)?.chat.relay?.('chat', action, undefined, source);
       }
     },
-    dequeue: (chat, id) => {
-      const kept = chats.get(chat);
-      const hooks = kept?.hooks.get(id);
-      kept?.hooks.delete(id);
-      kept?.senders.delete(id);
-      dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'queued', id });
-      hooks?.withdrawn?.();
-    },
+    dequeue,
     takenUp: (chat, turnId) => chats.get(chat)?.admitted.get(turnId),
     askStop: (chat, turnId) => {
       keptOf(chat).askedStops.add(turnId);

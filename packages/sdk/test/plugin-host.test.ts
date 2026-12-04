@@ -816,11 +816,17 @@ it('checks nothing when the plugin declares no contracts', () => {
 });
 
 it('allows the ports its contracts name, and refuses the others', () => {
-  const { host } = pluginHost('fixture', CONTRACT_CONTEXT, { contracts: { ports: ['vault'] } });
+  const { host, contribution } = pluginHost('fixture', CONTRACT_CONTEXT, {
+    contracts: { ports: ['vault', 'queuedMessageWithdrawal'] },
+  });
   expect(() => host.registerVault(vault())).not.toThrow();
+  const withdrawal = () => 'settled';
+  host.registerQueuedMessageWithdrawal(withdrawal);
+  expect(foldHostOptions(base(), [contribution]).options.queuedMessageWithdrawal).toBe(withdrawal);
 
   const other = pluginHost('fixture', CONTRACT_CONTEXT, { contracts: { ports: ['vault'] } }).host;
   expect(() => other.registerDiagnostics({})).toThrow('ports');
+  expect(() => other.registerQueuedMessageWithdrawal(withdrawal)).toThrow('queuedMessageWithdrawal');
 });
 
 it('allows a name a prefix entry matches, and refuses one it does not', () => {

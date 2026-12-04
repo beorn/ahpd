@@ -1396,6 +1396,19 @@ export interface HostOptions {
    * of these, and the daemon fills in its own.
    */
   diagnostics?: Diagnostics;
+  /**
+   * May withdraw a local root client's queued message before it becomes a turn.
+   * Called for messages with metadata. Return a diagnostic reason to withdraw
+   * the current entry, or undefined to deliver it. A failed or slow check
+   * leaves normal delivery in effect.
+   */
+  queuedMessageWithdrawal?(entry: {
+    session: string;
+    chat: string;
+    id: string;
+    meta: Readonly<Bag>;
+    signal: AbortSignal;
+  }): string | undefined | Promise<string | undefined>;
   /** Called with one line per notable event and the line's level, for a log. */
   onEvent?(message: string, level?: LogLevel): void;
   /**
