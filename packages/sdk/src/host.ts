@@ -33,6 +33,7 @@ import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
 import { createSessionEvents } from './host/sessionevents.js';
+import { prepareProfileHandoff } from './agents/profile-handoff.js';
 import { idFor, idOf, mergeLogicalTurnUsage, uriFor, Status } from './sessions/catalog.js';
 import { memorySessions } from './sessions/sessions.js';
 import { meter } from './usage/meter.js';
@@ -1999,6 +2000,12 @@ export function createHost(options: HostOptions): Host {
   Object.assign(ctx, createSnapshots(ctx));
   Object.assign(ctx, createSleep(ctx));
   Object.assign(ctx, createSessionGc(ctx));
+  const wireProfileHandoffs = (): void => {
+    for (const [provider, agent] of agents) {
+      prepareProfileHandoff.set(agent, (profile, replaceLive) => ctx.preparePausedProfile(provider, profile, replaceLive));
+    }
+  };
+  wireProfileHandoffs();
   Object.assign(ctx, createSessionLifecycle(ctx));
   Object.assign(ctx, createWakes(ctx));
   ctx.agentMerge = createAgentMerge(ctx);
@@ -2465,6 +2472,7 @@ export function createHost(options: HostOptions): Host {
       const fresh = [...next.keys()].filter((provider) => !agents.has(provider));
       agents.clear();
       for (const [provider, agent] of next) agents.set(provider, agent);
+      wireProfileHandoffs();
       /*
        * Every other field is the new fold's, taken on the object the host was
        * built over rather than beside it: an area that destructured `options`
