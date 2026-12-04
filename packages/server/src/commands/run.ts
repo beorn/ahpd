@@ -411,7 +411,22 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   if (childEnvPassBad.length > 0) {
     stop(childEnvPassBad.map((problem) => `${CHILD_ENV_PASS_VARIABLE}: ${problem}`).join('\n'));
   }
-  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass];
+  /*
+   * A host started inside a machine that reaches its models through the outer
+   * host's gateway: the variables that hold the token and the URL are passed
+   * to its agents, and a forwarded socket is relayed to a loopback port. Taken
+   * out of the environment at once.
+   *
+   * Fork (#38120, @dev/6 b1a4c50c and 58f99735): read before the one effective
+   * list below, so its names reach every consumer of that list - the host's
+   * options, the plugins' base, the terminals' base and the warnings. Only a
+   * host started over stdio, which is how every nested start is made
+   * (`@ahpd/computer` `--stdio`), passes them as trusted entries
+   * (`trustedPass`); a host started any other way passes them as plain ones,
+   * so a credential-looking name stays held back.
+   */
+  const inside = await gatewayInside(process.env);
+  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass, ...(inside === undefined ? [] : options.stdio === true ? trustedPass(inside) : inside.pass)];
   delete process.env[JOINED_SESSION_ENV];
   if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
     stop('A joined session needs a persistent stdio host');
@@ -441,14 +456,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // The name its configuration gives that service, which only a manager holds
   // a daemon beside another under: a container has no such name.
   const serviceName = service === undefined || service === 'container' ? undefined : options.serviceName;
-  /*
-   * A host started inside a machine that reaches its models through the outer
-   * host's gateway: the variables that hold the token and the URL are passed
-   * to its agents, and a forwarded socket is relayed to a loopback port. Taken
-   * out of the environment at once, like the three above.
-   */
-  const inside = await gatewayInside(process.env);
-  if (inside !== undefined) options = { ...options, childEnvPass: [...(options.childEnvPass ?? []), ...trustedPass(inside)] };
 
   /*
    * Whether a clock is running, decided once and then said out loud.
