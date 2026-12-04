@@ -453,6 +453,9 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
   // that is not a name refuses the record rather than leaving the list shorter than the one it wrote.
   const declaredServers = config['mcpServers'];
   const mcpServers = declaredServers === undefined ? row?.mcpServers : serverNamesOf(record.id, declaredServers);
+  // The servers the row's agent starts itself, unless the record asks for one by name.
+  const leavesOutServers = (row?.ownServers ?? []).filter((name) =>
+    (record.mcpServers ?? mcpServers)?.includes(name) !== true);
   const cutTurns = config['cutTurns'] === 'error' || config['cutTurns'] === 'complete' ? config['cutTurns'] : undefined;
   const stderrTail = config['stderrTail'] === 'sentence' || config['stderrTail'] === 'log' ? config['stderrTail'] : undefined;
   const portFailures = config['portFailures'] === 'spawn' || config['portFailures'] === 'message' ? config['portFailures'] : undefined;
@@ -491,6 +494,7 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     ...(hostTools === undefined ? {} : { hostTools }),
     ...(honoursTrust === undefined ? {} : { honoursTrust }),
     ...(mcpServers === undefined ? {} : { mcpServers }),
+    ...(leavesOutServers.length === 0 ? {} : { leavesOutServers }),
     ...(toolsChanged === undefined ? {} : { toolsChanged }),
     ...(cutTurns === undefined ? {} : { cutTurns }),
     ...(stderrTail === undefined ? {} : { stderrTail }),

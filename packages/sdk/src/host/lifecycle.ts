@@ -132,7 +132,7 @@ export interface RanIn {
  * What an unlist answers: a row gone while the provider's conversation stays.
  *
  * Kept so the caller can record the id it resumes by, which is the only handle
- * left once the row is gone (`SessionStore.unlisted`).
+ * left once the row is gone (`SessionStore.marked`).
  */
 export interface Unlisted {
   /** The harness the conversation belongs to. */
@@ -975,8 +975,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         gone.add(providerSessionId);
         for (const chat of chats) if (chat.backendId !== '') gone.add(chat.backendId);
       }
-      if (kept.mark !== undefined) kept.mark([...gone]);
-      else for (const marked of gone) kept.setUnlisted?.(marked, true);
+      kept.mark?.([...gone]);
     }
     /*
      * The turn's last words before the session that said them goes.

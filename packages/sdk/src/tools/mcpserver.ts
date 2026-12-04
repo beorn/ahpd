@@ -93,7 +93,7 @@ export const mcpServerCustomization = (uri: string, name: string, state: Bag, ex
  * this machine's own loopback. The URL comes from the server being signed in
  * to, so nothing else is asked on its say-so.
  */
-const fetchable = (at: string): boolean => {
+export const fetchable = (at: string): boolean => {
   try {
     const url = new URL(at);
     if (url.protocol === 'https:') return true;

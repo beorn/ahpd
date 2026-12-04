@@ -124,7 +124,17 @@ An agent record may name the servers its sessions are offered, with `mcpServers`
 { "id": "triage", "engine": "acp", "owner": "host", "name": "Triage", "mcpServers": ["issues"], "config": { "base": "copilot" } }
 ```
 
-The map is read at each session's start rather than once when the host was built, so a change reaches the next session opened and a running one keeps the servers it started with. It is absent rather than empty when the host holds none. A server a client plugin contributes is merged over the host's, a client plugin winning a name clash. The Claude backend hands the map to its CLI as the SDK's own servers, beside the ones the CLI's own files name: the person's `~/.claude.json`, and a trusted project's `.mcp.json`. A name both use is handed over as the host's, and the CLI's own precedence settles it against its files, as VS Code's agent host leaves it. A stdio server whose `cwd` is not the session's folder is left out there and logged, because the CLI starts a stdio server in the session's folder. An ACP agent is handed the map on its `session/new`. A backend that cannot take MCP servers ignores it, which is what pi and cofold do - they reach the same servers through their own configuration.
+The map is read at each session's start rather than once when the host was built, so a change reaches the next session opened and a running one keeps the servers it started with. It is absent rather than empty when the host holds none. A server a client plugin contributes is merged over the host's, a client plugin winning a name clash. The Claude backend hands the map to its CLI as the SDK's own servers, beside the ones the CLI's own files name: the person's `~/.claude.json`, and a trusted project's `.mcp.json`. A name both use is handed over as the host's, and the CLI's own precedence settles it against its files, as VS Code's agent host leaves it. A stdio server whose `cwd` is not the session's folder is left out there and logged, because the CLI starts a stdio server in the session's folder. An ACP agent is handed the map on its `session/new`. The pi and cofold backends connect each server themselves, through `@cofold/mcp-client`, and offer its tools to their model. A backend that cannot take MCP servers ignores it.
+
+### GitHub's MCP server
+
+While root config's `githubMcpServerEnabled` is not `false`, which is the default, every session is also offered GitHub's remote MCP server as `github-mcp-server`, as VS Code's agent host offers it. It is an `http` server at `githubMcpServerUrl`, `https://api.githubcopilot.com/mcp/` when unset, with the two headers VS Code sends: `X-MCP-Features`, and `X-MCP-Tools`, which asks for six tools when `gh` is on the host's `PATH` and for every tool when it is not.
+
+- It carries no token. The server answers a request without one with 401, and the session draws it as needing a sign-in, as it draws any server that refuses. The person signs in from their client, and the token stays in memory in the session that took it.
+- An entry of `mcpServers` named `github-mcp-server`, or an `http` one at the same URL, is GitHub's already, so the host adds none beside it. A client plugin's server at the same URL keeps it out too.
+- An agent's record that names the servers it is offered gets this one only when it names it.
+- A session of the ACP `copilot` row, or of a record based on it, is not handed it, because Copilot's CLI starts its own; a record whose `mcpServers` names it is handed it.
+- A session in a machine is not offered it, so a person's GitHub token never enters a machine.
 
 ## Tools behind a plugin option
 

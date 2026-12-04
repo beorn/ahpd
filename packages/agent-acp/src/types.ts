@@ -47,7 +47,7 @@ import type {
   WriteTextFileRequest,
   WriteTextFileResponse,
 } from '@agentclientprotocol/sdk';
-import type { Account, Bag, MessageAttachment, MessageFrom, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
+import type { Account, Bag, MessageAttachment, MessageFrom, SecretRef, Seed, ToolsChanged, TurnEndReason } from '@ahpd/sdk';
 import type { LogLevel } from '@ahpd/sdk';
 
 /**
@@ -169,6 +169,12 @@ export interface AcpOptions {
    * business rather than this host's.
    */
   honoursTrust?: boolean;
+  /**
+   * The host's MCP servers left out of what a session is handed, by name,
+   * because the agent starts each of them on its own: a row's `ownServers`
+   * less the ones the record's own `mcpServers` list names.
+   */
+  leavesOutServers?: string[];
   /**
    * How a session's agent hears that the tools it listed are not the ones there are.
    *
@@ -754,6 +760,8 @@ export interface WatchedTurn {
    * parts.
    */
   interrupted?: boolean;
+  /** A prompt failure is not an ACP update, so retain its retry evidence too. */
+  error?: Extract<TurnEndReason, { kind: 'error' }>;
   /** How long it took, in milliseconds, once it has ended. */
   duration?: number;
   /**

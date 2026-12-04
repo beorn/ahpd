@@ -1,5 +1,5 @@
 import { fileSessions, type FileSessionOptions } from '@ahpd/sdk';
-import { sessionsDir, sessionsPath } from './config.js';
+import { configHome, sessionsDir, sessionsPath } from './config.js';
 
 export const JOINED_SESSION_ENV = 'AHPD_JOINED_SESSION';
 
@@ -15,5 +15,5 @@ export function joinedSession(value: unknown): JoinedSession {
 }
 
 export function joinedSessions(scope: JoinedSession, onProblem: (message: string) => void) {
-  return fileSessions({ dir: sessionsDir(), joined: scope, legacyFile: sessionsPath(), onProblem });
+  return fileSessions({ dir: sessionsDir(), root: configHome(), joined: scope, legacyFile: sessionsPath(), onProblem });
 }

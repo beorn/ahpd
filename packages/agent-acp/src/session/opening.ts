@@ -63,7 +63,7 @@ const SPAWN_KEYS = [
 /** Every field a record may change, which a fresh read puts on the options a session holds. */
 const LIVE_KEYS = [
   'command', 'args', 'env', 'cwd', 'provider', 'displayName', 'description', 'model',
-  'authenticate', 'authenticateInMachine', 'hostTools', 'honoursTrust', 'toolsChanged', 'machine', 'variant',
+  'authenticate', 'authenticateInMachine', 'hostTools', 'honoursTrust', 'leavesOutServers', 'toolsChanged', 'machine', 'variant',
   'cutTurns', 'stderrTail', 'portFailures', 'modesFrom', 'unreportedClientCalls', 'findFreshMs',
   'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'startAnswerMs', 'toolCallSilenceMs',
   'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs', 'turnLimitMs',

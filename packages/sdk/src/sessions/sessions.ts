@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, fstatSync, lstatSync, mkdirSync, realpathSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tryAcquireFlock } from '@bearly/flock';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { asCreatedBy, asMultiRoot, asOrigin } from './remotesession.js';
 import type { Scope } from '../usage/scopes.js';
@@ -68,7 +68,7 @@ export function memorySessions(): SessionStore & Held {
   const rows = new Map<string, Row>();
   /*
    * The ids somebody unlisted, which no row holds: unlisting is what drops the
-   * row, so the mark has to outlive it. See `SessionStore.unlisted`.
+   * row, so the mark has to outlive it. See `SessionStore.mark`.
    */
   const unlistedIds = new Set<string>();
 
@@ -372,8 +372,6 @@ export function memorySessions(): SessionStore & Held {
         ...(held.changes === undefined ? {} : { changes: held.changes }),
       };
     },
-    unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => { if (value) unlistedIds.add(id); else unlistedIds.delete(id); },
     forget: (id) => { rows.delete(id); },
     // A mark is not a row: it says what must not be listed, and it outlives
     // the row it was made for. Held apart from `rows` for that reason, so a
@@ -407,7 +405,32 @@ export interface FileSessionOptions {
   legacyFile?: string;
   /** Somewhere to say that it could not be read or written. */
   onProblem?(message: string): void;
+  /**
+   * The folder this store moves with, where it has one.
+   *
+   * A session's working directory inside it is written relative to it, as
+   * `./work/one`, and read back against wherever the folder is now, so the
+   * folder can be moved or copied and its sessions still find their work. A
+   * row written before this one, with the folder's absolute path, is read as
+   * it is and written again relative. A working directory outside it is kept
+   * absolute: that is the session's own setting, not this folder's.
+   */
+  root?: string;
 }
+
+/** A working directory as a row keeps it: relative to the root when it is inside it. */
+const storedDirectory = (root: string | undefined, path: string): string => {
+  if (root === undefined || !isAbsolute(path)) return path;
+  const inside = relative(root, path);
+  if (inside === '') return '.';
+  // Above the root is `..` itself or `..` and a separator; a folder inside it may be called `..x`.
+  if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return path;
+  return `.${sep}${inside}`;
+};
+
+/** A working directory as a row keeps it, back to a path: a relative one is read against the root. */
+const liveDirectory = (root: string | undefined, stored: string): string =>
+  root === undefined || isAbsolute(stored) ? stored : resolve(root, stored);
 
 /**
  * A nested session's record as the file wrote it, or nothing when it is not
@@ -473,6 +496,39 @@ const worktreeOf = (value: unknown): StoredWorktree | undefined => {
     ...(commit === undefined ? {} : { commit }),
     ...(baseRef === undefined ? {} : { baseRef }),
   };
+};
+
+/**
+ * A creation as a file holds it, or nothing where it is not one.
+ *
+ * A row whose creation this cannot read is damaged as a whole, because a
+ * creation guessed at could make a second session or send a first prompt twice.
+ * Fork (#38120, @dev/6 adc64b0b): a resume hands the captured plugins and the model
+ * config to the launch as they were stored, so their whole shape is checked here;
+ * a malformed plugin or a nested config value damages the row.
+ */
+const creationOf = (value: unknown): SessionCreation | undefined => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const held = value as Partial<SessionCreation>;
+  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
+  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
+    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
+    || (held.prompt !== undefined && typeof held.prompt !== 'string')
+    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
+  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
+    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
+    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
+    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
+    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
+  if (held.model !== undefined) {
+    const model = held.model;
+    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
+      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
+    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
+      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
+        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
+  }
+  return value as SessionCreation;
 };
 
 /**
@@ -767,37 +823,6 @@ interface Saved {
 }
 
 /**
- * A creation as a file holds it, or nothing where it is not one.
- *
- * A row whose creation this cannot read is damaged as a whole, because a
- * creation guessed at could make a second session or send a first prompt twice.
- * Fork: every request field is checked whole, so a write never drops one.
- */
-const creationOf = (value: unknown): SessionCreation | undefined => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const held = value as Partial<SessionCreation>;
-  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
-  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
-    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
-    || (held.prompt !== undefined && typeof held.prompt !== 'string')
-    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
-  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
-    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
-    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
-    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
-    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
-  if (held.model !== undefined) {
-    const model = held.model;
-    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
-      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
-    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
-      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
-        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
-  }
-  return value as SessionCreation;
-};
-
-/**
  * An id as the name of the file that holds it, and the name back as an id.
  *
  * An id is an opaque key - anything a backend chose, slashes and colons
@@ -882,6 +907,9 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
   if (writer === null) throw new Error(`Session store ${dir} already has a writer; close or stop that host before opening another`);
   const inner = memorySessions();
   const told = (message: string): void => { options.onProblem?.(message); };
+  const root = options.root === undefined ? undefined : resolve(options.root);
+  /** The rows load found with the root's absolute path, which the next save writes relative. */
+  let rewritten = 0;
   /**
    * The ids whose file is there and cannot be read, with the reason.
    *
@@ -1005,7 +1033,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.createdBy === undefined ? {} : { createdBy: held.createdBy }),
       ...(held.automationOrigin === undefined ? {} : { automationOrigin: held.automationOrigin }),
       ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
-      ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
+      ...(held.workingDirectory === undefined ? {} : { workingDirectory: storedDirectory(root, held.workingDirectory) }),
       ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
       ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
       ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: Object.fromEntries(held.chatBaseRefs) }),
@@ -1272,7 +1300,15 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       if (multiRoot !== undefined) inner.setMultiRoot?.(row.id, multiRoot);
       // A path, and anything that is not a non-empty string is ignored rather
       // than guessed at, as every other field here is.
-      if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') inner.setWorkingDirectory(row.id, row.workingDirectory);
+      // Relative to the root where the row was written with one, and an
+      // absolute path inside it is a row from before: written again relative.
+      if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') {
+        inner.setWorkingDirectory(row.id, liveDirectory(root, row.workingDirectory));
+        if (storedDirectory(root, row.workingDirectory) !== row.workingDirectory) {
+          dirty.add(row.id);
+          rewritten += 1;
+        }
+      }
       const worktree = worktreeOf(row.worktree);
       if (worktree !== undefined) inner.setWorktree(row.id, worktree);
       // A base ref is a full ref string, and anything that is not one is
@@ -1357,6 +1393,13 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     }
     owned();
     load();
+    // The rows load found written the old way, written again relative. An
+    // ahpd older than this one reads `./work/one` against its own working
+    // directory, so the line names what changed for whoever rolls one back.
+    if (rewritten > 0) {
+      told(`sessions: ${String(rewritten)} working directories rewritten relative to ${root ?? ''}`);
+      later();
+    }
     /*
      * Read once, with the rows. A file that cannot be read is a line and no
      * marks: a store that forgot its unlists lists the sessions again, which
@@ -1492,8 +1535,6 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     sessions: () => inner.sessions().filter((id) => !damaged.has(id)),
     damaged: () => damaged,
     attachmentsDir: attachmentsOf,
-    unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => { if (value) markUnlisted([id]); else clearUnlisted(id); },
     mark: markUnlisted,
     marked: (id) => unlistedIds.has(id),
     unmark: clearUnlisted,

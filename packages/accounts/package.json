@@ -1,0 +1,25 @@
+{
+  "name": "@hallohuman/hightea-accounts",
+  "version": "0.16.0",
+  "type": "module",
+  "description": "Ag-selected account handover for host-owned ACP agents.",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "development": "./src/index.ts", "default": "./dist/index.js" }
+  },
+  "files": ["dist", "src", "README.md"],
+  "engines": { "node": ">=22", "bun": ">=1.3.13" },
+  "scripts": { "prepack": "tsc -p ." },
+  "peerDependencies": { "@ahpd/sdk": ">=0.16.0 <0.17.0-0", "@microsoft/agent-host-protocol": "^1.1.0" },
+  "devDependencies": { "@ahpd/sdk": "workspace:*", "@microsoft/agent-host-protocol": "^1.1.0" },
+  "ahpd": {
+    "entry": "./dist/index.js",
+    "title": "Accounts",
+    "description": "Ask Ag for a successor after a confirmed Codex limit, retain the native conversation, and retry the held turn.",
+    "grants": ["agent:list", "agent:put", "agent:host", "session:state", "chat:turns", "chat:send"],
+    "contracts": { "closers": ["the host connection and any pending Ag process"] },
+    "optionsSchema": { "type": "object", "additionalProperties": false }
+  }
+}

@@ -35,7 +35,7 @@ const RESOURCE = 'ahpd://users';
 const PUSHED_BY_VSCODE = Object.keys(vscodeRootProperties);
 const HOST_OWN = [
   'defaultShell', 'defaultAgent', 'workspaceTrust', 'ahpd.restartNeeded', 'changeWords', 'clientQueueBytes', 'replayBytes',
-  'tcpConnectionsPerClient', 'tcpConnectionsPerHost', 'tcpConnectionsPerPerson',
+  'tcpConnectionsPerClient', 'tcpConnectionsPerHost', 'tcpConnectionsPerPerson', 'githubMcpServerUrl',
 ];
 const DAEMON_OWN = ['daemonPort', 'advancedTools', 'apiKey'];
 

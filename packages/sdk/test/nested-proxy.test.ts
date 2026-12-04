@@ -834,7 +834,7 @@ it('close disposes the inner session before the process is signalled', async () 
   const { emit } = recorder();
   const session = nestedAgent(agent, { plugins: PLUGINS, start: async () => inner.proc, timeoutMs: 500 }).create(start(emit));
   session.sendMessage('t1', 'hi');
-  await until(() => inner.messages.some((message) => message.method === 'dispatchAction'));
+  await until(() => inner.messages.some((message) => message.method === 'dispatchAction' && message.params?.channel !== ROOT));
   session.close();
   await until(() => told.order.some((step) => step.startsWith('kill:')));
   expect(told.order[0]).toBe('close');
@@ -899,7 +899,7 @@ it('a restart goes on when the host inside it stopped will not go', async () => 
     log: (line) => lines.push(line),
   }).create(start(emit));
   session.sendMessage('t1', 'hi');
-  await until(() => inner.messages.some((message) => message.method === 'dispatchAction'));
+  await until(() => inner.messages.some((message) => message.method === 'dispatchAction' && message.params?.channel !== ROOT));
 
   const waited = await Promise.race([
     Promise.resolve(session.close('stopping')).then(() => 'gone'),
@@ -1296,7 +1296,7 @@ it('carries a stop sent right after a start inside behind it, as the client sent
   expect(stops.slice(1).map((one) => [one.origin, one.rejectionReason])).toEqual(stops.slice(1).map(() => [undefined, undefined]));
   await settleInner();
   const carried = inner.messages
-    .filter((one) => one.method === 'dispatchAction')
+    .filter((one) => one.method === 'dispatchAction' && one.params.channel !== ROOT)
     .map((one) => [one.params.action.type, one.params.action.duration]);
   expect(carried).toEqual([['chat/turnStarted', undefined], ['chat/turnCancelled', 7]]);
   expect(told('chat/turnComplete')).toEqual([]);
@@ -1669,11 +1669,31 @@ it('works at the machine path of the folder when the port names no folder inside
   session.close();
 });
 
+it('turns the GitHub MCP server off in the host inside, before the create', async () => {
+  const host = serving([PROVIDER]);
+  const session = nestedAgent(backend(), {
+    plugins: ['@ahpd/agent-acp'],
+    start: async () => ({ host: host.proc, workingDirectory: '/home/me/work' }),
+    timeoutMs: 500,
+  }).create(start(recorder().emit, '/srv/app/x'));
+  await until(() => created(host) !== undefined);
+  // The host inside would offer the server by its own default, and a token a
+  // person signed in with would then live in a process of the machine.
+  const pushes = host.messages
+    .filter((message) => message.method === 'dispatchAction' && (message.params?.action as Bag | undefined)?.type === 'root/configChanged')
+    .map((message) => (message.params?.action as Bag).config as Bag);
+  expect(pushes).toContainEqual({ githubMcpServerEnabled: false });
+  const order = host.messages.map((message) => message.method);
+  expect(order.indexOf('dispatchAction')).toBeLessThan(order.indexOf('createSession'));
+  session.close();
+});
+
 it('carries this host trust in the session folder to the folder inside, and only then', async () => {
   /** The trust pushes a scripted host was sent, in order. */
   const pushed = (host: ReturnType<typeof scripted>): unknown[] => host.messages
     .filter((message) => message.method === 'dispatchAction' && (message.params?.action as Bag | undefined)?.type === 'root/configChanged')
-    .map((message) => ((message.params?.action as Bag).config as Bag).workspaceTrust);
+    .map((message) => ((message.params?.action as Bag).config as Bag).workspaceTrust)
+    .filter((trust) => trust !== undefined);
 
   const trusted = serving([PROVIDER]);
   const one = nestedAgent(backend(), {
@@ -1917,7 +1937,7 @@ it('a nested session listed after a restart resumes the inner session by id from
   const uri = String(row?.resource);
   await second.client.handle({ method: 'subscribe', params: { channel: chatUriFor(uri) } });
   await second.client.handle({ method: 'dispatchAction', params: { channel: chatUriFor(uri), clientSeq: 1, action: { type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'again' } } } });
-  await until(() => port.asked().some(({ method }) => method === 'dispatchAction'), 1000);
+  await until(() => port.asked().some(({ method, channel }) => method === 'dispatchAction' && channel !== ROOT), 1000);
   // The inner session is subscribed under the outer id and not created again.
   expect(port.read()).toEqual([PROVIDER]);
   expect(port.asked().filter(({ method }) => method === 'subscribe').map(({ channel }) => channel)).toContain('ahp-session:/kept');

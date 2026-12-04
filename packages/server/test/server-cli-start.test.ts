@@ -11,6 +11,19 @@ import { describe, expect, it } from 'vitest';
 import { alive, BACKEND, cli, config, daemonEnv, ENV, gone, home, INITIALIZE, knock, MAIN, MULTILINE, recordOf, REPO, rpc, SKIPS, SLOW_START, spawned, THROWS, users } from './cli.js';
 
 describe('start, stop and status', () => {
+  it('reports GitHub MCP disabled on a fresh daemon', async () => {
+    const begun = await cli([
+      'start', '--port', '0', '--connection-token', 'fixture-token', '--plugin', BACKEND,
+      '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+    ]);
+    expect(begun.code, begun.stderr).toBe(0);
+    const record = recordOf();
+    spawned.push(record.pid);
+    if (record.connectUrl === undefined) throw new Error('The fixture did not announce an authenticated URL.');
+    const [, root] = await rpc(record.connectUrl, [INITIALIZE, { method: 'subscribe', params: { channel: 'ahp-root://' } }]);
+    expect(root).toMatchObject({ snapshot: { state: { config: { values: { githubMcpServerEnabled: false } } } } });
+  }, 40000);
+
   it('serves authenticated files inside the declared folder and refuses its sibling', async () => {
     const granted = join(home, 'granted');
     mkdirSync(granted);

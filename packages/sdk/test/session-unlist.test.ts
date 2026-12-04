@@ -176,12 +176,12 @@ it('comes back when a session is made again on the id the unlist answered with',
 
   await unlist(client, 'echo:/ember');
   expect(holds(await listing(client), 'ember')).toBe(false);
-  expect(kept.unlisted?.('ember')).toBe(true);
+  expect(kept.marked?.('ember')).toBe(true);
 
   await client.handle({ method: 'createSession', params: { channel: 'echo:/ember', provider: 'echo', workingDirectories: [`file://${dir}`] } });
   // A session nobody has spoken in is not listed yet, so the mark going is
   // what is asserted here and the listing is what follows the first message.
-  expect(kept.unlisted?.('ember')).toBe(false);
+  expect(kept.marked?.('ember')).toBe(false);
   void client.handle({ method: 'createChat', params: { channel: 'echo:/ember', chat: 'ahp-chat:/ember-first', initialMessage: { text: 'back', origin: { kind: 'user' } } } });
   const end = Date.now() + WAIT_MS;
   while (Date.now() < end) {

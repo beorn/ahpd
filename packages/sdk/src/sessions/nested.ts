@@ -55,6 +55,7 @@ import { posixUriOf, uriOf } from '../resources/fileuri.js';
 import { machinePathOf } from '../machines/machine.js';
 import { canvasResource, chatOfCanvas } from '../host/channels.js';
 import { STOP_FLAG } from '../host/background.js';
+import { GITHUB_MCP_SERVER_ENABLED } from '../host/githubmcp.js';
 import { ANSWER_TIMEOUT } from '../rpc.js';
 import { computerId } from '../machines/computers.js';
 import { NESTED_CLIENT_PREFIX, pendingId, STANDING_CHECK, standingAnswer } from '../queued-standing.js';
@@ -1553,6 +1554,16 @@ const nestedSession = (provider: string, variant: boolean, start: Start, options
     if (inside !== undefined && start.workingDirectory !== undefined && start.trusted?.(start.workingDirectory) === true) {
       held.dispatch(ROOT, { type: 'root/configChanged', config: { workspaceTrust: { enabled: true, trustedUris: [inside] } } } as unknown as StateAction);
     }
+    /*
+     * No GitHub MCP server inside the machine.
+     *
+     * The host inside would offer it by its own default (`githubmcp.ts`), and a
+     * person who signed in to it would put their GitHub token in a process of
+     * the machine, which the code that runs there can read. This host's own
+     * servers do not reach a session here either. Sent on the same stream
+     * before the create, so the create reads it.
+     */
+    held.dispatch(ROOT, { type: 'root/configChanged', config: { [GITHUB_MCP_SERVER_ENABLED]: false } } as unknown as StateAction);
     const make = async (): Promise<void> => {
       /*
        * Nothing is made for a session that is already being removed.

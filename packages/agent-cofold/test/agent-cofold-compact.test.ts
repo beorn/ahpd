@@ -120,6 +120,8 @@ const agentOn = (options: CofoldOptions, held?: Held): CofoldAgent => {
     store: storeOf(options),
     held,
     offered: [],
+    // No MCP server, so a turn takes no server's capability.
+    mcp: { any: false },
     editing: new Map(),
   } as unknown as SessionContext;
   return createTurnAgent(ctx).agentOf({});

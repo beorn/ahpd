@@ -22,7 +22,7 @@
  * Only an agent that ships an ACP server is here. Crush has none.
  */
 
-import { knownAgents, type AgentTemplate, type Seed } from '@ahpd/sdk';
+import { GITHUB_MCP_SERVER_NAME, knownAgents, type AgentTemplate, type Seed } from '@ahpd/sdk';
 import type { AcpMachine } from './types.js';
 
 /** One shipped agent: the fields `AcpOptions` takes, less the id and the sign-in. */
@@ -69,6 +69,12 @@ export interface AcpPreset {
    * server offers are that session's own `availableApprovalModes`.
    */
   modes?: { id: string; name: string }[];
+  /**
+   * The host's MCP servers this agent starts on its own, by the name the host
+   * gives each. A session is not handed them, so it does not run a second one,
+   * unless the record's own `mcpServers` list names one.
+   */
+  ownServers?: string[];
   /**
    * What a machine needs to run it: the part its CLI comes from, the variables
    * that point its configuration at a state directory, and that directory with
@@ -160,6 +166,13 @@ export const presets: Record<string, AcpPreset> = {
     ...rowOf('copilot'),
     args: ['--acp'],
     env: { COPILOT_AUTO_UPDATE: 'false' },
+    /*
+     * Copilot's CLI starts GitHub's MCP server itself, under the same name, as
+     * VS Code's Copilot agent counts it among its own servers, so the host's
+     * would be a second one.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/copilot/copilotAgent.ts#L11631-L11643
+     */
+    ownServers: [GITHUB_MCP_SERVER_NAME],
     machine: {
       part: 'copilot',
       env: { COPILOT_HOME: '/ahpd/copilot' },

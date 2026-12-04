@@ -12,6 +12,9 @@ import { piSession } from '../src/session.js';
 import { fakePi, opened, root, settled as settledPi, streamed } from './fake-pi.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no pi session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /** The space a command is typed after, which keeps it out of a POSIX shell's history; PowerShell, Windows' shell here, keeps none. */
 const HISTORY_SPACE = process.platform === 'win32' ? '' : ' ';
 
@@ -38,7 +41,7 @@ it('sends calls as the protocol declares them, and a late client reads them the 
   pi.hold();
   const base = piAgent({ sessionDir: join(root, 'pi') }, [root], async () => []);
   const agent: Agent = { ...base, create: (start) => piSession({ sessionDir: join(root, 'pi') }, start, pi.open) };
-  const host = createHost({ path: join(root, 'host'), agents: [agent], terminals: shellTerminals() });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP, terminals: shellTerminals() });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},
@@ -125,7 +128,7 @@ it('runs a person\'s command as a terminal call that names its terminal while it
   const pi = fakePi();
   const base = piAgent({ sessionDir: join(root, 'pi') }, [root], async () => []);
   const agent: Agent = { ...base, create: (start) => piSession({ sessionDir: join(root, 'pi') }, start, pi.open) };
-  const host = createHost({ path: join(root, 'host'), agents: [agent], terminals: shellTerminals({ pty: pty.spawn }) });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP, terminals: shellTerminals({ pty: pty.spawn }) });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},

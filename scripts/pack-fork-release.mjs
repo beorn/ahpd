@@ -17,7 +17,10 @@
  * uninstallable pair, one layer in. So: stamp every packed manifest, pack, restore every manifest in one `finally`, then
  * read each tarball's dependencies on the other packed packages and the lock, and refuse unless they agree.
  *
- *   node scripts/pack-fork-release.mjs --out <dir> [--suffix beorn.<sha8>] [--only services [--only deploy]]
+ *   node scripts/pack-fork-release.mjs --out <dir> --tag hh-<issue>-<sha8> [--suffix beorn.<sha8>] [--only services]
+ *
+ * The tag is part of the artifact, not just of the upload: a sibling dependency is packed as its release URL (#40721), so
+ * the URL a consumer resolves names this exact tag. `--issue <n>` derives `hh-<issue>-<sha8>` for the hand-run cut.
  */
 import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
@@ -27,6 +30,23 @@ import { fileURLToPath } from 'node:url'
 
 /** The packages hightea's dependency URLs pin today; `services` is here because hh-38499 left it out of every check. */
 export const PACKED = ['sdk', 'server', 'deploy', 'agent-acp', 'agent-claude', 'computer', 'services']
+
+/** Where the fork release attaches its tarballs; hightea's dependency URLs copy this exact shape. */
+export const RELEASE_REPO = 'beorn/ahpd'
+
+/**
+ * The URL one packed package is installed from: `<repo>/releases/download/<tag>/<scope-name>-<version>.tgz`, the file
+ * name pnpm gives a scoped package (#40721). A sibling DEPENDENCY is written as this URL, never as a bare version: no
+ * registry holds `0.16.0-beorn.<sha>`, and only the URL says where a consumer's package manager must look. npm reuses
+ * hightea's own URL for the name; bun does not and asks npmjs.org, which is how `bunx @hallohuman/hightea@0.1.78
+ * connect` shipped three 404s.
+ */
+export const releaseUrl = (tag, npmName, version) =>
+  `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${npmName.replace(/^@/u, '').replace(/\//gu, '-')}-${version}.tgz`
+
+/** The tag a release URL names; `undefined` for anything else, so a hand-written URL is never mistaken for ours. */
+export const tagFromUrl = (range) =>
+  /^https:\/\/github\.com\/beorn\/ahpd\/releases\/download\/([^/]+)\//u.exec(range)?.[1]
 
 /**
  * The version a package must carry: its own x.y.z base and the release suffix. An already-suffixed base is replaced,
@@ -47,7 +67,8 @@ export const packedManifest = (tarball) =>
 export const packedVersion = (tarball) => packedManifest(tarball).version
 
 /**
- * What each packed tarball says about the other packed packages, refused unless it names the version this step stamped.
+ * What each packed tarball says about the other packed packages, refused unless it names the version this step stamped,
+ * as this release's URL (a dependency, #40721) or as its exact version (a peer).
  * A `workspace:` range surviving into a tarball, or the sibling's unstamped version, means the pair cannot install
  * together — which is the whole of #38983.
  *
@@ -57,14 +78,20 @@ export const packedVersion = (tarball) => packedManifest(tarball).version
  * resolve to (ETARGET in hightea's publish proof, hh-38983-0357db55). hh-38499-dc5a62e1 installed because its peers
  * were written as the exact stamped version by hand; `stampManifestText` now writes them.
  */
-export const siblingDisagreements = (packed, versions) => {
+export const siblingDisagreements = (packed, versions, expectedTag) => {
   const problems = []
   for (const { packageName, manifest } of packed) {
     const ranges = { ...(manifest.dependencies ?? {}), ...(manifest.optionalDependencies ?? {}) }
     for (const [dependency, range] of Object.entries(ranges)) {
       const stamped = versions.get(dependency)
       if (stamped === undefined) continue
-      if (range !== stamped) {
+      // #40721: a URL carrying that sibling's stamped version names the same bytes as the bare version, and is the form
+      // the pack step writes so a bun consumer can resolve it from the fork release instead of the registry.
+      const tag = tagFromUrl(range)
+      // A URL at another tag names a file the release will not attach: the install 404s, so it is a disagreement too.
+      const urlNamesStamped =
+        tag !== undefined && releaseUrl(tag, dependency, stamped) === range && (expectedTag === undefined || tag === expectedTag)
+      if (!urlNamesStamped) {
         problems.push(`packages/${packageName} depends on ${dependency} at ${range}, and this release packed ${dependency}@${stamped}`)
       }
     }
@@ -82,22 +109,58 @@ export const siblingDisagreements = (packed, versions) => {
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\/]/gu, '\\$&')
 
 /**
- * A manifest's text as it is packed: its top-level version stamped, and every peer it names on a packed sibling set to
- * that sibling's stamped version. Text edits, not a parse and re-serialise, so the restore in the `finally` puts back
- * exactly the bytes it found. The first `"version":` in each packed manifest is the top-level one.
+ * A manifest's text as it is packed: its top-level version stamped, every dependency on a packed sibling rewritten to
+ * that sibling's release URL, and every peer on one set to its exact stamped version. The first `"version":` in each
+ * packed manifest is the top-level one.
  */
-export const stampManifestText = (text, version, versions) => {
-  const stamped = text.replace(/("version":\s*")[^"]+(")/u, `$1${version}$2`)
-  const at = stamped.search(/"peerDependencies"\s*:\s*\{/u)
-  if (at < 0) return stamped
-  const open = stamped.indexOf('{', at)
-  const close = stamped.indexOf('}', open)
-  let block = stamped.slice(open, close)
-  for (const [name, sibling] of versions) {
-    block = block.replace(new RegExp(`("${escapeRegExp(name)}"\\s*:\\s*")[^"]*(")`, 'u'), `$1${sibling}$2`)
-  }
-  return stamped.slice(0, open) + block + stamped.slice(close)
+export const stampManifestText = (text, version, versions, tag) =>
+  stampPeers(stampDependencies(text.replace(/("version":\s*")[^"]+(")/u, `$1${version}$2`), versions, tag), versions)
+
+/**
+ * One top-level object section's values replaced in the manifest text. Text edits, not a parse and re-serialise, so the
+ * restore in the `finally` puts back exactly the bytes it found. Values here are strings, never nested objects.
+ */
+const rewriteSection = (text, section, replaceBlock) => {
+  const at = text.search(new RegExp(`"${section}"\\s*:\\s*\\{`, 'u'))
+  if (at < 0) return text
+  const open = text.indexOf('{', at)
+  const close = text.indexOf('}', open)
+  return text.slice(0, open) + replaceBlock(text.slice(open, close)) + text.slice(close)
 }
+
+const setValue = (block, name, value) =>
+  block.replace(
+    new RegExp(`("${escapeRegExp(name)}"\\s*:\\s*")[^"]*(")`, 'u'),
+    (_match, before, after) => `${before}${value}${after}`,
+  )
+
+/**
+ * Dependencies on packed siblings are packed as the release URL, never a bare version: no registry holds
+ * `0.16.0-beorn.<sha>`, and only the URL tells a consumer's manager where the bytes are. bun asks npmjs.org for a bare
+ * version, which is how `bunx @hallohuman/hightea@0.1.78 connect` shipped three 404s (#40721).
+ */
+export const stampDependencies = (text, versions, tag) => {
+  let stamped = text
+  for (const section of ['dependencies', 'optionalDependencies']) {
+    stamped = rewriteSection(stamped, section, (block) => {
+      let next = block
+      for (const [name, sibling] of versions) next = setValue(next, name, releaseUrl(tag, name, sibling))
+      return next
+    })
+  }
+  return stamped
+}
+
+/**
+ * Peers stay bare exact versions: a peer is a constraint a consumer's manager resolves against what is installed, not
+ * the place to fetch it from, and an exact stamped version is what keeps the registry release from being swapped in.
+ */
+export const stampPeers = (text, versions) =>
+  rewriteSection(text, 'peerDependencies', (block) => {
+    let next = block
+    for (const [name, sibling] of versions) next = setValue(next, name, sibling)
+    return next
+  })
 
 /**
  * The lock the release workflow installs with `--frozen-lockfile`. Its importer entry must resolve each packed sibling
@@ -193,7 +256,13 @@ const readManifest = async (root, packageName) => {
 
 const main = async () => {
   const root = fileURLToPath(new URL('..', import.meta.url))
-  const suffix = argsOf('suffix')[0] ?? `beorn.${execFileSync('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()}`
+  const short = execFileSync('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
+  const suffix = argsOf('suffix')[0] ?? `beorn.${short}`
+  const issue = argsOf('issue')[0]
+  const tag = argsOf('tag')[0] ?? (issue === undefined ? undefined : `hh-${issue}-${short}`)
+  if (tag === undefined) {
+    refuse('pass --tag <release tag> or --issue <n>: a sibling dependency is packed as its release URL, which must name the tag the tarballs are attached to')
+  }
   const only = argsOf('only')
   const out = argsOf('out')[0] ?? (await mkdtemp(join(tmpdir(), 'ahpd-fork-release-')))
   const packing = only.length === 0 ? PACKED : PACKED.filter((one) => only.includes(one))
@@ -218,7 +287,7 @@ const main = async () => {
   let packed = []
   try {
     for (const held of stamped) {
-      const manifest = JSON.parse(stampManifestText(held.original, held.expected, versions))
+      const manifest = JSON.parse(stampManifestText(held.original, held.expected, versions, tag))
       const entry = manifest.exports?.['.']
       // A consumer can enable the development condition. Its installed entry still needs compiled JavaScript.
       if (entry?.development !== undefined) {
@@ -255,7 +324,7 @@ const main = async () => {
     for (const held of written.reverse()) await writeFile(held.path, held.original)
   }
   const disagreements = [
-    ...siblingDisagreements(packed, versions),
+    ...siblingDisagreements(packed, versions, tag),
     ...lockDisagreements(
       await readFile(join(root, 'pnpm-lock.yaml'), 'utf8'),
       // The manifests as committed, not as packed: the lock holds the ranges an author wrote (`workspace:*`), while

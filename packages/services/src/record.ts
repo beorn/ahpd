@@ -223,7 +223,21 @@ export const LANDING_KEY = 'x-hh-landing';
  */
 export interface ServiceMemory {
   readonly alarm: string;
-  readonly kill: string;
+  /**
+   * The poll's kill (#39156 C). Required without `max`, refused with it: one cap wins, and for a row the kernel caps
+   * the poll never restarts it (#39512, @cto 2026-12-04: "alarm < max is required and the poll kill is refused").
+   */
+  readonly kill?: string;
+  /**
+   * The kernel cap (#39512): the row's whole process tree is killed by the cgroup's `memory.max` at this value, and
+   * a first sight of the value is what makes the driver write the row's command through `ahpd cgroup exec`. Absent
+   * keeps today's behaviour exactly: the poll alarms and kills, and nothing of the kernel's is involved.
+   */
+  readonly max?: string;
+  /** The kernel swap cap. Absent means `0`: a capped row cannot pass its cap through the disk. */
+  readonly swapMax?: string;
+  /** Whether the kernel kills the row's whole tree together. Absent means yes, as hab's own cap does. */
+  readonly oomGroup?: boolean;
 }
 
 /** A size as a person writes it: `3G`, `512M`, `1024K`. Powers of 1024, and a bare number is bytes. */
@@ -449,14 +463,35 @@ export function checkPatch(patch: unknown): Invalid | undefined {
     if (typeof read === 'string') return bad(`source: ${read}`);
   }
   if (memory !== undefined && memory !== null) {
-    if (!isObject(memory)) return bad('memory must be {alarm: "<size>", kill: "<size>"}');
-    if (Object.keys(memory).length !== 2 || memory['alarm'] === undefined || memory['kill'] === undefined) {
-      return bad('memory needs exactly alarm and kill');
-    }
-    for (const key of ['alarm', 'kill'] as const) {
+    if (!isObject(memory)) return bad('memory must be {alarm: "<size>", kill?: "<size>", max?: "<size>", swapMax?: "<size>", oomGroup?: true|false}');
+    const unknown = Object.keys(memory).filter((key) => !['alarm', 'kill', 'max', 'swapMax', 'oomGroup'].includes(key));
+    if (unknown.length > 0) return bad(`memory does not take ${unknown.join(', ')} (it takes alarm, kill, max, swapMax, oomGroup)`);
+    if (memory['alarm'] === undefined) return bad('memory needs an alarm value, with or without a kernel max');
+    for (const key of ['alarm', 'kill', 'max', 'swapMax'] as const) {
+      if (memory[key] === undefined) continue;
       const size = text(`memory.${key}`, memory[key]);
       if (size) return size;
       if (bytesOfSize(memory[key] as string) === undefined) return bad(`memory.${key} is not a size such as 3G, 512M or 1024K`);
+    }
+    if (memory['oomGroup'] !== undefined && typeof memory['oomGroup'] !== 'boolean') return bad('memory.oomGroup is not true or false');
+    if (memory['max'] === undefined) {
+      // Without a kernel cap the poll is the only killer, so it needs its kill value, and the kernel-only fields have
+      // nothing that would read them - refused rather than accepted as words no code acts on.
+      if (memory['kill'] === undefined) return bad('memory needs a kill value when it has no kernel max: the poll is the only killer');
+      if (memory['swapMax'] !== undefined) return bad('memory.swapMax is only enforced with memory.max; without it the swap cap would never be written');
+      if (memory['oomGroup'] !== undefined) return bad('memory.oomGroup is only enforced with memory.max; without it nothing would group the kill');
+    }
+    else {
+      // One cap wins (@cto 2026-12-04): the kernel kills the tree at `memory.max`, and the poll's own kill is refused
+      // for the same row rather than left armed as a second, slower killer the kernel would always beat.
+      if (memory['kill'] !== undefined) {
+        return bad(`memory declares both max (${memory['max'] as string}) and kill (${memory['kill'] as string}): the kernel's cap is the row's killer, so its poll kill is refused and must be left out`);
+      }
+      const max = bytesOfSize(memory['max'] as string)!;
+      const alarm = bytesOfSize(memory['alarm'] as string)!;
+      if (max <= 0) return bad('memory.max is zero: the kernel would kill the row on its first allocation');
+      // Strict: an alarm at exactly the cap could only arrive with the kill, so it would never page anything.
+      if (alarm >= max) return bad(`memory.alarm (${String(alarm)} bytes) is not below memory.max (${String(max)} bytes), so the alarm could never page before the kernel killed the row`);
     }
   }
   if (owner !== undefined && owner !== null) {
@@ -487,26 +522,68 @@ export function applyPatch(before: ServiceRecord | undefined, patch: ServicePatc
 
 const quoteWord = (text: string): string => `'${text.replace(/'/g, `'\\''`)}'`;
 
-/** The native `command` for a neutral command, its references and its child identity. */
+/** The words a capped row's command carries after the launcher: bytes, never a person's spelling. */
+export function cgroupWords(memory: ServiceMemory): string {
+  const max = bytesOfSize(memory.max ?? '');
+  if (max === undefined) throw new Error('cgroupWords was called for a row with no memory.max');
+  const swap = memory.swapMax === undefined ? 0 : bytesOfSize(memory.swapMax);
+  if (swap === undefined) throw new Error(`memory.swapMax "${String(memory.swapMax)}" is not a size`);
+  const group = memory.oomGroup === undefined ? true : memory.oomGroup;
+  return `--max ${String(max)} --swap-max ${String(swap)} --oom-group ${group ? '1' : '0'}`;
+}
+
+/**
+ * The native `command` for a neutral command, its references, its child identity and its kernel cap (#39512).
+ *
+ * A row with no secrets and no child is its own command, as before. The secrets wrapper is still written exactly as
+ * it was; a kernel cap is written OUTSIDE it, so the cap's launcher starts the secrets wrapper as its program and
+ * the whole tree - wrapper, shell, program, grandchildren - is one leaf.
+ */
 export function nativeCommand(
   name: string,
   command: string,
   env: Readonly<Record<string, EnvValue>> | undefined,
   child?: string,
+  memory?: ServiceMemory,
 ): string {
   const refs = Object.entries(env ?? {});
-  if (refs.length === 0 && child === undefined) return command;
-  const childWords = child === undefined ? '' : ` --child ${child}`;
-  const refWords = refs.map(([key, value]) => ('$secret' in value ? ` --env ${key}=${value.$secret}` : ` --set ${key}=${value.plain}`)).join('');
-  return `${ownWrapperExecutable()} ${WRAPPER_WORDS} ${name}${refWords}${childWords} -- ${quoteWord(command)}`;
+  const wrapped = refs.length === 0 && child === undefined
+    ? command
+    : `${ownWrapperExecutable()} ${WRAPPER_WORDS} ${name}${refs.map(([key, value]) => ('$secret' in value ? ` --env ${key}=${value.$secret}` : ` --set ${key}=${value.plain}`)).join('')}${child === undefined ? '' : ` --child ${child}`} -- ${quoteWord(command)}`;
+  if (memory?.max === undefined) return wrapped;
+  return `${ownWrapperExecutable()} cgroup exec ${name} ${cgroupWords(memory)} -- ${quoteWord(wrapped)}`;
+}
+
+/** A launcher line the driver wrote, peeled off the command it starts. */
+const CGROUP_LINE = /^(?:ahpd|\/\S*\/bin\/ahpd) cgroup exec (\S+) --max (\d+) --swap-max (\d+) --oom-group (0|1) -- '((?:[^']|'\\'')*)'$/;
+
+/** The launcher's words as a record's cap, or why the line is not one this driver writes. */
+function cgroupCap(name: string, native: string): { readonly inner: string; readonly max: string; readonly swapMax: string; readonly oomGroup: boolean } | string {
+  const match = CGROUP_LINE.exec(native);
+  if (match === null) return 'its cgroup launcher is not in the form the driver writes';
+  if (match[1] !== name) return `its cgroup launcher names the service ${match[1]}`;
+  const max = Number(match[2]);
+  const swap = Number(match[3]);
+  if (!Number.isSafeInteger(max) || max <= 0) return 'its cgroup launcher names no positive memory.max';
+  return { inner: (match[5] ?? '').replace(/'\\''/g, `'`), max: String(max), swapMax: String(swap), oomGroup: match[4] === '1' };
 }
 
 const WRAPPED = /^(?:ahpd|\/\S*\/bin\/ahpd) secrets exec (\S+)((?: --env [A-Za-z_][A-Za-z0-9_]*=\S+)*)((?: --set [A-Za-z_][A-Za-z0-9_]*=\S+)*)(?: --child ([A-Za-z0-9][A-Za-z0-9_.-]*))? -- '((?:[^']|'\\'')*)'$/;
 
 /** The neutral command, references and child a native command carries, or why it is not the wrapper the driver writes. */
-function neutralCommand(name: string, native: string): { command: string; env?: Record<string, EnvValue>; child?: string } | string {
-  if (!isWrapperCommand(native)) return { command: native };
-  const match = WRAPPED.exec(native);
+function neutralCommand(name: string, native: string): { command: string; env?: Record<string, EnvValue>; child?: string; cgroup?: { max: string; swapMax: string; oomGroup: boolean } } | string {
+  // A kernel cap is written outside every other wrapper, so it is peeled first and the rest read as it always was.
+  let rest = native;
+  let cgroup: { max: string; swapMax: string; oomGroup: boolean } | undefined;
+  if (/(?:^|\s)(?:ahpd|\/\S*\/bin\/ahpd) cgroup exec /u.test(native)) {
+    const peeled = cgroupCap(name, native);
+    if (typeof peeled === 'string') return `its command uses the cgroup launcher in a form the driver does not write: ${peeled}`;
+    cgroup = { max: peeled.max, swapMax: peeled.swapMax, oomGroup: peeled.oomGroup };
+    rest = peeled.inner;
+  }
+  const withCap = (read: { command: string; env?: Record<string, EnvValue>; child?: string }) => (cgroup === undefined ? read : { ...read, cgroup });
+  if (!isWrapperCommand(rest)) return withCap({ command: rest });
+  const match = WRAPPED.exec(rest);
   if (!match) return 'its command uses the secrets wrapper in a form the driver does not write';
   if (match[1] !== name) return `its secrets wrapper names the service ${match[1]}`;
   const env: Record<string, EnvValue> = {};
@@ -518,11 +595,11 @@ function neutralCommand(name: string, native: string): { command: string; env?: 
     if (!(PLAIN_ENV as readonly string[]).includes(key!)) return `its secrets wrapper sets ${key} plainly, and only ${PLAIN_ENV.join(', ')} may be written that way`;
     env[key!] = { plain: plain! };
   }
-  return {
+  return withCap({
     command: (match[5] ?? '').replace(/'\\''/g, `'`),
     env,
     ...(match[4] === undefined ? {} : { child: match[4] }),
-  };
+  });
 }
 
 /**
@@ -654,13 +731,45 @@ export function fromNative(name: string, entry: unknown): ServiceRecord | string
   }
 
   const cap = entry[MEMORY_KEY];
+  // #39512: a kernel cap is declared once, in x-hh-memory, and written twice - the declaration and the launcher
+  // line it makes. The two must agree, or the row is read-only: a cap that says one thing and runs another is the
+  // one state where guessing would leave a row uncapped while it reads as capped.
+  const declaredCgroup = command.cgroup;
   if (cap !== undefined && cap !== null) {
     if (!isObject(cap)) return `its ${MEMORY_KEY} is not a mapping`;
     const alarm = cap['alarm'];
     const kill = cap['kill'];
-    if (typeof alarm !== 'string' || typeof kill !== 'string') return `its ${MEMORY_KEY} alarm and kill are not strings`;
-    if (bytesOfSize(alarm) === undefined || bytesOfSize(kill) === undefined) return `its ${MEMORY_KEY} alarm or kill is not a size`;
-    record['memory'] = { alarm, kill };
+    if (typeof alarm !== 'string') return `its ${MEMORY_KEY} alarm is not a string`;
+    if (kill !== undefined && typeof kill !== 'string') return `its ${MEMORY_KEY} kill is not a string`;
+    const max = cap['max'];
+    const swapMax = cap['swapMax'];
+    const oomGroup = cap['oomGroup'];
+    if (max !== undefined && (typeof max !== 'string' || bytesOfSize(max) === undefined)) return `its ${MEMORY_KEY} max is not a size`;
+    if (swapMax !== undefined && (typeof swapMax !== 'string' || bytesOfSize(swapMax) === undefined)) return `its ${MEMORY_KEY} swapMax is not a size`;
+    if (oomGroup !== undefined && typeof oomGroup !== 'boolean') return `its ${MEMORY_KEY} oomGroup is not true or false`;
+    if (bytesOfSize(alarm) === undefined) return `its ${MEMORY_KEY} alarm is not a size`;
+    if (typeof kill === 'string' && bytesOfSize(kill) === undefined) return `its ${MEMORY_KEY} kill is not a size`;
+    // The same two rules the put enforces, read back: one killer, and an alarm below the kernel's cap (#39512).
+    if (typeof max === 'string' && kill !== undefined) return `its ${MEMORY_KEY} declares both max and kill; the kernel's cap is the row's killer, so its poll kill is refused`;
+    if (typeof max !== 'string' && kill === undefined) return `its ${MEMORY_KEY} declares neither max nor kill, so nothing would stop the row`;
+    if (typeof max === 'string' && bytesOfSize(alarm)! >= bytesOfSize(max)!) return `its ${MEMORY_KEY} alarm is not below its max, so the alarm could never page before the kernel killed the row`;
+    const memory: Record<string, unknown> = { alarm, ...(typeof kill === 'string' ? { kill } : {}) };
+    if (typeof max === 'string') memory['max'] = max;
+    if (typeof swapMax === 'string') memory['swapMax'] = swapMax;
+    if (typeof oomGroup === 'boolean') memory['oomGroup'] = oomGroup;
+    record['memory'] = memory;
+    if (typeof max === 'string' && declaredCgroup === undefined) {
+      return `its ${MEMORY_KEY} declares max ${max} but its command does not run through the cgroup launcher, so the cap would never be enforced`;
+    }
+    if (typeof max === 'string' && declaredCgroup !== undefined) {
+      const wanted = { max: String(bytesOfSize(max)), swapMax: String(typeof swapMax === 'string' ? bytesOfSize(swapMax) : 0), oomGroup: typeof oomGroup === 'boolean' ? oomGroup : true };
+      if (declaredCgroup.max !== wanted.max || declaredCgroup.swapMax !== wanted.swapMax || declaredCgroup.oomGroup !== wanted.oomGroup) {
+        return `its command's cgroup launcher (${declaredCgroup.max} bytes${declaredCgroup.oomGroup ? ', group kill' : ''}) does not match its ${MEMORY_KEY} (${wanted.max} bytes${wanted.oomGroup ? ', group kill' : ''})`;
+      }
+    }
+  }
+  if (declaredCgroup !== undefined && cap === undefined) {
+    return `its command runs through the cgroup launcher but the entry declares no ${MEMORY_KEY}, so the cap it runs under is not the row's own`;
   }
   const read = record as unknown as ServiceRecord;
   const conflict = landingConflict(read);
@@ -724,7 +833,7 @@ export function nativeChanges(before: ServiceRecord | undefined, after: ServiceR
   const changed = (field: keyof ServiceRecord): boolean => before === undefined || !same(before[field], after[field]);
   const leaf = (path: string[], value: NativeValue | undefined): void => { out.push([path, value === undefined ? REMOVE : value]); };
 
-  if (changed('command') || changed('env') || changed('child')) leaf(['command'], nativeCommand(after.name, after.command, after.env, after.child));
+  if (changed('command') || changed('env') || changed('child') || changed('memory')) leaf(['command'], nativeCommand(after.name, after.command, after.env, after.child, after.memory));
   if (changed('cwd')) leaf(['working_dir'], after.cwd);
   if (changed('landing')) leaf([LANDING_KEY], after.landing);
   if (changed('restart')) {
@@ -791,6 +900,9 @@ export function nativeChanges(before: ServiceRecord | undefined, after: ServiceR
     else {
       leaf([MEMORY_KEY, 'alarm'], after.memory.alarm);
       leaf([MEMORY_KEY, 'kill'], after.memory.kill);
+      leaf([MEMORY_KEY, 'max'], after.memory.max);
+      leaf([MEMORY_KEY, 'swapMax'], after.memory.swapMax);
+      leaf([MEMORY_KEY, 'oomGroup'], after.memory.oomGroup);
     }
   }
   if (changed('schedule')) {

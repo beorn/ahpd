@@ -13,7 +13,7 @@ import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { Readable, Transform, Writable } from 'node:stream';
-import { childEnvironment, heldBackLog } from '@ahpd/sdk';
+import { childEnvironment, heldBackLog, onPath } from '@ahpd/sdk';
 import { PROTOCOL_VERSION, RequestError, client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import type {
   AuthenticateRequest,
@@ -271,6 +271,31 @@ const accountOf = (status: unknown, at: number): Account | undefined => {
   };
 };
 
+/** The bare commands whose program this process has named in the log, by command and PATH: two records naming one command on different PATHs can run different programs. */
+const toldProgram = new Set<string>();
+
+/**
+ * The program a bare command runs, said once per command where an operator reads.
+ *
+ * A record that names its server by name finds it on the PATH it is started
+ * with, so a host directory moved to another machine keeps working; what the
+ * name led to on this one is then a line in the log rather than a path kept in
+ * the record. A command with a folder in it names its own file and is left to
+ * the spawn.
+ */
+const programLog = (
+  command: string,
+  path: string,
+  log: ((line: string, level: 'info' | 'warn') => void) | undefined,
+): void => {
+  const told = `${command}\0${path}`;
+  if (log === undefined || toldProgram.has(told) || /[\\/]/.test(command)) return;
+  toldProgram.add(told);
+  const found = onPath(command, path);
+  if (found === undefined) log(`${command}: not found on this server's PATH, so it cannot start`, 'warn');
+  else log(`${command}: runs ${found}`, 'info');
+};
+
 /** The sentence for a server that exited, by its code or the signal that ended it. */
 const exited = (command: string, code: number | null, signal: NodeJS.Signals | null): Error =>
   new Error(code !== null ? `${command} exited with code ${code}` : `${command} exited on ${signal ?? 'an unknown signal'}`);
@@ -298,6 +323,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     Object.keys(process.env).filter((name) => environment[name] === undefined).sort(),
     options.log,
   );
+  programLog(options.command, environment['PATH'] ?? '', options.log);
   // The first three descriptors are always pipes, even with inherited extras.
   const child = spawn(options.command, options.args ?? [], {
     stdio: ['pipe', 'pipe', 'pipe', ...(options.extraStdio ?? [])] as const,

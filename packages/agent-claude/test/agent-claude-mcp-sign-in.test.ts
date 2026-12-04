@@ -79,10 +79,14 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
 
 vi.mock('../src/mcp.js', async (original) => ({
   ...await original<typeof import('../src/mcp.js')>(),
-  protectedResource: async () => ({ resource: RESOURCE, authorization_servers: ['https://login.example.com'] }),
+  // GitHub's MCP server, moved to a closed port here, answers with the metadata GitHub publishes for it.
+  protectedResource: async (url: string) => (url === 'http://127.0.0.1:9/mcp/'
+    ? { resource: 'https://api.githubcopilot.com/mcp/', authorization_servers: ['https://github.com/login/oauth'], resource_name: 'GitHub MCP Server' }
+    : { resource: RESOURCE, authorization_servers: ['https://login.example.com'] }),
 }));
 
 const { createSession } = await import('../src/session.js');
+const { githubMcpServerOf } = await import('../../sdk/src/host/githubmcp.js');
 
 const RESOURCE = 'https://docs.example.com/';
 const SERVER = 'claude-internal:/mcp/docs#mcp=docs';
@@ -317,5 +321,52 @@ it('reads the server status again after a call of its tool fails, and draws the 
   expect(sent.find((one) => one.type === 'session/mcpServerStateChanged' && one.id === SERVER)?.state)
     .toMatchObject({ kind: 'authRequired' });
   expect(session.awaiting?.()).toEqual([RESOURCE]);
+  await session.close();
+});
+
+/*
+ * GitHub's MCP server, as the host hands it: the CLI reports it `needs-auth`,
+ * the session draws GitHub's own resource, and a token aimed at it is its
+ * `Authorization` header beside VS Code's two headers, and in no log line.
+ */
+it('signs GitHub\'s MCP server in with a targeted token, and logs no token', async () => {
+  // At a closed port, so the session's own reads of the server reach nothing.
+  const github = githubMcpServerOf({ githubMcpServerUrl: 'http://127.0.0.1:9/mcp/' }, () => true);
+  const GITHUB = 'claude-internal:/mcp/github-mcp-server#mcp=github-mcp-server';
+  sdk.mcp = [{ name: 'github-mcp-server', status: 'needs-auth' }];
+  const sent: Bag[] = [];
+  const logged: string[] = [];
+  const session = createSession({
+    uri: 'ahp-session:/github',
+    chatUri: 'ahp-chat:/github',
+    cwd: mkdtempSync(join(tmpdir(), 'ahpd-mcp-sign-in-')),
+    mcpServers: { 'github-mcp-server': { ...github! } },
+    log: (line) => { logged.push(line); },
+    emit: (_channel, action) => { sent.push(action as Bag); },
+  });
+  await settle();
+  session.sendMessage('t1', 'go');
+  await settle();
+
+  expect(session.awaiting?.()).toEqual(['https://api.githubcopilot.com/mcp/']);
+  const row = ((session.sessionState().customizations ?? []) as Bag[]).find((one) => one.id === GITHUB);
+  expect(row?.state).toMatchObject({ kind: 'authRequired', resource: { resource: 'https://api.githubcopilot.com/mcp/' } });
+  // The CLI was handed the server with no token of anybody's.
+  const first = sdk.built.at(-1)?.mcpServers as Record<string, Bag> | undefined;
+  expect(first?.['github-mcp-server']?.headers).toEqual({
+    'X-MCP-Features': 'remote_mcp_ui_apps,mcp_apps_disable_form_deferral',
+    'X-MCP-Tools': 'get_file_contents,search_code,get_copilot_space,list_copilot_spaces,web_search,search_users',
+  });
+
+  sdk.mcp = [{ name: 'github-mcp-server', status: 'connected' }];
+  await expect(session.authenticated?.('https://api.githubcopilot.com/mcp/', 'gho_claude_secret', GITHUB)).resolves.toBe(true);
+  expect(sdk.declared.at(-1)?.['github-mcp-server']?.headers).toMatchObject({
+    Authorization: 'Bearer gho_claude_secret',
+    'X-MCP-Features': 'remote_mcp_ui_apps,mcp_apps_disable_form_deferral',
+  });
+  expect(sdk.reconnected).toEqual(['github-mcp-server']);
+  expect(session.awaiting?.()).toEqual([]);
+  expect(logged.filter((line) => line.includes('gho_claude_secret'))).toEqual([]);
+  expect(JSON.stringify(sent)).not.toContain('gho_claude_secret');
   await session.close();
 });

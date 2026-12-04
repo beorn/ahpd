@@ -73,7 +73,10 @@ export function turnsOf(session: WatchedSession): TranscriptTurn[] {
      * reads as a turn that cannot be resumed.
      * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/actions.ts#L499-L500
      */
-    if (watched.interrupted === true) {
+    if (watched.error !== undefined) {
+      (replay.parts as Bag[]).push(watched.error);
+    }
+    else if (watched.interrupted === true) {
       (replay.parts as Bag[]).push({
         kind: 'error',
         error: { errorType: 'executionInterrupted', message: 'The agent was interrupted before this request finished.' },

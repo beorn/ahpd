@@ -13,7 +13,7 @@
  */
 
 import { onPath } from '@ahpd/sdk';
-import type { Agent, Bag, Listed, MachineNeed, Offered, Session, SessionAt, SessionMachine } from '@ahpd/sdk';
+import type { Agent, Bag, Listed, MachineNeed, Offered, Session, SessionAt, SessionMachine, Start } from '@ahpd/sdk';
 import { isAbsolute } from 'node:path';
 import { catalogueOf, deletes, findListed, forgetSession, forks, loadedSession, machineFor, stateFile } from './catalog.js';
 import { acpSession } from './session.js';
@@ -258,7 +258,18 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
       if (told.length > 0) {
         options.log?.(`${provider}: ${String(told.length)} instruction(s) for the model open the first prompt, because an ACP server keeps its own system prompt`);
       }
-      return acpSession(options, start, options.modesFrom === 'preset' ? undefined : (heard) => { lastModes = heard; }, levels);
+      /*
+       * The host's servers this agent starts on its own, left out of what the
+       * session is handed and of the servers it draws, so it runs one of each.
+       */
+      const own = (options.leavesOutServers ?? []).filter((name) => start.mcpServers?.[name] !== undefined);
+      if (own.length > 0) {
+        options.log?.(`${provider}: ${own.join(', ')} left out of the session's MCP servers, because this agent starts its own`);
+      }
+      const kept = Object.entries(start.mcpServers ?? {}).filter(([name]) => !own.includes(name));
+      const { mcpServers: _handed, ...rest } = start;
+      const given: Start = own.length === 0 ? start : { ...rest, ...(kept.length === 0 ? {} : { mcpServers: Object.fromEntries(kept) }) };
+      return acpSession(options, given, options.modesFrom === 'preset' ? undefined : (heard) => { lastModes = heard; }, levels);
     },
   };
 }

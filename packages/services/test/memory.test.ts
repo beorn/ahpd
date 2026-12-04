@@ -165,6 +165,27 @@ describe('a per-run memory cap (#39156 C)', () => {
     expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(2);
   });
 
+  it('never poll-kills a row the kernel caps: only its alarm fires, and the kernel is the killer (#39512)', async () => {
+    // One cap wins (@cto 2026-12-04): the row declares alarm 3G and max 4G, and no poll kill at all.
+    writeFileSync(local, [
+      'version: "0.5"',
+      'processes:',
+      '  backup:',
+      '    command: "node backup.js"',
+      '    x-hh-memory: {alarm: 3G, max: 4G}',
+      '',
+    ].join('\n'));
+    mem.set('backup', 4.5 * 1024 ** 3);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    // Above the kernel cap the poll still only pages: the kernel's own counter is what reports the kill.
+    expect(answer.killed).toHaveLength(0);
+    expect(answer.alarmed).toEqual([{ name: 'backup', bytes: Math.round(4.5 * 1024 ** 3), alarmBytes: 3 * 1024 ** 3 }]);
+    expect(seen.filter((one) => one === 'POST /process/restart/backup')).toHaveLength(0);
+    expect(answer.active).toMatchObject([{ name: 'backup', condition: 'alarm', limitBytes: 3 * 1024 ** 3, alarmBytes: 3 * 1024 ** 3 }]);
+    expect(answer.active[0]).not.toHaveProperty('killBytes');
+  });
+
   it('records a replacement PID when the restart connection closes before the response', async () => {
     restartReply = 'disconnect';
     mem.set('backup', 4.5 * 1024 ** 3);
