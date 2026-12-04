@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '@microsoft/agent-host-protocol';
-import { bag, reason, str } from '@ahpd/sdk';
+import { bag, reason, secretRef, str } from '@ahpd/sdk';
 import type { Bag, Plugin, PluginPeer, TurnEndEvent } from '@ahpd/sdk';
 
 const exec = promisify(execFile);
@@ -91,8 +91,17 @@ export const apply: Plugin['apply'] = (host) => {
       throw new Error(`${id} needs an explicit current --account and matching CODEX_HOME; the active profile is unknown`);
     }
     const env = bag(config.env);
-    const home = str(env.CODEX_HOME);
+    const homeRef = secretRef(env.CODEX_HOME);
+    const home = homeRef === `host:agent/${id}/env.CODEX_HOME`
+      ? await host.secret(homeRef)
+      : str(env.CODEX_HOME);
     if (home === undefined) throw new Error(`${id} has no declared CODEX_HOME for retained handoff`);
+    let currentHome: string;
+    try { currentHome = await realpath(home); }
+    catch (error: unknown) {
+      const code = str(bag(error).code);
+      throw new Error(`${id}'s declared CODEX_HOME could not be resolved${code === undefined ? '' : ` (${code})`}`);
+    }
     const callAg = async (requested: string[]): Promise<Bag> => {
       stillOpen();
       const { stdout, stderr } = await exec(command, [...args.slice(0, acp), ...requested], {
@@ -111,7 +120,7 @@ export const apply: Plugin['apply'] = (host) => {
       }
       return realpath(path);
     };
-    if (await profile(account.value) !== await realpath(home)) throw new Error(`${id}'s --account and CODEX_HOME name different profiles`);
+    if (await profile(account.value) !== currentHome) throw new Error(`${id}'s --account and CODEX_HOME name different profiles`);
     stillOpen();
     const paused = bag(await conn.request('x-ahpd/agents/pause', { id, ifRevision: revision(record) }));
     const model = str(record.model) ?? flag(args.slice(acp + 2), '--model')?.value;
@@ -130,7 +139,7 @@ export const apply: Plugin['apply'] = (host) => {
     tried.set(event.session, attempt);
     if (attempt.accounts.has(next)) throw new Error(`Ag selected an account already limited on this turn (${next}); ${id} remains paused`);
     const nextHome = await profile(next);
-    if (nextHome === await realpath(home)) throw new Error('Ag selected a different account name for the same profile directory');
+    if (nextHome === currentHome) throw new Error('Ag selected a different account name for the same profile directory');
     const nextArgs = [...args];
     const position = acp + 2 + account.index;
     if (account.inline) nextArgs[position] = `--account=${next}`;

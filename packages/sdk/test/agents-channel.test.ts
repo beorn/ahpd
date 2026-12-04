@@ -24,7 +24,7 @@ import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 import { fileURLToPath } from 'node:url';
 import { apply as accounts } from '../../accounts/src/index.js';
-import { acpAgent } from '../../agent-acp/src/index.js';
+import { acpAgent, apply as acpPlugin } from '../../agent-acp/src/index.js';
 import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
 import { loggerOf } from '../src/log.js';
 import { uriOf } from '../src/resources/fileuri.js';
@@ -1349,18 +1349,28 @@ it.each(['exit', 'resume'])('lets an authorized plugin retain the paused queue a
 // that the real plugin reacts to an ACP limit through its own granted peer.
 it('hands a confirmed ACP limit to the accounts plugin and resumes its turn before the queue', async () => {
   const logs: string[] = [];
+  let vault: Vault;
   const plugin = pluginHost('accounts', {
     path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
     log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
-  }, { grants: ['agent:list', 'agent:put', 'agent:host', 'session:state', 'chat:turns', 'chat:send'] });
+  }, { vault: () => vault, grants: ['agent:list', 'agent:put', 'agent:host', 'session:state', 'chat:turns', 'chat:send'] });
   await accounts(plugin.host, {});
-  const { host, users, collection, engines, close } = await served({ modes: true, plugins: [plugin.contribution] });
+  const acp = pluginHost('agent-acp', {
+    path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
+    log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
+  });
+  await acpPlugin(acp.host, {});
+  const servedHost = await served({ modes: true, plugins: [plugin.contribution, acp.contribution] });
+  const { host, users, collection, engines, close } = servedHost;
+  vault = servedHost.vault;
   const a = join(home, 'profile-a');
   const b = join(home, 'profile-b');
   mkdirSync(a);
   mkdirSync(b);
   const requests = join(home, 'ag-requests.jsonl');
   const chooser = join(home, 'ag-fixture.mjs');
+  const fixture = new URL('../../agent-acp/test/fixtures/acp-server.mjs', import.meta.url).href;
+  const protocol = join(home, 'acp.jsonl');
   // The Ag process boundary's fixed reply. Ag's own route contract suite
   // owns classifier and selection coverage; this case owns the host caller.
   writeFileSync(chooser, `import { appendFileSync } from 'node:fs';
@@ -1368,21 +1378,14 @@ const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(requests)}, JSON.stringify(args) + '\\n');
 if (args[0] === 'route') console.log(JSON.stringify({kind:'handover',to:{provider:'codex',account:'b'}}));
 else if (args[0] === 'profile') console.log(JSON.stringify({provider:'codex',account:args[3],profileDir:args[3]==='a'?${JSON.stringify(a)}:${JSON.stringify(b)}}));
+else if (args[0] === 'acp') { appendFileSync(${JSON.stringify(requests)}, JSON.stringify({pid:process.pid,startedWith:process.env.CODEX_HOME}) + '\\n'); await import(${JSON.stringify(fixture)}); }
 else throw new Error('unexpected Ag command');
 `);
-  const fixture = fileURLToPath(new URL('../../agent-acp/test/fixtures/acp-server.mjs', import.meta.url));
-  const protocol = join(home, 'acp.jsonl');
-  engines['acp'] = {
-    ...engines['checker']!, name: 'ACP',
-    schema: { type: 'object', properties: { command: { type: 'string' }, args: { type: 'array' }, env: { type: 'object' } } },
-    open: (record) => acpAgent({ provider: record.id, command: process.execPath, args: [fixture],
-      env: { ...(record.config['env'] as Record<string, string>), ACP_LOG: protocol },
-    }),
-  };
+  Object.assign(engines, acp.contribution.engines);
   try {
     const owner = await as(host, users, 'fa');
     expect(await owner.call('x-ahpd/agents/put', { id: 'mine', engine: 'acp', owner: 'host', name: 'Mine',
-      config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: a } },
+      config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: a, ACP_LOG: protocol } },
     })).toMatchObject({ result: { id: 'mine' } });
     const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
     await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
@@ -1405,14 +1408,18 @@ else throw new Error('unexpected Ag command');
       const held = await state();
       return held.turns?.length === 2 && held.activeTurn == null;
     }).catch(async (error: unknown) => { throw new Error(`${String(error)}: ${JSON.stringify({ state: await state(), logs, record: await collection.get('mine') })}`); });
-    expect(await collection.get('mine'), JSON.stringify({ state: await state(), logs })).toMatchObject({ mode: 'enabled', config: { env: { CODEX_HOME: b } } });
+    const updated = await collection.get('mine');
+    expect(updated, JSON.stringify({ state: await state(), logs })).toMatchObject({ mode: 'enabled', config: { env: { CODEX_HOME: { $secret: 'host:agent/mine/env.CODEX_HOME' } } } });
+    expect(await vault.get('host:agent/mine/env.CODEX_HOME')).toBe(b);
     const final = await state();
     expect(final.turns.map((one: Bag) => [one.id, one.message.text, one.state])).toEqual([
       ['limit', 'quotaonce', 'complete'], [expect.any(String), 'after handover', 'complete'],
     ]);
-    const calls = readFileSync(requests, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as string[]);
-    expect(calls.filter((one) => one[0] === 'route')).toHaveLength(1);
+    const calls = readFileSync(requests, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag | string[]);
+    expect(calls.filter((one) => Array.isArray(one) && one[0] === 'route')).toHaveLength(1);
+    const homes = new Map(calls.filter((one): one is Bag => !Array.isArray(one)).map((one) => [one.pid, one.startedWith]));
     const frames = readFileSync(protocol, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag);
+    expect(frames.filter((one) => one.method === 'session/prompt').map((one) => homes.get(one.pid))).toEqual([a, b, b]);
     const native = frames.find((one) => one.method === 'session/prompt')?.params.sessionId;
     expect(native).toEqual(expect.any(String));
     expect(frames.filter((one) => one.method === 'session/new')).toHaveLength(1);
