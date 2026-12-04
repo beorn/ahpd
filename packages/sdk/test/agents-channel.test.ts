@@ -357,18 +357,22 @@ async function served(options: {
  */
 type Answer = { result?: Bag; code?: number; message?: string; data?: Bag };
 
-/** A client signed in as `id`, whose channel actions are kept. */
-const as = async (host: Host, users: Users, id: string, locale?: string) => {
-  const token = await users.mint(id);
+/** A signed-in person or a plugin's own principal, with its channel actions kept. */
+const as = async (host: Host, users: Users, identity: string | Principal, locale?: string) => {
+  const principal = typeof identity === 'string' ? undefined : identity;
+  const id = typeof identity === 'string' ? identity : identity.id;
   const seen: { method: string; params: Bag }[] = [];
   const client = host.accept({
     send: () => {}, request: async () => ({}), answered: () => {}, close: () => {},
     notify: (method, params) => { seen.push({ method, params: params as Bag }); },
-  });
+  }, principal);
   const ready = await client.handle({
     method: 'initialize', params: { clientId: id, protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT], ...(locale === undefined ? {} : { locale }) },
   }) as Bag;
-  await client.handle({ method: 'authenticate', params: { channel: ROOT, resource: users.resource.resource, token } });
+  if (principal === undefined) {
+    const token = await users.mint(id);
+    await client.handle({ method: 'authenticate', params: { channel: ROOT, resource: users.resource.resource, token } });
+  }
   const call = async (method: string, params: Bag): Promise<Answer> => client.handle({ method, params }).then(
     (result) => ({ result: result as Bag }),
     (error: { code: number; message: string; data?: Bag }): Answer => ({
@@ -1245,9 +1249,11 @@ it('runs a message queued while its agent is paused once the agent is resumed', 
   await close();
 });
 
-it.each(['exit', 'resume'])('keeps the paused queue and native session when profile handoff fails at %s and is retried', async (stage) => {
+it.each(['exit', 'resume'])('lets an authorized plugin retain the paused queue and native session when profile handoff fails at %s and is retried', async (stage) => {
   const { host, users, collection, engines, close } = await served({ modes: true });
   const owner = await as(host, users, 'fa');
+  const caller = await as(host, users, pluginOf('accounts', ['agent:list', 'agent:put', 'agent:host']));
+  const withoutHost = await as(host, users, pluginOf('accounts-without-host', ['agent:list', 'agent:put']));
   const backend = echo({ path: home, pace: 30 });
   const attempts: string[] = [];
   let native: string | undefined;
@@ -1285,20 +1291,26 @@ it.each(['exit', 'resume'])('keeps the paused queue and native session when prof
     const { reads, queue } = await running(host, owner, {
       ...record, config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } },
     });
-    const paused = await owner.call('x-ahpd/agents/pause', { id: 'mine' });
+    // A plugin reads host-owned records through agent:list. Writing them also
+    // needs agent:host; using a user or root caller would miss this boundary.
+    expect((await caller.rows())['mine']).toMatchObject({ owner: 'host' });
+    const before = await collection.get('mine');
+    expect(await withoutHost.call('x-ahpd/agents/pause', { id: 'mine' })).toMatchObject({ code: -32009 });
+    expect(await collection.get('mine')).toEqual(before);
+    const paused = await caller.call('x-ahpd/agents/pause', { id: 'mine' });
     expect(paused).toMatchObject({ result: { mode: 'paused', revision: expect.any(Number) } });
     await queue('q1', 'first queued message');
     await queue('q2', 'second queued message');
     await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
     expect(native).toEqual(expect.any(String));
 
-    const changed = await owner.call('x-ahpd/agents/put', {
+    const changed = await caller.call('x-ahpd/agents/put', {
       ...record, id: 'mine', ifRevision: paused.result?.['revision'],
       config: { target: 'a', env: { CODEX_HOME: '/profiles/second' } },
     });
     expect(changed).toMatchObject({ result: { revision: expect.any(Number) } });
 
-    expect(await owner.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({
+    expect(await caller.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({
       data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage, profile: 'CODEX_HOME "second"' },
     });
     expect(await collection.get('mine')).toMatchObject({ mode: 'paused', revision: changed.result?.['revision'] });
@@ -1310,7 +1322,7 @@ it.each(['exit', 'resume'])('keeps the paused queue and native session when prof
     expect(attempts).toEqual(failed);
 
     refuseHandoff = false;
-    expect(await owner.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
+    expect(await caller.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
     const completed = await reads((state) => (state['turns'] as Bag[]).length === 3 && state['activeTurn'] == null);
     expect((completed['turns'] as Bag[]).slice(1).map((one) => [one['message']['text'], one['state']])).toEqual([
       ['first queued message', 'complete'],
