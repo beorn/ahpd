@@ -821,7 +821,8 @@ export type MemoryEpisode = {
       /** The value the condition is measured against: the alarm for an alarm, the kill for a kill. */
       readonly limitBytes: number;
       readonly alarmBytes: number;
-      readonly killBytes: number;
+      /** The poll's kill value; absent on a row the kernel caps, whose kill is `memory.max` (#39512). */
+      readonly killBytes?: number;
       readonly unmeasured?: never;
     }
   | {
@@ -845,12 +846,15 @@ export interface MemoryReport {
   readonly active: readonly MemoryEpisode[];
 }
 
-/** The memory caps this machine's file names, by service. */
-function memoryCapsOf(machine: ComposeMachine): Map<string, { alarmBytes: number; killBytes: number }> {
+/**
+ * The memory caps this machine's file names, by service. A row the kernel caps declares its alarm and `max` and no
+ * kill: the poll still pages at the alarm, and never restarts a row the kernel would have killed first (#39512).
+ */
+function memoryCapsOf(machine: ComposeMachine): Map<string, { alarmBytes: number; killBytes?: number }> {
   const file = machine.backend.files[machine.backend.files.length - 1]!;
   const doc = parseDocument(readFileSync(file, 'utf8'));
   const processes = processesOf(doc);
-  const found = new Map<string, { alarmBytes: number; killBytes: number }>();
+  const found = new Map<string, { alarmBytes: number; killBytes?: number }>();
   for (const item of processes?.items ?? []) {
     const name = isScalar(item.key) ? String(item.key.value) : undefined;
     const entry = item.value;
@@ -861,8 +865,8 @@ function memoryCapsOf(machine: ComposeMachine): Map<string, { alarmBytes: number
     const kill = cap.get('kill', true);
     const alarmBytes = isScalar(alarm) && typeof alarm.value === 'string' ? bytesOfSize(alarm.value) : undefined;
     const killBytes = isScalar(kill) && typeof kill.value === 'string' ? bytesOfSize(kill.value) : undefined;
-    if (alarmBytes === undefined || killBytes === undefined) continue;
-    found.set(name, { alarmBytes, killBytes });
+    if (alarmBytes === undefined) continue;
+    found.set(name, { alarmBytes, ...(killBytes === undefined ? {} : { killBytes }) });
   }
   return found;
 }
@@ -1012,7 +1016,7 @@ export async function checkMemory(machine: Machine, caller: Caller, options: { r
     for (const [name, cap] of caps) {
       const mem = bytes.get(name);
       if (mem === undefined) continue;
-      if (mem >= cap.killBytes) {
+      if (cap.killBytes !== undefined && mem >= cap.killBytes) {
         if (state[name] === 'kill') continue;
         const pidBefore = pids.get(name);
         const { pid: pidAfter, callFailed } = await restartAndConfirmPid(machine, name, pidBefore, {
@@ -1094,17 +1098,22 @@ export async function checkMemory(machine: Machine, caller: Caller, options: { r
         continue;
       }
       const kill = killedThisPass.get(name);
+      const kernel = kernelThisPass.get(name);
+      const limitBytes = condition === "kill" ? cap.killBytes ?? kernel?.maxBytes : cap.alarmBytes;
+      if (limitBytes === undefined) {
+        throw new Error(`memory: ${name} is held as a kill with no kill value: neither the poll nor the kernel's leaf names one`);
+      }
       active.push({
         name,
         condition,
         rssBytes: mem,
-        limitBytes: condition === 'kill' ? cap.killBytes : cap.alarmBytes,
+        limitBytes,
         alarmBytes: cap.alarmBytes,
-        killBytes: cap.killBytes,
+        ...(cap.killBytes === undefined ? {} : { killBytes: cap.killBytes }),
         ...(kill?.pidBefore === undefined ? {} : { pidBefore: kill.pidBefore }),
         ...(kill?.pidAfter === undefined ? {} : { pidAfter: kill.pidAfter }),
         ...(kill?.refused === undefined ? {} : { restartRefused: kill.refused }),
-        ...(kernelThisPass.get(name) === undefined ? {} : { kernel: kernelThisPass.get(name)! }),
+        ...(kernel === undefined ? {} : { kernel }),
       });
     }
     return { ok: true, alarmed, killed, active };

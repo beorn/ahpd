@@ -223,7 +223,11 @@ export const LANDING_KEY = 'x-hh-landing';
  */
 export interface ServiceMemory {
   readonly alarm: string;
-  readonly kill: string;
+  /**
+   * The poll's kill (#39156 C). Required without `max`, refused with it: one cap wins, and for a row the kernel caps
+   * the poll never restarts it (#39512, @cto 2026-12-04: "alarm < max is required and the poll kill is refused").
+   */
+  readonly kill?: string;
   /**
    * The kernel cap (#39512): the row's whole process tree is killed by the cgroup's `memory.max` at this value, and
    * a first sight of the value is what makes the driver write the row's command through `ahpd cgroup exec`. Absent
@@ -459,10 +463,10 @@ export function checkPatch(patch: unknown): Invalid | undefined {
     if (typeof read === 'string') return bad(`source: ${read}`);
   }
   if (memory !== undefined && memory !== null) {
-    if (!isObject(memory)) return bad('memory must be {alarm: "<size>", kill: "<size>", max?: "<size>", swapMax?: "<size>", oomGroup?: true|false}');
+    if (!isObject(memory)) return bad('memory must be {alarm: "<size>", kill?: "<size>", max?: "<size>", swapMax?: "<size>", oomGroup?: true|false}');
     const unknown = Object.keys(memory).filter((key) => !['alarm', 'kill', 'max', 'swapMax', 'oomGroup'].includes(key));
     if (unknown.length > 0) return bad(`memory does not take ${unknown.join(', ')} (it takes alarm, kill, max, swapMax, oomGroup)`);
-    if (memory['alarm'] === undefined || memory['kill'] === undefined) return bad('memory needs alarm and kill, with or without a kernel max');
+    if (memory['alarm'] === undefined) return bad('memory needs an alarm value, with or without a kernel max');
     for (const key of ['alarm', 'kill', 'max', 'swapMax'] as const) {
       if (memory[key] === undefined) continue;
       const size = text(`memory.${key}`, memory[key]);
@@ -470,16 +474,24 @@ export function checkPatch(patch: unknown): Invalid | undefined {
       if (bytesOfSize(memory[key] as string) === undefined) return bad(`memory.${key} is not a size such as 3G, 512M or 1024K`);
     }
     if (memory['oomGroup'] !== undefined && typeof memory['oomGroup'] !== 'boolean') return bad('memory.oomGroup is not true or false');
-    if (memory['max'] !== undefined) {
+    if (memory['max'] === undefined) {
+      // Without a kernel cap the poll is the only killer, so it needs its kill value, and the kernel-only fields have
+      // nothing that would read them - refused rather than accepted as words no code acts on.
+      if (memory['kill'] === undefined) return bad('memory needs a kill value when it has no kernel max: the poll is the only killer');
+      if (memory['swapMax'] !== undefined) return bad('memory.swapMax is only enforced with memory.max; without it the swap cap would never be written');
+      if (memory['oomGroup'] !== undefined) return bad('memory.oomGroup is only enforced with memory.max; without it nothing would group the kill');
+    }
+    else {
+      // One cap wins (@cto 2026-12-04): the kernel kills the tree at `memory.max`, and the poll's own kill is refused
+      // for the same row rather than left armed as a second, slower killer the kernel would always beat.
+      if (memory['kill'] !== undefined) {
+        return bad(`memory declares both max (${memory['max'] as string}) and kill (${memory['kill'] as string}): the kernel's cap is the row's killer, so its poll kill is refused and must be left out`);
+      }
       const max = bytesOfSize(memory['max'] as string)!;
       const alarm = bytesOfSize(memory['alarm'] as string)!;
-      const kill = bytesOfSize(memory['kill'] as string)!;
       if (max <= 0) return bad('memory.max is zero: the kernel would kill the row on its first allocation');
-      // The three values are one ladder: the alarm pages before the kernel's cap, and the kernel's cap is not above
-      // the poll's kill - a max above kill would never be reached, and a max below the alarm would kill before the
-      // page the row asked for.
-      if (max < alarm) return bad(`memory.max (${String(max)} bytes) is below memory.alarm (${String(alarm)} bytes), so the kernel would kill the row before the alarm could page`);
-      if (max > kill) return bad(`memory.max (${String(max)} bytes) is above memory.kill (${String(kill)} bytes), so the poll would restart the row before the kernel ever reached its cap`);
+      // Strict: an alarm at exactly the cap could only arrive with the kill, so it would never page anything.
+      if (alarm >= max) return bad(`memory.alarm (${String(alarm)} bytes) is not below memory.max (${String(max)} bytes), so the alarm could never page before the kernel killed the row`);
     }
   }
   if (owner !== undefined && owner !== null) {
@@ -727,15 +739,21 @@ export function fromNative(name: string, entry: unknown): ServiceRecord | string
     if (!isObject(cap)) return `its ${MEMORY_KEY} is not a mapping`;
     const alarm = cap['alarm'];
     const kill = cap['kill'];
-    if (typeof alarm !== 'string' || typeof kill !== 'string') return `its ${MEMORY_KEY} alarm and kill are not strings`;
+    if (typeof alarm !== 'string') return `its ${MEMORY_KEY} alarm is not a string`;
+    if (kill !== undefined && typeof kill !== 'string') return `its ${MEMORY_KEY} kill is not a string`;
     const max = cap['max'];
     const swapMax = cap['swapMax'];
     const oomGroup = cap['oomGroup'];
     if (max !== undefined && (typeof max !== 'string' || bytesOfSize(max) === undefined)) return `its ${MEMORY_KEY} max is not a size`;
     if (swapMax !== undefined && (typeof swapMax !== 'string' || bytesOfSize(swapMax) === undefined)) return `its ${MEMORY_KEY} swapMax is not a size`;
     if (oomGroup !== undefined && typeof oomGroup !== 'boolean') return `its ${MEMORY_KEY} oomGroup is not true or false`;
-    if (bytesOfSize(alarm) === undefined || bytesOfSize(kill) === undefined) return `its ${MEMORY_KEY} alarm or kill is not a size`;
-    const memory: Record<string, unknown> = { alarm, kill };
+    if (bytesOfSize(alarm) === undefined) return `its ${MEMORY_KEY} alarm is not a size`;
+    if (typeof kill === 'string' && bytesOfSize(kill) === undefined) return `its ${MEMORY_KEY} kill is not a size`;
+    // The same two rules the put enforces, read back: one killer, and an alarm below the kernel's cap (#39512).
+    if (typeof max === 'string' && kill !== undefined) return `its ${MEMORY_KEY} declares both max and kill; the kernel's cap is the row's killer, so its poll kill is refused`;
+    if (typeof max !== 'string' && kill === undefined) return `its ${MEMORY_KEY} declares neither max nor kill, so nothing would stop the row`;
+    if (typeof max === 'string' && bytesOfSize(alarm)! >= bytesOfSize(max)!) return `its ${MEMORY_KEY} alarm is not below its max, so the alarm could never page before the kernel killed the row`;
+    const memory: Record<string, unknown> = { alarm, ...(typeof kill === 'string' ? { kill } : {}) };
     if (typeof max === 'string') memory['max'] = max;
     if (typeof swapMax === 'string') memory['swapMax'] = swapMax;
     if (typeof oomGroup === 'boolean') memory['oomGroup'] = oomGroup;
