@@ -776,7 +776,7 @@ describe('a row two harnesses both list', () => {
     for (const params of [{ channel: 'two:/shared' }, { channel: 'two:/shared', preserveProviderSession: true }]) {
       if (params.preserveProviderSession === true) {
         // The same answer for an unlist, which is the call hab's retirement makes.
-        store.setUnlisted?.('shared', false);
+        store.unmark?.('shared');
         store.setProvider('shared', 'two');
         expect(await catalogue(client)).toEqual(['two:/shared']);
       }
@@ -785,7 +785,7 @@ describe('a row two harnesses both list', () => {
       });
       // The row went, and the reader's listing does not bring it back.
       expect(store.provider('shared')).toBeUndefined();
-      expect(store.unlisted?.('shared')).toBe(true);
+      expect(store.marked?.('shared')).toBe(true);
       expect(await catalogue(client)).toEqual([]);
       // And the second answer is the one any session this host never heard of gets.
       await expect(client.handle({ method: 'disposeSession', params }))
@@ -814,8 +814,8 @@ describe('a row two harnesses both list', () => {
     expect(await client.handle({ method: 'disposeSession', params: { channel: 'two:/host-id', preserveProviderSession: true } })).toMatchObject({
       kind: 'disposed-orphan', provider: 'two', providerSessionId: 'conv-1', chatsRemoved: 1,
     });
-    expect(store.unlisted?.('host-id')).toBe(true);
-    expect(store.unlisted?.('conv-1')).toBe(true);
+    expect(store.marked?.('host-id')).toBe(true);
+    expect(store.marked?.('conv-1')).toBe(true);
     expect(await catalogue(client)).toEqual([]);
     expect(one).toEqual([]);
   });

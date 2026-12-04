@@ -1135,9 +1135,9 @@ export function createSpawn(ctx: HostContext): Spawn {
       /*
        * A conversation that was unlisted has come back on purpose: this is a
        * session made again on the id the unlist answered with, and the mark
-       * that kept its row off every listing goes with it (`SessionStore.unlisted`).
+       * that kept its row off every listing goes with it (`SessionStore.marked`).
        */
-      if (kept.unlisted?.(own) === true) kept.setUnlisted?.(own, false);
+      if (kept.marked?.(own) === true) kept.unmark?.(own);
     }
     /*
      * And the host's own id for it, which a backend that names its conversation
@@ -1145,7 +1145,7 @@ export function createSpawn(ctx: HostContext): Spawn {
      * an unlist answered with is that conversation back on purpose, whichever
      * of the two the mark was written under.
      */
-    if (kept.unlisted?.(idOf(uri)) === true) kept.setUnlisted?.(idOf(uri), false);
+    if (kept.marked?.(idOf(uri)) === true) kept.unmark?.(idOf(uri));
   };
 
   /**

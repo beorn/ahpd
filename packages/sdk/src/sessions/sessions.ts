@@ -68,7 +68,7 @@ export function memorySessions(): SessionStore & Held {
   const rows = new Map<string, Row>();
   /*
    * The ids somebody unlisted, which no row holds: unlisting is what drops the
-   * row, so the mark has to outlive it. See `SessionStore.unlisted`.
+   * row, so the mark has to outlive it. See `SessionStore.mark`.
    */
   const unlistedIds = new Set<string>();
 
@@ -369,8 +369,6 @@ export function memorySessions(): SessionStore & Held {
         ...(held.changes === undefined ? {} : { changes: held.changes }),
       };
     },
-    unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => { if (value) unlistedIds.add(id); else unlistedIds.delete(id); },
     forget: (id) => { rows.delete(id); },
     // A mark is not a row: it says what must not be listed, and it outlives
     // the row it was made for. Held apart from `rows` for that reason, so a
@@ -470,6 +468,29 @@ const worktreeOf = (value: unknown): StoredWorktree | undefined => {
     ...(commit === undefined ? {} : { commit }),
     ...(baseRef === undefined ? {} : { baseRef }),
   };
+};
+
+/**
+ * A creation as a file holds it, or nothing where it is not one.
+ *
+ * A row whose creation this cannot read is damaged as a whole, because a
+ * creation guessed at could make a second session or send a first prompt twice.
+ */
+const creationOf = (value: unknown): SessionCreation | undefined => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const held = value as Partial<SessionCreation>;
+  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
+  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
+    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
+    || (held.prompt !== undefined && typeof held.prompt !== 'string')
+    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
+  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
+    typeof one !== 'object' || one === null || typeof one.id !== 'string' || typeof one.uri !== 'string'))) return undefined;
+  if (held.model !== undefined) {
+    const model = held.model;
+    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string') return undefined;
+  }
+  return value as SessionCreation;
 };
 
 /**
@@ -733,37 +754,6 @@ interface Saved {
   /** What this session's own work added and removed, as it was last read. */
   changes?: ChangesSummary;
 }
-
-/**
- * A creation as a file holds it, or nothing where it is not one.
- *
- * A row whose creation this cannot read is damaged as a whole, because a
- * creation guessed at could make a second session or send a first prompt twice.
- * Fork: every request field is checked whole, so a write never drops one.
- */
-const creationOf = (value: unknown): SessionCreation | undefined => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const held = value as Partial<SessionCreation>;
-  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
-  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
-    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
-    || (held.prompt !== undefined && typeof held.prompt !== 'string')
-    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
-  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
-    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
-    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
-    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
-    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
-  if (held.model !== undefined) {
-    const model = held.model;
-    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
-      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
-    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
-      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
-        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
-  }
-  return value as SessionCreation;
-};
 
 /**
  * An id as the name of the file that holds it, and the name back as an id.
@@ -1455,8 +1445,6 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     sessions: () => inner.sessions().filter((id) => !damaged.has(id)),
     damaged: () => damaged,
     attachmentsDir: attachmentsOf,
-    unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => { if (value) markUnlisted([id]); else clearUnlisted(id); },
     mark: markUnlisted,
     marked: (id) => unlistedIds.has(id),
     unmark: clearUnlisted,
