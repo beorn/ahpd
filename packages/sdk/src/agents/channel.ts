@@ -105,7 +105,9 @@ import {
 import { isRecordSlug } from '../resources/records.js';
 import { recordsChannel, type RecordsChannel } from '../resources/recordschannel.js';
 import { recordViews } from '../plugins/views.js';
-import { prepareProfileHandoff } from './profile-handoff.js';
+import { createHash } from 'node:crypto';
+import { prepareProfileHandoff, stageProfileHandoff } from './profile-handoff.js';
+import type { ProfileHandoff } from './profile-handoff.js';
 import { alertList, dropOpenAlerts, raiseOpenAlerts } from '../plugins/alerts.js';
 import { bag, isRecord, reason } from '../utils/values.js';
 import { tagsOf, tagsProblem } from '../utils/tags.js';
@@ -324,8 +326,6 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   let pausedIds = new Set<string>();
   /** The ids a read found on again after they were off or paused, until the fold that serves them tells the host. */
   const onAgain = new Set<string>();
-  const profileChanges = new Map<string, { key: string; path: string }>();
-
   const profileOf = (config: Record<string, unknown>): { key: string; path: string } | undefined => {
     const env = bag(config.env);
     for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) {
@@ -337,6 +337,22 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
 
   const profileLabel = (profile: { key: string; path: string }): string =>
     `${profile.key} ${JSON.stringify(profile.path.split(/[\\/]/).filter(Boolean).at(-1) ?? '/')}`;
+
+  const fingerprint = (profile: { key: string; path: string }): string =>
+    createHash('sha256').update(JSON.stringify([profile.key, profile.path])).digest('hex');
+
+  const handoffOf = (value: unknown): (ProfileHandoff & { fingerprint: string }) | undefined => {
+    if (!isRecord(value) || typeof value.id !== 'string' || value.id === '' || !Array.isArray(value.sessions)) return undefined;
+    if (typeof value.fingerprint !== 'string' || !/^[0-9a-f]{64}$/u.test(value.fingerprint)) return undefined;
+    if (!value.sessions.every((uri): uri is string => typeof uri === 'string' && uri !== '')) return undefined;
+    if (new Set(value.sessions).size !== value.sessions.length) return undefined;
+    return { id: value.id, sessions: value.sessions as string[], fingerprint: value.fingerprint };
+  };
+
+  const failedHandoff = (id: string, stage: string, profile?: string): RpcError => new RpcError(
+    INTERNAL_ERROR, `${id} remains paused: account handoff failed during ${stage}`,
+    { reason: 'ACCOUNT_HANDOFF_FAILED', stage, ...(profile === undefined ? {} : { profile }) },
+  );
   /**
    * The ids a removal is taking out right now.
    *
@@ -1276,6 +1292,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       ...(delegates === undefined ? keptDelegates(before, was) : delegates.length === 0 ? {} : { delegates }),
       ...(mcpServers === undefined ? {} : { mcpServers }),
       ...keptMode(before),
+      ...(before?.profileHandoff === undefined ? {} : { profileHandoff: before.profileHandoff }),
       config: moved,
       // Every write counts, and the caller's number is never what is written:
       // it said what it read, and this is what it is now.
@@ -1294,11 +1311,22 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
         throw new RpcError(INTERNAL_ERROR, `${id} was not stored: ${why}`);
       }
     }
-    await options.collection.put(record);
-    if (before !== undefined && modeOf(before) === 'paused' && engineName === 'acp') {
-      if (changedProfile !== undefined) profileChanges.set(id, changedProfile);
-      else if (profile === undefined) profileChanges.delete(id);
+    if (changedProfile !== undefined) {
+      let checkpoint = handoffOf(record.profileHandoff);
+      if (checkpoint === undefined) {
+        if (record.profileHandoff !== undefined) throw failedHandoff(id, 'checkpoint', profileLabel(changedProfile));
+        const serving = open.get(id);
+        const stage = serving === undefined ? undefined : stageProfileHandoff.get(serving.agent);
+        if (stage === undefined) throw failedHandoff(id, 'checkpoint', profileLabel(changedProfile));
+        try {
+          checkpoint = { ...await stage(), fingerprint: fingerprint(changedProfile) };
+        } catch {
+          throw failedHandoff(id, 'checkpoint', profileLabel(changedProfile));
+        }
+      }
+      record.profileHandoff = { ...checkpoint, fingerprint: fingerprint(changedProfile) };
     }
+    await options.collection.put(record);
     noteDelegated(delegated);
     owners.set(id, owner);
     if (built !== undefined) open.set(id, built);
@@ -1359,7 +1387,6 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       await options.endSessionsOf(id);
       await forgetRecordSecrets(configOf(before), owner, id, AGENT_SECRETS, options.vault(), problem);
       await options.collection.remove(id);
-      profileChanges.delete(id);
       noteDelegated(delegated);
     } catch (error) {
       removing.delete(id);
@@ -1506,18 +1533,16 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     if (mode === 'enabled' && modeOf(before) === 'paused' && before.engine === 'acp') {
       const served = open.get(id);
       const profile = profileOf(served?.view.config ?? configOf(before));
-      const changed = profileChanges.get(id);
-      if (changed !== undefined && (profile?.key !== changed.key || profile.path !== changed.path)) {
-        const label = profileLabel(changed);
-        throw new RpcError(INTERNAL_ERROR, `${id} remains paused: its launch record did not resolve profile ${label}`, {
-          reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'profile', profile: label,
-        });
+      const handoff = handoffOf(before.profileHandoff);
+      if (before.profileHandoff !== undefined && handoff === undefined) throw failedHandoff(id, 'checkpoint');
+      if (handoff !== undefined && (profile === undefined || fingerprint(profile) !== handoff.fingerprint)) {
+        throw failedHandoff(id, 'profile', profile === undefined ? undefined : profileLabel(profile));
       }
       const label = profile === undefined ? undefined : profileLabel(profile);
       if (label !== undefined) {
         const prepare = served === undefined ? undefined : prepareProfileHandoff.get(served.agent);
-        if (prepare !== undefined) await prepare(label, changed !== undefined);
-        else if (changed !== undefined) {
+        if (prepare !== undefined) await prepare(label, handoff !== undefined, handoff);
+        else if (handoff !== undefined) {
           throw new RpcError(INTERNAL_ERROR, `${id} remains paused: no host can resume profile ${label}`, {
             reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', profile: label,
           });
@@ -1536,7 +1561,6 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       throw new RpcError(INTERNAL_ERROR, `${id} is ${mode}, but the host did not take the new list: ${reason(error)}`);
     }
     await channel.refresh();
-    if (mode !== 'paused') profileChanges.delete(id);
     return row(record);
   };
 

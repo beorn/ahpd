@@ -23,6 +23,7 @@ import { agentRefusal } from './common.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
 import type { Chosen, MessageAttachment, MessageFrom } from '../types/session.js';
+import type { ProfileHandoffInput } from '../types/sessions.js';
 import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
 import type { Origin } from './state.js';
@@ -107,6 +108,10 @@ export interface QueueDrain {
   turnEnded(chat: string, action: Bag, origin?: Origin): void;
   /** Start the head of a chat's queue where nothing holds it, for a chat whose agent is on again. */
   drainQueue(chat: string): void;
+  /** Capture a paused chat's pending inputs and their verified local senders. */
+  profileInputs(chat: string): readonly ProfileHandoffInput[];
+  /** Recover local sender standing before a paused chat can be enabled. */
+  recoverProfileInputs(chat: string, pending: readonly ProfileHandoffInput[]): Promise<void>;
   /** Any other action said on a chat. */
   observed(chat: string, action: Bag, origin: Origin | undefined): void;
   /** Let go of what the drain keeps of a chat whose state is let go. */
@@ -459,6 +464,46 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   };
 
   return {
+    profileInputs: (chat) => {
+      const state = ctx.stateOf(chat);
+      if (state?.steeringMessage !== undefined) throw new Error('Steering remains pending');
+      const pending = Array.isArray(state?.queuedMessages) ? state.queuedMessages as Bag[] : [];
+      return pending.map((item) => {
+        const id = String(item.id ?? '');
+        const entry = chats.get(chat)?.senders.get(id);
+        const sender = entry?.owner ?? (entry?.connection?.root === true ? `root:${ctx.options.hostName ?? 'host'}` : undefined);
+        if (id === '' || sender === undefined || isNestedHub(entry?.connection)
+          || (!sender.startsWith('user:') && sender !== `root:${ctx.options.hostName ?? 'host'}`)) {
+          throw new Error('The host cannot verify a pending input sender');
+        }
+        const message = item.message;
+        if (typeof message !== 'object' || message === null || Array.isArray(message)) throw new Error('The pending input is not a message');
+        return { id, sender, message: message as Bag };
+      });
+    },
+    recoverProfileInputs: async (chat, pending) => {
+      const held = keptOf(chat);
+      const observed = ctx.stateOf(chat)?.queuedMessages;
+      const present = Array.isArray(observed) ? observed as Bag[] : [];
+      if (present.length > 0 && (present.length !== pending.length || present.some((item, index) => item.id !== pending[index]?.id))) {
+        throw new Error('The live queue differs from its checkpoint');
+      }
+      // Resolve every sender before publishing any of the recovered messages.
+      const senders = new Map<string, Sender>();
+      for (const input of pending) {
+        if (input.admittedTurnId !== undefined) throw new Error('A queued input may already have run');
+        const root = input.sender === `root:${ctx.options.hostName ?? 'host'}`;
+        const peer = root || !input.sender.startsWith('user:') ? undefined : await ctx.actingFor(input.sender);
+        const principal = peer !== undefined && 'principal' in peer ? peer.principal : undefined;
+        if (!root && (principal === undefined || principal.standing?.() === false)) throw new Error('A queued input sender no longer stands');
+        const previous = held.senders.get(input.id);
+        senders.set(input.id, { connection: previous?.connection, owner: input.sender, principal });
+      }
+      for (const input of pending) {
+        held.senders.set(input.id, senders.get(input.id)!);
+        if (present.length === 0) dispatch(chat, { type: 'chat/pendingMessageSet', kind: 'queued', id: input.id, message: input.message });
+      }
+    },
     pendingSet: (chat, id, connection) => {
       const owner = connection === undefined ? undefined : ctx.ownerFor(connection);
       const principal = connection?.root === true ? undefined : connection?.principal;
