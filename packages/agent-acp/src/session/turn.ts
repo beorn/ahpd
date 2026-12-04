@@ -418,7 +418,7 @@ export function createTurn(ctx: SessionContext): Turn {
         ...(confirmedLimit && (ctx.loads || ctx.resumes) ? { resumable: true } : {}),
       };
       (turn.responseParts as Bag[]).push(part);
-      if (watched !== undefined) watched.error = part;
+      if (watched !== undefined) watched.error = { ...part, resumable: part.resumable === true };
       emit('chat', {
         type: 'chat/error',
         turnId,
