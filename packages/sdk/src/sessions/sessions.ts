@@ -475,6 +475,9 @@ const worktreeOf = (value: unknown): StoredWorktree | undefined => {
  *
  * A row whose creation this cannot read is damaged as a whole, because a
  * creation guessed at could make a second session or send a first prompt twice.
+ * Fork (#38120, @dev/6 adc64b0b): a resume hands the captured plugins and the model
+ * config to the launch as they were stored, so their whole shape is checked here;
+ * a malformed plugin or a nested config value damages the row.
  */
 const creationOf = (value: unknown): SessionCreation | undefined => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
@@ -485,10 +488,17 @@ const creationOf = (value: unknown): SessionCreation | undefined => {
     || (held.prompt !== undefined && typeof held.prompt !== 'string')
     || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
   if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
-    typeof one !== 'object' || one === null || typeof one.id !== 'string' || typeof one.uri !== 'string'))) return undefined;
+    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
+    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
+    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
+    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
   if (held.model !== undefined) {
     const model = held.model;
-    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string') return undefined;
+    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
+      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
+    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
+      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
+        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
   }
   return value as SessionCreation;
 };

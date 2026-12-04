@@ -2080,6 +2080,32 @@ it('keeps a creation in memory, and commits at once', async () => {
   expect(store.sessions()).toEqual([]);
 });
 
+// Fork (#38120, @dev/6 adc64b0b): a resume launches from the stored plugins and model config, so a malformed one
+// damages the row instead of reaching the launch. The valid control loads.
+it('reads a creation with a malformed captured plugin or a nested model config value as damaged', () => {
+  const dir = join(root, 'sessions');
+  mkdirSync(dir, { recursive: true });
+  const creation = {
+    phase: 'reserved', initialPrompt: 'none',
+    customizations: [{ type: 'plugin', id: 'local', uri: 'file:///fixture/plugin', name: 'Local', load: { kind: 'loaded' } }],
+    model: { id: 'echo', config: { verbosity: 'brief' } },
+  };
+  const rows: Record<string, unknown> = {
+    valid: creation,
+    plugin: { ...creation, customizations: [{ id: 'local', uri: 'file:///fixture/plugin' }] },
+    model: { ...creation, model: { id: 'echo', config: { verbosity: { value: 'brief' } } } },
+  };
+  for (const [id, stored] of Object.entries(rows)) {
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify({ version: 1, id, owner: 'user:fixture', creation: stored }));
+  }
+  const store = fileSessions({ dir, onProblem: () => {} });
+  expect(store.creation('valid')).toEqual(creation);
+  expect(store.creation('plugin')).toBeUndefined();
+  expect(store.creation('model')).toBeUndefined();
+  expect([...(store.damaged?.().keys() ?? [])].sort()).toEqual(['model', 'plugin']);
+  store.close?.();
+});
+
 it('reads a row with a creation it cannot read as damaged', () => {
   const dir = join(root, 'sessions');
   mkdirSync(dir, { recursive: true });
