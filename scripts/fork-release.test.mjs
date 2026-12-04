@@ -9,9 +9,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, test } from 'vitest'
-import { PACKED, lockDisagreements, packedManifest, packedVersion, siblingDisagreements, stampManifestText, stampedVersion } from './pack-fork-release.mjs'
+import {
+  PACKED,
+  lockDisagreements,
+  packedManifest,
+  packedVersion,
+  releaseUrl,
+  siblingDisagreements,
+  stampManifestText,
+  stampedVersion,
+  tagFromUrl,
+} from './pack-fork-release.mjs'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
+const tag = 'hh-40721-0badf00d'
 
 test('a package carries its own base version and the release suffix, never two suffixes', () => {
   expect(stampedVersion('0.16.0', 'beorn.dc5a62e1')).toBe('0.16.0-beorn.dc5a62e1')
@@ -35,7 +46,7 @@ test('the packed tarball carries the stamped version and compiled entry, and res
   const manifest = join(root, 'packages/services/package.json')
   const before = await readFile(manifest, 'utf8')
   const out = await mkdtemp(join(tmpdir(), 'ahpd-fork-release-test-'))
-  execFileSync(process.execPath, ['scripts/pack-fork-release.mjs', '--only', 'services', '--suffix', 'beorn.0badf00d', '--out', out], {
+  execFileSync(process.execPath, ['scripts/pack-fork-release.mjs', '--only', 'services', '--suffix', 'beorn.0badf00d', '--tag', tag, '--out', out], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -57,20 +68,49 @@ test('a packed sibling dependency names the version this release packed, and the
   const out = await mkdtemp(join(tmpdir(), 'ahpd-fork-release-test-'))
   execFileSync(
     process.execPath,
-    ['scripts/pack-fork-release.mjs', '--only', 'services', '--only', 'deploy', '--suffix', 'beorn.0badf00d', '--out', out],
+    ['scripts/pack-fork-release.mjs', '--only', 'services', '--only', 'deploy', '--suffix', 'beorn.0badf00d', '--tag', tag, '--out', out],
     { cwd: root, stdio: ['ignore', 'pipe', 'pipe'] },
   )
   const deploy = packedManifest(join(out, 'ahpd-deploy-0.15.0-beorn.0badf00d.tgz'))
-  expect(deploy.dependencies['@hallohuman/hightea-services']).toBe('0.16.0-beorn.0badf00d')
+  expect(deploy.dependencies['@hallohuman/hightea-services']).toBe(
+    releaseUrl(tag, '@hallohuman/hightea-services', '0.16.0-beorn.0badf00d'),
+  )
   expect(packedVersion(join(out, 'hallohuman-hightea-services-0.16.0-beorn.0badf00d.tgz'))).toBe('0.16.0-beorn.0badf00d')
   expect(await Promise.all(manifests.map((path) => readFile(path, 'utf8')))).toEqual(before)
 }, 180_000)
 
 test('a tarball whose sibling dependency disagrees with what was packed is refused', () => {
   const versions = new Map([['@hallohuman/hightea-services', '0.16.0-beorn.0badf00d']])
-  expect(siblingDisagreements([{ packageName: 'deploy', manifest: { dependencies: { '@hallohuman/hightea-services': '0.16.0-beorn.0badf00d' } } }], versions)).toEqual([])
-  expect(siblingDisagreements([{ packageName: 'deploy', manifest: { dependencies: { '@hallohuman/hightea-services': '0.16.0' } } }], versions)).toHaveLength(1)
-  expect(siblingDisagreements([{ packageName: 'deploy', manifest: { dependencies: { '@hallohuman/hightea-services': 'workspace:*' } } }], versions)).toHaveLength(1)
+  const url = releaseUrl('hh-40721-0badf00d', '@hallohuman/hightea-services', '0.16.0-beorn.0badf00d')
+  const deploy = (range) => [{ packageName: 'deploy', manifest: { dependencies: { '@hallohuman/hightea-services': range } } }]
+  expect(siblingDisagreements(deploy(url), versions, 'hh-40721-0badf00d')).toEqual([])
+  expect(siblingDisagreements(deploy('0.16.0-beorn.0badf00d'), versions)).toHaveLength(1)
+  expect(siblingDisagreements(deploy('0.16.0'), versions)).toHaveLength(1)
+  expect(siblingDisagreements(deploy('workspace:*'), versions)).toHaveLength(1)
+  // The URL names a file at one tag; packed into another release it would 404 on install.
+  expect(siblingDisagreements(deploy(url), versions, 'hh-40721-0ddf00ba')).toHaveLength(1)
+})
+
+// #40721: a bare `<x.y.z>-beorn.<sha>` sibling dependency is resolved by bun against npmjs.org — no such version, three
+// 404s for `bunx @hallohuman/hightea@0.1.78 connect`. npm happens to reuse hightea's own URL for the name, so only bun
+// exposed it. Packing the URL makes every manager fetch the fork release.
+test('a dependency on a packed sibling is packed as its release URL, at the release tag', () => {
+  const versions = new Map([
+    ['@hallohuman/hightea-services', '0.16.0-beorn.0badf00d'],
+    ['@ahpd/sdk', '0.15.0-beorn.0badf00d'],
+  ])
+  const text = '{\n  "name": "@ahpd/deploy",\n  "version": "0.15.0",\n  "dependencies": {\n    "@hallohuman/hightea-services": "workspace:*",\n    "tar": "^7.5.23"\n  },\n  "optionalDependencies": {\n    "@ahpd/sdk": "0.15.0"\n  }\n}\n'
+  const manifest = JSON.parse(stampManifestText(text, '0.15.0-beorn.0badf00d', versions, tag))
+  expect(manifest.dependencies).toEqual({
+    '@hallohuman/hightea-services': releaseUrl(tag, '@hallohuman/hightea-services', '0.16.0-beorn.0badf00d'),
+    tar: '^7.5.23',
+  })
+  expect(manifest.optionalDependencies).toEqual({ '@ahpd/sdk': releaseUrl(tag, '@ahpd/sdk', '0.15.0-beorn.0badf00d') })
+  expect(tagFromUrl(manifest.dependencies['@hallohuman/hightea-services'])).toBe(tag)
+  expect(tagFromUrl('0.16.0-beorn.0badf00d')).toBeUndefined()
+  expect(stampManifestText('{\n  "version": "1.0.0"\n}\n', '1.0.0-beorn.0badf00d', versions, tag)).toBe(
+    '{\n  "version": "1.0.0-beorn.0badf00d"\n}\n',
+  )
 })
 
 // agent-acp and computer peer sdk at `>=0.15.0 <0.16.0-0`, which by semver excludes every prerelease, this fork's own
@@ -79,10 +119,10 @@ test('a tarball whose sibling dependency disagrees with what was packed is refus
 test('a peer on a packed sibling is packed as its exact stamped version, and an unstamped peer is refused', () => {
   const versions = new Map([['@ahpd/sdk', '0.15.0-beorn.0badf00d']])
   const text = '{\n  "name": "@ahpd/agent-acp",\n  "version": "0.15.0",\n  "peerDependencies": {\n    "@ahpd/sdk": ">=0.15.0 <0.16.0-0",\n    "other": "^1.0.0"\n  }\n}\n'
-  const manifest = JSON.parse(stampManifestText(text, '0.15.0-beorn.0badf00d', versions))
+  const manifest = JSON.parse(stampManifestText(text, '0.15.0-beorn.0badf00d', versions, tag))
   expect(manifest.version).toBe('0.15.0-beorn.0badf00d')
   expect(manifest.peerDependencies).toEqual({ '@ahpd/sdk': '0.15.0-beorn.0badf00d', other: '^1.0.0' })
-  expect(stampManifestText('{\n  "version": "1.0.0"\n}\n', '1.0.0-beorn.0badf00d', versions)).toBe('{\n  "version": "1.0.0-beorn.0badf00d"\n}\n')
+  expect(stampManifestText('{\n  "version": "1.0.0"\n}\n', '1.0.0-beorn.0badf00d', versions, tag)).toBe('{\n  "version": "1.0.0-beorn.0badf00d"\n}\n')
   const peer = (range) => [{ packageName: 'agent-acp', manifest: { peerDependencies: { '@ahpd/sdk': range } } }]
   expect(siblingDisagreements(peer('0.15.0-beorn.0badf00d'), versions)).toEqual([])
   expect(siblingDisagreements(peer('>=0.15.0 <0.16.0-0'), versions)).toHaveLength(1)
@@ -101,7 +141,7 @@ test('a refusal after stamping still restores every manifest', async () => {
   let status = 0
   let stderr = ''
   try {
-    execFileSync(process.execPath, ['scripts/pack-fork-release.mjs', '--only', 'services', '--suffix', 'beorn.0badf00d', '--out', out], {
+    execFileSync(process.execPath, ['scripts/pack-fork-release.mjs', '--only', 'services', '--suffix', 'beorn.0badf00d', '--tag', tag, '--out', out], {
       cwd: root,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, PATH: `${fake}:${process.env.PATH ?? ''}` },
