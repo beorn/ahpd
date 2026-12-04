@@ -981,6 +981,10 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
      */
     if (type === 'automationRun/cancelRequested') {
       const refused = cancelRun(channel);
+      if (refused instanceof Promise) return refused.then(
+        () => dispatch(channel, action, origin),
+        (error: unknown) => no(error instanceof Error ? error.message : 'The queued input could not be cancelled.'),
+      );
       if (refused !== undefined) no(refused);
       else dispatch(channel, action, origin);
       return;

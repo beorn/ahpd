@@ -233,7 +233,7 @@ export interface Automations {
   /** Move the run a session belongs to, when that session stops working. */
   settleRun(uri: string, ending: RunEnding): void;
   /** Stop the run a client named: nothing where it stopped, or why it did not. */
-  cancelRun(run: string): string | undefined;
+  cancelRun(run: string): string | Promise<void> | undefined;
   /** A session this host was running is gone: nothing about it is measured any more. */
   gone(session: string): void;
   /** Stop watching what sessions do. Called as the host closes, before its stores. */
@@ -472,17 +472,14 @@ export function createAutomations(ctx: HostContext): Automations {
    * of it: left where it is, the run's own ending would release it a turn
    * later and the stop would have started the automation's next run.
    */
-  const cancelRun = (run: string): string | undefined => {
+  const cancelRun = (run: string): string | Promise<void> | undefined => {
     const store = options.automations;
     const found = store?.runOf?.(run);
     if (found === undefined) return `Automation run not found: ${run}`;
     if (OVER.has(String(found.lifecycle.status))) return `Automation run is already terminal: ${run}`;
     // A run whose message still waits is cancelled by taking the message out, and touches no turn.
     const queued = queuedRuns.get(run);
-    if (queued !== undefined) {
-      ctx.dequeue(queued.chat, queued.id);
-      return undefined;
-    }
+    if (queued !== undefined) return ctx.dequeue(queued.chat, queued.id);
     if (found.sessions.length === 0) {
       waiting.delete(found.automation);
       store?.settle?.(run, { status: 'cancelled' });
