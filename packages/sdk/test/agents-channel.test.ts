@@ -1245,13 +1245,13 @@ it('runs a message queued while its agent is paused once the agent is resumed', 
   await close();
 });
 
-it('keeps the paused queue and native session when a profile resume fails and is retried', async () => {
+it.each(['exit', 'resume'])('keeps the paused queue and native session when profile handoff fails at %s and is retried', async (stage) => {
   const { host, users, collection, engines, close } = await served({ modes: true });
   const owner = await as(host, users, 'fa');
   const backend = echo({ path: home, pace: 30 });
   const attempts: string[] = [];
   let native: string | undefined;
-  let refuseResume = true;
+  let refuseHandoff = true;
   engines['acp'] = {
     ...engines['slow']!,
     name: 'ACP',
@@ -1262,15 +1262,19 @@ it('keeps the paused queue and native session when a profile resume fails and is
         const profile = (record.config['env'] as { CODEX_HOME: string }).CODEX_HOME;
         if (start.resume !== undefined) {
           attempts.push(`resume ${profile} ${start.resume}`);
-          if (refuseResume) throw new Error('The replacement refused the native session');
+          if (refuseHandoff && stage === 'resume') throw new Error('The replacement refused the native session');
         }
         const session = await backend.create(start);
         if (start.resume === undefined) native = session.agentId();
         return {
           ...session,
-          close: (reason) => {
+          close: async (reason) => {
+            if (refuseHandoff && stage === 'exit') {
+              attempts.push(`refused close ${profile}`);
+              throw new Error('The predecessor is still running');
+            }
             attempts.push(`close ${profile}`);
-            return session.close(reason);
+            await session.close(reason);
           },
         };
       },
@@ -1295,15 +1299,17 @@ it('keeps the paused queue and native session when a profile resume fails and is
     expect(changed).toMatchObject({ result: { revision: expect.any(Number) } });
 
     expect(await owner.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({
-      data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', profile: 'CODEX_HOME "second"' },
+      data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage, profile: 'CODEX_HOME "second"' },
     });
     expect(await collection.get('mine')).toMatchObject({ mode: 'paused', revision: changed.result?.['revision'] });
     const held = await reads(() => true);
     expect((held['queuedMessages'] as Bag[]).map((one) => one['id'])).toEqual(['q1', 'q2']);
     expect(held['turns']).toHaveLength(1);
-    expect(attempts).toEqual(['close /profiles/first', `resume /profiles/second ${native}`]);
+    const resumed = `resume /profiles/second ${native}`;
+    const failed = stage === 'exit' ? ['refused close /profiles/first'] : ['close /profiles/first', resumed];
+    expect(attempts).toEqual(failed);
 
-    refuseResume = false;
+    refuseHandoff = false;
     expect(await owner.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
     const completed = await reads((state) => (state['turns'] as Bag[]).length === 3 && state['activeTurn'] == null);
     expect((completed['turns'] as Bag[]).slice(1).map((one) => [one['message']['text'], one['state']])).toEqual([
@@ -1311,7 +1317,8 @@ it('keeps the paused queue and native session when a profile resume fails and is
       ['second queued message', 'complete'],
     ]);
     expect(completed['queuedMessages'] ?? []).toEqual([]);
-    expect(attempts).toEqual(['close /profiles/first', `resume /profiles/second ${native}`, `resume /profiles/second ${native}`]);
+    const recovered = stage === 'exit' ? ['close /profiles/first', resumed] : [resumed];
+    expect(attempts).toEqual([...failed, ...recovered]);
   } finally {
     await close();
   }

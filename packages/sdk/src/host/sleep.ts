@@ -388,37 +388,47 @@ export function createSleep(ctx: HostContext): Sleep {
     // The tokens its chats' processes held go with them, and a prompt still
     // waiting ends, while the chats are here to be recognised.
     ctx.shellAuth.forgetSession(uri);
-    const stopping: Promise<void>[] = [];
-    for (const [chatUri, chat] of held.chats) {
-      const stop = Promise.resolve(chat.close('stopping'));
-      stopping.push(requireExit ? stop : stop.catch(() => {}));
-      byChat.drop(chatUri);
-      // A wake starts it under this session, which is the relaunch a moved
-      // chat owed.
-      ctx.chatRelaunches.delete(chatUri);
-    }
-    const dir = dirOf(uri);
-    sessions.delete(uri);
-    // A wake starts the backend on the config the session holds, which is all
-    // a relaunch it owed would have taken.
-    ctx.relaunches.delete(uri);
-    if (row !== undefined) {
-      wheres.set(uri, row.workingDirectories);
-      moves.set(uri, row.modifiedAt);
-      ctx.evictSessionState(row);
-    }
-    if (dir !== undefined) stopUnwatched(dir);
-    log(`slept ${uri}`);
-    activeSessionsChanged();
-    markSummaryDirty(uri);
-    const closed = Promise.all(stopping).then(() => undefined);
+    const stopping = [...held.chats.values()].map(async (chat) => chat.close('stopping'));
+    const closed = Promise.allSettled(stopping).then((results) => {
+      if (!requireExit) return;
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed !== undefined) throw failed.reason;
+    });
     closing.set(id, closed);
-    // An archived session gives its tree back once its agents have closed.
-    // Queued now, so a wake asked for during the close waits behind it.
-    if (!requireExit && archived(uri)) void ctx.requestSessionWorktreeRemoval(uri, closed);
-    await closed;
-    if (closing.get(id) === closed) closing.delete(id);
-    return true;
+    try {
+      // Keep custody of every predecessor until its exit is confirmed.
+      // After a failed close, the next handoff must close it again before waking.
+      if (requireExit) await closed;
+      for (const chatUri of held.chats.keys()) {
+        byChat.drop(chatUri);
+        // A wake starts it under this session, which is the relaunch a moved
+        // chat owed.
+        ctx.chatRelaunches.delete(chatUri);
+      }
+      const dir = dirOf(uri);
+      sessions.delete(uri);
+      // A wake starts the backend on the config the session holds, which is all
+      // a relaunch it owed would have taken.
+      ctx.relaunches.delete(uri);
+      if (row !== undefined) {
+        wheres.set(uri, row.workingDirectories);
+        moves.set(uri, row.modifiedAt);
+        ctx.evictSessionState(row);
+      }
+      if (dir !== undefined) stopUnwatched(dir);
+      log(`slept ${uri}`);
+      activeSessionsChanged();
+      markSummaryDirty(uri);
+      // An archived session gives its tree back once its agents have closed.
+      // Queued now, so a wake asked for during the close waits behind it.
+      if (!requireExit) {
+        if (archived(uri)) void ctx.requestSessionWorktreeRemoval(uri, closed);
+        await closed;
+      }
+      return true;
+    } finally {
+      if (closing.get(id) === closed) closing.delete(id);
+    }
   };
 
   const touch = (channel: string, connection?: Connection): void => {
