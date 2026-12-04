@@ -126,6 +126,8 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### Release: the pack step lists every package the pin names
 - `a6005e837` · `scripts/pack-fork-release.mjs` packs `@ahpd/agent-claude` too: the list it packed from left that package out, so the `hh-39719-f61a2cfe` tag answered 404 for `ahpd-agent-claude-0.16.0-beorn.f61a2cfe.tgz` while hightea pinned it, and a consumer bumping to the new tag could not install. A test now names agent-claude beside services, the two packages hightea pins that the list once missed · #39829 · not upstreamable (the fork release builder is ours, not upstream’s)
 
+- `547522a1` (PR #212) · `scripts/pack-fork-release.mjs` packs a dependency on a packed sibling as that sibling's release URL at the release tag, not as a bare `<x.y.z>-beorn.<sha>`: no registry holds the fork's stamped version, npm happens to reuse hightea's own URL for the name and installs, and bun asks npmjs.org, so `bunx @hallohuman/hightea@0.1.78 connect` answered 404 for services, deploy and sdk. Peers stay exact bare versions. The tag is now an explicit input (`--tag`, or `--issue` deriving `hh-<issue>-<sha8>`), and a packed tarball's sibling dependency is refused unless its URL names this release's tag · #40721 · not upstreamable: the fork's own release step
+
 ### Release: the published tarballs run on node 22
 - `356bd7779` · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
 
