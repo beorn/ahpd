@@ -91,6 +91,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 ## Patches
 
+### Host: withdraw a spent inbox wake at queue admission
+
+- `a359df7f` · written on the #40560 branch. Add one optional embedder check for local queued messages from an authenticated root client. Commit a withdrawal only against the same reserved head, using `chat/pendingMessageRemoved`. Unknown, failed, or timed-out checks preserve delivery. The embedder owns settlement and membership. · #40560 · upstream ask not written.
+
 ### SDK: changeset reads preserve the checkout index
 - #39705 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) supplies `diff.autoRefreshIndex=false` and omits stat-only changes from changesets. The changeset still reports real edits and leaves the index untouched.
 
