@@ -1,7 +1,7 @@
 ---
 title: An ACP agent reaches MCP through the host
 domain: acp
-status: active
+status: built
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29

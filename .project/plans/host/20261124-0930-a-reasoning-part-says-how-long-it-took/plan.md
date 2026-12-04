@@ -1,7 +1,7 @@
 ---
 title: A reasoning part says how long it took
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-24
 revalidated: 2026-11-24

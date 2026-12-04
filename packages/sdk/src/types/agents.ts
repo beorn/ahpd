@@ -130,6 +130,12 @@ export interface AgentView {
   readonly tags?: readonly string[];
   /** The model it runs on, when it names one. */
   readonly model: string | undefined;
+  /**
+   * The names of the host's own `mcpServers` its sessions are offered, when the
+   * record lists them; the host narrows a session's servers by it before any
+   * backend sees them.
+   */
+  readonly mcpServers?: readonly string[] | undefined;
   /** The engine's own values, each secret read back from the vault. */
   readonly config: Record<string, unknown>;
 }

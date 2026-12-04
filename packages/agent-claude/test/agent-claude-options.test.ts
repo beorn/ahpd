@@ -120,8 +120,8 @@ it('carries the host binary as the part need\'s fallback with computerCliFallbac
 });
 
 it('mounts only the CLI with computerConfigDir false', async () => {
-  expect(Object.keys(await needsOf({ computerConfigDir: false }))).toEqual(['claudePart']);
-  expect(Object.keys(await needsOf({ computerConfigDir: false, computerCli: 'host' }))).toEqual(['claudeExecutable']);
+  expect(Object.keys(await needsOf({ computerConfigDir: false }))).toEqual(['anthropicApiKey', 'anthropicBaseUrl', 'claudePart']);
+  expect(Object.keys(await needsOf({ computerConfigDir: false, computerCli: 'host' }))).toEqual(['anthropicApiKey', 'anthropicBaseUrl', 'claudeExecutable']);
 });
 
 it('answers one part need for every record of one load', async () => {
@@ -150,8 +150,13 @@ it('keeps its configuration in a state volume, and mounts the host home only for
   expect(needs.claudeState).toEqual(stateAt('/ahpd/claude'));
   expect(needs.claudeConfigDirectory).toMatchObject({ directory: '~/.claude', target: '/ahpd/claude', when: 'host' });
   expect(needs.claudeConfigJson).toMatchObject({ file: '~/.claude.json', target: '/ahpd/claude/.claude.json', when: 'host' });
-  // No secret is a machine need, and no seed is a login file.
-  expect(Object.values(needs).filter((one) => 'name' in one)).toEqual([]);
+  // No secret is a machine need, and no seed is a login file: the two variables
+  // are the model gateway's, with no value of their own.
+  expect(Object.values(needs).filter((one) => 'name' in one)).toEqual([
+    expect.objectContaining({ name: 'ANTHROPIC_API_KEY', gateway: 'key' }),
+    expect.objectContaining({ name: 'ANTHROPIC_BASE_URL', gateway: 'url' }),
+  ]);
+  expect(Object.values(needs).filter((one) => 'name' in one && 'default' in one)).toEqual([]);
   expect(JSON.stringify(needs.claudeState)).not.toContain('.credentials.json');
 });
 

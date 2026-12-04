@@ -99,6 +99,25 @@ export interface PullRequests extends PullRequestWrites {
    * lists and opens pull requests serves the rest of the host as it did.
    */
   detail?(url: string, token: string | undefined, cwd: string): Promise<PullRequestDetail | undefined>;
+  /**
+   * One fragment of a pull request, read alone, so a surface that shows one
+   * part asks for that part. `detail` is these composed.
+   *
+   * VS Code reads the fragments one by one, each with its own `complete`.
+   * A fragment other than `core` takes the core it is read at, and nothing
+   * where the page has no pull request or where neither a token nor `gh`
+   * can be asked. Each throws `GitHubSsoRefusal` as `detail` does.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L103-L176
+   */
+  core?(url: string, token: string | undefined, cwd: string): Promise<PullRequestCore | undefined>;
+  /** Every review thread with every comment, paged to the end; refused when the head moved while it read. */
+  reviewThreads?(url: string, core: PullRequestCore, token: string | undefined, cwd: string): Promise<PullRequestReviewThread[] | undefined>;
+  /** Every check on the head, with the required ones that never reported listed as `required:<name>`. */
+  checks?(url: string, core: PullRequestCore, token: string | undefined, cwd: string): Promise<PullRequestChecks | undefined>;
+  /** What GitHub says about merging, with the review decision, auto-merge and the merge queue. */
+  mergeability?(url: string, core: PullRequestCore, token: string | undefined, cwd: string): Promise<PullRequestMergeability | undefined>;
+  /** The checks that failed on one merge group commit, read once per commit while they are all finished. */
+  mergeGroupFailures?(url: string, sha: string, token: string | undefined, cwd: string): Promise<PullRequestCheck[] | undefined>;
   /** The jobs of one workflow run of a pull request's head, or nothing when it or `gh` is gone. */
   jobs?(url: string, runId: string, token: string | undefined, cwd: string): Promise<PullRequestJob[] | undefined>;
   /**
@@ -220,6 +239,43 @@ export interface PullRequestMergeability {
    * repository that permits none.
    */
   allowedMergeMethods?: PullRequestMergeMethod[];
+  /** GitHub's review decision: `APPROVED`, `CHANGES_REQUESTED` or `REVIEW_REQUIRED`. */
+  // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/githubPullRequestService.ts#L205-L206
+  reviewDecision?: string;
+  /** Whether auto-merge is enabled on it. */
+  autoMerge?: boolean;
+  /** Whether the base branch has a merge queue; absent where that was not read. */
+  mergeQueueRequired?: boolean;
+  /** Its place in the merge queue, when it is queued. */
+  mergeQueueEntry?: PullRequestMergeQueueEntry;
+  /** Its last removal from the merge queue, while nothing was pushed after it. */
+  mergeQueueRemoval?: PullRequestMergeQueueRemoval;
+  /** False where a fragment of this answer came from the REST fallback, which grants no merge permission. */
+  complete?: boolean;
+}
+
+/** A pull request's entry in a merge queue. */
+// https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/githubPullRequestService.ts#L188-L190
+export interface PullRequestMergeQueueEntry {
+  /** GitHub's `MergeQueueEntryState`, such as `QUEUED` or `AWAITING_CHECKS`. */
+  state?: string;
+  /** 1-based. */
+  position?: number;
+  /** GitHub's estimate, in seconds. */
+  estimatedTimeToMerge?: number;
+}
+
+/** Why a pull request last left its merge queue without merging. */
+// https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/githubPullRequestService.ts#L192-L203
+export interface PullRequestMergeQueueRemoval {
+  id: string;
+  /** GitHub's reason, lower case: `failed_checks`, `merge_conflict`, `manual`. */
+  reason: string;
+  removedAt: string;
+  removedBy?: string;
+  mergeGroupSha?: string;
+  /** The checks that failed on the merge group, when the reason is `failed_checks` and they could be read. */
+  failedChecks?: PullRequestCheck[];
 }
 
 /** What GitHub answered to a merge. */
@@ -233,7 +289,12 @@ export interface PullRequestMergeResult {
 /** One comment on a review thread. */
 export interface PullRequestFeedbackComment {
   author?: string;
+  /** The author's role on the repository: `OWNER`, `MEMBER`, `COLLABORATOR`, `CONTRIBUTOR`, and so on. */
+  authorAssociation?: string;
+  /** The author's GitHub account id, as text. */
+  authorId?: string;
   body: string;
+  url?: string;
   createdAt?: string;
 }
 
@@ -244,6 +305,9 @@ export interface PullRequestReviewThread {
   path?: string;
   line?: number;
   isResolved: boolean;
+  isOutdated?: boolean;
+  diffSide?: string;
+  originalLine?: number;
   comments: PullRequestFeedbackComment[];
 }
 
@@ -252,6 +316,8 @@ export interface PullRequestReview {
   id: string;
   state: string;
   author?: string;
+  authorAssociation?: string;
+  authorId?: string;
   body: string;
   submittedAt?: string;
 }
@@ -260,6 +326,9 @@ export interface PullRequestReview {
 export interface PullRequestComment {
   id: string;
   author?: string;
+  authorAssociation?: string;
+  authorId?: string;
+  url?: string;
   body: string;
   createdAt?: string;
 }

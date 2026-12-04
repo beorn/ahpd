@@ -1,7 +1,7 @@
 ---
 title: A token reaches a server that did not ask
 domain: claude
-status: active
+status: built
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01

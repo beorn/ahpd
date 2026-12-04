@@ -571,7 +571,11 @@ const CONFLICT = -32011;
             : await need(source.invoke, 'invokeChangesetOperation').call(source, { ...request, session: idOf(at.owner) });
           ctx.operationStatusSaid(channel, { type: 'changeset/operationStatusChanged', operationId, status: 'idle' });
           // Before the refresh, so GitHub's later answer is what survives.
-          if (result.pullRequest !== undefined) recordPullRequest(at.owner, dir, result.pullRequest);
+          if (result.pullRequest !== undefined) {
+            // A chat's own changeset names that chat; the session's names the session, whose default chat is the asker.
+            const named = channel.slice(0, channel.indexOf('/changeset/'));
+            recordPullRequest(at.owner, dir, result.pullRequest, named !== at.owner && named !== '' ? named : undefined);
+          }
           // The base the operation chose, recorded before the Git state and
           // the rows are read again below.
           if (result.baseBranchRef !== undefined) ctx.baseSet(channel, result.baseBranchRef);

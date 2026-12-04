@@ -1,7 +1,7 @@
 ---
 title: A host with no users file says so
 domain: daemon
-status: active
+status: built
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02

@@ -1,7 +1,7 @@
 ---
 title: A manifest declares its grants
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29

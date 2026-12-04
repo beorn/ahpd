@@ -1,7 +1,7 @@
 ---
 title: Every test run goes through one launcher
 domain: daemon
-status: active
+status: built
 priority: medium
 created: 2026-11-29
 revalidated: 2026-11-29

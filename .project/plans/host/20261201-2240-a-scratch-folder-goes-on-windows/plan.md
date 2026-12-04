@@ -1,7 +1,7 @@
 ---
 title: A scratch folder goes on Windows
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-01
 revalidated: 2026-12-01

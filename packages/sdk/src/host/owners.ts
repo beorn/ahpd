@@ -27,12 +27,19 @@ export interface Checked {
   pools?: string[];
 }
 
+/**
+ * Whom work on a session's behalf acts for: the host itself, or a person.
+ * Nothing is an owner neither answers for, which every caller fails closed on.
+ */
+export type Acting = { root: true } | { principal: Principal };
+
 /** Whose work a session is, what it is charged to, and who may run it. */
 export interface Owners {
   charged: Map<string, ScopeAnswer | undefined>;
   ownerFor(connection: Connection): Owner | undefined;
   principals: Map<string, Principal>;
   principalFor(owner: Owner | undefined): Principal | undefined;
+  actingFor(owner: Owner | undefined): Promise<Acting | undefined>;
   forWhom(owner: Owner | undefined, principal?: Principal): { owner: Owner; principal?: Principal } | undefined;
   senders: Map<string, Owner>;
   senderOf(turn: string): Owner | undefined;
@@ -92,6 +99,21 @@ export function createOwners(ctx: HostContext): Owners {
   /** The person an owner names, or nothing where this process never met them. */
   const principalFor = (owner: Owner | undefined): Principal | undefined =>
     owner === undefined ? undefined : principals.get(owner);
+
+  /**
+   * Whom work on a session acts for, as the session's owner says.
+   *
+   * The host's own session, a plugin's and one nobody owns act as the host. A
+   * person's acts as that person: the principal this process met, or the one
+   * the users file answers for them, since a session can run after a restart
+   * before its owner connects again. An owner neither answers for, such as a
+   * person since removed, is nothing, and each caller refuses on it.
+   */
+  const actingFor = async (owner: Owner | undefined): Promise<Acting | undefined> => {
+    if (owner === undefined || owner.startsWith('root:') || owner.startsWith('plugin:')) return { root: true };
+    const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);
+    return known === undefined ? undefined : { principal: known };
+  };
 
   /**
    * What a session opened on behalf of an owner is told, and nothing where
@@ -331,7 +353,7 @@ export function createOwners(ctx: HostContext): Owners {
   };
 
   return {
-    charged, ownerFor, principals, principalFor, forWhom, senders, senderOf, sentBy,
+    charged, ownerFor, principals, principalFor, actingFor, forWhom, senders, senderOf, sentBy,
     forgetSender, forgetSendersIn, charge, checked, scoping, resolveCreatedSessionConfig,
     keysOf, keepKeys, forgetKeys,
   };

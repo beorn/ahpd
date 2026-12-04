@@ -105,6 +105,9 @@ import {
 import { isRecordSlug } from '../resources/records.js';
 import { recordsChannel, type RecordsChannel } from '../resources/recordschannel.js';
 import { recordViews } from '../plugins/views.js';
+import { createHash } from 'node:crypto';
+import { prepareProfileHandoff, profileHandoffComplete, stageProfileHandoff } from './profile-handoff.js';
+import type { ProfileHandoff } from './profile-handoff.js';
 import { alertList, dropOpenAlerts, raiseOpenAlerts } from '../plugins/alerts.js';
 import { bag, isRecord, reason } from '../utils/values.js';
 import { tagsOf, tagsProblem } from '../utils/tags.js';
@@ -323,6 +326,62 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   let pausedIds = new Set<string>();
   /** The ids a read found on again after they were off or paused, until the fold that serves them tells the host. */
   const onAgain = new Set<string>();
+  const profileOf = (config: Record<string, unknown>): { key: string; path: string } | undefined => {
+    const env = bag(config.env);
+    for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR']) {
+      const path = env[key];
+      if (typeof path === 'string' && path !== '') return { key, path };
+    }
+    return undefined;
+  };
+
+  const profileLabel = (profile: { key: string; path: string }): string =>
+    `${profile.key} ${JSON.stringify(profile.path.split(/[\\/]/).filter(Boolean).at(-1) ?? '/')}`;
+
+  const fingerprint = (profile: { key: string; path: string }): string =>
+    createHash('sha256').update(JSON.stringify([profile.key, profile.path])).digest('hex');
+
+  type HandoffMarker = ProfileHandoff & { fingerprint: string; replace: boolean };
+  const handoffOf = (value: unknown): HandoffMarker | undefined => {
+    if (!isRecord(value) || typeof value.id !== 'string' || value.id === '' || !Array.isArray(value.sessions)) return undefined;
+    if (typeof value.fingerprint !== 'string' || !/^[0-9a-f]{64}$/u.test(value.fingerprint)) return undefined;
+    if (!value.sessions.every((uri): uri is string => typeof uri === 'string' && uri !== '')) return undefined;
+    if (new Set(value.sessions).size !== value.sessions.length) return undefined;
+    return { id: value.id, sessions: value.sessions as string[], fingerprint: value.fingerprint, replace: value.replace !== false };
+  };
+
+  const handoffKey = (handoff: HandoffMarker): string => `${handoff.id}:${handoff.fingerprint}`;
+  const enabledHandoffs = new Map<string, string>();
+  const recoveringHandoffs = new Map<string, HandoffMarker>();
+  const pausing = new Set<string>();
+  const modeFor = (record: StoredRecord): AgentMode => {
+    const mode = modeOf(record);
+    if (mode !== 'enabled' || record.engine !== 'acp' || record.profileHandoff === undefined) return mode;
+    const handoff = handoffOf(record.profileHandoff);
+    return handoff !== undefined && enabledHandoffs.get(record.id) === handoffKey(handoff) ? 'enabled' : 'paused';
+  };
+
+  const handoffComplete = (id: string, handoff: ProfileHandoff): boolean => {
+    const serving = open.get(id);
+    const check = serving === undefined ? undefined : profileHandoffComplete.get(serving.agent);
+    return check?.(handoff) === true;
+  };
+
+  const stageHandoff = async (id: string, profile: { key: string; path: string }, replace: boolean) => {
+    const serving = open.get(id);
+    const stage = serving === undefined ? undefined : stageProfileHandoff.get(serving.agent);
+    if (stage === undefined) throw failedHandoff(id, 'checkpoint', profileLabel(profile));
+    try {
+      return { ...await stage(), fingerprint: fingerprint(profile), replace };
+    } catch {
+      throw failedHandoff(id, 'checkpoint', profileLabel(profile));
+    }
+  };
+
+  const failedHandoff = (id: string, stage: string, profile?: string): RpcError => new RpcError(
+    INTERNAL_ERROR, `${id} remains paused: account handoff failed during ${stage}`,
+    { reason: 'ACCOUNT_HANDOFF_FAILED', stage, ...(profile === undefined ? {} : { profile }) },
+  );
   /**
    * The ids a removal is taking out right now.
    *
@@ -475,7 +534,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
 
   /** The state a stored record is in now. */
   const stateOf = (record: StoredRecord): AgentState => {
-    const mode = modeOf(record);
+    const mode = modeFor(record);
     // A record that is off is not opened or checked: that it is off is the one
     // thing its row says, whatever its engine or its config would say.
     if (mode === 'disabled') return 'disabled';
@@ -519,7 +578,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       // before the host counted: 0 is "no write yet" and the first edit is 1.
       revision: revisionOf(record),
       state: stateOf(record),
-      operations: offersOn(modeOf(record)),
+      operations: offersOn(modeFor(record)),
       ...(icons.length === 0 ? {} : { icons }),
       ...(shows === undefined ? {} : { views: shows }),
       ...(held.length === 0 ? {} : { alerts: held }),
@@ -726,9 +785,15 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     const paused = new Set<string>();
     for (const one of records) {
       read.set(one.id, asOwner(one.owner));
-      const mode = modeOf(one);
+      const mode = modeFor(one);
       if (mode === 'disabled') off.add(one.id);
       if (mode === 'paused') paused.add(one.id);
+      if (mode === 'paused' && modeOf(one) === 'enabled') {
+        const handoff = handoffOf(one.profileHandoff);
+        if (handoff !== undefined) recoveringHandoffs.set(one.id, handoff);
+      } else {
+        recoveringHandoffs.delete(one.id);
+      }
     }
     owners = read;
     disabledIds = off;
@@ -874,6 +939,12 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
    */
   const take = async (agents: Agent[]): Promise<void> => {
     served = await options.refold(agents);
+    for (const [id, handoff] of recoveringHandoffs) {
+      if (!handoffComplete(id, handoff)) continue;
+      enabledHandoffs.set(id, handoffKey(handoff));
+      pausedIds.delete(id);
+      recoveringHandoffs.delete(id);
+    }
     const told = [...onAgain];
     onAgain.clear();
     for (const id of told) {
@@ -1199,6 +1270,13 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     // Before anything of this write is prepared: a stale put has no business
     // moving secrets or opening a backend.
     if (ifRevision !== undefined) refuseStale(id, ifRevision, before);
+    const profile = before !== undefined && modeFor(before) === 'paused' && engineName === 'acp' ? profileOf(config) : undefined;
+    const previousProfile = profileOf(open.get(id)?.view.config ?? (before === undefined ? {} : configOf(before)));
+    const changedProfile = profile !== undefined && (profile.key !== previousProfile?.key || profile.path !== previousProfile?.path)
+      ? profile : undefined;
+    if (changedProfile !== undefined && ifRevision === undefined) {
+      throw new RpcError(INVALID_PARAMS, `${PUT} needs ifRevision to change the profile of paused agent ${id}`);
+    }
     const was = before === undefined ? undefined : asOwner(before.owner);
     /*
      * An id is unique across every agent, not only across the records: the
@@ -1233,6 +1311,22 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       throw new RpcError(INVALID_PARAMS, reason(error));
     }
     refuseConnectors(config, owner, engine);
+    // Check custody before moving any launch secrets. A refused checkpoint
+    // must leave the old record's resolved launch inputs alone.
+    let checkpoint: unknown = before?.profileHandoff;
+    if (before !== undefined && before.engine !== engineName && checkpoint !== undefined) {
+      const retained = handoffOf(checkpoint);
+      if (retained === undefined || !handoffComplete(id, retained)) throw failedHandoff(id, 'admission');
+      checkpoint = undefined;
+    }
+    if (changedProfile !== undefined) {
+      let retained = handoffOf(checkpoint);
+      if (retained === undefined) {
+        if (checkpoint !== undefined) throw failedHandoff(id, 'checkpoint', profileLabel(changedProfile));
+        retained = await stageHandoff(id, changedProfile, true);
+      }
+      checkpoint = { ...retained, fingerprint: fingerprint(changedProfile), replace: true };
+    }
     const moved = await moveRecordSecrets({
       rules: AGENT_SECRETS,
       fields,
@@ -1255,6 +1349,8 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
       ...(delegates === undefined ? keptDelegates(before, was) : delegates.length === 0 ? {} : { delegates }),
       ...(mcpServers === undefined ? {} : { mcpServers }),
       ...keptMode(before),
+      ...(checkpoint === undefined ? {} : { profileHandoff: checkpoint }),
+      ...(changedProfile === undefined ? {} : { mode: 'paused' }),
       config: moved,
       // Every write counts, and the caller's number is never what is written:
       // it said what it read, and this is what it is now.
@@ -1477,16 +1573,52 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     if (owner === undefined) {
       throw new RpcError(INVALID_PARAMS, `${id} names no owner, so it cannot be served`);
     }
+    const handoff = handoffOf(before.profileHandoff);
+    const oldMode = modeFor(before);
+    if (mode === 'disabled' && before.profileHandoff !== undefined && (handoff === undefined || !handoffComplete(id, handoff))) {
+      throw failedHandoff(id, 'admission');
+    }
+    if (mode === 'enabled' && oldMode === 'paused' && before.engine === 'acp') {
+      const served = open.get(id);
+      const profile = profileOf(served?.view.config ?? configOf(before));
+      if (before.profileHandoff !== undefined && handoff === undefined) throw failedHandoff(id, 'checkpoint');
+      if (handoff !== undefined && (profile === undefined || fingerprint(profile) !== handoff.fingerprint)) {
+        throw failedHandoff(id, 'profile', profile === undefined ? undefined : profileLabel(profile));
+      }
+      const label = profile === undefined ? undefined : profileLabel(profile);
+      if (label !== undefined) {
+        const prepare = served === undefined ? undefined : prepareProfileHandoff.get(served.agent);
+        if (prepare !== undefined) await prepare(label, handoff?.replace === true, handoff);
+        else if (handoff !== undefined) {
+          throw new RpcError(INTERNAL_ERROR, `${id} remains paused: no host can resume profile ${label}`, {
+            reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', profile: label,
+          });
+        }
+      }
+    }
     // A toggle is a write like any other: a form that turns an agent off from a
     // row it read is exactly as able to be stale as one that edits it.
     const record: StoredRecord = { ...before, mode, revision: revisionOf(before) + 1 };
-    await options.collection.put(record);
-    noteDelegated(delegated);
+    const tracksPause = mode === 'paused' && oldMode === 'enabled' && before.engine === 'acp';
+    if (tracksPause) pausing.add(id);
     try {
-      await take(await sync());
-    } catch (error) {
-      await channel.refresh();
-      throw new RpcError(INTERNAL_ERROR, `${id} is ${mode}, but the host did not take the new list: ${reason(error)}`);
+      if (tracksPause && (handoff === undefined || handoffComplete(id, handoff))) {
+        const profile = profileOf(open.get(id)?.view.config ?? configOf(before));
+        if (profile !== undefined) record.profileHandoff = await stageHandoff(id, profile, false);
+      }
+      if (mode === 'disabled') delete record.profileHandoff;
+      await options.collection.put(record);
+      if (mode === 'enabled' && handoff !== undefined) enabledHandoffs.set(id, handoffKey(handoff));
+      if (mode !== 'enabled') enabledHandoffs.delete(id);
+      noteDelegated(delegated);
+      try {
+        await take(await sync());
+      } catch (error) {
+        await channel.refresh();
+        throw new RpcError(INTERNAL_ERROR, `${id} is ${mode}, but the host did not take the new list: ${reason(error)}`);
+      }
+    } finally {
+      if (tracksPause) pausing.delete(id);
     }
     await channel.refresh();
     return row(record);
@@ -1530,7 +1662,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
   /** Whether one record offers an operation now. */
   const offers = async (target: string, operationId: string): Promise<boolean> => {
     const record = await options.collection.get(target);
-    return record !== undefined && offersOn(modeOf(record)).includes(operationId);
+    return record !== undefined && offersOn(modeFor(record)).includes(operationId);
   };
 
   /**
@@ -1591,7 +1723,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     tagsOf: (id) => open.get(id)?.view.tags ?? [],
     mcpServersOf: (id) => open.get(id)?.view.mcpServers,
     disabled: () => disabledIds,
-    paused: () => pausedIds,
+    paused: () => pausing.size === 0 ? pausedIds : new Set([...pausedIds, ...pausing]),
     handed,
   };
 }

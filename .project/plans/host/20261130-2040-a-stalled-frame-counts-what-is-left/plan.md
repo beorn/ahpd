@@ -1,7 +1,7 @@
 ---
 title: A stalled frame counts what is left
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30

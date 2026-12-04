@@ -1,7 +1,7 @@
 ---
 title: A second signal is not needed
 domain: daemon
-status: active
+status: built
 priority: low
 created: 2026-11-30
 revalidated: 2026-11-30

@@ -104,6 +104,16 @@ if (argv0[0] === 'secrets' && argv0[1] === 'exec') {
   await runSecretsExec(argv0.slice(2));
 }
 
+/*
+ * The cgroup wrapper a capped service row is started through (#39512). Read before the program exists for the
+ * same reason as the secrets wrapper: its line is the services driver's, its exit is the program's, and it must
+ * run with no daemon up. See `commands/cgroup.ts`.
+ */
+if (argv0[0] === 'cgroup' && argv0[1] === 'exec') {
+  const { runCgroupExec } = await import('./commands/cgroup.js');
+  await runCgroupExec(argv0.slice(2));
+}
+
 const remoteUrl = readGlobal(argv0, '--remote');
 const refresh = argv0.includes('--refresh');
 
@@ -195,7 +205,7 @@ const program: Program = new Program({
     if (prefix.length > 0) return Promise.resolve('');
     const run = registry.find('daemon.run');
     // `secrets exec` is read ahead of the program (above), so the program does not list it; named here (@cto 876bcedd).
-    const wrapper = `\nWrapper:\n  secrets exec <service> --env NAME=<scope>:<name> -- '<command>'\n      The services driver's wrapper, which process-compose starts a program through; not for use by hand.\n`;
+    const wrapper = `\nWrapper:\n  secrets exec <service> --env NAME=<scope>:<name> -- '<command>'\n      The services driver's wrapper, which process-compose starts a program through; not for use by hand.\n  cgroup exec <service> --max <bytes> [--swap-max <bytes>] -- '<command>'\n      The services driver's kernel-cap wrapper for a row whose x-hh-memory names a max; not for use by hand.\n`;
     if (run === undefined) return Promise.resolve(wrapper);
     return Promise.resolve(`${runHelp(run)}${wrapper}`);
   },

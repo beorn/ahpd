@@ -389,17 +389,26 @@ export const createTurnAgent = (
        * a person watches in a terminal and can move to the background, and a
        * model offered both would run some commands where neither is possible.
        */
-      capabilities: capabilitiesOf(hostRunsShell(ctx.offered)
-        ? { ...(options.tools ?? DEFAULT_TOOLS), shell: false }
-        : options.tools ?? DEFAULT_TOOLS, {
-        workspace: where,
-        ...(memoryDir === undefined ? {} : { memoryDir }),
-        // The host's base, or the same allowlist read here where a host gave
-        // none, as pi's shell falls back: never the daemon's whole environment,
-        // and never no PATH at all.
-        env: { ...(start.childEnv ?? childEnvironment(process.env).env), ...start.env },
-        ...(options.shell === undefined ? {} : { shell: options.shell }),
-      }, taken),
+      capabilities: [
+        ...capabilitiesOf(hostRunsShell(ctx.offered)
+          ? { ...(options.tools ?? DEFAULT_TOOLS), shell: false }
+          : options.tools ?? DEFAULT_TOOLS, {
+          workspace: where,
+          ...(memoryDir === undefined ? {} : { memoryDir }),
+          // The host's base, or the same allowlist read here where a host gave
+          // none, as pi's shell falls back: never the daemon's whole environment,
+          // and never no PATH at all.
+          env: { ...(start.childEnv ?? childEnvironment(process.env).env), ...start.env },
+          ...(options.shell === undefined ? {} : { shell: options.shell }),
+        }, taken),
+        /*
+         * The host's MCP servers' tools, named `mcp__<server>__<tool>` and
+         * deferred, as `@cofold/mcp-client` offers them: the model loads one
+         * by name or query, and its effects are the tool's hints, so the
+         * permission mode decides on it as on cofold's own.
+         */
+        ...(ctx.mcp.any ? [ctx.mcp.capability()] : []),
+      ],
       /*
        * The edits a cofold tool makes, on their way to the changeset.
        *

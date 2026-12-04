@@ -59,8 +59,8 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
   const { connection, tokensFor } = conn;
   const { refuse } = ctx;
   /*
-   * Nothing here that the host rewrites after it is built: `advancedTools`,
-   * `contributed`, `contributing` and `restartNeeded` change while this
+   * Nothing here that the host rewrites after it is built: `contributed`,
+   * `contributing` and `restartNeeded` change while this
    * connection is open - a config key is asked about, a plugin tool is
    * contributed - so they are read as `ctx.<name>` where they are used. Bound
    * here they would be the values from when the connection opened, and the
@@ -69,7 +69,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
   const {
     agents, byChat, cancelRun, changed, changesetAt, channelKind, daemonKey, decided,
     dir, dispatch, homeId, homeOf, kept, learned, log, meantBy, names, options,
-    ownerFor, owners, restoreSession, resolveChatOwner, permitted, presence, restart, retool,
+    ownerFor, owners, restoreSession, resolveChatOwner, presence, restart, retool,
     rootConfig, served, sessionFor, sessions, shown, starting, subagents, markSummaryDirty, terminals, toolDefinitions,
     value, unavailableProvider,
   } = ctx;
@@ -592,25 +592,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         }
         apply();
         /*
-         * `advancedTools` is a key of the host's own option as much as of
-         * the daemon's, so the daemon's answer that it took hold is this
-         * host's answer too: the tools are rebuilt and every session is
-         * told and retooled now. The answer that said a restart is needed is
-         * the daemon's to give, and this key is one it applies while it runs.
-         */
-        const asked = theirs['advancedTools'];
-        if (typeof asked === 'boolean' && asked !== ctx.advancedTools) {
-          ctx.advancedTools = asked;
-          ctx.contributing = permitted(ctx.contributed);
-          for (const uri of sessions.keys()) {
-            ctx.serverToolsMoved(uri);
-            retool(uri);
-          }
-        }
-        /*
-         * And which sessions are offered the session tools, which are the same
-         * kind of keys and applied the same way: `toolDefinitions` and the
-         * bound tools are worked out per session from the provider it runs, so
+         * Which sessions are offered the session tools, keys the daemon applies
+         * while it runs: `toolDefinitions` and the bound tools are worked out
+         * per session from the provider it runs, so
          * every running session is told and retooled and each is handed its own
          * answer. Either key moving is enough, because the two decide together.
          *
@@ -997,6 +981,10 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
      */
     if (type === 'automationRun/cancelRequested') {
       const refused = cancelRun(channel);
+      if (refused instanceof Promise) return refused.then(
+        () => dispatch(channel, action, origin),
+        (error: unknown) => no(error instanceof Error ? error.message : 'The queued input could not be cancelled.'),
+      );
       if (refused !== undefined) no(refused);
       else dispatch(channel, action, origin);
       return;

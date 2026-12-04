@@ -1,7 +1,7 @@
 ---
 title: A list has instances
 domain: plugin
-status: active
+status: built
 priority: high
 created: 2026-11-26
 revalidated: 2026-11-26

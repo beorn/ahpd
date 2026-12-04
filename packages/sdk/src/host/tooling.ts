@@ -239,8 +239,6 @@ interface HeldPlugin {
  * endpoints and MCP servers a backend is started with.
  */
 export interface Tooling {
-  /** The tools a session is offered, with the permission applied once. */
-  permitted(tools: readonly HostTool[]): HostTool[];
   /** The strategy a session's uri resolves to, which is deferred for every one. */
   strategyOf(uri: string): TitleStrategy;
   /** The connectors a session may use, by alias, read live. */
@@ -540,22 +538,6 @@ export function createTooling(ctx: HostContext): Tooling {
   const decided = new Map<string, Map<string, boolean>>();
 
   /**
-   * The tools a session is offered, with the permission applied once.
-   *
-   * A tool that says it needs advanced permission is left out unless the host
-   * permits it, so it is neither reported in `serverTools` nor bound for a
-   * call. Applied
-   * where the set is built, so `setTools` cannot put one back.
-   */
-  const permitted = (tools: readonly HostTool[]): HostTool[] =>
-    tools.filter((one) => ctx.advancedTools === true || one.advancedPermission !== true);
-  /**
-   * Whether the advanced tools are offered, held here rather than read off
-   * `options` because the daemon's `advancedTools` key is this host's option as
-   * much as the daemon's, and a write of it takes hold while the daemon runs.
-   */
-  ctx.advancedTools = options.advancedTools === true;
-  /**
    * The tools this host contributes, which `setTools` replaces.
    *
    * The protocol's `serverTools`: reported on every session's state, offered
@@ -563,10 +545,10 @@ export function createTooling(ctx: HostContext): Tooling {
    * `session/serverToolsChanged` means.
    */
   ctx.contributed = options.tools ?? [];
-  ctx.contributing = permitted(ctx.contributed);
+  ctx.contributing = [...ctx.contributed];
   /**
    * Whether the session tools are offered at all, and to whom, held here for
-   * the same reason as `advancedTools`: the daemon's two keys are this host's
+   * the daemon's two keys are this host's
    * options as much as the daemon's, and a write of either takes hold while the
    * daemon runs.
    */
@@ -630,7 +612,7 @@ export function createTooling(ctx: HostContext): Tooling {
   /**
    * The host's tools for one session, less those it did not ask for.
    *
-   * Where `permitted` decides once and for every session, `optIn` is asked of
+   * Where the contributed set is one answer for every session, `optIn` is asked of
    * each session by name: the tools offered are the contributing ones less
    * every opt-in tool this session's request did not name. It is applied both
    * to the definitions that go on the wire and to the tools a backend binds,
@@ -717,7 +699,7 @@ export function createTooling(ctx: HostContext): Tooling {
       },
       onProblem: (message) => log.warn(message),
     });
-  ctx.contributing = permitted([...ctx.contributed, ...ctx.actionTools]);
+  ctx.contributing = [...ctx.contributed, ...ctx.actionTools];
   /**
    * What one session brings to a tool asking about it.
    *
@@ -1931,13 +1913,13 @@ export function createTooling(ctx: HostContext): Tooling {
    * add, since it knows the provider the call named.
    * https://github.com/microsoft/vscode/blob/171e90619c723a84a3e1c7bcd58d226698f55c72/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1500-L1659
    */
-  const deliver = (
+  const deliver = async (
     chat: Session,
     request: SendMessageRequest & { messageId: string },
     from: Bag,
     source: { sourceChat: string | undefined; by?: { owner?: Owner | undefined; connection?: Connection | undefined } | undefined },
     onStart: (turnId: string) => void,
-  ): SendMessageAnswer => {
+  ): Promise<SendMessageAnswer> => {
     const chatUri = chat.chatUri;
     const state = (ctx.stateOf(chatUri) ?? chat.chatState()) as Bag | undefined;
     if (request.operation !== 'send') {
@@ -1962,8 +1944,14 @@ export function createTooling(ctx: HostContext): Tooling {
         };
       if (revision !== request.expectedRevision)
         return { action: 'rejected', reason: 'revisionConflict', messageId, actualRevision: revision };
+      const publish = async (action: Bag): Promise<void> => {
+        const apply = (): void => { dispatch(chatUri, action); };
+        const saved = ctx.editProfileToolMessage(chatUri, action, held.message, apply);
+        if (saved === undefined) apply();
+        else await saved;
+      };
       if (request.operation === 'cancel') {
-        dispatch(chatUri, { type: 'chat/pendingMessageRemoved', kind: held.kind, id: messageId });
+        await publish({ type: 'chat/pendingMessageRemoved', kind: held.kind, id: messageId });
         return { action: 'cancelled', messageId, revision, previousStatus: 'pending' };
       }
       const next = (request.expectedRevision ?? 0) + 1;
@@ -1975,7 +1963,7 @@ export function createTooling(ctx: HostContext): Tooling {
         origin: { kind: 'agent' },
         _meta: { ...(held.message._meta as Bag | undefined), ...(from._meta as Bag | undefined) },
       };
-      dispatch(chatUri, { type: 'chat/pendingMessageSet', kind: held.kind, id: messageId, message });
+      await publish({ type: 'chat/pendingMessageSet', kind: held.kind, id: messageId, message });
       return { action: 'replaced', messageId, revision: next, status: 'pending', replacedMessage: String(held.message.text ?? '') };
     }
     if (request.delivery === 'steer') {
@@ -1983,18 +1971,22 @@ export function createTooling(ctx: HostContext): Tooling {
       // The same refusal a client's steering message hears from a backend that
       // takes none.
       if (chat.sendSteeringMessage === undefined) throw new Error('The session provider does not support steering messages.');
-      dispatch(chatUri, {
+      const action = {
         type: 'chat/pendingMessageSet',
         kind: 'steering',
         id: request.messageId,
         message: ctx.messageOf(request.message ?? '', undefined, from as MessageFrom),
-      });
+      };
+      const apply = (): void => { dispatch(chatUri, action); };
+      const saved = ctx.writeProfileQueue(chatUri, action, source.by?.connection, apply);
+      if (saved === undefined) apply();
+      else await saved;
       return { action: 'steered', messageId: request.messageId, revision: 1, status: 'processing' };
     }
     const busy = state?.activeTurn !== undefined || state?.steeringMessage !== undefined
       || (Array.isArray(state?.queuedMessages) && state.queuedMessages.length > 0);
     if (busy) {
-      ctx.enqueue(chatUri, request.messageId, request.message ?? '', from as MessageFrom, source.by);
+      await ctx.enqueue(chatUri, request.messageId, request.message ?? '', from as MessageFrom, source.by);
       return { action: 'queued', messageId: request.messageId, revision: 1, status: 'pending' };
     }
     const turnId = crypto.randomUUID();
@@ -2133,19 +2125,12 @@ export function createTooling(ctx: HostContext): Tooling {
    * without this host being consulted: the backend is what holds the state.
    */
   /**
-   * Who a session's host tool call acts for, as the reach check reads it.
-   *
-   * The host's own session, a plugin's and one nobody owns are not bounded. A
-   * person's is held to their folders: the principal this process met, or the
-   * one the users file answers for them, since a session can run after a
-   * restart before its owner connects again. An owner neither answers for, such
-   * as a person since removed, reaches no folder: the check fails closed.
+   * Who a session's host tool call acts for, as the reach check reads it: the
+   * host's `actingFor`, which the model gateway's start reads too. The host's
+   * own session, a plugin's and one nobody owns are not bounded; an owner the
+   * users file does not name reaches no folder.
    */
-  const actingFor = async (owner: Owner | undefined): Promise<Pick<Connection, 'root' | 'principal'> | undefined> => {
-    if (owner === undefined || owner.startsWith('root:') || owner.startsWith('plugin:')) return { root: true };
-    const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);
-    return known === undefined ? undefined : { principal: known };
-  };
+  const actingFor = (owner: Owner | undefined): Promise<Pick<Connection, 'root' | 'principal'> | undefined> => ctx.actingFor(owner);
 
   /**
    * A path a tool resolved itself, held to the folders of whom its call acts
@@ -2842,7 +2827,7 @@ export function createTooling(ctx: HostContext): Tooling {
         if (found === undefined) throw new Error(`${at} is not a session this host is running`);
         // The chat's queued message, sent by whoever sent the calling turn.
         const calling = activeTurnOf(chatUri);
-        const answer = deliver(found.chat, { ...request, messageId: request.messageId ?? crypto.randomUUID() }, from, {
+        const answer = await deliver(found.chat, { ...request, messageId: request.messageId ?? crypto.randomUUID() }, from, {
           sourceChat: chatUri,
           by: calling === undefined ? undefined : { owner: senderOf(calling), connection: sentBy.get(calling) },
         }, (turnId) => { remember(chatUri, turnId); });
@@ -3111,6 +3096,15 @@ export function createTooling(ctx: HostContext): Tooling {
     ask: (questions) => ctx.asks.ask(chatUri, activeTurnOf(chatUri), questions),
     // Agent Merge's four tools, bound to the chat and to the person the turn
     // making the call was sent by, which is who a write is attributed to.
+    artifactStatus: () => ({
+      acquire: (artifactId) => ctx.artifactIntegrations.access.acquireArtifact(uri, artifactId),
+      integrations: () => ctx.artifactIntegrations.registry.list().map((one) => ({ label: one.label, ...(one.description === undefined ? {} : { description: one.description }) })),
+      timer: (fire, ms) => {
+        if (ctx.options.timer !== undefined) return ctx.options.timer(fire, ms);
+        const handle = setTimeout(fire, ms);
+        return { cancel: () => { clearTimeout(handle); } };
+      },
+    }),
     agentMerge: () => {
       const turn = activeTurnOf(chatUri);
       return ctx.agentMerge.accessor(chatUri, turn === undefined ? undefined : senderOf(turn));
@@ -3775,7 +3769,7 @@ export function createTooling(ctx: HostContext): Tooling {
   };
 
   return {
-    permitted, strategyOf, sessionBindings, shapedDefinition, toolDefinitions, serverToolsMoved,
+    strategyOf, sessionBindings, shapedDefinition, toolDefinitions, serverToolsMoved,
     clientTools, clientPluginsOf, toggleClientPlugin, customizationUnder, workingDirectoryOf, withEntries, tellOff, forgetTold, recordCustomizationEnablement, publishSessionCustomizations,
     retool, pluginsSettled, chatMeant, renameChat, renameSession, snapshotDefaultChatTitle, toolContext, sessionlessContext,
     pluginsFor, pluginsMoved, mcpFor, deniedMcpServers,

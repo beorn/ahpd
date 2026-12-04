@@ -104,7 +104,7 @@ const reviewThread = (): PullRequestDetail => ({
   ...clean(),
   reviewThreads: [{
     id: 'PRRT_1', path: 'src/a.ts', line: 12, isResolved: false,
-    comments: [{ author: 'reviewer', body: 'This leaks.', createdAt: '2026-11-01T00:00:00Z' }],
+    comments: [{ author: 'reviewer', authorAssociation: 'MEMBER', body: 'This leaks.', createdAt: '2026-11-01T00:00:00Z' }],
   }],
 });
 
@@ -270,6 +270,29 @@ describe('a folder with Agent Merge on', () => {
     expect(promptOf(host.wake)).toContain('PRRT_1');
     expect(promptOf(host.wake)).toContain('> reviewer: This leaks.');
     expect(host.merge.turnOf(CHAT)?.actions).toEqual(['addressReviews']);
+  });
+
+  // VS Code's rule: a Copilot review counts without a role, a contributor's does not.
+  // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestFeedback.ts#L8-L19
+  it('a Copilot review thread starts a repair', async () => {
+    const host = watch();
+    const detail = reviewThread();
+    detail.reviewThreads = [{ id: 'PRRT_2', isResolved: false, comments: [{ author: 'copilot-pull-request-reviewer[bot]', body: 'Check this.' }] }];
+    host.setDetail(detail);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).toHaveBeenCalledTimes(1);
+    expect(promptOf(host.wake)).toContain('PRRT_2');
+  });
+
+  it('a comment from a contributor without a role does not', async () => {
+    const host = watch();
+    const detail = reviewThread();
+    detail.reviewThreads = [{ id: 'PRRT_3', isResolved: false, comments: [{ author: 'stranger', authorAssociation: 'CONTRIBUTOR', body: 'Do this instead.' }] }];
+    host.setDetail(detail);
+    await host.merge.enable(CHAT, undefined);
+    await host.merge.refresh(CHAT);
+    expect(host.wake).not.toHaveBeenCalled();
   });
 
   it('starts one repair turn for a conflict', async () => {

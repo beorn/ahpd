@@ -23,7 +23,7 @@ import type { AskIn } from './ask.js';
 import type { BotRecord } from './record.js';
 import type { SecondSession } from './talks.js';
 import type { AgentChange, ContextIn, MainTurnAbsence } from './wake.js';
-import type { Bag, Owner, Plugin, PluginPeer, RecordCollection, TurnEndEvent } from '@ahpd/sdk';
+import type { Bag, MachinePlaceAsked, Owner, Plugin, PluginPeer, RecordCollection, TurnEndEvent } from '@ahpd/sdk';
 import type { BotSessions } from './wake.js';
 
 /**
@@ -674,6 +674,19 @@ export const apply: Plugin['apply'] = (host, options) => {
     mayUse,
     available,
     talks,
+    // Asked of the host about the one value a write names, never a listing.
+    ...(host.placeMachine === undefined ? {} : { placeMachine: (value: string, asked: MachinePlaceAsked) => host.placeMachine!(value, asked) }),
+    /*
+     * The machine kept for a bot that is gone. A machine that cannot be
+     * removed is said rather than thrown: the bot is gone either way, and its
+     * tombstone is already written.
+     */
+    ...(host.readMachineFile === undefined ? {} : { readMachineFile: (value: string, keeper: string, path: string) => host.readMachineFile!(value, keeper, path) }),
+    ...(host.writeMachineFile === undefined ? {} : { writeMachineFile: (value: string, keeper: string, path: string, text: string) => host.writeMachineFile!(value, keeper, path, text) }),
+    releaseMachine: async (keeper: string) => {
+      try { await host.releaseMachine?.(keeper); }
+      catch (error) { host.problem(`The machine kept for ${keeper} was not removed: ${reason(error)}`); }
+    },
   });
   /*
    * Read, listed and watched by address, and changed by the two commands alone.
@@ -719,6 +732,8 @@ export const apply: Plugin['apply'] = (host, options) => {
      * is given the file a first wake would have made.
      */
     agents,
+    // And the file in a bot's machine, written or read before a Back starts.
+    sync: (bot) => provider.sync(bot),
     /*
      * The Back chat of a Front: the chat of the session whose `tool` origin
      * names the Front chat, read off the session's own state, which is what a

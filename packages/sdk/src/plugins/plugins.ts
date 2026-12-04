@@ -27,6 +27,8 @@ import { PROCESS_STOP, PROCESSES_SCHEME, servedProcesses } from '../lists/proces
 import type { ServedTunnelKind } from '../types/tunnels.js';
 import type { ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
 import type { Usage } from '../types/usage.js';
+import type { ComputerPort } from '../types/computers.js';
+import { placeOf, readOwnFile, writeOwnFile } from '../machines/computers.js';
 import type { Grant, Principal } from '../types/users.js';
 import type { Vault } from '../types/vault.js';
 import type { Catalogs } from '../i18n.js';
@@ -1368,6 +1370,15 @@ export interface HostRecordingOptions {
    */
   vault?: () => Vault | undefined;
   /**
+   * The host's machines, read when a plugin asks about one.
+   *
+   * A function, and `undefined` for the port, for the reason `usage` is: the
+   * plugin that registers the port may load after the one that asks, and a
+   * host may have none. A plugin is never handed the port itself, only the
+   * answers about the one value it holds.
+   */
+  computers?: () => ComputerPort | undefined;
+  /**
    * Where a plugin's `personKey` is minted, read when it is called.
    *
    * The daemon keeps the key in its own memory and answers it at the door as
@@ -1812,6 +1823,15 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
     // Empty rather than absent on a host with no agents channel: every agent
     // there is the daemon's own, which is what a map with no entry says.
     agentOwners: () => options.agentOwners?.() ?? new Map(),
+    // Read from the live port, and refused rather than answered when there is
+    // none: a record that names a machine nobody checked fails later, in front
+    // of somebody who did not write it.
+    placeMachine: async (value, asked) => await placeOf(options.computers?.(), value, asked),
+    // Nothing to do where nothing keeps a machine for a record.
+    releaseMachine: async (keeper) => { await options.computers?.()?.release?.(keeper); },
+    // Only in the record's own machine, which `ownMachine` checks once for both.
+    readMachineFile: async (value, keeper, path) => await readOwnFile(options.computers?.(), value, keeper, path),
+    writeMachineFile: async (value, keeper, path, text) => await writeOwnFile(options.computers?.(), value, keeper, path, text),
     // Absent rather than empty on a host no node joined: a plugin asks whether
     // there is a registry before it offers a machine from one.
     ...(options.nodes === undefined ? {} : { nodes: options.nodes }),
@@ -1890,8 +1910,15 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
       const sessions = await options.sessions?.();
       const id = idOf(uri);
       const owner = sessions?.owner(id);
-      if (sessions?.creation(id) !== undefined) {
-        const canonical = sessions.uri?.(id);
+      /*
+       * A reserved start is not restored to be asked about: its URI and owner
+       * are what the host wrote down before it called `named`, so they answer
+       * from the row. Only its own URI answers.
+       */
+      const creation = sessions?.creation(id);
+      if (creation !== undefined && creation.phase !== 'complete') {
+        const canonical = sessions?.uri?.(id);
+        // Fork (@dev/12 c47099fa1): a reservation that lost its URI is refused by name, never answered as nobody's.
         if (canonical === undefined) throw new Error(`Session creation ${id} has no canonical URI; repair its stored metadata before reuse`);
         return canonical === uri ? owner : undefined;
       }
@@ -1954,7 +1981,7 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
         throw new Error(miss(by, 'startSession', 'the door', 'a function to call with the session\'s URI, or nothing'));
       }
       if (asked.resume !== undefined && named !== undefined) {
-        throw new Error(miss(by, 'startSession', 'resume', 'no naming callback for an existing session'));
+        throw new Error(miss(by, 'startSession', 'resume', 'no door for a session that already has its name'));
       }
       return start(asked, named);
     },

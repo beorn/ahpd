@@ -865,6 +865,18 @@ let commandsSent = false;
  */
 const promptScript = async (id, params) => {
   const text = textOf(params);
+  // A confirmed limit before any work, once per native conversation across
+  // subprocess restarts. Extra provider data must not leave the ACP bridge.
+  if (text.includes('quotaonce')) {
+    const marker = `${cwd}/.quota-${session}`;
+    if (!existsSync(marker)) {
+      writeFileSync(marker, 'limited');
+      write({ jsonrpc: '2.0', id, error: { code: -32603, message: 'quota reached', data: {
+        codex_error_info: 'usage_limit_exceeded', privateDetail: 'do not forward',
+      } } });
+      return;
+    }
+  }
   // #38786: a live server that takes a prompt and never says another word on it,
   // neither an update nor an answer - the turn in front the trial host's wakes
   // queued behind.

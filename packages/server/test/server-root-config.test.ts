@@ -358,10 +358,11 @@ describe('the keys that apply while this daemon runs', () => {
     expect(await port().write({ paths: ['/elsewhere'] })).toEqual({ restartNeeded: true });
     expect(await port().write({ port: 9200 })).toEqual({ restartNeeded: true });
     expect(await port().write({ host: '127.0.0.2' })).toEqual({ restartNeeded: true });
+    // The alias is read once at start, so a push of it is not in force until a restart.
+    expect(await port().write({ advancedTools: true })).toEqual({ restartNeeded: true });
   });
 
   it('answers no restart for the tool keys, closedChats, archiveDirtyWorktree, branchChangesBase, pullRequestLookup, silentClients, agentOffSessions and sideChatSelection, which apply here', async () => {
-    expect(await port().write({ advancedTools: true })).toEqual({ restartNeeded: false });
     expect(await port().write({ sessionTools: false })).toEqual({ restartNeeded: false });
     expect(await port().write({ sessionToolsProviders: ['claude'] })).toEqual({ restartNeeded: false });
     expect(await port().write({ closedChats: 'delete' })).toEqual({ restartNeeded: false });

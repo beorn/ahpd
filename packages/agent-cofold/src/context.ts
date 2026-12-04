@@ -7,6 +7,7 @@ import type { TurnAgent } from './turnagent.js';
 import type { Runs } from './runs.js';
 import type { Pauses } from './pauses.js';
 import type { Turns } from './turns.js';
+import type { CofoldMcp } from './mcp.js';
 
 /** A turn handed while a run held another: what `sendMessage` was handed. */
 export interface PendingTurn {
@@ -87,6 +88,8 @@ export interface SessionContext extends TurnAgent, Runs, Pauses, Turns {
    * offered from the turn after it.
    */
   offered: BoundTool[];
+  /** The host's MCP servers this session connects, whose capability each turn takes. */
+  mcp: CofoldMcp;
   active: Bag | undefined;
   /**
    * The turns handed while a run held another, in the order they came, each

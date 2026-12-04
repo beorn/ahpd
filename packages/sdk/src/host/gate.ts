@@ -96,6 +96,11 @@ export const NEEDS: Record<string, Grant> = {
   'vscode/deleteAgentHostDetachedWorktree': 'session:worktree',
   'vscode/reconcileAgentHostDetachedWorktrees': 'session:worktree',
   'vscode/removeSessionArtifact': 'session:artifacts',
+  // Reading a session's artifact status is reading the session.
+  'vscode/artifactIntegrations': 'session:state',
+  // A window's offer of its own integrations is part of what it records on a session's artifacts.
+  'vscode/clientArtifactIntegrations/register': 'session:artifacts',
+  'vscode/clientArtifactIntegrations/update': 'session:artifacts',
   // Removing a multi-root workspace undoes the folder action that recorded it.
   'vscode/detachSessionsFromWorkspace': 'session:folders',
   /*

@@ -12,6 +12,9 @@ import type { Peer } from '../../sdk/src/types/rpc.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * The models the endpoint serves.
  *
@@ -679,7 +682,7 @@ it('answers a session with the same catalogue, and its own model until then', as
 it('advertises the whole catalogue on the root channel, which is what a picker reads', async () => {
   put(CONFIG);
   answering({ data: LISTED });
-  const host = createHost({ path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-models-root-')), agents: [cofoldAgent({ memory: true })] });
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path: mkdtempSync(join(tmpdir(), 'ahpd-cofold-models-root-')), agents: [cofoldAgent({ memory: true })] });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},
@@ -717,7 +720,7 @@ it('offers cofold\'s slash commands, which a session completes after a slash', a
   expect(offered?.commands).toContainEqual({ name: 'compact', description: expect.any(String) as string });
 
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-models-slash-'));
-  const host = createHost({ path, agents: [cofoldAgent({ memory: true })] });
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path, agents: [cofoldAgent({ memory: true })] });
   const peer: Peer = {
     send: () => {},
     notify: () => {},

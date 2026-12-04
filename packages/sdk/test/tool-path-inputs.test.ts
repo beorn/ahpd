@@ -20,6 +20,7 @@ const EXCUSED: Record<string, string> = {
   'create_session.relationship': 'an enum whose description mentions a workspace',
   // A link shown to a person; the host reads nothing from it.
   'add_artifact_or_reference.uri': 'registered for display and never read',
+  'get_artifact_status.artifact': 'an id, link or URI matched against the recorded entries, and never opened',
 };
 
 /** Inputs that name a session by its `agent-host-session://` URI, which the host's own records answer. */

@@ -41,6 +41,21 @@ THEN the plugin makes the bot's folder, when the bot names no computer
 AND starts no session.
 The record has no `session` field. A body that has one is accepted, and the plugin does not keep the field.
 
+### A bot in a machine
+
+WHEN a make, or an edit, names a `computer` the bot did not have
+THEN the value is `disposable:<profile>` or `computer://<id>`, or the write is refused with -32602
+AND the writer holds `computer:write`, whatever the owner, or the write is refused with -32009
+AND the host's `placeMachine` answers the place of the bot's folder, or its refusal is answered with -32602.
+The record keeps the place as `machineFolder`: `mounted` is the folder on this host, and `inside` is a folder only the machine holds.
+WHEN a talk starts with a bot from `disposable:<profile>`
+THEN the session runs in the machine kept for `bot:<slug>`, which the bot's owner pays for and which no delay removes
+AND the machine names its state volumes for `bot:<slug>`.
+WHEN a person removes that bot
+THEN the plugin asks the host to release the machine.
+WHEN a person edits a bot whose folder is inside an offline machine
+THEN the record keeps the edit with `agentsWaiting`, and the next start of a Back writes it into the machine.
+
 ### A person talks to a bot
 
 WHEN a client creates a `bot-chat` session that names the bot
@@ -197,7 +212,4 @@ AND the plugin sends each change to that bot to the watcher.
 
 ## Known gaps
 
-A bot that names a computer profile does not get a machine of its own, and a bot has no agent state of its own.
-Removing a bot does not remove a machine.
-[A bot runs in a machine](../plans/bots/20261028-0545-a-bot-runs-in-a-machine/plan.md) (draft) gives each bot its own machine and its own agent state.
-It also checks a shared machine, and removes the machine of a bot that is removed.
+A bot made before [A bot runs in a machine](../plans/bots/20261028-0545-a-bot-runs-in-a-machine/plan.md) keeps a `computer` that nothing checked, and its folder counts as inside the machine.

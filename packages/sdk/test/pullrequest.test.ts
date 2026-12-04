@@ -149,6 +149,25 @@ describe('creating a pull request', () => {
     expect(fake.opened).toHaveLength(1);
   });
 
+  it('does not offer Agent Merge while artifact integrations are on, and refuses a create that asks for it', async () => {
+    // VS Code's host answers `agentMergeAvailable: false` while integrations
+    // pause Agent Merge, and refuses a create that still asks for it.
+    const { dir } = repository();
+    git(dir, 'checkout', '-q', '-b', 'fix/kqueue');
+    writeFileSync(join(dir, 'tracked.txt'), 'two\n');
+    git(dir, 'commit', '-qam', 'Port it');
+    const fake = github([], true);
+    const paused: ChangesetOperationContext = { github: { ask: fake.ask, owner: 'softov', repo: 'ahpd', agentMergePaused: true } };
+    const prepared = await invoke(dir, 'prepare-pull-request', paused, undefined, 'Fix the kqueue build');
+    const details = JSON.parse(decodeURIComponent((prepared?.followUp?.content.uri ?? '').slice('data:application/json,'.length))) as Record<string, unknown>;
+    expect(details.agentMergeAvailable).toBe(false);
+    writeFileSync(join(dir, 'tracked.txt'), 'three\n');
+    await expect(invoke(dir, 'create-pr', paused, {
+      'vscode.pullRequest': { title: 'Fix the kqueue build', description: '', draft: false, agentMerge: true },
+    })).rejects.toThrow('Agent Merge is disabled in the host configuration.');
+    expect(fake.opened).toHaveLength(0);
+  });
+
   it('commits, branches off the base, pushes, and opens it with what the form said', async () => {
     const { dir, origin } = repository();
     writeFileSync(join(dir, 'tracked.txt'), 'two\n');

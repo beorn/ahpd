@@ -4,11 +4,12 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { MULTIPLE_CHAT_PROVIDERS, multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { uriOf } from '../resources/fileuri.js';
 import { bag, str } from '../utils/values.js';
+import { idOf } from '../sessions/catalog.js';
 import { rememberStandingCapability, STANDING_CHECK } from '../queued-standing.js';
 import { SCHEDULED_CHAT_EXISTING_CONVERSATION } from '../vscode/scheduledchat.js';
 import { keyOf, normalizeScopes, tokensForConnection } from './auth.js';
 import { CLIENT_FORWARDING_CAPABILITY } from './forwarding.js';
-import { dispatchNeeds, heldToGrants } from './gate.js';
+import { dispatchNeeds, heldToGrants, ownsSession } from './gate.js';
 import { AUTOMATIONS_TEMPLATE, ownerUriOf, ROOT, spaceOf } from './channels.js';
 import { acceptFlowControl, createWindow, deliver, hold, release } from './windowed.js';
 import type { FlowControl, Window } from './windowed.js';
@@ -303,6 +304,19 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
    * reports and the plugins its clients handed it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L2155-L2164
    */
+  /**
+   * Whether a token this connection lends may reach a server of the session.
+   *
+   * On a host with users, only from a person who owns the session: a token for
+   * one of its MCP servers is the identity its agent then acts as, so another
+   * person's token in it would be that person acting in a session that is not
+   * theirs. GitHub's MCP server is the sharpest case, since its token is a
+   * person's GitHub account. A host with no users file has one person, and the
+   * deployment's own key is the host.
+   */
+  const lendsTo = (session: string): boolean => options.users === undefined || connection.root === true
+    || ownsSession(ctx.kept.owner(idOf(session)), connection.principal);
+
   const targetOf = (named: unknown): Target => {
     const target = bag(named);
     if (target.kind !== 'mcpServer') {
@@ -315,7 +329,9 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
     const server = lead === undefined
       ? undefined
       : mcpServerIn([...lead.customizations(), ...clientPluginsOf(session)], customizationId);
-    if (server === undefined) {
+    // A session of another person's is answered as one that is not there, so
+    // the refusal says nothing about which sessions exist.
+    if (server === undefined || !lendsTo(session)) {
       throw new RpcError(INVALID_PARAMS, 'Authentication target must identify an MCP server in an existing session');
     }
     return { session, customizationId };
@@ -646,6 +662,17 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // The node answers this check, and says so, so a hub knows it can relay work that depends on a person.
           ...(standingCheck ? { [STANDING_CHECK]: true } : {}),
           'vscode.removeSessionArtifact': true,
+          /*
+           * This host coordinates its artifacts: the window asks it for each
+           * one's status instead of running a coordinator of its own. Said
+           * whatever the root key is, as the reference host's server exists
+           * whatever it says; the key refuses `acquire` instead. No
+           * `vscode.artifactIntegrationNotices`: client automation notices
+           * belong to the plan that serves automation.
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4752-L4756
+           * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/common/meta/agentHostArtifactIntegrationMeta.ts#L15-L32
+           */
+          'vscode.artifactIntegrations': 1,
           'vscode.detachedWorktrees': true,
           // The worktree cleanup four, where this host makes worktrees at all.
           // https://github.com/microsoft/vscode/blob/ddbdd50a9ed1/src/vs/platform/agentHost/node/protocolServerHandler.ts#L1258-L1261
@@ -999,7 +1026,9 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
 
       // Whatever it did not ask back for, it has left.
       for (const channel of before) {
-        if (!connection.activeSubscriptions.has(channel)) releaseActiveClientForSession(channel, clientId);
+        if (connection.activeSubscriptions.has(channel)) continue;
+        releaseActiveClientForSession(channel, clientId);
+        ctx.sessionUnwatched(channel, connection);
       }
 
       /*
@@ -1114,10 +1143,11 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        * With no target, only the sessions this connection watches, and only
        * their chats that wait for the resource: a token is spent on the
        * sessions its client asks for and nowhere else, and these are the
-       * ones whose servers' `authRequired` state it reads.
+       * ones whose servers' `authRequired` state it reads. A session its
+       * person does not own is left out, as a target in one is refused.
        */
       const waiting = target === undefined
-        ? [...sessions].filter(([uri]) => subscribedAs(connection, uri) !== undefined).flatMap(([, held]) => [...held.chats.values()])
+        ? [...sessions].filter(([uri]) => subscribedAs(connection, uri) !== undefined && lendsTo(uri)).flatMap(([, held]) => [...held.chats.values()])
           .filter((chat) => chat.awaiting?.().includes(resource) === true)
         : [...(sessions.get(target.session)?.chats.values() ?? [])];
       if (target === undefined && waiting.length === 0 && !advertised().has(resource)) {

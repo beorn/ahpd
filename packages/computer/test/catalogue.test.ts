@@ -194,7 +194,7 @@ it('tells a subscriber of a machine the plugin makes and releases on its own', a
   loose = mkdtempSync(join(tmpdir(), 'ahpd-computer-catalogue-'));
   home = mkdtempSync(join(tmpdir(), 'ahpd-computer-catalogue-config-'));
   const { options, problems } = await loadPlugins(
-    [{ name: SOURCE, options: { command: process.execPath, args: [FIXTURE], env: { DOCKER_FAKE_STATE: join(loose, 'docker.json') } } }],
+    [{ name: SOURCE, options: { tools: true, command: process.execPath, args: [FIXTURE], env: { DOCKER_FAKE_STATE: join(loose, 'docker.json') } } }],
     {
       base: {
         path: '/tmp/computer-catalogue',

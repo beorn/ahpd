@@ -1,7 +1,7 @@
 ---
 title: An MCP server entry follows the config's rules
 domain: host
-status: active
+status: built
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02

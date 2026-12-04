@@ -1,6 +1,6 @@
 ---
 title: A session row keeps its creation
-status: todo
+status: done
 depends: []
 layer: "sdk"
 refs:
@@ -42,3 +42,5 @@ A session row holds a `SessionCreation`, and `SessionStore.commit(id)` answers o
 - The sdk suite passes through the test queue.
 
 ## Resume
+
+`SessionCreation` and `creation`, `setCreation` and `commit` are on `SessionStore`, in `memorySessions` and `fileSessions`. A bad creation marks the row damaged, and a refused commit rejects and keeps the change. Tests in `sessions.test.ts` pass.

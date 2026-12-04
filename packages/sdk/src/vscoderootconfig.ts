@@ -15,7 +15,7 @@ import type { ConfigPropertySchema } from '@microsoft/agent-host-protocol';
  * contributes the literal it resolves to. The two keys whose default comes
  * from `src/vs/platform/chat/common/chatSettings.ts` name that file as a URL.
  *
- * This host acts on thirteen of them, each one setting for every connection:
+ * This host acts on fourteen of them, each one setting for every connection:
  * `globalAutoApproveEnabled`, `autoApprovePolicyRestricted` and
  * `permissions`, which a tool question is decided by,
  * `terminalAutoApproveEnabled`, `terminalAutoApproveRules` and
@@ -30,7 +30,8 @@ import type { ConfigPropertySchema } from '@microsoft/agent-host-protocol';
  * `clientForwarding`, which decides whether a process is given the sockets a
  * client's Git credentials and agents are reached through, and
  * `diagnosticTiming`, which decides whether a window's timing records are
- * taken and exported as spans. The
+ * taken and exported as spans, and `githubMcpServerEnabled`, which decides
+ * whether a session is offered GitHub's MCP server. The
  * rest are declared so that a client
  * can draw them and so that a push of one is kept and read back rather than
  * refused; what is acted on is in `docs/sdk/AHP.md`.
@@ -59,7 +60,9 @@ export const MULTIPLE_CHAT_PROVIDERS = 'multipleChatProviders.enabled';
  * is listening; `clientForwarding`, which `host/forwarding.ts` follows the
  * same way for the client's Git credentials and agents; and
  * `diagnosticTiming`, which `host/vscodemethods.ts` asks before it takes a
- * window's timing record.
+ * window's timing record; and `githubMcpServerEnabled`, which `host/spawn.ts`
+ * asks through `host/githubmcp.ts` before it adds GitHub's MCP server to a
+ * session's servers.
  *
  * `workspaceTrust` is not here: it is declared beside `defaultShell` in
  * `host/root.ts`.
@@ -243,8 +246,11 @@ export const vscodeRootProperties: Record<string, ConfigPropertySchema> = {
   },
   /*
    * `platformRootSchema`, `agentHostSchema.ts:1058` at VS Code
-   * `1564f100807a`. Declared so a window's push of it is drawn and read back;
-   * this host has no artifact integrations, so nothing reads it.
+   * `1564f100807a`. Declared so a window's push of it is drawn and read back.
+   * While it is on, the host serves a recorded pull request's status
+   * (`host/artifactintegrations.ts`), Agent Merge is paused
+   * (`host/agentmerge.ts`) and Create PR does not offer it
+   * (`host/changesets.ts`). Every reader asks `artifactIntegrationsOn`.
    */
   artifactIntegrations: {
     type: 'boolean',
@@ -654,3 +660,8 @@ export const clientOwnedApprovalRootConfigKeys: ReadonlySet<string> = new Set([
   'workspaceTrust',
   'assistedApprovalInstructions',
 ]);
+
+/** Whether the root key `artifactIntegrations` is on: the one question every reader of it asks. */
+export function artifactIntegrationsOn(rootConfig: { artifactIntegrations?: unknown } | undefined): boolean {
+  return rootConfig?.artifactIntegrations === true;
+}

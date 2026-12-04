@@ -5,6 +5,7 @@ import { pullRequestCheckState } from '../types/github.js';
 import type {
   NewPullRequest, PullRequest, PullRequestCheck, PullRequestChecks, PullRequestCheckSuite, PullRequestComment, PullRequestCore, PullRequestDetail,
   PullRequestFeedbackComment, PullRequestJob, PullRequestJobLog, PullRequestJobStep, PullRequestMergeability, PullRequestMergeMethod,
+  PullRequestMergeQueueRemoval,
   PullRequestMergeResult, PullRequestReview, PullRequestReviewThread, PullRequestThreadReply, PullRequests,
 } from '../types/github.js';
 
@@ -72,22 +73,89 @@ const ssoHeaderOf = (head: string): string | undefined => {
 };
 
 /**
- * The review threads, reviews and conversation comments of one pull request,
- * in one query.
+ * The submitted reviews and the conversation comments of one pull request.
  *
- * GitHub resolves a thread only over GraphQL: the REST comments carry a
- * reply's parent but no resolution, so the watch could not tell a thread that
- * still wants an answer from one that is done.
+ * Each carries its author's role and account id, which is what the feedback
+ * rule reads.
  */
 const FEEDBACK_QUERY = `query($owner: String!, $repo: String!, $number: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
-      reviewThreads(first: 100) { nodes { id isResolved path line comments(first: 50) { nodes { author { login } body createdAt } } } }
-      reviews(first: 100) { nodes { id state body submittedAt author { login } } }
-      comments(first: 100) { nodes { id body createdAt author { login } } }
+      reviews(first: 100) { nodes { id state body submittedAt authorAssociation author { login ... on User { databaseId } ... on Bot { databaseId } } } }
+      comments(first: 100) { nodes { id body url createdAt authorAssociation author { login ... on User { databaseId } ... on Bot { databaseId } } } }
     }
   }
 }`;
+
+/**
+ * The review threads of one pull request, a hundred a page, each with its
+ * first hundred comments. GitHub resolves a thread only over GraphQL.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L58-L87
+ */
+const REVIEW_THREADS_QUERY = `query AgentHostPullRequestReviewThreads($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid
+      reviewThreads(first: 100, after: $after) {
+        nodes {
+          id isResolved isOutdated path diffSide line originalLine
+          comments(first: 100) {
+            nodes { id body url createdAt authorAssociation author { login ... on User { databaseId } ... on Bot { databaseId } } }
+            pageInfo { hasNextPage endCursor }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}`;
+
+/** The rest of one thread's comments. https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L89-L100 */
+const REVIEW_THREAD_COMMENTS_QUERY = `query AgentHostPullRequestReviewThreadComments($threadId: ID!, $after: String) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $after) {
+        nodes { id body url createdAt authorAssociation author { login ... on User { databaseId } ... on Bot { databaseId } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}`;
+
+/**
+ * What GitHub says about merging: the repository's permission and methods,
+ * the review decision, auto-merge, the merge queue and the last removal from it.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L131-L158
+ */
+const mergeabilityQuery = (queue: boolean): string => `query AgentHostPullRequestMergeability($owner: String!, $repo: String!, $number: Int!${queue ? ', $baseBranch: String!' : ''}) {
+  repository(owner: $owner, name: $repo) {
+    mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed viewerPermission
+    ${queue ? 'mergeQueue(branch: $baseBranch) { id }' : ''}
+    pullRequest(number: $number) {
+      headRefOid baseRefOid mergeable mergeStateStatus reviewDecision
+      viewerCanUpdateBranch viewerCanEnableAutoMerge
+      autoMergeRequest { enabledAt }
+      mergeQueueEntry { id${queue ? ' state position estimatedTimeToMerge' : ''} }
+      ${queue ? `timelineItems(last: 1, itemTypes: [ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT, PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes { __typename ... on RemovedFromMergeQueueEvent { id createdAt reason actor { login } beforeCommit { oid } } }
+      }` : ''}
+    }
+  }
+}`;
+
+/** GitHub answered a GraphQL query with errors of its own, as opposed to failing to answer. */
+class GraphQlRefusal extends Error {}
+
+/** `RepositoryPermission` values that may push, and so may merge. */
+// https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L914-L927
+const MERGE_PERMISSIONS = new Set(['ADMIN', 'MAINTAIN', 'WRITE']);
+
+/** How long the failed checks of a finished merge group are kept. */
+// https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L145-L146
+const MERGE_GROUP_FAILURES_LIFETIME = 5 * 60_000;
+
+/** How many merge group commits' failed checks are kept. */
+const MOST_MERGE_GROUPS = 50;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -192,6 +260,8 @@ const capped = (text: string): PullRequestJobLog =>
  */
 export interface GithubPullRequestsOptions {
   parseYaml?: (text: string) => unknown;
+  /** The clock the five-minute reads are kept by; milliseconds. Tests lend one. */
+  now?: () => number;
 }
 
 /**
@@ -212,6 +282,9 @@ export interface GithubPullRequestsOptions {
  */
 export function githubPullRequests(options: GithubPullRequestsOptions = {}): PullRequests {
   const parseYaml = options.parseYaml;
+  const now = options.now ?? Date.now;
+  /** The checks that failed on each merge group commit whose checks all finished, by repository and commit. */
+  const mergeGroupFailureCache = new Map<string, { failed: PullRequestCheck[]; observedAt: number }>();
   /** The required contexts of each base branch read, kept the way VS Code keeps them. */
   const requiredContexts = new Map<string, { contexts: string[]; observedAt: number }>();
   /** The jobs of each workflow run read, by repository, head and run, since a file at a commit cannot change. */
@@ -529,7 +602,11 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
           signal: AbortSignal.timeout(30_000),
         });
         if (answer.status === 404) return undefined;
-        if (!answer.ok) throw new Error(`GitHub answered ${answer.status} for ${path}`);
+        if (!answer.ok) {
+          const sso = ssoPageOf(answer.headers?.get?.('x-github-sso'));
+          if (sso !== undefined) throw new GitHubSsoRefusal(ownerOf(path), sso);
+          throw new Error(`GitHub answered ${answer.status} for ${path}`);
+        }
         const body: unknown = await answer.json();
         if (Array.isArray(body)) found.push(...body);
         else if (isRecord(body)) found.push(...arrayOf(body[items]));
@@ -564,7 +641,7 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
   ): Promise<string[] | undefined> => {
     const key = `${page.owner}/${page.repo}@${baseRef}`;
     const held = requiredContexts.get(key);
-    if (held !== undefined && Date.now() - held.observedAt < REQUIRED_CONTEXTS_LIFETIME) return held.contexts;
+    if (held !== undefined && now() - held.observedAt < REQUIRED_CONTEXTS_LIFETIME) return held.contexts;
     try {
       const contexts = new Set<string>();
       const branch = await read(`repos/${page.owner}/${page.repo}/branches/${encodeURIComponent(baseRef)}`, token, cwd);
@@ -584,7 +661,7 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
         }
       }
       const answer = [...contexts];
-      requiredContexts.set(key, { contexts: answer, observedAt: Date.now() });
+      requiredContexts.set(key, { contexts: answer, observedAt: now() });
       return answer;
     }
     catch (error) {
@@ -659,22 +736,44 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
     return methods;
   };
 
-  /** The classes of failure a review thread can be answered through, as one list. */
+  /** The person behind one comment, review or thread comment, as far as GitHub named them. */
+  const actorOf = (raw: Record<string, unknown>): { author?: string; authorAssociation?: string; authorId?: string } => {
+    const person = isRecord(raw.author) ? raw.author : undefined;
+    const author = person === undefined ? undefined : textOf(person.login);
+    const authorAssociation = textOf(raw.authorAssociation);
+    const id = person === undefined ? undefined : person.databaseId;
+    const authorId = typeof id === 'number' || typeof id === 'string' ? String(id) : undefined;
+    return {
+      ...(author !== undefined ? { author } : {}),
+      ...(authorAssociation !== undefined ? { authorAssociation } : {}),
+      ...(authorId !== undefined ? { authorId } : {}),
+    };
+  };
+
+  /** The comments of one review thread, oldest first. */
   const commentsIn = (raw: unknown): PullRequestFeedbackComment[] => arrayOf(raw).flatMap((one) => {
     if (!isRecord(one)) return [];
     const body = textOf(one.body);
     if (body === undefined) return [];
-    const author = isRecord(one.author) ? textOf(one.author.login) : undefined;
+    const url = textOf(one.url);
     const createdAt = textOf(one.createdAt);
-    return [{ ...(author !== undefined ? { author } : {}), body, ...(createdAt !== undefined ? { createdAt } : {}) }];
+    return [{ ...actorOf(one), body, ...(url !== undefined ? { url } : {}), ...(createdAt !== undefined ? { createdAt } : {}) }];
   });
 
-  /** Review threads, submitted reviews and conversation comments, from the one query. */
-  const feedbackOf = async (
-    page: { owner: string; repo: string; number: string },
+  /**
+   * One GraphQL query, by the token when there is one and by `gh` when there
+   * is not. The data it answered, or nothing where neither can be asked.
+   * GitHub's own errors are a `GraphQlRefusal`; a single sign-on refusal is a
+   * `GitHubSsoRefusal` naming the page.
+   */
+  const graphqlRead = async (
+    query: string,
+    variables: Record<string, string | number>,
+    owner: string,
+    what: string,
     token: string | undefined,
     cwd: string,
-  ): Promise<{ threads: PullRequestReviewThread[]; reviews: PullRequestReview[]; comments: PullRequestComment[] } | undefined> => {
+  ): Promise<Record<string, unknown> | undefined> => {
     let answer: unknown;
     if (token !== undefined) {
       const told = await fetch(`${API}/graphql`, {
@@ -684,17 +783,21 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ query: FEEDBACK_QUERY, variables: { owner: page.owner, repo: page.repo, number: Number(page.number) } }),
+        body: JSON.stringify({ query, variables }),
         signal: AbortSignal.timeout(30_000),
       });
-      if (!told.ok) throw new Error(`GitHub answered ${told.status} for ${page.owner}/${page.repo}#${page.number}'s reviews`);
+      if (!told.ok) {
+        const sso = ssoPageOf(told.headers?.get?.('x-github-sso'));
+        if (sso !== undefined) throw new GitHubSsoRefusal(owner, sso);
+        throw new Error(`GitHub answered ${told.status} for ${what}`);
+      }
       answer = await told.json();
     }
     else {
       try {
         answer = JSON.parse(await ghApi([
-          'api', 'graphql', '-f', `query=${FEEDBACK_QUERY}`,
-          '-F', `owner=${page.owner}`, '-F', `repo=${page.repo}`, '-F', `number=${page.number}`,
+          'api', 'graphql', '-f', `query=${query}`,
+          ...Object.entries(variables).flatMap(([name, value]) => [typeof value === 'number' ? '-F' : '-f', `${name}=${value}`]),
         ], cwd));
       }
       catch (error) {
@@ -704,50 +807,285 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
     }
     if (!isRecord(answer)) return undefined;
     const mistakes = arrayOf(answer.errors).map((one) => isRecord(one) ? textOf(one.message) : undefined).filter((one) => one !== undefined);
-    if (mistakes.length > 0) throw new Error(`GitHub would not read ${page.owner}/${page.repo}#${page.number}'s reviews: ${mistakes.join('; ')}`);
-    const repository = isRecord(answer.data) ? answer.data.repository : undefined;
+    if (mistakes.length > 0) throw new GraphQlRefusal(`GitHub would not read ${what}: ${mistakes.join('; ')}`);
+    return isRecord(answer.data) ? answer.data : undefined;
+  };
+
+  const nodesOf = (raw: unknown): unknown[] => isRecord(raw) ? arrayOf(raw.nodes) : [];
+  const moreAfter = (raw: unknown): string | undefined => {
+    const info = isRecord(raw) && isRecord(raw.pageInfo) ? raw.pageInfo : undefined;
+    return info !== undefined && info.hasNextPage === true ? textOf(info.endCursor) ?? '' : undefined;
+  };
+
+  /** The submitted reviews and the conversation comments. */
+  const feedbackOf = async (
+    page: { owner: string; repo: string; number: string },
+    token: string | undefined,
+    cwd: string,
+  ): Promise<{ reviews: PullRequestReview[]; comments: PullRequestComment[] } | undefined> => {
+    const data = await graphqlRead(FEEDBACK_QUERY, { owner: page.owner, repo: page.repo, number: Number(page.number) }, page.owner, `${page.owner}/${page.repo}#${page.number}'s reviews`, token, cwd);
+    const repository = data?.repository;
     const pull = isRecord(repository) ? repository.pullRequest : undefined;
     if (!isRecord(pull)) return undefined;
-    const nodes = (raw: unknown): unknown[] => isRecord(raw) ? arrayOf(raw.nodes) : [];
-    const threads = nodes(pull.reviewThreads).flatMap((one): PullRequestReviewThread[] => {
-      if (!isRecord(one)) return [];
-      const id = textOf(one.id);
-      if (id === undefined) return [];
-      const path = textOf(one.path);
-      const line = typeof one.line === 'number' ? one.line : undefined;
-      return [{
-        id,
-        ...(path !== undefined ? { path } : {}),
-        ...(line !== undefined ? { line } : {}),
-        isResolved: one.isResolved === true,
-        comments: commentsIn(isRecord(one.comments) ? one.comments.nodes : undefined),
-      }];
-    });
-    const reviews = nodes(pull.reviews).flatMap((one): PullRequestReview[] => {
+    const reviews = nodesOf(pull.reviews).flatMap((one): PullRequestReview[] => {
       if (!isRecord(one)) return [];
       const id = textOf(one.id);
       const state = textOf(one.state);
       if (id === undefined || state === undefined) return [];
-      const author = isRecord(one.author) ? textOf(one.author.login) : undefined;
       const submittedAt = textOf(one.submittedAt);
-      return [{
-        id,
-        state,
-        body: textOf(one.body) ?? '',
-        ...(author !== undefined ? { author } : {}),
-        ...(submittedAt !== undefined ? { submittedAt } : {}),
-      }];
+      return [{ id, state, body: textOf(one.body) ?? '', ...actorOf(one), ...(submittedAt !== undefined ? { submittedAt } : {}) }];
     });
-    const comments = nodes(pull.comments).flatMap((one): PullRequestComment[] => {
+    const comments = nodesOf(pull.comments).flatMap((one): PullRequestComment[] => {
       if (!isRecord(one)) return [];
       const id = textOf(one.id);
       const body = textOf(one.body);
       if (id === undefined || body === undefined) return [];
-      const author = isRecord(one.author) ? textOf(one.author.login) : undefined;
+      const url = textOf(one.url);
       const createdAt = textOf(one.createdAt);
-      return [{ id, body, ...(author !== undefined ? { author } : {}), ...(createdAt !== undefined ? { createdAt } : {}) }];
+      return [{ id, body, ...actorOf(one), ...(url !== undefined ? { url } : {}), ...(createdAt !== undefined ? { createdAt } : {}) }];
     });
-    return { threads, reviews, comments };
+    return { reviews, comments };
+  };
+
+  /**
+   * Every review thread, paged to the end, with every comment of each.
+   *
+   * Refused when the head moves between pages or differs from the core the
+   * read is for, since threads read across two heads belong to neither.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L235-L278
+   */
+  const reviewThreadsOf = async (
+    page: { owner: string; repo: string; number: string },
+    core: PullRequestCore,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<PullRequestReviewThread[] | undefined> => {
+    const what = `${page.owner}/${page.repo}#${page.number}'s review threads`;
+    const threads: PullRequestReviewThread[] = [];
+    let after: string | undefined;
+    for (let pages = 0; ; pages++) {
+      if (pages >= MAXIMUM_PAGES) throw new Error(`GitHub would not stop paging ${what}`);
+      const data = await graphqlRead(
+        REVIEW_THREADS_QUERY,
+        { owner: page.owner, repo: page.repo, number: Number(page.number), ...(after !== undefined ? { after } : {}) },
+        page.owner, what, token, cwd,
+      );
+      const repository = data?.repository;
+      const pull = isRecord(repository) ? repository.pullRequest : undefined;
+      if (!isRecord(pull)) return undefined;
+      const head = textOf(pull.headRefOid);
+      if (head !== undefined && head !== core.headSha) throw new Error(`The head of ${page.owner}/${page.repo}#${page.number} moved while its review threads were read`);
+      const raw = isRecord(pull.reviewThreads) ? pull.reviewThreads : undefined;
+      for (const one of nodesOf(raw)) {
+        if (!isRecord(one)) continue;
+        const id = textOf(one.id);
+        if (id === undefined) continue;
+        const path = textOf(one.path);
+        const diffSide = textOf(one.diffSide);
+        const line = typeof one.line === 'number' ? one.line : undefined;
+        const originalLine = typeof one.originalLine === 'number' ? one.originalLine : undefined;
+        const comments = isRecord(one.comments) ? one.comments : undefined;
+        const found = commentsIn(comments?.nodes);
+        let more = moreAfter(comments);
+        for (let rest = 0; more !== undefined; rest++) {
+          if (rest >= MAXIMUM_PAGES) throw new Error(`GitHub would not stop paging a comment thread of ${what}`);
+          const next = await graphqlRead(REVIEW_THREAD_COMMENTS_QUERY, { threadId: id, ...(more !== '' ? { after: more } : {}) }, page.owner, what, token, cwd);
+          const node = next?.node;
+          const list = isRecord(node) && isRecord(node.comments) ? node.comments : undefined;
+          found.push(...commentsIn(list?.nodes));
+          more = moreAfter(list);
+        }
+        threads.push({
+          id,
+          ...(path !== undefined ? { path } : {}),
+          ...(line !== undefined ? { line } : {}),
+          isResolved: one.isResolved === true,
+          ...(typeof one.isOutdated === 'boolean' ? { isOutdated: one.isOutdated } : {}),
+          ...(diffSide !== undefined ? { diffSide } : {}),
+          ...(originalLine !== undefined ? { originalLine } : {}),
+          comments: found,
+        });
+      }
+      const next = moreAfter(raw);
+      if (next === undefined) return threads;
+      after = next;
+    }
+  };
+
+  /** One check run, as REST spells it. */
+  const checkRunOf = (one: unknown, required?: boolean): PullRequestCheck | undefined => {
+    if (!isRecord(one)) return undefined;
+    const id = one.id === undefined ? undefined : String(one.id);
+    const name = textOf(one.name);
+    if (id === undefined || name === undefined) return undefined;
+    const status = textOf(one.status);
+    const conclusion = textOf(one.conclusion);
+    const detailsUrl = textOf(one.details_url);
+    return {
+      id, name, type: 'checkRun',
+      ...(status !== undefined ? { status } : {}),
+      ...(conclusion !== undefined ? { conclusion } : {}),
+      ...(required !== undefined ? { required } : {}),
+      ...(detailsUrl !== undefined ? { detailsUrl } : {}),
+    };
+  };
+
+  /** One commit status context, as REST spells it. */
+  const statusOf = (one: unknown, required?: boolean): PullRequestCheck | undefined => {
+    if (!isRecord(one)) return undefined;
+    const name = textOf(one.context);
+    if (name === undefined) return undefined;
+    const status = textOf(one.state);
+    const target = textOf(one.target_url);
+    return {
+      id: `${name}/${status ?? ''}`, name, type: 'statusContext',
+      ...(status !== undefined ? { status: status.toUpperCase() } : {}),
+      ...(required !== undefined ? { required } : {}),
+      ...(target !== undefined ? { detailsUrl: target } : {}),
+    };
+  };
+
+  /**
+   * The checks that failed on a merge group commit, which include checks that
+   * run only in the merge queue.
+   *
+   * Kept five minutes once every check there has finished; read again while
+   * one still runs, since a failure may yet come. A read that fails leaves
+   * them unknown rather than failing the pull request.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L832-L866
+   */
+  const mergeGroupFailuresOf = async (
+    page: { owner: string; repo: string },
+    sha: string,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<PullRequestCheck[] | undefined> => {
+    const key = `${page.owner}/${page.repo}@${sha}`.toLowerCase();
+    const held = mergeGroupFailureCache.get(key);
+    if (held !== undefined && now() - held.observedAt < MERGE_GROUP_FAILURES_LIFETIME) return held.failed;
+    mergeGroupFailureCache.delete(key);
+    try {
+      const head = `repos/${page.owner}/${page.repo}/commits/${encodeURIComponent(sha)}`;
+      const [runs, statuses] = await Promise.all([
+        readAllPages(`${head}/check-runs?filter=latest&per_page=100`, 'check_runs', token, cwd),
+        read(`${head}/status?per_page=100`, token, cwd),
+      ]);
+      if (runs === undefined) return undefined;
+      const checks = [
+        ...runs.map((one) => checkRunOf(one)),
+        ...arrayOf(isRecord(statuses) ? statuses.statuses : undefined).map((one) => statusOf(one)),
+      ].filter((one) => one !== undefined);
+      const failed = checks.filter((check) => pullRequestCheckState(check) === 'failed');
+      if (!checks.some((check) => pullRequestCheckState(check) === 'pending')) {
+        mergeGroupFailureCache.set(key, { failed, observedAt: now() });
+        if (mergeGroupFailureCache.size > MOST_MERGE_GROUPS) {
+          const oldest = mergeGroupFailureCache.keys().next().value;
+          if (oldest !== undefined) mergeGroupFailureCache.delete(oldest);
+        }
+      }
+      return failed;
+    }
+    catch (error) {
+      if (error instanceof GitHubSsoRefusal) throw error;
+      return undefined;
+    }
+  };
+
+  /** The last removal from the merge queue, when the timeline shows nothing after it. */
+  const removalOf = (pull: Record<string, unknown>): PullRequestMergeQueueRemoval | undefined => {
+    const last = nodesOf(pull.timelineItems).at(-1);
+    if (!isRecord(last) || last.__typename !== 'RemovedFromMergeQueueEvent') return undefined;
+    const id = textOf(last.id);
+    const removedAt = textOf(last.createdAt);
+    const reason = textOf(last.reason)?.toLowerCase();
+    // A merge also leaves the queue, with the reason `merged`.
+    if (id === undefined || removedAt === undefined || reason === undefined || reason === 'merged') return undefined;
+    const removedBy = reason === 'manual' && isRecord(last.actor) ? textOf(last.actor.login) : undefined;
+    const mergeGroupSha = isRecord(last.beforeCommit) ? textOf(last.beforeCommit.oid) : undefined;
+    return { id, reason, removedAt, ...(removedBy !== undefined ? { removedBy } : {}), ...(mergeGroupSha !== undefined ? { mergeGroupSha } : {}) };
+  };
+
+  /**
+   * What GitHub says about merging, from the GraphQL query.
+   *
+   * Merge permission is the viewer's permission on the base repository, since
+   * GraphQL has no `viewerCanMerge`. A host that refuses the merge queue
+   * fields is asked again without them, and one that refuses GraphQL is asked
+   * over REST, which marks the answer incomplete and grants no merge.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/github/common/pullRequestQueryService.ts#L762-L850
+   */
+  const mergeabilityOf = async (
+    page: { owner: string; repo: string; number: string },
+    core: PullRequestCore,
+    token: string | undefined,
+    cwd: string,
+  ): Promise<PullRequestMergeability | undefined> => {
+    const what = `${page.owner}/${page.repo}#${page.number}'s mergeability`;
+    const base = { owner: page.owner, repo: page.repo, number: Number(page.number) };
+    let data: Record<string, unknown> | undefined;
+    let queue = true;
+    try {
+      try {
+        data = await graphqlRead(mergeabilityQuery(true), { ...base, baseBranch: core.baseRef }, page.owner, what, token, cwd);
+      }
+      catch (error) {
+        if (!(error instanceof GraphQlRefusal)) throw error;
+        queue = false;
+        data = await graphqlRead(mergeabilityQuery(false), base, page.owner, what, token, cwd);
+      }
+    }
+    catch (error) {
+      if (!(error instanceof GraphQlRefusal)) throw error;
+      data = undefined;
+    }
+    const repository = data?.repository;
+    const pull = isRecord(repository) ? repository.pullRequest : undefined;
+    if (!isRecord(repository) || !isRecord(pull)) {
+      const raw = await read(`repos/${page.owner}/${page.repo}/pulls/${page.number}`, token, cwd);
+      if (!isRecord(raw)) return undefined;
+      const state = textOf(raw.mergeable_state);
+      return {
+        mergeable: raw.mergeable === true ? 'MERGEABLE' : raw.mergeable === false ? 'CONFLICTING' : 'UNKNOWN',
+        ...(state !== undefined ? { mergeStateStatus: state.toUpperCase() } : {}),
+        viewerCanMerge: false,
+        allowedMergeMethods: [],
+        autoMerge: isRecord(raw.auto_merge),
+        mergeQueueRequired: false,
+        complete: false,
+      };
+    }
+    const methods: PullRequestMergeMethod[] = [];
+    if (repository.mergeCommitAllowed === true) methods.push('MERGE');
+    if (repository.squashMergeAllowed === true) methods.push('SQUASH');
+    if (repository.rebaseMergeAllowed === true) methods.push('REBASE');
+    const permission = textOf(repository.viewerPermission)?.toUpperCase();
+    const mergeable = textOf(pull.mergeable);
+    const status = textOf(pull.mergeStateStatus);
+    const decision = textOf(pull.reviewDecision);
+    const entry = isRecord(pull.mergeQueueEntry) ? pull.mergeQueueEntry : undefined;
+    const entryState = entry === undefined ? undefined : textOf(entry.state);
+    const position = entry !== undefined && typeof entry.position === 'number' && Number.isSafeInteger(entry.position) && entry.position > 0 ? entry.position : undefined;
+    const estimate = entry !== undefined && typeof entry.estimatedTimeToMerge === 'number' && entry.estimatedTimeToMerge >= 0 ? entry.estimatedTimeToMerge : undefined;
+    const removal = entry === undefined && queue ? removalOf(pull) : undefined;
+    const failedChecks = removal?.reason === 'failed_checks' && removal.mergeGroupSha !== undefined
+      ? await mergeGroupFailuresOf(page, removal.mergeGroupSha, token, cwd)
+      : undefined;
+    return {
+      mergeable: mergeable === 'MERGEABLE' || mergeable === 'CONFLICTING' ? mergeable : 'UNKNOWN',
+      ...(status !== undefined ? { mergeStateStatus: status } : {}),
+      ...(decision !== undefined ? { reviewDecision: decision } : {}),
+      viewerCanMerge: permission !== undefined && MERGE_PERMISSIONS.has(permission),
+      allowedMergeMethods: methods,
+      autoMerge: isRecord(pull.autoMergeRequest),
+      ...(queue ? { mergeQueueRequired: isRecord(repository.mergeQueue) } : {}),
+      ...(entry !== undefined ? { mergeQueueEntry: {
+        ...(entryState !== undefined ? { state: entryState } : {}),
+        ...(position !== undefined ? { position } : {}),
+        ...(estimate !== undefined ? { estimatedTimeToMerge: estimate } : {}),
+      } } : {}),
+      ...(removal !== undefined ? { mergeQueueRemoval: { ...removal, ...(failedChecks !== undefined ? { failedChecks } : {}) } } : {}),
+      complete: mergeable !== 'UNKNOWN' && queue,
+    };
   };
 
   /** Every check on one head, the contexts the base requires, and what they wait for. */
@@ -958,21 +1296,42 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
     }];
   });
 
-  const detailOf = async (url: string, token: string | undefined, cwd: string): Promise<PullRequestDetail | undefined> => {
+  /** The pull request's page, the core read there, or nothing where GitHub has none. */
+  const coreOf = async (url: string, token: string | undefined, cwd: string): Promise<{ page: { owner: string; repo: string; number: string }; raw: Record<string, unknown>; core: PullRequestCore } | undefined> => {
     const page = pageOf(url);
     if (page === undefined) return undefined;
     const raw = await read(`repos/${page.owner}/${page.repo}/pulls/${page.number}`, token, cwd);
     if (!isRecord(raw)) return undefined;
     const core = coreIn(raw, page);
-    if (core === undefined) return undefined;
-    const [checks, feedback, settings] = await Promise.all([
+    return core === undefined ? undefined : { page, raw, core };
+  };
+
+  /** Each fragment on its own: the page of the url, and the read. */
+  const fragment = async <T>(url: string, read: (page: { owner: string; repo: string; number: string }) => Promise<T | undefined>): Promise<T | undefined> => {
+    const page = pageOf(url);
+    return page === undefined ? undefined : read(page);
+  };
+
+  /**
+   * Everything a repair turn reads, the fragments composed.
+   *
+   * Mergeability here stays the REST read it was: Agent Merge reads the same
+   * answer as before, and the GraphQL fragment is for the surfaces that show
+   * the review decision and the merge queue.
+   */
+  const detailOf = async (url: string, token: string | undefined, cwd: string): Promise<PullRequestDetail | undefined> => {
+    const found = await coreOf(url, token, cwd);
+    if (found === undefined) return undefined;
+    const { page, raw, core } = found;
+    const [checks, threads, feedback, settings] = await Promise.all([
       checksIn(page, core, token, cwd),
+      reviewThreadsOf(page, core, token, cwd),
       feedbackOf(page, token, cwd),
       // The repository's settings say which merge methods it permits. A read
       // that fails says nothing, which is not "none are permitted".
       read(`repos/${page.owner}/${page.repo}`, token, cwd).catch(() => undefined),
     ]);
-    if (feedback === undefined) return undefined;
+    if (feedback === undefined || threads === undefined) return undefined;
     const mergeStateStatus = textOf(raw.mergeable_state);
     const allowedMergeMethods = mergeMethodsIn(settings);
     const mergeability: PullRequestMergeability = {
@@ -985,7 +1344,7 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
       core,
       checks,
       mergeability,
-      reviewThreads: feedback.threads,
+      reviewThreads: threads,
       submittedReviews: feedback.reviews,
       topLevelComments: feedback.comments,
     };
@@ -1229,6 +1588,11 @@ export function githubPullRequests(options: GithubPullRequestsOptions = {}): Pul
       return createByGh(owner, repo, wanted, cwd);
     },
     detail: (url, token, cwd) => detailOf(url, token, cwd),
+    core: async (url, token, cwd) => (await coreOf(url, token, cwd))?.core,
+    reviewThreads: (url, core, token, cwd) => fragment(url, (page) => reviewThreadsOf(page, core, token, cwd)),
+    checks: (url, core, token, cwd) => fragment(url, (page) => checksIn(page, core, token, cwd)),
+    mergeability: (url, core, token, cwd) => fragment(url, (page) => mergeabilityOf(page, core, token, cwd)),
+    mergeGroupFailures: (url, sha, token, cwd) => fragment(url, (page) => mergeGroupFailuresOf(page, sha, token, cwd)),
     jobs: (url, runId, token, cwd) => jobsOf(url, runId, token, cwd),
     jobLog: (url, jobId, token, cwd) => logOf(url, jobId, token, cwd),
     pendingReview: (url, token, cwd) => pendingReviewOf(url, token, cwd),

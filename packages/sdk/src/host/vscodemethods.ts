@@ -20,6 +20,8 @@ import {
 } from './chatworkspace.js';
 import { createSessionMover } from './sessionmethods.js';
 import { mustReach } from './reach.js';
+import { clientArtifactParams, createClientArtifactEndpoint, type ClientArtifactEndpoint } from './clientartifactintegrations.js';
+import { createArtifactServer, isArtifactIntegrationRequest } from './artifactintegrations.js';
 import { stageImportChunk } from './sessionimport.js';
 import { requireTrust } from './trust.js';
 import {
@@ -173,6 +175,9 @@ export interface VscodeMethods {
   'vscode/deleteAgentHostDetachedWorktree': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/reconcileAgentHostDetachedWorktrees': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/removeSessionArtifact': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/artifactIntegrations': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/clientArtifactIntegrations/register': (params: Record<string, unknown>) => Promise<unknown>;
+  'vscode/clientArtifactIntegrations/update': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/stopBackgroundWork': (params: Record<string, unknown>) => Promise<unknown>;
   'vscode/answerShellAuthentication': (params: Record<string, unknown>) => Promise<unknown>;
   'x-ahpd/backgroundToolCall': (params: Record<string, unknown>) => Promise<unknown>;
@@ -205,6 +210,19 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
     agents, byChat, detached, dirOf, kept, leadOf, log, logs, options, ownerFor, owners, principals,
     sessionFor, sessions, setArtifacts,
   } = ctx;
+
+  /** This connection's endpoint for the integrations its window offers, made when the window first speaks of them. */
+  const clientArtifactsOf = (): ClientArtifactEndpoint => (conn.clientArtifacts ??= createClientArtifactEndpoint({
+    clientId: connection.clientId,
+    registry: ctx.clientArtifacts,
+    send: (request, timeoutMs) => connection.peer.request('vscode/clientArtifactIntegrations', clientArtifactParams(request), timeoutMs),
+    arm: options.timer ?? ((fire, ms) => {
+      const handle = setTimeout(fire, ms);
+      handle.unref?.();
+      return { cancel: () => { clearTimeout(handle); } };
+    }),
+    warn: (message) => { log.warn(message); },
+  }));
 
   /** The folders linked into a session's tree, whose links are not work in it. */
   const linkedOf = (session: string): string[] => symlinkFolders(kept.config(idOf(session)) ?? ctx.decided.get(session) ?? {});
@@ -1250,6 +1268,35 @@ export function createVscodeMethods(ctx: HostContext, conn: ConnectionContext): 
       const held = kept.artifacts(idOf(session)) ?? [];
       const left = held.filter((one) => one.id !== artifactId);
       if (left.length !== held.length) setArtifacts(session, left);
+      return {};
+    },
+    /*
+     * What a window asks of an artifact: a subscription to one recorded entry,
+     * or to one of its lists, answered whole and then updated as
+     * `vscode/artifactIntegrations/update` on this connection.
+     * An acquire is held to what reading the session is held to, as
+     * subscribing to its channel is, before the server looks at the entry.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/protocolServerHandler.ts#L3095-L3097
+     */
+    'vscode/artifactIntegrations': async (params) => {
+      if (isArtifactIntegrationRequest(params) && params.kind === 'acquire') await conn.admit('subscribe', { channel: params.session });
+      conn.artifactServer ??= createArtifactServer(ctx.artifactIntegrations.access, (update) => {
+        connection.peer.notify('vscode/artifactIntegrations/update', update);
+      });
+      return await conn.artifactServer.request(params);
+    },
+    /*
+     * A window offers the integrations it coordinates, and feeds their updates.
+     * The offer is the window's, kept under its client ID; a request that fails
+     * validation is refused in VS Code's words.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/artifactIntegrations/clientArtifactIntegrationEndpoint.ts#L43-L56
+     */
+    'vscode/clientArtifactIntegrations/register': async (params) => {
+      clientArtifactsOf().register(params);
+      return {};
+    },
+    'vscode/clientArtifactIntegrations/update': async (params) => {
+      clientArtifactsOf().update(params);
       return {};
     },
     /**

@@ -1,7 +1,7 @@
 ---
 title: A native app hears through its relay
 domain: plugin
-status: active
+status: built
 priority: medium
 created: 2026-11-28
 revalidated: 2026-11-28

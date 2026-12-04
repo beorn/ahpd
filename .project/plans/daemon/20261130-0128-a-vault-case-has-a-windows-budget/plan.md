@@ -1,7 +1,7 @@
 ---
 title: A vault case has a Windows budget
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-11-30
 revalidated: 2026-11-30

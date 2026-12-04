@@ -140,3 +140,17 @@ it('answers nothing for a session with no row at all', async () => {
   // No store row and nothing on disk: nobody owns a session this host has not.
   expect(await plugin.sessionOwner('claude:/nobody')).toBeUndefined();
 });
+
+it('answers the owner of a reserved start at its own URI, without a restore', async () => {
+  const { plugin, sessions } = owned();
+  // What a start writes before it calls `named`: a row no backend knows yet.
+  sessions.setOwner('held', 'user:soft');
+  sessions.setUri?.('held', 'ahp-session:/held');
+  sessions.setCreation('held', { phase: 'reserved', initialPrompt: 'none' });
+
+  expect(await plugin.sessionOwner('ahp-session:/held')).toBe('user:soft');
+  // Not under another name, and not once the creation is complete and nothing opens it.
+  expect(await plugin.sessionOwner('ahp-session:/other')).toBeUndefined();
+  sessions.setCreation('held', { phase: 'complete', initialPrompt: 'none' });
+  expect(await plugin.sessionOwner('ahp-session:/held')).toBeUndefined();
+});

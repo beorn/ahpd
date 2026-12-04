@@ -1,7 +1,7 @@
 ---
 title: A remote base is fetched before the cut
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-11-29
 revalidated: 2026-11-29

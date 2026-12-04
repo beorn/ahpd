@@ -359,7 +359,7 @@ export function createHistory(ctx: HostContext): History {
      * every backend - seconds on a host with a large codex catalogue, for a
      * question the store already answers (#39031).
      */
-    if (ctx.kept.unlisted?.(id) === true) return undefined;
+    if (ctx.kept.marked?.(id) === true) return undefined;
     const record = ctx.kept.nested?.(id);
     const runs = record === undefined ? undefined : ctx.agents.get(record.provider);
     if (record !== undefined && runs !== undefined) {
@@ -441,7 +441,7 @@ export function createHistory(ctx: HostContext): History {
       // The gate a durable unlist extends, before any load: an id somebody
       // unlisted is not one a client reaches by naming it, because the backend
       // can still answer for it. It comes back only by being made again.
-      if (ctx.kept.unlisted?.(id) === true) return undefined;
+      if (ctx.kept.marked?.(id) === true) return undefined;
       if (!ctx.kept.sessions().includes(id)) return undefined;
       const provider = ctx.kept.provider(id);
       if (provider === undefined) return undefined;

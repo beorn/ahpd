@@ -43,7 +43,8 @@ describe('what the harness offers', () => {
       { name: 'broken', status: 'failed', error: 'spawn ENOENT' },
     );
 
-    const { client, uri } = await running(startedBySend());
+    // GitHub's MCP server off, so the servers drawn are the CLI's own.
+    const { client, uri } = await running({ ...startedBySend(), rootConfigStore: { read: () => ({ githubMcpServerEnabled: false }), write: () => {} } });
     expect(sdk.said).toEqual([]);
     const listed = async () => (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
       snapshot: { state: { customizations: Record<string, unknown>[] } };

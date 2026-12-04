@@ -1,7 +1,7 @@
 ---
 title: One CLI runs a conversation
 domain: claude
-status: active
+status: built
 priority: high
 created: 2026-11-28
 revalidated: 2026-11-28

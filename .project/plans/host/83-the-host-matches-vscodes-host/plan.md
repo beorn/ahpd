@@ -1,7 +1,7 @@
 ---
 title: The host offers what VS Code's own host offers
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-10-11
 revalidated: 2026-10-11
@@ -81,7 +81,7 @@ VS Code window -> initialize and root state _meta -> it offers stop, delegation,
 ## Resume state
 
 - **Done so far:** p1 to p4 are built on 2026-10-11, and each waits on its check by hand. p5 is built and checked 2026-10-13.
-- **Next action:** the checks by hand of p1 to p4.
+- **Next action:** none. The plan is `built` on Softov's word of 2026-12-04, and [implemented.md](implemented.md) links the five child plans.
 - **Open questions:** none.
 - **Watch out for:** p2 changes the automation store that host 80 moves to `packages/server`; start p2 from main after host 80 merges.
 

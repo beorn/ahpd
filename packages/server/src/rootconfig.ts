@@ -43,7 +43,7 @@ const DAEMON_KEYS = ['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', '
  * Every other key is written to the file and answered `restartNeeded`, which is
  * the notice in root state that a setting is not in force yet.
  */
-const LIVE = new Set<string>(['advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'turnWrites', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
+const LIVE = new Set<string>(['sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'turnWrites', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
 
 /** The keys that are `true`, `false` or a listener's `{ port, host }`. */
 const LISTENERS = new Set<string>(['httpApi', 'modelApi']);

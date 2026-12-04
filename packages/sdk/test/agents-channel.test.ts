@@ -1,4 +1,4 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -22,6 +22,13 @@ import type { Vault } from '../src/types/vault.js';
 import type { Icon } from '@microsoft/agent-host-protocol';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
+import { fileURLToPath } from 'node:url';
+import { apply as accounts } from '../../accounts/src/index.js';
+import { acpAgent, apply as acpPlugin } from '../../agent-acp/src/index.js';
+import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
+import { loggerOf } from '../src/log.js';
+import { uriOf } from '../src/resources/fileuri.js';
+import type { Contribution } from '../src/types/plugin.js';
 
 /*
  * The agents channel over a store in memory and a vault that is a map.
@@ -261,6 +268,7 @@ async function served(options: {
   agentOffSessions?: HostOptions['agentOffSessions'];
   /** Tell the host which records are off and paused, as the daemon does. */
   modes?: boolean;
+  plugins?: Contribution[];
 } = {}) {
   const register = options.register ?? true;
   const collection: RecordCollection = await memoryRecords().collection('agents', { format: 'json' });
@@ -297,7 +305,7 @@ async function served(options: {
   let host: Host | undefined;
   let wire: ReturnType<typeof servedRecords>;
   /** The options the host is built over, with the records' agents beside the base. */
-  const hostOptions = (agents: Agent[]): HostOptions => ({
+  const hostOptions = (agents: Agent[]): HostOptions => foldHostOptions({
     path: home,
     agents: [baseAgent, ...agents],
     resources,
@@ -309,7 +317,7 @@ async function served(options: {
     agentOwners: () => lists.owners(),
     ...(options.agentOffSessions === undefined ? {} : { agentOffSessions: options.agentOffSessions }),
     ...(options.modes === true ? { disabledAgents: () => lists.disabled(), pausedAgents: () => lists.paused() } : {}),
-  });
+  }, options.plugins ?? []).options;
   const lists = agentsChannel({
     collection,
     engines: () => engines,
@@ -347,6 +355,7 @@ async function served(options: {
     }),
   });
   host = createHost(hostOptions([]));
+  for (const plugin of options.plugins ?? []) plugin.connects.host = host;
   await lists.openAll();
   return { host, users, collection, lists, engines, opened, ended, stopped, closes, problems, handles, vault, close: async () => { await host?.close(); } };
 }
@@ -357,18 +366,22 @@ async function served(options: {
  */
 type Answer = { result?: Bag; code?: number; message?: string; data?: Bag };
 
-/** A client signed in as `id`, whose channel actions are kept. */
-const as = async (host: Host, users: Users, id: string, locale?: string) => {
-  const token = await users.mint(id);
+/** A signed-in person or a plugin's own principal, with its channel actions kept. */
+const as = async (host: Host, users: Users, identity: string | Principal, locale?: string) => {
+  const principal = typeof identity === 'string' ? undefined : identity;
+  const id = typeof identity === 'string' ? identity : identity.id;
   const seen: { method: string; params: Bag }[] = [];
   const client = host.accept({
     send: () => {}, request: async () => ({}), answered: () => {}, close: () => {},
     notify: (method, params) => { seen.push({ method, params: params as Bag }); },
-  });
+  }, principal);
   const ready = await client.handle({
     method: 'initialize', params: { clientId: id, protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT], ...(locale === undefined ? {} : { locale }) },
   }) as Bag;
-  await client.handle({ method: 'authenticate', params: { channel: ROOT, resource: users.resource.resource, token } });
+  if (principal === undefined) {
+    const token = await users.mint(id);
+    await client.handle({ method: 'authenticate', params: { channel: ROOT, resource: users.resource.resource, token } });
+  }
   const call = async (method: string, params: Bag): Promise<Answer> => client.handle({ method, params }).then(
     (result) => ({ result: result as Bag }),
     (error: { code: number; message: string; data?: Bag }): Answer => ({
@@ -398,10 +411,10 @@ const as = async (host: Host, users: Users, id: string, locale?: string) => {
 };
 
 /** Wait until `check` holds, or give up: an action may land after the answer. */
-const until = async (check: () => boolean, ms = WAIT_MS): Promise<void> => {
+const until = async (check: () => boolean | Promise<boolean>, ms = WAIT_MS): Promise<void> => {
   const end = Date.now() + ms;
   while (Date.now() < end) {
-    if (check()) return;
+    if (await check()) return;
     await new Promise((done) => { setTimeout(done, 5); });
   }
   throw new Error(`still waiting after ${ms} ms`);
@@ -1044,10 +1057,10 @@ it('turns an agent off: the row is disabled and the fold no longer gets it', asy
  * read and written through the host's own root connection, which its work is
  * charged to, with one turn running in its chat.
  */
-const running = async (host: Host, cy: Awaited<ReturnType<typeof as>>) => {
-  await cy.call('x-ahpd/agents/put', {
-    id: 'mine', engine: 'slow', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
-  });
+const running = async (host: Host, owner: Awaited<ReturnType<typeof as>>, record: Bag = {
+  engine: 'slow', owner: 'user:cy', name: 'Mine', config: { target: 'a' },
+}) => {
+  expect(await owner.call('x-ahpd/agents/put', { ...record, id: 'mine' })).toMatchObject({ result: { id: 'mine' } });
   const uri = 'ahp-session:/on-mine';
   const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
   await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
@@ -1243,6 +1256,182 @@ it('runs a message queued while its agent is paused once the agent is resumed', 
   ]);
   expect(back['queuedMessages'] ?? []).toEqual([]);
   await close();
+});
+
+it.each(['exit', 'resume'])('lets an authorized plugin retain the paused queue and native session when profile handoff fails at %s and is retried', async (stage) => {
+  const { host, users, collection, engines, close } = await served({ modes: true });
+  const owner = await as(host, users, 'fa');
+  const caller = await as(host, users, pluginOf('accounts', ['agent:list', 'agent:put', 'agent:host']));
+  const withoutHost = await as(host, users, pluginOf('accounts-without-host', ['agent:list', 'agent:put']));
+  const backend = echo({ path: home, pace: 30 });
+  const attempts: string[] = [];
+  let native: string | undefined;
+  let refuseHandoff = true;
+  engines['acp'] = {
+    ...engines['slow']!,
+    name: 'ACP',
+    open: (record) => ({
+      ...backend,
+      provider: record.id,
+      create: async (start) => {
+        const profile = (record.config['env'] as { CODEX_HOME: string }).CODEX_HOME;
+        if (start.resume !== undefined) {
+          attempts.push(`resume ${profile} ${start.resume}`);
+          if (refuseHandoff && stage === 'resume') throw new Error('The replacement refused the native session');
+        }
+        const session = await backend.create(start);
+        if (start.resume === undefined) native = session.agentId();
+        return {
+          ...session,
+          close: async (reason) => {
+            if (refuseHandoff && stage === 'exit') {
+              attempts.push(`refused close ${profile}`);
+              throw new Error('The predecessor is still running');
+            }
+            attempts.push(`close ${profile}`);
+            await session.close(reason);
+          },
+        };
+      },
+    }),
+  };
+  const record = { engine: 'acp', owner: 'host', name: 'Mine' };
+  try {
+    const { reads, queue } = await running(host, owner, {
+      ...record, config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } },
+    });
+    // A plugin reads host-owned records through agent:list. Writing them also
+    // needs agent:host; using a user or root caller would miss this boundary.
+    expect((await caller.rows())['mine']).toMatchObject({ owner: 'host' });
+    const before = await collection.get('mine');
+    expect(await withoutHost.call('x-ahpd/agents/pause', { id: 'mine' })).toMatchObject({ code: -32009 });
+    expect(await collection.get('mine')).toEqual(before);
+    const paused = await caller.call('x-ahpd/agents/pause', { id: 'mine' });
+    expect(paused).toMatchObject({ result: { mode: 'paused', revision: expect.any(Number) } });
+    await queue('q1', 'first queued message');
+    await queue('q2', 'second queued message');
+    await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
+    expect(native).toEqual(expect.any(String));
+
+    const changed = await caller.call('x-ahpd/agents/put', {
+      ...record, id: 'mine', ifRevision: paused.result?.['revision'],
+      config: { target: 'a', env: { CODEX_HOME: '/profiles/second' } },
+    });
+    expect(changed).toMatchObject({ result: { revision: expect.any(Number) } });
+
+    expect(await caller.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({
+      data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage, profile: 'CODEX_HOME "second"' },
+    });
+    expect(await collection.get('mine')).toMatchObject({ mode: 'paused', revision: changed.result?.['revision'] });
+    const held = await reads(() => true);
+    expect((held['queuedMessages'] as Bag[]).map((one) => one['id'])).toEqual(['q1', 'q2']);
+    expect(held['turns']).toHaveLength(1);
+    const resumed = `resume /profiles/second ${native}`;
+    const failed = stage === 'exit' ? ['refused close /profiles/first'] : ['close /profiles/first', resumed];
+    expect(attempts).toEqual(failed);
+
+    refuseHandoff = false;
+    expect(await caller.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
+    const completed = await reads((state) => (state['turns'] as Bag[]).length === 3 && state['activeTurn'] == null);
+    expect((completed['turns'] as Bag[]).slice(1).map((one) => [one['message']['text'], one['state']])).toEqual([
+      ['first queued message', 'complete'],
+      ['second queued message', 'complete'],
+    ]);
+    expect(completed['queuedMessages'] ?? []).toEqual([]);
+    const recovered = stage === 'exit' ? ['close /profiles/first', resumed] : [resumed];
+    expect(attempts).toEqual([...failed, ...recovered]);
+  } finally {
+    await close();
+  }
+});
+
+// #40639: the earlier handoff case calls each host method itself. This checks
+// that the real plugin reacts to an ACP limit through its own granted peer.
+it('hands a confirmed ACP limit to the accounts plugin and resumes its turn before the queue', async () => {
+  const logs: string[] = [];
+  let vault: Vault;
+  const plugin = pluginHost('accounts', {
+    path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
+    log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
+  }, { vault: () => vault, grants: ['agent:list', 'agent:put', 'agent:host', 'session:state', 'chat:turns', 'chat:send'] });
+  await accounts(plugin.host, {});
+  const acp = pluginHost('agent-acp', {
+    path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
+    log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
+  });
+  await acpPlugin(acp.host, {});
+  const servedHost = await served({ modes: true, plugins: [plugin.contribution, acp.contribution] });
+  const { host, users, collection, engines, close } = servedHost;
+  vault = servedHost.vault;
+  const a = join(home, 'profile-a');
+  const b = join(home, 'profile-b');
+  mkdirSync(a);
+  mkdirSync(b);
+  const requests = join(home, 'ag-requests.jsonl');
+  const chooser = join(home, 'ag-fixture.mjs');
+  const fixture = new URL('../../agent-acp/test/fixtures/acp-server.mjs', import.meta.url).href;
+  const protocol = join(home, 'acp.jsonl');
+  // The Ag process boundary's fixed reply. Ag's own route contract suite
+  // owns classifier and selection coverage; this case owns the host caller.
+  writeFileSync(chooser, `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(requests)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'route') console.log(JSON.stringify({kind:'handover',to:{provider:'codex',account:'b'}}));
+else if (args[0] === 'profile') console.log(JSON.stringify({provider:'codex',account:args[3],profileDir:args[3]==='a'?${JSON.stringify(a)}:${JSON.stringify(b)}}));
+else if (args[0] === 'acp') { appendFileSync(${JSON.stringify(requests)}, JSON.stringify({pid:process.pid,startedWith:process.env.CODEX_HOME}) + '\\n'); await import(${JSON.stringify(fixture)}); }
+else throw new Error('unexpected Ag command');
+`);
+  Object.assign(engines, acp.contribution.engines);
+  try {
+    const owner = await as(host, users, 'fa');
+    expect(await owner.call('x-ahpd/agents/put', { id: 'mine', engine: 'acp', owner: 'host', name: 'Mine',
+      config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: a, ACP_LOG: protocol } },
+    })).toMatchObject({ result: { id: 'mine' } });
+    const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
+    await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
+    const session = 'ahp-session:/quota';
+    await root.handle({ method: 'dispatchAction', params: { channel: ROOT, action: {
+      type: 'root/configChanged', config: { workspaceTrust: { enabled: true, trustedUris: [uriOf(home)] } },
+    } } });
+    await root.handle({ method: 'createSession', params: { channel: session, provider: 'mine', workingDirectories: [uriOf(home)] } });
+    const sessionState = (await root.handle({ method: 'subscribe', params: { channel: session } })) as Bag;
+    const chat = sessionState.snapshot.state.defaultChat;
+    const dispatch = (action: Bag) => root.handle({ method: 'dispatchAction', params: { channel: chat, action } });
+    const state = async (): Promise<Bag> => ((await root.handle({ method: 'subscribe', params: { channel: chat } })) as Bag).snapshot.state;
+    await dispatch({ type: 'chat/turnStarted', turnId: 'limit', startedAt: new Date().toISOString(), message: { text: 'quotaonce', origin: { kind: 'user' } } });
+    await until(async () => (await state()).turns?.at(-1)?.state === 'error');
+    expect((await state()).turns.at(-1).responseParts.at(-1)).toMatchObject({
+      resumable: true, error: { _meta: { 'ag.acpError': { codex_error_info: 'usage_limit_exceeded' } } },
+    });
+    await dispatch({ type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1', message: { text: 'after handover', origin: { kind: 'user' } } });
+    await until(async () => {
+      const held = await state();
+      return held.turns?.length === 2 && held.activeTurn == null;
+    }).catch(async (error: unknown) => { throw new Error(`${String(error)}: ${JSON.stringify({ state: await state(), logs, record: await collection.get('mine') })}`); });
+    const updated = await collection.get('mine');
+    expect(updated, JSON.stringify({ state: await state(), logs })).toMatchObject({ mode: 'enabled', config: { env: { CODEX_HOME: { $secret: 'host:agent/mine/env.CODEX_HOME' } } } });
+    expect(await vault.get('host:agent/mine/env.CODEX_HOME')).toBe(b);
+    const final = await state();
+    expect(final.turns.map((one: Bag) => [one.id, one.message.text, one.state])).toEqual([
+      ['limit', 'quotaonce', 'complete'], [expect.any(String), 'after handover', 'complete'],
+    ]);
+    const calls = readFileSync(requests, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag | string[]);
+    expect(calls.filter((one) => Array.isArray(one) && one[0] === 'route')).toHaveLength(1);
+    const homes = new Map(calls.filter((one): one is Bag => !Array.isArray(one)).map((one) => [one.pid, one.startedWith]));
+    const frames = readFileSync(protocol, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag);
+    expect(frames.filter((one) => one.method === 'session/prompt').map((one) => homes.get(one.pid))).toEqual([a, b, b]);
+    const native = frames.find((one) => one.method === 'session/prompt')?.params.sessionId;
+    expect(native).toEqual(expect.any(String));
+    expect(frames.filter((one) => one.method === 'session/new')).toHaveLength(1);
+    expect(frames.filter((one) => one.method === 'session/resume').map((one) => one.params.sessionId)).toEqual([native]);
+    expect(frames.filter((one) => one.method === 'session/prompt').map((one) => [one.params.sessionId, one.params.prompt[0].text])).toEqual([
+      [native, 'quotaonce'], [native, 'quotaonce'], [native, 'after handover'],
+    ]);
+    expect(final._meta['ahpd/backendSessionId']).toBe(native);
+    expect(logs.filter((line) => line.includes('ERROR'))).toEqual([]);
+  } finally {
+    await close();
+  }
 });
 
 it('pauses an agent: it stays open, its row is paused and its alerts show', async () => {

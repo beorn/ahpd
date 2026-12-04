@@ -37,12 +37,19 @@ describe('the memory cap on a service record (#39156 C)', () => {
 
   it('refuses each bad cap by name', () => {
     const cases: Array<[unknown, string]> = [
-      ['3G', 'memory must be {alarm: "<size>", kill: "<size>"}'],
-      [{ alarm: '3G' }, 'memory needs exactly alarm and kill'],
-      [{ alarm: '3G', kill: '4G', warn: '2G' }, 'memory needs exactly alarm and kill'],
+      ['3G', 'memory must be {alarm: "<size>", kill?: "<size>", max?: "<size>", swapMax?: "<size>", oomGroup?: true|false}'],
+      [{ alarm: '3G' }, 'memory needs a kill value when it has no kernel max: the poll is the only killer'],
+      [{ alarm: '3G', kill: '4G', warn: '2G' }, 'memory does not take warn'],
       [{ alarm: '3G', kill: 'lots' }, 'memory.kill is not a size such as 3G, 512M or 1024K'],
       [{ alarm: '', kill: '4G' }, 'memory.alarm must be a non-empty string'],
       [{ alarm: '3{{G}}', kill: '4G' }, 'memory.alarm holds "{{"'],
+      // #39512: the kernel cap's own rules - a size, above zero, and the alarm strictly below it; one cap wins.
+      [{ alarm: '2G', max: 'lots' }, 'memory.max is not a size such as 3G, 512M or 1024K'],
+      [{ alarm: '2G', max: '0' }, 'memory.max is zero'],
+      [{ alarm: '3G', max: '3G' }, 'memory.alarm (3221225472 bytes) is not below memory.max (3221225472 bytes)'],
+      [{ alarm: '2G', kill: '4G', max: '3G' }, "its poll kill is refused"],
+      [{ alarm: '2G', max: '3G', swapMax: 'lots' }, 'memory.swapMax is not a size'],
+      [{ alarm: '2G', max: '3G', oomGroup: 'yes' }, 'memory.oomGroup is not true or false'],
     ];
     for (const [memory, said] of cases) {
       const why = checkPatch({ name: 'backup', memory });
@@ -73,7 +80,9 @@ describe('the memory cap on a service record (#39156 C)', () => {
 
   it('reads a cap it cannot understand as an entry the driver does not edit', () => {
     expect(fromNative('backup', { command: 'bun run backup', [MEMORY_KEY]: { alarm: '3G', kill: 'lots' } }))
-      .toBe(`its ${MEMORY_KEY} alarm or kill is not a size`);
+      .toBe(`its ${MEMORY_KEY} kill is not a size`);
+    expect(fromNative('backup', { command: 'bun run backup', [MEMORY_KEY]: { alarm: '3G', kill: '4G' } }))
+      .toMatchObject({ memory: { alarm: '3G', kill: '4G' } });
     expect(fromNative('backup', { command: 'bun run backup', [MEMORY_KEY]: '3G' }))
       .toBe(`its ${MEMORY_KEY} is not a mapping`);
   });

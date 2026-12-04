@@ -65,6 +65,11 @@ export interface Artifact {
   mode?: ArtifactMode;
   /** Counts the changes of `mode` after the first, so a client can tell a new request from one it applied. */
   modeRevision?: number;
+  /**
+   * The chat, and the turn, that recorded it, so an integration reads as that chat.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/artifactIntegrations/common/artifactIntegration.ts#L19-L22
+   */
+  origin?: { chat: string; turnId?: string };
 }
 
 /**
@@ -186,9 +191,12 @@ export const recordArtifact = (held: Artifact[], one: Omit<Artifact, 'id'>, mint
   if (same.isArtifact === false && one.isArtifact === true) {
     // The reference's request for how to show it stays unless the input replaces it.
     const mode = one.mode ?? same.mode;
+    // The origin it was recorded with stays, as its id does.
+    const origin = same.origin ?? one.origin;
     const artifact: Artifact = {
       id: same.id,
       ...one,
+      ...(origin === undefined ? {} : { origin }),
       ...(mode === undefined ? {} : { mode }),
       ...(same.modeRevision === undefined ? {} : { modeRevision: same.modeRevision }),
     };
@@ -212,6 +220,10 @@ export const artifactsIn = (held: Bag[] | undefined): Artifact[] => (held ?? [])
   if (typeof raw.isGitHub === 'boolean') one.isGitHub = raw.isGitHub;
   if (isArtifactMode(raw.mode)) one.mode = raw.mode;
   if (typeof raw.modeRevision === 'number' && Number.isSafeInteger(raw.modeRevision) && raw.modeRevision > 0) one.modeRevision = raw.modeRevision;
+  const origin = raw.origin as Bag | undefined;
+  if (typeof origin === 'object' && origin !== null && typeof origin.chat === 'string' && origin.chat !== '') {
+    one.origin = { chat: origin.chat, ...(typeof origin.turnId === 'string' && origin.turnId !== '' ? { turnId: origin.turnId } : {}) };
+  }
   return [one];
 });
 
@@ -287,8 +299,12 @@ export const artifactTools = (): HostTool[] => [
       }
       const said: string[] = [];
       let held = artifactsIn(at.artifacts());
+      // The chat and the turn that recorded it, as the reference's tool writes them.
+      // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/shared/artifactServerTools.ts#L257
+      const turnId = at.turn();
+      const origin = { chat: at.chat, ...(turnId === undefined ? {} : { turnId }) };
       for (const one of wanted) {
-        const recorded = recordArtifact(held, one, () => crypto.randomUUID());
+        const recorded = recordArtifact(held, { ...one, origin }, () => crypto.randomUUID());
         held = recorded.held;
         said.push(`${recorded.status}: ${recorded.artifact.id}`);
       }

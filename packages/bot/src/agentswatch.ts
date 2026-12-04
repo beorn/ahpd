@@ -1,5 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { AGENTS_FILE } from './folder.js';
+import { folderHere } from './record.js';
 import type { BotRecord } from './record.js';
 import type { ResourceStore, Watcher } from '@ahpd/sdk';
 
@@ -53,7 +54,7 @@ export function agentsWatch(watch: ResourceStore['watch'], changed: (slug: strin
     follow: (bot) => {
       // A store that cannot watch leaves the catalogue as it was before this watch.
       if (watch === undefined) return;
-      if (bot.computer !== undefined) {
+      if (!folderHere(bot)) {
         drop(bot.id);
         return;
       }

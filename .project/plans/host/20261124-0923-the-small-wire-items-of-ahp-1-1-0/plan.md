@@ -1,7 +1,7 @@
 ---
 title: The small wire items of AHP 1.1.0
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-24
 revalidated: 2026-11-24

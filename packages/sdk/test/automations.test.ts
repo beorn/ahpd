@@ -2307,11 +2307,8 @@ describe('a run whose first turn the host ends', () => {
     const run = await client.handle({
       method: 'runAutomation', params: { channel: AUTOMATIONS, automation: ONE, requestId: 'req-1' },
     }) as { resource: string };
-    // Past `pending` too: this fork makes the run's session on the session's
-    // own chain, so the run can still be waiting for its turn when
-    // `runAutomation` answers, and upstream keeps a run `pending` until a turn
-    // takes it (#463 sync).
-    await until(async () => !['pending', 'running'].includes(String((await runState(client, run.resource)).lifecycle.status)));
+    // Ended: a run is `pending` before it is `running`, and neither is an end.
+    await until(async () => !['pending', 'running'].includes((await runState(client, run.resource)).lifecycle.status));
     return runState(client, run.resource);
   };
 

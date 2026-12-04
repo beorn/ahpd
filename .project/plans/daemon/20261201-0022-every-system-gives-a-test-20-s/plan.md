@@ -1,7 +1,7 @@
 ---
 title: Every system gives a test 20 s
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01

@@ -95,9 +95,6 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 - `a359df7f` · written on the #40560 branch. Add one optional embedder check for local queued messages from an authenticated root client. Commit a withdrawal only against the same reserved head, using `chat/pendingMessageRemoved`. Unknown, failed, or timed-out checks preserve delivery. The embedder owns settlement and membership. · #40560 · upstream ask not written.
 
-### SDK: changeset reads preserve the checkout index
-- #39705 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) supplies `diff.autoRefreshIndex=false` and omits stat-only changes from changesets. The changeset still reports real edits and leaves the index untouched.
-
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
 - `2313e766` · resolve the held command and each argument against the installed trial bundle when both paths have matching managed provenance and relative file paths. Stored records and custom paths keep their original values. · #39837 · not upstreamable: the matcher names hh's Nix trial outputs. Remove when agent records store plugin-root-relative paths and resolve them at spawn (#39840).
@@ -141,7 +138,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `1f79f76`, `fea7def`, `dde2741` · sign a scoped Ask index create or withdrawal for the enrolled Hightea plugin · #39454 · not upstreamable as written (the daemon owns the Hightea alert text and the key on its host so the plugin can request a structured operation without receiving the key)
 
 ### ACP: a record is offered only the MCP servers it names
-- `660c4e2` · an agent record may carry `mcpServers`, the names in the host's catalog that its sessions are offered; absent inherits the whole map, present is exactly those on create, load and resume, and an unknown name fails the session by name · #39079 · upstream ask not written (the field is generic; no ask prepared). Upstream `0f9ce0e39` now does the same, with four matching cases; ours still pass at `9686f56a`. Drop candidate on the next rebase once upstream's cases pass on the fork (#40086)
+- `660c4e2` · keep ACP records that use `config.mcpServers`, including an empty list and rejection of malformed entries by position. Upstream `0f9ce0e39` handles the top-level `mcpServers`; its field does not read the ACP config. The ACP preset and catalog tests cover the retained behavior. · #39079
 
 ### ACP: a spawned server gets an allowlisted environment
 - `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633
@@ -164,7 +161,6 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### Host: session store, owned creation and reservations
 - `9ac18c25b` · retain unprompted sessions across persistence retries · #35117 · upstream ask not written
 - `a49d82650`, `8356a8b47`, `1abc6c182`, `4f4b15d3d` · await the mapping callback before starting sessions, commit pending store changes strictly, preserve unreadable rows as errors, and acknowledge commits for the requested row · #35139 · upstream ask not written
-- `22a3b0bcd`, `5b1bdc0e7` · persist owned creation intent in the session row and commit owned creation before mapping and backend start · #35139 · upstream ask not written
 - `c47099fa1`, `7ec7b5321` · read reserved ownership without restoring, and resume owned reservations on the existing session lifecycle (`runSessionExclusive`) · #35139 · upstream ask not written (largest conflict: upstream rewrote the same block into a worktree-removal queue)
 - `9bc824b77`, `edc4189dd` · fence file-store writers across accepted host starts, and close them before cold-restart assertions · #35139 · upstream ask not written (wip step plus its test; ships as one patch)
 - `e8f95e2e4` · opening the file store creates only the lock's folder, not `sessions/`, so a refused legacy `sessions.json` is left alone · #38634 · upstream ask not written (fixes our writer fence `9bc824b77`; goes with that row's ask)
@@ -174,13 +170,11 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `9f1716148`, `8c1632147`, `e1b7097f2`, `078786736`, `c7148ced8` · sleep an archived or never-spoken chat whose session is not resumable, and ask for the sleep on every archive offer. `078786736` restores it on the 0.16-rc2 rebase (`c7148ced8` restores its tests) as a `stop` sleep reason plus the watcher-naming refusal: that rebase dropped `8c1632147`'s hunk AND its three tests silently, so **a rebase must check `packages/sdk/test/session-sleep.test.ts` row `#37426:*`** (#37426, hh #39561) · #37426 · upstream ask not written. On 0.16.0 final an `archive` sleep follows upstream #548 too: a never-spoken chat that cannot be resumed sleeps for it, and one with turns stays awake (upstream tests restored, the 0.15-form `#37426` archive test retired; #40063)
 - `e6ed9944d` · name a failed sleep instead of swallowing it · #37577 · upstream ask not written
 - `2dae899b5` · an unlist drops the row and preserves the provider conversation · #37603 · upstream ask not written
-- `0a4e5e621`, `2bd750451` · a row whose recorded agent is not loaded is disposed as `{ kind: 'disposed-orphan', … }`: row and chats forgotten, unlisted mark written under the host's id and the conversation's own, no backend delete · #39031 · [upstream PR #593](https://github.com/ahpio/ahpd/pull/593) adds configurable refusal and cleans up local attachments, checkpoints and scratch state. This fork retains disposal by default and its structured response, and shares one persisted unlisted marker set between both APIs.
+- `0a4e5e621`, `2bd750451` · a row whose recorded agent is not loaded is disposed as `{ kind: 'disposed-orphan', … }`: row and chats forgotten, unlisted mark written under the host's id and the conversation's own, no backend delete · #39031 · [upstream PR #593](https://github.com/ahpio/ahpd/pull/593) adds configurable refusal and cleans up local attachments, checkpoints and scratch state. This fork retains disposal by default and its structured response. Unlisting and orphan disposal use upstream's one mark API (`mark`/`marked`/`unmark`); the fork's second pair (`unlisted`/`setUnlisted`) was removed in the #671 rework below.
 - `7e3d57f33` · an unlisted id is answered from its mark in `catalogueRow`, before any backend `find` or listing, so a subscribe to a disposed or unlisted session says -32001 at once · #39031 · upstream ask not written
 - `26303059d` · a throwing close still releases the session folder; restart cases release the old store · #37472 · upstream ask not written
-- `39f5cc389` · turning an agent off sleeps each of its sessions (`stopWhenQuiet`; a running turn finishes first), never removes them · no issue · upstream ask not written (`stopWhenQuiet` absent upstream; upstream's disable writes `mode: disabled`, and since `ac6d69fe6` a session of a turned-off agent is not woken, but its live sessions are not slept)
 
 ### Host: turn, join and catalogue
-- `3c0500e36` · fence post-abort input at its source · #35154 · upstream behaviour merged in [#393](https://github.com/ahpio/ahpd/pull/393) (`bcec57901`, rewrite `c69d04ffc`). This rebase drops the fork's wire `turnId` extension for chat questions. Hightea matches chat input by session and chat and retains `turnId` for approvals.
 - `d0e6bf9b5`, `2453628ee`, `e107907ed` · scope nested child sessions by hub and inner id, dispose joined sessions from their durable scope, with the two-host test · #37250 · upstream ask not written (`joinedSessionIds` absent upstream)
 - `780688f0f` · avoid duplicate provider assignments and track fork identity honestly · #34955 · upstream ask not written
 - `0c8a77d93` · one catalogue cache shares in-flight reads by record and folder, expires all entries using a monotonic clock, and distinguishes unavailable listings from empty ones · #39705 · upstream ask not written.
@@ -188,9 +182,6 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `bdfc82e75` (merge; hh/integration `27f6093df`, `c46e0acf0`) · a listed row two harnesses read that no record names is nobody's; the agent its opening caller names claims it, and an open that refuses puts the row back nobody's · #38259 · upstream ask not written (the guess is the catalogue's own fallback, absent upstream only as a behaviour: no ask is prepared yet)
 - `bb306e1b6` · a session id two backends list that no record names is still listed once, marked `ahpd.sessionProviderAmbiguous` with both providers; a turn that opens, resumes or attaches it with no kept provider refuses by name with the stable `SESSION_PROVIDER_AMBIGUOUS` code (-32015) and asks for one open from its own harness, while the plugin whose turn starts exactly one agent still adopts the row · #37272 (follow-up, @cto c4f9b13b) · upstream ask not written
 - `bdfc82e75` (merge; hh/integration `36e74920d`, `f3e4911f1`) · each open tool call carries its own silence bound (900 s by default, per-call timers, the turn ended naming the call, its open age, its silence and the bound) · #38695 (@cto fb984750) · upstream ask not written (the disarm it replaces is fork-only, #38786 `tools.size > 0`, absent upstream; a bound on an unreported open call is plausibly upstreamable and no ask is prepared yet)
-
-### Host: a slow client is bounded
-- `7b995dde4`, `8ff50a503` · a client is closed for the queue behind the frame in flight, not for the frame, so a session snapshot heavier than `clientQueueBytes` no longer turns into a close-and-reconnect loop · #38703 · upstream ask not written (was our own bound). **Replaced by upstream** `1fed4b68f` (host/106, `clientQueueBytes`): the 0.16 merge kept upstream's `rpc.ts`, these commits' four tests are gone at `9686f56a`, and upstream's "is written to while its queue is under the limit, whatever the frame weighs" covers the heavy-snapshot loop. Whether a frame's already-written part is left out of the count (`8ff50a503`) is not measured. Drop this row on the next rebase (#40086)
 
 ### acp: a tool call's label is one short line
 - (detached #39705 candidate) · replay upstream #554's blank-title fallback to the tool name and call ID, with the fork's existing one-line, 80-character label bound applied to either fallback.
@@ -254,7 +245,6 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `3816350c8` · #38983 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) sets `VSCODE_AGENT_ZSH_FIXUPS=1` on zsh session terminals. The fork also accepts terminals without a session claim.
 
 ### Test infrastructure
-- `080627f51` · `users-gate-sessions.test.ts` reads an automation run once it has left `pending`: `runAutomation` answers before the run's checks settle it · #38983 · upstream ask not written (upstream's test reads the run at once)
 - `0535e7929`, `bb37b23c8` · detect checkout Git mutations during ahpd tests, and isolate ahpd workspaces from ancestor Git discovery · #37182 · upstream ask not written (tests only; `AHPD_TEST_REPOSITORY` absent upstream)
 
 ### usage: inhab JSONL source
@@ -322,6 +312,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `8c521d5d1` · alert when process-compose gives up on a program (`services-gave-up:<name>`), and make read-only a command YAML cuts at ` #` · #38120 · not upstreamable: same Hightea package
 - `c9d44e702` · keep the restart-exhaustion alert quiet when the services driver's acknowledged stop belongs to the completed Process Compose run · #38222 · not upstreamable: same Hightea package
 - `6019a9fcf` · trigger the services check from Process Compose state events and keep periodic checks during a stream outage · #38222 · not upstreamable: same Hightea package
+- `dc9d98850`, `b88e3b509`, `f28e320f4`, `673b1aa4a`, `05563a814` (@dev/8, replayed by @dev/16 onto `ad42233c`, range-diff equal to `feat/39512-cgroup-exec` @ `e0ed3ae3`), plus a one-line test fix: a kernel memory cap for a service row. `ahpd cgroup exec` places the process in a leaf under the row's cgroup. `x-hh-memory` takes an optional `max`/`swapMax`/`oomGroup`, using the kernel's names. With `max` set, the alarm must sit below it and the poll's kill is refused (one cap wins); `swapMax`/`oomGroup` without `max` are refused. An `oom_group_kill` pages the alarm's owner with the row, the cap and `memory.peak`. Inert until a row sets `max`. The test fix adds the missing `type CgroupFs` import to `cgroup-placement.test.ts`: `e0ed3ae3` failed the root typecheck (3 × TS2304/TS7006) because the server package's own tsconfig does not include its tests · #39512 · @cto GO 7d7dc109 (option A) · not upstreamable: `@hallohuman/hightea-services` is a Hightea package
 
 ### Our own process docs
 - `0f7cde117` · the fork packer publishes the compiled entry under every consumer condition and restores the development source export in the checkout · #39477 with the Node 22 Hightea repin in #39413 · fork release packaging
@@ -377,6 +368,65 @@ are not in the patch count. None is waiting now.
   stderr tail · #38139 (@cto b1d6a0cf, amendment OK 491ba7d9) · posted
   https://github.com/ahpio/ahpd/pull/463 (merged 2026-11-25; `sendBringsUp` is on `upstream/main`)
 
+## Accounts plugin, replayed onto the #40641 replay (2026-12-04, @dev/16, #40639)
+
+- `7ae8b6d15`, `ad64f5d19`, `ea5c5c628`, `8a526bb0d`, `ba9e0e925` (@dev/2, `task/40639-accounts-caller` @ `e4359ced`; replayed by @dev/16 from `2c261484..e4359ced` onto `32f980ae`, @dev/6's #40641 replay on `ad42233c`). Three parts:
+  - `@hallohuman/hightea-accounts` takes a confirmed Codex limit from an ACP turn and hands the agent to the next profile through Ag. It works under its own plugin grants (`agent:list`, `agent:put`, `agent:host`).
+  - ACP retries a confirmed quota failure on the same turn and records that the retry was explicit.
+  - The declared profile is resolved through the host vault.
+- The range-diff shows commits 2 and 4 equal and commits 3 and 5 differing only by a hunk header. Commit 1 (`test(sdk): verify account handoff under plugin authority`) conflicted in `agents-channel.test.ts`. @dev/6's case is parameterised at exit and at resume with `refuseHandoff`, and @dev/2's case drives the handoff through the accounts plugin's `caller`. The resolution keeps both: one `it.each(['exit', 'resume'])` case called through `caller`.
+- Witnesses: `agents-channel.test.ts` "lets an authorized plugin retain the paused queue and native session when profile handoff fails at exit|resume and is retried", and "hands a confirmed ACP limit to the accounts plugin and resumes its turn before the queue". Plus `agent-acp-turn.test.ts` and `plugin-events-fire.test.ts`: 3 files, 171 tests pass. Typecheck exit 0.
+- Not upstreamable: `@hallohuman/hightea-accounts` is a Hightea package. The ACP retry disposition has no upstream ask written yet.
+
+## Rework onto upstream #671's creation phases (2026-12-04, @dev/16, #38120)
+
+@cpo/host 84f6f87d and d0099dd5: "list-kinds" is #671's creation phase list (`reserved | admitted | complete`), and the fork keeps its own store only where upstream lacks a capability. Method for each item: swap upstream `ebcee539`'s file in, run the fork's witnesses, then census the source callers. The censuses include optional calls (`?.(`), because the first pass missed those. Evidence is in `/hh/var/@dev16/ahpd-208/rework/`. The pin candidate `2c3c0596`/`d52ed3d8` is untouched.
+
+**Dropped** (upstream's code back):
+- The fork's `unlisted`/`setUnlisted` (`cc33167fe`). It was a second API over the same id set as upstream's `mark`/`marked`/`unmark`. Its callers (`catalogue.ts`, `history.ts`, `lifecycle.ts`, `spawn.ts`, two tests) now use the marks. The phase list never needed to say "created but not listed", because upstream already keeps an unlist as a mark beside the rows.
+
+**Kept**, each because upstream lacks the capability, with the witness that fails when upstream's file is swapped in:
+- **The stored-shape checks in `creationOf`** on upstream's placement and phases. Dropped in `cc33167fe`, then restored after @dev/6's exact-head REVISE (adc64b0b): with upstream's checks, a stored malformed plugin capture, or a model config holding a nested object, loads as valid. `resumeReserved` then hands both to the launch, and the plugin capture reaches presence and retool unchecked. Now either one damages the row. Witness: `sessions.test.ts` "reads a creation with a malformed captured plugin or a nested model config value as damaged" (red on `7de961c8f`, green after).
+- **Mark storage behind the writer fence.** The file store writes the marks through `owned()` and throws on a failed write, where upstream reports the failure and carries on. A crash between the mark and the forget must not bring the row back.
+- **Store `flush()` and strict `close`** (#37472). A failed row stays waiting, and `flush`/`close` write every waiting row or throw. Callers: `localturns.ts` and `spawn.ts` flush before a reported prompt start, so the `neverSpoken` it consumes is on disk first. Witness: `sessions.test.ts` "keeps failed native-binding and provenance writes pending until a strict flush commits them".
+- **Cross-process writer flock with `owned()` identity, and a refused write on a closed store** (#35139, #38634). Witnesses: "holds the file-store writer across OS processes until close" and "rejects a closed file-store setter before changing its retained row".
+- **Joined and nested store scope** (`2453628ee`, @dev/3). Upstream has no join. Witnesses: three `sessions.test.ts` joined cases and nine `server/test/join.test.ts` cases.
+- **An unreadable store folder stops the start.** Upstream starts empty and only says so; this is the fork's fail-loud rule.
+- **The backend chat id is written at once on a binding change**, because a lazy backend's handshake can be the last callback before its first prompt.
+- **The chat provenance `sessionConversation`/`neverSpoken`.** Read by ACP's proven-unspoken recovery (`920ffefcc`), by spawn and by localturns. Witnesses: the three provenance retention cases and "moves a chat to another session…".
+- **automations:** (7) the typed `OWNED_CREATION_NOT_FOUND`/`RESUME_METADATA_MISSING` refusals (#39008), (8) refusing a resume from its own session lifecycle, and (10) the settle write tracked in `ctx.starting`. Witnesses: the three `plugin-start-session.test.ts` cases that fail under upstream's `automations.ts`.
+- **(9) Reopen a complete session that is not open on resume** (#39008, Hab restore). First dropped (`62f581649`), then restored (`fa89a4ee4`). Witness: `agent-acp-custody.test.ts` "refuses six retained plugin conversations when only the managed probe has process authority" passes with the fork's line and fails with upstream's.
+- **The missing-URI owner refusal in `plugins.ts`, and the reaper carry**, as in the rows above (@cto bad34ee7).
+
+**Kept as position only:** the `damaged` map's declaration sits higher in `fileSessions` than upstream's. It carries no behaviour.
+
+Verification on `fa89a4ee4`: typecheck exit 0; 78 test files, 1,335 tests pass (every sdk session, catalogue, history, dispose and unlist file plus all of agent-acp; `vt-wide-fa89.log`).
+
+## Merge-forward onto upstream `ebcee539` (2026-12-04, @dev/16, #38120)
+
+Merge, not replay, of upstream `8f79f6f9..ebcee539` into fork `e372484b`. 17 files, 35 hunks. Upstream [#671](https://github.com/ahpio/ahpd/pull/671) (`ea4b5d79d`, a plugin session is reserved before it starts) rewrote the block "Host: session store, owned creation and reservations" and "Host: prompt settlement" carried. Upstream's structure is taken whole. Only these residuals stay as carries, each with its regression:
+
+- `9ac18c25b`..`4f4b15d3d` (#35139, #37472) **rework** · `sessions.ts` takes upstream's `writeOne`/`save(keep)`/`commit`; the fork keeps `saveAll` for `flush`/`close` (write every waiting row or throw), a failed background row stays waiting, and the one-writer fence (`sessions.test.ts` "keeps failed native-binding…", "reports background write failure…", "keeps a creation in the row…" closes before its reopen).
+- `22a3b0bcd`, `5b1bdc0e7`, `c47099fa1` **drop** · upstream #671 reserves, commits before `named`, and answers a reserved owner from the row (`plugins.ts`, `automations.ts` `beginSession`).
+- `7ec7b5321` (@dev/12) **rework** · upstream `resumeReserved` replaces `runSessionExclusive`; the fork keeps (1) the typed `OWNED_CREATION_NOT_FOUND`/`RESUME_METADATA_MISSING` refusals (#39008) where upstream answers `-32009`, (2) a door that resumes its own reservation is refused (an `AsyncLocalStorage`), not deadlocked, (3) a resume of a complete session that is not open rebuilds it now, skipping `unheld` for the row it matched (Hab restore; `agent-acp-custody.test.ts`). Upstream's own refusal test asserts `-32013`.
+- `eb5b5e402`, `af158c8b1` (@dev/12) **rework** · the exact-turn settle (`initialPromptTurns`, `settleInitialPrompt`) is retired for upstream's `settleRun` settle: one path. The fork keeps that write tracked in `ctx.starting`, so a close waits for it ("durably settles the initial prompt…").
+- `901b7f88`, `69bc7603` (@dev/16) **drop** · upstream supplies `resume` in `SESSION_REQUEST_FIELDS` and the foreign-`parent` fixture (@dev/4 review `/hh/var/@dev4/ahpd-208-custody/review.md`).
+- **@cto abaf913d: neither (a) nor (b).** The strict hold-back with no trusted list stays. Revisit only if we ever load the gateway-in-machine path, and then through custody (a vault-issued, scoped token), never an environment-name pass-through.
+- **Fork keeps strict credential hold-back; upstream [#678](https://github.com/ahpio/ahpd/pull/678) gateway-in-machine forwarding is unsupported until @cto/custody approves a launch-provenance rule; we do not load `@ahpd/computer`** (@cpo/host 7a7237d5, @chief 22a284cc, after @dev/6 REVISE 58f99735/73353c31) · fork `a94f0a94d` holds back every credential-looking variable, a provider's whole namespace included. Nothing in a host's start proves an outer host's gateway made it (`--stdio` is a generic transport, `join.ts` uses it too), so no source can mark a name trusted and the gateway's token stays held back. What the merge keeps: `run.ts` reads `gatewayInside` before it builds the one effective `childEnvPass`, so the gateway's other names reach every consumer (host options, plugins' base, terminals' base, warnings); the first cut added them to a later copy no consumer read. Regressions: `server/test/gateway-child-env.test.ts` starts the real daemon over stdio with synthetic values (the gateway URL reaches the child, red at `dd97c381`; the gateway token and an ambient credential do not; a configured entry for the credential stops the start, in either spelling), and `server/test/gateway-relay.test.ts` asserts the hold-back where upstream asserts forwarding, a documented divergence. Our build loads no `@ahpd/computer` (hh `flake.nix`) and `hh.hab.tsx` sets no `AHPD_GATEWAY_*`.
+- @dev/4's independent review of 14 carried changes (`/hh/var/@dev4/ahpd-208-custody/review.md`, authors in `pr-custody.tsv`):
+  - **Keep:** `4f1b68fc` (@dev/19, fork PR 82), the ACP pass-through fallback in `agent-acp/src/session/opening.ts`. It is unchanged by this merge.
+  - **Drop:** `dcbc7beb` (@dev/19, PR 83), `901b7f88`, `30d51878`, `69bc7603`, `44d6302c` and `d51edaca`. Upstream `ff44af32`/`7f600404` (acknowledged expiry), #671 (`resume`, foreign-`parent`) and `agent-acp-own` timeouts supply them; the last two are docs. The separate 15-minute timeout default stays its own question.
+  - **Rework:** `af19d780`. Upstream's refusal path stands, and the fork's witness that a refused action cannot end somebody else's turn stays (`users-gate-commands.test.ts` 23/23 on the merge).
+  - **Rework, folded here:**
+    - `8363a146` (@dev/luna6, PR 114; owner set by `c40ca84f`): the `deploy/src/index.ts` comment on the Nix-profile rollback stays with the fork deploy driver (absent upstream). It moves to the owner's runbook with the deploy extraction, and no core patch follows.
+    - `b4a1df01`: the `Bag` annotation at `agent-acp/src/session/opening.ts` belongs to the delivery-scoped MCP adapter row (`1b3f2981c` above), not a row of its own. Its declared-resource and delivery-scoped credential witnesses stay.
+    - `f340701a`: the `RequestInit` annotation belongs to the revoke-during-body-read witness (`52ddd2bba`, `08ee423a2` above). Upstream's tools-proxy test lacks that witness, so it stays while the credential carry does.
+    - `60ecac2b`: on `618fbb1e8`, upstream at `ebcee539` has per-method bounds, abort on timeout and the permission-removal witness, so those use upstream. The fork's default-policy difference (a session keeps the record's `toolRequestBoundMs`, not the 15-minute default) stays until its owner (#39441) resolves it.
+    - `ef21e0c6`: its four old references no longer resolve. The current rows `52ddd2bba`, `08ee423a2` and `1b3f2981c` stand. The delivery-scope and revoke-during-body witnesses stay until there is exact replacement evidence; upstream's general MCP support alone does not prove them.
+    - `4135ebc4`: its 18 IDs all resolve and are ancestors of `e372484b`. They are reconciled by family in this ledger and counted by the census block. The December 1 upstream claims below are rechecked by this merge, which kept those files unconflicted.
+- `326837da6` **keep, re-proved** · `agents/channel.ts` merged without conflict and keeps `revision`/`ifRevision` and `delegates` (@dev/2 audit `/hh/var/@dev2/40639-plugin-seam-audit.md`).
+- **TEMPORARY carry on upstream `54a07b2d7`** (@chief 68405e6d, @cpo/host 729e92dd; accepted as temporary by @cto bad34ee7) · upstream removes an unused new session 30 s after its owner's last watcher leaves, or 90 s after create where none watched. `host/sessiongc.ts` `unusedDraft` answers no for a session with a durable creation reservation (a plugin's `startSession`), on both timers; a client's `createSession`, which reserves nothing, keeps upstream's cleanup. Regression `sdk/test/session-gc-plugin-start.test.ts`: plugin start with and without a first prompt both outlive the grace unwatched, and a client-made session still goes. Without the carry the no-prompt case was removed (`/hh/var/@dev16/ahpd-208/gc-trial-0118.log`). Callers: Hightea `ahpd-plugin-hightea` starts through `startSession` with no prompt (covered); Hightea `ahp-gateway` creates by client `createSession` and sends the wake's turn next (upstream's timer applies until that first message). **Drop when** a plugin-owned keepalive or an upstream opt-out exists (@cto bad34ee7), or every caller provably sends a first prompt or keeps a watcher. Candidate upstream ask (@cpo/host drafts; nothing posted without the operator's yes).
+
 ## Upstream replacements verified on the December 1 main rebase
 
 - `e0dab3d69`, `b30a23839` · plugin channel operations use the reviewed registration, dispatch and validation merged upstream in [#476](https://github.com/ahpio/ahpd/pull/476) (`e06dbc28f`), which rebuilt [#474](https://github.com/ahpio/ahpd/pull/474). The rebased candidate passed the channel operation suite. The fork caller identity above remains a separate extension.
@@ -388,8 +438,8 @@ are not in the patch count. None is waiting now.
 The counts describe candidate `00f7bb90` before this ledger update.
 
 <!-- ahpd-census:begin (generated by tools/ahpd-census.ts; edit the rows, never this block) -->
-Measured 2026-12-01T08:57:05.523Z against `9b9a81e4048f3c122d41c22027cdd187ecb2796d`: 487 carried non-merge commits, 0 upstream commits we lack.
-Content presence: 8 present upstream (≥90% of added lines), 29 partial (50–90%), 450 not present (<50%).
+Measured 2026-12-04T09:21:31.086Z against `origin/main`: 514 carried non-merge commits, 0 upstream commits we lack.
+Content presence: 10 present upstream (≥90% of added lines), 41 partial (50–90%), 463 not present (<50%).
 <!-- ahpd-census:end -->
 
 ## Historical zero-patch census

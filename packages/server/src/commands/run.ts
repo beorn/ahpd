@@ -10,6 +10,7 @@
 
 import { serviceIdentityEnvironment } from '../service-identity.js';
 import { ASK_INDEX_SIGN_METHOD, askIndexSigner, redactAskIndexSignerReply } from '../ask-index-signer.js';
+import { gatewayInside } from '../gatewayrelay.js';
 import { hostname } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -85,7 +86,7 @@ import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { CHILD_ENV_PASS_VARIABLE, agentPluginsDir, automationsDir, automationsPath, automationStatePath, childEnvPassOf, childEnvWarnings, configDir, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configHome, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
@@ -95,7 +96,7 @@ import { writeRefusalsTo } from './scopes.js';
 import { connectorModels, proxyHandler, type ProxyOptions } from '../proxy/listener.js';
 import { modelCatalog } from '../proxy/catalog.js';
 import { hostAdapters } from '../proxy/adapters.js';
-import { loadPlugins, pluginSet, type LoadOptions, type PluginSet } from '../plugins.js';
+import { advancedToolsAlias, loadPlugins, pluginSet, type LoadOptions, type PluginSet } from '../plugins.js';
 import { pluginFailuresOf, writePluginFailures } from '../pluginfailures.js';
 import { applyPlugins, eventFailed, type Applied } from '../applyplugins.js';
 import { channelOperations } from '../channeloperations.js';
@@ -106,6 +107,7 @@ import { handedAgent } from '../agents/handed.js';
 import { fileVault } from '../vault.js';
 import { daemonRootConfig } from '../rootconfig.js';
 import { fileRootConfigStore } from '../rootconfigstore.js';
+import { fileArtifactLedgerStorage } from '../artifactledgerstore.js';
 import { fileResourceAnnotations } from '../resourceannotationstore.js';
 import { pty } from '../pty.js';
 import { shellIntegrationOf } from '../shellintegration.js';
@@ -227,7 +229,7 @@ const oneLine = (problem: string): string => problem.replace(/\s*[\r\n]+\s*/gu, 
  */
 export function daemonSessions(told: (message: string) => void): SessionStore {
   migrateSessions({ dir: sessionsDir(), file: sessionsPath(), onProblem: told });
-  return fileSessions({ dir: sessionsDir(), onProblem: told });
+  return fileSessions({ dir: sessionsDir(), root: configHome(), onProblem: told });
 }
 
 /**
@@ -409,7 +411,22 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   if (childEnvPassBad.length > 0) {
     stop(childEnvPassBad.map((problem) => `${CHILD_ENV_PASS_VARIABLE}: ${problem}`).join('\n'));
   }
-  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass];
+  /*
+   * A host started inside a machine that reaches its models through the outer
+   * host's gateway: the variables that hold the token and the URL are passed
+   * to its agents, and a forwarded socket is relayed to a loopback port. Taken
+   * out of the environment at once.
+   *
+   * Fork (#38120, @dev/6 b1a4c50c, @cpo/host 7a7237d5): read before the one
+   * effective list below, so its names reach every consumer of that list - the
+   * host's options, the plugins' base, the terminals' base and the warnings -
+   * as plain entries. The fork keeps its strict credential hold-back
+   * (`a94f0a94d`): nothing in a start proves it came from an outer host's
+   * gateway, so a credential-looking name is held back here too and upstream
+   * #678's token forwarding does not reach the agents.
+   */
+  const inside = await gatewayInside(process.env);
+  const childEnvPass = [...(options.childEnvPass ?? []), ...deploymentChildEnvPass, ...(inside === undefined ? [] : inside.pass)];
   delete process.env[JOINED_SESSION_ENV];
   if (joined !== undefined && (!options.stdio || options.sessions === 'memory')) {
     stop('A joined session needs a persistent stdio host');
@@ -866,6 +883,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     connectorTags: (id) => connectorLists.refs().find((one) => one.id === id)?.tags ?? [],
     ...(token === undefined ? {} : { token }),
     ...(users === undefined ? {} : { users }),
+    // A session's own token, which a chat in a machine whose profile sets
+    // `modelGateway` calls with. The host is read through the closure: it is
+    // made below, and a call comes long after.
+    whose: (presented) => host.whose(presented),
     policies,
     policiesCheck: options.policiesCheck,
     policiesPayOrder: options.policiesPayOrder,
@@ -1664,14 +1685,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      */
     clientPlugins: clientPluginsIn(agentPluginsDir(), () => host.clients),
     /*
-     * Whether a tool that declares it needs advanced permission is offered.
-     *
-     * The host's own answer, and false unless the operator says otherwise, so a
-     * plugin cannot decide for the operator that a model may start containers
-     * here.
-     */
-    advancedTools: options.advancedTools,
-    /*
      * Which sessions are offered the session tools.
      *
      * The host's own answer, from the file or the line. `sessionTools` is the
@@ -1787,9 +1800,14 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      */
     rootConfigStore: fileRootConfigStore({
       file: rootConfigPath(),
-      ...(options.clientForwarding ? { held: { clientForwarding: true } } : {}),
+      held: {
+        githubMcpServerEnabled: false,
+        ...(options.clientForwarding ? { clientForwarding: true } : {}),
+      },
       onProblem: (message) => { stamp(message, 'warn'); },
     }),
+    // The bindings and runs of artifact integrations, kept between restarts beside the root config.
+    artifactIntegrationStorage: fileArtifactLedgerStorage({ file: artifactIntegrationsPath(), onProblem: (message) => { stamp(message, 'warn'); } }),
     // The comments on files outside any session, kept between restarts beside the root config.
     resourceAnnotations: fileResourceAnnotations({
       folder: join(configDir(), 'annotations'),
@@ -2146,7 +2164,18 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     if (answer.restart) markRestart();
     return answer;
   };
-  const { options: folded, contributions, problems, loaded: didLoad, routes: registered, alerts: didAlert } = await loadPlugins(planned.plugins, { ...holding, set: pluginHoldings });
+  /*
+   * `advancedTools` for one release more: the computer plugin's own option
+   * `tools` is what turns its tools on, and the old key sets it for a daemon
+   * that has not moved yet.
+   */
+  const aliased = advancedToolsAlias(planned.plugins, options.advancedTools);
+  if (options.advancedTools) {
+    stamp(aliased.moved
+      ? 'advancedTools is renamed: the computer tools are on through it for this release. Move to "plugins": [{ "name": "@ahpd/computer", "options": { "tools": true } }]; 0.18 drops advancedTools.'
+      : 'advancedTools is dropped in 0.18 and has no plugin to turn on here. The computer tools are the plugin option "tools" of @ahpd/computer.');
+  }
+  const { options: folded, contributions, problems, loaded: didLoad, routes: registered, alerts: didAlert } = await loadPlugins(aliased.specs, { ...holding, set: pluginHoldings });
   // The channel built above starts answering manifests from here.
   loaded = didLoad;
   alerts = didAlert;
@@ -2332,7 +2361,22 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * and removes - and the call an action tool makes, which does the live checks
    * in the channel.
    */
-  const host = createHost({ ...started, connectors: { refs: () => connectorLists.refs(), run: connectorLists.run } });
+  /*
+   * Where the model API answers on this host, for a machine that reaches its
+   * models through it: the listener that carries it, at a loopback address
+   * when it is bound to every address. Nothing while it is off or not bound.
+   */
+  const modelGatewayAt = (): string | undefined => {
+    const [at, port] = modelPlace === 'model'
+      ? [modelHost, modelBoundPort]
+      : modelPlace === 'api'
+        ? [apiHost, apiBoundPort]
+        : modelPlace === 'daemon' ? [boundHost === '' ? options.host : boundHost, boundPort] : [undefined, 0];
+    if (at === undefined || port === 0) return undefined;
+    const reached = at === '' || at === '0.0.0.0' ? '127.0.0.1' : at === '::' ? '::1' : at;
+    return `http://${urlHost(reached)}:${port}`;
+  };
+  const host = createHost({ ...started, modelGatewayAt, connectors: { refs: () => connectorLists.refs(), run: connectorLists.run } });
   /*
    * The client list's source, now that the host holding the connections exists,
    * and a refresh on each arrival and the departure that follows it. A socket's
@@ -2385,7 +2429,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     pluginTypes = pluginTriggerTypes(now.pluginTriggers);
     engines = now.engines ?? {};
     pluginOperations.serve(now.channels);
-    const refused = host.replace({ ...now, connectors: { refs: () => connectorLists.refs(), run: connectorLists.run } });
+    const refused = host.replace({ ...now, modelGatewayAt, connectors: { refs: () => connectorLists.refs(), run: connectorLists.run } });
     if (refused !== undefined) throw new Error(refused);
     // After the host took the fold, so a refused one offers nothing it does not serve.
     pluginOperations.serve(now.channels);
@@ -2585,7 +2629,6 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     + (users === undefined
       ? ''
       : `file access: ${options.fileAccess}${options.fileAccess === 'full' || folderCounts.length === 0 ? '' : ` (${folderCounts.map((one) => `${one.id} ${one.count} folder${one.count === 1 ? '' : 's'}`).join(', ')})`}\n`)
-    + (options.advancedTools ? 'advanced tools: offered to every session\n' : '')
     // What the session tools are offered to, and nothing where that is every
     // session: on with no provider list is the default, and a line saying so
     // is a line about nothing. Off beats a list, so it is said alone.

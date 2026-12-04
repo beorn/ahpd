@@ -88,7 +88,7 @@ THEN the daemon says so on stderr and starts with nothing kept.
 
 ### A change applies live or on restart
 
-WHEN a client changes `advancedTools`, `sessionTools`, `sessionToolsProviders`, `closedChats`, `archiveDirtyWorktree`, `pullRequestLookup`, `wire` or `mcpServers`
+WHEN a client changes `sessionTools`, `sessionToolsProviders`, `closedChats`, `archiveDirtyWorktree`, `pullRequestLookup`, `wire` or `mcpServers`
 THEN the daemon checks the value, writes it to the file and applies it at once.
 A new `wire` opens the traffic log, and new `mcpServers` go to the next session that starts.
 

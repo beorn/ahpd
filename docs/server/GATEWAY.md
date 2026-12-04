@@ -96,7 +96,7 @@ ahpd token mint --user ana --grant gateway:call --grant gateway:models --scope b
 
 A call made with such a key is charged to its scope when it names none, and refused with 403 when it names another. The scope is checked at every call, so a membership taken away stops the key without a revoke. See [Users](USERS.md#tokens-of-their-own).
 
-A session's own token is answered as that session, when the host hands sessions a token for the model gateway.
+A session's own token is answered as that session. The host makes one for each chat of a session in a machine whose profile sets `modelGateway: true`, and hands it to the agent there in place of a key; see [Models through this host's gateway](../plugins/COMPUTERS.md#models-through-this-host-s-gateway). Only a hash of it is kept, in memory. It answers for that chat until the chat closes, its host in the machine ends, the session is removed or this host stops, and is then refused like any other unknown credential. It opens no other door: `/api`, `/mcp` and the AHP port do not know it.
 
 ## Adding a provider
 
@@ -260,7 +260,7 @@ A session whose harness calls the model gateway is recorded twice: once by the s
 { "modelGateway": { "sessionCalls": "skip" } }
 ```
 
-`record` is the default.
+`record` is the default. It applies to a session's own token as to any session's call.
 
 ## Key refusals
 

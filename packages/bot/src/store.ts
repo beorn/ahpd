@@ -1,5 +1,5 @@
 import { AGENTS_FILE, makeFolder, partsOf, readAgentsFile, withAgents, writeAgentsFile } from './folder.js';
-import { BOT_BODIES, isBotColor, isSlug, withoutParts } from './record.js';
+import { BOT_BODIES, folderHere, isBotColor, isSlug, withoutParts } from './record.js';
 import type { AgentsParts, InstructionsIn, Yaml } from './agents.js';
 import type { BotRecord, KeptBot } from './record.js';
 import type { RecordChange, RecordCollection, StoredRecord } from '@ahpd/sdk';
@@ -252,7 +252,7 @@ export function botStore(
 
   /** Whether this record is from before the file was the one copy: it still carries a part. */
   const older = (one: KeptBot): boolean =>
-    one.computer === undefined
+    folderHere(one)
     && (one.name !== undefined || one.description !== undefined || one.instructions !== undefined);
 
   /**
@@ -372,11 +372,11 @@ export function botStore(
     onChange: (one) => { heard = one; },
     put: async (record) => {
       // The file has the parts by now - the provider wrote them before it got
-      // here - so the record keeps what the file cannot say. A bot on a computer
-      // keeps its parts, because this host cannot reach its file, and so does
-      // every bot of a store with no YAML: a store that writes no file has no
-      // other copy to keep them in.
-      const stored: StoredRecord = record.computer === undefined && seams.yaml !== undefined
+      // here - so the record keeps what the file cannot say. A bot whose folder
+      // is inside its machine keeps its parts, because this host cannot reach
+      // its file, and so does every bot of a store with no YAML: a store that
+      // writes no file has no other copy to keep them in.
+      const stored: StoredRecord = folderHere(record) && seams.yaml !== undefined
         ? withoutParts(record)
         : { ...record };
       writing.add(record.id);

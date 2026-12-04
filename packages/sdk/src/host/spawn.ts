@@ -16,11 +16,12 @@ import { pathsOfCall } from './toolpaths.js';
 import { deepFreeze, frozenCopy } from '../utils/frozen.js';
 import { joinTags } from '../utils/tags.js';
 import { nestedAgent } from '../sessions/nested.js';
-import type { NestedAsked } from '../sessions/nested.js';
+import type { NestedAsked, NestedGatewayOptions } from '../sessions/nested.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
-import { accessLine } from './accesslines.js';
+import { accessLine, actorOfConnection } from './accesslines.js';
 import { meter } from '../usage/meter.js';
 import { rootServersFor } from './rootservers.js';
+import { GITHUB_MCP_SERVER_NAME, githubMcpServerOf, withGitHubMcpServer, withoutSecondGitHubMcpServer } from './githubmcp.js';
 import { linkIn } from '../automations/calllinks.js';
 import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../tools/clientcalls.js';
 import { asSentAttachment } from './chatattachment.js';
@@ -283,7 +284,6 @@ export function createSpawn(ctx: HostContext): Spawn {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L1127-L1152
    */
   const raiseTurnEnd = (end: Omit<TurnEndEvent, 'type'>): void => {
-    ctx.settleInitialPrompt(end);
     const sender = end.sender ?? senderOf(end.turnId) ?? kept.sender(idOf(end.session), end.turnId);
     void fire({ ...end, type: 'turn_end', ...(sender === undefined ? {} : { sender }) });
     if (end.channel === sessions.get(end.session)?.defaultChat) ctx.settleRun(end.session, runEndingOf(end.reason));
@@ -319,6 +319,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       error: {
         errorType: typeof failure.errorType === 'string' ? failure.errorType : 'turnFailed',
         message: typeof failure.message === 'string' ? failure.message : 'The turn failed',
+        ...(isRecord(failure._meta) ? { _meta: failure._meta } : {}),
       },
       resumable: part.resumable === true,
     };
@@ -1136,9 +1137,9 @@ export function createSpawn(ctx: HostContext): Spawn {
       /*
        * A conversation that was unlisted has come back on purpose: this is a
        * session made again on the id the unlist answered with, and the mark
-       * that kept its row off every listing goes with it (`SessionStore.unlisted`).
+       * that kept its row off every listing goes with it (`SessionStore.marked`).
        */
-      if (kept.unlisted?.(own) === true) kept.setUnlisted?.(own, false);
+      if (kept.marked?.(own) === true) kept.unmark?.(own);
     }
     /*
      * And the host's own id for it, which a backend that names its conversation
@@ -1146,7 +1147,7 @@ export function createSpawn(ctx: HostContext): Spawn {
      * an unlist answered with is that conversation back on purpose, whichever
      * of the two the mark was written under.
      */
-    if (kept.unlisted?.(idOf(uri)) === true) kept.setUnlisted?.(idOf(uri), false);
+    if (kept.marked?.(idOf(uri)) === true) kept.unmark?.(idOf(uri));
   };
 
   /**
@@ -1303,6 +1304,67 @@ export function createSpawn(ctx: HostContext): Spawn {
   };
   wirePlan();
 
+  /**
+   * How one chat of a session off this host is handed the model gateway.
+   *
+   * Asked at each start of its host inside, because the profile is the
+   * machine's and the machine may have been remade since: a machine whose port
+   * does not say `modelGateway` gets nothing, and an agent whose needs mark no
+   * variable `gateway` gets nothing either, since a token nothing reads is only
+   * a credential more. A machine that does, on a host that serves no model API,
+   * is refused in a sentence, because its agent would have no key and nowhere to
+   * call. Otherwise the chat is minted a token, which replaces any it held, and
+   * the token's holder is read at each call so the owner and the scope are the
+   * session's as they are then.
+   */
+  const gatewayFor = (agent: Agent, uri: string, chatUri: string): NestedGatewayOptions => ({
+    open: async (id) => {
+      const port = options.computers;
+      if (port?.modelGateway === undefined || !await port.modelGateway(id)) return undefined;
+      const needs = Object.values(agent.machine?.() ?? {});
+      const named = (role: 'key' | 'url'): string[] => [...new Set(needs.flatMap((need) =>
+        'name' in need && need.gateway === role ? [need.name] : []))];
+      const keys = named('key');
+      const urls = named('url');
+      if (keys.length === 0 && urls.length === 0) return undefined;
+      const local = options.modelGatewayAt?.();
+      if (local === undefined) {
+        throw new Error(`computer://${id} reaches its models through this host's model gateway, and this host serves no model API; turn on modelApi, or set modelGateway to false in the machine's profile`);
+      }
+      /*
+       * The person the token's calls are held to, resolved now rather than
+       * left to whoever connects: a session that resumes after a restart runs
+       * before its owner has connected, and a holder with no person would have
+       * its calls checked against no policy at all. The users file answers for
+       * a person this process never met; an owner it does not name gets no
+       * token. The host's own session, a plugin's and one nobody owns keep the
+       * holder they always had.
+       */
+      const minted = kept.owner(idOf(uri));
+      const acting = await ctx.actingFor(minted);
+      if (acting === undefined && options.users !== undefined) {
+        accessLine(log, 'deny', actorOfConnection(undefined), {
+          action: 'gateway', machine: `computer://${id}`, owner: minted ?? 'nobody', rule: 'users', reason: 'owner-not-in-users-file',
+        });
+        throw new Error(`computer://${id} reaches its models through this host's model gateway, and the session's owner ${minted ?? 'nobody'} is not in this host's users file, so the session gets no model gateway token`);
+      }
+      const resolved = acting !== undefined && 'principal' in acting ? acting.principal : undefined;
+      const token = ctx.sessionTokens.mint(chatUri, () => {
+        const owner = kept.owner(idOf(uri));
+        const principal = (owner === undefined ? undefined : ctx.principalFor(owner)) ?? (owner === minted ? resolved : undefined);
+        const scope = charged.get(uri)?.scope;
+        return {
+          session: uri,
+          ...(owner === undefined ? {} : { owner }),
+          ...(principal === undefined ? {} : { principal }),
+          ...(scope === undefined ? {} : { scope }),
+        };
+      });
+      return { token, keys, urls, local };
+    },
+    close: (token) => { ctx.sessionTokens.drop(chatUri, token); },
+  });
+
   const spawn = async (
     agent: Agent,
     uri: string,
@@ -1364,11 +1426,13 @@ export function createSpawn(ctx: HostContext): Spawn {
      * does not serve is nothing, and the proxy starts the host the old way.
      */
     const connect = options.computers?.connect?.bind(options.computers);
+    const gateway = offHost ? gatewayFor(agent, uri, chatUri) : undefined;
     const used = machine !== undefined && (agent.runsNested === true || offHost)
       ? nestedAgent(agent, {
         plugins: plugin === undefined ? [] : [plugin],
         ...(handedAgent === undefined ? {} : { handed: () => handedAgent(agent.provider) }),
         log,
+        ...(gateway === undefined ? {} : { gateway }),
         ...(connect === undefined ? {} : {
           restart: options.nodeRestart ?? 'end',
           start: (asked: NestedAsked) => connect(asked.id, {
@@ -1405,10 +1469,22 @@ export function createSpawn(ctx: HostContext): Spawn {
      */
     const whose = kept.owner(idOf(uri));
     const team = charged.get(uri)?.scope?.team;
+    /*
+     * GitHub's MCP server, one of the host's own while root config's
+     * `githubMcpServerEnabled` is not `false` and no configured server is
+     * GitHub's (`githubmcp.ts`). It joins before the record narrows the map,
+     * so a record that lists its servers names it to have it; a record that
+     * names it while the host holds none of that name is not refused for it,
+     * because a person who turned the key off has not broken their records.
+     */
+    const github = bare ? undefined : githubMcpServerOf(ctx.rootConfig);
+    const hostServers = withGitHubMcpServer(options.mcpServers, github);
+    const addedGitHub = hostServers === options.mcpServers ? undefined : github;
+    const named = options.agentMcpServers?.(agent.provider);
     const rootServers = bare ? {} : await rootServersFor({
-      servers: options.mcpServers,
+      servers: hostServers,
       agent: agent.provider,
-      named: options.agentMcpServers?.(agent.provider),
+      named: named?.filter((name) => name !== GITHUB_MCP_SERVER_NAME || hostServers?.[GITHUB_MCP_SERVER_NAME] !== undefined),
       vault: options.vault,
       work: {
         ...(whose === undefined ? {} : { owner: whose }),
@@ -1467,7 +1543,7 @@ export function createSpawn(ctx: HostContext): Spawn {
      * reach every backend through here, including the ones that cannot load a
      * plugin at all.
      */
-    const servers = bare ? {} : ctx.mcpFor(uri, rootServers);
+    const servers = bare ? {} : withoutSecondGitHubMcpServer(ctx.mcpFor(uri, rootServers), addedGitHub);
     /*
      * The client plugin copies this chat's agent is handed, and a note of
      * which they were.

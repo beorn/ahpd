@@ -3,6 +3,7 @@ import { hostAgent, mayUseAgent, ownershipOf } from '../agents/usable.js';
 import type { Agent } from '../types/agent.js';
 import type { Connection, Credential } from '../types/host.js';
 import type { Bag } from '../types/common.js';
+import type { Owner } from '../types/usage.js';
 import type { HostContext } from './context.js';
 
 /**
@@ -81,6 +82,8 @@ export interface Auth {
   agentsFor(connection: Connection, list: unknown): unknown;
   /** A token any connected client authenticated for a resource and the scopes asked for, unexpired, for the host's own work. */
   getAuthToken(resource: string, scopes?: readonly string[]): string | undefined;
+  /** The same, from a connection of one owner only; with no users file every connection is the one nobody. */
+  getAuthTokenFor(owner: Owner | undefined, resource: string, scopes?: readonly string[]): string | undefined;
   advertised(): Set<string>;
   metadataFor(resource: string): Bag;
   authRequiredChannel(resource: string, connection: Connection): string;
@@ -158,16 +161,25 @@ export function createAuth(ctx: HostContext): Auth {
    * host-wide store any client authenticated into.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostAuthenticationService.ts#L267-L273
    */
-  const getAuthToken = (resource: string, scopes: readonly string[] = []): string | undefined => {
+  const tokenWhere = (resource: string, scopes: readonly string[], accept: (connection: Connection) => boolean): string | undefined => {
     // A person's sign-in is not a credential the host spends on its own work:
     // one client's sign-in must not become another client's session.
     if (options.users !== undefined && resource === authenticationResource()) return undefined;
     for (const connection of connections) {
+      if (!accept(connection)) continue;
       const held = storedAuthToken(connection.tokens, resource, scopes);
       if (held !== undefined) return held.token;
     }
     return undefined;
   };
+  const getAuthToken = (resource: string, scopes: readonly string[] = []): string | undefined =>
+    tokenWhere(resource, scopes, () => true);
+  /**
+   * A token lent by a connection of this owner, never another person's. Where
+   * there is no users file nobody has an owner, and any lent token matches.
+   */
+  const getAuthTokenFor = (owner: Owner | undefined, resource: string, scopes: readonly string[] = []): string | undefined =>
+    tokenWhere(resource, scopes, (connection) => ctx.ownerFor(connection) === owner);
 
   /** Every resource identifier any agent here advertised, and the host's own sign-in, which its refusals name. */
   const advertised = (): Set<string> => {
@@ -218,5 +230,5 @@ export function createAuth(ctx: HostContext): Auth {
     return ROOT;
   };
 
-  return { authenticationResource, resourcesOf, agentsFor, getAuthToken, advertised, metadataFor, authRequiredChannel, subscribedAs };
+  return { authenticationResource, resourcesOf, agentsFor, getAuthToken, getAuthTokenFor, advertised, metadataFor, authRequiredChannel, subscribedAs };
 }

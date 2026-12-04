@@ -4,6 +4,7 @@ import { changesetReducer } from '@microsoft/agent-host-protocol';
 import type { ChangesetAction, ChangesetFile } from '@microsoft/agent-host-protocol';
 import { idOf, Status, uriFor } from '../sessions/catalog.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
+import { artifactIntegrationsOn } from '../vscoderootconfig.js';
 import { normalizeScopes } from './auth.js';
 import { chatIdFor, chatOfCanvas } from './channels.js';
 import { chatUriFormatOf, mintPeerChatUri } from '../vscode/chatminting.js';
@@ -711,7 +712,7 @@ export function createChangesets(ctx: HostContext): Changesets {
       ? undefined
       : getAuthToken(String(options.github.resource.resource ?? ''), normalizeScopes(options.github.resource.scopes_supported));
     const github = options.github !== undefined && typeof owner === 'string' && typeof repo === 'string'
-      ? { ask: options.github, owner, repo, ...(token === undefined ? {} : { token }) }
+      ? { ask: options.github, owner, repo, ...(token === undefined ? {} : { token }), ...(artifactIntegrationsOn(ctx.rootConfig) ? { agentMergePaused: true } : {}) }
       : undefined;
     const held = sessions.get(uri);
     const lead = held && leadOf(held);

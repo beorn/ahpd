@@ -1930,21 +1930,14 @@ describe('a tool a person calls with no session', () => {
     expect(Object.keys(offered(host, { root: true }))).toEqual(eleven);
   });
 
-  it('leaves out a tool that says nothing, and an advanced one while the host forbids them', async () => {
+  it('leaves out a tool that says nothing', async () => {
     const plain: HostTool = {
       definition: { name: 'plain_tool', title: 'Plain', description: 'Not offered to a person.', inputSchema: { type: 'object', properties: {} } },
       run: () => 'plain',
     };
-    const advanced: HostTool = {
-      definition: { name: 'advanced_tool', title: 'Advanced', description: 'Advanced, and sessionless.', inputSchema: { type: 'object', properties: {} } },
-      sessionless: true,
-      advancedPermission: true,
-      run: () => 'advanced',
-    };
-    const { host, users } = hosting([plain, advanced]);
+    const { host, users } = hosting([plain]);
     const names = Object.keys(offered(host, { principal: await principal(users, 'member') }));
     expect(names).not.toContain('plain_tool');
-    expect(names).not.toContain('advanced_tool');
     expect(names).toHaveLength(11);
   });
 

@@ -270,12 +270,8 @@ export interface Config {
    */
   tokensPerPerson?: number;
   /**
-   * Whether a tool that declares `advancedPermission` is offered to sessions.
-   *
-   * False, so those tools are absent until this says otherwise: a plugin that
-   * starts containers on this host contributes them only to a host that asked
-   * for them. A tool that declares nothing is unaffected, and the reference
-   * host's own set declares nothing.
+   * Deprecated, and dropped in 0.18: true sets the option `tools` of the
+   * `@ahpd/computer` plugin, which turns the computer tools on.
    */
   advancedTools?: boolean;
   /**
@@ -1020,6 +1016,15 @@ export const customizationStatePath = (): string => join(configDir(), 'customiza
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostBootstrap.ts#L136
  */
 export const rootConfigPath = (): string => join(configDir(), 'root-config.json');
+
+/**
+ * Where the artifact integration ledger is kept between starts.
+ *
+ * Beside the root config, as VS Code's host keeps `artifact-integrations.json`
+ * in the folder of its root config file.
+ * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentServiceComposition.ts#L353-L354
+ */
+export const artifactIntegrationsPath = (): string => join(configDir(), 'artifact-integrations.json');
 
 /**
  * The one file an earlier daemon kept every automation in.

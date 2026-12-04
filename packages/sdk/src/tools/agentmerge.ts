@@ -1,3 +1,4 @@
+import { artifactIntegrationsOn } from '../vscoderootconfig.js';
 import type { AgentMergeCIRequest, AgentMergeOverridesInput, AgentMergeToolAccessor, HostTool, ToolCall } from '../types/host.js';
 
 /**
@@ -95,7 +96,7 @@ export const agentMergeTools = (): HostTool[] => definitions.map((definition): H
   definition,
   deferLoading: true,
   // Artifact integrations pause Agent Merge, as VS Code's `isAgentMergeEnabled` does.
-  isEnabledForSession: ({ rootConfig }) => rootConfig?.artifactIntegrations !== true,
+  isEnabledForSession: ({ rootConfig }) => !artifactIntegrationsOn(rootConfig),
   run: async (input: Record<string, unknown>, at: ToolCall): Promise<string> => {
     const accessor = accessorAt(at);
     switch (definition.name) {

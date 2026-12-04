@@ -103,32 +103,6 @@ describe('tools the host contributes', () => {
     expect(empty.serverTools).toBeUndefined();
   });
 
-  it('withholds a tool that declares it needs advanced permission', async () => {
-    const tool = (name: string, advancedPermission?: boolean) => ({
-      definition: { name, description: name, inputSchema: { type: 'object' as const, properties: {} } },
-      ...(advancedPermission === undefined ? {} : { advancedPermission }),
-      run: () => `${name} ran`,
-    });
-    const names = async (advancedTools: boolean) => {
-      const host = createHost({
-        path: WORK, agents: [claude({ paths: [WORK] })], ...machine(),
-        tools: [tool('launch_rocket', true), tool('peek')],
-        advancedTools,
-      });
-      const client = host.accept(peer());
-      await client.handle(hello(['0.9.0']));
-      await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/marked', provider: 'claude' } });
-      const state = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/marked' } }) as {
-        snapshot: { state: { serverTools?: { name: string }[] } };
-      }).snapshot.state;
-      return state.serverTools?.map((one) => one.name);
-    };
-
-    // Absent, not refused: a model is never offered a tool the host did not permit.
-    expect(await names(false)).toEqual(['peek']);
-    expect(await names(true)).toEqual(['launch_rocket', 'peek']);
-  });
-
   it('hands them to the backend as a server it can call', async () => {
     const { held } = await withTools();
     // On the host's in-process server, which the session hands the CLI it starts.
@@ -1438,6 +1412,13 @@ describe('the MCP servers a session is offered', () => {
     return { seen, agent };
   };
 
+  /**
+   * GitHub's MCP server turned off, as a start reads it back from root config,
+   * so a case here reads the host's configured servers and the plugins' alone.
+   * `github-mcp-server.test.ts` holds the cases about that server.
+   */
+  const githubOff = { rootConfigStore: { read: () => ({ githubMcpServerEnabled: false }), write: () => {} } };
+
   /** What one session's backend was given, on a host holding these servers. */
   const offered = async (mcpServers: Record<string, McpServer> | undefined) => {
     const { seen, agent } = recording();
@@ -1445,6 +1426,7 @@ describe('the MCP servers a session is offered', () => {
       path: WORK,
       agents: [agent],
       ...machine(),
+      ...githubOff,
       ...(mcpServers === undefined ? {} : { mcpServers }),
     });
     const client = host.accept(peer());
@@ -1484,6 +1466,7 @@ describe('the MCP servers a session is offered', () => {
       path: WORK,
       agents: [agent],
       ...machine(),
+      ...githubOff,
       get mcpServers() { return held; },
     });
     const client = host.accept(peer());
@@ -1603,6 +1586,7 @@ describe('the MCP servers a session is offered', () => {
       path: dir,
       agents: [agent],
       ...machine(),
+      ...githubOff,
       mcpServers: { a: { type: 'stdio', command: 'host-a' }, b: { type: 'stdio', command: 'host-b' } },
       clientPlugins: clientPluginsIn(join(dir, 'copies'), () => host.clients),
     });

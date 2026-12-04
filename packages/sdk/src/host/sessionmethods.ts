@@ -1654,7 +1654,9 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           // A `disposable:<profile>` setting is a machine made for this
           // session, with this harness's needs and this folder, before the
           // backend is started with it.
-          await placedIn(uri, provider, config, running, ownerFor(connection), progress);
+          // A machine the agent keeps for a record of its own - a bot's - is
+          // found for this session rather than made for it.
+          await placedIn(uri, provider, config, running, ownerFor(connection), progress, placed?.machine);
           // This connection's tokens and no other's. A client that pushed
           // nothing gets a session on the daemon's own credentials, which is
           // how every session worked before there was anything to push.

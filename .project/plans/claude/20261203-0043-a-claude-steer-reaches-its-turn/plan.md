@@ -1,7 +1,7 @@
 ---
 title: A Claude steer reaches its turn
 domain: claude
-status: active
+status: built
 priority: high
 created: 2026-12-03
 revalidated: 2026-12-03

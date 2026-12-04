@@ -1,7 +1,7 @@
 ---
 title: A quiet ACP server ends its turn
 domain: acp
-status: active
+status: built
 priority: high
 created: 2026-11-28
 revalidated: 2026-11-28

@@ -6,7 +6,7 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { rootSandboxConfig, sessionSandboxConfig } from '../sandbox.js';
 import { SANDBOX_ENABLED_KEY } from '../types/sandbox.js';
 import type { Scope } from '../usage/scopes.js';
-import type { BroughtBack } from '../types/computers.js';
+import type { BroughtBack, MachineKeeper } from '../types/computers.js';
 import type { Principal } from '../types/users.js';
 import type { Owner } from '../types/usage.js';
 import type { GitDir } from '../types/worktrees.js';
@@ -40,6 +40,7 @@ export interface Machines {
     where: string | undefined,
     owner?: Owner,
     progress?: (message: string) => void,
+    keep?: MachineKeeper,
   ): Promise<void>;
 }
 
@@ -551,6 +552,11 @@ export function createMachines(ctx: HostContext): Machines {
    * `progress` is what the machine maker says its steps with, and travels to
    * the port as it was handed here: the host gives it only to a create a
    * client follows under a progress token.
+   *
+   * `keep` is the record the machine is kept for, where the session's agent
+   * placed it in one: the port finds the record's machine rather than making
+   * one for this session, its owner is the record's, and it is not marked to
+   * go with this session, because the record's other sessions run in it.
    */
   const placedIn = async (
     uri: string,
@@ -559,6 +565,7 @@ export function createMachines(ctx: HostContext): Machines {
     where: string | undefined,
     owner?: Owner,
     progress?: (message: string) => void,
+    keep?: MachineKeeper,
   ): Promise<void> => {
     const said = computerSource(config.computer);
     if (said === undefined) return;
@@ -583,10 +590,12 @@ export function createMachines(ctx: HostContext): Machines {
       options.managedSettingsSandbox,
       undefined,
     ).enabled === 'on';
+    const payer = keep?.owner ?? owner;
     const machine = await openComputer(options.computers, said, {
       session: uri,
       provider,
-      ...(owner === undefined ? {} : { owner }),
+      ...(payer === undefined ? {} : { owner: payer }),
+      ...(keep === undefined ? {} : { keeper: keep.keeper }),
       ...(scope?.team === undefined ? {} : { team: scope.team }),
       ...(scope?.project === undefined ? {} : { project: scope.project }),
       ...(where === undefined ? {} : { folder: where }),
@@ -599,7 +608,7 @@ export function createMachines(ctx: HostContext): Machines {
     // The machine's own label, kept here because the port cannot be asked for
     // it: what `leavesWith` reads to know the machine goes with the session.
     const made = computerId(machine);
-    if (said.startsWith('disposable:') && made !== undefined) disposables.add(made);
+    if (said.startsWith('disposable:') && made !== undefined && keep === undefined) disposables.add(made);
     config.computer = machine;
   };
 

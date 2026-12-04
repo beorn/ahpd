@@ -41,7 +41,6 @@ const ALLOWED: readonly Entry[] = [
   ['host/auth.ts', 'if (options.users === undefined) return list;', 'identity', 'which auth resources to advertise'],
   ['host/auth.ts', 'if (options.users !== undefined && resource === authenticationResource()) return undefined;', 'identity', 'the sign-in resource is not an agent credential'],
   ['host/auth.ts', 'if (options.users !== undefined) out.add(authenticationResource());', 'identity', 'advertises the sign-in resource'],
-  ['host/automations.ts', "if (requester !== undefined && options.users !== undefined && owner?.startsWith('user:') === true && person !== undefined && !person.can('session:create')) {", 'grant', "an automation's owner, not a connection (806f0ee5)"],
   ['host/automations.ts', "if (options.users !== undefined && computerSource(config.computer) !== undefined && owner?.startsWith('user:') === true) {", 'grant', "an automation's owner, not a connection (806f0ee5)"],
   ['host/automations.ts', "if (options.users !== undefined && owner?.startsWith('user:') === true) {", 'identity', 'whether an automation has a person as owner', 2],
   ['host/automations.ts', 'if (owner === undefined && options.users !== undefined) return [];', 'identity', "whose windows an automation owner's MCP sign-in is asked of; no grant is decided (#463 sync, upstream connectionsOf)"],
@@ -63,6 +62,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/handshake.ts', 'if (target === undefined && options.users !== undefined && resource === authenticationResource()) {', 'identity', 'sign-in'],
   ['host/handshake.ts', 'const held = await options.users.verify(token);', 'identity', 'sign-in'],
   ['host/handshake.ts', 'resources: [options.users.resource],', 'identity', 'where to sign in', 2],
+  ['host/handshake.ts', 'const lendsTo = (session: string): boolean => options.users === undefined || connection.root === true', 'grant', "who may lend a token to a session's MCP server, an owner rule; with no directory there is no second person"],
   ['host/lifecycle.ts', 'if (!heldToGrants(sender, options.users !== undefined)) return true;', 'grant', 'a transcript excerpt, through heldToGrants'],
   ['host/lifecycle.ts', 'const checked = { hasDirectory: ctx.options.users !== undefined };', 'grant', 'mayUseAgent; with no directory every agent is the host’s'],
   ['host/owners.ts', 'if (options.users === undefined) return undefined;', 'identity', 'a session records no owner with no directory'],
@@ -79,9 +79,10 @@ const ALLOWED: readonly Entry[] = [
   ['host/spawn.ts', 'people: options.users !== undefined,', 'identity', 'whether the host has people'],
   ['host/spawn.ts', 'reach: reachOfCaller(who, ctx.options.users !== undefined),', 'grant', "a declared tool path is held to the caller's own file rules (bounded) or trusted like the host (unbounded), through reachOfCaller (#39713 slice 2); the same read also names the actor the tool doors' access lines carry"],
   ['host/tooling.ts', 'if (options.users === undefined) return undefined;', 'identity', "the person a chat's turn acts for"],
-  ['host/tooling.ts', 'const hasDirectory = options.users !== undefined;', 'grant', 'mayUseAgent; with no directory every agent is the host’s'],
-  ['host/tooling.ts', 'if (!heldToGrants(caller, options.users !== undefined)) return true;', 'grant', 'callerMay: a tool caller, not a connection (806f0ee5), through heldToGrants'],
-  ['host/tooling.ts', "const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);", 'identity', "who a session's host tool call acts for, when this process has not met the session's owner since a restart"],
+  ['host/tooling.ts', 'const hasDirectory = options.users !== undefined;', 'grant', 'mayUseAgent, which asks heldToGrants'],
+  ['host/tooling.ts', 'if (!heldToGrants(caller, options.users !== undefined)) return true;', 'grant', 'callerMay, a sessionless tool call, through heldToGrants'],
+  ['host/owners.ts', "const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);", 'identity', "who work on a session acts for - a host tool call, a model gateway token - when this process has not met the session's owner since a restart"],
+  ['host/spawn.ts', 'if (acting === undefined && options.users !== undefined) {', 'identity', "a model gateway token for a session whose owner the users file does not name"],
 ];
 
 const key = (file: string, line: string): string => `${file}\u0000${line}`;

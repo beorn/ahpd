@@ -1,7 +1,7 @@
 ---
 title: A plugin's failure is recorded without its secrets
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-12-02
 revalidated: 2026-12-02

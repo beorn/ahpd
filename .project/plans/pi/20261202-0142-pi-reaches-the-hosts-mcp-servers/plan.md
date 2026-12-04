@@ -1,7 +1,7 @@
 ---
 title: pi reaches the host's MCP servers
 domain: pi
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

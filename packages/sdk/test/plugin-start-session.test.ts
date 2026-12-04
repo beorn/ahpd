@@ -71,7 +71,7 @@ async function open(host: ReturnType<typeof createHost>, who: string) {
  */
 function starting(tokens: Record<string, Grant[]>, over: Partial<HostOptions> = {}) {
   const sessions = over.sessions ?? memorySessions();
-  const { host: plugin, contribution } = pluginHost('bots', context());
+  const { host: plugin, contribution } = pluginHost('bots', context(), { sessions: () => sessions });
   const base: HostOptions = {
     path: DIR,
     agents: [claude({ paths: [DIR] })],
@@ -355,6 +355,160 @@ it('durably settles the initial prompt after its actual terminal event', async (
     vi.useRealTimers();
     await (closing ?? host.close());
   }
+});
+
+it('makes no backend when the plugin\'s door rejects, and keeps the reservation', async () => {
+  const order: string[] = [];
+  const { plugin, sessions } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  let named = '';
+
+  const failure = await refused(plugin.startSession({ owner: 'user:soft', provider: 'watched', prompt: 'Say hello' }, async (one) => {
+    named = one;
+    throw new Error('nobody is listening');
+  }));
+
+  // The plugin never durably learned the name, so nothing ran.
+  expect(failure?.message).toBe('nobody is listening');
+  expect(order).toEqual([]);
+  expect(sessions.creation(idOf(named))).toMatchObject({ phase: 'reserved', initialPrompt: 'pending', prompt: 'Say hello' });
+  // And the owner of that reservation is still answered, without a restore.
+  expect(await plugin.sessionOwner(named)).toBe('user:soft');
+  expect(await plugin.sessionOwner(`${named}x`)).toBeUndefined();
+});
+
+it('waits for a door that answers a promise before it makes a backend', async () => {
+  const order: string[] = [];
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+
+  await plugin.startSession({ owner: 'user:soft', provider: 'watched', prompt: 'Say hello' }, async () => {
+    await new Promise((done) => { setTimeout(done, 20); });
+    order.push('saved');
+  });
+
+  expect(order).toEqual(['saved', 'spawn']);
+});
+
+it('keeps the session reserved and on disk while the door runs, and complete after the start', async () => {
+  const { plugin, sessions } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched([])] });
+  const seen: unknown[] = [];
+
+  const uri = await plugin.startSession({ owner: 'user:soft', provider: 'watched', prompt: 'Say hello', instructions: ['be brief'] }, (one) => {
+    seen.push(sessions.creation(idOf(one)), sessions.owner(idOf(one)), sessions.uri?.(idOf(one)));
+  });
+
+  expect(seen).toEqual([
+    { phase: 'reserved', initialPrompt: 'pending', prompt: 'Say hello', instructions: ['be brief'] },
+    'user:soft',
+    uri,
+  ]);
+  expect(sessions.creation(idOf(uri))?.phase).toBe('complete');
+  // The prompt was sent, and its turn ending settles it.
+  expect(['admitted', 'settled']).toContain(sessions.creation(idOf(uri))?.initialPrompt);
+  await until(() => sessions.creation(idOf(uri))?.initialPrompt === 'settled', 'the first prompt settling');
+});
+
+it('keeps a start with no prompt as none', async () => {
+  const { plugin, sessions } = await startingWith({ soft: ['session:create'] }, 'soft');
+  const uri = await plugin.startSession({ owner: 'user:soft' });
+  expect(sessions.creation(idOf(uri))).toEqual({ phase: 'complete', initialPrompt: 'none' });
+});
+
+it('finishes a reserved session under the same URI, with one backend and one first prompt', async () => {
+  const order: string[] = [];
+  const { plugin, sessions } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  let uri = '';
+  await refused(plugin.startSession({ owner: 'user:soft', provider: 'watched', prompt: 'Say hello' }, (one) => {
+    uri = one;
+    throw new Error('crashed');
+  }));
+  expect(order).toEqual([]);
+
+  const again = await plugin.startSession({ owner: 'user:soft', resume: uri });
+
+  expect(again).toBe(uri);
+  expect(order).toEqual(['spawn']);
+  expect(sessions.creation(idOf(uri))?.phase).toBe('complete');
+  // A second resume of a complete session answers the URI and starts nothing.
+  expect(await plugin.startSession({ owner: 'user:soft', resume: uri })).toBe(uri);
+  await until(() => sessions.creation(idOf(uri))?.initialPrompt === 'settled', 'the first prompt settling');
+  expect(await plugin.startSession({ owner: 'user:soft', resume: uri })).toBe(uri);
+  expect(order).toEqual(['spawn']);
+});
+
+it('sends the first prompt once when a resume finishes a start', async () => {
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft');
+  let uri = '';
+  await refused(plugin.startSession({ owner: 'user:soft', prompt: 'Say resumed hello' }, (one) => {
+    uri = one;
+    throw new Error('crashed');
+  }));
+  await plugin.startSession({ owner: 'user:soft', resume: uri });
+  await plugin.startSession({ owner: 'user:soft', resume: uri });
+  await until(() => sdk.said.some((line) => line.includes('Say resumed hello')), 'the first turn');
+  expect(sdk.said.filter((line) => line.includes('Say resumed hello'))).toHaveLength(1);
+});
+
+it('never sends a first prompt the row says may have gone', async () => {
+  const { plugin, sessions } = await startingWith({ soft: ['session:create'] }, 'soft');
+  let uri = '';
+  await refused(plugin.startSession({ owner: 'user:soft', prompt: 'Say gone hello' }, (one) => {
+    uri = one;
+    throw new Error('crashed');
+  }));
+  // A crash after the host wrote `admitted` and before it knew the send landed.
+  sessions.setCreation(idOf(uri), { ...sessions.creation(idOf(uri))!, phase: 'admitted', initialPrompt: 'admitted' });
+
+  expect(await plugin.startSession({ owner: 'user:soft', resume: uri })).toBe(uri);
+  expect(sdk.said.some((line) => line.includes('Say gone hello'))).toBe(false);
+});
+
+it('refuses a resume by anyone but the owner, and by a plugin for a URI it never reserved', async () => {
+  const { plugin, host, sessions } = await startingWith({ soft: ['session:create'], ben: ['session:create'] }, 'soft');
+  await open(host, 'ben');
+  let uri = '';
+  await refused(plugin.startSession({ owner: 'user:soft', prompt: 'Say hello' }, (one) => {
+    uri = one;
+    throw new Error('crashed');
+  }));
+
+  const other = await refused(plugin.startSession({ owner: 'user:ben', resume: uri }));
+  const unknown = await refused(plugin.startSession({ owner: 'user:soft', resume: 'ahp-session:/never' }));
+  // Fork (#39008): the typed OWNED_CREATION_NOT_FOUND (-32013), one answer for both.
+  expect(other?.code).toBe(-32013);
+  expect(unknown?.code).toBe(-32013);
+  expect(sessions.creation(idOf(uri))?.phase).toBe('reserved');
+});
+
+it('refuses a resume that carries more than its owner and its URI, or a door', () => {
+  const { plugin } = starting({ soft: ['session:create'] });
+
+  expect(() => plugin.startSession({ owner: 'user:soft', resume: 'ahp-session:/a', prompt: 'more' } as never))
+    .toThrow(/owner and resume only/);
+  expect(() => plugin.startSession({ owner: 'user:soft', resume: 'ahp-session:/a' }, () => {}))
+    .toThrow(/no door for a session that already has its name/);
+  expect(() => plugin.startSession({ owner: 'user:soft', resume: '' } as never)).toThrow(/the exact URI/);
+});
+
+it('makes one session when a resume comes while the original start is still in its door', async () => {
+  const order: string[] = [];
+  const { plugin } = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched(order)] });
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let named = '';
+  const origin = plugin.startSession({ owner: 'user:soft', provider: 'watched', prompt: 'Say hello' }, async (one) => {
+    named = one;
+    await held;
+  });
+  await until(() => named !== '', 'the door being called');
+
+  const resumed = plugin.startSession({ owner: 'user:soft', resume: named });
+  await new Promise((done) => { setTimeout(done, 30); });
+  expect(order).toEqual([]);
+  release();
+
+  expect(await origin).toBe(named);
+  expect(await resumed).toBe(named);
+  expect(order).toEqual(['spawn']);
 });
 
 it('refuses a door that is not a function, at the boundary', () => {

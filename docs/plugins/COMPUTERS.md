@@ -397,6 +397,7 @@ The plugin's `ssh` option says how `ssh` is run:
 | `ssh.connectTimeout` | Seconds ssh is given to reach a box. 30 when absent, VS Code's handshake bound for an ssh host. |
 | `ssh.pollSeconds` | Seconds between checks of each box. Absent, only a listing moves the up-time meter. |
 | `ssh.vaultKey` | How a `vault` key reaches ssh: `agent`, the default, or `file`. |
+| `ssh.proxyForward` | What the forward to this host's model gateway lands on in a VM from a profile with `modelGateway`: `port`, the default, or `socket`. See [Models through this host's gateway](#models-through-this-host-s-gateway). |
 
 `ssh.machines` is no longer read. A configuration that still holds it loads, the log gives one line per entry with the login and the create that take its place, and `ahpd doctor` warns about it.
 
@@ -570,6 +571,8 @@ A need is delivered as a bind mount, an environment variable, a file copied in, 
 | `gitGuard` | `fetch` (default), `open` | How a repository's git directory is guarded in a session's machine. `fetch` gives the machine a git directory of its own, in a volume named after the machine, and mounts nothing of this host's but the repository's `objects/` read-only: the machine commits in its own repository, as the host user's uid:gid, and ahpd fetches the work back into this host's repository. `open` mounts this host's git directory writable in the machine, which is the operator's own choice for a machine they trust with it; for a session at the repository root that leaves the image's user, and a worktree's directory is still run as the host user. See [Disposable machines](#disposable-machines). |
 | `sessionTree` | `shared` (default), `copy` | Whether the session's folder reaches the machine as this host's own tree or as a checkout of the machine's own. `shared` mounts this host's tree at the same path read-write, so the host sees an agent's edit as it is made; `copy` mounts the machine's git volume at that path instead, holding a working tree and its `.git` together, with nothing of this host's tree bound, so the agent's work reaches this host only through the fetch. Needs `sessionFolder`, which is what puts a folder there at all, and needs the folder to be in a repository: a folder with none is refused rather than given an empty volume. |
 | `nestedDelete` | `inside` (default), `record` | What deleting a nested session that ran in a machine from the profile, and is not running, does to the copy inside. `inside` starts the machine's own host, disposes that session there, then deletes the record here; with no machine the record goes and a line says the copy went with the machine. `record` deletes the record here and leaves the machine's copy where it is, for a machine somebody works in by hand and comes back to. Any other value refuses the plugin when the options are read. |
+| `modelGateway` | `false` (default), `true` | Whether a session in a machine from the profile reaches its models through this host's [model gateway](../server/GATEWAY.md), with a token of its own and no provider key. Taken by a profile whose machines are off this host: another box's Docker and a VM. See [Models through this host's gateway](#models-through-this-host-s-gateway). |
+| `modelGatewayUrl` | a URL | Where a container on another box's Docker reaches this host's model gateway, needed with `modelGateway` on such a profile. A VM gets a forward over its ssh and needs none. |
 
 ```json
 { "profiles": { "bots": { "agents": ["claude"], "state": "volume", "stateScope": "shared" } } }
@@ -760,6 +763,45 @@ A VM that does not come up (no address, no ssh, a cloud-init that failed, or a t
 
 A VM can be held: writing `suspended` to its [state](#state) pauses it where it is, and `running` lets it go on. A suspended VM is not up, so its up-time stretch closes when it is held and a new one opens when it goes on. Its owner pays only for the time it runs. Stopping a VM asks the guest to shut down, and cuts it off when it has not within a minute. Removing one brings its work back first, as [Disposable machines](#disposable-machines) says, then removes the VM and its disk.
 
+### Models through this host's gateway
+
+A machine off this host uses its own harness and configuration by default: whatever key or sign-in its agent finds there. A profile with `modelGateway: true` has its sessions call their models through this host's [model gateway](../server/GATEWAY.md) instead, so no provider key leaves this host. An ssh box and a joined node have no profile, and keep their own setup.
+
+```json
+{ "plugins": [{ "name": "@ahpd/computer", "options": {
+  "ssh": { "proxyForward": "port" },
+  "profiles": {
+    "vm": { "runtime": "libvirt", "server": "dev02", "agents": ["claude"], "modelGateway": true },
+    "far": { "server": "dev02", "agents": ["claude"], "modelGateway": true, "modelGatewayUrl": "https://ahpd.example.com:37537" }
+  }
+} }] }
+```
+
+Each start of a session's host in such a machine gets a token of its own, made for that chat and kept only in this host's memory. An agent marks the variables it reads its key and its base URL from: Claude Code reads `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. The machine gets the token in the key variable, the gateway's URL in the base URL variable, and nothing else for them: a profile's or the plugin's `needs` value for either is not given, and an agent made from a record is handed its record without its secret fields. An agent that marks no such variable, an ACP agent among them, gets no token and runs with whatever the machine has.
+
+| Machine | How it reaches the gateway | How the token gets there |
+| --- | --- | --- |
+| A VM | A reverse forward (`ssh -R`) on the session's own ssh, so nothing listens on a public address. With `ssh.proxyForward: "port"` it is a random port on the VM's loopback, tried again on another port when it is taken, five starts in all; with `"socket"` it is a unix socket under `/tmp`, which the host in the VM relays to a loopback port of its own and removes when it ends. | As the first line on the ssh's stdin, which a `sh -c` in front of the host reads and exports. It is never in a command line on either host. |
+| A container on another box's Docker | `modelGatewayUrl`, which must reach this host's model API from that box. | By name, as every variable there is: the value is in the `docker` program's environment and never in its arguments. |
+
+The token works for that chat's model calls alone, charged to the session's owner and checked against the owner's policies, as [Session calls](../server/GATEWAY.md#session-calls) says. It stops working when the chat closes, when its host in the machine ends, when the session is removed, and when this host stops.
+
+The gateway is the [model API](../server/GATEWAY.md#turning-it-on), so `modelApi` must be on. A session on such a machine while it is off is refused at start:
+
+```text
+computer://<id> reaches its models through this host's model gateway, and this host serves no model API; turn on modelApi, or set modelGateway to false in the machine's profile
+```
+
+A session on another box's Docker whose profile names no URL is refused at start:
+
+```text
+computer://<id> reaches its models through this host's model gateway, and its profile names no modelGatewayUrl that its box reaches this host at
+```
+
+`modelGatewayUrl` carries the token over the network, in clear unless it is `https`. Put the model API behind TLS, or on a network only this host and the box share.
+
+The gateway routes the model name the agent sends, as it does for any caller. Serve that name in `modelGateway.models`, or run the agent with a name the gateway serves, as [How a name is routed](../server/GATEWAY.md#how-a-name-is-routed) says.
+
 ## Disposable machines
 
 A profile that sets `disposable: true` has no machine until a session starts. It is offered in the session's `computer` picker as `disposable:<profile>`, labelled with the profile's title, and the machine is made at session start from the profile, that session's harness needs and, where the profile says so, the session's folder mounted at the same path:
@@ -816,6 +858,22 @@ A `disposableAlone` machine is refused as well to a session whose owner is not t
 
 A disposable machine's state lives in its profile's state volume, so a second disposable machine of one profile and owner, or of one shared profile, finds the state the first left and copies nothing; see [Agent state](#agent-state).
 
+### A bot's machine
+
+A bot that names `disposable:<profile>` gets a machine of its own, kept for it rather than for a session. The machine is labelled `ahpd.keeper=bot:<slug>` and carries no `ahpd.disposable` label, so every talk with the bot runs in it, no `disposableDelay` after a talk removes it, and a restarted daemon finds it by the label. The first talk makes it; a later talk finds it, and starts it again where it was stopped. Its owner is the bot's owner, who pays for the time it is up, and it is removed when the bot is deleted. Its state volumes are named for the bot - [Agent state](#agent-state).
+
+Before a bot is kept, the bot plugin asks this plugin about its one value, through the host. It answers whether the value can be used and where the bot's folder is:
+
+| Value | Answer |
+| --- | --- |
+| `disposable:<profile>` on this host's Docker with `sessionFolder` | `mounted`: the bot's folder on this host is mounted at the same path |
+| `disposable:<profile>` with no `sessionFolder`, on a VM or on another host's Docker | `inside`: the folder is only in the machine |
+| `computer://<id>` that binds a folder above the bot's folder at its own path | `mounted` |
+| `computer://<id>` that mounts nothing of it | `inside`, as on a VM |
+| A profile this host has not, one that is not disposable, a machine that is not there, or a machine labelled for another bot | A refusal, in a sentence |
+
+For a folder inside a machine the host reads and writes the bot's `AGENTS.md` there with `cat` and `printf` in a `sh`, the path and the text passed as arguments. It does so only in the bot's own machine: the one labelled for it, or a `computer://` machine labelled for no other bot. No answer here lists or names any other machine.
+
 **A hand-written copy-in is paid on every create**, so a disposable profile prefers a state volume or a mount. A need delivered as a copy is paid again for every session's machine and lost with it, which is the opposite of what a profile picked per session wants.
 
 **Stopping the daemon stops the waiting, not the machines.** A machine a session has just left is read back before ahpd exits, so what it committed is on the host rather than only in a machine the next start finds. A removal that is already running is waited for before ahpd exits, so the machine it was removing is gone rather than half removed, and a disposal timer that has not fired yet is cleared, so nothing is removed after the daemon has gone. A machine with nobody in it is left exactly where it is. A later start reads those machines as any start does: the ones whose session it still holds are adopted, and their delay starts again when that session leaves. An inner host a dev container session started is ended with the daemon rather than left running in the machine.
@@ -848,6 +906,8 @@ Each provider has its own state volume, the variants of one plugin included, so 
 | From a profile, `stateScope: "owner"` | `ahpd-state-<profile>-<owner>-<provider>-<hash>`, such as `ahpd-state-claude-user-alice-claude-openrouter-3f9c21ab` |
 | From a profile, `stateScope: "shared"` | `ahpd-state-<profile>-<provider>-<hash>` |
 | Without a profile | `ahpd-state-<machine id>-<provider>-<hash>` |
+
+A machine kept for a bot names the bot in the owner's place, `ahpd-state-<profile>-bot-<slug>-<provider>-<hash>`, so two bots of one person keep two sign-ins, and the bot's owner still pays for the machine. A `stateScope: "shared"` profile keeps its one volume for a bot too.
 
 Each piece is lowercased, with every character outside `a-z`, `0-9` and `-` written as a dash, so the owner `user:alice` is `user-alice`. Two owners can read the same that way, `user:A` and `user:a` among them, so `<hash>` is the first 8 hex digits of the sha256 of the pieces as written, joined by a NUL byte, and each owner keeps a volume of its own. A profile's volumes outlive every machine made from it. The volumes of a machine made without a profile, such as a dev container a session asked for, are removed with it. A machine with a state volume is labelled `ahpd.state=volume`.
 
@@ -1137,19 +1197,23 @@ node --conditions development --import ./scripts/dev.mjs scripts/parts-publish.m
 
 With neither it builds for both platforms and pushes nothing, which is how the release rehearses.
 
-## The three tools
+## The computer tools
 
 `request_disposable_computer`, `release_computer` and `run_in_computer` let a model ask for a scratch machine during a session. They are separate from the machine a session runs in, and they follow the same image rules.
 
-Each asks `computer:write` of the person who sent the turn, as the host's own tools ask that person's grants, and is refused in the host's words without it. A machine a tool makes is owned by that person, as a machine is by whoever made it, and the tools act on the machines the person may use: their own, the host's, and one charged to a team they are on, which a call carries. Another person's machine, and one charged to another team, is one the tools say is not there.
-
-They are off until the daemon enables advanced tools:
+Every computer tool is behind the plugin option `tools`, which is off by default:
 
 ```json
-{ "advancedTools": true }
+{ "plugins": [{ "name": "@ahpd/computer", "options": { "tools": true } }] }
 ```
 
-or `--advanced-tools`. The plugin option `tools: false` removes them even then.
+With it off, the plugin registers no tool, and no session and no MCP client is offered one. The option replaces the daemon key `advancedTools` and the flag `--advanced-tools`. In 0.17 `advancedTools: true` still sets `tools: true` on a computer plugin entry that sets no `tools` of its own, and the start says to move to the plugin option. 0.18 drops the key and the flag.
+
+`list_computers` lists the computers a caller may use, with each one's name, image, status, owner and team. `get_computer` reads one: what it is doing now, what it was made from, and the sessions running inside it. Both are sessionless, so `/mcp` serves them to a caller with no session, and both ask `computer:get`. No tool reads a machine's log, because the runtime keeps none.
+
+`create_computer`, `start_computer`, `stop_computer` and `remove_computer` manage a computer without a session, the way the `x-ahpd/computers/*` methods do. `create_computer` takes a `name` and an optional `manifest` and makes the machine as the caller; it asks `computer:put`, as do `start_computer` and `stop_computer`. `remove_computer` asks `computer:delete`. A person reaches their own computers, their team's and the host's, and a machine of anyone else's answers "There is no computer called X." There is no restart tool, and no tool reads a machine's log. `run_in_computer` is sessionless too and asks `computer:put`. Without the grant a tool is refused in the host's words.
+
+`request_disposable_computer` and `release_computer` ask `computer:write` of the person who sent the turn, as the host's own tools ask that person's grants. A machine a tool makes is owned by that person, as a machine is by whoever made it.
 
 ## The script
 

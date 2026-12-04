@@ -1,7 +1,7 @@
 ---
 title: An update reads what it lands
 domain: plugin
-status: active
+status: built
 priority: medium
 created: 2026-11-29
 revalidated: 2026-11-29

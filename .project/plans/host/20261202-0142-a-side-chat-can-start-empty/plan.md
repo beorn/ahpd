@@ -1,7 +1,7 @@
 ---
 title: A side chat can start empty
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-12-02
 revalidated: 2026-12-02

@@ -817,8 +817,11 @@ it('keeps an archived session awake when resumable answers false and its chat ha
 
 it('keeps a session whose chat never spoke awake past the timeout', async () => {
   const knobs: Knobs = { closes: [] };
-  const { time, draft, awake } = await serving(knobs);
+  const { client, time, draft, awake } = await serving(knobs);
   await draft('quiet');
+  // Its annotations watched, which keeps an unused draft from being removed
+  // and does not keep a session awake, so the sweep is what is read here.
+  await client.handle({ method: 'subscribe', params: { channel: 'ahp-annotations:/quiet' } });
   time.pass(31);
   await settle();
   time.pass(31);

@@ -1,7 +1,7 @@
 ---
 title: A fake CLI waits out a pending lock
 domain: container
-status: active
+status: built
 priority: high
 created: 2026-12-01
 revalidated: 2026-12-01

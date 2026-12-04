@@ -3,14 +3,14 @@
 import { createHash } from 'node:crypto';
 import { existsSync, fstatSync, lstatSync, mkdirSync, realpathSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { tryAcquireFlock } from '@bearly/flock';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { asCreatedBy, asMultiRoot, asOrigin } from './remotesession.js';
 import type { Scope } from '../usage/scopes.js';
 import type { ChangesSummary } from '../types/changes.js';
-import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, PullRequestBaseline, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
+import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, ProfileHandoffCheckpoint, ProfileHandoffInput, PullRequestBaseline, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
 import type { Owner } from '../types/usage.js';
-import { ownerOf } from '../utils/values.js';
+import { isRecord, ownerOf } from '../utils/values.js';
 
 const joinedSessionIds = new WeakMap<SessionStore, string>();
 export const joinedSessionId = (store: SessionStore): string | undefined => joinedSessionIds.get(store);
@@ -68,7 +68,7 @@ export function memorySessions(): SessionStore & Held {
   const rows = new Map<string, Row>();
   /*
    * The ids somebody unlisted, which no row holds: unlisting is what drops the
-   * row, so the mark has to outlive it. See `SessionStore.unlisted`.
+   * row, so the mark has to outlive it. See `SessionStore.mark`.
    */
   const unlistedIds = new Set<string>();
 
@@ -113,13 +113,9 @@ export function memorySessions(): SessionStore & Held {
   };
 
   return {
-    commit: async () => {},
     creation: (id) => rows.get(id)?.creation,
-    setCreation: (id, value) => {
-      const creation = creationOf(value);
-      if (creation === undefined) throw new Error(`Invalid creation intent for session ${id}`);
-      patch(id, { creation: structuredClone(creation) });
-    },
+    setCreation: (id, value) => { patch(id, { creation: value === undefined ? undefined : structuredClone(value) }); },
+    commit: async () => {},
     flags: (id) => rows.get(id)?.flags ?? 0,
     setFlags: (id, value) => { patch(id, { flags: value === 0 ? undefined : value }); },
     config: (id) => rows.get(id)?.config,
@@ -252,6 +248,8 @@ export function memorySessions(): SessionStore & Held {
     annotations: (id) => rows.get(id)?.annotations,
     setAnnotations: (id, value) => { patch(id, { annotations: value }); },
     flush: () => {},
+    profileHandoff: (id) => rows.get(id)?.profileHandoff,
+    setProfileHandoff: (id, value) => { patch(id, { profileHandoff: value }); },
     chats: (id) => rows.get(id)?.chats ?? [],
     // An empty list is held as that absence, the way an empty artifact list is:
     // a session with no chat left is a session nothing was recorded for.
@@ -358,6 +356,7 @@ export function memorySessions(): SessionStore & Held {
         ...(held.parent === undefined ? {} : { parent: held.parent }),
         ...(held.nested === undefined ? {} : { nested: held.nested }),
         ...(held.chats === undefined ? {} : { chats: held.chats }),
+        ...(held.profileHandoff === undefined ? {} : { profileHandoff: held.profileHandoff }),
         ...(held.remoteOrigin === undefined ? {} : { remoteOrigin: held.remoteOrigin }),
         ...(held.createdBy === undefined ? {} : { createdBy: held.createdBy }),
         ...(held.automationOrigin === undefined ? {} : { automationOrigin: held.automationOrigin }),
@@ -373,8 +372,6 @@ export function memorySessions(): SessionStore & Held {
         ...(held.changes === undefined ? {} : { changes: held.changes }),
       };
     },
-    unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => { if (value) unlistedIds.add(id); else unlistedIds.delete(id); },
     forget: (id) => { rows.delete(id); },
     // A mark is not a row: it says what must not be listed, and it outlives
     // the row it was made for. Held apart from `rows` for that reason, so a
@@ -408,7 +405,32 @@ export interface FileSessionOptions {
   legacyFile?: string;
   /** Somewhere to say that it could not be read or written. */
   onProblem?(message: string): void;
+  /**
+   * The folder this store moves with, where it has one.
+   *
+   * A session's working directory inside it is written relative to it, as
+   * `./work/one`, and read back against wherever the folder is now, so the
+   * folder can be moved or copied and its sessions still find their work. A
+   * row written before this one, with the folder's absolute path, is read as
+   * it is and written again relative. A working directory outside it is kept
+   * absolute: that is the session's own setting, not this folder's.
+   */
+  root?: string;
 }
+
+/** A working directory as a row keeps it: relative to the root when it is inside it. */
+const storedDirectory = (root: string | undefined, path: string): string => {
+  if (root === undefined || !isAbsolute(path)) return path;
+  const inside = relative(root, path);
+  if (inside === '') return '.';
+  // Above the root is `..` itself or `..` and a separator; a folder inside it may be called `..x`.
+  if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return path;
+  return `.${sep}${inside}`;
+};
+
+/** A working directory as a row keeps it, back to a path: a relative one is read against the root. */
+const liveDirectory = (root: string | undefined, stored: string): string =>
+  root === undefined || isAbsolute(stored) ? stored : resolve(root, stored);
 
 /**
  * A nested session's record as the file wrote it, or nothing when it is not
@@ -474,6 +496,39 @@ const worktreeOf = (value: unknown): StoredWorktree | undefined => {
     ...(commit === undefined ? {} : { commit }),
     ...(baseRef === undefined ? {} : { baseRef }),
   };
+};
+
+/**
+ * A creation as a file holds it, or nothing where it is not one.
+ *
+ * A row whose creation this cannot read is damaged as a whole, because a
+ * creation guessed at could make a second session or send a first prompt twice.
+ * Fork (#38120, @dev/6 adc64b0b): a resume hands the captured plugins and the model
+ * config to the launch as they were stored, so their whole shape is checked here;
+ * a malformed plugin or a nested config value damages the row.
+ */
+const creationOf = (value: unknown): SessionCreation | undefined => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const held = value as Partial<SessionCreation>;
+  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
+  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
+    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
+    || (held.prompt !== undefined && typeof held.prompt !== 'string')
+    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
+  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
+    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
+    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
+    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
+    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
+  if (held.model !== undefined) {
+    const model = held.model;
+    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
+      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
+    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
+      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
+        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
+  }
+  return value as SessionCreation;
 };
 
 /**
@@ -576,6 +631,33 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
  * Each field carries `undefined` in its type because that is what a setter
  * hands over to clear it, and nothing else in the store ever writes a row.
  */
+/** Reject a malformed checkpoint as a unit. Keeping only the readable messages would lose custody. */
+const profileHandoffOf = (value: unknown): ProfileHandoffCheckpoint | undefined => {
+  const text = (one: unknown): one is string => typeof one === 'string' && one !== '';
+  if (!isRecord(value) || !text(value.id) || !text(value.provider) || !Array.isArray(value.chats)) return undefined;
+  const chats: ProfileHandoffCheckpoint['chats'][number][] = [];
+  const uris = new Set<string>();
+  for (const chat of value.chats as unknown[]) {
+    if (!isRecord(chat) || !text(chat.uri) || uris.has(chat.uri) || !text(chat.nativeId) || !Array.isArray(chat.pending)) return undefined;
+    const pending: ProfileHandoffInput[] = [];
+    const ids = new Set<string>();
+    for (const input of chat.pending as unknown[]) {
+      if (!isRecord(input) || !text(input.id) || ids.has(input.id) || !isRecord(input.message)) return undefined;
+      const sender = ownerOf(input.sender);
+      const admittedTurnId = input.admittedTurnId;
+      if (sender === undefined || (admittedTurnId !== undefined && !text(admittedTurnId))) return undefined;
+      pending.push({
+        id: input.id, sender, message: input.message,
+        ...(admittedTurnId === undefined ? {} : { admittedTurnId }),
+      });
+      ids.add(input.id);
+    }
+    chats.push({ uri: chat.uri, nativeId: chat.nativeId, pending });
+    uris.add(chat.uri);
+  }
+  return { id: value.id, provider: value.provider, chats };
+};
+
 interface Row {
   creation?: SessionCreation | undefined;
   flags?: number | undefined;
@@ -606,6 +688,7 @@ interface Row {
   parent?: string | undefined;
   nested?: NestedRecord | undefined;
   chats?: StoredChat[] | undefined;
+  profileHandoff?: ProfileHandoffCheckpoint | undefined;
   remoteOrigin?: RemoteOrigin | undefined;
   createdBy?: CreatedBy | undefined;
   automationOrigin?: AutomationOrigin | undefined;
@@ -655,7 +738,7 @@ const empty = (row: Row): boolean =>
   && row.tools === undefined && row.trustedFolder === undefined && row.userSettings === undefined && row.external === undefined
   && row.artifacts === undefined && row.pullRequests === undefined && row.customTitle === undefined && row.chatTitles === undefined
   && row.chatFlags === undefined && row.chatChanges === undefined && row.chatDrafts === undefined && row.annotations === undefined
-  && row.parent === undefined && row.nested === undefined && row.chats === undefined
+  && row.parent === undefined && row.nested === undefined && row.chats === undefined && row.profileHandoff === undefined
   && row.remoteOrigin === undefined && row.createdBy === undefined && row.automationOrigin === undefined && row.multiRoot === undefined
   && row.worktree === undefined && row.baseRef === undefined && row.chatBaseRefs === undefined && row.keeps === undefined
   && row.additionalWorktrees === undefined && row.autoArchivedAt === undefined
@@ -672,6 +755,7 @@ const empty = (row: Row): boolean =>
 interface Saved {
   version: 1;
   id: string;
+  /** How far a plugin-started session's creation got. */
   creation?: SessionCreation;
   flags?: number;
   config?: Record<string, unknown>;
@@ -707,6 +791,7 @@ interface Saved {
   nested?: NestedRecord;
   /** The chats of one session, in the order they were opened. */
   chats?: StoredChat[];
+  profileHandoff?: ProfileHandoffCheckpoint;
   /** Where this session was sent from, as the window that sent it named it. */
   remoteOrigin?: RemoteOrigin;
   /** The session that made this one, as a window recorded it. */
@@ -736,31 +821,6 @@ interface Saved {
   /** What this session's own work added and removed, as it was last read. */
   changes?: ChangesSummary;
 }
-
-/** The creation facts must survive a write without dropping a request field. */
-const creationOf = (value: unknown): SessionCreation | undefined => {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const held = value as Partial<SessionCreation>;
-  if (Object.keys(value).some((key) => !['phase', 'initialPrompt', 'instructions', 'customizations', 'model', 'prompt'].includes(key))) return undefined;
-  if (!['reserved', 'admitted', 'complete'].includes(held.phase as string)
-    || !['none', 'pending', 'admitted', 'settled'].includes(held.initialPrompt as string)
-    || (held.prompt !== undefined && typeof held.prompt !== 'string')
-    || (held.instructions !== undefined && (!Array.isArray(held.instructions) || held.instructions.some((one) => typeof one !== 'string')))) return undefined;
-  if (held.customizations !== undefined && (!Array.isArray(held.customizations) || held.customizations.some((one) =>
-    typeof one !== 'object' || one === null || one.type !== 'plugin' || typeof one.id !== 'string'
-    || typeof one.uri !== 'string' || typeof one.name !== 'string' || one.load?.kind !== 'loaded'
-    || Object.keys(one).some((key) => !['type', 'id', 'uri', 'name', 'load'].includes(key))
-    || Object.keys(one.load).some((key) => key !== 'kind')))) return undefined;
-  if (held.model !== undefined) {
-    const model = held.model;
-    if (typeof model !== 'object' || model === null || Array.isArray(model) || typeof model.id !== 'string'
-      || Object.keys(model).some((key) => key !== 'id' && key !== 'config')) return undefined;
-    if (model.config !== undefined && (typeof model.config !== 'object' || model.config === null || Array.isArray(model.config)
-      || Object.values(model.config).some((one) => one !== null && typeof one !== 'string' && typeof one !== 'boolean'
-        && !(typeof one === 'number' && Number.isFinite(one))))) return undefined;
-  }
-  return value as SessionCreation;
-};
 
 /**
  * An id as the name of the file that holds it, and the name back as an id.
@@ -847,6 +907,9 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
   if (writer === null) throw new Error(`Session store ${dir} already has a writer; close or stop that host before opening another`);
   const inner = memorySessions();
   const told = (message: string): void => { options.onProblem?.(message); };
+  const root = options.root === undefined ? undefined : resolve(options.root);
+  /** The rows load found with the root's absolute path, which the next save writes relative. */
+  let rewritten = 0;
   /**
    * The ids whose file is there and cannot be read, with the reason.
    *
@@ -965,11 +1028,12 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.parent === undefined ? {} : { parent: held.parent }),
       ...(held.nested === undefined ? {} : { nested: held.nested }),
       ...(held.chats === undefined ? {} : { chats: held.chats }),
+      ...(held.profileHandoff === undefined ? {} : { profileHandoff: held.profileHandoff }),
       ...(held.remoteOrigin === undefined ? {} : { remoteOrigin: held.remoteOrigin }),
       ...(held.createdBy === undefined ? {} : { createdBy: held.createdBy }),
       ...(held.automationOrigin === undefined ? {} : { automationOrigin: held.automationOrigin }),
       ...(held.multiRoot === undefined ? {} : { multiRoot: held.multiRoot }),
-      ...(held.workingDirectory === undefined ? {} : { workingDirectory: held.workingDirectory }),
+      ...(held.workingDirectory === undefined ? {} : { workingDirectory: storedDirectory(root, held.workingDirectory) }),
       ...(held.worktree === undefined ? {} : { worktree: held.worktree }),
       ...(held.baseRef === undefined ? {} : { baseRef: held.baseRef }),
       ...(held.chatBaseRefs === undefined ? {} : { chatBaseRefs: Object.fromEntries(held.chatBaseRefs) }),
@@ -982,46 +1046,71 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     };
   };
 
-  const save = (strict = false, ids?: readonly string[]): void => {
-    if (closed) {
-      if (strict) throw new Error(`Cannot commit closed session store ${dir}`);
+  /** Write or remove one session's file. It throws where the write fails. */
+  const writeOne = (id: string): void => {
+    const file = join(dir, fileNameOf(id));
+    if (damaged.has(id)) throw new Error(`Did not write ${file}: it cannot be read, so it is left as it is.`);
+    const row = rowOf(id);
+    // Nothing left to say about this one, which is a session disposed or a
+    // flag read and cleared: its file goes with it.
+    if (row === undefined) {
+      rmSync(file, { force: true });
       return;
     }
-    try { owned(); }
-    catch (error) {
-      if (strict) throw error;
-      const message = `Could not write session store ${dir}: ${error instanceof Error ? error.message : String(error)}`;
-      told(message);
-      return;
-    }
-    const waiting = ids === undefined ? [...dirty] : ids.filter((id) => dirty.has(id));
+    // The folder is made at 0700: every file under it holds a person's
+    // session, which is nobody else's business on a host with more than one
+    // person on it.
+    writeJsonAtomic(file, row, { dirMode: 0o700 });
+  };
+
+  /**
+   * Write every waiting row. A row that fails does not stop the others, and is
+   * left waiting where `keep` names it, so a commit can retry it.
+   */
+  const save = (keep?: string): Error | undefined => {
+    if (closed) return undefined;
+    const waiting = [...dirty];
+    dirty.clear();
+    let refused: Error | undefined;
     for (const id of waiting) {
-      const file = join(dir, fileNameOf(id));
+      try { writeOne(id); }
+      catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        const file = join(dir, fileNameOf(id));
+        // Fork (#37472): a row that failed stays waiting, so the next strict flush or commit retries it.
+        if (!damaged.has(id)) dirty.add(id);
+        if (id === keep) refused = damaged.has(id) ? failure : new Error(`Could not write ${file}: ${failure.message}`);
+        else told(damaged.has(id) ? failure.message : `Could not write ${file}: ${failure.message}`);
+      }
+    }
+    return refused;
+  };
+
+  /**
+   * Fork (#37472, FORK-PATCHES "session store, owned creation and reservations"): `flush` and `close` write every
+   * waiting row or throw, rather than only telling the diagnostic callback. A damaged file is told and left, as
+   * the timed write leaves it; a closed store or a lost folder lock refuses.
+   */
+  const saveAll = (): void => {
+    if (closed) throw new Error(`Cannot commit closed session store ${dir}`);
+    owned();
+    const failures: string[] = [];
+    for (const id of [...dirty]) {
       if (damaged.has(id)) {
-        told(`Did not write ${file}: it cannot be read, so it is left as it is.`);
+        told(`Did not write ${join(dir, fileNameOf(id))}: it cannot be read, so it is left as it is.`);
         continue;
       }
-      const row = rowOf(id);
       try {
-        // Nothing left to say about this one, which is a session disposed or a
-        // flag read and cleared: its file goes with it.
-        if (row === undefined) {
-          rmSync(file, { force: true });
-          dirty.delete(id);
-          continue;
-        }
-        // The folder is made at 0700: every file under it holds a person's
-        // session, which is nobody else's business on a host with more than one
-        // person on it.
-        writeJsonAtomic(file, row, { dirMode: 0o700 });
+        writeOne(id);
         dirty.delete(id);
       }
       catch (error) {
-        const message = `Could not write ${file}: ${error instanceof Error ? error.message : String(error)}`;
+        const message = `Could not write ${join(dir, fileNameOf(id))}: ${error instanceof Error ? error.message : String(error)}`;
         told(message);
-        if (strict) throw new Error(message, { cause: error });
+        failures.push(message);
       }
     }
+    if (failures.length > 0) throw new Error(failures.join('; '));
   };
 
   const later = (): void => {
@@ -1078,6 +1167,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         if (typeof value !== 'object' || value === null || Array.isArray(value) || value.version !== 1) reason = 'it is not a session store this version can read';
         else if (value.id !== nameId) reason = 'the id in it is not the one in its name';
         else if (value.creation !== undefined && creationOf(value.creation) === undefined) reason = 'its creation record is not one this version can read';
+        else if (value.profileHandoff !== undefined && profileHandoffOf(value.profileHandoff) === undefined) reason = 'its profile handoff checkpoint is not one this version can read';
         else row = value as Saved;
       }
       // One file this version cannot read is one session it cannot describe,
@@ -1192,6 +1282,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // one this store answers for a session it knows nothing about.
       const chats = chatsOf(row.chats);
       if (chats !== undefined) inner.setChats(row.id, chats);
+      if (row.profileHandoff !== undefined) inner.setProfileHandoff?.(row.id, row.profileHandoff);
       // Where a window sent this session from, read back through the same
       // reader that accepted it: a name the window could no longer have sent,
       // or a depth that is not one, is ignored rather than guessed at - as
@@ -1209,7 +1300,15 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       if (multiRoot !== undefined) inner.setMultiRoot?.(row.id, multiRoot);
       // A path, and anything that is not a non-empty string is ignored rather
       // than guessed at, as every other field here is.
-      if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') inner.setWorkingDirectory(row.id, row.workingDirectory);
+      // Relative to the root where the row was written with one, and an
+      // absolute path inside it is a row from before: written again relative.
+      if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') {
+        inner.setWorkingDirectory(row.id, liveDirectory(root, row.workingDirectory));
+        if (storedDirectory(root, row.workingDirectory) !== row.workingDirectory) {
+          dirty.add(row.id);
+          rewritten += 1;
+        }
+      }
       const worktree = worktreeOf(row.worktree);
       if (worktree !== undefined) inner.setWorktree(row.id, worktree);
       // A base ref is a full ref string, and anything that is not one is
@@ -1294,6 +1393,13 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     }
     owned();
     load();
+    // The rows load found written the old way, written again relative. An
+    // ahpd older than this one reads `./work/one` against its own working
+    // directory, so the line names what changed for whoever rolls one back.
+    if (rewritten > 0) {
+      told(`sessions: ${String(rewritten)} working directories rewritten relative to ${root ?? ''}`);
+      later();
+    }
     /*
      * Read once, with the rows. A file that cannot be read is a line and no
      * marks: a store that forgot its unlists lists the sessions again, which
@@ -1319,12 +1425,18 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     creation: (id) => inner.creation(id),
     setCreation: (id, value) => { touched(id, () => { inner.setCreation(id, value); }); },
     commit: async (id) => {
+      if (closed) throw new Error(`The session store is closed, so ${id} was not written.`);
       if (writing !== undefined) {
         clearTimeout(writing);
         writing = undefined;
       }
-      save(true, [id]);
-      if (dirty.size > 0) later();
+      // Written whether or not a timer already took it, so a retry after a
+      // refusal writes the row again.
+      if (heard.has(id) || damaged.has(id)) dirty.add(id);
+      // Rows that failed other than this one are told, as a timed write tells
+      // them, and are still written for the part that worked.
+      const refused = save(id);
+      if (refused !== undefined) throw refused;
     },
     flags: (id) => inner.flags(id),
     config: (id) => inner.config(id),
@@ -1396,6 +1508,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     setChatDraft: (id, chatUri, draft) => { touched(id, () => { inner.setChatDraft?.(id, chatUri, draft); }); },
     annotations: (id) => inner.annotations?.(id),
     setAnnotations: (id, value) => { touched(id, () => { inner.setAnnotations?.(id, value); }); },
+    profileHandoff: (id) => inner.profileHandoff?.(id),
+    setProfileHandoff: (id, value) => { touched(id, () => { inner.setProfileHandoff?.(id, value); }); },
     chats: (id) => inner.chats(id),
     setChats: (id, list) => {
       const before = new Map(inner.chats(id).map((chat) => [chat.uri, chat.backendId]));
@@ -1421,8 +1535,6 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     sessions: () => inner.sessions().filter((id) => !damaged.has(id)),
     damaged: () => damaged,
     attachmentsDir: attachmentsOf,
-    unlisted: (id) => unlistedIds.has(id),
-    setUnlisted: (id, value) => { if (value) markUnlisted([id]); else clearUnlisted(id); },
     mark: markUnlisted,
     marked: (id) => unlistedIds.has(id),
     unmark: clearUnlisted,
@@ -1458,7 +1570,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         clearTimeout(writing);
         writing = undefined;
       }
-      save(true);
+      saveAll();
     },
     close: () => {
       if (closed) return;
@@ -1471,7 +1583,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // this process is refused as a second writer. The error still reaches
       // the caller.
       try {
-        save(true);
+        saveAll();
         // The exact scope includes the session's backend and chat records.
         if (removeOnClose && joined !== undefined && inner.rowOf(joined.innerId) === undefined && damaged.size === 0) {
           rmSync(dir, { recursive: true });

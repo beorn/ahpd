@@ -1910,7 +1910,7 @@ export function gitChanges(): ChangesetSource {
     subject: string | undefined,
     meta: Record<string, unknown>,
     base: string | undefined,
-    github: { ask: PullRequests; token?: string; owner: string; repo: string },
+    github: { ask: PullRequests; token?: string; owner: string; repo: string; agentMergePaused?: boolean },
     changeWords: ChangeWords | undefined,
     conversation: string | undefined,
   ): Promise<ChangesetOperationResult> => {
@@ -1930,7 +1930,9 @@ export function gitChanges(): ChangesetSource {
         repository: `${repo.owner}/${repo.repo}`,
         autoMergeAllowed: false,
         mergeMethods: [],
-        agentMergeAvailable: github.ask.detail !== undefined,
+        // Not while artifact integrations are on, when Agent Merge is paused, as VS Code's host answers it.
+        // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostPullRequestOperationHandler.ts#L166
+        agentMergeAvailable: github.ask.detail !== undefined && github.agentMergePaused !== true,
         context: contextOf(dir, repo, at),
       };
       return { followUp: { content: { uri: `data:application/json,${encodeURIComponent(JSON.stringify(details))}`, contentType: 'application/json' } } };
@@ -1938,6 +1940,9 @@ export function gitChanges(): ChangesetSource {
     if (asked !== undefined) {
       if (typeof asked.title !== 'string' || asked.title.trim() === '') throw new Error('A pull request title is required.');
       if (asked.agentMerge === true && github.ask.detail === undefined) throw new Error('Agent Merge is not available on this host.');
+      // A window that sends it anyway is refused in VS Code's words: Agent Merge is paused under integrations.
+      // https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostPullRequestOperationHandler.ts#L540-L544
+      if (asked.agentMerge === true && github.agentMergePaused === true) throw new Error('Agent Merge is disabled in the host configuration.');
       if (asked.autoMergeMethod !== undefined) throw new Error('The repository does not allow the requested auto-merge method.');
     }
     const dirty = (await git(dir, ['status', '--porcelain']))?.trim() !== '';

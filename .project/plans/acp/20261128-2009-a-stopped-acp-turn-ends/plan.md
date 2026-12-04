@@ -1,7 +1,7 @@
 ---
 title: A stopped ACP turn ends
 domain: acp
-status: active
+status: built
 priority: high
 created: 2026-11-28
 revalidated: 2026-11-28

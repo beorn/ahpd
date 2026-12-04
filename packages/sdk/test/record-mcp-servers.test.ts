@@ -61,10 +61,20 @@ const recording = (): { agent: Agent; starts: Start[] } => {
   };
 };
 
-/** A host over one store, a client on it, and the lines it logged. */
+/**
+ * A host over one store, a client on it, and the lines it logged.
+ *
+ * GitHub's MCP server is off, as a start reads it back from root config, so a
+ * case reads the configured servers alone; `github-mcp-server.test.ts` holds
+ * the cases about the narrowing of that server.
+ */
 const serving = (store: SessionStore, agent: Agent, over: Partial<HostOptions>) => {
   const lines: string[] = [];
-  const host = createHost({ path: DIR, agents: [agent], sessions: store, onEvent: (line) => { lines.push(line); }, ...over });
+  const host = createHost({
+    path: DIR, agents: [agent], sessions: store, onEvent: (line) => { lines.push(line); },
+    rootConfigStore: { read: () => ({ githubMcpServerEnabled: false }), write: () => {} },
+    ...over,
+  });
   const client = host.accept(peer());
   const ready = client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT] } });
   return { host, client, ready, lines };

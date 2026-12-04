@@ -118,6 +118,7 @@ const load = async (
     [{
       name: SOURCE,
       options: {
+        tools: true,
         command: process.execPath,
         args: [DOCKER],
         env: { DOCKER_FAKE_STATE: at.local, SSH_FAKE_LOG: at.log, SSH_FAKE_CHECK: at.check, ...env },
@@ -399,4 +400,78 @@ it('hands a machine on a box\'s Docker the whole record of a record agent, by na
   expect(JSON.parse(spawn?.env?.AHPD_AGENT_RECORD ?? '{}')).toEqual(whole);
   expect(spawn?.args).toContain('AHPD_AGENT_RECORD');
   expect(JSON.stringify(spawn?.args)).not.toContain(SECRET);
+});
+
+/*
+ * A profile whose machines reach their models through this host's model
+ * gateway: no key reaches the box, and a session's host inside is handed its
+ * own token and the profile's URL by name.
+ */
+
+/** A token a nested start carries, as the SDK mints one. */
+const GATEWAY_TOKEN = 'gw-token-0123456789abcdefghijklmnopqrstuvwxyz';
+/** A key a profile names for the agent, which must stay on this host. */
+const REAL_KEY = 'sk-real-provider-key';
+
+/** An agent whose key and base URL are marked for the gateway. */
+const keyed = (): Agent => agent('keyed', {
+  key: { name: 'ANTHROPIC_API_KEY', gateway: 'key' },
+  url: { name: 'ANTHROPIC_BASE_URL', gateway: 'url' },
+  home: { name: 'KEYED_HOME', default: '/work' },
+});
+
+const gateway = { token: GATEWAY_TOKEN, keys: ['ANTHROPIC_API_KEY'], urls: ['ANTHROPIC_BASE_URL'], local: 'http://127.0.0.1:37537' };
+
+it('hands a gateway machine on a box\'s Docker the token and the profile\'s URL by name, and none of the profile\'s key', async () => {
+  const at = files();
+  const { options, provider } = await load(at, {
+    far: { server: 'dev02', agents: ['keyed'], modelGateway: true, modelGatewayUrl: 'https://gateway.example:8443/', needs: { key: REAL_KEY, url: 'https://api.example' } },
+    plain: { server: 'dev02', agents: ['keyed'], needs: { key: REAL_KEY } },
+  }, { agents: [keyed()] });
+  await provider.write('computer://box', said(JSON.stringify({ image: 'node:22', profile: 'far' })), 'user:ana');
+  await provider.write('computer://other', said(JSON.stringify({ image: 'node:22', profile: 'plain' })), 'user:ana');
+
+  expect(await options.computers?.modelGateway?.('docker-far.box')).toBe(true);
+  expect(await options.computers?.modelGateway?.('docker-plain.other')).toBe(false);
+  // The machine was made with neither the key nor the profile's base URL.
+  expect(JSON.stringify(held(farFile(at.local)).calls.filter((one) => one.includes('box')))).not.toContain(REAL_KEY);
+  expect(JSON.stringify(held(farFile(at.local)).calls.filter((one) => one.includes('box')))).not.toContain('api.example');
+
+  const whole = { id: 'keyed', engine: 'keyed', owner: 'host' as const, name: 'Keyed', config: { apiKey: REAL_KEY } };
+  const bare = { ...whole, config: {} };
+  const spawn = await options.computers?.nested?.('docker-far.box', { plugins: ['@ahpd/agent-cofold'], provider: 'keyed', record: { whole, bare }, gateway });
+  expect(spawn?.env?.ANTHROPIC_API_KEY).toBe(GATEWAY_TOKEN);
+  expect(spawn?.env?.ANTHROPIC_BASE_URL).toBe('https://gateway.example:8443');
+  expect(spawn?.env?.AHPD_GATEWAY_VARIABLES).toBe('ANTHROPIC_API_KEY,ANTHROPIC_BASE_URL');
+  expect(spawn?.args).toEqual(expect.arrayContaining(['-e', 'ANTHROPIC_API_KEY']));
+  // By name only: the token is in no argument, and the record has no secret.
+  expect(JSON.stringify(spawn?.args)).not.toContain(GATEWAY_TOKEN);
+  expect(JSON.parse(spawn?.env?.AHPD_AGENT_RECORD ?? '{}')).toEqual(bare);
+  expect(JSON.stringify(spawn)).not.toContain(REAL_KEY);
+  expect(spawn?.input).toBeUndefined();
+
+  // A command a tool runs there is not given the key either.
+  const tool = (options.tools ?? []).find((one) => one.definition.name === 'run_in_computer') as HostTool;
+  await tool.run({ id: 'docker-far.box', command: 'env' }, hostCall({ provider: 'keyed' }));
+  const far = held(farFile(at.local)) as Held & { commands?: { env: Record<string, string> }[] };
+  expect(JSON.stringify(far.commands)).not.toContain(REAL_KEY);
+});
+
+it('refuses a gateway machine on a box\'s Docker whose profile names no URL, in a sentence', async () => {
+  const at = files();
+  const { options, provider } = await load(at, { far: { server: 'dev02', agents: ['keyed'], modelGateway: true } }, { agents: [keyed()] });
+  await provider.write('computer://box', said(JSON.stringify({ image: 'node:22', profile: 'far' })), 'user:ana');
+  const started = options.computers?.nested?.('docker-far.box', { plugins: ['@ahpd/agent-cofold'], provider: 'keyed', gateway });
+  await expect(started).rejects.toThrow('computer://docker-far.box reaches its models through this host\'s model gateway, and its profile names no modelGatewayUrl that its box reaches this host at');
+  await expect(started).rejects.not.toThrow(GATEWAY_TOKEN);
+});
+
+it('starts a machine whose profile does not set modelGateway as it always did, whatever the start carries', async () => {
+  const at = files();
+  const { options, provider } = await load(at, { far: { server: 'dev02', agents: ['keyed'], needs: { key: REAL_KEY } } }, { agents: [keyed()] });
+  await provider.write('computer://box', said(JSON.stringify({ image: 'node:22', profile: 'far' })), 'user:ana');
+  const plain = await options.computers?.nested?.('docker-far.box', { plugins: ['@ahpd/agent-cofold'], provider: 'keyed' });
+  const carried = await options.computers?.nested?.('docker-far.box', { plugins: ['@ahpd/agent-cofold'], provider: 'keyed', gateway });
+  expect(carried).toEqual(plain);
+  expect(JSON.stringify(carried)).not.toContain(GATEWAY_TOKEN);
 });

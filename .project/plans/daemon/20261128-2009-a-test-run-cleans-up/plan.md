@@ -1,7 +1,7 @@
 ---
 title: A test run cleans up
 domain: daemon
-status: active
+status: built
 priority: medium
 created: 2026-11-28
 revalidated: 2026-11-28

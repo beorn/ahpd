@@ -61,6 +61,15 @@ importers:
         specifier: ^8.18.0
         version: 8.21.3(bufferutil@4.1.0)(utf-8-validate@5.0.10)
 
+  packages/accounts:
+    devDependencies:
+      '@ahpd/sdk':
+        specifier: workspace:*
+        version: link:../sdk
+      '@microsoft/agent-host-protocol':
+        specifier: ^1.1.0
+        version: 1.1.0
+
   packages/activepieces:
     dependencies:
       '@activepieces/piece-airtable':
@@ -165,6 +174,9 @@ importers:
       '@cofold/config':
         specifier: ^0.3.1
         version: 0.3.1
+      '@cofold/mcp-client':
+        specifier: ^0.3.0
+        version: 0.3.0(@cofold/agents@0.4.1)
       '@cofold/model-openai-compat':
         specifier: ^0.3.0
         version: 0.3.0(@cofold/agents@0.4.1)

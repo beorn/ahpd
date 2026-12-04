@@ -407,6 +407,7 @@ export function acpSession(
       chosen = undefined;
       return ctx.sendMessage(turnId, text, model, from, attachments, turnOptions);
     },
+    resumeTurn: ctx.resumeTurn,
 
     changeModel: (model) => { chosen = model; },
     // An ACP server is asked as the agent it is, so an agent picked is kept by

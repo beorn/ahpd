@@ -18,6 +18,7 @@
  */
 
 import { slotted } from './repo/diskusage.js';
+import { sessionTokens } from './session-tokens.js';
 import { resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { filePersonRules } from './access/personrules.js';
@@ -32,6 +33,7 @@ import { computerId, computersFor } from './machines/computers.js';
 import { nestedAgent } from './sessions/nested.js';
 import { createCallLinks } from './automations/calllinks.js';
 import { createSessionEvents } from './host/sessionevents.js';
+import { prepareProfileHandoff, profileHandoffComplete, stageProfileHandoff } from './agents/profile-handoff.js';
 import { idFor, idOf, mergeLogicalTurnUsage, uriFor, Status } from './sessions/catalog.js';
 import { memorySessions } from './sessions/sessions.js';
 import { meter } from './usage/meter.js';
@@ -75,10 +77,13 @@ import { createChatRecord } from './host/chatrecord.js';
 import { createRouting } from './host/routing.js';
 import { createSharedResources } from './host/shared.js';
 import { createResourceAnnotations } from './host/resourceannotations.js';
+import { createArtifactLedger } from './host/artifactledger.js';
 import { createRelay } from './host/relay.js';
 import { AGENT_CLIENT_SCHEME } from './host/clienturi.js';
 import { createChangesets } from './host/changesets.js';
 import { createFacts } from './host/facts.js';
+import { createArtifactIntegrations } from './host/artifactintegrations.js';
+import { createClientArtifactRegistry } from './host/clientartifactintegrations.js';
 import { createOwners } from './host/owners.js';
 import { createMachines } from './host/machines.js';
 import { createSessionConfig } from './host/sessionconfig.js';
@@ -105,6 +110,7 @@ import { createAutomations } from './host/automations.js';
 import { createHistory } from './host/history.js';
 import { createSnapshots } from './host/snapshots.js';
 import { createSleep } from './host/sleep.js';
+import { createSessionGc } from './host/sessiongc.js';
 import { createSessionLifecycle } from './host/sessionlifecycle.js';
 import { createWakes } from './host/wakes.js';
 import { createAgentMerge } from './host/agentmerge.js';
@@ -1228,6 +1234,8 @@ export function createHost(options: HostOptions): Host {
       else action._meta = meta;
     }
     ctx.stirred(channel, action);
+    // A message that reaches a session ends its time as an unused draft.
+    ctx.sessionMessaged(channel, action);
     if (deltas.push(channel, action, origin)) {
       // A streamed delta is an action of the turn, which hands the chat's pending steering on.
       if (states.get(channel)?.kind === 'chat') ctx.observed(channel, action, origin);
@@ -1836,6 +1844,9 @@ export function createHost(options: HostOptions): Host {
       return [...open];
     },
   });
+  /** The bindings and runs of artifact integrations, in `options.artifactIntegrationStorage` or in memory. */
+  const artifactLedger = createArtifactLedger({ storage: options.artifactIntegrationStorage, onProblem: (message) => { log.warn(message); } });
+  const artifactListeners = new Set<(session: string) => void>();
   const shared = createSharedResources({
     resources: () => options.resources,
     emit: (channel, action, origin) => emit(channel, action, origin),
@@ -1857,8 +1868,10 @@ export function createHost(options: HostOptions): Host {
     madeFrom, withoutSourceContext, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
     logs, detached, refuse,
     serverSeq: 0,
-    closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
-    watches, marksOf, placesOf, restoredSessions, activeClientsOf, markAnnotation, shared, resourceAnnotations,
+    closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), sessionTokens: sessionTokens(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
+    watches, marksOf, placesOf, restoredSessions, activeClientsOf, markAnnotation, shared, resourceAnnotations, artifactLedger, clientArtifacts: createClientArtifactRegistry(),
+    onArtifactsChanged: (listener: (session: string) => void) => { artifactListeners.add(listener); return () => { artifactListeners.delete(listener); }; },
+    artifactsChanged: (session: string) => { for (const listener of [...artifactListeners]) listener(session); },
     restartNeeded: false,
     // What an agent turned off does to its sessions, read at each one.
     agentOffSessions: options.agentOffSessions ?? 'sleep',
@@ -1942,6 +1955,7 @@ export function createHost(options: HostOptions): Host {
   Object.assign(ctx, createRelay(ctx));
   Object.assign(ctx, createChangesets(ctx));
   Object.assign(ctx, createFacts(ctx));
+  ctx.artifactIntegrations = createArtifactIntegrations(ctx);
   // Under its own name, because `config`, `meta` and `publish` are words other
   // areas could reach for.
   ctx.sandbox = createSandbox(ctx);
@@ -1985,6 +1999,19 @@ export function createHost(options: HostOptions): Host {
   Object.assign(ctx, createHistory(ctx));
   Object.assign(ctx, createSnapshots(ctx));
   Object.assign(ctx, createSleep(ctx));
+  Object.assign(ctx, createSessionGc(ctx));
+  const wireProfileHandoffs = (): void => {
+    for (const [provider, agent] of agents) {
+      prepareProfileHandoff.set(agent, (profile, replaceLive, handoff) => ctx.preparePausedProfile(provider, profile, replaceLive, handoff));
+      stageProfileHandoff.set(agent, () => ctx.stagePausedProfile(provider));
+      profileHandoffComplete.set(agent, (handoff) => handoff.sessions.every((uri) => {
+        const checkpoint = ctx.kept.profileHandoff?.(idOf(uri));
+        return checkpoint?.id === handoff.id && checkpoint.provider === provider
+          && checkpoint.chats.length > 0 && checkpoint.chats.every((chat) => chat.pending.length === 0);
+      }));
+    }
+  };
+  wireProfileHandoffs();
   Object.assign(ctx, createSessionLifecycle(ctx));
   Object.assign(ctx, createWakes(ctx));
   ctx.agentMerge = createAgentMerge(ctx);
@@ -2002,6 +2029,8 @@ export function createHost(options: HostOptions): Host {
     view?: SubscribeView,
   ): Promise<Record<string, unknown> | undefined> => {
     if (connection !== undefined) waitsOver(connection.clientId);
+    // And a session a client watches again is no longer on its way out.
+    if (connection !== undefined) ctx.sessionWatched(channel);
     return backendSnapshot(channel, connection, view);
   };
   /*
@@ -2039,7 +2068,7 @@ export function createHost(options: HostOptions): Host {
     legacyChatUri, titleOf, persistChatTitle, recordSessionProvider, spawn,
     removeSession, restart, relaunchChat, backendsOwn, isolated,
     beginOrRun, beginTurn, modelIn, messageFrom, messageAttachments, createProviderSession,
-    permitted, toolDefinitions, retool, renameChat,
+    toolDefinitions, retool, renameChat,
     terminalInfo, heldTerminals, changed, due, startForAutomation,
     history, subHistory, titles, refresh,
     snapshotOf, value,
@@ -2409,7 +2438,7 @@ export function createHost(options: HostOptions): Host {
       ctx.contributed = tools;
       // The adapters' action tools are not part of what a client sets, so they
       // stay offered whatever the new set says.
-      ctx.contributing = permitted([...ctx.contributed, ...ctx.actionTools]);
+      ctx.contributing = [...ctx.contributed, ...ctx.actionTools];
       for (const uri of sessions.keys()) ctx.serverToolsMoved(uri);
     },
     /*
@@ -2417,6 +2446,7 @@ export function createHost(options: HostOptions): Host {
      * person each tool acts for, so two callers asking at once get two lists.
      */
     sessionlessTools: (caller) => ctx.sessionlessTools(caller),
+    whose: (token) => ctx.sessionTokens.whose(token),
     replace: (folded) => {
       /*
        * A port or a scheme the host was built over is not swapable while
@@ -2448,6 +2478,7 @@ export function createHost(options: HostOptions): Host {
       const fresh = [...next.keys()].filter((provider) => !agents.has(provider));
       agents.clear();
       for (const [provider, agent] of next) agents.set(provider, agent);
+      wireProfileHandoffs();
       /*
        * Every other field is the new fold's, taken on the object the host was
        * built over rather than beside it: an area that destructured `options`
@@ -2461,7 +2492,7 @@ export function createHost(options: HostOptions): Host {
       Object.defineProperties(held, Object.getOwnPropertyDescriptors(taking));
       ctx.first = options.agents[0] ?? (next.values().next().value as Agent | undefined);
       ctx.contributed = options.tools ?? [];
-      ctx.contributing = permitted([...ctx.contributed, ...ctx.actionTools]);
+      ctx.contributing = [...ctx.contributed, ...ctx.actionTools];
       wireChannels();
       wirePlugins();
       updateUsersWatch();
@@ -2545,8 +2576,10 @@ export function createHost(options: HostOptions): Host {
         // reference host flushes its pending summaries before it settles.
         ctx.flushPendingSessionSummaries();
         ctx.stopSleep();
+        ctx.stopSessionGc();
         ctx.stopWakes();
         ctx.agentMerge.stop();
+        ctx.artifactIntegrations.stop();
         ctx.disposeSessionLifecycle();
         ctx.keepAwake.stop();
         ctx.worktreeRemovals.stop();
@@ -2832,6 +2865,8 @@ export function createHost(options: HostOptions): Host {
           // protocol says a client stops being active in it.
           releaseActiveClientForSession(channel, connection.clientId);
           leftChannel(connection.clientId, channel);
+          // A session with no message whose owner stopped watching it goes in a while.
+          ctx.sessionUnwatched(channel, connection);
           // A session nobody watches is one the residency may let go.
           // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L11752
           ctx.reconcile();
@@ -3090,6 +3125,9 @@ export function createHost(options: HostOptions): Host {
           // drops takes its relays with it rather than leaving a host running
           // in a container for nobody.
           conn.alive = false;
+          // Its artifact subscriptions end with it; the ledger and its automations do not.
+          conn.artifactServer?.dispose();
+          conn.clientArtifacts?.dispose();
           // A conversation staged for a session this connection never asked
           // for goes with it.
           dropImports(conn.imports);
@@ -3163,6 +3201,8 @@ export function createHost(options: HostOptions): Host {
           // A plugin channel forgets the client at once: a client that comes
           // back is asked for its snapshot again.
           for (const channel of was) leftChannel(connection.clientId, channel);
+          // Each session with no message it was the owner's last watcher of goes in a while.
+          for (const channel of was) ctx.sessionUnwatched(channel, connection);
           // A debug-log collection it followed is called off, as the reference
           // host calls one off when its client goes.
           // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/protocolServerHandler.ts#L4123-L4128

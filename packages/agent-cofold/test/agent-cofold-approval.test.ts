@@ -15,6 +15,9 @@ import { undeclaredIn } from '../../sdk/test/support/wire.js';
 import { callsIn, openedFrom, replayed } from '../../sdk/test/support/replay.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * A cofold run that stops for a person, as a client drives it.
  *
@@ -102,7 +105,7 @@ const asksFor = (names: string[]): Partial<Policy> => ({
 /** A host with one cofold agent, ready for as many sessions as a test opens. */
 async function talking(model: ModelAdapter, tools: HostTool[], policy: Partial<Policy>) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-'));
-  const host = createHost({
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP,
     path,
     agents: [cofoldAgent({ adapter: model, memory: true, policy })],
     tools,

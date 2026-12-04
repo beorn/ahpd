@@ -106,7 +106,7 @@ export interface Facts {
   setArtifacts(uri: string, list: Bag[]): void;
   /** Add to a session's pull request baseline what VS Code's host adds, from what its directory's branch lists. */
   captureBaseline(uri: string): void;
-  recordPullRequest(uri: string, dir: string, pullRequest: { url: string; title: string; branch: string }): void;
+  recordPullRequest(uri: string, dir: string, pullRequest: { url: string; title: string; branch: string }, chat?: string): void;
   metaChanged(dir: string): void;
   dirOfFile(uri: string): string | undefined;
   wroteThrough(uri: string): void;
@@ -742,6 +742,7 @@ export function createFacts(ctx: HostContext): Facts {
     const meta = describes(uri)._meta as Bag | undefined;
     dispatch(uri, { type: 'session/metaChanged', ...(meta ? { _meta: meta } : {}) });
     ctx.markSummaryDirty(uri);
+    ctx.artifactsChanged(uri);
   };
   /**
    * What a session's `_meta` holds because of its agent.
@@ -1360,15 +1361,26 @@ export function createFacts(ctx: HostContext): Facts {
    * `refreshFacts` asks GitHub, so the operation's own answer is already there
    * and GitHub's later answer is the one that survives.
    */
-  const recordPullRequest = (uri: string, dir: string, pullRequest: { url: string; title: string; branch: string }): void => {
+  const recordPullRequest = (uri: string, dir: string, pullRequest: { url: string; title: string; branch: string }, asked?: string): void => {
+    /*
+     * The chat the pull request is recorded for: the one Create PR was used
+     * from, else the session's default. An entry recorded before keeps the
+     * origin it has; one recorded without gets this chat.
+     * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostPullRequestOperationProvider.ts#L282-L297
+     */
+    const chat = asked ?? ctx.defaultChatFor(uri);
     const recorded = recordArtifact(artifactsIn(kept.artifacts(idOf(uri))), {
       type: 'pullRequest',
       label: pullRequest.title,
       isArtifact: true,
       link: pullRequest.url,
       isGitHub: isGitHubLink(pullRequest.url),
+      ...(chat === '' ? {} : { origin: { chat } }),
     }, () => crypto.randomUUID());
-    setArtifacts(uri, recorded.held as unknown as Bag[]);
+    const withOrigin = recorded.artifact.origin !== undefined || chat === ''
+      ? recorded.held
+      : recorded.held.map((one) => (one.id === recorded.artifact.id ? { ...one, origin: { chat } } : one));
+    setArtifacts(uri, withOrigin as unknown as Bag[]);
     // In the same write as the artifact, so one `_meta` move says both and a
     // client never sees the artifact without the promotion that came with it.
     promotePullRequest(uri, pullRequest.url);

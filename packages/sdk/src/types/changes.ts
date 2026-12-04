@@ -248,7 +248,12 @@ export interface ChangesetOperationContext {
    * How to ask GitHub, when the host was given a way and the directory's
    * remote is a GitHub one. With the token a client lent, if one has.
    */
-  github?: { ask: PullRequests; token?: string; owner: string; repo: string };
+  /**
+   * The repository's GitHub reader, and `agentMergePaused` while the root key
+   * `artifactIntegrations` is on: Agent Merge is then not offered on Create PR,
+   * as VS Code's host answers it.
+   */
+  github?: { ask: PullRequests; token?: string; owner: string; repo: string; agentMergePaused?: boolean };
   /** A pull request is already known for the branch the tree is on. */
   pullRequest?: boolean;
   /** Nothing has been said in the session yet, so its tree is nobody's work. */

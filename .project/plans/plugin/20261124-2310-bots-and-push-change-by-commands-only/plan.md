@@ -1,7 +1,7 @@
 ---
 title: Bots and push devices change by commands only
 domain: plugin
-status: active
+status: built
 priority: medium
 created: 2026-11-24
 revalidated: 2026-11-24

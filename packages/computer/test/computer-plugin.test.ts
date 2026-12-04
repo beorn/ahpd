@@ -86,13 +86,14 @@ const load = async (
 const at = hostCall();
 const tool = (tools: HostTool[], name: string) => tools.find((one) => one.definition.name === name) as HostTool;
 
-it('serves computer: through the host and offers the three tools', async () => {
+it('serves computer: through the host and offers its tools', async () => {
   loose = mkdtempSync(join(tmpdir(), 'ahpd-computer-'));
   const state = join(loose, 'docker.json');
   const { options, loaded, problems } = await load({
     command: process.execPath,
     args: [FIXTURE],
     env: { DOCKER_FAKE_STATE: state },
+    tools: true,
   });
 
   expect(problems).toEqual([]);
@@ -100,7 +101,8 @@ it('serves computer: through the host and offers the three tools', async () => {
   expect(Object.keys(options.resourceProviders ?? {})).toEqual(['computer']);
   const tools = options.tools ?? [];
   expect(tools.map((one) => one.definition.name)).toEqual([
-    'request_disposable_computer', 'release_computer', 'run_in_computer',
+    'list_computers', 'get_computer', 'request_disposable_computer', 'release_computer', 'run_in_computer',
+    'create_computer', 'start_computer', 'stop_computer', 'remove_computer',
   ]);
 
   // A machine is made by the tool, which is the only thing that makes one.
@@ -136,31 +138,26 @@ it('serves computer: through the host and offers the three tools', async () => {
   expect(after.entries).toEqual([]);
 });
 
-it('withholds the three tools from a session until the host permits advanced tools', async () => {
+it('offers no computer tool unless the plugin option tools is on', async () => {
   loose = mkdtempSync(join(tmpdir(), 'ahpd-computer-gate-'));
   const state = join(loose, 'docker.json');
-  const { options } = await load({
-    command: process.execPath,
-    args: [FIXTURE],
-    env: { DOCKER_FAKE_STATE: state },
-  });
+  const fake = { command: process.execPath, args: [FIXTURE], env: { DOCKER_FAKE_STATE: state } };
+  const off = await load(fake);
+  expect(off.options.tools ?? []).toEqual([]);
+  const explicit = await load({ ...fake, tools: false });
+  expect(explicit.options.tools ?? []).toEqual([]);
 
-  const names = async (advancedTools: boolean) => {
-    const host = createHost({ ...options, advancedTools });
-    keeping(options, host);
-    const client = host.accept(peer());
-    await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
-    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/gate', provider: 'base' } });
-    const seen = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/gate' } }) as {
-      snapshot: { state: { serverTools?: { name: string }[] } };
-    }).snapshot.state.serverTools?.map((one) => one.name) ?? [];
-    return seen;
-  };
-
-  // The plugin contributed them either way; it is the host that decides.
-  expect((options.tools ?? []).map((one) => one.definition.name)).toContain('request_disposable_computer');
-  expect(await names(false)).not.toContain('request_disposable_computer');
-  expect(await names(true)).toContain('request_disposable_computer');
+  const on = await load({ ...fake, tools: true });
+  expect((on.options.tools ?? []).map((one) => one.definition.name)).toContain('request_disposable_computer');
+  const host = createHost(on.options);
+  keeping(on.options, host);
+  const client = host.accept(peer());
+  await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
+  await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/gate', provider: 'base' } });
+  const seen = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/gate' } }) as {
+    snapshot: { state: { serverTools?: { name: string }[] } };
+  }).snapshot.state.serverTools?.map((one) => one.name) ?? [];
+  expect(seen).toContain('request_disposable_computer');
 });
 
 it('contributes the computer session setting, and the default the operator chose', async () => {

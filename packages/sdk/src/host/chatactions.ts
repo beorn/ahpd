@@ -1176,6 +1176,15 @@ export function chatAction(
     });
     if (took !== true) log.warn(`${held?.chatUri ?? channel}: the backend holds no call ${toolCallId} of ${clientId}'s to complete`);
   };
+  const writeQueue = (apply: () => void): Promise<void> | undefined => {
+    const saved = ctx.writeProfileQueue(session.chatUri, action, connection, apply);
+    if (saved !== undefined) return saved.catch((error: unknown) => {
+      no(error instanceof Error ? error.message : 'The profile handoff queue could not be saved.');
+    });
+    apply();
+    return undefined;
+  };
+
   switch (type) {
     case 'chat/turnStarted': {
       const message = (typeof action.message === 'object' && action.message !== null
@@ -2191,19 +2200,14 @@ export function chatAction(
        * the chats it attaches read out among them.
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L71-L90
        */
-      dispatch(session.chatUri, action, origin);
-      /*
-       * A queued message sent again under its id as steering, which is how a
-       * client turns a message that waits into a correction, as VS Code's
-       * "Send Immediately" does. The steering message takes its place, so the
-       * queued one is taken out, or it would run again as a turn of its own.
-       * https://github.com/microsoft/vscode/blob/171e90619c7/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts#L2541-L2554
-       */
-      if (kind === 'steering' && (Array.isArray(chatHeld.queuedMessages) ? chatHeld.queuedMessages as Bag[] : []).some((one) => String(one.id ?? '') === id)) {
-        dispatch(session.chatUri, { type: 'chat/pendingMessageRemoved', kind: 'queued', id });
-      }
-      ctx.pendingSet(session.chatUri, id, connection);
-      break;
+      return writeQueue(() => {
+        dispatch(session.chatUri, action, origin);
+        // Sending a queued input immediately replaces it with steering.
+        if (kind === 'steering' && (Array.isArray(chatHeld.queuedMessages) ? chatHeld.queuedMessages as Bag[] : []).some((one) => String(one.id ?? '') === id)) {
+          dispatch(session.chatUri, { type: 'chat/pendingMessageRemoved', kind: 'queued', id });
+        }
+        ctx.pendingSet(session.chatUri, id, connection);
+      });
     }
     /**
      * Turn a skill or an MCP server on or off.
@@ -2458,14 +2462,16 @@ export function chatAction(
         no('Cannot change a steering message while it is being processed.');
         break;
       }
-      dispatch(session.chatUri, action, origin);
-      ctx.pendingRemoved(session.chatUri, id, kind);
-      break;
+      return writeQueue(() => {
+        dispatch(session.chatUri, action, origin);
+        ctx.pendingRemoved(session.chatUri, id, kind);
+      });
     }
     case 'chat/queuedMessagesReordered':
-      dispatch(session.chatUri, action, origin);
-      ctx.queueReordered(session.chatUri);
-      break;
+      return writeQueue(() => {
+        dispatch(session.chatUri, action, origin);
+        ctx.queueReordered(session.chatUri);
+      });
     case 'chat/toolCallConfirmed': {
       const toolCallId = String(action.toolCallId ?? '');
       // A confirmation of a call that is not in `pending-confirmation` in the

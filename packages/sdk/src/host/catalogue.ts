@@ -1481,11 +1481,11 @@ export function createCatalogue(ctx: HostContext): Catalogue {
      * The backend still holds the conversation an unlist kept, so it still
      * lists it: merged in here, that row is the session coming back with a
      * fresh name and no owner, which is the one thing the caller asked not to
-     * happen. The mark outlives the row (`SessionStore.unlisted`), and only a
+     * happen. The mark outlives the row (`SessionStore.marked`), and only a
      * session made again on the same id clears it.
      */
     for (const id of [...offered.keys()]) {
-      if (kept.unlisted?.(id) === true) offered.delete(id);
+      if (kept.marked?.(id) === true) offered.delete(id);
     }
     const stored = new Set(kept.sessions());
     for (const id of stored) {
@@ -1676,6 +1676,9 @@ export function createCatalogue(ctx: HostContext): Catalogue {
     // recorded after `claimed` was read, and is running.
     const servedNow = registeredAndBackingIds();
     const gone = (id: string): boolean => {
+      // A creation a crash cut is what a plugin finishes, and no backend lists it yet.
+      const made = kept.creation(id);
+      if (made !== undefined && made.phase !== 'complete') return false;
       if (claimed.has(id) || servedNow.has(id) || offered.has(id) || kept.nested?.(id) !== undefined)
         return false;
       const provider = kept.provider(id);

@@ -1,7 +1,7 @@
 ---
 title: An ACP session says what it was given
 domain: acp
-status: active
+status: built
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02

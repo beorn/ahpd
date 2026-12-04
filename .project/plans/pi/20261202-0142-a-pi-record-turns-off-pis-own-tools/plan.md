@@ -1,7 +1,7 @@
 ---
 title: A pi record turns off pi's own tools
 domain: pi
-status: active
+status: built
 priority: low
 created: 2026-12-02
 revalidated: 2026-12-02

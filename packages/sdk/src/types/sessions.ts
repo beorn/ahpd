@@ -4,14 +4,22 @@ import type { Owner } from './usage.js';
 import type { ModelSelection } from '@microsoft/agent-host-protocol';
 import type { CapturedPlugin } from './clientplugins.js';
 
-/** Facts needed to finish owned creation that have no ordinary session field. */
+/**
+ * How far one plugin-started session's creation got, and the request it was
+ * made from, so a crash that cut it can be finished under the same URI.
+ *
+ * `phase` moves `reserved`, `admitted`, `complete`, each only after the row
+ * that says so is on disk. `initialPrompt` is the first prompt's state:
+ * `none` where the request had none, `pending` before the host sends it,
+ * `admitted` once it may have gone, `settled` when its turn ended.
+ */
 export interface SessionCreation {
   readonly phase: 'reserved' | 'admitted' | 'complete';
+  readonly initialPrompt: 'none' | 'pending' | 'admitted' | 'settled';
   readonly instructions?: readonly string[];
   readonly customizations?: readonly CapturedPlugin[];
   readonly model?: ModelSelection;
   readonly prompt?: string;
-  readonly initialPrompt: 'none' | 'pending' | 'admitted' | 'settled';
 }
 
 /**
@@ -265,6 +273,26 @@ export interface StoredChat {
   wake?: { at: number; prompt: string; sender?: Owner };
 }
 
+/** An input the host holds through a paused account handoff. */
+export interface ProfileHandoffInput {
+  readonly id: string;
+  readonly sender: Owner;
+  readonly message: Record<string, unknown>;
+  /** A turn that may have reached the backend. Keep it held for reconciliation. */
+  readonly admittedTurnId?: string;
+}
+
+/** The recovery data for one session in an agent record's paused handoff. */
+export interface ProfileHandoffCheckpoint {
+  readonly id: string;
+  readonly provider: string;
+  readonly chats: readonly {
+    readonly uri: string;
+    readonly nativeId: string;
+    readonly pending: readonly ProfileHandoffInput[];
+  }[];
+}
+
 /**
  * What a host knows about a session that no backend does.
  *
@@ -298,15 +326,16 @@ export interface StoredChat {
  * scheme is only whose it is.
  */
 export interface SessionStore {
-  /** Creation admission and request facts, in this session's existing row. */
+  /** The creation a plugin's start recorded, or nothing where the session was not made that way. */
   creation(id: string): SessionCreation | undefined;
-  /** Replace those facts before acknowledging the row with commit(id). */
-  setCreation(id: string, value: SessionCreation): void;
+  /** Record it, or forget it with `undefined`. Call `commit(id)` before acting on it outside. */
+  setCreation(id: string, value: SessionCreation | undefined): void;
   /**
-   * Commit this row's pending changes before an external effect. A failed commit
-   * rejects and retains uncommitted changes for an explicit retry. An in-memory
-   * store completes immediately; a persistent store must not merely schedule
-   * its write or report failure only through a diagnostic callback.
+   * Answers once this session's row is on disk.
+   *
+   * A write that fails rejects and keeps the change for a retry. The other
+   * rows still waiting are written either way. A store that keeps nothing on
+   * disk answers at once.
    */
   commit(id: string): Promise<void>;
   /** The client flags in force, or `0` where none were ever set. */
@@ -560,27 +589,6 @@ export interface SessionStore {
   /** Record them, or forget them with an empty list. */
   setAdditionalWorktrees?(id: string, value: StoredWorktree[]): void;
   /**
-   * Whether this session's row was deliberately unlisted.
-   *
-   * An unlist is a session this host stops offering while the provider keeps
-   * its conversation: the row, the chats and the folder record go exactly as
-   * a disposal's do, and the backend is never asked to delete its own copy.
-   * What is left is this mark, which is what keeps the row from coming back:
-   * the backend still lists the conversation, so a listing that merged it in
-   * again would resurrect the session a caller asked to be rid of, with a
-   * fresh row and no owner.
-   *
-   * It is not a flag on the row, because the row is what unlisting drops. A
-   * session comes back only deliberately, by being made again on the id the
-   * unlist answered with; that clears the mark.
-   *
-   * Optional: a store without it lists every row its backends offer, which is
-   * what a host that was never told to unlist has always done.
-   */
-  unlisted?(id: string): boolean;
-  /** Record it, or clear it for a session made again on this id. */
-  setUnlisted?(id: string, value: boolean): void;
-  /**
    * When the host archived this session itself, because its pull requests
    * were merged, as an ISO time. Nothing for a session a person archived, and
    * for one that is not archived.
@@ -773,6 +781,10 @@ export interface SessionStore {
   annotations?(id: string): Record<string, unknown> | undefined;
   /** Record it, or forget it with `undefined`. */
   setAnnotations?(id: string, value: Record<string, unknown> | undefined): void;
+  /** The paused account handoff checkpoint attached to this session. */
+  profileHandoff?(id: string): ProfileHandoffCheckpoint | undefined;
+  /** Update the checkpoint. Commit the row before acknowledging custody. */
+  setProfileHandoff?(id: string, value: ProfileHandoffCheckpoint | undefined): void;
   /**
    * The chats this session has, in the order they were opened.
    *
@@ -837,6 +849,10 @@ export interface SessionStore {
    * The mark is what keeps the row gone. Every id the conversation is known
    * by is marked: the session's own, its default chat's backend id, and each
    * chat's.
+   *
+   * An unlist marks the same way: the provider keeps its conversation and
+   * still lists it, so without the mark a listing would bring the row back
+   * with no owner. It is not a flag on the row, because the row is what goes.
    *
    * Optional: a store that keeps nothing has nowhere to hold a mark, and a
    * disposed row may be listed again.

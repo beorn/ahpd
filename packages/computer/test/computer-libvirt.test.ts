@@ -8,6 +8,7 @@ import { fileResources } from '../../sdk/src/resources/resources.js';
 import { loadPlugins } from '../../server/src/plugins.js';
 import { closeAll, keeping } from './support/closing.js';
 import { openServers } from './support/sshboxes.js';
+import type { Agent } from '../../sdk/src/types/agent.js';
 import type { HostOptions } from '../../sdk/src/types/host.js';
 import type { Usage, UsageEntry, UsageTotal } from '../../sdk/src/types/usage.js';
 import { addressFrom, domainsFrom, labelsFrom, libvirtRuntime, metadataOf, userDataOf, VM_HOST, volumesFrom } from '../src/libvirt.js';
@@ -409,13 +410,13 @@ const checkFile = (kvm = 'yes'): string => {
 };
 
 /** The plugin, loaded with one box and the profiles given, over the fixtures. */
-const load = async (profiles: Record<string, unknown>, kvm = 'yes', usage?: Usage) => {
+const load = async (profiles: Record<string, unknown>, kvm = 'yes', usage?: Usage, more: { ssh?: Record<string, unknown>; agents?: Agent[] } = {}) => {
   writeFileSync(statePath(), JSON.stringify({ volumes: [TEMPLATE], domains: {} }));
   const lines: string[] = [];
   const base: HostOptions = {
     path: '/tmp/computer-libvirt',
     hostName: 'box.local',
-    agents: [],
+    agents: more.agents ?? [],
     resources: fileResources(),
     ...(usage === undefined ? {} : { usage }),
   };
@@ -433,7 +434,7 @@ const load = async (profiles: Record<string, unknown>, kvm = 'yes', usage?: Usag
           VIRSH_FAKE_LOG: virshLog(),
           PATH: `${cloudInit()}${delimiter}${process.env.PATH ?? ''}`,
         },
-        ssh: { command: process.execPath, args: [SSH] },
+        ssh: { command: process.execPath, args: [SSH], ...more.ssh },
         libvirt: { template: TEMPLATE, virsh: [process.execPath, VIRSH, 'virsh'], virtInstall: [process.execPath, VIRSH, 'virt-install'] },
         profiles,
       },
@@ -447,7 +448,7 @@ const load = async (profiles: Record<string, unknown>, kvm = 'yes', usage?: Usag
     read(uri: string): Promise<{ data: string }>;
     list(uri: string): Promise<{ name: string }[]>;
   };
-  return { lines, provider };
+  return { lines, provider, options: result.options };
 };
 
 const body = (said: unknown) => ({ data: JSON.stringify(said), encoding: 'utf-8' });
@@ -507,4 +508,102 @@ it.skipIf(!posix)('refuses suspended for a machine whose runtime cannot hold it'
   await provider.write('computer://dock', body({ image: 'node:22' }), 'user:ana');
   await expect(provider.write('computer://dock/state', text('suspended'))).rejects.toThrow(/dock cannot be suspended: its runtime cannot hold a machine/);
   await expect(provider.write('computer://dock/state', text('paused'))).rejects.toThrow(/A computer's state is one of running, stopped, restarted, and that body says paused/);
+});
+
+/*
+ * A VM from a profile that reaches its models through this host's model
+ * gateway: the session's own ssh forwards a port, or a socket, to where the
+ * gateway answers here, the URL goes inline, and the token goes only on stdin.
+ */
+
+/** A token a nested start carries, as the SDK mints one. */
+const GATEWAY_TOKEN = 'gw-token-0123456789abcdefghijklmnopqrstuvwxyz';
+
+/** An agent whose key and base URL are marked for the gateway. */
+const keyed: Agent = {
+  provider: 'keyed',
+  displayName: 'keyed',
+  schema: () => ({ properties: {} }),
+  defaults: () => ({}),
+  machine: () => ({
+    key: { name: 'ANTHROPIC_API_KEY', gateway: 'key' },
+    url: { name: 'ANTHROPIC_BASE_URL', gateway: 'url' },
+  }),
+  create: () => { throw new Error('not started in this test'); },
+};
+
+const gateway = { token: GATEWAY_TOKEN, keys: ['ANTHROPIC_API_KEY'], urls: ['ANTHROPIC_BASE_URL'], local: 'http://127.0.0.1:37537' };
+
+/** The port a forward in an argv lands on, and where it goes. */
+const forwardIn = (args: readonly string[]): string | undefined => args[args.indexOf('-R') + 1];
+
+it.skipIf(!posix)('starts a gateway VM\'s host over a forwarded port, with the URL inline and the token on stdin only', async () => {
+  const { provider, options } = await load({ vm: { server: 'dev02', runtime: 'libvirt', agents: ['keyed'], modelGateway: true } }, 'yes', undefined, { agents: [keyed] });
+  await provider.write('computer://box', body({ profile: 'vm' }), 'user:ana');
+  expect(await options.computers?.modelGateway?.('libvirt.box')).toBe(true);
+
+  const spawn = await options.computers?.nested?.('libvirt.box', { plugins: ['@ahpd/agent-claude'], provider: 'keyed', gateway });
+  const args = spawn?.args ?? [];
+  expect(args).toEqual(expect.arrayContaining(['-o', 'ExitOnForwardFailure=yes', '-R']));
+  const forward = forwardIn(args) ?? '';
+  expect(forward).toMatch(/^\d+:127\.0\.0\.1:37537$/);
+  const port = Number(forward.split(':')[0]);
+  expect(port).toBeGreaterThanOrEqual(20_000);
+  expect(port).toBeLessThan(60_000);
+  const remote = args.at(-1) ?? '';
+  expect(remote).toContain(`'ANTHROPIC_BASE_URL=http://127.0.0.1:${String(port)}'`);
+  expect(remote).toContain("'AHPD_GATEWAY_VARIABLES=ANTHROPIC_API_KEY,ANTHROPIC_BASE_URL'");
+  expect(remote).toContain("'sh' '-c'");
+  expect(remote).toContain('--stdio');
+  // The token is on stdin and nowhere in the command line.
+  expect(spawn?.input).toBe(`${GATEWAY_TOKEN}\n`);
+  expect(JSON.stringify(args)).not.toContain(GATEWAY_TOKEN);
+  expect(JSON.stringify(spawn?.env ?? {})).not.toContain(GATEWAY_TOKEN);
+});
+
+it.skipIf(!posix)('starts a gateway VM again on another port after a failed forward, five starts in all', async () => {
+  const { provider, options } = await load({ vm: { server: 'dev02', runtime: 'libvirt', agents: ['keyed'], modelGateway: true } }, 'yes', undefined, { agents: [keyed] });
+  await provider.write('computer://box', body({ profile: 'vm' }), 'user:ana');
+  const first = await options.computers?.nested?.('libvirt.box', { plugins: ['@ahpd/agent-claude'], provider: 'keyed', gateway });
+  const failed = { code: 255, stderr: 'Error: remote port forwarding failed for listen port 34567\n' };
+  // Any other end is the host's own, and is not started again.
+  expect(await first?.again?.({ code: 1, stderr: 'ahpd: no such file' })).toBeUndefined();
+  const seen = [forwardIn(first?.args ?? [])];
+  let at = first;
+  for (let start = 2; start <= 5; start += 1) {
+    at = await at?.again?.(failed);
+    expect(at?.input).toBe(`${GATEWAY_TOKEN}\n`);
+    seen.push(forwardIn(at?.args ?? []));
+  }
+  expect(seen.every((one) => one !== undefined && /^\d+:127\.0\.0\.1:37537$/.test(one))).toBe(true);
+  expect(await at?.again?.(failed)).toBeUndefined();
+});
+
+it.skipIf(!posix)('forwards a socket with proxyForward socket, for the host inside to relay', async () => {
+  const { provider, options } = await load(
+    { vm: { server: 'dev02', runtime: 'libvirt', agents: ['keyed'], modelGateway: true } }, 'yes', undefined,
+    { agents: [keyed], ssh: { proxyForward: 'socket' } },
+  );
+  await provider.write('computer://box', body({ profile: 'vm' }), 'user:ana');
+  const spawn = await options.computers?.nested?.('libvirt.box', { plugins: ['@ahpd/agent-claude'], provider: 'keyed', gateway });
+  const forward = forwardIn(spawn?.args ?? []) ?? '';
+  expect(forward).toMatch(/^\/tmp\/ahpd-gateway-[0-9a-f]{16}\.sock:127\.0\.0\.1:37537$/);
+  expect(spawn?.args).toEqual(expect.arrayContaining(['-o', 'StreamLocalBindUnlink=yes']));
+  const socket = forward.split(':')[0] ?? '';
+  const remote = spawn?.args.at(-1) ?? '';
+  expect(remote).toContain(`'AHPD_GATEWAY_SOCKET=${socket}'`);
+  expect(remote).toContain("'AHPD_GATEWAY_URL_VARIABLES=ANTHROPIC_BASE_URL'");
+  expect(remote).not.toContain('ANTHROPIC_BASE_URL=');
+  expect(JSON.stringify(spawn?.args)).not.toContain(GATEWAY_TOKEN);
+});
+
+it.skipIf(!posix)('starts a VM whose profile does not set modelGateway with no forward and no input', async () => {
+  const { provider, options } = await load({ vm: { server: 'dev02', runtime: 'libvirt', agents: ['keyed'] } }, 'yes', undefined, { agents: [keyed] });
+  await provider.write('computer://box', body({ profile: 'vm' }), 'user:ana');
+  expect(await options.computers?.modelGateway?.('libvirt.box')).toBe(false);
+  const spawn = await options.computers?.nested?.('libvirt.box', { plugins: ['@ahpd/agent-claude'], provider: 'keyed', gateway });
+  expect(spawn?.args).not.toContain('-R');
+  expect(spawn?.input).toBeUndefined();
+  expect(spawn?.again).toBeUndefined();
+  expect(JSON.stringify(spawn)).not.toContain(GATEWAY_TOKEN);
 });

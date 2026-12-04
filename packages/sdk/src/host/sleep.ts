@@ -1,10 +1,13 @@
 import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { idOf, Status } from '../sessions/catalog.js';
 import { localPath } from '../resources/fileuri.js';
-import { RpcError, sessionProviderAmbiguous } from '../rpc.js';
+import { INTERNAL_ERROR, RpcError, sessionProviderAmbiguous } from '../rpc.js';
 import { sessionOfAnnotations, chatIdFor, chatOfCanvas, chatUriFor, ownerUriOf, spaceOf } from './channels.js';
 import { CLOSING, ENDINGS, turnedOff } from './common.js';
+import { sessionOfChannel } from './sessiongc.js';
 import type { Bag } from '../types/common.js';
+import type { ProfileHandoff } from '../agents/profile-handoff.js';
+import type { ProfileHandoffCheckpoint } from '../types/sessions.js';
 import type { Agent } from '../types/agent.js';
 import type { Connection } from '../types/host.js';
 import type { Session } from '../types/session.js';
@@ -57,6 +60,10 @@ export interface Sleep {
    * is said in the log.
    */
   runQueues(provider: string): Promise<void>;
+  /** Finish a paused ACP profile handoff before enable can publish admission. */
+  preparePausedProfile(provider: string, profile: string, replaceLive: boolean, handoff?: ProfileHandoff): Promise<void>;
+  /** Write the session checkpoints before the agent record publishes the new profile. */
+  stagePausedProfile(provider: string): Promise<ProfileHandoff>;
   /**
    * Bring a session that is not live back, resumed in place.
    *
@@ -161,8 +168,7 @@ export function createSleep(ctx: HostContext): Sleep {
    */
   const residentOf = (channel: string): string | undefined => {
     if (sessionOfAnnotations(channel) !== undefined) return undefined;
-    const owner = chatOfCanvas(channel) ?? ownerUriOf(channel);
-    return sessionHolding(owner) ?? (spaceOf(owner) === 'chat' ? sessionFor(owner) : owner);
+    return sessionOfChannel(ctx, channel);
   };
 
   /**
@@ -351,7 +357,7 @@ export function createSleep(ctx: HostContext): Sleep {
     }
   };
 
-  const sleep = async (uri: string, reason: SleepReason = 'idle'): Promise<boolean> => {
+  const sleep = async (uri: string, reason: SleepReason = 'idle', requireExit = false): Promise<boolean> => {
     const id = idOf(uri);
     /*
      * An archived session with no agent running here has stopped already, so
@@ -359,7 +365,7 @@ export function createSleep(ctx: HostContext): Sleep {
      * Not while a wake or a close is under way: the one puts the session in
      * the tree, and the other gives the tree back itself once it is done.
      */
-    if (!sessions.has(uri) && !restarting.has(uri) && !closing.has(id) && !waking.has(id) && archived(uri)) {
+    if (!requireExit && !sessions.has(uri) && !restarting.has(uri) && !closing.has(id) && !waking.has(id) && archived(uri)) {
       void ctx.requestSessionWorktreeRemoval(uri);
       return false;
     }
@@ -386,36 +392,47 @@ export function createSleep(ctx: HostContext): Sleep {
     // The tokens its chats' processes held go with them, and a prompt still
     // waiting ends, while the chats are here to be recognised.
     ctx.shellAuth.forgetSession(uri);
-    const stopping: Promise<void>[] = [];
-    for (const [chatUri, chat] of held.chats) {
-      stopping.push(Promise.resolve(chat.close('stopping')).catch(() => {}));
-      byChat.drop(chatUri);
-      // A wake starts it under this session, which is the relaunch a moved
-      // chat owed.
-      ctx.chatRelaunches.delete(chatUri);
-    }
-    const dir = dirOf(uri);
-    sessions.delete(uri);
-    // A wake starts the backend on the config the session holds, which is all
-    // a relaunch it owed would have taken.
-    ctx.relaunches.delete(uri);
-    if (row !== undefined) {
-      wheres.set(uri, row.workingDirectories);
-      moves.set(uri, row.modifiedAt);
-      ctx.evictSessionState(row);
-    }
-    if (dir !== undefined) stopUnwatched(dir);
-    log(`slept ${uri}`);
-    activeSessionsChanged();
-    markSummaryDirty(uri);
-    const closed = Promise.all(stopping).then(() => undefined);
+    const stopping = [...held.chats.values()].map(async (chat) => chat.close('stopping'));
+    const closed = Promise.allSettled(stopping).then((results) => {
+      if (!requireExit) return;
+      const failed = results.find((result) => result.status === 'rejected');
+      if (failed !== undefined) throw failed.reason;
+    });
     closing.set(id, closed);
-    // An archived session gives its tree back once its agents have closed.
-    // Queued now, so a wake asked for during the close waits behind it.
-    if (archived(uri)) void ctx.requestSessionWorktreeRemoval(uri, closed);
-    await closed;
-    if (closing.get(id) === closed) closing.delete(id);
-    return true;
+    try {
+      // Keep custody of every predecessor until its exit is confirmed.
+      // After a failed close, the next handoff must close it again before waking.
+      if (requireExit) await closed;
+      for (const chatUri of held.chats.keys()) {
+        byChat.drop(chatUri);
+        // A wake starts it under this session, which is the relaunch a moved
+        // chat owed.
+        ctx.chatRelaunches.delete(chatUri);
+      }
+      const dir = dirOf(uri);
+      sessions.delete(uri);
+      // A wake starts the backend on the config the session holds, which is all
+      // a relaunch it owed would have taken.
+      ctx.relaunches.delete(uri);
+      if (row !== undefined) {
+        wheres.set(uri, row.workingDirectories);
+        moves.set(uri, row.modifiedAt);
+        ctx.evictSessionState(row);
+      }
+      if (dir !== undefined) stopUnwatched(dir);
+      log(`slept ${uri}`);
+      activeSessionsChanged();
+      markSummaryDirty(uri);
+      // An archived session gives its tree back once its agents have closed.
+      // Queued now, so a wake asked for during the close waits behind it.
+      if (!requireExit) {
+        if (archived(uri)) void ctx.requestSessionWorktreeRemoval(uri, closed);
+        await closed;
+      }
+      return true;
+    } finally {
+      if (closing.get(id) === closed) closing.delete(id);
+    }
   };
 
   const touch = (channel: string, connection?: Connection): void => {
@@ -589,7 +606,10 @@ export function createSleep(ctx: HostContext): Sleep {
     if (named !== asked && unadopt === undefined) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     const live = sessions.get(named);
     if (live !== undefined) return { uri: named, chat: picked(named, chat) as Session };
-    const owner = owners.get(named);
+    // A disabled record can reopen as a new agent object. The recorded provider
+    // still owns the conversation, but its cached agent can hold the old launch.
+    const provider = kept.provider(id);
+    const owner = provider === undefined ? owners.get(named) : ctx.agents.get(provider);
     if (!owner) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     // Back where it ran. A session continued in another directory is a
     // conversation whose second half cannot see the files its first half was
@@ -789,6 +809,108 @@ export function createSleep(ctx: HostContext): Sleep {
     return resumed;
   };
 
+  // Keep the expected native IDs until all wakes confirm them. A retry after
+  // a failed open must still prove the same IDs even though no backend is live.
+  const profileTargets = new Map<string, Map<string, Map<string, string>>>();
+
+  const stagePausedProfile = async (provider: string): Promise<ProfileHandoff> => {
+    const save = kept.setProfileHandoff;
+    if (save === undefined) throw new Error('The session store cannot keep a profile handoff');
+    const id = crypto.randomUUID();
+    const affected = new Map<string, ProfileHandoffCheckpoint['chats']>();
+    for (const [uri, held] of sessions) {
+      const chats = [...held.chats];
+      if (!chats.some(([channel]) => ctx.getProviderForChat(held, channel).provider === provider)) continue;
+      affected.set(uri, chats.map(([channel, chat]) => {
+        const nativeId = chat.agentId();
+        if (ctx.getProviderForChat(held, channel).provider !== provider || nativeId === undefined || chat.resumable?.() === false) {
+          throw new Error('A current chat has no matching resumable backend');
+        }
+        return { uri: channel, nativeId, pending: ctx.profileInputs(channel) };
+      }));
+    }
+    for (const [channel, state] of heldStates) {
+      if (state.kind !== 'chat' || byChat.has(channel) || !pending(channel)) continue;
+      const uri = sessionHolding(channel) ?? sessionFor(channel);
+      if (uri === undefined || kept.provider(idOf(uri)) !== provider || affected.has(uri)) continue;
+      const chats = recordedChats(idOf(uri)).map((chat) => {
+        if (chat.backendId === '' || (chat.provider ?? provider) !== provider) throw new Error('A retained chat has no matching resumable backend');
+        return { uri: chat.uri, nativeId: chat.backendId, pending: ctx.profileInputs(chat.uri) };
+      });
+      if (!chats.some((chat) => chat.uri === channel)) throw new Error('A retained queue has no recorded chat');
+      affected.set(uri, chats);
+    }
+    for (const [uri, chats] of affected) save(idOf(uri), { id, provider, chats });
+    await Promise.all([...affected.keys()].map((uri) => kept.commit(idOf(uri))));
+    return { id, sessions: [...affected.keys()] };
+  };
+
+  const preparePausedProfile = async (provider: string, profile: string, replaceLive: boolean, handoff?: ProfileHandoff): Promise<void> => {
+    const failed = (stage: string): RpcError => new RpcError(INTERNAL_ERROR,
+      `${provider} remains paused: profile ${profile} failed during ${stage}`,
+      { reason: 'ACCOUNT_HANDOFF_FAILED', stage, profile });
+    const targets = profileTargets.get(provider) ?? new Map<string, Map<string, string>>();
+    const recovered: ProfileHandoffCheckpoint[] = [];
+    for (const uri of handoff?.sessions ?? []) {
+      const checkpoint = kept.profileHandoff?.(idOf(uri));
+      if (checkpoint?.id !== handoff?.id || checkpoint?.provider !== provider || checkpoint.chats.length === 0) throw failed('checkpoint');
+      if (checkpoint.chats.some(({ pending }) => pending.some((input) => input.admittedTurnId !== undefined))) throw failed('admission');
+      targets.set(uri, new Map(checkpoint.chats.map(({ uri, nativeId }) => [uri, nativeId])));
+      recovered.push(checkpoint);
+    }
+    const close: string[] = [];
+    if (replaceLive) {
+      for (const [uri, held] of sessions) {
+        const chats = [...held.chats];
+        if (!chats.some(([channel]) => ctx.getProviderForChat(held, channel).provider === provider)) continue;
+        const ids = new Map<string, string>();
+        for (const [channel, chat] of chats) {
+          if (ctx.getProviderForChat(held, channel).provider !== provider || hasActiveTurn(channel) || chat.busy?.() === true || waitingOnPerson(chat)) {
+            throw failed('admission');
+          }
+          const native = chat.agentId();
+          if (native === undefined || chat.resumable?.() === false) throw failed('resume');
+          ids.set(channel, native);
+        }
+        const expected = targets.get(uri);
+        if (handoff !== undefined && (expected === undefined || expected.size !== ids.size
+          || [...ids].some(([channel, id]) => expected.get(channel) !== id))) throw failed('checkpoint');
+        targets.set(uri, ids);
+        close.push(uri);
+      }
+      profileTargets.set(provider, targets);
+    }
+    for (const uri of close) {
+      try { if (!await sleep(uri, 'agentOff', true)) throw failed('exit'); }
+      catch { throw failed('exit'); }
+    }
+    for (const [channel, state] of heldStates) {
+      if (state.kind !== 'chat' || byChat.has(channel) || !pending(channel)) continue;
+      const uri = sessionHolding(channel) ?? sessionFor(channel);
+      if (uri === undefined || kept.provider(idOf(uri)) !== provider || targets.has(uri)) continue;
+      const ids = new Map(recordedChats(idOf(uri)).map(row => [row.uri, row.backendId]));
+      if (!ids.has(channel)) throw failed('resume');
+      targets.set(uri, ids);
+    }
+    for (const [uri, ids] of targets) {
+      try {
+        await closing.get(idOf(uri));
+        await wake(uri);
+        if ([...ids].some(([channel, native]) => byChat.get(channel)?.chat.agentId() !== native)) {
+          await sleep(uri, 'agentOff', true);
+          throw failed('resume');
+        }
+      } catch { throw failed('resume'); }
+    }
+    for (const checkpoint of recovered) {
+      for (const chat of checkpoint.chats) {
+        try { await ctx.recoverProfileInputs(chat.uri, checkpoint.id); }
+        catch { throw failed('admission'); }
+      }
+    }
+    profileTargets.delete(provider);
+  };
+
   const hold = (uri: string): (() => void) => {
     const id = idOf(uri);
     holds.set(id, (holds.get(id) ?? 0) + 1);
@@ -807,5 +929,5 @@ export function createSleep(ctx: HostContext): Sleep {
     await Promise.all([...closing.values(), ...[...waking.values()].map(settled)]);
   };
 
-  return { quiet, sleep, sleepAfterTurn, cancelSleepAfterTurn, runQueues, wake, hold, slept, sweep, touch, reconcile, stirred, startSleep, stopSleep };
+  return { quiet, sleep, sleepAfterTurn, cancelSleepAfterTurn, runQueues, preparePausedProfile, stagePausedProfile, wake, hold, slept, sweep, touch, reconcile, stirred, startSleep, stopSleep };
 }

@@ -13,6 +13,9 @@ import { createHost } from '../../sdk/src/host.js';
 import { cofoldAgent } from '../src/index.js';
 import type { Peer } from '../../sdk/src/types/rpc.js';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no cofold session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * A cofold conversation cut at a turn.
  *
@@ -363,7 +366,7 @@ async function throughHost(root: string, model: ModelAdapter = createFakeModel({
 })) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-cofold-fork-host-'));
   const agent = cofoldAgent({ adapter: model, store: root, policy: allowAll() });
-  const host = createHost({ path, agents: [agent] });
+  const host = createHost({ rootConfigStore: NO_GITHUB_MCP, path, agents: [agent] });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},

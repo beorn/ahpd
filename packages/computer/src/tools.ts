@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import type { Grant, HostTool, Owner, ToolCall } from '@ahpd/sdk';
+import type { Grant, HostTool, Owner, SessionlessToolCall } from '@ahpd/sdk';
 import { allowedImages, isFlag } from './manifest.js';
 import { allowedBy } from './reference.js';
+import type { ComputerProvider } from './provider.js';
 import type { ComputerRuntime } from './runtime.js';
 import { queue, roomFor } from './runtime.js';
 
@@ -36,6 +37,13 @@ export interface ToolOptions {
    * the flag check came to be missing from it.
    */
   images?: string[];
+  /**
+   * The sessions running inside one machine, by id.
+   *
+   * The plugin's own book of who entered which machine, so a read tool says
+   * what a machine is in use for. Absent answers none.
+   */
+  sessionsOf?: (id: string) => string[];
 }
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -51,14 +59,33 @@ const said = (value: unknown): string | undefined =>
  */
 const WRITE: Grant = 'computer:write';
 
-export function computerTools(runtime: ComputerRuntime, options: ToolOptions): HostTool[] {
+/** What the reading tools ask, as a read of `computer://` does. */
+const GET: Grant = 'computer:get';
+/** What make, start, stop and run ask, as the methods that make and start one do. */
+const PUT: Grant = 'computer:put';
+/** What remove asks, as the method that removes one does. */
+const DELETE: Grant = 'computer:delete';
+
+/**
+ * What the tools that change a machine go through, as `computerMethods` does.
+ *
+ * The provider is what a write to `computer://` is, so a machine made here is
+ * refused with the sentences a manifest is refused with; `refresh` sends the
+ * catalogue's change so a client sees it.
+ */
+export interface Manage {
+  provider: ComputerProvider;
+  refresh: () => Promise<void>;
+}
+
+export function computerTools(runtime: ComputerRuntime, options: ToolOptions, manage?: Manage): HostTool[] {
   /**
    * Whether the turn's person may use one machine: their own, the host's, or
    * one charged to a team they are on, as a machine is owned by whoever made
    * it and the host's serve everyone it serves. The host, and a turn nobody is
    * behind, use any. The call carries its person's teams.
    */
-  const usable = async (id: string, at: ToolCall): Promise<boolean> => {
+  const usable = async (id: string, at: SessionlessToolCall): Promise<boolean> => {
     const person = at.person();
     if (person === undefined || person === 'host' || person.startsWith('root:')) return true;
     const held = await runtime.owner(id);
@@ -68,12 +95,78 @@ export function computerTools(runtime: ComputerRuntime, options: ToolOptions): H
   };
 
   /** The machine a call names among those its person may use, or a sentence saying there is none. */
-  const find = async (id: string, at: ToolCall): Promise<{ said: string } | { machine: string }> => {
+  const find = async (id: string, at: SessionlessToolCall): Promise<{ said: string } | { machine: string }> => {
     const found = (await runtime.list()).find((one) => one.id === id);
     return found === undefined || !await usable(found.id, at) ? { said: `There is no computer called ${id}.` } : { machine: found.id };
   };
 
   return [
+    {
+      definition: {
+        name: 'list_computers',
+        title: 'List Computers',
+        description: 'List the computers this host runs that you may use: your own, your team\'s and the host\'s. Each row has the name from its computer:// URI, its image, its status and its owner.',
+        inputSchema: { type: 'object', properties: {} },
+        annotations: { title: 'List Computers', readOnlyHint: true, openWorldHint: false },
+      },
+      effects: { reads: true },
+      sessionless: true,
+      grant: GET,
+      deferLoading: true,
+      run: async (_input, at) => {
+        if (!at.may(GET)) return at.refusal(GET);
+        const rows: Record<string, unknown>[] = [];
+        for (const one of await runtime.list()) {
+          if (!await usable(one.id, at)) continue;
+          const held = await runtime.owner(one.id);
+          rows.push({
+            id: one.id,
+            uri: `computer://${one.id}`,
+            image: one.image,
+            status: one.status,
+            created: one.created,
+            ...(held?.owner === undefined ? {} : { owner: held.owner }),
+            ...(held?.team === undefined ? {} : { team: held.team }),
+          });
+        }
+        return JSON.stringify({ computers: rows });
+      },
+    },
+    {
+      definition: {
+        name: 'get_computer',
+        title: 'Get Computer',
+        description: 'Read one computer: what it is doing now (running, stopped or suspended), what it was made from, and the sessions running inside it.',
+        inputSchema: {
+          type: 'object',
+          properties: { id: { type: 'string', description: 'The name from its computer:// URI.' } },
+          required: ['id'],
+        },
+        annotations: { title: 'Get Computer', readOnlyHint: true, openWorldHint: false },
+      },
+      effects: { reads: true },
+      sessionless: true,
+      grant: GET,
+      deferLoading: true,
+      run: async (input, at) => {
+        if (!at.may(GET)) return at.refusal(GET);
+        const id = said(object(input).id);
+        if (id === undefined) return 'Which computer? Give the name from its computer:// URI.';
+        const held = await find(id, at);
+        if ('said' in held) return held.said;
+        const one = (await runtime.list()).find((machine) => machine.id === held.machine);
+        const owned = await runtime.owner(held.machine);
+        return JSON.stringify({
+          id: held.machine,
+          uri: `computer://${held.machine}`,
+          ...(one === undefined ? {} : { image: one.image, status: one.status, created: one.created }),
+          state: await runtime.state(held.machine) ?? 'gone',
+          ...(owned?.owner === undefined ? {} : { owner: owned.owner }),
+          ...(owned?.team === undefined ? {} : { team: owned.team }),
+          sessions: options.sessionsOf?.(held.machine) ?? [],
+        });
+      },
+    },
     {
       definition: {
         name: 'request_disposable_computer',
@@ -93,7 +186,6 @@ export function computerTools(runtime: ComputerRuntime, options: ToolOptions): H
       // It writes to the machine and reaches the network to make it, and it is
       // not destructive: nothing that existed stopped existing.
       effects: { writes: true, network: true },
-      advancedPermission: true,
       instruction: 'Ask for one when a task needs a machine of its own - something to install into, break, or run work in that should not touch this host. Release it when the work is done.',
       run: async (input, at) => queue(runtime, async () => {
         if (!at.may(WRITE)) return at.refusal(WRITE);
@@ -150,7 +242,6 @@ export function computerTools(runtime: ComputerRuntime, options: ToolOptions): H
         },
       },
       effects: { destructive: true },
-      advancedPermission: true,
       run: async (input, at) => {
         if (!at.may(WRITE)) return at.refusal(WRITE);
         const id = said(object(input).id);
@@ -187,9 +278,10 @@ export function computerTools(runtime: ComputerRuntime, options: ToolOptions): H
         },
       },
       effects: { writes: true, network: true, destructive: true },
-      advancedPermission: true,
+      sessionless: true,
+      grant: PUT,
       run: async (input, at) => {
-        if (!at.may(WRITE)) return at.refusal(WRITE);
+        if (!at.may(PUT)) return at.refusal(PUT);
         const asked = object(input);
         const id = said(asked.id);
         const command = said(asked.command);
@@ -203,6 +295,123 @@ export function computerTools(runtime: ComputerRuntime, options: ToolOptions): H
         // A command that failed is the tool working: the exit code is the
         // answer, and it is said rather than thrown.
         return ran.output === '' ? `exit ${ran.code}` : `${ran.output}\n\nexit ${ran.code}`;
+      },
+    },
+    ...(manage === undefined ? [] : manageTools(runtime, manage, usable)),
+  ];
+}
+
+/** A name a URI could hold, as `computerMethods` asks, or the sentence saying it is not. */
+const nameOf = (input: unknown): { said: string } | { name: string } => {
+  const name = said(object(input).name);
+  if (name === undefined || /[/?]/.test(name)) return { said: 'Which computer? Give its name, with no / or ?.' };
+  return { name };
+};
+
+/** The tools that make, start, stop and remove a computer, over what a client's methods call. */
+export function manageTools(runtime: ComputerRuntime, manage: Manage, mine: (id: string, at: SessionlessToolCall) => Promise<boolean>): HostTool[] {
+  /** The owner a change is made as: the turn's person, and nobody for the host's own turn. */
+  const ownerOf = (at: SessionlessToolCall): Owner | undefined => {
+    const person = at.person();
+    return person === undefined || person === 'host' ? undefined : person as Owner;
+  };
+  /** A machine this caller may use, by the name a call gave, or the sentence saying there is none. */
+  const reach = async (input: unknown, at: SessionlessToolCall): Promise<{ said: string } | { name: string }> => {
+    const asked = nameOf(input);
+    if ('said' in asked) return asked;
+    const found = (await runtime.list()).find((one) => one.id === asked.name);
+    return found === undefined || !await mine(found.id, at) ? { said: `There is no computer called ${asked.name}.` } : { name: found.id };
+  };
+  /** What a refused change says: the provider's own sentence, as the answer rather than a throw. */
+  const tried = async (work: () => Promise<string>): Promise<string> => {
+    try { return await work(); }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  };
+  const nameInput = (what: string) => ({
+    type: 'object' as const,
+    properties: { name: { type: 'string', description: `The name of the computer to ${what}, as in its computer:// URI.` } },
+    required: ['name'],
+  });
+  const state = (verb: 'start' | 'stop', put: string, title: string, description: string): HostTool => ({
+    definition: {
+      name: `${verb}_computer`,
+      title,
+      description,
+      inputSchema: nameInput(verb),
+      annotations: { title, readOnlyHint: false, openWorldHint: false },
+    },
+    effects: { writes: true },
+    sessionless: true,
+    grant: PUT,
+    run: async (input, at) => {
+      if (!at.may(PUT)) return at.refusal(PUT);
+      const held = await reach(input, at);
+      if ('said' in held) return held.said;
+      return tried(async () => {
+        await manage.provider.setState(held.name, put);
+        await manage.refresh();
+        return `computer://${held.name} is ${put}.`;
+      });
+    },
+  });
+  return [
+    {
+      definition: {
+        name: 'create_computer',
+        title: 'Create Computer',
+        description: 'Make a computer from a manifest, as a person does by writing computer://<name>. It runs until it is removed. Read computer://<name>/capabilities for what this host accepts.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'The name of the computer, with no / or ?.' },
+            manifest: { type: 'object', description: 'The manifest: image, cpus, memory, profile and the other fields this host accepts. Leave it out for this host\'s defaults.' },
+          },
+          required: ['name'],
+        },
+        annotations: { title: 'Create Computer', readOnlyHint: false, openWorldHint: false },
+      },
+      effects: { writes: true, network: true },
+      sessionless: true,
+      grant: PUT,
+      run: async (input, at) => {
+        if (!at.may(PUT)) return at.refusal(PUT);
+        const asked = nameOf(input);
+        if ('said' in asked) return asked.said;
+        const manifest = object(input).manifest;
+        const owner = ownerOf(at);
+        return tried(async () => {
+          await manage.provider.create(
+            asked.name,
+            { data: manifest === undefined ? '' : JSON.stringify(manifest), encoding: 'utf-8' },
+            owner,
+          );
+          await manage.refresh();
+          return `computer://${asked.name} is running. Read it with get_computer, or run something in it with run_in_computer.`;
+        });
+      },
+    },
+    state('start', 'running', 'Start Computer', 'Start a computer that is stopped, or let a suspended one go on.'),
+    state('stop', 'stopped', 'Stop Computer', 'Stop a running computer. It keeps its disk and can be started again.'),
+    {
+      definition: {
+        name: 'remove_computer',
+        title: 'Remove Computer',
+        description: 'Remove a computer. Nothing on it survives.',
+        inputSchema: nameInput('remove'),
+        annotations: { title: 'Remove Computer', readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      },
+      effects: { destructive: true },
+      sessionless: true,
+      grant: DELETE,
+      run: async (input, at) => {
+        if (!at.may(DELETE)) return at.refusal(DELETE);
+        const held = await reach(input, at);
+        if ('said' in held) return held.said;
+        return tried(async () => {
+          await manage.provider.destroy(held.name, ownerOf(at));
+          await manage.refresh();
+          return `${held.name} is gone.`;
+        });
       },
     },
   ];

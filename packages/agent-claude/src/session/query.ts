@@ -1551,8 +1551,12 @@ export function createQuery(ctx: SessionContext): Query {
            * task's notification. It answers no prompt of this host's, so it
            * ends no turn and clears no yielded entry: a turn it ended while the
            * CLI went on would leave steering declined until the CLI's real end.
+           * Only inside a turn that still waits on a prompt of this host's: a
+           * turn the host opened for the CLI's own command, as a background
+           * task's notice, has none, and ends at this result.
            */
-          const own = named.length === 0 && namesPrompts && commandNamed === false;
+          const waiting = running !== undefined && [...ctx.toYield, ...ctx.yielded.values()].some((pending) => pending.turnId === running);
+          const own = named.length === 0 && namesPrompts && commandNamed === false && waiting;
           commandNamed = undefined;
           if (own) continue;
           if (named.length === 0) ctx.yielded.clear();

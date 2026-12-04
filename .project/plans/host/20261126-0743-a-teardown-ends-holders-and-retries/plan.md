@@ -1,7 +1,7 @@
 ---
 title: A teardown ends the folder's holders and retries its removal
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-26
 revalidated: 2026-11-26

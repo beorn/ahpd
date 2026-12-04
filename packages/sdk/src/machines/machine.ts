@@ -225,7 +225,7 @@ export function resolveNeeds(
     }
     const value = expandHome(said, home);
     if ('name' in need) {
-      resolved.push({ name, kind: 'env', target: need.name, source: value, ...about });
+      resolved.push({ name, kind: 'env', target: need.name, source: value, ...(need.gateway === undefined ? {} : { gateway: need.gateway }), ...about });
       continue;
     }
     /*

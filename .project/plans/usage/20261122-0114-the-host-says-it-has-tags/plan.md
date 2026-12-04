@@ -1,7 +1,7 @@
 ---
 title: The host says it has tags
 domain: usage
-status: active
+status: built
 priority: medium
 created: 2026-11-22
 revalidated: 2026-11-27

@@ -35,7 +35,7 @@ const RESOURCE = 'ahpd://users';
 const PUSHED_BY_VSCODE = Object.keys(vscodeRootProperties);
 const HOST_OWN = [
   'defaultShell', 'defaultAgent', 'workspaceTrust', 'ahpd.restartNeeded', 'changeWords', 'clientQueueBytes', 'replayBytes',
-  'tcpConnectionsPerClient', 'tcpConnectionsPerHost', 'tcpConnectionsPerPerson',
+  'tcpConnectionsPerClient', 'tcpConnectionsPerHost', 'tcpConnectionsPerPerson', 'githubMcpServerUrl',
 ];
 const DAEMON_OWN = ['daemonPort', 'advancedTools', 'apiKey'];
 
@@ -98,13 +98,6 @@ const listing = (): Agent => ({
   probe: async () => ({ models: [{ id: 'fast', name: 'Fast' }], commands: [], customizations: [] }),
 });
 
-/** A tool that only a host permitting advanced permission offers. */
-const ADVANCED = {
-  definition: { name: 'launch_missiles', description: 'Not without saying so', inputSchema: { type: 'object' as const, properties: {} } },
-  advancedPermission: true,
-  run: () => 'launched',
-};
-
 /**
  * A host with a port that says what it was asked, and holds its schema.
  *
@@ -144,7 +137,6 @@ function served(withDaemon = true) {
     agents: [echo({ path: DIR, pace: 0 }), listing()],
     users: directory(),
     ...(withDaemon ? { rootConfig } : {}),
-    tools: [ADVANCED],
     personPermissionsDir: people,
   });
   const signedIn = async (token: string, clientId: string): Promise<{ client: Client; heard: Peer & { notes: { method: string; params: unknown }[] } }> => {
@@ -1221,34 +1213,6 @@ it('says a client\'s restart mark as it was sent', async () => {
     && Object.hasOwn((heard.action.config ?? {}) as Record<string, unknown>, 'ahpd.restartNeeded'));
   expect(merged.at(-1)?.action.config).toEqual({ 'ahpd.restartNeeded': true });
   expect(valuesOf(await rootOf(admin.client))['ahpd.restartNeeded']).toBe(true);
-});
-
-it('gives a running session the advanced tools as soon as the daemon key is written', async () => {
-  const { signedIn } = served();
-  const admin = await signedIn('admin', 'admin');
-  const uri = 'ahp-session:/live';
-  await admin.client.handle({ method: 'createSession', params: { channel: uri, provider: 'echo' } });
-  const offered = async (): Promise<string[]> => {
-    const { snapshot } = await admin.client.handle({ method: 'subscribe', params: { channel: uri } }) as {
-      snapshot: { state: { serverTools?: { name: string }[] } };
-    };
-    return snapshot.state.serverTools?.map((one) => one.name) ?? [];
-  };
-  expect(await offered()).not.toContain('launch_missiles');
-
-  await admin.client.handle({
-    method: 'dispatchAction',
-    params: { channel: ROOT, action: { type: 'root/configChanged', config: { advancedTools: true } } },
-  });
-  await settle();
-  expect(await offered()).toContain('launch_missiles');
-
-  await admin.client.handle({
-    method: 'dispatchAction',
-    params: { channel: ROOT, action: { type: 'root/configChanged', config: { advancedTools: false } } },
-  });
-  await settle();
-  expect(await offered()).not.toContain('launch_missiles');
 });
 
 /*

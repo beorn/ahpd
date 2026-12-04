@@ -15,6 +15,9 @@ import type { OpenPi } from '../src/session.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
+/** GitHub's MCP server off, as a start reads it back from root config, so no pi session here dials GitHub. */
+const NO_GITHUB_MCP = { read: () => ({ githubMcpServerEnabled: false }), write: () => {} };
+
 /*
  * A truncation asked for by a client, through the host.
  *
@@ -90,7 +93,7 @@ it('accepts a truncation through the host and truncates the restarted session', 
     ...base,
     create: (start) => piSession({ sessionDir: join(root, 'pi') }, start, pi.open),
   };
-  const host = createHost({ path: join(root, 'host'), agents: [agent] });
+  const host = createHost({ path: join(root, 'host'), agents: [agent], rootConfigStore: NO_GITHUB_MCP });
   const notes: { method: string; params: unknown }[] = [];
   const peer: Peer = {
     send: () => {},

@@ -18,8 +18,8 @@ import { queue } from './runtime.js';
  * be asked for. The root lists what exists.
  *
  * A write to `computer://<name>` makes one and a delete destroys it, which is
- * the person's route: the body is a JSON manifest and the URI is the name. The three tools still
- * exist for a model, marked as needing advanced permission.
+ * the person's route: the body is a JSON manifest and the URI is the name. The computer tools exist
+ * for a model, behind the plugin option `tools`.
  */
 
 /** What the provider was configured with, which `capabilities` reports. */

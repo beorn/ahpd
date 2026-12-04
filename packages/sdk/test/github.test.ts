@@ -565,3 +565,192 @@ describe('merging a pull request', () => {
   });
 });
 
+
+describe('what each fragment of a pull request reads', () => {
+  const page = 'https://github.com/softov/ahpd/pull/9';
+  const core = { url: page, number: 9, state: 'open' as const, title: 't', headSha: 'abc123', baseRef: 'main', headRef: 'fix/x', draft: false };
+  const comment = (id: string, login = 'reviewer', association = 'MEMBER') => ({
+    id, body: `body ${id}`, url: `https://github.com/softov/ahpd/pull/9#${id}`, createdAt: '2026-11-01T00:00:00Z',
+    authorAssociation: association, author: { login, databaseId: 42 },
+  });
+  const answered = (data: unknown) => ({ ok: true, status: 200, json: async () => ({ data }), text: async () => '' });
+
+  /** A fetch that answers each GraphQL query by its name, and each REST path from a table; every call is kept. */
+  const github = (graphql: Record<string, (variables: Record<string, unknown>) => unknown>, rest: Record<string, unknown> = {}) => {
+    const calls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: { body?: string }) => {
+      if (url === 'https://api.github.com/graphql') {
+        const body = JSON.parse(init?.body ?? '{}') as { query: string; variables: Record<string, unknown> };
+        const name = /query (\w+)/.exec(body.query)?.[1] ?? 'anonymous';
+        calls.push(name);
+        const answer = graphql[name];
+        if (answer === undefined) return { ok: true, status: 200, json: async () => ({ errors: [{ message: `no ${name}` }] }) };
+        return answered(answer(body.variables));
+      }
+      const path = url.slice('https://api.github.com/'.length);
+      calls.push(path);
+      const found = rest[path];
+      return found === undefined
+        ? { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+        : { ok: true, status: 200, headers: { get: () => null }, json: async () => found, text: async () => JSON.stringify(found) };
+    });
+    return calls;
+  };
+
+  it('the threads page to the end, with their comments', async () => {
+    const calls = github({
+      AgentHostPullRequestReviewThreads: (variables) => variables.after === undefined
+        ? { repository: { pullRequest: { headRefOid: 'abc123', reviewThreads: {
+          nodes: [{ id: 'T1', isResolved: false, isOutdated: true, path: 'a.ts', diffSide: 'RIGHT', line: 3, originalLine: 2,
+            comments: { nodes: [comment('c1')], pageInfo: { hasNextPage: true, endCursor: 'cc1' } } }],
+          pageInfo: { hasNextPage: true, endCursor: 'p1' },
+        } } } }
+        : { repository: { pullRequest: { headRefOid: 'abc123', reviewThreads: {
+          nodes: [{ id: 'T2', isResolved: true, comments: { nodes: [comment('c3', 'copilot')], pageInfo: { hasNextPage: false } } }],
+          pageInfo: { hasNextPage: false },
+        } } } },
+      AgentHostPullRequestReviewThreadComments: () => ({ node: { comments: { nodes: [comment('c2')], pageInfo: { hasNextPage: false } } } }),
+    });
+    const threads = await githubPullRequests().reviewThreads?.(page, core, 'gho_x', '/tmp');
+    expect(threads?.map((thread) => [thread.id, thread.comments.map((one) => one.url?.split('#')[1])])).toEqual([['T1', ['c1', 'c2']], ['T2', ['c3']]]);
+    expect(threads?.[0]).toMatchObject({ isOutdated: true, diffSide: 'RIGHT', originalLine: 2, line: 3 });
+    expect(threads?.[0]?.comments[0]).toMatchObject({ author: 'reviewer', authorAssociation: 'MEMBER', authorId: '42' });
+    expect(calls).toEqual([
+      'AgentHostPullRequestReviewThreads', 'AgentHostPullRequestReviewThreadComments', 'AgentHostPullRequestReviewThreads',
+    ]);
+  });
+
+  it('the threads fail when the head moves between pages', async () => {
+    github({
+      AgentHostPullRequestReviewThreads: (variables) => ({ repository: { pullRequest: {
+        headRefOid: variables.after === undefined ? 'abc123' : 'def456',
+        reviewThreads: { nodes: [], pageInfo: { hasNextPage: variables.after === undefined, endCursor: 'p1' } },
+      } } }),
+    });
+    await expect(githubPullRequests().reviewThreads?.(page, core, 'gho_x', '/tmp')).rejects.toThrow(/moved while its review threads were read/);
+  });
+
+  const mergeability = (repository: Record<string, unknown>, pull: Record<string, unknown> = {}) => ({
+    repository: {
+      mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, viewerPermission: 'WRITE',
+      pullRequest: { headRefOid: 'abc123', baseRefOid: 'b1', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', ...pull },
+      ...repository,
+    },
+  });
+
+  it('merge permission follows the viewer\'s permission', async () => {
+    for (const [permission, may] of [['ADMIN', true], ['MAINTAIN', true], ['WRITE', true], ['TRIAGE', false], ['READ', false], [null, false]] as const) {
+      github({ AgentHostPullRequestMergeability: () => mergeability({ viewerPermission: permission }) });
+      const read = await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp');
+      expect(read?.viewerCanMerge, String(permission)).toBe(may);
+      expect(read?.allowedMergeMethods).toEqual(['MERGE', 'SQUASH']);
+    }
+  });
+
+  it('mergeability carries review decision and auto-merge', async () => {
+    github({ AgentHostPullRequestMergeability: () => mergeability({}, { reviewDecision: 'APPROVED', autoMergeRequest: { enabledAt: '2026-11-01T00:00:00Z' } }) });
+    const read = await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(read).toMatchObject({ mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: 'APPROVED', autoMerge: true, mergeQueueRequired: false, complete: true });
+    github({ AgentHostPullRequestMergeability: () => mergeability({}, { autoMergeRequest: null }) });
+    expect((await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp'))?.autoMerge).toBe(false);
+  });
+
+  it('a queued pull request carries its queue entry', async () => {
+    github({ AgentHostPullRequestMergeability: () => mergeability({ mergeQueue: { id: 'MQ' } }, { mergeQueueEntry: { id: 'E', state: 'AWAITING_CHECKS', position: 2, estimatedTimeToMerge: 600 } }) });
+    const read = await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(read).toMatchObject({ mergeQueueRequired: true, mergeQueueEntry: { state: 'AWAITING_CHECKS', position: 2, estimatedTimeToMerge: 600 } });
+    expect(read?.mergeQueueRemoval).toBeUndefined();
+  });
+
+  const removed = (reason: string) => mergeability({ mergeQueue: { id: 'MQ' } }, {
+    timelineItems: { nodes: [{ __typename: 'RemovedFromMergeQueueEvent', id: 'R1', createdAt: '2026-11-02T00:00:00Z', reason, actor: { login: 'someone' }, beforeCommit: { oid: 'group1' } }] },
+  });
+  const group = {
+    'repos/softov/ahpd/commits/group1/check-runs?filter=latest&per_page=100': { check_runs: [
+      { id: 1, name: 'queue-only', status: 'completed', conclusion: 'failure' }, { id: 2, name: 'ok', status: 'completed', conclusion: 'success' },
+    ] },
+    'repos/softov/ahpd/commits/group1/status?per_page=100': { statuses: [] },
+  };
+
+  it('a removal names its reason and the merge group\'s failed checks, read once', async () => {
+    const calls = github({ AgentHostPullRequestMergeability: () => removed('FAILED_CHECKS') }, group);
+    const port = githubPullRequests();
+    const first = await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(first?.mergeQueueRemoval).toMatchObject({ id: 'R1', reason: 'failed_checks', mergeGroupSha: 'group1' });
+    expect(first?.mergeQueueRemoval?.failedChecks?.map((check) => check.name)).toEqual(['queue-only']);
+    await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(calls.filter((call) => call.includes('group1/check-runs'))).toHaveLength(1);
+    // A manual removal names who, and reads no checks.
+    github({ AgentHostPullRequestMergeability: () => removed('MANUAL') });
+    const manual = await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(manual?.mergeQueueRemoval).toMatchObject({ reason: 'manual', removedBy: 'someone' });
+    expect(manual?.mergeQueueRemoval?.failedChecks).toBeUndefined();
+    // A merge also leaves the queue; it is not a removal.
+    github({ AgentHostPullRequestMergeability: () => removed('MERGED') });
+    expect((await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp'))?.mergeQueueRemoval).toBeUndefined();
+  });
+
+  it('the read of the merge group\'s checks repeats while they run, and after five minutes', async () => {
+    let at = 0;
+    let running = true;
+    const calls = github({ AgentHostPullRequestMergeability: () => removed('FAILED_CHECKS') }, {
+      ...group,
+      get 'repos/softov/ahpd/commits/group1/status?per_page=100'() {
+        return { statuses: running ? [{ context: 'late', state: 'pending' }] : [] };
+      },
+    });
+    const port = githubPullRequests({ now: () => at });
+    const reads = () => calls.filter((call) => call.includes('group1/check-runs')).length;
+    await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(reads()).toBe(2);
+    running = false;
+    await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(reads()).toBe(3);
+    at = 5 * 60_000 + 1;
+    await port.mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(reads()).toBe(4);
+  });
+
+  it('asks again without the merge queue where GitHub does not know it, and says so', async () => {
+    const calls = github({ AgentHostPullRequestMergeability: (variables) => {
+      if (variables.baseBranch !== undefined) throw new Error('unreachable');
+      return mergeability({});
+    } });
+    // The first query is refused by the fake as GraphQL errors; the second has no base branch.
+    vi.stubGlobal('fetch', async (url: string, init?: { body?: string }) => {
+      const body = JSON.parse(init?.body ?? '{}') as { variables: Record<string, unknown> };
+      calls.push(url);
+      return body.variables.baseBranch !== undefined
+        ? { ok: true, status: 200, json: async () => ({ errors: [{ message: 'Field mergeQueue does not exist' }] }) }
+        : answered(mergeability({}));
+    });
+    const read = await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(read).toMatchObject({ viewerCanMerge: true, complete: false });
+    expect(read?.mergeQueueRequired).toBeUndefined();
+  });
+
+  it('the REST fallback stays incomplete and grants no merge', async () => {
+    github({}, { 'repos/softov/ahpd/pulls/9': { mergeable: false, mergeable_state: 'dirty', auto_merge: { enabled_by: {} }, base: { repo: { permissions: { push: true } } } } });
+    const read = await githubPullRequests().mergeability?.(page, core, 'gho_x', '/tmp');
+    expect(read).toEqual({
+      mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY', viewerCanMerge: false, allowedMergeMethods: [], autoMerge: true, mergeQueueRequired: false, complete: false,
+    });
+  });
+
+  it('a single sign-on refusal of any fragment names its page', async () => {
+    const sso = 'https://github.com/orgs/softov/sso?authorization_request=1';
+    vi.stubGlobal('fetch', async () => ({
+      ok: false, status: 403,
+      headers: { get: (name: string) => name.toLowerCase() === 'x-github-sso' ? `required; url=${sso}` : null },
+      json: async () => ({}), text: async () => '',
+    }));
+    const port = githubPullRequests();
+    const refused = { name: 'GitHubSsoRefusal', organization: 'softov', ssoPage: sso };
+    await expect(port.core?.(page, 'gho_x', '/tmp')).rejects.toMatchObject(refused);
+    await expect(port.reviewThreads?.(page, core, 'gho_x', '/tmp')).rejects.toMatchObject(refused);
+    await expect(port.checks?.(page, core, 'gho_x', '/tmp')).rejects.toMatchObject(refused);
+    await expect(port.mergeability?.(page, core, 'gho_x', '/tmp')).rejects.toMatchObject(refused);
+  });
+});

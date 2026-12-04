@@ -1,7 +1,7 @@
 ---
 title: A default agent is chosen
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-11-25
 revalidated: 2026-11-25

@@ -1,7 +1,7 @@
 ---
 title: A plugin import case has a Windows budget
 domain: daemon
-status: active
+status: built
 priority: high
 created: 2026-11-29
 revalidated: 2026-11-29

@@ -158,7 +158,9 @@ const failer = (): Agent => {
             type: 'chat/error',
             turnId,
             duration: 1,
-            part: { kind: 'error', error: { errorType: 'turnFailed', message: 'the model refused' } },
+            part: { kind: 'error', error: { errorType: 'turnFailed', message: 'the model refused',
+              _meta: { 'ag.acpError': { code: -32603, codex_error_info: 'usage_limit_exceeded' } },
+            } },
           });
         },
       };
@@ -438,7 +440,9 @@ it('fires turn_end error, with the message and its type, when a turn ends in cha
   const ended = of(seen, 'turn_end');
   expect(ended).toHaveLength(1);
   expect(ended[0]).toMatchObject({
-    turnId: 'turn-f', reason: { kind: 'error', error: { errorType: 'turnFailed', message: 'the model refused' }, resumable: false },
+    turnId: 'turn-f', reason: { kind: 'error', error: { errorType: 'turnFailed', message: 'the model refused',
+      _meta: { 'ag.acpError': { code: -32603, codex_error_info: 'usage_limit_exceeded' } },
+    }, resumable: false },
   });
 });
 
