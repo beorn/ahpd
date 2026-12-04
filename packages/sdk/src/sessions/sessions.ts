@@ -426,7 +426,8 @@ const storedDirectory = (root: string | undefined, path: string): string => {
   if (root === undefined || !isAbsolute(path)) return path;
   const inside = relative(root, path);
   if (inside === '') return '.';
-  if (inside.startsWith('..') || isAbsolute(inside)) return path;
+  // Above the root is `..` itself or `..` and a separator; a folder inside it may be called `..x`.
+  if (inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return path;
   return `.${sep}${inside}`;
 };
 
@@ -872,6 +873,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
   const inner = memorySessions();
   const told = (message: string): void => { options.onProblem?.(message); };
   const root = options.root === undefined ? undefined : resolve(options.root);
+  /** The rows load found with the root's absolute path, which the next save writes relative. */
+  let rewritten = 0;
   /**
    * The ids whose file is there and cannot be read, with the reason.
    *
@@ -1238,7 +1241,10 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // absolute path inside it is a row from before: written again relative.
       if (typeof row.workingDirectory === 'string' && row.workingDirectory !== '') {
         inner.setWorkingDirectory(row.id, liveDirectory(root, row.workingDirectory));
-        if (storedDirectory(root, row.workingDirectory) !== row.workingDirectory) dirty.add(row.id);
+        if (storedDirectory(root, row.workingDirectory) !== row.workingDirectory) {
+          dirty.add(row.id);
+          rewritten += 1;
+        }
       }
       const worktree = worktreeOf(row.worktree);
       if (worktree !== undefined) inner.setWorktree(row.id, worktree);
@@ -1324,8 +1330,13 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     }
     owned();
     load();
-    // The rows load found written the old way, written again relative.
-    if (dirty.size > 0) later();
+    // The rows load found written the old way, written again relative. An
+    // ahpd older than this one reads `./work/one` against its own working
+    // directory, so the line names what changed for whoever rolls one back.
+    if (rewritten > 0) {
+      told(`sessions: ${String(rewritten)} working directories rewritten relative to ${root ?? ''}`);
+      later();
+    }
     /*
      * Read once, with the rows. A file that cannot be read is a line and no
      * marks: a store that forgot its unlists lists the sessions again, which

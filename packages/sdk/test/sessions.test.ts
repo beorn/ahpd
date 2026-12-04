@@ -87,10 +87,17 @@ it('writes a row that kept its root\'s absolute path again relative (#40732)', a
   const dir = join(home, 'ahpd', 'sessions');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'old.json'), JSON.stringify({ version: 1, id: 'old', owner: 'user:ana', workingDirectory: join(home, 'work', 'old') }));
-  const store = fileSessions({ dir, root: home });
+  writeFileSync(join(dir, 'dots.json'), JSON.stringify({ version: 1, id: 'dots', owner: 'user:ana', workingDirectory: join(home, '..x') }));
+  writeFileSync(join(dir, 'above.json'), JSON.stringify({ version: 1, id: 'above', owner: 'user:ana', workingDirectory: join(root, 'repo') }));
+  const said: string[] = [];
+  const store = fileSessions({ dir, root: home, onProblem: (line) => said.push(line) });
   expect(store.workingDirectory?.('old')).toBe(join(home, 'work', 'old'));
+  expect(said).toEqual([`sessions: 2 working directories rewritten relative to ${home}`]);
   await new Promise((done) => { setTimeout(done, 20); });
   expect(JSON.parse(readFileSync(join(dir, 'old.json'), 'utf8')).workingDirectory).toBe(`.${sep}${join('work', 'old')}`);
+  // A folder inside the root whose name starts with two dots is inside it.
+  expect(JSON.parse(readFileSync(join(dir, 'dots.json'), 'utf8')).workingDirectory).toBe(`.${sep}..x`);
+  expect(JSON.parse(readFileSync(join(dir, 'above.json'), 'utf8')).workingDirectory).toBe(join(root, 'repo'));
 });
 
 it('holds the file-store writer across OS processes until close', async () => {
