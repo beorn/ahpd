@@ -288,13 +288,6 @@ const exited = (command: string, code: number | null, signal: NodeJS.Signals | n
  * held back are logged once per command, names only.
  */
 export function connectAcp(options: AcpConnectionOptions): AcpConnection {
-  const exitGraceMs = options.exitGraceMs ?? EXIT_GRACE_MS;
-  const stderrBytes = options.stderrBytes ?? STDERR_BYTES;
-  const startAnswerMs = options.startAnswerMs ?? START_ANSWER_MS;
-  const toolCallSilenceMs = options.toolCallSilenceMs ?? TOOL_CALL_SILENCE_MS;
-  const lastResortMs = options.lastResortMs ?? LAST_RESORT_TURN_MS;
-  const toolRequestBoundMs = options.toolRequestBoundMs ?? TOOL_REQUEST_BOUND_MS;
-  const toolRequestBounds = options.toolRequestBounds ?? {};
   // A second early, as a process's own start time is read back to the
   // millisecond and the two clocks need not agree on the last one.
   const spawnedAt = Date.now() - 1000;
@@ -325,6 +318,98 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     windowsHide: true,
   }) as ChildProcessWithoutNullStreams;
   options.spawned?.(child);
+  let hasExited = false;
+  const finished = Promise.withResolvers<Error>();
+  const die = (why: Error): void => {
+    hasExited = true;
+    finished.resolve(why);
+  };
+  /*
+   * An `error` with no pid is a program that never started. One after a start
+   * is a failed kill or write, which the exit that follows reports; it is
+   * listened for either way, because an unheard `error` ends the daemon.
+   */
+  child.on('error', (error: NodeJS.ErrnoException) => {
+    if (child.pid === undefined) die(unstarted(options.command, options.cwd, error));
+  });
+  child.on('exit', (code, signal) => { die(exited(options.command, code, signal)); });
+
+  /**
+   * A signal to the server's whole group, which is the server and everything it
+   * started.
+   *
+   * The negative pid is the group the server leads, because it was spawned
+   * detached. A group that has already gone is not a failure to report: the
+   * point of the signal was that the process is over.
+   *
+   * On Windows the closed stdin is the only polite ask, so a SIGTERM sends
+   * nothing more, and a SIGKILL ends the server's tree with `taskkill`: `/T`
+   * for what it started, `/F` because a process with no window ignores a
+   * request to close.
+   */
+  const signal = (how: NodeJS.Signals): void => {
+    if (child.pid === undefined) return;
+    if (windows) {
+      if (how === 'SIGKILL') {
+        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
+      }
+      return;
+    }
+    try {
+      process.kill(-child.pid, how);
+    }
+    catch {
+      // Nothing left to signal.
+    }
+  };
+  const ended = finished.promise;
+  const connected = connectAcpTransport(options, {
+    input: child.stdin,
+    output: child.stdout,
+    diagnostics: child.stderr,
+    ended,
+    close: async () => {
+      child.stdin.end();
+      signal('SIGTERM');
+      // Armed only while the server is still there, and disarmed by the wait
+      // below settling: a server that took the SIGTERM is not SIGKILLed after
+      // a process id that has since been reused.
+      const kill = setTimeout(() => {
+        if (!hasExited) signal('SIGKILL');
+      }, options.killGraceMs ?? KILL_GRACE_MS);
+      kill.unref();
+      try {
+        await ended;
+      }
+      finally {
+        clearTimeout(kill);
+      }
+      // In the background: the close is over once the server is, and what it
+      // left is ended a moment later.
+      if (windows && child.pid !== undefined) endLeftovers(child.pid, spawnedAt);
+    },
+  });
+  children.set(connected, child);
+  return connected;
+}
+
+interface AcpTransport {
+  input: Writable;
+  output: Readable;
+  diagnostics: Readable;
+  ended: Promise<Error>;
+  close(): Promise<void>;
+}
+
+/** Internal ACP client shared by subprocesses and embedded servers. */
+export function connectAcpTransport(options: AcpConnectionOptions, transport: AcpTransport): AcpConnection {
+  const exitGraceMs = options.exitGraceMs ?? EXIT_GRACE_MS;
+  const stderrBytes = options.stderrBytes ?? STDERR_BYTES;
+  const startAnswerMs = options.startAnswerMs ?? START_ANSWER_MS;
+  const toolCallSilenceMs = options.toolCallSilenceMs ?? TOOL_CALL_SILENCE_MS;
+  const lastResortMs = options.lastResortMs ?? LAST_RESORT_TURN_MS;
+  const toolRequestBoundMs = options.toolRequestBoundMs ?? TOOL_REQUEST_BOUND_MS;
+  const toolRequestBounds = options.toolRequestBounds ?? {};
   /*
    * Drained rather than inherited: a server that chatters on stderr must not
    * block on a full pipe, and it must not write into the daemon's own output.
@@ -347,8 +432,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
   let stderr = Buffer.alloc(0);
   /** Whether the ring has dropped bytes, and so may hold half a line. */
   let stderrCut = false;
-  child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk: string) => {
+  transport.diagnostics.setEncoding('utf8');
+  transport.diagnostics.on('data', (chunk: string) => {
     const held = Buffer.concat([stderr, Buffer.from(chunk, 'utf8')]);
     stderrCut ||= held.length > stderrBytes;
     stderr = held.length > stderrBytes ? held.subarray(held.length - stderrBytes) : held;
@@ -359,7 +444,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
   /** Settles when the server's stderr has been read to its end. */
   let readStderr: () => void = () => {};
   const drained = new Promise<void>((resolve) => { readStderr = resolve; });
-  child.stderr.on('end', () => {
+  transport.diagnostics.on('end', () => {
     if (partial.trim() !== '') said(partial);
     partial = '';
     readStderr();
@@ -376,15 +461,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     death = why;
     heardDeath(why);
   };
-  /*
-   * An `error` with no pid is a program that never started. One after a start
-   * is a failed kill or write, which the exit that follows reports; it is
-   * listened for either way, because an unheard `error` ends the daemon.
-   */
-  child.on('error', (error: NodeJS.ErrnoException) => {
-    if (child.pid === undefined) die(unstarted(options.command, options.cwd, error));
-  });
-  child.on('exit', (code, signal) => { die(exited(options.command, code, signal)); });
+  void transport.ended.then(die);
 
   /*
    * The bound on a server that stops talking (#38705).
@@ -669,8 +746,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       done(undefined, chunk);
     },
   });
-  child.stdout.pipe(speaking);
-  const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(speaking));
+  transport.output.pipe(speaking);
+  const stream = ndJsonStream(Writable.toWeb(transport.input), Readable.toWeb(speaking));
 
   const handlers = options.handlers;
   const {
@@ -895,35 +972,6 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
   };
 
   /**
-   * A signal to the server's whole group, which is the server and everything it
-   * started.
-   *
-   * The negative pid is the group the server leads, because it was spawned
-   * detached. A group that has already gone is not a failure to report: the
-   * point of the signal was that the process is over.
-   *
-   * On Windows the closed stdin is the only polite ask, so a SIGTERM sends
-   * nothing more, and a SIGKILL ends the server's tree with `taskkill`: `/T`
-   * for what it started, `/F` because a process with no window ignores a
-   * request to close.
-   */
-  const signal = (how: NodeJS.Signals): void => {
-    if (child.pid === undefined) return;
-    if (windows) {
-      if (how === 'SIGKILL') {
-        spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }).on('error', () => {});
-      }
-      return;
-    }
-    try {
-      process.kill(-child.pid, how);
-    }
-    catch {
-      // Nothing left to signal.
-    }
-  };
-
-  /**
    * What the server wrote on stderr, for a failure to say out loud.
    *
    * A dead server's exit can be heard before its last words have been read off
@@ -1009,33 +1057,13 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       heard(() => connection.agent.request(methods.agent.session.delete, { sessionId })).then(() => {}),
     ended,
     close: async (): Promise<void> => {
-      // The stdin end is what a well-behaved server reads as a shutdown; the
-      // kill is for one that does not, and it goes to the whole group so what
-      // the server started goes with it.
       closing = true;
       // #38919: nothing is owed an answer once the connection is going, so no clock is left to end a turn later.
       clearOwed();
-      child.stdin.end();
-      signal('SIGTERM');
-      // Armed only while the server is still there, and disarmed by the wait
-      // below settling: a server that took the SIGTERM is not SIGKILLed after
-      // a process id that has since been reused.
-      const kill = setTimeout(() => {
-        if (death === undefined) signal('SIGKILL');
-      }, options.killGraceMs ?? KILL_GRACE_MS);
-      kill.unref();
-      try {
-        await ended;
-      }
-      finally {
-        clearTimeout(kill);
-      }
-      // In the background: the close is over once the server is, and what it
-      // left is ended a moment later.
-      if (windows && child.pid !== undefined) endLeftovers(child.pid, spawnedAt);
+      await transport.close();
+      await ended;
     },
   };
-  children.set(connected, child);
   replyHolds.set(connected, holdReply);
   return connected;
 }
