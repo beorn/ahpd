@@ -70,7 +70,7 @@ it('logs the names it held back and never a value', async () => {
   expect(told.join('\n')).not.toContain('sk-never-printed');
 });
 
-it('says once which program a bare command runs, and names one it cannot find', async () => {
+it('says once per PATH which program a bare command runs, and warns of one it cannot find', async () => {
   const bin = mkdtempSync(join(tmpdir(), 'acp-child-bin-'));
   const name = `acp-probe-${String(process.pid)}-${String(Date.now())}`;
   symlinkSync(process.execPath, join(bin, name));
@@ -80,12 +80,19 @@ it('says once which program a bare command runs, and names one it cannot find', 
   await envSeenBy({ base: { PATH: path } }, (line) => lines.push(line), name);
   expect(lines.filter((line) => line.startsWith(`${name}: runs `))).toEqual([`${name}: runs ${join(bin, name)}`]);
 
+  // The same name on another PATH can be another program, so it is said again.
+  const other = mkdtempSync(join(tmpdir(), 'acp-child-bin-'));
+  symlinkSync(process.execPath, join(other, name));
+  await envSeenBy({ base: { PATH: `${other}${delimiter}${process.env['PATH'] ?? ''}` } }, (line) => lines.push(line), name);
+  clearFolder(other);
+  expect(lines.filter((line) => line.startsWith(`${name}: runs `))).toEqual([`${name}: runs ${join(bin, name)}`, `${name}: runs ${join(other, name)}`]);
+
   const missing = `${name}-absent`;
   const told: string[] = [];
-  const connection = connectAcp({ command: missing, base: { PATH: path }, handlers: { update: () => {} }, log: (line) => told.push(line) });
+  const connection = connectAcp({ command: missing, base: { PATH: path }, handlers: { update: () => {} }, log: (line, level) => told.push(`${String(level)} ${line}`) });
   connection.close();
   clearFolder(bin);
-  expect(told).toContain(`${missing}: not found on this server's PATH, so it cannot start`);
+  expect(told).toContain(`warn ${missing}: not found on this server's PATH, so it cannot start`);
 });
 
 it('gives the program that reaches a machine DOCKER_* and SSH_AUTH_SOCK, and the machine\'s own env over it', async () => {

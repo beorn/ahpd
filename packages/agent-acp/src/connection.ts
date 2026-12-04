@@ -271,7 +271,7 @@ const accountOf = (status: unknown, at: number): Account | undefined => {
   };
 };
 
-/** The bare commands whose program this process has named in the log: once each, as the held-back names are. */
+/** The bare commands whose program this process has named in the log, by command and PATH: two records naming one command on different PATHs can run different programs. */
 const toldProgram = new Set<string>();
 
 /**
@@ -286,12 +286,14 @@ const toldProgram = new Set<string>();
 const programLog = (
   command: string,
   path: string,
-  log: ((line: string, level: 'info') => void) | undefined,
+  log: ((line: string, level: 'info' | 'warn') => void) | undefined,
 ): void => {
-  if (log === undefined || toldProgram.has(command) || /[\\/]/.test(command)) return;
-  toldProgram.add(command);
+  const told = `${command}\0${path}`;
+  if (log === undefined || toldProgram.has(told) || /[\\/]/.test(command)) return;
+  toldProgram.add(told);
   const found = onPath(command, path);
-  log(found === undefined ? `${command}: not found on this server's PATH, so it cannot start` : `${command}: runs ${found}`, 'info');
+  if (found === undefined) log(`${command}: not found on this server's PATH, so it cannot start`, 'warn');
+  else log(`${command}: runs ${found}`, 'info');
 };
 
 /** The sentence for a server that exited, by its code or the signal that ended it. */
