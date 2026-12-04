@@ -75,7 +75,7 @@ describe('a put that declares a kernel cap (#39512)', () => {
     machine = { ...machine, probeCap: () => ({ refused: 'cgroup: no ancestor of /x distributes the memory controller' }) };
     const before = readFileSync(local, "utf8");
     const answer = await putService(machine, { principal: 'local:bjorn', remote: false }, {
-      service: { name: 'api', memory: { alarm: '1G', kill: '2G', max: '1G' } }, ifVersion: 'anything',
+      service: { name: 'api', memory: { alarm: '512M', max: '1G' } }, ifVersion: 'anything',
     });
     expect(answer).toMatchObject({ ok: false, code: 'NOT_SUPPORTED', message: expect.stringContaining('its kernel cap cannot be enforced on this host') });
     expect(readFileSync(local, "utf8")).toBe(before);
@@ -86,7 +86,7 @@ describe('a put that declares a kernel cap (#39512)', () => {
     machine = { ...machine, probeCap: (service, maxBytes) => { asked.push([service, maxBytes]); return { leaf: '/sys/fs/cgroup/x/ahpd-svc-api-1' }; } };
     const text = readFileSync(local, 'utf8');
     const answer = await putService(machine, { principal: 'local:bjorn', remote: false }, {
-      service: { name: 'api', memory: { alarm: '1G', kill: '2G', max: '1G' } }, ifVersion: sha(text),
+      service: { name: 'api', memory: { alarm: '512M', max: '1G' } }, ifVersion: sha(text),
     });
     // The cap is asked for, in bytes, before anything is written; the stub pc is not what this test measures.
     expect(asked).toEqual([['api', 1024 ** 3]]);

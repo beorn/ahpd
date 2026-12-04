@@ -28,8 +28,9 @@
  * and a 32 MiB cap with `echo hi` survived (the wrapper's post-move growth is small; it is a node process, so it is
  * not nothing, and a cap below the program's own needs is the program's own failure, not the wrapper's).
  *
- * Version 1 starts and stops only: an empty leaf is removed when the program ends. It does not page anyone; the
- * alarm/kill poll that pages the row's owner stays exactly as it is.
+ * Version 1 starts and stops only: an empty leaf is removed when the program ends. It does not page anyone; a capped
+ * row's alarm still pages its owner from the driver's 15 s poll, and that row declares no poll kill - one cap wins
+ * (@cto 2026-12-04), so the kernel's kill is the only one, and the leaf's own counter is what reports it.
  */
 
 import { createHash } from 'node:crypto';

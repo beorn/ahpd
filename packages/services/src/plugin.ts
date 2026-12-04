@@ -546,7 +546,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
             one.condition === 'kill'
               ? one.kernel !== undefined
                 ? memoryKernelAlertText(one.kernel)
-                : memoryKillAlertText({ name: one.name, bytes: one.rssBytes, killBytes: one.killBytes, ...(one.pidBefore === undefined ? {} : { pidBefore: one.pidBefore }), ...(one.pidAfter === undefined ? {} : { pidAfter: one.pidAfter }), ...(one.restartRefused === undefined ? {} : { refused: one.restartRefused }) })
+                : memoryKillAlertText({ name: one.name, bytes: one.rssBytes, killBytes: one.limitBytes, ...(one.pidBefore === undefined ? {} : { pidBefore: one.pidBefore }), ...(one.pidAfter === undefined ? {} : { pidAfter: one.pidAfter }), ...(one.restartRefused === undefined ? {} : { refused: one.restartRefused }) })
               : `${one.name} is at ${(one.rssBytes / 1024 ** 3).toFixed(2)} GiB, over its ${(one.alarmBytes / 1024 ** 3).toFixed(2)} GiB alarm`,
         });
       }
