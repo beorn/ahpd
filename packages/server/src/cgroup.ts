@@ -19,8 +19,14 @@
  * the leaf lands. A wrapper that cannot find such an ancestor says so.
  *
  * The leaf's name carries a digest of the wrapper's own cgroup, so a restart of the same row in the same place
- * rejoins the same leaf, and two process-compose instances under different leaves never share one. The cap applies
- * to the wrapper as well as the program it starts (they are one tree); the wrapper's own footprint is small.
+ * rejoins the same leaf, and two process-compose instances under different leaves never share one.
+ *
+ * What the cap counts, measured: membership is the whole tree (wrapper, shell, program, grandchildren), but a move
+ * does not migrate charges already on the pages, so what the wrapper allocated BEFORE it moved stays charged to the
+ * parent - the controller's own accounting, which hab caps. The leaf therefore counts what the program and the
+ * wrapper allocate from placement on: a 96 MiB cap with a 400 MiB fill died at exactly the cap with the group killed,
+ * and a 32 MiB cap with `echo hi` survived (the wrapper's post-move growth is small; it is a node process, so it is
+ * not nothing, and a cap below the program's own needs is the program's own failure, not the wrapper's).
  *
  * Version 1 starts and stops only: an empty leaf is removed when the program ends. It does not page anyone; the
  * alarm/kill poll that pages the row's owner stays exactly as it is.
