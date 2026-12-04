@@ -37,12 +37,19 @@ describe('the memory cap on a service record (#39156 C)', () => {
 
   it('refuses each bad cap by name', () => {
     const cases: Array<[unknown, string]> = [
-      ['3G', 'memory must be {alarm: "<size>", kill: "<size>"}'],
-      [{ alarm: '3G' }, 'memory needs exactly alarm and kill'],
-      [{ alarm: '3G', kill: '4G', warn: '2G' }, 'memory needs exactly alarm and kill'],
+      ['3G', 'memory must be {alarm: "<size>", kill: "<size>", max?: "<size>", swapMax?: "<size>", oomGroup?: true|false}'],
+      [{ alarm: '3G' }, 'memory needs alarm and kill, with or without a kernel max'],
+      [{ alarm: '3G', kill: '4G', warn: '2G' }, 'memory does not take warn'],
       [{ alarm: '3G', kill: 'lots' }, 'memory.kill is not a size such as 3G, 512M or 1024K'],
       [{ alarm: '', kill: '4G' }, 'memory.alarm must be a non-empty string'],
       [{ alarm: '3{{G}}', kill: '4G' }, 'memory.alarm holds "{{"'],
+      // #39512: the kernel cap's own rules - a size, above zero, and on the ladder between alarm and kill.
+      [{ alarm: '3G', kill: '4G', max: 'lots' }, 'memory.max is not a size such as 3G, 512M or 1024K'],
+      [{ alarm: '3G', kill: '4G', max: '0' }, 'memory.max is zero'],
+      [{ alarm: '3G', kill: '4G', max: '2G' }, 'memory.max (2147483648 bytes) is below memory.alarm (3221225472 bytes)'],
+      [{ alarm: '3G', kill: '4G', max: '5G' }, 'memory.max (5368709120 bytes) is above memory.kill (4294967296 bytes)'],
+      [{ alarm: '3G', kill: '4G', max: '3G', swapMax: 'lots' }, 'memory.swapMax is not a size'],
+      [{ alarm: '3G', kill: '4G', max: '3G', oomGroup: 'yes' }, 'memory.oomGroup is not true or false'],
     ];
     for (const [memory, said] of cases) {
       const why = checkPatch({ name: 'backup', memory });

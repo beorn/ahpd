@@ -36,6 +36,12 @@ export interface CgroupLine {
   readonly caps: CgroupCaps;
   /** The program, one shell word, run with `/bin/sh -c`. */
   readonly command: string;
+  /**
+   * Check only (#39512): make the leaf and set and read back every cap, and stop there. The driver runs this at a
+   * put that declares a kernel cap, so a host that cannot give the cap refuses the ROW rather than failing every
+   * start; nothing is started and no process moves.
+   */
+  readonly check?: boolean;
 }
 
 /** How a run ended: the program's exit code, or the signal that ended it. */
@@ -59,10 +65,12 @@ export function readCgroupLine(words: readonly string[]): CgroupLine | string {
   let maxBytes: number | undefined;
   let swapMaxBytes: number | undefined;
   let oomGroup: boolean | undefined;
+  let check = false;
   let at = 1;
   for (; at < words.length; at += 1) {
     const word = words[at]!;
     if (word === '--') break;
+    if (word === '--check') { check = true; at += 1; continue; }
     const value = words[at + 1];
     if (value === undefined) return `${word} has no value`;
     if (word === '--max') {
@@ -84,7 +92,7 @@ export function readCgroupLine(words: readonly string[]): CgroupLine | string {
   const command = words.slice(at + 1).join(' ');
   if (command === '') return 'the command after "--" is empty';
   if (maxBytes === undefined) return '--max is required: a row wrapped for a cap never starts uncapped';
-  return { service, caps: { maxBytes, ...(swapMaxBytes === undefined ? {} : { swapMaxBytes }), ...(oomGroup === undefined ? {} : { oomGroup }) }, command };
+  return { service, caps: { maxBytes, ...(swapMaxBytes === undefined ? {} : { swapMaxBytes }), ...(oomGroup === undefined ? {} : { oomGroup }) }, command, ...(check ? { check: true } : {}) };
 }
 
 /** What a test supplies in place of this host: the filesystem, this process's place and pid, and the spawn. */
@@ -119,10 +127,14 @@ export async function cgroupExec(words: readonly string[], options: ExecOptions 
     say(`ahpd cgroup exec ${line.service}: this process is not in a cgroup v2 hierarchy (no "0::/…" line in /proc/self/cgroup), so it cannot be capped; nothing was started\n`);
     return { code: EXIT_UNAVAILABLE };
   }
-  const placed: Placement | { readonly refused: string } = placeService(own, line.service, line.caps, pid, fs);
+  const placed: Placement | { readonly refused: string } = placeService(own, line.service, line.caps, pid, fs, line.check === true ? { move: false } : {});
   if ('refused' in placed) {
     say(`ahpd cgroup exec ${line.service}: ${placed.refused}\n`);
     return { code: EXIT_UNAVAILABLE };
+  }
+  if (line.check === true) {
+    say(`${placed.leaf}\n`);
+    return { code: 0 };
   }
   const spawn = options.spawn ?? nodeSpawn;
   return await new Promise<ExecEnd>((resolve) => {
