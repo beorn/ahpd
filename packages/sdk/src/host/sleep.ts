@@ -589,7 +589,10 @@ export function createSleep(ctx: HostContext): Sleep {
     if (named !== asked && unadopt === undefined) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     const live = sessions.get(named);
     if (live !== undefined) return { uri: named, chat: picked(named, chat) as Session };
-    const owner = owners.get(named);
+    // A disabled record can reopen as a new agent object. The recorded provider
+    // still owns the conversation, but its cached agent can hold the old launch.
+    const provider = kept.provider(id);
+    const owner = provider === undefined ? owners.get(named) : ctx.agents.get(provider);
     if (!owner) throw new RpcError(AhpErrorCodes.SessionNotFound, `No agent for session: ${asked}`);
     // Back where it ran. A session continued in another directory is a
     // conversation whose second half cannot see the files its first half was
