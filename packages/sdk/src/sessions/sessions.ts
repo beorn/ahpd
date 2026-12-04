@@ -8,9 +8,9 @@ import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { asCreatedBy, asMultiRoot, asOrigin } from './remotesession.js';
 import type { Scope } from '../usage/scopes.js';
 import type { ChangesSummary } from '../types/changes.js';
-import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, PullRequestBaseline, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
+import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, ProfileHandoffCheckpoint, ProfileHandoffInput, PullRequestBaseline, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
 import type { Owner } from '../types/usage.js';
-import { ownerOf } from '../utils/values.js';
+import { isRecord, ownerOf } from '../utils/values.js';
 
 const joinedSessionIds = new WeakMap<SessionStore, string>();
 export const joinedSessionId = (store: SessionStore): string | undefined => joinedSessionIds.get(store);
@@ -248,6 +248,8 @@ export function memorySessions(): SessionStore & Held {
     annotations: (id) => rows.get(id)?.annotations,
     setAnnotations: (id, value) => { patch(id, { annotations: value }); },
     flush: () => {},
+    profileHandoff: (id) => rows.get(id)?.profileHandoff,
+    setProfileHandoff: (id, value) => { patch(id, { profileHandoff: value }); },
     chats: (id) => rows.get(id)?.chats ?? [],
     // An empty list is held as that absence, the way an empty artifact list is:
     // a session with no chat left is a session nothing was recorded for.
@@ -354,6 +356,7 @@ export function memorySessions(): SessionStore & Held {
         ...(held.parent === undefined ? {} : { parent: held.parent }),
         ...(held.nested === undefined ? {} : { nested: held.nested }),
         ...(held.chats === undefined ? {} : { chats: held.chats }),
+        ...(held.profileHandoff === undefined ? {} : { profileHandoff: held.profileHandoff }),
         ...(held.remoteOrigin === undefined ? {} : { remoteOrigin: held.remoteOrigin }),
         ...(held.createdBy === undefined ? {} : { createdBy: held.createdBy }),
         ...(held.automationOrigin === undefined ? {} : { automationOrigin: held.automationOrigin }),
@@ -603,6 +606,33 @@ const chatsOf = (value: unknown): StoredChat[] | undefined => {
  * Each field carries `undefined` in its type because that is what a setter
  * hands over to clear it, and nothing else in the store ever writes a row.
  */
+/** Reject a malformed checkpoint as a unit. Keeping only the readable messages would lose custody. */
+const profileHandoffOf = (value: unknown): ProfileHandoffCheckpoint | undefined => {
+  const text = (one: unknown): one is string => typeof one === 'string' && one !== '';
+  if (!isRecord(value) || !text(value.id) || !text(value.provider) || !Array.isArray(value.chats)) return undefined;
+  const chats: ProfileHandoffCheckpoint['chats'][number][] = [];
+  const uris = new Set<string>();
+  for (const chat of value.chats as unknown[]) {
+    if (!isRecord(chat) || !text(chat.uri) || uris.has(chat.uri) || !text(chat.nativeId) || !Array.isArray(chat.pending)) return undefined;
+    const pending: ProfileHandoffInput[] = [];
+    const ids = new Set<string>();
+    for (const input of chat.pending as unknown[]) {
+      if (!isRecord(input) || !text(input.id) || ids.has(input.id) || !isRecord(input.message)) return undefined;
+      const sender = ownerOf(input.sender);
+      const admittedTurnId = input.admittedTurnId;
+      if (sender === undefined || (admittedTurnId !== undefined && !text(admittedTurnId))) return undefined;
+      pending.push({
+        id: input.id, sender, message: input.message,
+        ...(admittedTurnId === undefined ? {} : { admittedTurnId }),
+      });
+      ids.add(input.id);
+    }
+    chats.push({ uri: chat.uri, nativeId: chat.nativeId, pending });
+    uris.add(chat.uri);
+  }
+  return { id: value.id, provider: value.provider, chats };
+};
+
 interface Row {
   creation?: SessionCreation | undefined;
   flags?: number | undefined;
@@ -633,6 +663,7 @@ interface Row {
   parent?: string | undefined;
   nested?: NestedRecord | undefined;
   chats?: StoredChat[] | undefined;
+  profileHandoff?: ProfileHandoffCheckpoint | undefined;
   remoteOrigin?: RemoteOrigin | undefined;
   createdBy?: CreatedBy | undefined;
   automationOrigin?: AutomationOrigin | undefined;
@@ -682,7 +713,7 @@ const empty = (row: Row): boolean =>
   && row.tools === undefined && row.trustedFolder === undefined && row.userSettings === undefined && row.external === undefined
   && row.artifacts === undefined && row.pullRequests === undefined && row.customTitle === undefined && row.chatTitles === undefined
   && row.chatFlags === undefined && row.chatChanges === undefined && row.chatDrafts === undefined && row.annotations === undefined
-  && row.parent === undefined && row.nested === undefined && row.chats === undefined
+  && row.parent === undefined && row.nested === undefined && row.chats === undefined && row.profileHandoff === undefined
   && row.remoteOrigin === undefined && row.createdBy === undefined && row.automationOrigin === undefined && row.multiRoot === undefined
   && row.worktree === undefined && row.baseRef === undefined && row.chatBaseRefs === undefined && row.keeps === undefined
   && row.additionalWorktrees === undefined && row.autoArchivedAt === undefined
@@ -735,6 +766,7 @@ interface Saved {
   nested?: NestedRecord;
   /** The chats of one session, in the order they were opened. */
   chats?: StoredChat[];
+  profileHandoff?: ProfileHandoffCheckpoint;
   /** Where this session was sent from, as the window that sent it named it. */
   remoteOrigin?: RemoteOrigin;
   /** The session that made this one, as a window recorded it. */
@@ -968,6 +1000,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.parent === undefined ? {} : { parent: held.parent }),
       ...(held.nested === undefined ? {} : { nested: held.nested }),
       ...(held.chats === undefined ? {} : { chats: held.chats }),
+      ...(held.profileHandoff === undefined ? {} : { profileHandoff: held.profileHandoff }),
       ...(held.remoteOrigin === undefined ? {} : { remoteOrigin: held.remoteOrigin }),
       ...(held.createdBy === undefined ? {} : { createdBy: held.createdBy }),
       ...(held.automationOrigin === undefined ? {} : { automationOrigin: held.automationOrigin }),
@@ -1106,6 +1139,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
         if (typeof value !== 'object' || value === null || Array.isArray(value) || value.version !== 1) reason = 'it is not a session store this version can read';
         else if (value.id !== nameId) reason = 'the id in it is not the one in its name';
         else if (value.creation !== undefined && creationOf(value.creation) === undefined) reason = 'its creation record is not one this version can read';
+        else if (value.profileHandoff !== undefined && profileHandoffOf(value.profileHandoff) === undefined) reason = 'its profile handoff checkpoint is not one this version can read';
         else row = value as Saved;
       }
       // One file this version cannot read is one session it cannot describe,
@@ -1220,6 +1254,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // one this store answers for a session it knows nothing about.
       const chats = chatsOf(row.chats);
       if (chats !== undefined) inner.setChats(row.id, chats);
+      if (row.profileHandoff !== undefined) inner.setProfileHandoff?.(row.id, row.profileHandoff);
       // Where a window sent this session from, read back through the same
       // reader that accepted it: a name the window could no longer have sent,
       // or a depth that is not one, is ignored rather than guessed at - as
@@ -1430,6 +1465,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     setChatDraft: (id, chatUri, draft) => { touched(id, () => { inner.setChatDraft?.(id, chatUri, draft); }); },
     annotations: (id) => inner.annotations?.(id),
     setAnnotations: (id, value) => { touched(id, () => { inner.setAnnotations?.(id, value); }); },
+    profileHandoff: (id) => inner.profileHandoff?.(id),
+    setProfileHandoff: (id, value) => { touched(id, () => { inner.setProfileHandoff?.(id, value); }); },
     chats: (id) => inner.chats(id),
     setChats: (id, list) => {
       const before = new Map(inner.chats(id).map((chat) => [chat.uri, chat.backendId]));
