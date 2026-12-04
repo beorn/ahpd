@@ -273,6 +273,26 @@ export interface StoredChat {
   wake?: { at: number; prompt: string; sender?: Owner };
 }
 
+/** An input the host holds through a paused account handoff. */
+export interface ProfileHandoffInput {
+  readonly id: string;
+  readonly sender: Owner;
+  readonly message: Record<string, unknown>;
+  /** A turn that may have reached the backend. Keep it held for reconciliation. */
+  readonly admittedTurnId?: string;
+}
+
+/** The recovery data for one session in an agent record's paused handoff. */
+export interface ProfileHandoffCheckpoint {
+  readonly id: string;
+  readonly provider: string;
+  readonly chats: readonly {
+    readonly uri: string;
+    readonly nativeId: string;
+    readonly pending: readonly ProfileHandoffInput[];
+  }[];
+}
+
 /**
  * What a host knows about a session that no backend does.
  *
@@ -782,6 +802,10 @@ export interface SessionStore {
   annotations?(id: string): Record<string, unknown> | undefined;
   /** Record it, or forget it with `undefined`. */
   setAnnotations?(id: string, value: Record<string, unknown> | undefined): void;
+  /** The paused account handoff checkpoint attached to this session. */
+  profileHandoff?(id: string): ProfileHandoffCheckpoint | undefined;
+  /** Update the checkpoint. Commit the row before acknowledging custody. */
+  setProfileHandoff?(id: string, value: ProfileHandoffCheckpoint | undefined): void;
   /**
    * The chats this session has, in the order they were opened.
    *

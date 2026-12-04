@@ -87,6 +87,33 @@ it('rejects a closed file-store setter before changing its retained row', () => 
   expect(first.owner('owned')).toBe('user:ana');
 });
 
+it('retains the ordered profile handoff queue and uncertain delivery across a file-store restart', async () => {
+  const dir = join(root, 'profile-handoff');
+  const checkpoint = {
+    id: 'handoff-one',
+    provider: 'codex',
+    chats: [{
+      uri: 'ahp-chat:/one',
+      nativeId: 'native-one',
+      pending: [
+        { id: 'first', sender: 'user:ana' as const, message: { text: 'first' }, admittedTurnId: 'uncertain-turn' },
+        { id: 'second', sender: 'user:bob' as const, message: { text: 'second' } },
+      ],
+    }],
+  };
+  const first = fileSessions({ dir });
+  first.setProfileHandoff!('one', checkpoint);
+  await first.commit('one');
+  first.close?.();
+
+  const successor = fileSessions({ dir });
+  expect(successor.profileHandoff!('one')).toEqual(checkpoint);
+  successor.setProfileHandoff!('one', undefined);
+  await successor.commit('one');
+  successor.close?.();
+  expect(fileSessions({ dir }).profileHandoff!('one')).toBeUndefined();
+});
+
 it('reopens the same joined session, isolates hubs, and retires only the disposed scope', async () => {
   const dir = join(root, 'joined');
   const joined = { hostId: 'hub-a', innerId: 'same' };
