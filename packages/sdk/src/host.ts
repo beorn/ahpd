@@ -2191,6 +2191,7 @@ export function createHost(options: HostOptions): Host {
 
   ctx.startSleep();
   ctx.startWakes();
+  ctx.startQueuedRecovery();
   ctx.startSessionLifecycle();
 
   options.automations?.onDue?.(due);

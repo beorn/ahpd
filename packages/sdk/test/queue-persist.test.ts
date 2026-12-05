@@ -1,0 +1,183 @@
+import { cpSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, onTestFinished } from 'vitest';
+import { WAIT_MS } from '../../../tools/wait.ts';
+import { clearFolderSoon } from '../../../tools/holders.ts';
+import { echo } from '../../../examples/echo/agent.js';
+import { createHost } from '../src/host.js';
+import { fileSessions } from '../src/sessions/sessions.js';
+import type { Agent } from '../src/types/agent.js';
+import type { Bag } from '../src/types/common.js';
+import type { Peer } from '../src/types/rpc.js';
+import type { SessionStore } from '../src/types/sessions.js';
+
+/*
+ * #40764: a queued input the host acknowledged outlives the host.
+ *
+ * An integrated fork acknowledged two queued inputs in a live chat, was killed,
+ * and reopened the conversation with neither: the queue lived in memory only
+ * outside a profile handoff. These cases hold an ordinary queued input to the
+ * session store before it is acknowledged, and read it back through a second
+ * host opened on a copy of the store taken at the acknowledgement, which is
+ * what a SIGKILL leaves on disk.
+ */
+
+const SESSION = 'ahp-session:/steady';
+
+const peer = (): Peer & { notes: { method: string; params: unknown }[] } => {
+  const notes: { method: string; params: unknown }[] = [];
+  return {
+    notes,
+    send: () => {},
+    notify: (method, params) => notes.push({ method, params }),
+    request: async () => ({}),
+    answered: () => {},
+    close: () => {},
+  };
+};
+
+const settle = async (times = 40): Promise<void> => {
+  for (let i = 0; i < times; i++) await new Promise((r) => { setTimeout(r, 0); });
+};
+
+type Note = { channel: string; action: Bag; origin?: { clientSeq: number }; rejectionReason?: string };
+
+/** The host's answer to one of the client's actions, once it has given it. */
+const answerTo = (p: ReturnType<typeof peer>, channel: string, clientSeq: number): Note | undefined => p.notes
+  .filter((n) => n.method === 'action')
+  .map((n) => n.params as Note)
+  .find((e) => e.channel === channel && e.origin?.clientSeq === clientSeq);
+
+const until = async (done: () => boolean | Promise<boolean>, what: string, seen?: () => unknown): Promise<void> => {
+  const end = Date.now() + WAIT_MS;
+  while (!(await done())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}${seen === undefined ? '' : `; last seen: ${JSON.stringify(seen())}`}`);
+    await new Promise((r) => { setTimeout(r, 10); });
+  }
+};
+
+/** Every queued input the store's files hold, as `[id, sender, text]`: what a SIGKILL leaves on disk. */
+const onDisk = (dir: string): unknown[] => readdirSync(dir).filter((name) => name.endsWith('.json')).flatMap((name) => {
+  const row = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { queued?: { pending: { id: string; sender: string; message: Bag }[] }[] };
+  return (row.queued ?? []).flatMap((entry) => entry.pending.map((input) => [input.id, input.sender, input.message.text]));
+});
+
+const steady = (dir: string, pace: number): Agent => ({ ...echo({ path: dir, pace }), provider: 'steady', displayName: 'Steady backend' });
+
+/** A store whose commits wait until the case lets each go, or refuse. */
+function gated(store: SessionStore) {
+  const waiting: { resolve: () => void; reject: (error: Error) => void }[] = [];
+  let refuse = false;
+  let held = false;
+  const wrapped: SessionStore = new Proxy(store, {
+    get: (target, key, receiver) => key !== 'commit' ? Reflect.get(target, key, receiver) as unknown
+      : async (id: string) => {
+        if (refuse) throw new Error('the disk is full');
+        if (held) await new Promise<void>((resolve, reject) => { waiting.push({ resolve, reject }); });
+        await target.commit(id);
+      },
+  });
+  return {
+    store: wrapped,
+    hold: () => { held = true; },
+    refuse: () => { refuse = true; },
+    release: () => { held = false; for (const one of waiting.splice(0)) one.resolve(); },
+    waiting: () => waiting.length,
+  };
+}
+
+/** A host with a long turn running in its chat, so what is queued waits behind it. */
+async function running(home: string, store: SessionStore) {
+  const p = peer();
+  const host = createHost({ path: home, agents: [steady(home, 10_000)], sessions: store });
+  onTestFinished(async () => { await host.close(); });
+  // On the deployment's own token, as the fleet's seats connect: a sender the host can name.
+  const client = host.accept(p, undefined, true);
+  await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'] } });
+  await client.handle({ method: 'createSession', params: { channel: SESSION, provider: 'steady' } });
+  const opened = await client.handle({ method: 'subscribe', params: { channel: SESSION } }) as { snapshot: { state: { defaultChat: string } } };
+  const chat = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chat } });
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, clientSeq: 1, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'first words here' } } },
+  });
+  await settle();
+  const queue = (clientSeq: number, id: string, text: string) => client.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, clientSeq, action: { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text, origin: { kind: 'user' } } } },
+  });
+  const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
+  return { p, host, chat, queue, state };
+}
+
+const queuedIds = (state: Bag): unknown[] => ((state.queuedMessages as Bag[] | undefined) ?? []).filter((one) => one.kind !== 'steering').map((one) => one.id);
+
+it('writes an ordinary queued input to the session store before it acknowledges it, and acknowledges nothing it could not write', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const gate = gated(fileSessions({ dir: join(dir, 'sessions') }));
+  const { p, chat, queue, state } = await running(dir, gate.store);
+
+  gate.hold();
+  void queue(2, 'q1', 'look there');
+  await until(() => gate.waiting() > 0, 'the queued input to be committed');
+  expect(answerTo(p, chat, 2), 'no acknowledgement while its write is pending').toBeUndefined();
+  gate.release();
+  await until(() => answerTo(p, chat, 2) !== undefined, 'the acknowledgement');
+  expect(answerTo(p, chat, 2)?.rejectionReason).toBeUndefined();
+  // What is on disk at the acknowledgement.
+  expect(onDisk(join(dir, 'sessions'))).toEqual([['q1', 'root:host', 'look there']]);
+
+  // A write the store refuses is no acknowledgement, and the queue is as it was.
+  gate.refuse();
+  await queue(3, 'q2', 'and here');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'the refusal');
+  expect(answerTo(p, chat, 3)?.rejectionReason).toEqual(expect.any(String));
+  expect(queuedIds(await state())).toEqual(['q1']);
+});
+
+it('restores two acknowledged queued inputs after the host is killed, in order, by their sender, and runs each once', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const first = await running(dir, fileSessions({ dir: join(dir, 'sessions') }));
+  await first.queue(2, 'q1', 'first queued');
+  await first.queue(3, 'q2', 'second queued');
+  await until(() => answerTo(first.p, first.chat, 3) !== undefined, 'both acknowledgements');
+  expect(answerTo(first.p, first.chat, 2)?.rejectionReason).toBeUndefined();
+  expect(answerTo(first.p, first.chat, 3)?.rejectionReason).toBeUndefined();
+  // The kill: what is on disk now is all a new host gets. The first host is
+  // closed only afterwards, and on another copy.
+  const killed = join(dir, 'killed');
+  cpSync(join(dir, 'sessions'), killed, { recursive: true });
+
+  const p = peer();
+  // The example keeps its conversations in memory, so the new process's copy
+  // holds none; a real backend reads its own back, the turn the kill cut short
+  // among them. That one turn stands in for it.
+  const base = steady(dir, 0);
+  const cut = { id: 't1', startedAt: new Date().toISOString(), message: { text: 'first words here', origin: { kind: 'user' as const } }, state: 'complete' as const, responseParts: [] };
+  const restarted: Agent = { ...base, transcript: async (...args) => (await base.transcript?.(...args)) ?? [cut] };
+  const again = createHost({ path: dir, agents: [restarted], sessions: fileSessions({ dir: killed }) });
+  onTestFinished(async () => { await again.close(); });
+  const client = again.accept(p, undefined, true);
+  await client.handle({ method: 'initialize', params: { clientId: 'again', protocolVersions: ['0.9.0'] } });
+  const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: first.chat } })) as { snapshot: { state: Bag } }).snapshot.state;
+  expect(onDisk(killed), 'the store a kill leaves holds both inputs').toEqual([['q1', 'root:host', 'first queued'], ['q2', 'root:host', 'second queued']]);
+  let last: unknown;
+  const said = (one: Bag): string => String(((one.message ?? {}) as Bag).text ?? '');
+  await until(async () => {
+    // Refused until the new host has read its stored sessions back.
+    const now = await state().catch((error: unknown) => { last = String(error); return undefined; });
+    if (now === undefined) return false;
+    last = { turns: ((now.turns as Bag[] | undefined) ?? []).map((one) => [said(one), one.state]), queued: queuedIds(now), active: now.activeTurn !== undefined };
+    const turns = (now.turns as Bag[] | undefined) ?? [];
+    return turns.filter((one) => one.state === 'complete' && said(one).endsWith('queued')).length >= 2 && queuedIds(now).length === 0;
+  }, 'both restored inputs to run', () => last);
+  await settle();
+  const turns = ((await state()).turns as Bag[]).filter((one) => said(one).endsWith('queued'));
+  expect(turns.map((one) => [said(one), one.state])).toEqual([['first queued', 'complete'], ['second queued', 'complete']]);
+  // Settled: the store holds none of them, so a further restart runs nothing again.
+  expect(onDisk(killed)).toEqual([]);
+});

@@ -840,7 +840,12 @@ export function createSleep(ctx: HostContext): Sleep {
       if (!chats.some((chat) => chat.uri === channel)) throw new Error('A retained queue has no recorded chat');
       affected.set(uri, chats);
     }
-    for (const [uri, chats] of affected) save(idOf(uri), { id, provider, chats });
+    for (const [uri, chats] of affected) {
+      save(idOf(uri), { id, provider, chats });
+      // One list owns an input (#40764): the checkpoint takes these chats' kept queue in the same commit.
+      const queued = kept.queuedInputs?.(idOf(uri))?.filter((entry) => !chats.some((chat) => chat.uri === entry.uri));
+      if (queued !== undefined) kept.setQueuedInputs?.(idOf(uri), queued.length === 0 ? undefined : queued);
+    }
     await Promise.all([...affected.keys()].map((uri) => kept.commit(idOf(uri))));
     return { id, sessions: [...affected.keys()] };
   };
