@@ -2,6 +2,7 @@ import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { RpcError, METHOD_NOT_FOUND } from '../rpc.js';
 import type { Bag } from '../types/common.js';
 import type { Owner } from '../types/usage.js';
+import type { HostContext } from './context.js';
 
 export { reason } from '../utils/values.js';
 
@@ -227,4 +228,38 @@ export const HOSTS_TAKEN: Record<string, Record<string, unknown>> = {
     readOnly: true,
     sessionMutable: true,
   },
+};
+
+/** The request-hidden key and prefix a notice turn's message carries, as VS Code hides its own notice turn. */
+const REQUEST_HIDDEN_KEY = 'vscode.chat.requestHiddenFromTranscript';
+const REQUEST_HIDDEN_PREFIX = '<!-- vscode-request-hidden-from-transcript -->\n';
+
+/**
+ * Write one notice turn into a chat: a hidden host turn carrying the notice as
+ * its one `systemNotification` part, under `kind` in its `_meta`, kept in the
+ * chat's stored history like any other turn. The host's own turn, so no
+ * transcript holds it: it is recorded like a local turn.
+ */
+export const writeNotice = (
+  ctx: Pick<HostContext, 'dispatch' | 'sessionOfChat' | 'recordLocalTurn' | 'stateOf'>,
+  chat: string,
+  content: string,
+  kind: string,
+  at: Date = new Date(),
+): void => {
+  const turnId = crypto.randomUUID();
+  ctx.dispatch(chat, {
+    type: 'chat/turnStarted',
+    turnId,
+    startedAt: at.toISOString(),
+    message: {
+      text: `${REQUEST_HIDDEN_PREFIX}${content}`,
+      origin: { kind: 'systemNotification' },
+      _meta: { [REQUEST_HIDDEN_KEY]: true },
+    },
+  });
+  ctx.dispatch(chat, { type: 'chat/responsePart', turnId, part: { kind: 'systemNotification', content, _meta: { kind } } });
+  ctx.dispatch(chat, { type: 'chat/turnComplete', turnId, duration: 0 });
+  const session = ctx.sessionOfChat(chat);
+  if (session !== undefined) ctx.recordLocalTurn(session, chat, (ctx.stateOf(chat)?.turns ?? []) as Bag[], turnId);
 };

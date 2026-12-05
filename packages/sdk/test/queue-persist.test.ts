@@ -247,6 +247,10 @@ it('runs no input a turn had admitted before the kill, says so once, and runs th
   await settle();
   const turns = ((await state()).turns as Bag[]).filter((one) => text(one).endsWith('queued'));
   expect(turns.map((one) => [text(one), one.state]), 'q1 never ran again').toEqual([['second queued', 'complete']]);
+  // And the chat says so, as the host's own notice turn, not only the log.
+  const notices = ((await state()).turns as Bag[]).flatMap((one) => ((one.responseParts as Bag[] | undefined) ?? [])
+    .filter((part) => part.kind === 'systemNotification').map((part) => [part.content, (part._meta as Bag | undefined)?.kind]));
+  expect(notices).toEqual([['A queued message may not have run before the host restarted. Resend it if it is still needed.', 'queuedInputMayNotHaveRun']]);
   expect(said.filter(([line]) => line.includes('may have run before the host stopped'))).toEqual([
     [`${first.chat}: queued input q1 may have run before the host stopped; not run again`, 'warn'],
   ]);

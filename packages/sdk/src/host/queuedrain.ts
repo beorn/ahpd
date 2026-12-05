@@ -31,7 +31,10 @@ import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
 import type { Origin } from './state.js';
 import type { HostContext } from './context.js';
-import { REMOVED_TURN } from './common.js';
+import { REMOVED_TURN, writeNotice } from './common.js';
+
+/** Said in a chat whose queued input a turn had admitted when the host stopped (#40764). */
+const QUEUED_MAY_HAVE_RUN = 'A queued message may not have run before the host restarted. Resend it if it is still needed.';
 
 /**
  * Who sent a pending message, kept by this host beside the chat's state and
@@ -686,11 +689,16 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       await ctx.kept.commit(id);
     }
     const name = ctx.nameOf(id);
-    for (const entry of ctx.kept.queuedInputs?.(id) ?? []) {
+    const lost = new Set(admitted.map(([chat]) => chat));
+    const kept = ctx.kept.queuedInputs?.(id) ?? [];
+    const chats = [...kept, ...[...lost].filter((uri) => !kept.some((entry) => entry.uri === uri)).map((uri) => ({ uri, pending: [] }))];
+    for (const entry of chats) {
       const release = ctx.hold(name);
       try {
         const woken = await ctx.wake(name, entry.uri);
         const chat = woken.chat.chatUri;
+        // The person learns of it in the chat, not only the log (@cto 0de792ab).
+        if (lost.has(entry.uri)) writeNotice(ctx, chat, QUEUED_MAY_HAVE_RUN, 'queuedInputMayNotHaveRun');
         const present = ctx.stateOf(chat)?.queuedMessages;
         const live = new Set(Array.isArray(present) ? (present as Bag[]).map((one) => one.id) : []);
         const drain = keptOf(chat);

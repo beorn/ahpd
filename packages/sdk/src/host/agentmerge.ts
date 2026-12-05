@@ -41,6 +41,7 @@ import type { Bag } from '../types/common.js';
 import { appendEscapedMarkdownInlineCode, escapeMarkdownLinkLabel, escapeMarkdownSyntaxTokens } from '../utils/markdown.js';
 import type { HostContext } from './context.js';
 import { AGENT_MERGE_META_KEY } from './systemturnactivity.js';
+import { writeNotice as writeHostNotice } from './common.js';
 
 export type AgentMergeRepairAction = 'addressReviews' | 'fixCI' | 'resolveConflicts';
 
@@ -296,9 +297,6 @@ const MISSING_PULL_REQUEST_NOTICE = 5 * 60_000;
 const SSO_NOTICE_INTERVAL = 60 * 60_000;
 /** The `_meta` kind of a notice part, as VS Code marks an Agent Merge blocked notice. */
 const AGENT_MERGE_BLOCKED = 'agentMergeBlocked';
-/** The request-hidden key and prefix a notice turn's message carries, as VS Code hides its own notice turn. */
-const REQUEST_HIDDEN_KEY = 'vscode.chat.requestHiddenFromTranscript';
-const REQUEST_HIDDEN_PREFIX = '<!-- vscode-request-hidden-from-transcript -->\n';
 /** The caps that keep an autonomous prompt bounded. */
 const MAXIMUM_REVIEW_THREADS = 10;
 const MAXIMUM_COMMENTS_PER_THREAD = 5;
@@ -835,33 +833,8 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
     return ctx.byChat.get(fallback) !== undefined ? fallback : undefined;
   };
 
-  /**
-   * Write one notice turn into the chat: a hidden host turn carrying the
-   * notice as its one `systemNotification` part, kept in the chat's stored
-   * history like any other turn.
-   */
-  const writeNotice = (chat: string, content: string): void => {
-    const turnId = crypto.randomUUID();
-    ctx.dispatch(chat, {
-      type: 'chat/turnStarted',
-      turnId,
-      startedAt: now().toISOString(),
-      message: {
-        text: `${REQUEST_HIDDEN_PREFIX}${content}`,
-        origin: { kind: 'systemNotification' },
-        _meta: { [REQUEST_HIDDEN_KEY]: true },
-      },
-    });
-    ctx.dispatch(chat, {
-      type: 'chat/responsePart',
-      turnId,
-      part: { kind: 'systemNotification', content, _meta: { kind: AGENT_MERGE_BLOCKED } },
-    });
-    ctx.dispatch(chat, { type: 'chat/turnComplete', turnId, duration: 0 });
-    // The host's own turn, so no transcript holds it: recorded like a local turn.
-    const session = ctx.sessionOfChat(chat);
-    if (session !== undefined) ctx.recordLocalTurn(session, chat, (ctx.stateOf(chat)?.turns ?? []) as Bag[], turnId);
-  };
+  /** One notice turn in the chat, under Agent Merge's `_meta` kind. */
+  const writeNotice = (chat: string, content: string): void => { writeHostNotice(ctx, chat, content, AGENT_MERGE_BLOCKED, now()); };
 
   /**
    * Post one notice into the chat, as a turn of the host's own. A notice
