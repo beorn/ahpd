@@ -207,6 +207,36 @@ it('restores two acknowledged queued inputs after the host is killed, in order, 
   expect(onDisk(killed)).toEqual([]);
 });
 
+// A client the host cannot name an owner for is answered, and its input is kept in memory only (@cto 00c4ee48):
+// the host says so once for that client, and writes nothing to the store for it.
+it('says once per client that inputs it cannot own are not kept across a restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const said: [string, string][] = [];
+  const host = createHost({
+    path: dir, agents: [steady(dir, 10_000)], sessions: fileSessions({ dir: join(dir, 'sessions') }),
+    onEvent: (line, level) => { said.push([line, String(level)]); },
+  });
+  onTestFinished(async () => { await host.close(); });
+  const p = peer();
+  const client = host.accept(p);
+  await client.handle({ method: 'initialize', params: { clientId: 'stranger', protocolVersions: ['0.9.0'] } });
+  await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/steady', provider: 'steady' } });
+  const opened = await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/steady' } }) as { snapshot: { state: { defaultChat: string } } };
+  const chat = opened.snapshot.state.defaultChat;
+  await client.handle({ method: 'subscribe', params: { channel: chat } });
+  const send = (clientSeq: number, action: Bag) => client.handle({ method: 'dispatchAction', params: { channel: chat, clientSeq, action } });
+  await send(1, { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'first words here', origin: { kind: 'user' } } });
+  for (const [seq, id] of [[2, 'q1'], [3, 'q2']] as const) {
+    await send(seq, { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text: `held ${id}`, origin: { kind: 'user' } } });
+    await until(() => answerTo(p, chat, seq) !== undefined, `the acknowledgement of ${id}`);
+    expect(answerTo(p, chat, seq)?.rejectionReason).toBeUndefined();
+  }
+  const lines = said.filter(([line]) => line.includes('are not kept across a restart'));
+  expect(lines).toEqual([['queued inputs from stranger are not kept across a restart: no verifiable owner', 'info']]);
+  expect(onDisk(join(dir, 'sessions'))).toEqual([]);
+});
+
 // The running turn takes a queued input sent again as steering, as VS Code's "Send Immediately" sends it: it is no longer
 // a queued input, so a host that starts again must not run it a second time.
 it('keeps a queued input no more once it is sent again as steering', async () => {

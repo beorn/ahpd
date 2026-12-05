@@ -171,6 +171,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   const durable = (): boolean => ctx.kept.setQueuedInputs !== undefined;
   const heldByHandoff = (id: string): boolean =>
     checkpointWrites.has(id) ? writeKinds.get(id) === 'handoff' : activeCheckpoint(id) !== undefined;
+  /** Connections already told their queued inputs live in memory only, so each is told once. */
+  const unkeptFrom = new WeakSet<object>();
+  const anonymous = {};
   const queuedOf = (chat: string) => ctx.kept.queuedInputs?.(profileSessionId(chat))?.find((entry) => entry.uri === chat);
   /** An input that left the chat's queue some other way than a turn this host admitted: its kept entry goes too. */
   const forgetKept = (chat: string, id: string): void => {
@@ -282,7 +285,15 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       const previous = new Map(waiting.map((item) => [item.id, item]));
       if (action.type === 'chat/pendingMessageSet') {
         const owner = expected === undefined ? profileInputOwner(sender) : selected?.sender;
-        if (!handoff && owner === undefined) return entries;
+        if (!handoff && owner === undefined) {
+          // Acknowledged, and kept only in memory: say so once for the connection rather than lose it silently.
+          const from = sender?.connection ?? anonymous;
+          if (!unkeptFrom.has(from)) {
+            unkeptFrom.add(from);
+            log(`queued inputs from ${sender?.connection?.clientId || 'a client'} are not kept across a restart: no verifiable owner`, 'info');
+          }
+          return entries;
+        }
         if (owner === undefined || typeof action.id !== 'string' || action.id === '') throw new Error('The host cannot verify the queued input sender');
         const message = action.message;
         if (typeof message !== 'object' || message === null || Array.isArray(message)) throw new Error('The queued input is not a message');
