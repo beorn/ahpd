@@ -228,6 +228,41 @@ it('opens one backend per record, with the record\'s own id, name and server', a
   expect(existsSync(secondLog)).toBe(true);
 });
 
+it('gives a server its record\'s variables as written, an explicit empty one included (#40860)', async () => {
+  const engine = await engineOf();
+  const folder = folderOf('empty-env');
+  const seenAt = join(folder, 'env.json');
+  // Git reads an absent GIT_CONFIG_VALUE_0 as an error, so a record that turns a
+  // credential helper off with "" has to reach the server as a value: empty and
+  // absent are two different things, and only an absent one is the host's.
+  await opened(engine, 'empty-env', () => ({
+    command: process.execPath,
+    args: [FIXTURE],
+    env: {
+      ACP_ENV_LOG: seenAt,
+      GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: 'credential.https://github.com.helper',
+      GIT_CONFIG_VALUE_0: '',
+    },
+  }), folder);
+  await until(() => existsSync(seenAt));
+  const seen = JSON.parse(readFileSync(seenAt, 'utf8')) as Record<string, string>;
+  expect(seen['GIT_CONFIG_COUNT']).toBe('1');
+  expect(seen['GIT_CONFIG_KEY_0']).toBe('credential.https://github.com.helper');
+  expect(seen['GIT_CONFIG_VALUE_0']).toBe('');
+
+  // A template's vendor key variables are fields set empty rather than values,
+  // so an empty one stays dropped: a server reads a variable set to nothing as set.
+  const placeholderAt = join(folder, 'placeholder.json');
+  await opened(engine, 'codex', () => ({
+    command: process.execPath,
+    args: [FIXTURE],
+    env: { ACP_ENV_LOG: placeholderAt, CODEX_API_KEY: '' },
+  }), folder);
+  await until(() => existsSync(placeholderAt));
+  expect(JSON.parse(readFileSync(placeholderAt, 'utf8'))).not.toHaveProperty('CODEX_API_KEY');
+});
+
 it('bounds a prompted turn by the record limit while it waits for user input', async () => {
   const engine = await engineOf();
   const folder = folderOf('turn-limit');
