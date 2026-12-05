@@ -1559,10 +1559,16 @@ export async function namePlugin(resolved: Resolved, version: string, reload = 0
   if ('refused' in found) return found;
   const provisional = provisionalOf(resolved.spec, found);
   const started = Date.now();
-  // A reimport carries its count on to the plugin's own files, through the hook.
-  if (reload > 0) registerReloadHook();
   const at = reload === 0 ? found.url : `${found.url}${found.url.includes('?') ? '&' : '?'}${RELOAD_PARAM}=${String(reload)}`;
   try {
+    /*
+     * A reimport carries its count on to the plugin's own files, through the hook.
+     * Registering it here, inside the try, keeps a runtime that cannot register it
+     * (Bun answers `node:module` without `registerHooks`) to this plugin: the
+     * caller gets the named refusal and the module it already has keeps serving,
+     * rather than the whole listing or load failing over one plugin.
+     */
+    if (reload > 0) registerReloadHook();
     const module: unknown = await import(at);
     const declared = typeof module === 'object' && module !== null ? (module as Record<string, unknown>).name : undefined;
     /*

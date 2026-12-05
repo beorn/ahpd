@@ -79,3 +79,31 @@ console.log(JSON.stringify({ first, again }));
   expect(last, ran.stderr).not.toBe('');
   expect(JSON.parse(last), ran.stderr).toEqual({ first: 'first', again: 'second' });
 });
+
+/**
+ * A runtime that answers `node:module` without `registerHooks` — Bun does —
+ * cannot carry a reimport's count to a plugin's own files. The refusal belongs
+ * to that plugin alone: the module the daemon already holds keeps serving, and
+ * nothing else in the same call fails. Checked in a `bun` of its own, because
+ * Node always has the hook.
+ */
+const bunAvailable = spawnSync('bun', ['--version'], { encoding: 'utf8' }).status === 0;
+it.skipIf(!bunAvailable)('names the reimport refusal on a runtime without module.registerHooks and keeps the old module serving (needs bun on PATH)', () => {
+  const entry = twoFilePlugin('first');
+  const script = join(home, 'reimport-bun.mjs');
+  writeFileSync(script, `
+import { writeFileSync } from 'node:fs';
+const { namePlugin, resolvePlugin } = await import(${JSON.stringify(pathToFileURL(join(REPO, 'packages/server/src/plugins.ts')).href)});
+const { sdkVersion } = await import(${JSON.stringify(pathToFileURL(join(REPO, 'packages/sdk/src/version.ts')).href)});
+const resolved = resolvePlugin(${JSON.stringify(entry)}, { configDir: ${JSON.stringify(home)}, cwd: ${JSON.stringify(home)} });
+const word = (named) => named.module?.said ?? named.failed ?? named.refused;
+const first = await namePlugin(resolved, sdkVersion(), 0);
+writeFileSync(${JSON.stringify(join(home, 'two-file', 'plugin.ts'))}, "export const name = 'two-file';\\nexport const said: string = 'second';\\nexport function apply(): void {}\\n");
+const again = await namePlugin(resolved, sdkVersion(), 1);
+console.log(JSON.stringify({ first: word(first), again: word(again), stillServes: first.module?.said ?? null }));
+`);
+  const ran = spawnSync('bun', [script], { cwd: REPO, encoding: 'utf8' });
+  const last = ran.stdout.trim().split('\n').at(-1) ?? '';
+  expect(last, ran.stderr).not.toBe('');
+  expect(JSON.parse(last), ran.stderr).toEqual({ first: 'first', again: expect.stringContaining('registerHooks'), stillServes: 'first' });
+});
