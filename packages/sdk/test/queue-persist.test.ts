@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
@@ -62,6 +62,25 @@ const onDisk = (dir: string): unknown[] => readdirSync(dir).filter((name) => nam
   const row = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { queued?: { pending: { id: string; sender: string; message: Bag }[] }[] };
   return (row.queued ?? []).flatMap((entry) => entry.pending.map((input) => [input.id, input.sender, input.message.text]));
 });
+
+/**
+ * A new host on the store a kill left. The example keeps its conversations in
+ * memory, so the new process's copy holds none; a real backend reads its own
+ * back, the turn the kill cut short among them. That one turn stands in for it.
+ */
+const restart = async (dir: string, killed: string, chat: string, onEvent?: (line: string, level?: string) => void) => {
+  const base = steady(dir, 0);
+  const cut = { id: 't1', startedAt: new Date().toISOString(), message: { text: 'first words here', origin: { kind: 'user' as const } }, state: 'complete' as const, responseParts: [] };
+  const read = base.transcript;
+  const transcript: Agent['transcript'] = async (...args) => (await read?.(...args)) ?? [cut] as unknown as Awaited<ReturnType<NonNullable<Agent['transcript']>>>;
+  const store = fileSessions({ dir: killed });
+  const again = createHost({ path: dir, agents: [{ ...base, transcript }], sessions: store, ...(onEvent === undefined ? {} : { onEvent }) });
+  onTestFinished(async () => { await again.close(); });
+  const client = again.accept(peer(), undefined, true);
+  await client.handle({ method: 'initialize', params: { clientId: 'again', protocolVersions: ['0.9.0'] } });
+  const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
+  return { store, state };
+};
 
 /** The example under one name, taking the steering it is handed while its turn runs, as host-steering.test.ts's does. */
 const steady = (dir: string, pace: number): Agent => {
@@ -175,20 +194,7 @@ it('restores two acknowledged queued inputs after the host is killed, in order, 
   const killed = join(dir, 'killed');
   cpSync(join(dir, 'sessions'), killed, { recursive: true });
 
-  const p = peer();
-  // The example keeps its conversations in memory, so the new process's copy
-  // holds none; a real backend reads its own back, the turn the kill cut short
-  // among them. That one turn stands in for it.
-  const base = steady(dir, 0);
-  const cut = { id: 't1', startedAt: new Date().toISOString(), message: { text: 'first words here', origin: { kind: 'user' as const } }, state: 'complete' as const, responseParts: [] };
-  const read = base.transcript;
-  const transcript: Agent['transcript'] = async (...args) => (await read?.(...args)) ?? [cut] as unknown as Awaited<ReturnType<NonNullable<Agent['transcript']>>>;
-  const restarted: Agent = { ...base, transcript };
-  const again = createHost({ path: dir, agents: [restarted], sessions: fileSessions({ dir: killed }) });
-  onTestFinished(async () => { await again.close(); });
-  const client = again.accept(p, undefined, true);
-  await client.handle({ method: 'initialize', params: { clientId: 'again', protocolVersions: ['0.9.0'] } });
-  const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: first.chat } })) as { snapshot: { state: Bag } }).snapshot.state;
+  const { store, state } = await restart(dir, killed, first.chat);
   expect(onDisk(killed), 'the store a kill leaves holds both inputs').toEqual([['q1', 'root:host', 'first queued'], ['q2', 'root:host', 'second queued']]);
   let last: unknown;
   const said = (one: Bag): string => String(((one.message ?? {}) as Bag).text ?? '');
@@ -203,7 +209,47 @@ it('restores two acknowledged queued inputs after the host is killed, in order, 
   await settle();
   const turns = ((await state()).turns as Bag[]).filter((one) => said(one).endsWith('queued'));
   expect(turns.map((one) => [said(one), one.state])).toEqual([['first queued', 'complete'], ['second queued', 'complete']]);
+  // Run as their kept sender, not merely run.
+  expect(turns.map((one) => store.sender('steady', String(one.id)))).toEqual(['root:host', 'root:host']);
   // Settled: the store holds none of them, so a further restart runs nothing again.
+  expect(onDisk(killed)).toEqual([]);
+});
+
+// An input a turn admitted may have reached its backend before the kill. A host that starts again never runs it a
+// second time: it says so once, forgets it, and runs the input behind it (#40764; reconciling it is slice 2).
+it('runs no input a turn had admitted before the kill, says so once, and runs the next', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const first = await running(dir, fileSessions({ dir: join(dir, 'sessions') }));
+  await first.queue(2, 'q1', 'first queued');
+  await first.queue(3, 'q2', 'second queued');
+  await until(() => answerTo(first.p, first.chat, 3) !== undefined, 'both acknowledgements');
+  const killed = join(dir, 'killed');
+  cpSync(join(dir, 'sessions'), killed, { recursive: true });
+  // The kill came after q1's admission was written: its entry names the turn that took it.
+  const row = readdirSync(killed).filter((name) => name.endsWith('.json')).map((name) => join(killed, name))
+    .find((path) => (JSON.parse(readFileSync(path, 'utf8')) as Bag).queued !== undefined);
+  if (row === undefined) throw new Error(`no row in ${killed} holds queued inputs`);
+  const saved = JSON.parse(readFileSync(row, 'utf8')) as { queued: { pending: Bag[] }[] };
+  saved.queued[0]!.pending[0]!.admittedTurnId = 'admitted-before-the-kill';
+  writeFileSync(row, JSON.stringify(saved));
+
+  const said: [string, string][] = [];
+  const { state } = await restart(dir, killed, first.chat, (line, level) => { said.push([line, String(level)]); });
+  const text = (one: Bag): string => String(((one.message ?? {}) as Bag).text ?? '');
+  let last: unknown;
+  await until(async () => {
+    const now = await state().catch((error: unknown) => { last = String(error); return undefined; });
+    if (now === undefined) return false;
+    last = { turns: ((now.turns as Bag[] | undefined) ?? []).map((one) => [text(one), one.state]), queued: queuedIds(now) };
+    return ((now.turns as Bag[] | undefined) ?? []).some((one) => one.state === 'complete' && text(one) === 'second queued') && queuedIds(now).length === 0;
+  }, 'the input behind it to run', () => last);
+  await settle();
+  const turns = ((await state()).turns as Bag[]).filter((one) => text(one).endsWith('queued'));
+  expect(turns.map((one) => [text(one), one.state]), 'q1 never ran again').toEqual([['second queued', 'complete']]);
+  expect(said.filter(([line]) => line.includes('may have run before the host stopped'))).toEqual([
+    [`${first.chat}: queued input q1 may have run before the host stopped; not run again`, 'warn'],
+  ]);
   expect(onDisk(killed)).toEqual([]);
 });
 
