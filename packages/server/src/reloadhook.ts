@@ -19,7 +19,8 @@
  * Node hook, so the hook is tested in a process of its own.
  */
 
-import { registerHooks, type ResolveHookSync } from 'node:module';
+import * as nodeModule from 'node:module';
+import type { ResolveHookSync } from 'node:module';
 
 /** The search parameter a reimport names its URL by; `namePlugin` writes it. */
 export const RELOAD_PARAM = 'reload';
@@ -56,6 +57,16 @@ let registered = false;
  */
 export function registerReloadHook(): void {
   if (registered) return;
+  const { registerHooks } = nodeModule;
+  /*
+   * Bun answers this module without `registerHooks`, and a static named import
+   * of it makes the whole server package fail to load there. A reimport on such
+   * a runtime is refused by name instead: serving the module the runtime
+   * already holds would run none of the plugin's new code, the very bug this
+   * hook exists to prevent.
+   */
+  if (typeof registerHooks !== 'function')
+    throw new Error('a plugin reimport needs `module.registerHooks` (Node 22.15+ or 23.5+); this runtime does not provide it');
   registerHooks({ resolve: reloadHook });
   registered = true;
 }
