@@ -63,7 +63,26 @@ const onDisk = (dir: string): unknown[] => readdirSync(dir).filter((name) => nam
   return (row.queued ?? []).flatMap((entry) => entry.pending.map((input) => [input.id, input.sender, input.message.text]));
 });
 
-const steady = (dir: string, pace: number): Agent => ({ ...echo({ path: dir, pace }), provider: 'steady', displayName: 'Steady backend' });
+/** The example under one name, taking the steering it is handed while its turn runs, as host-steering.test.ts's does. */
+const steady = (dir: string, pace: number): Agent => {
+  const base = echo({ path: dir, pace });
+  return {
+    ...base,
+    provider: 'steady',
+    displayName: 'Steady backend',
+    create: (start) => {
+      const session = base.create(start);
+      return {
+        ...session,
+        sendSteeringMessage: ({ id, text }) => {
+          if (session.chatState().activeTurn === undefined) return false;
+          start.emit('chat', { type: 'chat/pendingMessageSet', kind: 'steering', id, message: { text, origin: { kind: 'user' } } });
+          return true;
+        },
+      };
+    },
+  };
+};
 
 /** A store whose commits wait until the case lets each go, or refuse. */
 function gated(store: SessionStore) {
@@ -108,8 +127,12 @@ async function running(home: string, store: SessionStore) {
     method: 'dispatchAction',
     params: { channel: chat, clientSeq, action: { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text, origin: { kind: 'user' } } } },
   });
+  const steer = (clientSeq: number, id: string, text: string) => client.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, clientSeq, action: { type: 'chat/pendingMessageSet', kind: 'steering', id, message: { text, origin: { kind: 'user' } } } },
+  });
   const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
-  return { p, host, chat, queue, state };
+  return { p, host, chat, queue, steer, state };
 }
 
 const queuedIds = (state: Bag): unknown[] => ((state.queuedMessages as Bag[] | undefined) ?? []).filter((one) => one.kind !== 'steering').map((one) => one.id);
@@ -158,7 +181,9 @@ it('restores two acknowledged queued inputs after the host is killed, in order, 
   // among them. That one turn stands in for it.
   const base = steady(dir, 0);
   const cut = { id: 't1', startedAt: new Date().toISOString(), message: { text: 'first words here', origin: { kind: 'user' as const } }, state: 'complete' as const, responseParts: [] };
-  const restarted: Agent = { ...base, transcript: async (...args) => (await base.transcript?.(...args)) ?? [cut] };
+  const read = base.transcript;
+  const transcript: Agent['transcript'] = async (...args) => (await read?.(...args)) ?? [cut] as unknown as Awaited<ReturnType<NonNullable<Agent['transcript']>>>;
+  const restarted: Agent = { ...base, transcript };
   const again = createHost({ path: dir, agents: [restarted], sessions: fileSessions({ dir: killed }) });
   onTestFinished(async () => { await again.close(); });
   const client = again.accept(p, undefined, true);
@@ -180,4 +205,19 @@ it('restores two acknowledged queued inputs after the host is killed, in order, 
   expect(turns.map((one) => [said(one), one.state])).toEqual([['first queued', 'complete'], ['second queued', 'complete']]);
   // Settled: the store holds none of them, so a further restart runs nothing again.
   expect(onDisk(killed)).toEqual([]);
+});
+
+// The running turn takes a queued input sent again as steering, as VS Code's "Send Immediately" sends it: it is no longer
+// a queued input, so a host that starts again must not run it a second time.
+it('keeps a queued input no more once it is sent again as steering', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const { p, chat, queue, steer } = await running(dir, fileSessions({ dir: join(dir, 'sessions') }));
+  await queue(2, 'q1', 'look there');
+  await until(() => answerTo(p, chat, 2) !== undefined, 'the acknowledgement');
+  expect(onDisk(join(dir, 'sessions'))).toEqual([['q1', 'root:host', 'look there']]);
+  await steer(3, 'q1', 'look there');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'the steering answer');
+  expect(answerTo(p, chat, 3)?.rejectionReason).toBeUndefined();
+  await until(() => onDisk(join(dir, 'sessions')).length === 0, 'the kept entry to go', () => onDisk(join(dir, 'sessions')));
 });

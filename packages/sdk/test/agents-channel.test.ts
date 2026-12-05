@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { agentsChannel } from '../src/agents/channel.js';
 import { invokeOperation } from '../src/kinds/operations.js';
 import { createHost } from '../src/host.js';
+import { memorySessions } from '../src/sessions/sessions.js';
+import type { SessionStore } from '../src/types/sessions.js';
 import { fileUsers, holds } from '../src/access/users.js';
 import { fileResources } from '../src/resources/resources.js';
 import { memoryRecords } from '../src/resources/records.js';
@@ -269,6 +271,8 @@ async function served(options: {
   /** Tell the host which records are off and paused, as the daemon does. */
   modes?: boolean;
   plugins?: Contribution[];
+  /** The session store the host keeps its rows in, where a case reads them. */
+  sessions?: SessionStore;
 } = {}) {
   const register = options.register ?? true;
   const collection: RecordCollection = await memoryRecords().collection('agents', { format: 'json' });
@@ -317,6 +321,7 @@ async function served(options: {
     agentOwners: () => lists.owners(),
     ...(options.agentOffSessions === undefined ? {} : { agentOffSessions: options.agentOffSessions }),
     ...(options.modes === true ? { disabledAgents: () => lists.disabled(), pausedAgents: () => lists.paused() } : {}),
+    ...(options.sessions === undefined ? {} : { sessions: options.sessions }),
   }, options.plugins ?? []).options;
   const lists = agentsChannel({
     collection,
@@ -1256,6 +1261,75 @@ it('runs a message queued while its agent is paused once the agent is resumed', 
   ]);
   expect(back['queuedMessages'] ?? []).toEqual([]);
   await close();
+});
+
+/*
+ * #40764, @cto 808af9ef condition 1: an ordinary queued input is kept on the
+ * session row's own list, and a profile handoff that starts takes it into its
+ * checkpoint in the same commit. An input id is on one list at a time, so a
+ * host that starts again replays it from neither twice.
+ */
+it('moves kept queued inputs into a profile handoff in one commit, and runs each once', async () => {
+  const sessions = memorySessions();
+  const { host, users, engines, close } = await served({ modes: true, sessions });
+  const caller = await as(host, users, pluginOf('accounts', ['agent:list', 'agent:put', 'agent:host']));
+  const backend = echo({ path: home, pace: 30 });
+  let refuse = true;
+  engines['acp'] = {
+    ...engines['slow']!,
+    name: 'ACP',
+    open: (record) => ({
+      ...backend,
+      provider: record.id,
+      create: async (start) => {
+        const session = await backend.create(start);
+        return {
+          ...session,
+          close: async (reason) => {
+            if (refuse) throw new Error('The predecessor is still running');
+            await session.close(reason);
+          },
+        };
+      },
+    }),
+  };
+  const record = { engine: 'acp', owner: 'host', name: 'Mine' };
+  /** Each list's ids, by session: the row's own and the handoff's. */
+  const lists = () => sessions.sessions().map((id) => ({
+    queued: (sessions.queuedInputs?.(id) ?? []).flatMap((entry) => entry.pending.map((input) => input.id)),
+    handoff: (sessions.profileHandoff?.(id)?.chats ?? []).flatMap((entry) => entry.pending.map((input) => input.id)),
+  })).filter((one) => one.queued.length > 0 || one.handoff.length > 0);
+  try {
+    const { reads, queue } = await running(host, caller, { ...record, config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } } });
+    // Queued behind the running turn, with no handoff yet: kept on the row.
+    await queue('q1', 'first queued message');
+    await queue('q2', 'second queued message');
+    // Shown in the chat only once its write is committed.
+    await reads((held) => ((held['queuedMessages'] as Bag[] | undefined) ?? []).length === 2);
+    expect(lists(), 'kept on the row before any handoff').toEqual([{ queued: ['q1', 'q2'], handoff: [] }]);
+    // The pause starts the handoff's checkpoint, which takes them in one commit.
+    const paused = await caller.call('x-ahpd/agents/pause', { id: 'mine' });
+    expect(lists(), 'the checkpoint holds them, and the row no longer does').toEqual([{ queued: [], handoff: ['q1', 'q2'] }]);
+    await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
+
+    const changed = await caller.call('x-ahpd/agents/put', {
+      ...record, id: 'mine', ifRevision: paused.result?.['revision'], config: { target: 'a', env: { CODEX_HOME: '/profiles/second' } },
+    });
+    expect(changed).toMatchObject({ result: { revision: expect.any(Number) } });
+    expect(await caller.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'exit' } });
+    expect(lists(), 'still only the checkpoint holds them').toEqual([{ queued: [], handoff: ['q1', 'q2'] }]);
+
+    refuse = false;
+    expect(await caller.call('x-ahpd/agents/enable', { id: 'mine' })).toMatchObject({ result: { mode: 'enabled' } });
+    const completed = await reads((state) => (state['turns'] as Bag[]).length === 3 && state['activeTurn'] == null);
+    expect((completed['turns'] as Bag[]).slice(1).map((one) => [one['message']['text'], one['state']])).toEqual([
+      ['first queued message', 'complete'],
+      ['second queued message', 'complete'],
+    ]);
+    expect(lists(), 'run once, kept on neither list').toEqual([]);
+  } finally {
+    await close();
+  }
 });
 
 it.each(['exit', 'resume'])('lets an authorized plugin retain the paused queue and native session when profile handoff fails at %s and is retried', async (stage) => {

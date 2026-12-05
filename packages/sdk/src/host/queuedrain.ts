@@ -172,6 +172,12 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   const heldByHandoff = (id: string): boolean =>
     checkpointWrites.has(id) ? writeKinds.get(id) === 'handoff' : activeCheckpoint(id) !== undefined;
   const queuedOf = (chat: string) => ctx.kept.queuedInputs?.(profileSessionId(chat))?.find((entry) => entry.uri === chat);
+  /** An input that left the chat's queue some other way than a turn this host admitted: its kept entry goes too. */
+  const forgetKept = (chat: string, id: string): void => {
+    if (heldByHandoff(profileSessionId(chat)) || queuedOf(chat)?.pending.some((input) => input.id === id && input.admittedTurnId === undefined) !== true) return;
+    void changeProfileQueue(chat, (entries) => entries.filter((input) => input.id !== id), () => {})
+      ?.catch(() => { log(`${chat}: could not forget kept queued input ${id}`, 'error'); });
+  };
   const profileInputOwner = (sender: Sender | undefined): Owner | undefined => {
     const root: Owner = `root:${ctx.options.hostName ?? 'host'}`;
     if (isNestedHub(sender?.connection)) return undefined;
@@ -254,7 +260,12 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
 
   const editProfileQueue = (chat: string, action: Bag, sender: Sender | undefined, apply: () => void, expected?: Bag): Promise<void> | undefined => {
     const handoff = heldByHandoff(profileSessionId(chat));
-    if (!handoff && action.kind === 'steering') return undefined;
+    if (!handoff && action.kind === 'steering') {
+      // Steering is never kept; a queued input sent again as steering leaves the kept list with it.
+      const id = String(action.id ?? '');
+      if (queuedOf(chat)?.pending.some((input) => input.id === id) !== true) return undefined;
+      return changeProfileQueue(chat, (entries) => entries.filter((input) => input.id !== id), apply);
+    }
     return changeProfileQueue(chat, (entries) => {
       if (action.kind === 'steering') throw new Error('Steering is unavailable during a profile handoff');
       const admitted = entries.filter((item) => item.admittedTurnId !== undefined);
@@ -547,11 +558,12 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostTurnStarter.ts#L95-L111
      */
     const ended = (ending: 'rejected' | 'error', errorType: string, why: string): void => {
-      if (durableHead !== undefined && !started) {
+      if (saved !== undefined && !started) {
         release();
         log(`${chat}: the persisted queued input ${id} could not be admitted: ${why}`, 'warn');
         return;
       }
+      if (durableHead !== undefined && !started) forgetKept(chat, id);
       const projected = project();
       ctx.forgetSender(turnId);
       ctx.forgetKeys(turnId);
@@ -676,6 +688,11 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           const root = input.sender === `root:${ctx.options.hostName ?? 'host'}`;
           const peer = root || !input.sender.startsWith('user:') ? undefined : await ctx.actingFor(input.sender);
           const principal = peer !== undefined && 'principal' in peer ? peer.principal : undefined;
+          if (!root && (principal === undefined || principal.standing?.() === false)) {
+            log(`${chat}: queued input ${input.id}'s sender no longer stands; not run`, 'warn');
+            forgetKept(chat, input.id);
+            continue;
+          }
           drain.senders.set(input.id, { connection: undefined, owner: input.sender, principal });
           dispatch(chat, { type: 'chat/pendingMessageSet', kind: 'queued', id: input.id, message: input.message });
         }
@@ -860,7 +877,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
      */
     observed: (chat, action, origin) => {
       const type = String(action.type ?? '');
-      if (type === 'chat/turnStarted' && typeof action.queuedMessageId === 'string') chats.get(chat)?.senders.delete(action.queuedMessageId);
+      if (type === 'chat/turnStarted' && typeof action.queuedMessageId === 'string') {
+        chats.get(chat)?.senders.delete(action.queuedMessageId);
+        forgetKept(chat, action.queuedMessageId);
+      }
       if (origin !== undefined && type !== 'chat/turnStarted') return;
       handSteering(chat);
       if (origin === undefined && type === 'chat/pendingMessageSet' && action.kind === 'queued') tryConsume(chat);
