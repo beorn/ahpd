@@ -240,17 +240,24 @@ const said = (client: Client, turnId: string, text: string): Promise<unknown> =>
   params: { channel: CHAT, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text, origin: { kind: 'user' } } } },
 });
 
+/**
+ * A change to the chat's queue, sent as a client sends it. The action is a
+ * notification the host answers at once, and the host shows the change once
+ * the session row holding the queue is written (#40764), so this waits out
+ * that write before a case reads the state.
+ */
+const queueChange = async (client: Client, action: Bag): Promise<void> => {
+  await client.handle({ method: 'dispatchAction', params: { channel: CHAT, action } });
+  await new Promise((done) => { setTimeout(done, 0); });
+};
+
 /** A client holds a message for later. */
-const queued = (client: Client, id: string, text: string): Promise<unknown> => client.handle({
-  method: 'dispatchAction',
-  params: { channel: CHAT, action: { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text, origin: { kind: 'user' } } } },
-});
+const queued = (client: Client, id: string, text: string): Promise<void> =>
+  queueChange(client, { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text, origin: { kind: 'user' } } });
 
 /** A client takes one back. */
-const taken = (client: Client, id: string): Promise<unknown> => client.handle({
-  method: 'dispatchAction',
-  params: { channel: CHAT, action: { type: 'chat/pendingMessageRemoved', kind: 'queued', id } },
-});
+const taken = (client: Client, id: string): Promise<void> =>
+  queueChange(client, { type: 'chat/pendingMessageRemoved', kind: 'queued', id });
 
 /**
  * Wait for the host to take up the head of the chat's queue: it does once the
@@ -897,10 +904,7 @@ it('starts the head once a client reorders a stopped turn\'s queue', async () =>
   });
   expect((await stateOf(client))['activeTurn']).toBeUndefined();
 
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: CHAT, action: { type: 'chat/queuedMessagesReordered', order: ['q2', 'q1'] } },
-  });
+  await queueChange(client, { type: 'chat/queuedMessagesReordered', order: ['q2', 'q1'] });
   const after = await stateOf(client);
   expect(after['activeTurn']).toMatchObject({ message: { text: 'one more' } });
   expect(after['queuedMessages']).toMatchObject([{ id: 'q1' }]);
@@ -1229,10 +1233,7 @@ it('starts what waited in the order the queue was left in', async () => {
   const chat = listened.chat();
   await queued(client, 'q1', 'first asked');
   await queued(client, 'q2', 'second asked');
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: CHAT, action: { type: 'chat/queuedMessagesReordered', order: ['q2', 'q1'] } },
-  });
+  await queueChange(client, { type: 'chat/queuedMessagesReordered', order: ['q2', 'q1'] });
 
   // Applied where it was asked for and read back from the state: the order a
   // client sends is the order the chat holds.
