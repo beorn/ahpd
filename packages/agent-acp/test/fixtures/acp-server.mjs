@@ -539,6 +539,8 @@ const fields = (token, n) => {
 /** Lines held to go out in one write, while a burst is being said; null otherwise. */
 let burst = null;
 
+/** #40908: how many `initialize` requests this process has taken. */
+let initializeCount = 0;
 const write = (message) => {
   if (burst !== null) burst.push(`${JSON.stringify(message)}\n`);
   else process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -2183,6 +2185,12 @@ const onLine = (line) => {
           // 34599: the host's retained custody record, as the child sees it at initialize.
           custodyRecord: existsSync(`${prefix}.custody`) ? readFileSync(`${prefix}.custody`, 'utf8') : null,
         })}\n`);
+      }
+      // #40908: a server that takes one handshake per process answers a second one with an internal error.
+      initializeCount += 1;
+      if (initializeCount > 1 && process.argv.includes('--one-initialize')) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Internal error' } });
+        return;
       }
       respond(message.id, {
         protocolVersion: 1,
