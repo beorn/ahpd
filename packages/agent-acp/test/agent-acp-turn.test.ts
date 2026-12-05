@@ -1232,6 +1232,8 @@ it('retries a confirmed quota failure as the same turn before queued work', asyn
     type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1',
     message: { text: 'after the retry', origin: { kind: 'user' } },
   } } });
+  // Said once the session row holds it (#40764).
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.id === 'q1'));
   const state = async () => ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as {
     snapshot: { state: ChatState };
   }).snapshot.state;
