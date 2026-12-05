@@ -250,6 +250,9 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### usage: inhab JSONL source
 - `31d558b65`, `2a73aba1b`, `ab933f119`, `f3f3f3937`, `0ac4f15c2` · re-derive the usage JSONL append source from Ag (three provenance pins), preserve the zero-tail repair, and re-read the append boundary so a later record is never glued to a zero tail · #35067, #33944 · not upstreamable: reads hh's inhab JSONL journals and pins an Ag commit (`inhab-jsonl.provenance.json`), a format upstream does not have
 
+### agent-acp: a record's empty variable
+- `b8623c33d` · an empty value in a record's `env` reaches the ACP server as that value for every variable except the template's vendor key variables, which stay fields set empty for a person to fill in. Git reads an absent `GIT_CONFIG_VALUE_0` as an error, so a record that turns a credential helper off with `""` was spawning a server without the variable · #40860 · upstream ask not written (`optionsOfRecord` is upstream's, and its drop was written for the template placeholders alone)
+
 ### Host: a record's writes and a person's delegation
 - `326837da6` (PR #22; hh/integration `6dc16d309`, `ef7eb440a`, `50af536bbc`, `25d15c7dec`, `d6e8b735d`, `7eb7aae9a`) · count every write on an agent record and let a write say which revision it read; keep the secrets a saved row shows; let a plugin write a `user:`-owned record only while that owner lists it in `delegates` on the record, keeping the owner, logged after the write lands · #38233 (@cto dea0a98b) · upstream ask not written (host-side owner rule and write count; no upstream issue names either)
 

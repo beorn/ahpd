@@ -249,6 +249,10 @@ import { createInterface } from 'node:readline';
 /** The file every request is recorded in, when a test named one. */
 const LOG = process.env.ACP_LOG;
 
+/** The file this server's own environment is written to, when a test named one. */
+const ENV_LOG = process.env.ACP_ENV_LOG;
+if (ENV_LOG !== undefined) writeFileSync(ENV_LOG, JSON.stringify(process.env));
+
 // This qualified fixture holds the inherited occurrence descriptor from
 // process birth until OS exit; it never releases it or replaces itself.
 let inheritedGuard;

@@ -39,6 +39,9 @@ export const title = 'Agent ACP';
 /** One option's value in a record's `env`: a variable, or the name of a secret it is. */
 const envValue = { type: 'string', secret: true, secretAtUse: true };
 
+/** The vendor key variables, as the names a template sets empty for a person to fill in. */
+const KEY_VARIABLE = new Set(KEY_VARIABLES);
+
 /** One name a `$secret` or a `fromEnv` reference is written as. */
 const referenceOf = (keyword: '$secret' | 'fromEnv'): Record<string, unknown> => ({
   type: 'object',
@@ -403,11 +406,14 @@ const machineUnder = (row: AcpMachine | undefined, own: AcpMachine | undefined):
  * over the row. A record that names no row writes the program it spawns, and a
  * record with neither is refused, naming itself and no value.
  *
- * An empty `env` value is dropped rather than set: a template names its
- * vendor's key variables as empty fields, and a variable set to nothing is a
- * variable the server reads as set. A `machine` is read with every `{ fromEnv }`
- * settled and every `$secret` kept; a record's live view has already had each
- * `{ $secret }` under `env` read from the vault.
+ * An empty value of one of the vendor's key variables is dropped rather than
+ * set: a template names those as empty fields, and a variable set to nothing is
+ * a variable the server reads as set. Every other variable is the record's own
+ * and is written as it stands, empty included - git reads an absent
+ * `GIT_CONFIG_VALUE_0` as an error, so a record turning a credential helper off
+ * with `""` needs that value to reach the server (#40860). A `machine` is read
+ * with every `{ fromEnv }` settled and every `$secret` kept; a record's live
+ * view has already had each `{ $secret }` under `env` read from the vault.
  *
  * Nothing here logs or says a value: the errors name a field, and the env is
  * only ever handed to the spawn.
@@ -427,7 +433,9 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
   }
   const env: Record<string, string> = { ...(row?.env ?? {}) };
   for (const [variable, value] of Object.entries(bag(config['env']))) {
-    if (typeof value === 'string' && value !== '') env[variable] = value;
+    if (typeof value !== 'string') continue;
+    if (value === '' && KEY_VARIABLE.has(variable)) continue;
+    env[variable] = value;
   }
   const args = Array.isArray(config['args'])
     ? config['args'].filter((one): one is string => typeof one === 'string')
