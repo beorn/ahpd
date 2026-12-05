@@ -2188,6 +2188,11 @@ const onLine = (line) => {
       }
       // #40908: a server that takes one handshake per process answers a second one with an internal error.
       initializeCount += 1;
+      // A server whose first handshake fails, as one still starting up can, and whose next one answers.
+      if (initializeCount === 1 && process.argv.includes('--fail-first-initialize')) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'not ready' } });
+        return;
+      }
       if (initializeCount > 1 && process.argv.includes('--one-initialize')) {
         write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Internal error' } });
         return;

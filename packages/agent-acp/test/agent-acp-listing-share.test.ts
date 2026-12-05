@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
-import { acpAgent } from '../src/index.js';
+import { acpAgent, connectAcp } from '../src/index.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/acp-server.mjs', import.meta.url));
 const made: string[] = [];
@@ -116,5 +116,27 @@ it('keeps a record whose host read and worktree find overlap from failing at eve
   }
   finally {
     vi.restoreAllMocks();
+  }
+});
+
+/*
+ * Sharing the handshake keeps its retry: every call made while the first
+ * handshake is in flight gets its one failure, and nothing holds that failure,
+ * so the next call asks the server again.
+ */
+it('fails every caller of a refused handshake once, and asks again on the next call', async () => {
+  const log = join(scratch(), 'requests.jsonl');
+  const connection = connectAcp({
+    command: process.execPath, args: [FIXTURE, '--fail-first-initialize'], env: { ACP_LOG: log }, handlers: { update: () => {} },
+  });
+  try {
+    const first = await Promise.allSettled([connection.initialize(), connection.initialize()]);
+    expect(first.map((one) => one.status)).toEqual(['rejected', 'rejected']);
+    expect(requests(log).filter((one) => one.method === 'initialize')).toHaveLength(1);
+    expect((await connection.initialize()).protocolVersion).toBe(1);
+    expect(requests(log).filter((one) => one.method === 'initialize')).toHaveLength(2);
+  }
+  finally {
+    await connection.close();
   }
 });
