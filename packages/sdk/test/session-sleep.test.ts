@@ -283,6 +283,8 @@ it('keeps a session awake while a turn runs or a message is queued', async () =>
   expect(knobs.closes).toEqual([]);
 
   await one.unqueue('q');
+  // The removal is shown once the store has it (#40764), before the clock moves.
+  await settle();
   // `SessionStatus` 8, in progress: a turn running.
   knobs.status = 8;
   time.pass(31);
