@@ -419,3 +419,6 @@ brought the then-measured open-ask count to 90.
 
 The honest shape of the target is therefore: 89 upstream asks, and a decision on the 17 hab-protocol patches, which
 stay ours unless upstream grows hab's protocol. The other 80 fork-only commits are ours by nature.
+
+### Webhook: a bot session is held by `opens`, not by `owner`
+- `5ced9fb1` · `packages/webhook/src/plugin.ts` asks `host.sessionOpens(uri)` where it asked `host.sessionOwner(uri) !== undefined`, on both the shared bot session and the `threadSessions` hold: a session the plugin opened has no person for its owner, so the owner read answered nothing on every call and each POST of one thread opened a new session with its own front and back turn - a cold back start per wake and the thread's talk lost (#41307). Held is the question the bot plugin already asks. Test: a session with no owner that the host still opens is reused, one `createSession` for two calls · #41307 · upstream carries the same two lines (`packages/webhook/src/plugin.ts` on `ahpio/ahpd` main, read 2026-12-06); upstream PR after the operator's yes, through @cpo/host
