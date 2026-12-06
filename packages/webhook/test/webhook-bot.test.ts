@@ -642,3 +642,39 @@ describe('the callback', () => {
     expect(waited).toEqual([120_000]);
   });
 });
+
+/*
+ * A plugin's own session with a bot has no person for its owner - the plugin
+ * opened it, not somebody signed in - so "whose is it" is not the question
+ * that says the host still holds it. The webhook bot asked the owner and, told
+ * nothing every time, opened a new session per call: a cold start per wake
+ * (#41307). `sessionOpens` is the question, as the bot plugin already asks it.
+ * https://github.com/ahpio/ahpd/issues/558
+ */
+it('reuses its session with a bot the host still opens, though no person owns it', async () => {
+  const created: string[] = [];
+  const opens = new Set<string>();
+  const conn = {
+    request: async (method: string, params: { channel: string }) => {
+      if (method === 'createSession') { created.push(params.channel); return {}; }
+      return { snapshot: { state: { defaultChat: `${params.channel}/chat` } } };
+    },
+    notify: () => {},
+    onMessage: () => {},
+  } as unknown as PluginPeer;
+  const host = {
+    on: () => {},
+    problem: () => {},
+    records: () => undefined,
+    registerClose: () => {},
+    sessionOwner: async () => undefined,
+    sessionOpens: async (uri: string) => opens.has(uri),
+  } as unknown as Parameters<typeof botSeams>[0];
+  const seams = botSeams(host, async () => ({ conn, sender: { dispatch: async () => ({ taken: true }) } } as unknown as Parameters<typeof botSeams>[1] extends () => Promise<infer O> ? O : never), 10);
+  const first = await seams.session('bot://motion');
+  expect(first).toBeDefined();
+  opens.add(String(first));
+  const second = await seams.session('bot://motion');
+  expect(second).toBe(first);
+  expect(created).toHaveLength(1);
+});

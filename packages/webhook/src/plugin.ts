@@ -274,12 +274,16 @@ export function botSeams(host: PluginHost, open: () => Promise<Opened>, timeout:
      * with one: `createSession` on the bot's chat provider, the bot named in
      * its config. Made the first time a call to the bot needs it, and again
      * where the host no longer holds it, a daemon that restarted among them.
+     *
+     * Held is asked as `sessionOpens`, not as "whose is it": a session the
+     * plugin opened has no person for its owner, so answering by the owner
+     * made every call open a new session - a cold start per wake (#41307).
      */
     session: async (bot): Promise<string | undefined> => {
       const kept = withBot.get(bot);
       if (kept !== undefined) {
         const session = await kept;
-        if (session !== undefined && await host.sessionOwner(session) !== undefined) return session;
+        if (session !== undefined && await host.sessionOpens(session)) return session;
       }
       const made = makeSession(bot);
       withBot.set(bot, made);
@@ -308,7 +312,7 @@ export function botSeams(host: PluginHost, open: () => Promise<Opened>, timeout:
         conn.notify('unsubscribe', { channel: session });
       }
     },
-    holds: async (session) => await host.sessionOwner(session) !== undefined,
+    holds: async (session) => await host.sessionOpens(session),
     /**
      * A chat of one caller thread's own, opened as a client opens one: a
      * `createChat` naming a chat URI of the plugin's choosing, which the host
