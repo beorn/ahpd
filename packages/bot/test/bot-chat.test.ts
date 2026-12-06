@@ -1285,7 +1285,19 @@ it('takes a queued message back, and it is never a turn', async () => {
  * the open turn is answered: the reference host hands a client's start to its
  * agent at once, and its agents run each in turn.
  */
-it('takes a second message while the answer is still coming, said in the first one\'s place and handed on after it', async () => {
+/*
+ * A second start while a turn is open is refused, not said in the open turn's
+ * place (#41279). A replacement leaves that turn with no ending at all: the
+ * backend still answers it, every client is told a start that replaced it, and
+ * its `chat/turnComplete` finds a turn the chat no longer holds and is dropped
+ * as stale - no reply, no error, gone from history, while the Back still runs
+ * it. The refused start is said back with its reason and ends in a `chat/error`
+ * through the refusal's own road (#39629), so the client that keeps it is told
+ * rather than left waiting, and the open turn runs to its end and keeps its
+ * history. A message sent during a turn is queued with `chat/pendingMessageSet`.
+ * https://github.com/ahpio/ahpd/issues/41279
+ */
+it('refuses a second message while the answer is still coming, leaving the open turn to finish and keep its history', async () => {
   const listened = hearing();
   const heard = (): string[] => listened.heard.map((message) => message.turnId);
   const { host } = made({}, ['session:trust'], listened.listener);
@@ -1297,23 +1309,27 @@ it('takes a second message while the answer is still coming, said in the first o
   const chat = listened.chat();
   await said(client, 't2', 'and this');
 
-  const refused = notes
-    .map((note) => note.params as { rejectionReason?: string; action?: Bag })
-    .find((one) => one.rejectionReason !== undefined);
-  expect(refused).toBeUndefined();
+  // The second start is refused with its reason and ended in the refusal's
+  // words. `rejectionReason` rides beside `action` on the envelope.
+  const told = notes.map((note) => note.params as { action?: Bag; rejectionReason?: string });
+  const refused = told.find((one) => one.rejectionReason !== undefined);
+  expect(refused?.action).toMatchObject({ type: 'chat/turnStarted', turnId: 't2' });
+    expect(refused?.rejectionReason).toContain('Still answering your last message');
+  expect(told.some((one) => one.action?.type === 'chat/error' && one.action['turnId'] === 't2')).toBe(true);
+
+  // The open turn is the one being answered, and it never took the second's place.
   const shown = await stateOf(client);
-  expect(shown['activeTurn']).toMatchObject({ id: 't2' });
-  expect((shown['turns'] as Bag[]).map((turn) => turn['id'])).not.toContain('t1');
-  // The open turn is still the one being answered.
+  expect(shown['activeTurn']).toMatchObject({ id: 't1' });
+  expect(shown['turns']).toEqual([]);
   expect(heard()).toEqual(['t1']);
 
+  // It finishes on its own and goes into history: its answer reached the client.
   chat.complete('one');
-  expect(heard()).toEqual(['t1', 't2']);
-  chat.complete('two');
   const done = await stateOf(client);
   expect(done['activeTurn']).toBeUndefined();
-  // The turn t2 took the place of is in no history.
-  expect((done['turns'] as Bag[]).map((turn) => turn['id'])).toEqual(['t2']);
+  expect((done['turns'] as Bag[]).map((turn) => turn['id'])).toEqual(['t1']);
+  // The refused turn never reached the backend and is in no history.
+  expect(heard()).toEqual(['t1']);
 });
 
 /*
@@ -1895,3 +1911,4 @@ it('runs the next message of an open talk on the agent an edit names, and back o
   const talk = await client.handle({ method: 'subscribe', params: { channel: SESSION } }) as { snapshot: { state: { chats: unknown[] } } };
   expect(talk.snapshot.state.chats).toHaveLength(4);
 });
+
