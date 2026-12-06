@@ -1284,6 +1284,8 @@ it('starts nothing behind a failure a client can resume, a message queued after 
     method: 'dispatchAction',
     params: { channel: chatUri, action: { type: 'chat/pendingMessageRemoved', kind: 'queued', id: 'later' } },
   });
+  // Said once the session row no longer holds it (#40764).
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageRemoved' && e.action.id === 'later'));
   expect(startedFrom(p, chatUri)).toEqual([undefined]);
   const opened = await client.handle({ method: 'subscribe', params: { channel: chatUri } }) as {
     snapshot: { state: { queuedMessages?: { id: string }[] } };

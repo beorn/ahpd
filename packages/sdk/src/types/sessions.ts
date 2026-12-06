@@ -282,6 +282,13 @@ export interface ProfileHandoffInput {
   readonly admittedTurnId?: string;
 }
 
+/**
+ * The ordinary queued inputs of one session's chats, kept so an acknowledged
+ * input outlives a crash (#40764). An input id is held here or in the session's
+ * profile handoff checkpoint, never both.
+ */
+export type QueuedInputs = readonly { readonly uri: string; readonly pending: readonly ProfileHandoffInput[] }[];
+
 /** The recovery data for one session in an agent record's paused handoff. */
 export interface ProfileHandoffCheckpoint {
   readonly id: string;
@@ -785,6 +792,10 @@ export interface SessionStore {
   profileHandoff?(id: string): ProfileHandoffCheckpoint | undefined;
   /** Update the checkpoint. Commit the row before acknowledging custody. */
   setProfileHandoff?(id: string, value: ProfileHandoffCheckpoint | undefined): void;
+  /** The session's ordinary queued inputs, by chat. */
+  queuedInputs?(id: string): QueuedInputs | undefined;
+  /** Replace them, or forget them with `undefined`. Commit the row before acknowledging an input. */
+  setQueuedInputs?(id: string, value: QueuedInputs | undefined): void;
   /**
    * The chats this session has, in the order they were opened.
    *
