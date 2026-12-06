@@ -29,6 +29,7 @@ import {
   readlinkSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -110,7 +111,7 @@ export type DeployState =
       readonly reason: string;
     }
   | {
-      readonly state: 'failed, new release live';
+      readonly state: 'failed, new release live' | 'failed, last good still live' | 'failed, no release live' | 'failed, live release unknown';
       readonly sha: string;
       readonly from: string | null;
       readonly step: DeployStep;
@@ -294,15 +295,23 @@ export const resolveVersion = (
   return sha;
 };
 
-/** What `current` points at today, as the release folder's name, or null when nothing is deployed yet. */
-export const currentRelease = (layout: DeployLayout): string | null => {
+const readCurrentRelease = (layout: DeployLayout): string | null => {
   const link = paths(layout).current;
-  if (!existsSync(link)) return null;
+  let target: string;
   try {
-    return basename(readlinkSync(link));
-  } catch {
-    return null;
+    target = readlinkSync(link);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
   }
+  // Only a missing link means no release. A dangling link or non-directory target is an unreadable release.
+  if (!statSync(link).isDirectory()) throw new Error(`${link} does not point to a release directory`);
+  return basename(target);
+};
+
+/** What `current` points at today, as the release folder's name, or null when no release can be shown. */
+export const currentRelease = (layout: DeployLayout): string | null => {
+  try { return readCurrentRelease(layout); } catch { return null; }
 };
 
 /**
@@ -607,13 +616,22 @@ export const deploy = async (options: DeployOptions): Promise<DeployResult> => {
   // print a secret into (@cto 2026-11-25).
   const summary = () => steps.map(({ step, ok, ms, code, timedOut }) => ({ step, ok, ms, code, ...(timedOut === true ? { timedOut } : {}) }));
   const finish = (outcome: DeployState): DeployResult => {
-    journal(layout, { event: 'finished', deployId, sha, from, outcome: outcome.state, steps: summary() });
+    journal(layout, { event: 'finished', deployId, sha, from, outcome: outcome.state, steps: summary(),
+      ...('step' in outcome && 'reason' in outcome ? { to: sha, step: outcome.step, reason: outcome.reason } : {}) });
     releaseLock(layout);
     return { service: options.service, deployId, sha, from, steps, outcome };
   };
   const fail = (step: DeployStep, reason: string): DeployState => {
+    let state: DeployState['state'];
+    try {
+      const current = readCurrentRelease(layout);
+      state = current === sha ? 'failed, new release live' : current === null ? 'failed, no release live' : 'failed, last good still live';
+    } catch (error) {
+      state = 'failed, live release unknown';
+      reason += `. Could not read ${paths(layout).current}: ${error instanceof Error ? error.message : String(error)}`;
+    }
     journal(layout, { event: 'failed', deployId, sha, step, reason, steps: summary() });
-    return { state: 'failed, new release live', sha, from, step, reason };
+    return { state, sha, from, step, reason };
   };
 
   /**
@@ -705,10 +723,7 @@ export const deploy = async (options: DeployOptions): Promise<DeployResult> => {
     return finish(fail('check', reason));
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    journal(layout, { event: 'failed', deployId, sha, step: lock.step, reason, steps: summary() });
-    releaseLock(layout);
-    const outcome: DeployState = { state: 'failed, new release live', sha, from, step: lock.step, reason };
-    return { service: options.service, deployId, sha, from, steps, outcome };
+    return finish(fail(lock.step, reason));
   }
 };
 

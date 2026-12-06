@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -107,18 +107,60 @@ describe('deploy driver (#38276)', () => {
     expect(existsSync(join(stateDir, 'deploy', 'svc', 'releases', wayBack))).toBe(true);
   });
 
-  it('keeps the new release live and fails loudly when a check fails without a declared migration', async () => {
+  it('reports the last good release when the candidate build exits before switching', async () => {
+    const { repo, main, side, stateDir } = fixture();
+    const layout = { stateDir, service: 'svc' };
+    const first = await deploy({ ...layout, version: 'main', declaration: declaration(repo) });
+    expect(first.outcome.state).toBe('switched, checked');
+    const current = join(stateDir, 'deploy', 'svc', 'current');
+    const before = readlinkSync(current);
+    const failing = await deploy({
+      ...layout, version: 'side', declaration: declaration(repo, { build: { command: '/bin/sh', args: ['-c', 'exit 17'] } }),
+    });
+    expect(failing.outcome).toMatchObject({ state: 'failed, last good still live', step: 'build', from: main, sha: side });
+    expect(failing.steps.find(one => one.step === 'build')).toMatchObject({ ok: false, code: 17 });
+    expect(readlinkSync(current)).toBe(before);
+    expect(readFileSync(join(current, 'file.txt'), 'utf8')).toBe('one\n');
+    const receipt = readJournal(layout).filter(one => one.deployId === failing.deployId);
+    expect(receipt.at(-1)).toMatchObject({ event: 'finished', outcome: 'failed, last good still live' });
+    expect(receipt.some(one => one.event === 'switched')).toBe(false);
+  });
+
+  it('reports no live release when the first build fails', async () => {
+    const { repo, main, stateDir } = fixture();
+    const layout = { stateDir, service: 'svc' };
+    const failing = await deploy({ ...layout, version: 'main', declaration: declaration(repo, { build: { command: 'false' } }) });
+    expect(failing.outcome).toMatchObject({ state: 'failed, no release live', step: 'build', from: null, sha: main });
+    expect(existsSync(join(stateDir, 'deploy', 'svc', 'current'))).toBe(false);
+    expect(readJournal(layout).at(-1)).toMatchObject({ event: 'finished', outcome: 'failed, no release live' });
+  });
+
+  it('reports a read error when the current symlink is dangling', async () => {
     const { repo, stateDir } = fixture();
-    const first = await deploy({ stateDir, service: 'svc', version: 'main', declaration: declaration(repo) });
+    const layout = { stateDir, service: 'svc' };
+    const root = join(stateDir, 'deploy', 'svc');
+    mkdirSync(root, { recursive: true });
+    symlinkSync('releases/missing', join(root, 'current'), 'dir');
+    const failing = await deploy({ ...layout, version: 'main', declaration: declaration(repo, { build: { command: 'false' } }) });
+    expect(failing.outcome).toMatchObject({ state: 'failed, live release unknown', step: 'build', reason: expect.stringContaining('ENOENT') });
+    expect(readlinkSync(join(root, 'current'))).toBe('releases/missing');
+    expect(readJournal(layout).at(-1)).toMatchObject({ event: 'finished', outcome: 'failed, live release unknown' });
+  });
+
+  it('keeps the new release live and fails loudly when a check fails without a declared migration', async () => {
+    const { repo, side, stateDir } = fixture();
+    const layout = { stateDir, service: 'svc' };
+    const first = await deploy({ ...layout, version: 'main', declaration: declaration(repo) });
     expect(first.outcome.state).toBe('switched, checked');
     const failing = await deploy({
-      stateDir,
-      service: 'svc',
-      version: 'main',
+      ...layout,
+      version: 'side',
       declaration: declaration(repo, { check: { command: 'false' } }),
     });
-    expect(failing.outcome.state).toBe('failed, new release live');
-    expect(currentRelease({ stateDir, service: 'svc' })).toBe(first.sha);
+    expect(failing.outcome).toMatchObject({ state: 'failed, new release live', step: 'check', sha: side, from: first.sha });
+    expect(currentRelease(layout)).toBe(side);
+    expect(readFileSync(join(stateDir, 'deploy', 'svc', 'current', 'file.txt'), 'utf8')).toBe('two\n');
+    expect(readJournal(layout).at(-1)).toMatchObject({ event: 'finished', outcome: 'failed, new release live' });
   });
 
   it('switches back only for migrations: expand-only, and says the migration stays applied', async () => {
@@ -216,7 +258,7 @@ describe('deploy driver (#38276)', () => {
       secrets: () => undefined,
       machine: 'the-test-machine',
     });
-    expect(without.outcome).toMatchObject({ state: 'failed, new release live', step: 'build' });
+    expect(without.outcome).toMatchObject({ state: 'failed, no release live', step: 'build' });
     expect(String((without.outcome as { reason?: string }).reason)).toContain('secret env:ABSENT has no value on the-test-machine');
     expect(without.steps.find((one) => one.step === 'build')).toMatchObject({ ok: false, code: 78 });
     expect(existsSync(missing)).toBe(false);
@@ -230,7 +272,7 @@ describe('deploy driver (#38276)', () => {
       version: 'main',
       declaration: { repo, ref: 'main', build: { command: 'sh', args: ['-c', 'sleep 30'], timeoutMs: 250 } },
     });
-    expect(result.outcome.state).toBe('failed, new release live');
+    expect(result.outcome.state).toBe('failed, no release live');
     expect(String((result.outcome as { reason?: string }).reason)).toContain('timed out after 250');
     expect(result.steps.find((one) => one.step === 'build')).toMatchObject({ ok: false, timedOut: true });
   }, 20_000);

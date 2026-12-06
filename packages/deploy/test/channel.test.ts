@@ -47,6 +47,22 @@ describe('the deploy channel (#38276, @cto 2026-11-25)', () => {
     expect(state.runs[0]).toMatchObject({ service: 'web', deployId: 'now', state: 'running', step: 'build' });
   });
 
+  it.each([
+    'failed, new release live',
+    'failed, last good still live',
+    'failed, no release live',
+    'failed, live release unknown',
+  ])('forwards the observed failure state %s without hiding the receipt', outcome => {
+    const stateDir = machine();
+    const layout = journalOf(stateDir, 'web', [
+      { event: 'finished', deployId: 'old', outcome: 'failed, new release live' },
+      { event: 'finished', deployId: 'now', outcome, from: 'old', to: 'new', step: 'build', reason: 'build exited 17' },
+    ]);
+    const state = deploysState('alpha', ['web'], () => layout);
+    expect(state.runs[0]).toMatchObject({ deployId: 'now', state: outcome, to: 'new', step: 'build', last: { reason: 'build exited 17' } });
+    expect(state.runs[1]).toMatchObject({ deployId: 'old', state: 'finished' });
+  });
+
   it('answers a per-run URI with that run, and a made-up id with the reason, never an empty answer', () => {
     const stateDir = machine();
     journalOf(stateDir, 'web', [{ at: '2026-11-25T01:00:00.000Z', event: 'finished', deployId: 'one' }]);

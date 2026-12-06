@@ -151,10 +151,16 @@ const entryOf = (service: string, layout: DeployLayout): { rows: DeployRow[]; wh
     const deployId = entry['deployId'];
     if (typeof deployId !== 'string' || deployId === '' || seen.has(deployId)) continue;
     seen.add(deployId);
+    const outcome = entry['outcome'];
+    // New failure receipts include the failing step. Older finished rows can carry an unverified live-release label.
+    const failure = typeof entry['step'] === 'string' && (
+      outcome === 'failed, new release live' || outcome === 'failed, last good still live' ||
+      outcome === 'failed, no release live' || outcome === 'failed, live release unknown'
+    ) ? outcome : undefined;
     rows.push({
       service,
       deployId,
-      state: typeof entry['event'] === 'string' ? entry['event'] : 'recorded',
+      state: failure ?? (typeof entry['event'] === 'string' ? entry['event'] : 'recorded'),
       ...(typeof entry['step'] === 'string' ? { step: entry['step'] } : {}),
       ...(entry['from'] === null || typeof entry['from'] === 'string' ? { from: entry['from'] as string | null } : {}),
       ...(typeof entry['to'] === 'string' ? { to: entry['to'] } : {}),
