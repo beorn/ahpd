@@ -1253,12 +1253,19 @@ export function createHost(options: HostOptions): Host {
      * error the client is already reading, so a held queue is never invisible.
      */
     if (action.type === 'chat/error' && states.get(channel)?.kind === 'chat') {
-      const error = bag(bag(action.part).error);
+      const part = bag(action.part);
+      const error = bag(part.error);
       const chat = states.get(channel)?.state as Record<string, unknown> | undefined;
       const queued = Array.isArray(chat?.['queuedMessages']) ? (chat['queuedMessages'] as unknown[]).length : 0;
       if (error.errorType === 'sendFailed' && queued > 0) {
         const one = queued === 1;
-        error.message = `${String(error.message ?? '')}\n${queued} message${one ? '' : 's'} waiting: send ${one ? 'it' : 'them'} or discard ${one ? 'it' : 'them'}.`;
+        const waiting = `${queued} message${one ? '' : 's'} waiting: send ${one ? 'it' : 'them'} or discard ${one ? 'it' : 'them'}.`;
+        const said = String(error.message ?? '');
+        // Copied, never written into the caller's action: one said twice reads
+        // the same both times, and the action another road holds keeps its own.
+        if (!said.endsWith(waiting)) {
+          action = { ...action, part: { ...part, error: { ...error, message: `${said}\n${waiting}` } } };
+        }
       }
     }
     emit(channel, action, origin, requestAudience(channel, action, origin));

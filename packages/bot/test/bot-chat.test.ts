@@ -1302,11 +1302,21 @@ it('queues a second message while the answer is still coming, still answering bo
   const chat = listened.chat();
   await said(client, 't2', 'and this');
 
-  // Queued, not refused: no start of t2 and no chat/error, and the chat holds
-  // t2's message behind the open turn.
+  // Queued, and answered as refused rather than started in the open turn's
+  // place. The echo of the start carries the reason and no client applies it;
+  // the refusal's own end names a turn the chat does not hold, so it ends
+  // nothing and takes no place in history. The chat holds t2's message.
+  const refused = notes
+    .filter((note) => note.method === 'action')
+    .map((note) => note.params as { channel: string; action: Bag; rejectionReason?: string })
+    .filter((one) => one.channel === CHAT && one.action['type'] === 'chat/turnStarted' && one.action['turnId'] === 't2')
+    .map((one) => one.rejectionReason);
+  expect(refused).toEqual([expect.stringContaining('queued')]);
   const told = actions(notes, CHAT);
-  expect(told.filter((one) => one['type'] === 'chat/turnStarted' && one['turnId'] === 't2')).toEqual([]);
-  expect(told.filter((one) => one['type'] === 'chat/error')).toEqual([]);
+  const errors = told.filter((one) => one['type'] === 'chat/error');
+  expect(errors).toHaveLength(1);
+  expect(errors[0]).toMatchObject({ turnId: 't2', part: { kind: 'error', error: { errorType: 'rejected' } } });
+  expect(String(((errors[0]?.['part'] as Bag)['error'] as Bag)['message'])).toContain('queued');
   expect(told.some((one) => one['type'] === 'chat/pendingMessageSet' && one['kind'] === 'queued' && one['id'] === 't2')).toBe(true);
 
   // The open turn is the one being answered, and the second waits behind it.

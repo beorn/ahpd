@@ -697,10 +697,15 @@ describe('a turn asked for while one is running', () => {
     say(client, chatUri, 't2', 'second');
     await settle();
 
-    // Queued as a pending message rather than said in the open turn's place,
-    // in this window and in the other one; no start of t2 is applied.
+    // Queued as a pending message rather than started in the open turn's
+    // place, in this window and in the other one. The start the client sent
+    // is answered as refused - no client applies it - so no turn named t2
+    // reaches the chat, and the message waits in its queue.
     for (const wire of [p, other]) {
-      expect(actions(wire, chatUri).filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')).toHaveLength(0);
+      const refused = actions(wire, chatUri)
+        .filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')
+        .map((e) => e.rejectionReason);
+      expect(refused).toEqual([expect.stringContaining('queued')]);
       expect(actions(wire, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.kind === 'queued' && e.action.id === 't2')).toBe(true);
     }
 
@@ -738,8 +743,11 @@ describe('a turn asked for while one is running', () => {
     say(client, chatUri, 't2', 'second');
     await settle();
 
-    // The first is the one the chat holds, and the second waits behind it.
-    expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')).toHaveLength(0);
+    // The first is the one the chat holds, and the second waits behind it: its
+    // start is refused, not applied, and its message sits in the queue.
+    expect(actions(p, chatUri)
+      .filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')
+      .map((e) => e.rejectionReason)).toEqual([expect.stringContaining('queued')]);
     expect(actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.id === 't2')).toBe(true);
     expect((await activeTurn(client, chatUri))?.id).toBe('t1');
     expect(sdk.said).toEqual(['first']);

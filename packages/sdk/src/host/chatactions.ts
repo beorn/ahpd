@@ -1194,8 +1194,9 @@ export function chatAction(
       const turnId = String(action.turnId ?? '');
       /*
        * A start naming a turn other than the one the chat holds, where that
-       * held turn is not the backend's own, is queued behind the open turn
-       * rather than replacing it.
+       * held turn is not the backend's own, and where the start carries a
+       * person's message, is queued behind the open turn rather than
+       * replacing it.
        *
        * The protocol's reducer takes the active turn's place with the turn a
        * start names, and this host would say that start at once, so a client
@@ -1211,11 +1212,25 @@ export function chatAction(
        * dropped, and the chat shows the message as queued while it waits. A
        * turn the backend opened itself is ended first instead (host.ts), so it
        * keeps its work in history.
+       *
+       * A start the backend, a tool, an automation or a host notification
+       * makes is not a person's message and takes no place in the queue a
+       * person reads and acts on: the protocol's reducer replaces the active
+       * turn with it, as the cases of its own name, and that holds. A local
+       * command's turn is replaced too, as it was: the command keeps running,
+       * and the turn a start takes the place of is the one it leaves out.
        */
+      const from = typeof message.origin === 'object' && message.origin !== null ? message.origin as Bag : undefined;
       const runningTurn = String(activeHeld?.id ?? '');
-      if (runningTurn !== '' && runningTurn !== turnId && ctx.ownTurns.get(session.chatUri) !== runningTurn) {
+      if ((from === undefined || from.kind === 'user') && runningTurn !== '' && runningTurn !== turnId
+        && ctx.ownTurns.get(session.chatUri) !== runningTurn
+        && !ctx.commandTurns.has(commandTurnKey(session.chatUri, runningTurn))) {
         ctx.enqueue(session.chatUri, turnId, text, messageFrom(message),
           { connection, owner: ownerFor(connection) }, { model: modelIn(message.model) });
+        // The action is answered once, as every client action is: the turn it
+        // names is not the one this host starts, and the client is told where
+        // its message went. The chat's own state shows the message waiting.
+        no('A turn is still running in this chat, so your message is queued and starts when that turn ends. Stop the turn or discard the message to clear it.');
         break;
       }
       /*
