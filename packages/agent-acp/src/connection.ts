@@ -436,6 +436,12 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
   const lastResortMs = options.lastResortMs ?? LAST_RESORT_TURN_MS;
   const toolRequestBoundMs = options.toolRequestBoundMs ?? TOOL_REQUEST_BOUND_MS;
   const toolRequestBounds = options.toolRequestBounds ?? {};
+  /**
+   * A turn this client ended by one of its own bounds, not by what the server
+   * said. Tagged so a host can tell a host-forced end (which starts the chat's
+   * queue behind it) from a backend's own failure (which starts nothing, #41279).
+   */
+  const endedByBound = (message: string): Error => Object.assign(new Error(message), { errorType: 'timedOut' as const });
   /*
    * Drained rather than inherited: a server that chatters on stderr must not
    * block on a full pipe, and it must not write into the daemon's own output.
@@ -594,7 +600,7 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
         owed.delete(owedCall);
         if (owedCall.timer !== undefined) clearTimeout(owedCall.timer);
         if (owedCall.lastResort !== undefined) clearTimeout(owedCall.lastResort);
-        owedCall.fail(new Error(why));
+        owedCall.fail(endedByBound(why));
       }
     }, toolCallSilenceMs);
     timer.unref();
@@ -655,7 +661,7 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
       const why =
         `${options.command}: the turn made no progress for ${lastResortMs} ms during ${held.step} - ` +
         `still open: ${openThings()}; so the turn is ended`;
-      held.fail(new Error(why));
+      held.fail(endedByBound(why));
     }, lastResortMs);
     held.lastResort.unref();
   };
@@ -684,7 +690,7 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
       const bound = held.spoke && held.afterOutput !== undefined ? held.afterOutput : startAnswerMs;
       held.timer = setTimeout(() => {
         owed.delete(held);
-        held.fail(new Error(`${options.command}: the ACP server sent nothing for ${bound} ms during ${held.step}${held.tail}`));
+        held.fail(endedByBound(`${options.command}: the ACP server sent nothing for ${bound} ms during ${held.step}${held.tail}`));
       }, bound);
       held.timer.unref();
     }
@@ -741,7 +747,7 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
       const scheduleLimit = (): void => {
         const elapsed = performance.now() - started;
         if (elapsed >= turnLimitMs) {
-          fail(new Error(`${options.command}: the turn ran for ${Math.round(elapsed)} ms, past its limit of ${turnLimitMs} ms`));
+          fail(endedByBound(`${options.command}: the turn ran for ${Math.round(elapsed)} ms, past its limit of ${turnLimitMs} ms`));
           return;
         }
         // Node clamps an out-of-range timeout to 1 ms. Schedule long limits in chunks.

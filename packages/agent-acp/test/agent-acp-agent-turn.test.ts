@@ -114,9 +114,17 @@ async function afterTurn(text: string, then?: string) {
       },
     });
   }
-  // A turn a later one took the place of ends in no client's state, so the last prompt's end is the one waited for.
-  const last = then === undefined ? 't1' : 't2';
-  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === last));
+  // The second prompt waits in the chat's queue behind the first and starts
+  // under the chat's own turn id (#41279 queue), so its end is waited for.
+  if (then === undefined) {
+    await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't1'));
+  } else {
+    const drained = (): string | undefined => actions(p, chatUri)
+      .map((e) => e.action)
+      .find((action) => action.type === 'chat/turnStarted' && action.queuedMessageId === 't2')?.turnId as string | undefined;
+    await until(() => drained() !== undefined);
+    await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === drained()));
+  }
   return { p, client, chatUri, logged, uri, path, initialSession, readSession };
 }
 
@@ -239,24 +247,22 @@ it('ends a held turn whose own end never came as taken over when the server star
   expect(of(actions(p, chatUri), 'own-1').map((e) => JSON.stringify(e.action)).join('')).toContain('first of mine');
 });
 
-it('counts a held turn a prompt took the place of before it opened, rather than opening it where its words are dropped', async () => {
+/*
+ * A second prompt waits its turn in the chat's queue (#41279), so it no longer
+ * takes the place of a prompt already running. That means the server's own
+ * turns a burst started while the first prompt ran are opened and shown, and
+ * nothing is dropped behind a prompt that never displaced the running one.
+ */
+it('opens the server\'s burst turn when a second prompt waits its turn, rather than dropping it', async () => {
   const { p, chatUri, logged } = await afterTurn('selfturn burst', 'hello');
-  await until(() => of(actions(p, chatUri), 't2').some((e) => e.action.type === 'chat/turnComplete'));
-  expect(of(actions(p, chatUri), 'own-1')).toEqual([]);
-  const line = logged.find((one) => one.line.includes('a prompt took the place of before they opened'));
-  expect(line?.line).toContain('own-1 (3 updates)');
-  expect(line?.level).toBe('warn');
+  expect(of(actions(p, chatUri), 'own-1').length).toBeGreaterThan(0);
+  expect(logged.some((one) => one.line.includes('a prompt took the place of before they opened'))).toBe(false);
 });
 
-it('names every held turn a prompt took the place of in one line, and counts each by its updates, as the close tally does', async () => {
+it('opens every burst turn a queued second prompt no longer displaces, and drops none', async () => {
   const { p, client, chatUri, logged, uri } = await afterTurn('selfturn burst three turns', 'hello');
-  await until(() => of(actions(p, chatUri), 't2').some((e) => e.action.type === 'chat/turnComplete'));
-  const lines = logged.filter((one) => one.line.includes('took the place of before they opened'));
-  expect(lines).toHaveLength(1);
-  expect(lines[0]?.line).toContain('own-1 (3 updates), own-2 (3 updates), own-3 (3 updates)');
-  expect(lines[0]?.line).toContain('(9 so far');
-  for (const turnId of ['own-1', 'own-2', 'own-3']) expect(of(actions(p, chatUri), turnId)).toEqual([]);
+  for (const turnId of ['own-1', 'own-2', 'own-3']) expect(of(actions(p, chatUri), turnId).length).toBeGreaterThan(0);
+  expect(logged.filter((one) => one.line.includes('took the place of before they opened'))).toHaveLength(0);
   opened.splice(0);
   await client.handle({ method: 'disposeSession', params: { channel: uri } });
-  expect(logged.some((one) => one.line.includes('9 updates outside every turn were not shown'))).toBe(true);
 });

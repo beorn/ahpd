@@ -5,12 +5,13 @@
  * A pending message is said when a client sets it and held in the chat's
  * state. Steering is handed to the chat's backend while a turn is active, at
  * the turn's start and on every later action of it until the backend takes
- * it; the queue's head becomes a turn of this host's once a turn ends well or
- * a local command ends, steering first, and never while the latest turn is a
- * failure a client can resume, nor while the chat's agent is turned off or
- * paused. A stop takes the pending steering out and starts nothing, unless it
- * is a backend's own cancel and the host was told to start under it. The
- * pending messages of a chat whose session runs on another host are that
+ * it; the queue's head becomes a turn of this host's once a turn ends, well or
+ * by a host-forced bound (`timedOut`), or a local command ends, steering first,
+ * and never after a backend's own failure (`sendFailed`) nor while the latest
+ * turn is a failure a client can resume, nor while the chat's agent is turned
+ * off or paused. A stop takes the pending steering out and starts nothing,
+ * unless it is a backend's own cancel and the host was told to start under it.
+ * The pending messages of a chat whose session runs on another host are that
  * host's to drain.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L29-L326
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/AGENTS.md?plain=1#L623-L625
@@ -885,6 +886,17 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         }, next);
         if (saved === undefined) next();
         else void saved.catch(() => { log(`${chat}: could not settle queued turn ${turnId} in its checkpoint`, 'error'); });
+      }
+      if (action.type === 'chat/error') {
+        const part = action.part as Bag | undefined;
+        // A turn this host ended by its own bound (`timedOut`) starts the next.
+        // A backend's own failure (`sendFailed`) starts nothing: a backend that
+        // is down would only fail every queued message too, so the queue is held
+        // and its waiting count is said on the failure. A resumable error leaves
+        // the turn running, so nothing starts behind it either (#41279).
+        if (part?.resumable !== true && (part?.error as Bag | undefined)?.errorType === 'timedOut') {
+          queueMicrotask(() => { tryConsume(chat); });
+        }
       }
     },
     /*

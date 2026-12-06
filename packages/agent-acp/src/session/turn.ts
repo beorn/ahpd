@@ -751,8 +751,12 @@ export function createTurn(ctx: SessionContext): Turn {
       const ran = opened?.path === undefined || ctx.options.stderrTail === 'log' ? '' : `\n${opened.command} was started with PATH ${opened.path}`;
       const raw = bag(why);
       const confirmedLimit = bag(raw.data).codex_error_info === 'usage_limit_exceeded';
+      // A turn this client ended by one of its own bounds (`endedByBound`) is
+      // typed `timedOut`, so a host starts the chat's queue behind it; a server
+      // that failed the turn is `sendFailed`, and the queue holds (#41279).
+      const byBound = (why as { errorType?: unknown }).errorType === 'timedOut';
       failed({
-        errorType: 'sendFailed', message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}`,
+        errorType: byBound ? 'timedOut' : 'sendFailed', message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}`,
         ...(confirmedLimit ? { _meta: { 'ag.acpError': {
           ...(typeof raw.code === 'number' && Number.isFinite(raw.code) ? { code: raw.code } : {}),
           codex_error_info: 'usage_limit_exceeded',

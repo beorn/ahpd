@@ -1193,29 +1193,29 @@ export function chatAction(
       const text = String(message.text ?? '');
       const turnId = String(action.turnId ?? '');
       /*
-       * A start naming a turn other than one the chat already holds, where
-       * that held turn is not the backend's own, is refused rather than
-       * replacing it.
+       * A start naming a turn other than the one the chat holds, where that
+       * held turn is not the backend's own, is queued behind the open turn
+       * rather than replacing it.
        *
-       * The protocol's reducer takes the active turn's place with the one a
-       * start names, and this host says the start at once, so a client that
-       * starts a turn while a client- or host-started one runs leaves that
-       * turn with no ending: the backend still answers it, every client is
-       * told a start that replaced it, and its `chat/turnComplete` finds a
-       * turn the chat no longer holds and is dropped as stale. The turn is
-       * then in no history and its answer reaches nobody (#41279). A turn the
-       * backend opened itself is ended first instead (host.ts), so it keeps
-       * its work in history. A message sent during a turn is queued with
-       * `chat/pendingMessageSet`, which the chat's drain hands on when the
-       * turn in front ends; anything else waits for this chat to be idle. The
-       * refused start ends in `chat/error` in the words said here, through
-       * the same road as every other refused start, so the client that keeps
-       * it is told rather than left waiting (#39629).
-       * https://github.com/ahpio/ahpd/issues/41279
+       * The protocol's reducer takes the active turn's place with the turn a
+       * start names, and this host would say that start at once, so a client
+       * that starts a turn while a client- or host-started one runs would
+       * leave that turn with no ending: the backend still answers it, every
+       * client is told a start that replaced it, and its `chat/turnComplete`
+       * finds a turn the chat no longer holds and is dropped as stale - no
+       * reply, no error, gone from history, while the Back still runs it
+       * (#41279). The message is queued as a pending message of the chat's own
+       * drain instead, the way the webhook plugin and a wake queue into a busy
+       * chat, and the drain starts it, with its own turn id, once the turn in
+       * front ends; so both turns are answered, in order, and neither is
+       * dropped, and the chat shows the message as queued while it waits. A
+       * turn the backend opened itself is ended first instead (host.ts), so it
+       * keeps its work in history.
        */
       const runningTurn = String(activeHeld?.id ?? '');
       if (runningTurn !== '' && runningTurn !== turnId && ctx.ownTurns.get(session.chatUri) !== runningTurn) {
-        no('Still answering your last message. Send this again when it finishes.');
+        ctx.enqueue(session.chatUri, turnId, text, messageFrom(message),
+          { connection, owner: ownerFor(connection) }, { model: modelIn(message.model) });
         break;
       }
       /*

@@ -1280,24 +1280,17 @@ it('takes a queued message back, and it is never a turn', async () => {
 });
 
 /*
- * A second message while the answer is still coming takes the open turn's
- * place at once, as the reducer replaces the active turn, and is handed on once
- * the open turn is answered: the reference host hands a client's start to its
- * agent at once, and its agents run each in turn.
+ * A second start while a turn is open is queued behind it, not said in the open
+ * turn's place (#41279). The reducer would replace the active turn, and the
+ * backend still answers the turn in flight, so that answer would reach nobody
+ * and its end would be dropped as stale - no reply, no error, gone from
+ * history, while the Back still runs it. Queued as a pending message instead,
+ * the way the webhook plugin and a wake queue into a busy chat, it starts under
+ * a turn id of the chat's own once the turn in front ends; both answers arrive,
+ * in order, and neither is dropped. A raw start sent while the chat is idle
+ * still starts at once.
  */
-/*
- * A second start while a turn is open is refused, not said in the open turn's
- * place (#41279). A replacement leaves that turn with no ending at all: the
- * backend still answers it, every client is told a start that replaced it, and
- * its `chat/turnComplete` finds a turn the chat no longer holds and is dropped
- * as stale - no reply, no error, gone from history, while the Back still runs
- * it. The refused start is said back with its reason and ends in a `chat/error`
- * through the refusal's own road (#39629), so the client that keeps it is told
- * rather than left waiting, and the open turn runs to its end and keeps its
- * history. A message sent during a turn is queued with `chat/pendingMessageSet`.
- * https://github.com/ahpio/ahpd/issues/41279
- */
-it('refuses a second message while the answer is still coming, leaving the open turn to finish and keep its history', async () => {
+it('queues a second message while the answer is still coming, still answering both in order', async () => {
   const listened = hearing();
   const heard = (): string[] => listened.heard.map((message) => message.turnId);
   const { host } = made({}, ['session:trust'], listened.listener);
@@ -1309,27 +1302,32 @@ it('refuses a second message while the answer is still coming, leaving the open 
   const chat = listened.chat();
   await said(client, 't2', 'and this');
 
-  // The second start is refused with its reason and ended in the refusal's
-  // words. `rejectionReason` rides beside `action` on the envelope.
-  const told = notes.map((note) => note.params as { action?: Bag; rejectionReason?: string });
-  const refused = told.find((one) => one.rejectionReason !== undefined);
-  expect(refused?.action).toMatchObject({ type: 'chat/turnStarted', turnId: 't2' });
-    expect(refused?.rejectionReason).toContain('Still answering your last message');
-  expect(told.some((one) => one.action?.type === 'chat/error' && one.action['turnId'] === 't2')).toBe(true);
+  // Queued, not refused: no start of t2 and no chat/error, and the chat holds
+  // t2's message behind the open turn.
+  const told = actions(notes, CHAT);
+  expect(told.filter((one) => one['type'] === 'chat/turnStarted' && one['turnId'] === 't2')).toEqual([]);
+  expect(told.filter((one) => one['type'] === 'chat/error')).toEqual([]);
+  expect(told.some((one) => one['type'] === 'chat/pendingMessageSet' && one['kind'] === 'queued' && one['id'] === 't2')).toBe(true);
 
-  // The open turn is the one being answered, and it never took the second's place.
+  // The open turn is the one being answered, and the second waits behind it.
   const shown = await stateOf(client);
   expect(shown['activeTurn']).toMatchObject({ id: 't1' });
   expect(shown['turns']).toEqual([]);
+  expect(shown['queuedMessages']).toMatchObject([{ id: 't2', message: { text: 'and this' } }]);
   expect(heard()).toEqual(['t1']);
 
-  // It finishes on its own and goes into history: its answer reached the client.
+  // The open turn finishes; the queued one starts under the chat's own id and is
+  // answered in turn, so both are in history and neither is dropped.
   chat.complete('one');
+  await drained();
+  const next = (await stateOf(client))['activeTurn'] as Bag;
+  expect(next).toMatchObject({ message: { text: 'and this' } });
+  expect(heard()).toEqual(['t1', String(next['id'])]);
+  chat.complete('two');
+  await drained();
   const done = await stateOf(client);
   expect(done['activeTurn']).toBeUndefined();
-  expect((done['turns'] as Bag[]).map((turn) => turn['id'])).toEqual(['t1']);
-  // The refused turn never reached the backend and is in no history.
-  expect(heard()).toEqual(['t1']);
+  expect((done['turns'] as Bag[]).map((turn) => turn['id'])).toEqual(['t1', String(next['id'])]);
 });
 
 /*

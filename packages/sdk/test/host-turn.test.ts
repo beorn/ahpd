@@ -677,21 +677,18 @@ describe('a turn asked for while one is running', () => {
     }).snapshot.state.turns;
 
   /*
-   * A second start while a turn is open is refused, with the reason shown, not
-   * said in the open turn's place (#41279). The reference reducer would replace
-   * the active turn, and the Claude agent still answers the turn in flight, so
-   * that answer would reach nobody and its end would be dropped as stale -
-   * "no reply, no error, gone from history, while the Back still runs it". The
-   * open turn is left to finish and keeps its history; the refused start ends in
-   * `chat/error` through the refusal's own road (#39629), so the client learns
-   * its message went nowhere rather than being left waiting. A message sent
-   * during a turn is queued with `chat/pendingMessageSet`, which the drain hands
-   * on when the turn ends; a raw start is sent once the chat is idle.
-   * https://github.com/ahpio/ahpd/issues/41279
+   * A second start while a turn is open is queued behind it, not said in the
+   * open turn's place (#41279). The reference reducer would replace the active
+   * turn, and the Claude agent still answers the turn in flight, so that answer
+   * would reach nobody and its end would be dropped as stale - "no reply, no
+   * error, gone from history, while the Back still runs it". The message is
+   * queued as a pending message instead, the way the webhook plugin and a wake
+   * queue into a busy chat; the chat's drain starts it once the turn in front
+   * ends, so both turns are answered, in order, and neither is dropped.
    */
-  it('refuses a second start while a turn is running, leaving the open turn and its answer in place', async () => {
+  it('queues a second start while a turn is running, answering both in order', async () => {
     const { host, client, peer: p, chatUri } = await busy();
-    // A second window on the same chat, which is told of the refusal too.
+    // A second window on the same chat, which is told of the queue too.
     const other = peer();
     const b = host.accept(other);
     await b.handle(hello(['0.9.0']));
@@ -700,33 +697,38 @@ describe('a turn asked for while one is running', () => {
     say(client, chatUri, 't2', 'second');
     await settle();
 
-    // Refused with its reason on the envelope, and ended in a chat/error.
-    const refused = actions(p, chatUri).filter((e) => e.rejectionReason !== undefined && e.action.type === 'chat/turnStarted');
-    expect(refused.map((e) => e.action.turnId)).toEqual(['t2']);
-    expect(refused[0]?.rejectionReason).toContain('Still answering your last message');
-    expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/error' && e.action.turnId === 't2')).toHaveLength(1);
-    // The other subscriber is told the same, and no start of t2 was applied.
-    expect(actions(other, chatUri).some((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2' && e.rejectionReason === undefined)).toBe(false);
+    // Queued as a pending message rather than said in the open turn's place,
+    // in this window and in the other one; no start of t2 is applied.
+    for (const wire of [p, other]) {
+      expect(actions(wire, chatUri).filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')).toHaveLength(0);
+      expect(actions(wire, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.kind === 'queued' && e.action.id === 't2')).toBe(true);
+    }
 
-    // The open turn is still the one the CLI is answering, and the second was never sent.
-    const shown = await activeTurn(client, chatUri);
-    expect(shown?.id).toBe('t1');
+    // The open turn is still the one the CLI is answering, and the second is not
+    // handed to it until that turn ends.
+    expect((await activeTurn(client, chatUri))?.id).toBe('t1');
     expect(sdk.said).toEqual(['first']);
 
-    // It finishes on its own, and its answer goes into the chat's history.
+    // The open turn finishes on its own; the queued one starts in its place and
+    // is answered in turn, so both are in history and neither is dropped.
     await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 5, user_message_uuids: [sdk.uuids[0]] });
-    await settle();
-    expect(sdk.said).toEqual(['first']);
+    await settle(8);
+    expect(sdk.said).toEqual(['first', 'second']);
+    const drained = actions(p, chatUri).find((e) => e.action.type === 'chat/turnStarted' && e.action.queuedMessageId === 't2');
+    expect(drained).toBeDefined();
+    expect((await activeTurn(client, chatUri))?.id).toBe(String(drained?.action.turnId));
+    await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 5 });
+    await settle(8);
     expect(await activeTurn(client, chatUri)).toBeUndefined();
-    expect((await finished(client, chatUri)).map((turn) => turn.id)).toEqual(['t1']);
+    expect((await finished(client, chatUri)).map((turn) => turn.id)).toEqual(['t1', String(drained?.action.turnId)]);
   });
 
   /*
    * A second start while the turn before it is still switching its model is
-   * refused too (#41279): the turn the chat holds is the one being answered,
-   * and a replacement would lose its answer.
+   * queued too (#41279): the turn the chat holds is the one being answered, and
+   * a replacement would lose its answer, so the second waits its turn.
    */
-  it('refuses a second start while the turn before it is still switching its model', async () => {
+  it('queues a second start while the turn before it is still switching its model', async () => {
     const { client, peer: p, chatUri } = await running();
     // A turn naming another model says its start once the switch answers.
     client.handle({
@@ -736,39 +738,41 @@ describe('a turn asked for while one is running', () => {
     say(client, chatUri, 't2', 'second');
     await settle();
 
-    // The first is the one the chat holds, and the second is refused.
-    expect(actions(p, chatUri).filter((e) => e.rejectionReason !== undefined && e.action.type === 'chat/turnStarted').map((e) => e.action.turnId)).toEqual(['t2']);
+    // The first is the one the chat holds, and the second waits behind it.
+    expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')).toHaveLength(0);
+    expect(actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.id === 't2')).toBe(true);
     expect((await activeTurn(client, chatUri))?.id).toBe('t1');
     expect(sdk.said).toEqual(['first']);
     await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 5, user_message_uuids: [sdk.uuids[0]] });
-    await settle();
-    expect(sdk.said).toEqual(['first']);
-    expect((await finished(client, chatUri)).map((turn) => turn.id)).toEqual(['t1']);
+    await settle(8);
+    expect(sdk.said).toEqual(['first', 'second']);
+    expect(actions(p, chatUri).some((e) => e.action.type === 'chat/turnStarted' && e.action.queuedMessageId === 't2')).toBe(true);
   });
 
   /*
-   * A refused second start is not the turn being stopped: a stop naming it
-   * stops no work in flight, and the open turn runs on to its own end (#41279).
+   * A queued second start the client takes back leaves the queue without a
+   * turn, and the open turn runs on to its own end (#41279).
    */
-  it('stops nothing in flight when a refused turn is stopped, leaving the open turn running', async () => {
+  it('withdraws a queued second start when the client takes it back, leaving the open turn running', async () => {
     const { client, peer: p, chatUri } = await busy();
     say(client, chatUri, 't2', 'second');
     await settle();
-    expect(actions(p, chatUri).filter((e) => e.rejectionReason !== undefined && e.action.type === 'chat/turnStarted').map((e) => e.action.turnId)).toEqual(['t2']);
+    expect(actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.id === 't2')).toBe(true);
 
-    // A stop naming the refused turn is not a stop of the chat's open turn.
+    // Taking the queued message back removes it, and the open turn runs on.
     client.handle({
       method: 'dispatchAction',
-      params: { channel: chatUri, action: { type: 'chat/turnCancelled', turnId: 't2', duration: 0 } },
+      params: { channel: chatUri, action: { type: 'chat/pendingMessageRemoved', kind: 'queued', id: 't2' } },
     });
     await settle();
     expect(sdk.interrupted).toBe(0);
     expect(sdk.said).toEqual(['first']);
     expect((await activeTurn(client, chatUri))?.id).toBe('t1');
 
-    // The open turn finishes on its own and keeps its answer in history.
+    // The open turn finishes on its own; the withdrawn message never starts.
     await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 5, user_message_uuids: [sdk.uuids[0]] });
-    await settle();
+    await settle(8);
+    expect(sdk.said).toEqual(['first']);
     expect(await activeTurn(client, chatUri)).toBeUndefined();
     expect((await finished(client, chatUri)).map((turn) => turn.id)).toEqual(['t1']);
   });

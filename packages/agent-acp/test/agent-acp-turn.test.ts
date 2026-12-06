@@ -1054,6 +1054,37 @@ it('starts nothing behind a failed turn, and the head once a client takes a mess
 });
 
 /*
+ * A failed send with a message waiting says so on its error and starts nothing
+ * behind it: a held queue must never be invisible, and a backend failure must
+ * not get every queued message thrown at it (#41279).
+ */
+it('says a message is waiting after a failed send, and starts nothing until the person acts', async () => {
+  const { client, peer: p, uri, chatUri } = await talking();
+  begin(client, chatUri, 't1', 'hold it erroratend');
+  await until(() => types(p, uri).includes('session/inputNeededSet'));
+  await queue(client, chatUri, 'waiting', 'second');
+  client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, action: { type: 'chat/toolCallConfirmed', turnId: 't1', toolCallId: 'call-hold', approved: true } },
+  });
+  await until(() => types(p, chatUri).includes('chat/error'));
+  // The error says what waits, so the held queue is not invisible.
+  const failed = actions(p, chatUri).map((one) => one.action)
+    .find((action) => action.type === 'chat/error' && action.turnId === 't1');
+  const message = String(((failed?.part as Bag | undefined)?.error as Bag | undefined)?.message ?? '');
+  expect(message).toContain('1 message waiting: send it or discard it');
+  // Nothing started behind the failure.
+  expect(startedFrom(p, chatUri)).toEqual([undefined]);
+  // Taking it back leaves nothing queued, and still starts nothing.
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, action: { type: 'chat/pendingMessageRemoved', kind: 'queued', id: 'waiting' } },
+  });
+  await until(async () => ((((await chatNow(client, chatUri)) as Bag).queuedMessages as unknown[] | undefined) ?? []).length === 0);
+  expect(startedFrom(p, chatUri)).toEqual([undefined]);
+});
+
+/*
  * A client's reorder while nothing runs runs the reference host's drain, which
  * starts the head of a queue a stop left waiting.
  * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L71-L90
@@ -1431,10 +1462,17 @@ it.concurrent('runs a turn handed behind a turn whose live server went quiet, wi
   const { client, peer: p, chatUri } = await talking({ startAnswerMs: BOUND, finished: onTestFinished });
   begin(client, chatUri, 't-mute', 'mute');
   await until(async () => (await chatNow(client, chatUri)).activeTurn?.id === 't-mute');
-  // A wake handed while the quiet turn is in front takes its place, and its prompt waits on the server only as
-  // long as the bound: then it is prompted and runs to its end.
+  // A turn handed while the quiet turn is in front waits as a queued message.
+  // The quiet turn is ended by its bound, and the drain then starts the queued
+  // one under the chat's own turn id; it is prompted and runs to its end, without
+  // a restart (#41279 queue).
   begin(client, chatUri, 't-next', 'hello');
-  await until(() => actions(p, chatUri).some((one) => one.action.type === 'chat/turnComplete' && one.action.turnId === 't-next'), BOUND + WAIT_MS)
+  const handed = (): string | undefined => actions(p, chatUri)
+    .map((one) => one.action)
+    .find((action) => action.type === 'chat/turnStarted' && action.queuedMessageId === 't-next')?.turnId as string | undefined;
+  await until(() => handed() !== undefined, BOUND + WAIT_MS)
+    .catch((why) => { throw new Error(`${String(why)}; chat said ${chatSaid(p, chatUri)}`); });
+  await until(() => actions(p, chatUri).some((one) => one.action.type === 'chat/turnComplete' && one.action.turnId === handed()), BOUND + WAIT_MS)
     .catch((why) => { throw new Error(`${String(why)}; chat said ${chatSaid(p, chatUri)}`); });
   expect((await chatNow(client, chatUri)).activeTurn).toBeUndefined();
 }, BOUND + 20_000);

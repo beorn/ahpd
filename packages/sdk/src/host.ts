@@ -1245,6 +1245,22 @@ export function createHost(options: HostOptions): Host {
     const timed = reasoning.timed(channel, action);
     for (const ended of timed.slice(0, -1)) emit(channel, ended, undefined);
     action = timed.at(-1) as typeof action;
+    /*
+     * A turn that ends as a failed send while this chat holds messages in its
+     * queue says so on the error. The queue starts nothing behind a backend
+     * failure - it would only fail every queued message too - so its waiting
+     * count must be visible or the work is lost (#41279). The words ride on the
+     * error the client is already reading, so a held queue is never invisible.
+     */
+    if (action.type === 'chat/error' && states.get(channel)?.kind === 'chat') {
+      const error = bag(bag(action.part).error);
+      const chat = states.get(channel)?.state as Record<string, unknown> | undefined;
+      const queued = Array.isArray(chat?.['queuedMessages']) ? (chat['queuedMessages'] as unknown[]).length : 0;
+      if (error.errorType === 'sendFailed' && queued > 0) {
+        const one = queued === 1;
+        error.message = `${String(error.message ?? '')}\n${queued} message${one ? '' : 's'} waiting: send ${one ? 'it' : 'them'} or discard ${one ? 'it' : 'them'}.`;
+      }
+    }
     emit(channel, action, origin, requestAudience(channel, action, origin));
     // A turn's error before its backend had it fails the creation of a
     // session still provisional, said after the error.
