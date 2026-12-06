@@ -444,7 +444,9 @@ export function acpSession(
      * request is answered the 401 it was refused with.
      */
     abort: () => {
-      ctx.pendingTurns.length = 0;
+      // A queued message is answered, not cleared in silence: the turn was
+      // said, and the person who sent it is told it never ran (#41279).
+      ctx.unsentPending('Not sent: the turn was cancelled.');
       if (ctx.active === undefined || ctx.cancelRequested) return;
       const turnId = String(ctx.active.id);
       ctx.cancelRequested = true;

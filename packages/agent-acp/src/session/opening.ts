@@ -1020,6 +1020,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         // A turn the server started itself has no prompt to fail with it, so
         // it ends here, or no client would ever see it end.
         if (ctx.agentTurnId !== undefined) ctx.agentTurn({ turnId: ctx.agentTurnId, phase: 'end', reason: 'abandoned' });
+        // And a prompt that waited behind this server is answered, not left
+        // queued on a server that will never take it (#41279).
+        ctx.unsentPending("Not sent: the agent's server went away before this message ran. Send it again.");
       });
       if (embedded === undefined && custody !== undefined) {
         // A failed stamp keeps `spawning` and the lock until the child's end is recorded: nothing manufactures `ended`.

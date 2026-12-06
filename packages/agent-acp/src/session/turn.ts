@@ -48,6 +48,11 @@ export interface Turn {
    * turn running here ends, and so must not be mapped now.
    */
   agentTurn(mark: AgentTurnMark, replay?: () => void): boolean;
+  /**
+   * Answer every prompt this bridge will never send, as a failed send: a
+   * queued message never vanishes without a word (#41279).
+   */
+  unsentPending(why: string): void;
 }
 
 /**
@@ -191,6 +196,10 @@ export function createTurn(ctx: SessionContext): Turn {
           `(${String(ctx.outsideTurn)} so far outside every turn)`,
         'warn',
       );
+      // A server that is gone cannot take the prompts that wait on it: each is
+      // answered as a failed send, so no queued message is dropped without a
+      // word to the person who sent it (#41279).
+      if (ctx.live === undefined) unsentPending("Not sent: the agent's server went away before this message ran. Send it again.");
       return false;
     }
     const held = ctx.heldAgentTurns.shift() as { turnId: string; updates: (() => void)[]; ended: boolean };
@@ -243,6 +252,26 @@ export function createTurn(ctx: SessionContext): Turn {
     // What the host has to say on this turn, asked now that the turn exists.
     const instructions = (next.options?.instructions?.() ?? []).filter((one) => one.trim() !== '');
     void send(next.turnId, next.text, next.model, next.attachments, instructions, next.handed);
+  };
+
+  /**
+   * Answer every prompt this bridge will never send, as a failed send (#41279).
+   *
+   * The prompt's turn was said by the host, so a client holds it: the error
+   * ends it there with the reason the person reads, and the promise
+   * `sendMessage` returned is rejected so the host is not left waiting on a
+   * server that will never take it. Nothing queued is dropped in silence.
+   */
+  const unsentPending = (why: string): void => {
+    for (const one of ctx.pendingTurns.splice(0)) {
+      one.handed?.reject(new Error(why));
+      emit('chat', {
+        type: 'chat/error',
+        turnId: one.turnId,
+        duration: 0,
+        part: { kind: 'error', error: { errorType: 'sendFailed', message: why } },
+      });
+    }
   };
 
   /**
@@ -834,5 +863,5 @@ export function createTurn(ctx: SessionContext): Turn {
     return false;
   };
 
-  return { sendMessage, resumeTurn, endTurn, agentTurn };
+  return { sendMessage, resumeTurn, endTurn, agentTurn, unsentPending };
 }
