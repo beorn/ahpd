@@ -975,9 +975,13 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
    *
    * A server is told what a client can do at the start of a connection and
    * never again, so `initialize` answers the held reply on a second call
-   * rather than negotiating twice.
+   * rather than negotiating twice. A call made while the first is still in
+   * flight waits for that same answer (#40908): two reads sharing one listing
+   * server each asked, and a server that takes one handshake per process
+   * refused the second, whose read then closed the server under the first.
    */
   let initializeResponse: InitializeResponse | undefined;
+  let initializing: Promise<InitializeResponse> | undefined;
 
   /**
    * One call, failed with the server's death rather than the SDK's closed stream.
@@ -1022,18 +1026,24 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
     stderrTail,
     initialize: (): Promise<InitializeResponse> => {
       if (initializeResponse !== undefined) return Promise.resolve(initializeResponse);
+      if (initializing !== undefined) return initializing;
       const greeting: InitializeRequest = {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities,
         clientInfo: CLIENT_INFO,
       };
-      return answered('the handshake', heard(() => connection.agent.request(methods.agent.initialize, greeting))).then((reply) => {
+      initializing = answered('the handshake', heard(() => connection.agent.request(methods.agent.initialize, greeting))).then((reply) => {
         initializeResponse = reply;
         const says = reply.agentCapabilities?._meta?.[AUTH_STATUS];
         announces = says !== undefined && says !== null;
         handOver();
         return reply;
+      }, (error: unknown) => {
+        // A handshake that failed is asked again by the next call, as it was before it was shared.
+        initializing = undefined;
+        throw error;
       });
+      return initializing;
     },
     authenticate: (request: AuthenticateRequest): Promise<AuthenticateResponse> =>
       answered('authenticate', heard(() => connection.agent.request(methods.agent.authenticate, request)), ''),
