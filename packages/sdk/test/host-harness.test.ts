@@ -19,6 +19,14 @@ beforeEach(resetSdk);
 /** A server's row id: no file here declares a server, so each is named by its internal uri. */
 const serverId = (name: string): string => `claude-internal:/mcp/${name}#mcp=${name}`;
 
+/**
+ * GitHub's MCP server off, as a start reads it back from root config: the host
+ * offers it to every session while the key is not `false` (`githubmcp.ts`), so a
+ * case about the CLI's own servers turns it off. Its own cases are in
+ * github-mcp-server.test.ts.
+ */
+const NO_GITHUB_MCP = { rootConfigStore: { read: () => ({ githubMcpServerEnabled: false }), write: () => {} } };
+
 describe('what the harness offers', () => {
   /*
    * A composer offers the slash menu *before* the conversation starts, so
@@ -44,7 +52,7 @@ describe('what the harness offers', () => {
     );
 
     // GitHub's MCP server off, so the servers drawn are the CLI's own.
-    const { client, uri } = await running({ ...startedBySend(), rootConfigStore: { read: () => ({ githubMcpServerEnabled: false }), write: () => {} } });
+    const { client, uri } = await running({ ...startedBySend(), ...NO_GITHUB_MCP });
     expect(sdk.said).toEqual([]);
     const listed = async () => (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
       snapshot: { state: { customizations: Record<string, unknown>[] } };
@@ -662,7 +670,8 @@ describe('what the harness offers', () => {
 
   it('opens the session even when the CLI will not answer yet', async () => {
     sdk.init = {};
-    const { client, uri, chatUri } = await running();
+    // GitHub's MCP server off: only the folders, with nothing the host adds itself.
+    const { client, uri, chatUri } = await running(NO_GITHUB_MCP);
     // Ready from its first message, as a session made fresh is.
     await firstMessage(client, chatUri);
     const state = (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
@@ -934,7 +943,8 @@ describe('turning a customization on and off', () => {
   it('lists no server of the session\'s own in-process two', async () => {
     sdk.init = { commands: [] };
     sdk.mcp = [{ name: 'desk', status: 'connected' }, { name: 'host', status: 'connected' }, { name: 'client', status: 'connected' }];
-    const { client, uri } = await running();
+    // GitHub's MCP server off, so what is listed is the CLI's own.
+    const { client, uri } = await running(NO_GITHUB_MCP);
     await sendAnswered(client, uri);
     await settle(8);
     const listed = (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {

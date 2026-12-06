@@ -14,8 +14,9 @@ import { clearFolder } from '../../../tools/holders.ts';
  * network reaches a host on no list, a chat that allows none does not, and
  * both keep the chat's filesystem rules. The host is a server on this
  * machine's loopback, which the runtime's network namespace cuts off.
- * On CI the runtime must start; elsewhere a host without bubblewrap, socat or
- * ripgrep skips these cases.
+ * On GitHub's runners, where ci.yml installs bubblewrap, socat and ripgrep,
+ * the runtime must start. Elsewhere, a CI=1 run on a machine of our own
+ * included, a host without them skips these cases and names what it lacks.
  */
 
 let folder: string;
@@ -57,10 +58,10 @@ const run = async (sandbox: SandboxConfigValue, line: string): Promise<{ code: n
 const fetchLine = (): string =>
   `${JSON.stringify(process.execPath)} -e 'fetch(process.argv[1]).then((r) => r.text()).then((t) => console.log(t), () => { console.log("refused"); process.exit(3); })' ${JSON.stringify(url)}`;
 
-const ready = (skip: () => void): void => {
+const ready = (skip: (note?: string) => void): void => {
   if (refusal === undefined) return;
-  if (process.env['CI'] !== undefined && process.platform === 'linux') throw new Error(`The sandbox runtime cannot start on CI: ${refusal}`);
-  skip();
+  if (process.env['GITHUB_ACTIONS'] === 'true' && process.platform === 'linux') throw new Error(`The sandbox runtime cannot start on CI: ${refusal}`);
+  skip(refusal);
 };
 
 it('reaches a host on no list when the chat allows the whole network', async ({ skip }) => {
