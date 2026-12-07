@@ -856,10 +856,9 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * without this a member of a shared host could end somebody else's
    * conversation - which is a different thing from writing in it.
    *
-   * Three callers are let through: the session's owner, anybody holding
-   * `session:*`, and anybody holding `session:others` - the wildcard an
-   * administrator's role resolves to, and the grant for acting on a session
-   * that is not yours. The owner is `ownsSession`'s answer: a person's own
+   * Two callers are let through: the session's owner, and anybody holding
+   * `session:others`, the grant for acting on a session that is not yours,
+   * which `session:*` does not imply (#41798) and `*:*` does. The owner is `ownsSession`'s answer: a person's own
    * `user:<id>`, a member of the session's `team:` or `project:`, and anybody
    * for the host's own `root:` session. The owner's own reference is
    * `user:<id>`, the same spelling `ownerFor` writes, so a person signed in on
@@ -885,7 +884,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     }
     const owner = kept.owner(idOf(uri));
     if (ownsSession(owner, acting)) return;
-    if (acting.can('session:others') || acting.can('session:*')) return;
+    if (acting.can('session:others')) return;
     log.warn(`${acting.id} tried to delete ${uri}, which is not theirs`);
     accessLine(log, 'deny', actorOf(acting.id, { principal: acting }), { action: 'session:delete', resource: uri, rule: 'owner', reason: 'not-owner' });
     throw new RpcError(-32009, "Only the session's owner can delete it.");

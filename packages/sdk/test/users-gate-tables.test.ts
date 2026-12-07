@@ -140,14 +140,16 @@ it('answers every method and action for a role of whole groups as the verb it re
   expect(holds(guest, need('listAutomationTriggerDefinitions'))).toBe(true);
 });
 
-it('holds session:others only by name, a wildcard or admin, and never by a group', () => {
+it('holds session:others only by name or admin, never by a group or a wildcard over sessions', () => {
   /*
    * `others` is an operation in neither group: the two groups are what a
    * member and a guest hold, and neither may reach somebody else's session by
-   * them. Only the operation's own name, `session:*` or `*:*` grants it.
+   * them. Only the operation's own name or `*:*` grants it; `session:*` does
+   * not, so a plugin that needs it declares it (#41798, @cto 2ed756c9).
    */
   expect(holds(new Set(['*:*']), 'session:others')).toBe(true);
-  expect(holds(new Set(['session:*']), 'session:others')).toBe(true);
+  expect(holds(new Set(['session:*']), 'session:others')).toBe(false);
+  expect(holds(new Set(['*:others']), 'session:others')).toBe(false);
   expect(holds(new Set(['session:others']), 'session:others')).toBe(true);
   // The two groups, which is what the built-ins `member` and `guest` hold.
   const member = new Set(['session:read', 'session:write']);

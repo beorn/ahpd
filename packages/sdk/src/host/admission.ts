@@ -485,7 +485,7 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
    *
    * A session records its owner; reading, stating or ending one is that
    * owner's, and anybody else's needs `session:others`, which no group grants
-   * - only the name itself or `session:*` does. A session owned by the host
+   * - only the name itself or `*:*` does, never `session:*` (#41798). A session owned by the host
    * itself, an automation's, stays with `session:read` as it always did: it has
    * no person whose privacy the read would cross.
    *

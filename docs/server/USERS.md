@@ -113,7 +113,7 @@ You can define your own roles in the file. See [sdk/USERS.md](../sdk/USERS.md).
 
 A session belongs to the person who started it (`user:<id>`), to the members of the team or project its work is charged to (`team:<name>` or `project:<name>:<project>`), or to the host itself for one the deployment's own token started (`root:<host>`). A `root:` session is the host's own and open to anybody.
 
-`session:others` reads, changes or ends a session somebody else owns, and it is in neither of the `session` groups, so a `member` does not hold it with `session:read` and `session:write`. Every command and every action on a session the caller does not own needs it: subscribing to it, fetching its turns, sending into it, changing it and deleting it. `admin` holds it through `*:*`, and `session:*` holds it too.
+`session:others` reads, changes or ends a session somebody else owns, and it is in neither of the `session` groups, so a `member` does not hold it with `session:read` and `session:write`. Every command and every action on a session the caller does not own needs it: subscribing to it, fetching its turns, sending into it, changing it and deleting it. `admin` holds it through `*:*`. Nothing else holds it: `session:*` does not, so a role or a plugin that needs other owners' sessions names `session:others` in its grants. The host's own `root:` session is anybody's and needs no grant.
 
 The listing follows the same owner. `listSessions`, the root channel's session rows and the `list_sessions` tool show a person only the sessions they may open - their own, their team's, their project's and the host's - unless they hold `session:others`. A host with no users file, and the deployment's own connection, check nothing.
 

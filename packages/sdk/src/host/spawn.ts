@@ -1608,13 +1608,17 @@ export function createSpawn(ctx: HostContext): Spawn {
         // The caller's own file rules, read afresh at each call: a tool that
         // declares a path is held to them exactly as a `file:get` request is
         // (#39713 slice 2), and the lines that hold them name whose call it was.
-        () => {
-          const who = ctx.principalFor(kept.owner(idOf(uri)));
-          const id = who?.id ?? 'unknown';
+        // Whom the call acts for comes from the owner through actingFor, the
+        // one home of that mapping: the host's own session, a plugin's and an
+        // unowned one act as the host (#41798).
+        async () => {
+          const acting = await ctx.actingFor(kept.owner(idOf(uri)));
+          const who = acting !== undefined && 'principal' in acting ? acting.principal : undefined;
+          const id = acting !== undefined && 'root' in acting ? 'root' : who?.id ?? 'unknown';
           return {
             who: id,
             actor: actorOf(id, who === undefined ? {} : { principal: who }),
-            reach: reachOfCaller(who, ctx.options.users !== undefined),
+            reach: reachOfCaller(acting, ctx.options.users !== undefined),
           };
         },
         traffic,

@@ -268,7 +268,7 @@ export interface ToolsServers {
     runClient?: RunClientTool,
     toolsChanged?: ToolsChanged,
     mayRun?: MayRunTool,
-    caller?: () => ServingCaller,
+    caller?: () => ServingCaller | Promise<ServingCaller>,
     traffic?: McpTraffic,
   ): ToolsEndpoint | undefined;
   /**
@@ -723,7 +723,7 @@ export interface ToolsServing {
   /** The `GET` streams open for this serving, where it holds any. */
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
   /** Who the caller is and what their file rules reach, asked at each call, where the caller is bounded. */
-  caller?: (() => ServingCaller) | undefined;
+  caller?: (() => ServingCaller | Promise<ServingCaller>) | undefined;
   /** How long a host tool may run, in milliseconds: unset is ten minutes, zero is no limit. */
   timeoutMs?: number | undefined;
   /** Where a call that ran out is said, once. */
@@ -745,7 +745,7 @@ interface Serving extends ToolsServing {
   runClient: RunClientTool | undefined;
   toolsChanged: ToolsChanged;
   mayRun: MayRunTool | undefined;
-  caller: (() => ServingCaller) | undefined;
+  caller: (() => ServingCaller | Promise<ServingCaller>) | undefined;
   streams: Set<ReadableStreamDefaultController<Uint8Array>>;
 }
 
@@ -863,12 +863,12 @@ const within = async (running: Promise<string> | string, ms: number): Promise<st
  * schema-optional path can be skipped when a schema-required path is also
  * declared and checked.
  */
-const heldToRules = (
+const heldToRules = async (
   serving: ToolsServing,
   found: BoundTool,
   input: Record<string, unknown>,
-): { refused?: string; line?: string; allow?: string; resources: string[] } => {
-  const caller = serving.caller?.();
+): Promise<{ refused?: string; line?: string; allow?: string; resources: string[] }> => {
+  const caller = await serving.caller?.();
   if (caller === undefined || caller.reach.kind === 'unbounded') return { resources: [] };
   // The actor on every line, so a decision is a question that can be asked
   // afterwards; an unreachable principal is written down as unknown rather
@@ -991,7 +991,7 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
    * names one outside its folders, and the refusal is a failed call rather
    * than a failed request, as the question below is.
    */
-  const ruled = heldToRules(serving, found, input);
+  const ruled = await heldToRules(serving, found, input);
   if (ruled.refused !== undefined) {
     if (ruled.line !== undefined) serving.onDecision?.(ruled.line);
     return result(said.id, { content: [{ type: 'text', text: ruled.refused }], isError: true });
