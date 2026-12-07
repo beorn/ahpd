@@ -52,6 +52,20 @@ const needsOf = (provider: string, machine: AcpMachine): Record<string, MachineN
 });
 
 /**
+ * #41590: the model and the mode have fields of their own, so a sessionConfig naming either is a record written against
+ * the wrong field, refused by name before any server is spawned. The record reader calls it on every read, so an edit
+ * is held to it too.
+ */
+export function refuseOwnFields(sessionConfig: AcpOptions['sessionConfig']): void {
+  if (sessionConfig !== undefined && Object.hasOwn(sessionConfig, 'model')) {
+    throw new Error('sessionConfig.model: a record names its model in `model`, not in sessionConfig');
+  }
+  if (sessionConfig !== undefined && Object.hasOwn(sessionConfig, 'mode')) {
+    throw new Error('sessionConfig.mode: the mode is the session\'s permissionMode setting, not a sessionConfig key');
+  }
+}
+
+/**
  * One AHP backend over one ACP server command.
  *
  * The provider is per registration rather than per package, so two of these
@@ -61,14 +75,7 @@ const needsOf = (provider: string, machine: AcpMachine): Record<string, MachineN
 export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
   const provider = options.provider ?? 'acp';
   const displayName = options.displayName ?? 'ACP';
-  // #41590: the model and the mode have fields of their own, so a sessionConfig naming either is a record written
-  // against the wrong field, refused by name before any server is spawned.
-  if (options.sessionConfig !== undefined && Object.hasOwn(options.sessionConfig, 'model')) {
-    throw new Error('sessionConfig.model: a record names its model in `model`, not in sessionConfig');
-  }
-  if (options.sessionConfig !== undefined && Object.hasOwn(options.sessionConfig, 'mode')) {
-    throw new Error('sessionConfig.mode: the mode is the session\'s permissionMode setting, not a sessionConfig key');
-  }
+  refuseOwnFields(options.sessionConfig);
 
   /**
    * The modes this agent lists: the preset's, refreshed from the modes the
@@ -146,11 +153,23 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
    * still what a session that names none should run on, so it is defaulted
    * here and reaches the turn through `sendMessage`.
    */
-  const defaults = (): Record<string, unknown> => ({
-    ...(options.model !== undefined ? { model: options.model } : {}),
-    // #41590: each under the key the session's config gives that option, so the open sends it like any start value.
-    ...Object.fromEntries(Object.entries(options.sessionConfig ?? {}).map(([id, value]) => [`${provider}.${id}`, value])),
-  });
+  const defaults = (): Record<string, unknown> => {
+    // #41590: the record as it reads now, so a session made after an edit starts on the edit. A record that no longer
+    // reads is refused by name at the session's next turn (`refreshOptions`); the host asks for defaults on every
+    // approval too, which a throw here would break, so until then the record as it was built answers.
+    let now: AcpOptions = options;
+    try {
+      now = options.presetOf?.() ?? options;
+    }
+    catch {
+      now = options;
+    }
+    return {
+      ...(now.model !== undefined ? { model: now.model } : {}),
+      // #41590: each under the key the session's config gives that option, so the open sends it like any start value.
+      ...Object.fromEntries(Object.entries(now.sessionConfig ?? {}).map(([id, value]) => [`${provider}.${id}`, value])),
+    };
+  };
 
   return {
     provider,

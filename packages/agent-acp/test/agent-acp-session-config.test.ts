@@ -116,8 +116,9 @@ it('a client that moved a record-declared value before the open made its own cho
 });
 
 it('names, once per open, the start values written for another agent\'s options, and not the host\'s own settings', async () => {
-  const { lines } = await opened({}, [], { autoApprove: true, 'other.level': 'high', 'other.speed': 'fast' });
+  const { lines } = await opened({}, [], { computer: '', 'other.level': 'high', 'other.speed': 'fast' });
   const skipped = lines.filter((line) => line.includes('another agent\'s options'));
   expect(skipped).toEqual(['acp: 2 start value(s) name another agent\'s options, so none is sent: other.level, other.speed']);
-  expect(lines.some((line) => line.includes('autoApprove'))).toBe(false);
+  // A bare key is the host's own setting by contract (@cto 0c98a3a9), so it is never named.
+  expect(lines.some((line) => line.includes('computer'))).toBe(false);
 });

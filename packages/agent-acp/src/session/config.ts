@@ -54,6 +54,8 @@ export function createConfig(ctx: SessionContext): Config {
    * the same thing.
    */
   let listedModels: { id: string; name: string }[] | undefined;
+  /** #41590: the record's model and sessionConfig as the last open read them, keyed as the session's config is. */
+  let recordWas = new Map<string, unknown>();
   /**
    * What the session was served as it opened: the options and the modes its
    * first open learned, which the schema a client draws its controls from is
@@ -637,8 +639,17 @@ export function createConfig(ctx: SessionContext): Config {
       ...(ctx.options.model === undefined ? [] : [['model', ctx.options.model] as const]),
       ...Object.entries(ctx.options.sessionConfig ?? {}).map(([id, value]) => [`${prefix}${id}`, value] as const),
     ]);
+    // #41590 (@dev/3 066d6314): a record value edited since the last open replaces the one the session holds, unless
+    // a client moved it: the held value is still the record's old one, or there is none. A reopen hands back what the
+    // session held, so without this an edit would read as a client's choice and never reach the server.
+    const now: Record<string, unknown> = { ...asked };
+    for (const [key, value] of pinned) {
+      const was = recordWas.get(key);
+      if (recordWas.has(key) && was !== value && (now[key] === undefined || now[key] === was)) now[key] = value;
+    }
+    recordWas = pinned;
     const notOurs: string[] = [];
-    for (const [key, value] of Object.entries(asked)) {
+    for (const [key, value] of Object.entries(now)) {
       const offered = offeredFor(key);
       if (pinned.has(key) && pinned.get(key) === value) holdRecord(key, value, offered);
       if (offered === undefined) {

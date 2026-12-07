@@ -19,7 +19,7 @@
 
 import type { Engine, AgentView, Plugin, PluginHost, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
 import { bag, fromEnvRef, secretRef } from '@ahpd/sdk';
-import { acpAgent } from './agent.js';
+import { acpAgent, refuseOwnFields } from './agent.js';
 import { KEY_VARIABLES, presets as shipped, templates } from './presets.js';
 import type { AcpMachine, AcpOptions } from './types.js';
 import type { LogLevel } from '@ahpd/sdk';
@@ -279,6 +279,7 @@ const sessionConfigOf = (record: string, declared: unknown): Record<string, stri
       throw new Error(`${record}.sessionConfig.${id} is neither a string nor true/false; a record's field is read as written`);
     }
   }
+  refuseOwnFields(declared as Record<string, string | boolean>);
   return declared as Record<string, string | boolean>;
 };
 

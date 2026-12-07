@@ -334,3 +334,48 @@ it('applies an edit at the next turn, spawning another server on the conversatio
   expect(asked).toContain('session/resume');
   expect(asked).not.toContain('session/new');
 });
+
+it('applies a record\'s sessionConfig edit at the next turn and holds to it, and a new session starts on it (#41590)', async () => {
+  const engine = await engineOf();
+  const folder = folderOf('live-config');
+  const log = join(folder, 'requests.jsonl');
+  let held: Bag = { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, sessionConfig: { thinking: 'off' } };
+  const agent = engine.open(viewOf('acp-config', () => held));
+  const actions: Bag[] = [];
+  const session = await agent.create({
+    uri: 'ahp-session:/acp-config',
+    chatUri: 'ahp-chat:/acp-config',
+    // As the host starts one: the agent's defaults are the start settings.
+    settings: { ...agent.defaults() },
+    clientToolTimeoutMs: DEFAULT_CLIENT_TOOL_TIMEOUT_MS,
+    schema: () => ({ type: 'object', properties: {} }),
+    emit: (_channel, action) => { actions.push(action as Bag); },
+    workingDirectory: folder,
+    trusted: () => true,
+  });
+  started.push(session);
+  const thinkingSets = (): unknown[] => readFileSync(log, 'utf8').split('\n').filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as { method?: string; params?: { configId?: unknown; value?: unknown } })
+    .filter((one) => one.method === 'session/set_config_option' && one.params?.configId === 'thinking')
+    .map((one) => one.params?.value);
+
+  session.sendMessage('t1', 'first');
+  await until(() => endings(actions).length === 1);
+  // `off` is the server's own, so the first open sends nothing.
+  expect(thinkingSets()).toEqual([]);
+
+  // The record is edited under the session: the next turn reopens the conversation on the new value.
+  held = { ...held, sessionConfig: { thinking: 'deep' } };
+  expect(agent.defaults()).toEqual({ 'acp-config.thinking': 'deep' });
+  session.sendMessage('t2', 'second');
+  await until(() => endings(actions).length === 2);
+  expect(endings(actions)).toEqual(['chat/turnComplete', 'chat/turnComplete']);
+  expect(thinkingSets()).toEqual(['deep']);
+
+  // And the edit is held to, as the record's first value was: one the server does not offer refuses the turn.
+  held = { ...held, sessionConfig: { thinking: 'max' } };
+  session.sendMessage('t3', 'third');
+  await until(() => endings(actions).length === 3);
+  expect(endings(actions)).toEqual(['chat/turnComplete', 'chat/turnComplete', 'chat/error']);
+  expect(JSON.stringify(actions.filter((action) => action.type === 'chat/error'))).toContain('acp-config offers thinking off, deep, not max');
+});

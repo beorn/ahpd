@@ -53,11 +53,13 @@ const HOST_TOOLS_NO_ENDPOINT = 'The host opened no tools endpoint for this sessi
  * A model is not here: ACP carries the model choice as a session config the
  * server owns, and the value reaches a turn through the agent's defaults rather
  * than through the spawn. A provider, a name and a description are the record's
- * own row, which a running session does not get to change.
+ * own row, which a running session does not get to change. `sessionConfig` is
+ * here although no spawn reads it (#41590): its values are sent only at an open,
+ * so an edit to it is one the next turn reopens the conversation for.
  */
 const SPAWN_KEYS = [
   'command', 'args', 'env', 'cwd', 'authenticate', 'authenticateInMachine',
-  'hostTools', 'honoursTrust', 'toolsChanged', 'machine',
+  'hostTools', 'honoursTrust', 'toolsChanged', 'machine', 'sessionConfig',
 ] as const;
 
 /** Every field a record may change, which a fresh read puts on the options a session holds. */
@@ -66,7 +68,7 @@ const LIVE_KEYS = [
   'authenticate', 'authenticateInMachine', 'hostTools', 'honoursTrust', 'leavesOutServers', 'toolsChanged', 'machine', 'variant',
   'cutTurns', 'stderrTail', 'portFailures', 'modesFrom', 'unreportedClientCalls', 'findFreshMs',
   'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'startAnswerMs', 'toolCallSilenceMs',
-  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs', 'turnLimitMs',
+  'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs', 'turnLimitMs', 'sessionConfig',
 ] as const;
 
 /** What a spawned server is built from, as one string to compare an edit by. */
