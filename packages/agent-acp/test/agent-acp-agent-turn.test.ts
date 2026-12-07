@@ -224,9 +224,9 @@ it('tells the person on the next turn how many updates were not shown, once, and
   await prompt('t3', 'again');
   await until(() => of(actions(p, chatUri), 't3').some((e) => e.action.type === 'chat/turnComplete'));
   expect(notices('t3')).toMatchObject([{ content: '3 updates from the agent were not shown' }]);
-  const chat = (await client.handle({ method: 'subscribe', params: { channel: chatUri } })).snapshot.state as {
-    turns: { id: string; responseParts: { kind?: string; content?: string }[] }[];
-  };
+  const chat = ((await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as {
+    snapshot: { state: { turns: { id: string; responseParts: { kind?: string; content?: string }[] }[] } };
+  }).snapshot.state;
   expect(chat.turns.find((one) => one.id === 't3')?.responseParts
     .some((one) => one.kind === 'systemNotification' && one.content === '3 updates from the agent were not shown')).toBe(true);
   // Said once: the turn after it has nothing new to tell.
