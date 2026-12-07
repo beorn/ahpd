@@ -1,6 +1,6 @@
 import { deleteSession, getSessionInfo, listSessions } from '@anthropic-ai/claude-agent-sdk';
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import type { SDKSessionInfo } from '@anthropic-ai/claude-agent-sdk';
 import { uriOf } from '@ahpd/sdk';
 import type { Listed } from '@ahpd/sdk';
@@ -192,13 +192,27 @@ export function transcriptOf(id: string, directory: string | undefined, configDi
  * session deleted twice is deleted, and refusing the second delete would be a
  * host failing a request it had in fact carried out. Anything else is raised,
  * because a transcript that would not go is a delete that did not happen.
+ *
+ * `configDir` names the login the record does, and the SDK deletes only in the
+ * daemon's own store - the one `CLAUDE_CONFIG_DIR` names when the call is made,
+ * which an agent record on another login does not share (#41443). That store
+ * is deleted here the way the SDK's own delete does it: the transcript file,
+ * then the folder the subagents wrote under the same id.
  */
-export async function forgetSession(id: string, directory: string | undefined): Promise<void> {
+export async function forgetSession(id: string, directory: string | undefined, configDir?: string): Promise<void> {
+  const store = configDir ?? configDirOf();
+  if (resolve(store) !== resolve(configDirOf())) {
+    const file = transcriptOf(id, directory, store);
+    if (file === undefined) return;
+    rmSync(file, { force: true });
+    rmSync(join(dirname(file), id), { recursive: true, force: true });
+    return;
+  }
   try {
     await deleteSession(id, {});
   }
   catch (error) {
-    if (transcriptOf(id, directory) === undefined) return;
+    if (transcriptOf(id, directory, store) === undefined) return;
     throw error;
   }
 }

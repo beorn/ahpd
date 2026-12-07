@@ -131,3 +131,41 @@ it('is on the agent, for every variant of it', async () => {
 
   expect(existsSync(file)).toBe(false);
 });
+
+/** The project folder a login's store keeps `dir`'s transcripts in. */
+const projectUnder = (login: string, dir: string): string => join(login, 'projects', dir.replace(/[^A-Za-z0-9]/g, '-'));
+
+/** A session written under a second login's store, as a record on that login leaves it. */
+const writtenUnder = (id: string, login: string, dir = ran): string => {
+  const there = projectUnder(login, dir);
+  mkdirSync(there, { recursive: true });
+  const file = join(there, `${id}.jsonl`);
+  writeFileSync(file, `${JSON.stringify({ type: 'summary', summary: 'probe', sessionId: id, cwd: dir })}\n`);
+  mkdirSync(join(there, id), { recursive: true });
+  writeFileSync(join(there, id, 'agent-1.jsonl'), '{"type":"summary"}\n');
+  return file;
+};
+
+it('reads and deletes a session in the login the record names, not the daemon\'s', async () => {
+  const login = join(root, 'other-login');
+  const file = writtenUnder(ONE, login);
+  const agent = claude({ paths: [ran], preset: { env: { CLAUDE_CONFIG_DIR: login } } });
+
+  // The daemon's own store holds no such session; the record's login does.
+  expect(transcriptOf(ONE, ran)).toBeUndefined();
+  expect(agent.stateFile?.(ONE, ran)).toBe(file);
+
+  await agent.delete?.(ONE, ran);
+  expect(existsSync(file)).toBe(false);
+  expect(existsSync(join(projectUnder(login, ran), ONE))).toBe(false);
+});
+
+it('deletes from the store it is given, which the SDK alone cannot reach', async () => {
+  const login = join(root, 'other-login');
+  const file = writtenUnder(TWO, login);
+
+  await forgetSession(TWO, ran, login);
+  expect(existsSync(file)).toBe(false);
+  // Again: a session the store no longer has is deleted, as the SDK's own path counts it.
+  await expect(forgetSession(TWO, ran, login)).resolves.toBeUndefined();
+});

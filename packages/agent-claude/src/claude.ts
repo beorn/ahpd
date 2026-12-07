@@ -245,6 +245,13 @@ export function claude(options: ClaudeOptions): Agent<Session> {
   /** The conversation each imported session was written as, by the session URI a start names. */
   const importedAs = new Map<string, string>();
   /**
+   * The store this record's sessions are written in: the login its own
+   * `CLAUDE_CONFIG_DIR` names, or the daemon's own when it names none. The
+   * transcript reads and the delete below answer for this record, and one host
+   * carries agents on several logins (#41443).
+   */
+  const recordStore = (): string => configDirOf(ownEnvOf(options.presetOf?.() ?? options.preset ?? {}));
+  /**
    * Whether a session of this harness has a credential beside the CLI's own
    * account: a login the record names that is open and its owner's or the
    * host's, or a key or a cloud provider's switch the variant's own
@@ -688,8 +695,13 @@ export function claude(options: ClaudeOptions): Agent<Session> {
      * asking the SDK where a session is and deleting it have to agree about
      * where that is.
      */
-    stateFile: (id, directory) => transcriptOf(id, directory),
-    delete: (id, directory) => forgetSession(id, directory),
+    /*
+     * Both read the login the record names, not the daemon's own (#41443): the
+     * CLI writes a record's transcripts under its `CLAUDE_CONFIG_DIR`, and one
+     * host carrying agents on several logins answers here for each of them.
+     */
+    stateFile: (id, directory) => transcriptOf(id, directory, recordStore()),
+    delete: (id, directory) => forgetSession(id, directory, recordStore()),
 
     // What to probe when the network is in question: the API, which answers
     // an unauthenticated request with 401 - reached, and refusing - and the
