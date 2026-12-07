@@ -1106,9 +1106,10 @@ it('starts the head once a client reorders a stopped turn\'s queue', async () =>
     method: 'dispatchAction',
     params: { channel: chatUri, action: { type: 'chat/queuedMessagesReordered', order: ['later', 'waiting'] } },
   });
-  await until(() => startedFrom(p, chatUri).length === 2);
-  expect(startedFrom(p, chatUri)).toEqual([undefined, 'later']);
-  await until(() => finished(p, chatUri, 2));
+  // The head starts, and the turn behind it may start before this looks: wait for the order, not a count that passes.
+  await until(() => startedFrom(p, chatUri).length >= 3);
+  expect(startedFrom(p, chatUri)).toEqual([undefined, 'later', 'waiting']);
+  await until(() => finished(p, chatUri, 3));
 });
 
 /**
