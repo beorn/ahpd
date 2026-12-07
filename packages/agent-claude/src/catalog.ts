@@ -1,10 +1,10 @@
 import { deleteSession, getSessionInfo, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { SDKSessionInfo } from '@anthropic-ai/claude-agent-sdk';
 import { uriOf } from '@ahpd/sdk';
 import type { Listed } from '@ahpd/sdk';
+import { configDirOf } from './session/disk.js';
 
 /**
  * Claude's own sessions, as rows a host can list.
@@ -56,14 +56,18 @@ export async function findSession(id: string): Promise<Listed | undefined> {
   return info === undefined ? undefined : listed(info);
 }
 
-/** `~/.claude/projects`, or the same under `CLAUDE_CONFIG_DIR` where it is set. */
-const projectsDir = (): string => join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects');
+/**
+ * `<config>/projects`: one login's store, `configDirOf`'s own - `~/.claude`, or
+ * `CLAUDE_CONFIG_DIR` where it is set - unless `configDir` names the login an
+ * agent record does, which is not this daemon's own.
+ */
+const projectsDir = (configDir?: string): string => join(configDir ?? configDirOf(), 'projects');
 
 /** Whether an id can name a transcript file, which is all an id here is ever looked up as. */
 const fileNamed = (id: string): boolean => /^[A-Za-z0-9-]+$/.test(id);
 
 /** The transcript for `id` in `project`, where the CLI writes it. */
-const transcriptIn = (project: string, id: string): string => join(projectsDir(), project, `${id}.jsonl`);
+const transcriptIn = (project: string, id: string, configDir?: string): string => join(projectsDir(configDir), project, `${id}.jsonl`);
 
 /** The longest name the CLI gives a project folder before it cuts the name and adds the path's hash. */
 const NAME_MAX = 200;
@@ -141,9 +145,10 @@ export function sharedCatalogue(): () => Promise<Listed[]> {
 /**
  * The transcript on disk for one session, or nothing when it has none.
  *
- * `~/.claude/projects/<directory>/<id>.jsonl`, with the directory named as the
- * CLI names its project folder (`projectFolderName`), and `CLAUDE_CONFIG_DIR`
- * in place of `~/.claude` where it is set.
+ * `<config>/projects/<directory>/<id>.jsonl`, with the directory named as the
+ * CLI names its project folder (`projectFolderName`), and `configDir` naming
+ * the login whose store to read - the daemon's own `CLAUDE_CONFIG_DIR` when it
+ * is left out, and the login an agent record names when it is not.
  *
  * A session resumed elsewhere may have been written under the directory it
  * *started* in, so the other projects are looked through before answering
@@ -151,9 +156,9 @@ export function sharedCatalogue(): () => Promise<Listed[]> {
  * session does not have is an id that is not a filename: a client may name
  * anything at all, and one id would otherwise be a path out of the store.
  */
-export function transcriptOf(id: string, directory: string | undefined): string | undefined {
+export function transcriptOf(id: string, directory: string | undefined, configDir?: string): string | undefined {
   if (!/^[A-Za-z0-9-]+$/.test(id)) return undefined;
-  const projects = projectsDir();
+  const projects = projectsDir(configDir);
   if (directory !== undefined) {
     const own = join(projects, projectFolderName(directory), `${id}.jsonl`);
     if (existsSync(own)) return own;

@@ -3,7 +3,8 @@ import type { Query as SdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import { childEnvironment, heldBackLog, idOf, mergeLogicalTurnUsage, reason, steerPart } from '@ahpd/sdk';
 import type { Bag } from '@ahpd/sdk';
 import type { HookCallback, Options, query, SDKUserMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk';
-import { clearFor } from '../catalog.js';
+import { resolve } from 'node:path';
+import { clearFor, transcriptOf } from '../catalog.js';
 import { lastCostState } from '../transcript.js';
 import { clisOn, closeCli, forgetCli, isClosed, keepCli, ownedBy, processOf, stopCli, stopClis } from './clis.js';
 import { bag, list, str, UUID } from './common.js';
@@ -20,6 +21,24 @@ import { BEFORE_TOKEN } from '../logins.js';
 import { claudeManagedSettingsOf } from '../managed.js';
 import { HOST_SHELL_TOOL, hostHoldsTasks, hostRunsShell, ownEnvOf, OWN_TASK_TOOLS, queryOptionsOf } from '../options.js';
 import { resolveClaudeAgentName } from './customizations.js';
+import { configDirOf } from './disk.js';
+
+/**
+ * Whether the conversation `id` is written in `store`, the login a record names.
+ *
+ * The SDK's `getSessionInfo` reads the daemon's own `CLAUDE_CONFIG_DIR`, so a
+ * record that names another login - one host carrying agents on several logins -
+ * keeps its transcripts in a store the SDK cannot be asked about. Where the
+ * record's login is the daemon's own, the SDK answers as before, and a
+ * transcript it holds no session in is cleared and started over; where it is
+ * another login's, the CLI's own rule is the test: a transcript for the id
+ * exists where that CLI will look, so the conversation is resumed rather than
+ * started over under an id its store already holds.
+ */
+const writtenIn = async (id: string, cwd: string | undefined, store: string): Promise<boolean> => {
+  if (resolve(store) === resolve(configDirOf())) return (await getSessionInfo(id)) !== undefined;
+  return transcriptOf(id, cwd, store) !== undefined;
+};
 
 /**
  * The settings files one session loads, from the two answers it was started
@@ -771,7 +790,7 @@ export function createQuery(ctx: SessionContext): Query {
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L1720-L1736
      */
     if (first && ctx.options.resume !== undefined && ctx.options.spawn === undefined) {
-      ctx.unwritten = (await getSessionInfo(ctx.options.resume)) === undefined;
+      ctx.unwritten = !(await writtenIn(ctx.options.resume, ctx.options.cwd, configDirOf(ownEnvOf(ctx.values))));
       // Nothing is written under any name until the CLI says its own.
       if (ctx.unwritten) ctx.sdkSessionId = undefined;
     }

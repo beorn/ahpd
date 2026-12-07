@@ -83,16 +83,19 @@ afterAll(() => {
   clearFolder(home);
 });
 
-/** Where the CLI writes the transcript of `id` for a conversation of `folder`. */
-const transcript = (id: string, folder: string): string => {
-  const project = join(home, 'config', 'projects', folder.replace(/[^A-Za-z0-9]/g, '-'));
+/**
+ * Where the CLI writes the transcript of `id` for a conversation of `folder`,
+ * under the daemon's own config directory unless `store` names another login's.
+ */
+const transcript = (id: string, folder: string, store = join(home, 'config')): string => {
+  const project = join(store, 'projects', folder.replace(/[^A-Za-z0-9]/g, '-'));
   mkdirSync(project, { recursive: true });
   return join(project, `${id}.jsonl`);
 };
 
 /** The transcript the CLI writes for a conversation of `folder`: its first entry, the prompt, as CLI 2.1.301 wrote it. */
-const written = (id: string, folder: string): string => {
-  const file = transcript(id, folder);
+const written = (id: string, folder: string, store = join(home, 'config')): string => {
+  const file = transcript(id, folder, store);
   writeFileSync(file, `${JSON.stringify({
     parentUuid: null, isSidechain: false, promptId: 'f0829d44-61b9-476c-abb6-cb4427e28cb3', type: 'user',
     message: { role: 'user', content: 'hi' }, uuid: '6f79faf7-646d-4773-b101-06232d161be1',
@@ -128,9 +131,9 @@ const settle = async (times = 8): Promise<void> => {
 };
 
 /** The `query()` options the first send of a session in `FOLDER` that `create` built from these start fields started its CLI with. */
-const started = async (start: Record<string, unknown>): Promise<Record<string, unknown>> => {
+const started = async (start: Record<string, unknown>, agent: Record<string, unknown> = {}): Promise<Record<string, unknown>> => {
   sdk.options = [];
-  claude({ paths: [FOLDER] }).create({
+  claude({ paths: [FOLDER], ...agent }).create({
     uri: 'ahp-session:/resume',
     chatUri: 'ahp-chat:/resume',
     workingDirectory: FOLDER,
@@ -196,6 +199,26 @@ it('resumes a conversation the SDK holds, written under another folder\'s projec
   sdk.held = [THERE];
   const options = await started({ resume: THERE, forkAt: 'entry' });
   expect(options).toMatchObject({ resume: THERE, forkSession: true, resumeSessionAt: 'entry' });
+});
+
+/*
+ * The bug: the conversation lives in the login the agent record names, but
+ * `getSessionInfo` reads the daemon's own `CLAUDE_CONFIG_DIR`. When a host
+ * carries agents on several logins that store holds no transcript, the resume
+ * looks unwritten and the first CLI starts over under the id - which the CLI
+ * refuses because the transcript is already there. The session must read the
+ * record's own store, so a conversation written under the agent's login is
+ * resumed after a restart.
+ */
+it('resumes a conversation written under the agent\'s own login, not the daemon\'s', async () => {
+  const login = join(home, 'login-b');
+  const id = '0a0a0a0a-1111-4111-8111-00000000000d';
+  written(id, FOLDER, login);
+  // The daemon's store, `process.env.CLAUDE_CONFIG_DIR`, holds no such session.
+  sdk.held = [];
+  const options = await started({ resume: id }, { preset: { env: { CLAUDE_CONFIG_DIR: login } } });
+  expect(options).toMatchObject({ resume: id });
+  expect(options).not.toHaveProperty('sessionId');
 });
 
 /*
