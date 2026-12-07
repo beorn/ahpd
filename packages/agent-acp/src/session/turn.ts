@@ -91,6 +91,13 @@ export const notShown = (ctx: SessionContext, what: string): void => {
   );
 };
 
+/**
+ * What a person reads for the updates no turn showed: the count, in words, so
+ * a silent drop reads differently from an empty reply (#41364).
+ */
+export const unshownNotice = (count: number): string =>
+  `${String(count)} update${count === 1 ? '' : 's'} from the agent ${count === 1 ? 'was' : 'were'} not shown`;
+
 export const agentTurnOf = (update: { _meta?: { [key: string]: unknown } | null }): AgentTurnMark | undefined => {
   const mark = update._meta?.[AGENT_TURN_META];
   if (typeof mark !== 'object' || mark === null) return undefined;
@@ -697,6 +704,23 @@ export function createTurn(ctx: SessionContext): Turn {
        * and not from what it had spent before.
        */
       ctx.mapping = mappingFor(turnId, turn);
+      /*
+       * What no turn showed while this one was not running, said on the turn
+       * now starting (#41364): the tally stays the session's total, and the
+       * count the person has already been told is kept apart from it, so each
+       * dropped update is said once.
+       */
+      const unshown = ctx.outsideTurn - ctx.outsideTurnShown;
+      if (unshown > 0) {
+        ctx.outsideTurnShown = ctx.outsideTurn;
+        const part: Bag = {
+          kind: 'systemNotification',
+          content: unshownNotice(unshown),
+          _meta: { 'ahpd.unshownUpdates': unshown },
+        };
+        (turn.responseParts as Bag[]).push(part);
+        emit('chat', { type: 'chat/responsePart', turnId, part });
+      }
       /*
        * A model the server would not take ends the turn as a failed model
        * selection, the stage VS Code's host names for it, and leaves the

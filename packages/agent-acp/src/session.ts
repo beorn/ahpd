@@ -212,6 +212,7 @@ export function acpSession(
     mapping: undefined,
     agentTurnId: undefined,
     outsideTurn: 0,
+    outsideTurnShown: 0,
     outsideTurnWarnedAt: undefined,
     heldAgentTurns: [],
     endedAgentTurns: new Set(),

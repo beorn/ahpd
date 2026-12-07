@@ -195,6 +195,8 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
    * without a word.
    */
   outsideTurn: number;
+  /** How many of those the next prompted turn has already told the person, so each is said once (#41364). */
+  outsideTurnShown: number;
   /** When an update outside every turn was last logged: logged at most once a minute, with the running count. */
   outsideTurnWarnedAt: number | undefined;
   /**

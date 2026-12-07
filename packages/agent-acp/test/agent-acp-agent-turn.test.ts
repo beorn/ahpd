@@ -8,6 +8,7 @@ import { uriOf } from '@ahpd/sdk';
 import { createHost } from '../../sdk/src/host.js';
 import { acpAgent } from '../src/index.js';
 import { anyone, signIn } from './people.js';
+import { unshownNotice } from '../src/session/turn.js';
 import type { Peer } from '../../sdk/src/types/rpc.js';
 
 /*
@@ -204,6 +205,35 @@ it('reports the count of unshown updates in session snapshots and rate-limits th
   opened.splice(0);
   await client.handle({ method: 'disposeSession', params: { channel: uri } });
   expect(logged.some((one) => one.line.includes('3 updates outside every turn were not shown'))).toBe(true);
+});
+
+it('tells the person on the next turn how many updates were not shown, once, and counts it in words', async () => {
+  const { p, client, chatUri, path, readSession } = await afterTurn('selfturn stray three');
+  writeFileSync(join(path, 'send-stray-updates'), '');
+  await expect.poll(async () => (await readSession())._meta?.['ahpd/unshownUpdateCount'], { timeout: WAIT_MS }).toBe(3);
+  const prompt = (turnId: string, text: string) => client.handle({
+    method: 'dispatchAction',
+    params: {
+      channel: chatUri,
+      action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text, origin: { kind: 'user' } } },
+    },
+  });
+  const notices = (turnId: string) => of(actions(p, chatUri), turnId)
+    .filter((e) => e.action.type === 'chat/responsePart' && (e.action.part as { kind?: string } | undefined)?.kind === 'systemNotification')
+    .map((e) => e.action.part as { content?: string });
+  await prompt('t3', 'again');
+  await until(() => of(actions(p, chatUri), 't3').some((e) => e.action.type === 'chat/turnComplete'));
+  expect(notices('t3')).toMatchObject([{ content: '3 updates from the agent were not shown' }]);
+  const chat = (await client.handle({ method: 'subscribe', params: { channel: chatUri } })).snapshot.state as {
+    turns: { id: string; responseParts: { kind?: string; content?: string }[] }[];
+  };
+  expect(chat.turns.find((one) => one.id === 't3')?.responseParts
+    .some((one) => one.kind === 'systemNotification' && one.content === '3 updates from the agent were not shown')).toBe(true);
+  // Said once: the turn after it has nothing new to tell.
+  await prompt('t4', 'and again');
+  await until(() => of(actions(p, chatUri), 't4').some((e) => e.action.type === 'chat/turnComplete'));
+  expect(notices('t4')).toEqual([]);
+  expect(unshownNotice(1)).toBe('1 update from the agent was not shown');
 });
 
 it('ends a turn the server started itself when the session closes before it ends', async () => {
