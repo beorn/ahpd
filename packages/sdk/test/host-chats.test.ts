@@ -211,7 +211,7 @@ describe('a refused start', () => {
     return { client, p };
   };
 
-  it('reaches every subscriber with its reason, and no `chat/error` follows', async () => {
+  it('reaches every subscriber with its reason, and ends the turn it named', async () => {
     const host = createHost({
       path: WORK,
       agents: [echo({ path: WORK, pace: 0 })],
@@ -246,8 +246,12 @@ describe('a refused start', () => {
       const starts = actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted');
       expect(starts).toHaveLength(1);
       expect(starts[0]?.rejectionReason).toBe('g may not chat:send here');
-      // Its end is the refusal itself: a `chat/error` would be state.
-      expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/error')).toEqual([]);
+      // The turn the refused start named ends in the gate's words, so the client that keeps its start does
+      // not hold a turn that never finishes (G7, #39629). The name was not one the chat held.
+      const errors = actions(p, chatUri).filter((e) => e.action.type === 'chat/error');
+      expect(errors.map((e) => e.action)).toMatchObject([{
+        type: 'chat/error', turnId: 'g1', part: { kind: 'error', error: { errorType: 'rejected', message: 'g may not chat:send here' } },
+      }]);
     }
 
     // And the host kept no turn of it.

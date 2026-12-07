@@ -1471,6 +1471,41 @@ export function createHost(options: HostOptions): Host {
     const window = sender === undefined ? undefined : ctx.windows.get(sender)?.get(channel);
     if (window === undefined) peer.notify('action', refusal);
     else deliver(window, 'action', refusal);
+    /*
+     * A refused start ends the turn it started.
+     *
+     * The echo above is terminal for the client's own pending action, but a
+     * client keeps the start it sent until a turn ends, so one refused here
+     * would otherwise be a turn that never finishes (G7, #39629). The end is
+     * said only for a name this chat does not already hold: a reader without
+     * `chat:send` naming somebody else's running or finished turn has ended
+     * nothing, which is why the host-side end was dropped once (ahpio/ahpd#558).
+     * Said after the sender's echo, so a client reads the start-then-end order
+     * it always has.
+     * https://github.com/ahpio/ahpd/issues/558
+     */
+    if (action.type === 'chat/turnStarted') {
+      const turnId = String(action.turnId ?? '');
+      const state = ctx.stateOf(channel);
+      const turns = Array.isArray(state?.['turns']) ? (state['turns'] as { id?: unknown }[]) : [];
+      const active = state?.['activeTurn'] as { id?: unknown } | undefined;
+      if (turnId !== '' && !turns.some((one) => one.id === turnId) && active?.id !== turnId) {
+        const error = { errorType: 'rejected', message: reason };
+        const end = { type: 'chat/error', turnId, duration: 0, part: { kind: 'error', error } };
+        // Said as this host's, not a backend's: a chat running another turn drops an originless end of a
+        // turn it does not hold as stale, which is exactly the case a refused start arrives in.
+        dispatch(channel, end, { clientId: '', clientSeq: 0 });
+        /*
+         * A client the gate refused this channel's subscription is not on the subscribers' broadcast above,
+         * and the start it keeps is still its own to end: it is told under its own connection, through the
+         * same road as the refusal's echo. A subscriber hears the broadcast and is not told twice.
+         */
+        if (sender !== undefined && !sender.activeSubscriptions.has(channel)) {
+          peer.notify('action', { channel, action: end, serverSeq: ctx.serverSeq, origin: { clientId: '', clientSeq: 0 } });
+        }
+        ctx.raiseTurnEnd({ session: ctx.sessionFor(channel), channel, turnId, reason: { kind: 'rejected', error, recoverable: true } });
+      }
+    }
   };
   /**
    * Let a watch's watchers go once nobody has listened to them for VS Code's

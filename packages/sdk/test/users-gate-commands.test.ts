@@ -46,8 +46,8 @@ const holding = async (made: ReturnType<typeof host>, id: string, granted: Grant
   const refused = () => seen.seen
     .filter((one) => one.method === 'action' && typeof one.params.rejectionReason === 'string')
     .map((one) => `${String(one.params.channel)}: ${String(one.params.rejectionReason)}`);
-  const send = async (channel: string, action: Bag) => {
-    client.handle({ method: 'dispatchAction', params: { channel, action } });
+  const send = async (channel: string, action: Bag, clientSeq = 0) => {
+    client.handle({ method: 'dispatchAction', params: { channel, action, clientSeq } });
     await new Promise((resolve) => setTimeout(resolve, 20));
   };
   return { client, seen, refused, send };
@@ -609,12 +609,13 @@ it('takes the capability away the moment the credential is given back', async ()
 });
 
 /*
- * A refused start is said back to its client with `rejectionReason`, and that
- * echo is terminal: the client rolls its own start back (ahpio/ahpd#558). The
- * host ends no turn for it, so a reader who may not speak cannot end a turn by
- * naming it - a running turn of another person keeps running.
+ * A refused start is said back to its client with `rejectionReason`, and it
+ * also ends the turn it started, so a client that keeps its start does not hold
+ * one that never finishes (G7, #39629). A name the chat already holds is not
+ * touched: a reader who may not speak cannot end a running turn by naming it
+ * (ahpio/ahpd#558), and a finished one keeps its history.
  */
-it('lets no refused start end a running turn by naming it', async () => {
+it('ends the turn a refused start named, unless the chat already holds that turn', async () => {
   const made = host({ users: directory({}), agents: [{ ...echo({ path: root, pace: 400 }), provider: 'claude', displayName: 'Claude' }], automations: memoryAutomations() });
   const owner = await holding(made, 'o', ['session:write', 'session:read', 'session:create', 'chat:create', 'chat:send', 'chat:turns']);
   expect(await call(owner.client, 'createSession', { channel: 'ahp-session:/one', provider: 'claude' })).toHaveProperty('result');
@@ -631,13 +632,27 @@ it('lets no refused start end a running turn by naming it', async () => {
   // `session:others` so the refusal is the chat's grant, not the session's owner (#39713 row 4).
   const guest = await holding(made, 'g', ['session:read', 'session:others']);
   await guest.client.handle({ method: 'subscribe', params: { channel: 'ahp-chat:/one' } });
-  await guest.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'o1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'x' } });
-  await guest.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'g1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'y' } });
+  await guest.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'o1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'x' } }, 1);
+  await guest.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'g1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'y' } }, 2);
 
-  // Both starts are refused to the guest, and neither ends a turn for anybody.
+  // Both starts are refused to the guest. Naming the owner's running turn ends nothing; the guest's own
+  // start is ended in the gate's words, which its client keeps until a turn ends.
   expect(guest.refused()).toEqual(['ahp-chat:/one: g may not chat:send here', 'ahp-chat:/one: g may not chat:send here']);
   expect(endsOf('o1')).toEqual([]);
-  expect(endsOf('g1')).toEqual([]);
+  expect(endsOf('g1')).toMatchObject([{ action: { type: 'chat/error', turnId: 'g1', part: { kind: 'error', error: { errorType: 'rejected', message: 'g may not chat:send here' } } } }]);
+
+  // A person the gate refuses the channel's subscription is not on its broadcast, and the start they keep
+  // is still theirs to end: the end takes the refusal's own road, onto their connection.
+  const stranger = await holding(made, 'n', ['session:read']);
+  expect(await call(stranger.client, 'subscribe', { channel: 'ahp-chat:/one' })).toMatchObject({ code: -32009 });
+  await stranger.send('ahp-chat:/one', { type: 'chat/turnStarted', turnId: 'n1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'z' } }, 1);
+  expect(stranger.refused()).toEqual(['ahp-chat:/one: n may not chat:send here']);
+  expect(stranger.seen.seen
+    .filter((one) => one.method === 'action')
+    .map((one) => one.params as { action: Bag })
+    .filter((one) => one.action.type === 'chat/error' && one.action.turnId === 'n1')).toMatchObject([
+    { action: { type: 'chat/error', turnId: 'n1', part: { kind: 'error', error: { errorType: 'rejected', message: 'n may not chat:send here' } } } },
+  ]);
 });
 
 /**
