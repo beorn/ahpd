@@ -1227,8 +1227,19 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
          * would hide it.
          */
         const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch((why: unknown) => {
-          const neverUsed = ctx.neverSpoken && held.length === 0 && ctx.turns.length === 0 && replay.length === 0 && isNoRollout(why, reopen);
-          if (neverUsed) return undefined;
+          /*
+           * #41520 (@dev/11): "this server holds no such conversation" is the ordinary answer for a session nobody ever
+           * spoke in, and every ACP server says it in its own dialect - Codex's `no rollout found for thread id` and
+           * the protocol's own `resourceNotFound` are the same fact. A never-spoken session whose backend holds nothing
+           * starts a fresh conversation, page mode included; every other missing id stays the failure it was, because a
+           * conversation some turn was spoken into is a conversation lost.
+           */
+          const neverUsed = ctx.neverSpoken && held.length === 0 && ctx.turns.length === 0 && replay.length === 0
+            && (isNoRollout(why, reopen) || bag(why).code === NOT_FOUND);
+          if (neverUsed) {
+            options.log?.(`${provider}: this server holds no conversation named "${reopen}" and the session was never spoken in, so a new conversation is opened and the host's turns stay on screen`, 'warn');
+            return undefined;
+          }
           const legacy = start.sessionConversation === undefined && !died && reopen === idOf(start.uri);
           if (!legacy || bag(why).code !== NOT_FOUND) throw why;
           options.log?.(`${provider}: this server holds no conversation named "${reopen}", which is the host's own id for this session, so a new conversation is opened and the host's turns stay on screen`, 'warn');

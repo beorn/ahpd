@@ -2173,6 +2173,12 @@ const onLine = (line) => {
     return;
   }
 
+  // #41520: a server that says "not there" the way ACP's own RequestError does, for a session it never held.
+  if ((message.method === 'session/load' || message.method === 'session/resume') && process.argv.includes('--load-not-found')) {
+    write({ jsonrpc: '2.0', id: message.id, error: { code: -32002, message: `Resource not found: ${message.params?.sessionId}` } });
+    return;
+  }
+
   // #35117: the native id can exist while its never-materialized rollout cannot be loaded or resumed.
   if ((message.method === 'session/load' || message.method === 'session/resume') && process.argv.includes('--no-rollout')) {
     write({ jsonrpc: '2.0', id: message.id, error: {

@@ -2058,6 +2058,18 @@ it('uses positive no-rollout provenance for an ephemeral read and only the first
   expect(requests(log).filter((one) => one.method === 'session/new')).toHaveLength(1);
 });
 
+// #41520 (@dev/11): a page session that never wrote a transcript answers ACP's own resourceNotFound, which is the
+// same fact as Codex's "no rollout found" — a conversation nobody spoke in is not a conversation lost. It starts one.
+it('opens a fresh conversation when the ACP server does not hold a never-spoken session', async () => {
+  const { agent, log } = backend(['--load-not-found']);
+  const native = 'page-session-never-spoken';
+  const { session, watch } = await start(agent, 'page-never-spoken', { resume: native, neverSpoken: true, beforePrompt: () => {} });
+  expect(session.agentId()).not.toBe(native);
+  expect(requests(log).filter((one) => one.method === 'session/new')).toHaveLength(1);
+  await runTurn(session, watch, 'first', 'hi');
+  expect(watch.endings()).toEqual(['chat/turnComplete']);
+});
+
 // AC1: persistence failure must prevent an actual ACP prompt, even after opening minted a native id.
 it('dispatches no provider prompt before a failed durable barrier can be retried', async () => {
   const { agent, log } = backend(['--no-rollout']);
