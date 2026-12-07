@@ -378,9 +378,15 @@ const LEGACY: Record<string, Grant> = { 'users:read': 'user:read', 'users:write'
  * session's group of the same name for a chat - never by holding each
  * operation in it: `chat:send` does not hold `chat:write`, and the answer
  * cannot widen by being spelled the long way.
+ *
+ * `session:others` is held only by its own name or by `*:*`: reading or
+ * ending a session somebody else owns crosses that owner's privacy, so no
+ * wildcard over sessions hands it out, and a plugin that needs it says so in
+ * its record (#41798, @cto 2ed756c9).
  */
 export const holds = (held: ReadonlySet<string>, grant: Grant): boolean => {
   if (held.has(grant) || held.has('*:*')) return true;
+  if (grant === 'session:others') return false;
   const at = grant.indexOf(':');
   const subject = grant.slice(0, at);
   const operation = grant.slice(at + 1);
