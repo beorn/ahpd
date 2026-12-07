@@ -297,6 +297,17 @@ export const knownAgents: Record<string, KnownAgent> = {
       { name: 'CLINE_DIR', description: 'The config folder', secret: false },
     ],
   },
+  agy: {
+    id: 'agy',
+    name: 'Antigravity',
+    site: 'https://antigravity.google',
+    company: 'https://google.com',
+    command: 'agy',
+    // No install line: none was copied from Google's docs, so a person is shown the page.
+    page: 'https://antigravity.google',
+    // The sign-in is the Google login agy keeps under HOME (`agy --login`); no variable is documented for it here.
+    variables: [],
+  },
   omp: {
     id: 'omp',
     name: 'omp',

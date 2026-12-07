@@ -287,6 +287,15 @@ export const presets: Record<string, AcpPreset> = {
     ...rowOf('cline'),
     args: ['--acp'],
   },
+  agy: {
+    ...rowOf('agy'),
+    // `agy acp` (Antigravity 1.5.25) serves ACP over stdio. It signs in with the
+    // Google login under HOME, takes the session's MCP servers, and switches
+    // model on `session/set_model` (`gemini-4-neon-medium` sets model
+    // gemini-4-neon, thought_level medium): measured 2026-12-06 for #41547. It has
+    // no machine part, so it runs on a host that has agy signed in.
+    args: ['acp'],
+  },
   omp: {
     ...rowOf('omp'),
     args: ['acp'],

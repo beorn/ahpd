@@ -262,12 +262,14 @@ it('offers every shipped row as a template, with a field per variable its vendor
 });
 
 // A shim on PATH is a POSIX executable, hence the skip where there is no such thing.
-it.skipIf(!posix)('runs cline and omp the way their rows say', async () => {
+it.skipIf(!posix)('runs cline, omp and agy the way their rows say', async () => {
   const { kind } = await load();
   const cline = await spawnOf(kind, 'cline');
   const omp = await spawnOf(kind, 'omp');
+  const agy = await spawnOf(kind, 'agy');
   expect([cline.name, cline.argv]).toEqual(['cline', ['--acp']]);
   expect([omp.name, omp.argv]).toEqual(['omp', ['acp']]);
+  expect([agy.name, agy.argv]).toEqual(['agy', ['acp']]);
 });
 
 it.skipIf(!posix)('stops amp checking for updates, as the row does', async () => {
