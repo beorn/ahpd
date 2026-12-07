@@ -27,8 +27,8 @@
  */
 
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute } from 'node:path';
 import { constants, hostname } from 'node:os';
 import { scopeOf } from '@ahpd/sdk';
 import { vaultPath } from '../config.js';
@@ -179,6 +179,11 @@ export interface ExecOptions {
   /** How long the program's group gets between the stop signal and SIGKILL; {@link PROGRAM_STOP_GRACE_MS}. */
   readonly stopGraceMs?: number;
   /**
+   * The members a stop still sees running; {@link runningGroupMembers} unless a test must name a survivor it cannot
+   * spawn. The wrapper's decision to keep or remove its token reads exactly this answer.
+   */
+  readonly readMembers?: (pgid: number, excludePid?: number) => readonly number[];
+  /**
    * The group this start owns, read when a stop needs it. Production calls {@link ownProgramGroup}; a test names one,
    * because an in-process test leads no group and must never stop the runner's.
    */
@@ -226,6 +231,8 @@ export interface ProgramStopReceipt {
   /** No RUNNING member of the group remains. A zombie is not a running member. */
   readonly stopped: boolean;
   readonly escalated: boolean;
+  /** The pids still running when the stop gave up; the survivor line names them. Empty when stopped. */
+  readonly survivors: readonly number[];
 }
 
 /**
@@ -356,13 +363,81 @@ export async function stopProgramGroup(pgid: number, options: ProgramStopOptions
       await sleep(pollMs);
     }
   };
-  if (alive().length === 0) return { stopped: true, escalated: false };
+  if (alive().length === 0) return { stopped: true, escalated: false, survivors: [] };
   signalProgramGroup(pgid, first);
-  if (await waitGone(graceMs)) return { stopped: true, escalated: false };
+  if (await waitGone(graceMs)) return { stopped: true, escalated: false, survivors: [] };
   for (const pid of alive()) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* gone between the read and the signal */ }
   }
-  return { stopped: await waitGone(settleMs), escalated: true };
+  const survivors = alive();
+  return { stopped: survivors.length === 0, escalated: true, survivors };
+}
+
+/**
+ * One child-identity store's sweep. A token is kept for a survivor only while the process group that start led still
+ * has running members; everything else in the store is a start that is over. The pre-fix wrapper removed a start's
+ * token even when survivors ran, and left 1300+ directories behind doing it.
+ *
+ * Liveness is read from the token itself: hab signs the start's `via.pid`, and a start's wrapper leads the program's
+ * process group, so that pid IS the group id — the group survives its leader, which is what a survivor is. A directory
+ * whose tokens cannot be read is KEPT (`cannot read` is never `dead`) and named so the caller can say it.
+ */
+export interface ChildIdentitySweep {
+  readonly root: string;
+  readonly removed: readonly string[];
+  readonly kept: readonly string[];
+  readonly unreadable: readonly string[];
+}
+
+export function sweepChildIdentities(root: string, options: { readonly readMembers?: (pgid: number, excludePid?: number) => readonly number[] } = {}): ChildIdentitySweep {
+  const readMembers = options.readMembers ?? runningGroupMembers;
+  const removed: string[] = [];
+  const kept: string[] = [];
+  const unreadable: string[] = [];
+  let entries: import('node:fs').Dirent[];
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return { root, removed, kept, unreadable }; }
+  for (const entry of entries) {
+    // A child identity is one 64-hex start id; anything else in the store is not this sweep's to remove.
+    if (!entry.isDirectory() || !/^[0-9a-f]{64}$/u.test(entry.name)) continue;
+    const path = `${root}/${entry.name}`;
+    let names: string[];
+    try { names = readdirSync(path); } catch { unreadable.push(path); continue; }
+    const tokens = names.filter((name) => name.startsWith('hab-id-token'));
+    if (tokens.length === 0) {
+      // An EMPTY start home is the old remove-on-exit wrapper's litter. Anything else is unknown: keep and name it.
+      if (names.length === 0) {
+        rmSync(path, { recursive: true, force: true });
+        removed.push(path);
+      }
+      else unreadable.push(path);
+      continue;
+    }
+    let live = false;
+    let parsed = false;
+    for (const token of tokens) {
+      const pgid = tokenGroupId(`${path}/${token}`);
+      if (pgid === undefined) continue;
+      parsed = true;
+      if (readMembers(pgid).length > 0) { live = true; break; }
+    }
+    if (live) kept.push(path);
+    else if (parsed) { rmSync(path, { recursive: true, force: true }); removed.push(path); }
+    else unreadable.push(path);
+  }
+  return { root, removed, kept, unreadable };
+}
+
+/** The process group a minted token belongs to: the start's wrapper pid, which leads the program's group (`via.pid`). */
+function tokenGroupId(file: string): number | undefined {
+  let text: string;
+  try { text = readFileSync(file, 'utf8'); } catch { return undefined; }
+  const body = text.split('.')[1];
+  if (body === undefined) return undefined;
+  try {
+    const claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as { via?: { pid?: unknown } };
+    const pid = claims.via?.pid;
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 0 ? pid : undefined;
+  } catch { return undefined; }
 }
 
 /** What the hab signer is reached through (#39156 B); a test names its own. */
@@ -491,6 +566,7 @@ export function habMintChild(options: HabMintOptions = {}): MintChild {
  */
 export async function secretsExec(words: readonly string[], options: ExecOptions = {}): Promise<ExecEnd> {
   const say = options.stderr ?? ((text: string) => { process.stderr.write(text); });
+  const startedAt = new Date().toISOString();
   const machine = options.machine ?? hostname();
   const line = readExecLine(words);
   if (typeof line === 'string') {
@@ -558,6 +634,15 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
     }
     minted = identity;
     environment.HAB_ID_TOKEN_FILE = identity.tokenFile;
+    // The store this start mints into also holds every earlier start's token. Sweep it now, while this start's own
+    // group is live, so a kept survivor's token goes once its group is empty and the home the old remove-on-exit
+    // wrapper left behind goes too. A path that is not named `child-identities` is never swept.
+    const store = dirname(dirname(identity.tokenFile));
+    if (basename(store) === 'child-identities') {
+      const swept = sweepChildIdentities(store, options.readMembers === undefined ? {} : { readMembers: options.readMembers });
+      if (swept.removed.length > 0) say(`ahpd secrets exec ${line.service}: swept ${String(swept.removed.length)} child identity director${swept.removed.length === 1 ? 'y' : 'ies'} whose process group is gone (${String(swept.kept.length)} kept)\n`);
+      for (const path of swept.unreadable) say(`ahpd secrets exec ${line.service}: child identity ${path} cannot be read, so it is kept; its start may still be running\n`);
+    }
   }
   const spawn = options.spawn ?? nodeSpawn;
   const assigned = Object.fromEntries(line.set ?? []);
@@ -590,8 +675,10 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
       stdio: 'inherit',
       env: { ...environment, ...assigned, ...values },
     });
-    // The token belongs to this start: it is removed when the child ends, so a dead child leaves no identity behind
-    // and the next start mints a new one.
+    // The token belongs to this start: it is removed once the whole group this start leads is proven stopped, so a
+    // dead child leaves no identity behind and the next start mints a new one. A group that outlives SIGKILL keeps
+    // its token: removing it under a live tree turns every later read by that tree into ENOENT (measured: a
+    // yrd-hightea tree outlived restarts and its notify rows failed silently for hours).
     const discard = (): void => {
       if (minted === undefined) return;
       try { unlinkSync(minted.tokenFile); } catch { /* already gone, or the child removed it */ }
@@ -601,11 +688,13 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
     let stopping: Promise<ProgramStopReceipt> | undefined;
     const stopGroup = (first?: NodeJS.Signals): Promise<ProgramStopReceipt> => {
       const target = readOwnGroup()?.pgid ?? own?.pgid;
-      if (target === undefined) return Promise.resolve({ stopped: true, escalated: false });
+      if (target === undefined) return Promise.resolve({ stopped: true, escalated: false, survivors: [] });
+      const readMembers = options.readMembers;
       stopping ??= stopProgramGroup(target, {
         graceMs: stopGraceMs,
         excludePid: process.pid,
         ...(first === undefined ? {} : { first }),
+        ...(readMembers === undefined ? {} : { readMembers }),
       });
       return stopping;
     };
@@ -631,10 +720,17 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
       // survivor was left (#39545, measured: the token file survived a supervisor death until this moved).
       const receipt = await stopGroup();
       for (const signal of signals) process.off(signal, pass);
-      if (!receipt.stopped) {
-        say(`ahpd secrets exec ${line.service}: the program's process group ${String(group)} still has running members after SIGKILL; the next start will mint a child beside them\n`);
+      if (receipt.stopped) {
+        discard();
       }
-      discard();
+      else {
+        // A survivor still holds this token's path, so removing it would turn that live process's every later read
+        // into ENOENT. The token names a generation hab already refuses to mint from, so keeping it changes no
+        // authority; it only keeps the survivor's own reads working until the survivor dies.
+        const kept = minted === undefined ? '' : `, and this start's token ${minted.tokenFile} is kept so they can still read it`;
+        const start = `${line.service}${line.child === undefined ? '' : ` child ${line.child}`} at ${startedAt}`;
+        say(`ahpd secrets exec ${line.service}: the program's process group ${String(group)} still has running members after SIGKILL: pid tree ${receipt.survivors.join(', ')} from the start of ${start}; the next start will mint a child beside them${kept}\n`);
+      }
       resolve(end);
     };
     if (startedUnder !== undefined) {

@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_SUPERVISOR_GONE, EXIT_USAGE, readExecLine, secretsExec, signalProgramMembers, stopProgramGroup, withResidentIdentity } from '../src/commands/secrets.js';
+import { EXIT_NO_IDENTITY, EXIT_NO_PROGRAM_GROUP, EXIT_NO_VALUE, EXIT_SUPERVISOR_GONE, EXIT_USAGE, readExecLine, secretsExec, signalProgramMembers, stopProgramGroup, sweepChildIdentities, withResidentIdentity } from '../src/commands/secrets.js';
 
 /*
  * #38277 slice 2: the secrets wrapper process-compose starts a program
@@ -553,6 +553,81 @@ it('stops the work a crashed program left behind before it answers, so no orphan
   expect(holdersOf(tokenFile)).toEqual([]);
 });
 
+it('keeps the minted token when the program\'s group survives SIGKILL, so a live survivor keeps its identity', async () => {
+  const tokenFile = join(dir, 'child-token');
+  writeFileSync(tokenFile, 'token', { mode: 0o600 });
+  // A real survivor cannot be spawned reliably in-process, and must not be: the stop's own member read names one,
+  // so the receipt is exactly what a live tree produces. The pid is unroutable, so the SIGKILL wave is a caught
+  // ESRCH and never a signal to the test runner.
+  const survivor = 4_194_303;
+  const end = await secretsExec(['yrd', '--child', 'yrd', '--', command()], options({
+    readMembers: () => [survivor],
+    stopGraceMs: 20,
+    mintChild: async () => ({ actor: 'yrd', kind: 'service' as const, tokenFile }),
+  }));
+  expect(end).toEqual({ code: 0 });
+  expect(said.join('')).toContain('still has running members after SIGKILL');
+  // Loud names both the pid tree and the start, so the survivor escape is one defect a reader can follow.
+  expect(said.join('')).toContain(`pid tree ${survivor}`);
+  expect(said.join('')).toContain('from the start of yrd child yrd at');
+  expect(said.join('')).toContain('is kept so they can still read it');
+  expect(existsSync(tokenFile)).toBe(true);
+});
+
+/** A minted token as hab signs it: the start's wrapper pid is in the claims, and the wrapper leads its group. */
+const tokenFor = (pid: number): string => `h.${Buffer.from(JSON.stringify({ via: { pid } })).toString('base64url')}.s`;
+
+it('sweeps a kept token once its group is empty, and keeps the one whose group still runs', () => {
+  const root = join(dir, 'child-identities');
+  const live = join(root, 'a'.repeat(64));
+  const dead = join(root, 'b'.repeat(64));
+  const empty = join(root, 'c'.repeat(64));
+  mkdirSync(live, { recursive: true });
+  mkdirSync(dead, { recursive: true });
+  mkdirSync(empty, { recursive: true });
+  writeFileSync(join(live, 'hab-id-token.g0'), tokenFor(111_111), { mode: 0o600 });
+  writeFileSync(join(dead, 'hab-id-token.g0'), tokenFor(222_222), { mode: 0o600 });
+  const swept = sweepChildIdentities(root, { readMembers: (pgid) => (pgid === 111_111 ? [4242] : []) });
+  expect(swept.kept).toEqual([live]);
+  expect(swept.removed.slice().sort()).toEqual([dead, empty].sort());
+  expect(existsSync(join(live, 'hab-id-token.g0'))).toBe(true);
+  expect(existsSync(dead)).toBe(false);
+  expect(existsSync(empty)).toBe(false);
+});
+
+it('keeps a child identity whose token cannot be read, so a failed read never deletes a live start', () => {
+  const root = join(dir, 'child-identities');
+  const bad = join(root, 'd'.repeat(64));
+  mkdirSync(bad, { recursive: true });
+  writeFileSync(join(bad, 'hab-id-token.g0'), 'not-a-jwt', { mode: 0o600 });
+  const swept = sweepChildIdentities(root, { readMembers: () => [] });
+  expect(swept.kept).toEqual([]);
+  expect(swept.unreadable).toEqual([bad]);
+  expect(existsSync(join(bad, 'hab-id-token.g0'))).toBe(true);
+});
+
+it('sweeps the child-identity store at the next start, so a dead start\'s token does not leak', async () => {
+  const root = join(dir, 'child-identities');
+  const dead = join(root, 'b'.repeat(64));
+  const empty = join(root, 'c'.repeat(64));
+  mkdirSync(dead, { recursive: true });
+  mkdirSync(empty, { recursive: true });
+  writeFileSync(join(dead, 'hab-id-token.g0'), tokenFor(333_333), { mode: 0o600 });
+  const own = join(root, 'e'.repeat(64));
+  mkdirSync(own, { recursive: true });
+  const tokenFile = join(own, 'hab-id-token.g0');
+  writeFileSync(tokenFile, tokenFor(444_444), { mode: 0o600 });
+  const end = await secretsExec(['yrd', '--child', 'yrd', '--', command()], options({
+    mintChild: async () => ({ actor: 'yrd', kind: 'service' as const, tokenFile }),
+    // The new token's start leads a live group; the dead start does not.
+    readMembers: (pgid: number) => (pgid === 444_444 ? [process.pid] : []),
+  }));
+  expect(end).toEqual({ code: 0 });
+  expect(existsSync(dead)).toBe(false);
+  expect(existsSync(empty)).toBe(false);
+  expect(said.join('')).toContain('swept 2 child identity directories whose process group is gone (1 kept)');
+});
+
 it('stops the program when the supervisor that started it is gone, so nothing runs untracked', async () => {
   writeFileSync(join(dir, 'tree.cjs'), TREE);
   const tokenFile = join(dir, 'child-token');
@@ -647,7 +722,7 @@ it('stops a group that outlives the grace by SIGKILL, and a group process-compos
   try {
     await waitFor(() => existsSync(ready));
     const receipt = await stopProgramGroup(stubborn.pid!, { graceMs: 150, settleMs: 2_000, pollMs: 25 });
-    expect(receipt).toEqual({ stopped: true, escalated: true });
+    expect(receipt).toEqual({ stopped: true, escalated: true, survivors: [] });
     await waitFor(() => groupRunning(stubborn.pid!).length === 0);
     expect(groupRunning(stubborn.pid!)).toEqual([]);
   } finally {
