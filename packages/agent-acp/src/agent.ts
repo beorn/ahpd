@@ -161,7 +161,11 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
     try {
       now = options.presetOf?.() ?? options;
     }
-    catch {
+    catch (error: unknown) {
+      options.log?.(
+        `${provider}: the record cannot be read (${error instanceof Error ? error.message : String(error)}), so a session starts on it as it was built; its next turn refuses it`,
+        'warn',
+      );
       now = options;
     }
     return {

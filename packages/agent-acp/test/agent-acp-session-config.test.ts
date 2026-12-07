@@ -95,6 +95,21 @@ it('refuses a record model against a server that names no models at all', async 
     .rejects.toThrow('acp names no models, so it cannot hold the model its record names, fast');
 });
 
+it('says so when the record cannot be read for a session\'s defaults, and answers with the record as it was built', () => {
+  const lines: string[] = [];
+  const agent = acpAgent({
+    command: 'node',
+    provider: 'acp',
+    sessionConfig: { thinking: 'deep' },
+    log: (line) => { lines.push(line); },
+    presetOf: () => { throw new Error('acp.sessionConfig is not an object of option ids'); },
+  });
+  expect(agent.defaults()).toEqual({ 'acp.thinking': 'deep' });
+  expect(lines).toEqual([
+    'acp: the record cannot be read (acp.sessionConfig is not an object of option ids), so a session starts on it as it was built; its next turn refuses it',
+  ]);
+});
+
 it('refuses a sessionConfig key that is the model or the mode, naming the field to use instead', () => {
   expect(() => acpAgent({ command: 'node', sessionConfig: { model: 'fast' } }))
     .toThrow('sessionConfig.model: a record names its model in `model`, not in sessionConfig');
