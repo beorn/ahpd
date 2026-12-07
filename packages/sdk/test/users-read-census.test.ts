@@ -77,7 +77,7 @@ const ALLOWED: readonly Entry[] = [
   ['host/spawn.ts', 'const personRules = options.users === undefined || options.personPermissionsDir === undefined ? undefined : filePersonRules(options.personPermissionsDir);', 'identity', "where a person's rules are kept"],
   ['host/spawn.ts', 'if (options.users === undefined) return true;', 'grant', "a session's owner, not a connection (806f0ee5)", 3],
   ['host/spawn.ts', 'people: options.users !== undefined,', 'identity', 'whether the host has people'],
-  ['host/spawn.ts', 'reach: reachOfCaller(who, ctx.options.users !== undefined),', 'grant', "a declared tool path is held to the caller's own file rules (bounded) or trusted like the host (unbounded), through reachOfCaller (#39713 slice 2); the same read also names the actor the tool doors' access lines carry"],
+  ['host/spawn.ts', 'reach: reachOfCaller(acting, ctx.options.users !== undefined),', 'grant', "a declared tool path is held to the caller's own file rules (bounded) or trusted like the host (unbounded), through reachOfCaller on what actingFor answers for the owner (#39713 slice 2, #41798); the same read also names the actor the tool doors' access lines carry"],
   ['host/tooling.ts', 'if (options.users === undefined) return undefined;', 'identity', "the person a chat's turn acts for"],
   ['host/tooling.ts', 'const hasDirectory = options.users !== undefined;', 'grant', 'mayUseAgent, which asks heldToGrants'],
   ['host/tooling.ts', 'if (!heldToGrants(caller, options.users !== undefined)) return true;', 'grant', 'callerMay, a sessionless tool call, through heldToGrants'],

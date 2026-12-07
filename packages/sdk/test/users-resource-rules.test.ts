@@ -257,7 +257,7 @@ it('bounds a role that names a folder rule with no file grant, and still widens 
   }));
   const users = fileUsers({ path: usersPath });
   const who = await users.verify(await users.mint('ana'));
-  const reach = reachOfCaller(who, true);
+  const reach = reachOfCaller(who === undefined ? undefined : { principal: who }, true);
   expect(reach.kind).toBe('bounded');
   if (reach.kind !== 'bounded') throw new Error('unreachable');
   const inside = resolveTarget(join(open, 'inside.txt'));
@@ -269,5 +269,5 @@ it('bounds a role that names a folder rule with no file grant, and still widens 
   await users.addRole('wide', ['file:get']);
   await users.add('bo', ['sessioner', 'wide']);
   const bo = await users.verify(await users.mint('bo'));
-  expect(reachOfCaller(bo, true)).toEqual({ kind: 'unbounded' });
+  expect(reachOfCaller(bo === undefined ? undefined : { principal: bo }, true)).toEqual({ kind: 'unbounded' });
 });

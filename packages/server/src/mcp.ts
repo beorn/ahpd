@@ -114,7 +114,7 @@ export function mcpHandler(options: McpOptions): RequestHandler {
             who: called.caller.principal?.id ?? 'unknown',
             actor: actorOf(called.caller.principal?.id ?? 'unknown',
               called.caller.principal === undefined ? {} : { principal: called.caller.principal }),
-            reach: reachOfCaller(called.caller.principal, options.caller.users !== undefined),
+            reach: reachOfCaller(called.caller.principal === undefined ? undefined : { principal: called.caller.principal }, options.caller.users !== undefined),
           }),
     };
     if (called.caller.kind === 'root') {

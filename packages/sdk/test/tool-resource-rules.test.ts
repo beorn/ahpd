@@ -262,16 +262,19 @@ it('answers broken, never unbounded, for a caller the users file cannot speak fo
   const directory = { fileReach: () => ({ kind: 'unbounded' as const }) };
   // No users directory: nobody to bound, as every gate answers.
   expect(reachOfCaller(undefined, false)).toEqual({ kind: 'unbounded' });
-  expect(reachOfCaller({ id: 'ana', roles: [], can: () => true }, false)).toEqual({ kind: 'unbounded' });
-  // A users directory, and nobody this host can name.
+  expect(reachOfCaller({ principal: { id: 'ana', roles: [], can: () => true } }, false)).toEqual({ kind: 'unbounded' });
+  // A users directory, and an owner nobody answers for.
   expect(reachOfCaller(undefined, true).kind).toBe('broken');
+  // A users directory, and the host's own, a plugin's or an unowned session:
+  // it acts as the host, as actingFor answers (#41798).
+  expect(reachOfCaller({ root: true }, true)).toEqual({ kind: 'unbounded' });
   // A users directory, and a principal that does not answer.
   const mute = { id: 'bo', roles: [], can: () => true };
-  const said = reachOfCaller(mute, true);
+  const said = reachOfCaller({ principal: mute }, true);
   expect(said.kind).toBe('broken');
   expect('problem' in said && said.problem).toContain('user bo has no answer');
   // The directory's own principal answers what it holds.
-  expect(reachOfCaller({ id: 'cy', roles: [], can: () => true, ...directory }, true)).toEqual({ kind: 'unbounded' });
+  expect(reachOfCaller({ principal: { id: 'cy', roles: [], can: () => true, ...directory } }, true)).toEqual({ kind: 'unbounded' });
 });
 
 it('holds the host\'s own declared tools to the rules: ahp_resource and create_session', async () => {

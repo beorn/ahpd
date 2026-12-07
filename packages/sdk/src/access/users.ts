@@ -563,16 +563,24 @@ const hashOf = (token: string): string =>
   `sha256:${createHash('sha256').update(token, 'utf8').digest('hex')}`;
 
 /**
- * What a call reaches, from the person behind it, with the fail-closed answer.
+ * What a call reaches, from whom it acts for, with the fail-closed answer.
  *
- * `unbounded` is a host with no users directory - nobody to bound, as every
- * gate answers there. Everywhere else the answer is the person's own, and a
- * person this host cannot name, or one whose principal does not answer, is
- * refused rather than handed the disk: the rules exist so that silence is
- * never a declaration (#39713 slice 2).
+ * `acting` is what the host's `actingFor` answers for the call's owner, the
+ * one home of that mapping (#41798): the host's own session, a plugin's and
+ * one nobody owns act as the host and reach what the host does, as on a host
+ * with no users directory - nobody to bound, as every gate answers there.
+ * A person's call reaches that person's own answer, and an owner nobody
+ * answers for, or a person whose principal does not answer, is refused rather
+ * than handed the disk: the rules exist so that silence is never a
+ * declaration (#39713 slice 2).
  */
-export const reachOfCaller = (person: Principal | undefined, hasUsers: boolean): ResourceRuleAnswer => {
+export const reachOfCaller = (
+  acting: { readonly root: true } | { readonly principal: Principal } | undefined,
+  hasUsers: boolean,
+): ResourceRuleAnswer => {
   if (!hasUsers) return { kind: 'unbounded' };
+  if (acting !== undefined && 'root' in acting) return { kind: 'unbounded' };
+  const person = acting?.principal;
   if (person === undefined) return { kind: 'broken', problem: 'this host has a users directory, and nobody it can name owns this call' };
   if (person.fileReach === undefined) return { kind: 'broken', problem: `user ${person.id} has no answer for what a file call reaches` };
   return person.fileReach();
