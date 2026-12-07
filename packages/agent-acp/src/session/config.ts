@@ -620,18 +620,66 @@ export function createConfig(ctx: SessionContext): Config {
    * own in force, which the open then says to every client: a session running
    * with another value is better than no session, so each is a line in the log
    * and the open goes on.
+   *
+   * #41590 (@cto dae43eef): that holds for a client's choice, not the record's.
+   * A value still at what the record declared - its `model`, or a
+   * `sessionConfig` option - is the host owner's configuration, and the open
+   * fails naming what the server does offer, as `authenticate` does: a session
+   * on a value nobody chose is how a record's `gemini-4-neon-medium` ran on
+   * agy's default. And a start value that is not this server's to set is named
+   * once per open, never skipped without a word.
    */
   const sendAsked = async (
     held: { connection: AcpConnection; sessionId: string },
     asked: Record<string, unknown>,
   ): Promise<void> => {
+    const pinned = new Map<string, unknown>([
+      ...(ctx.options.model === undefined ? [] : [['model', ctx.options.model] as const]),
+      ...Object.entries(ctx.options.sessionConfig ?? {}).map(([id, value]) => [`${prefix}${id}`, value] as const),
+    ]);
+    const notOurs: string[] = [];
     for (const [key, value] of Object.entries(asked)) {
       const offered = offeredFor(key);
-      if (offered === undefined || value === values[key]) continue;
+      if (pinned.has(key) && pinned.get(key) === value) holdRecord(key, value, offered);
+      if (offered === undefined) {
+        // A key namespaced to another agent's options is config written for the wrong agent; a bare key (`computer`,
+        // `autoApprove`) is the host's own setting and no server's, so naming it on every open would be noise.
+        if (key.includes('.')) notOurs.push(key);
+        continue;
+      }
+      if (value === values[key]) continue;
       const taken = offered.includes(value)
         ? await applyConfig(held, key, value)
         : `${provider}: the server does not offer ${key} ${JSON.stringify(value)}`;
       if (taken !== true) ctx.options.log?.(`${taken}, so the session runs with the server's own`, 'warn');
+    }
+    if (notOurs.length > 0) {
+      ctx.options.log?.(
+        `${provider}: ${notOurs.length} start value(s) name another agent's options, so none is sent: ${notOurs.join(', ')}`,
+        'info',
+      );
+    }
+  };
+
+  /**
+   * #41590: a value the record declared, held to. The refusal names what the
+   * server offers, so the record can be corrected from the sentence alone.
+   */
+  const holdRecord = (key: string, value: unknown, offered: unknown[] | undefined): void => {
+    if (key === 'model') {
+      if (offered === undefined || offered.length === 0) {
+        throw new Error(`${provider} names no models, so it cannot hold the model its record names, ${String(value)}`);
+      }
+      if (!offered.includes(value)) throw new Error(`${provider} offers model ${offered.join(', ')}, not ${String(value)}`);
+      return;
+    }
+    const id = key.slice(prefix.length);
+    if (!controlOptions().some((one) => one.id === id)) {
+      const ids = configOptions.map((one) => one.id).join(', ');
+      throw new Error(`${provider} offers no option ${id} (it offers ${ids === '' ? 'none' : ids})`);
+    }
+    if (offered === undefined || !offered.includes(value)) {
+      throw new Error(`${provider} offers ${id} ${(offered ?? []).map(String).join(', ')}, not ${String(value)}`);
     }
   };
 

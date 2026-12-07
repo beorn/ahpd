@@ -344,6 +344,22 @@ it('refuses a record whose server list holds something that is not a name, by po
   );
 });
 
+it('takes a record\'s sessionConfig as the session\'s start values, and refuses one not written as option values (#41590)', async () => {
+  const { problems, kind } = await load();
+  expect(problems).toEqual([]);
+  const agent = kind.open(viewOf('agy', () => ({ sessionConfig: { thought_level: 'medium', fast: false } })));
+  expect(agent.defaults()).toEqual({ 'agy.thought_level': 'medium', 'agy.fast': false });
+  expect(() => kind.open(viewOf('agy', () => ({ sessionConfig: { thought_level: 2 } })))).toThrow(
+    "agy.sessionConfig.thought_level is neither a string nor true/false; a record's field is read as written",
+  );
+  expect(() => kind.open(viewOf('agy', () => ({ sessionConfig: ['medium'] })))).toThrow(
+    "agy.sessionConfig is not an object of option ids; a record's field is read as written",
+  );
+  expect(() => kind.open(viewOf('agy', () => ({ sessionConfig: { model: 'gemini-4-neon' } })))).toThrow(
+    'sessionConfig.model: a record names its model in `model`, not in sessionConfig',
+  );
+});
+
 it('applies a row\'s sign-in once the record\'s own env has its variable, and not the daemon\'s', async () => {
   delete process.env.CODEX_API_KEY;
   delete process.env.OPENAI_API_KEY;

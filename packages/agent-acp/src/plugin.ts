@@ -128,6 +128,11 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
     description: 'The sign-in to send after the handshake, as the methodId of a method the server lists in authMethods. A value naming one it does not offer fails the turn that opened.',
   },
   honoursTrust: { type: 'boolean', description: "Whether this agent asks before it loads a project's own settings and hooks. Absent, a session of it in a folder the host did not vouch for is refused rather than started, because ACP carries no trust field." },
+  sessionConfig: {
+    type: 'object',
+    additionalProperties: { type: ['string', 'boolean'] },
+    description: "The session config options a session of this agent starts on, by the id its server gives each (agy: { \"thought_level\": \"medium\" }). An option the server does not name, or a value it does not offer, fails the session naming what it does offer. The model has its own field, and the mode is the session's permissionMode.",
+  },
   mcpServers: {
     type: 'array',
     items: { type: 'string' },
@@ -259,6 +264,22 @@ const serverNamesOf = (record: string, declared: unknown): string[] => {
     throw new Error(`${record}.mcpServers[${bad}] is not a name; a record's list is read as written rather than shrunk`);
   }
   return declared as string[];
+};
+
+/**
+ * #41590: a record's `sessionConfig`, read as written: an object of option ids to a string or true/false. Anything
+ * else refuses the record naming the field, rather than starting a session on fewer values than it wrote.
+ */
+const sessionConfigOf = (record: string, declared: unknown): Record<string, string | boolean> => {
+  if (typeof declared !== 'object' || declared === null || Array.isArray(declared)) {
+    throw new Error(`${record}.sessionConfig is not an object of option ids; a record's field is read as written`);
+  }
+  for (const [id, value] of Object.entries(declared)) {
+    if (typeof value !== 'string' && typeof value !== 'boolean') {
+      throw new Error(`${record}.sessionConfig.${id} is neither a string nor true/false; a record's field is read as written`);
+    }
+  }
+  return declared as Record<string, string | boolean>;
 };
 
 /**
@@ -456,6 +477,7 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
   const hostTools = typeof config['hostTools'] === 'boolean' ? config['hostTools'] : shared.hostTools;
   const toolsChanged = changedOf(config['toolsChanged']) ?? shared.toolsChanged;
   const honoursTrust = typeof config['honoursTrust'] === 'boolean' ? config['honoursTrust'] : row?.honoursTrust;
+  const sessionConfig = config['sessionConfig'] === undefined ? undefined : sessionConfigOf(record.id, config['sessionConfig']);
   // #39079: the servers this record is offered by name. Absent inherits the host's whole map, so a record written
   // before this field keeps the sessions it had; a written list is taken as written, empty included, and an entry
   // that is not a name refuses the record rather than leaving the list shorter than the one it wrote.
@@ -516,6 +538,7 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     ...(inMachine === undefined ? {} : { authenticateInMachine: inMachine }),
     ...(record.description === undefined ? {} : { description: record.description }),
     ...(record.model === undefined ? {} : { model: record.model }),
+    ...(sessionConfig === undefined ? {} : { sessionConfig }),
   };
 };
 

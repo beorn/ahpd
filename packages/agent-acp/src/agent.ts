@@ -61,6 +61,14 @@ const needsOf = (provider: string, machine: AcpMachine): Record<string, MachineN
 export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
   const provider = options.provider ?? 'acp';
   const displayName = options.displayName ?? 'ACP';
+  // #41590: the model and the mode have fields of their own, so a sessionConfig naming either is a record written
+  // against the wrong field, refused by name before any server is spawned.
+  if (options.sessionConfig !== undefined && Object.hasOwn(options.sessionConfig, 'model')) {
+    throw new Error('sessionConfig.model: a record names its model in `model`, not in sessionConfig');
+  }
+  if (options.sessionConfig !== undefined && Object.hasOwn(options.sessionConfig, 'mode')) {
+    throw new Error('sessionConfig.mode: the mode is the session\'s permissionMode setting, not a sessionConfig key');
+  }
 
   /**
    * The modes this agent lists: the preset's, refreshed from the modes the
@@ -140,6 +148,8 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
    */
   const defaults = (): Record<string, unknown> => ({
     ...(options.model !== undefined ? { model: options.model } : {}),
+    // #41590: each under the key the session's config gives that option, so the open sends it like any start value.
+    ...Object.fromEntries(Object.entries(options.sessionConfig ?? {}).map(([id, value]) => [`${provider}.${id}`, value])),
   });
 
   return {

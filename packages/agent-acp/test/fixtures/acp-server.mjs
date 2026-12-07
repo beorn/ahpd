@@ -351,10 +351,11 @@ let telemetry = false;
  * A model option and two of its own: a select and a boolean, neither of which
  * is the model or a mode, so a client draws each as a control of its own. A
  * `--modes` server names the mode as an option of its own as well, which is the
- * newer account of what the legacy modes carry.
+ * newer account of what the legacy modes carry. A `--no-models` server names no
+ * model at all (#41590).
  */
 const configOptions = () => [
-  {
+  ...(process.argv.includes('--no-models') ? [] : [{
     type: 'select',
     id: 'model',
     name: 'Model',
@@ -365,7 +366,7 @@ const configOptions = () => [
       { value: 'thorough', name: 'Thorough' },
       ...(widened ? [{ value: 'careful', name: 'Careful' }] : []),
     ],
-  },
+  }]),
   ...(process.argv.includes('--modes')
     ? [{
         type: 'select',

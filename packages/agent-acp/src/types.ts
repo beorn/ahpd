@@ -111,8 +111,18 @@ export interface AcpOptions {
   variant?: boolean;
   /** One line about what this backend is. */
   description?: string;
-  /** The model id a session that names none runs on. */
+  /**
+   * The model id a session that names none runs on. A server that does not offer it, or names no models at all,
+   * fails the open naming what it does offer (#41590).
+   */
   model?: string;
+  /**
+   * The session config options a session that names none starts on, by the id the server gives each option (agy's
+   * `{ thought_level: "medium" }`), sent through `session/set_config_option` at the open. An option the server does
+   * not name, or a value it does not offer, fails the open naming what it does; a client that set the key itself made
+   * its own choice. The model and the mode have fields of their own (#41590, @cto dae43eef).
+   */
+  sessionConfig?: Readonly<Record<string, string | boolean>>;
   /**
    * The approval modes this agent's server is known to name.
    *
