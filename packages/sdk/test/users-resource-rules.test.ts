@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -270,4 +270,22 @@ it('bounds a role that names a folder rule with no file grant, and still widens 
   await users.add('bo', ['sessioner', 'wide']);
   const bo = await users.verify(await users.mint('bo'));
   expect(reachOfCaller(bo === undefined ? undefined : { principal: bo }, true)).toEqual({ kind: 'unbounded' });
+});
+
+it('refuses a person loud once the users file is deleted while the host runs, and never widens them; root still acts as the host (#41798)', async () => {
+  const users = fileUsers({ path: usersPath, paths: [base] });
+  const who = await users.verify(await users.mint('ana'));
+  if (who === undefined) throw new Error('ana should sign in before the file goes');
+  expect(reachOfCaller({ principal: who }, true).kind).toBe('bounded');
+  // The file goes while the host keeps its users directory: a person met before
+  // is still the principal actingFor hands back, and reads the file afresh.
+  rmSync(usersPath);
+  const after = reachOfCaller({ principal: who }, true);
+  expect(after).toEqual({ kind: 'broken', problem: 'user ana is no longer in the users file' });
+  expect(who.standing?.()).toBe(false);
+  expect(who.can('file:get')).toBe(false);
+  // Nobody new signs in, and nobody is answered for.
+  expect(await users.principalOf?.('ana')).toBeUndefined();
+  // The host's own session, a plugin's and an unowned one stay the host.
+  expect(reachOfCaller({ root: true }, true)).toEqual({ kind: 'unbounded' });
 });

@@ -108,8 +108,15 @@ export function mcpHandler(options: McpOptions): RequestHandler {
       // (#39713 slice 2): the grant on the door is what they may call, and a rule
       // on a role is what a call may touch. Root reaches everything, as it does
       // on the wire, and each decision names the caller it was made about.
+      //
+      // The callers this door can have, all through reachOfCaller (#41798): root
+      // (the connection token) acts as the host; every other credential is a
+      // principal the users directory verified, held to that principal's own
+      // file answer, and one with no answer is refused loud, never widened. A
+      // session's token was refused above, and a plugin's own connection is in
+      // process, never an HTTP caller here.
       caller: () => (called.caller.kind === 'root'
-        ? { who: 'root', actor: actorOf('root', {}), reach: { kind: 'unbounded' as const } }
+        ? { who: 'root', actor: actorOf('root', {}), reach: reachOfCaller({ root: true }, options.caller.users !== undefined) }
         : {
             who: called.caller.principal?.id ?? 'unknown',
             actor: actorOf(called.caller.principal?.id ?? 'unknown',
