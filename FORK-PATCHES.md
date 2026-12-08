@@ -91,6 +91,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 ## Patches
 
+### Lists: a kind's refusal reaches the reader, never an empty list
+
+- (the commit that adds this row) · `listRefusal(code, message, facts)` and `refusalOf` (`packages/sdk/src/lists/refusal.ts`, a `Symbol.for` mark so a plugin built against another sdk copy is still understood). In `lists/channel.ts` `rowsOf`, a kind's refusal refuses the subscribe with `{ refused, kind, facts }`; any other throw stays a warning beside the other kinds' rows. The live instances path still warns. · hh #42497 step 1 (hh #42481, @cto 5325c3b0 condition 4) · upstream ask not written.
+
 ### Host: withdraw a spent inbox wake at queue admission
 
 - `a359df7f` · written on the #40560 branch. Add one optional embedder check for local queued messages from an authenticated root client. Commit a withdrawal only against the same reserved head, using `chat/pendingMessageRemoved`. Unknown, failed, or timed-out checks preserve delivery. The embedder owns settlement and membership. · #40560 · upstream ask not written.

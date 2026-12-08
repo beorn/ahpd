@@ -23,6 +23,7 @@ import { HOST_CATALOGS, translated, type Catalogs } from '../i18n.js';
 import type { ProcessesServing } from './processes.js';
 import { absentResource, asFile } from '../resources/records.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
+import { refusalOf } from './refusal.js';
 import { reason } from '../utils/values.js';
 import type { ChannelOperation, Operation, OperationStatus } from '../types/kinds.js';
 import type { ListInstance, ListQuery, ListRow, ProcessLifecycle, ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
@@ -285,6 +286,11 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
           .map((row) => served(kind, instance === undefined ? row : { ...row, instance: instance.id }));
       }
       catch (error) {
+        // A refusal is the reader's answer, by the kind's own code and words: never an empty or partial list (hh #42497).
+        const refused = refusalOf(error);
+        if (refused !== undefined) {
+          throw new RpcError(INVALID_PARAMS, error instanceof Error ? error.message : String(error), { refused: refused.code, kind: kind.name, ...(refused.facts === undefined ? {} : { facts: refused.facts }) });
+        }
         warn(kind, `kind ${kind.name} could not list its rows of ${list.name}${instance === undefined ? '' : ` in ${instance.id}`}: ${reason(error)}`);
         return [];
       }

@@ -2,6 +2,8 @@ import { loggerOf } from '../src/log.js';
 import { expect, it } from 'vitest';
 import { invokeOperation, pluginOperationChannels } from '../src/kinds/operations.js';
 import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
+import { LIST_REFUSAL, listRefusal, refusalOf } from '../src/lists/refusal.js';
+import { RpcError } from '../src/rpc.js';
 import { sdkVersion } from '../src/version.js';
 import type { ListKindHandle, ListRow } from '../src/types/lists.js';
 import type { LoaderContext, ServedChannel } from '../src/types/plugin.js';
@@ -27,7 +29,7 @@ const TODO_SCHEMA = {
 };
 
 /** The two plugins, the fold, the command, and what each subscriber was sent. */
-function served(options: { issuesThrow?: boolean } = {}) {
+function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean } = {}) {
   const todos = new Map<string, ListRow>([
     ['t-milk', { id: 't-milk', owner: 'user:ana', record: { title: 'Buy milk', done: false } }],
     ['t-bob', { id: 't-bob', owner: 'user:ana', record: { title: 'Call Bob', done: true } }],
@@ -82,6 +84,7 @@ function served(options: { issuesThrow?: boolean } = {}) {
     rows: {
       list: () => {
         if (options.issuesThrow === true) throw new Error('the tracker is down');
+        if (options.issuesRefuse === true) throw listRefusal('TOO_MANY_ROWS', '3 issues match; this list answers at most 2. Narrow it by priority.', { count: 3, cap: 2 });
         return [{ id: 'i-1', record: { title: 'A broken build', priority: 'high' } }];
       },
       read: (id) => (id === 'i-1' ? { id: 'i-1', record: { title: 'A broken build', priority: 'high' } } : undefined),
@@ -139,6 +142,26 @@ it('answers the other kind\'s rows when one kind throws', async () => {
   const state = await subscribe('x-ahpd-todos://');
   expect((state['records'] as { id: string }[]).map((one) => one.id)).toEqual(['t-milk', 't-bob']);
   expect(folded.problems).toEqual([]);
+});
+
+// hh #42497 step 1: a kind that refuses a query (too many rows, a filter it cannot answer) is heard by the reader as
+// that refusal, never as an empty or partial list; a kind that merely fails is still a warning beside the others' rows.
+it('refuses the subscribe, by the kind\'s own code and words, when one kind refuses the query', async () => {
+  const { subscribe, folded } = served({ issuesRefuse: true });
+  const refused = await subscribe('x-ahpd-todos://').then(() => undefined, (error: unknown) => error);
+  expect(refused).toBeInstanceOf(RpcError);
+  expect((refused as RpcError).message).toBe('3 issues match; this list answers at most 2. Narrow it by priority.');
+  expect((refused as RpcError).data).toEqual({ refused: 'TOO_MANY_ROWS', kind: 'issue', facts: { count: 3, cap: 2 } });
+  expect(folded.problems).toEqual([]);
+});
+
+it('knows a refusal made by another copy of the sdk, by its registered symbol, and nothing else as one', () => {
+  const foreign = Object.assign(new Error('too many'), { [Symbol.for('ahpd.list-refusal')]: { code: 'TOO_MANY_ROWS' } });
+  expect(refusalOf(foreign)).toEqual({ code: 'TOO_MANY_ROWS' });
+  expect(LIST_REFUSAL).toBe(Symbol.for('ahpd.list-refusal'));
+  expect(refusalOf(Object.assign(new Error('no file'), { code: 'ENOENT' }))).toBeUndefined();
+  expect(refusalOf('TOO_MANY_ROWS')).toBeUndefined();
+  expect(() => listRefusal('too many', 'x')).toThrow(/a refusal code is UPPER_SNAKE/u);
 });
 
 it('creates, completes and removes a todo through invoke, and tells each watched URI what it means there', async () => {
