@@ -2070,6 +2070,20 @@ it('opens a fresh conversation when the ACP server does not hold a never-spoken 
   expect(watch.endings()).toEqual(['chat/turnComplete']);
 });
 
+// #42317 (@dev/2): Codex 2.8.0 answers the same fact inside JSON-RPC `data.details` and leaves the message the
+// generic "Internal error"; the never-spoken session must still open fresh instead of parking as a failed load.
+it('opens a fresh conversation when the no-rollout cause rides in the error details', async () => {
+  const { agent, log } = backend(['--no-rollout-details']);
+  const native = 'unmaterialized-details';
+  expect(await agent.transcript?.(native, { neverSpoken: true })).toEqual([]);
+  await expect(agent.transcript?.(native)).rejects.toMatchObject({ code: -32603 });
+  const { session, watch } = await start(agent, 'details-no-rollout', { resume: native, neverSpoken: true, beforePrompt: () => {} });
+  expect(session.agentId()).not.toBe(native);
+  expect(requests(log).filter((one) => one.method === 'session/new')).toHaveLength(1);
+  await runTurn(session, watch, 'first', 'hi');
+  expect(watch.endings()).toEqual(['chat/turnComplete']);
+});
+
 // AC1: persistence failure must prevent an actual ACP prompt, even after opening minted a native id.
 it('dispatches no provider prompt before a failed durable barrier can be retried', async () => {
   const { agent, log } = backend(['--no-rollout']);

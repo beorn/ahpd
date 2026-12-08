@@ -17,7 +17,7 @@
 import { isAbsolute } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, SessionInfo, SessionUpdate } from '@agentclientprotocol/sdk';
-import { bag, childEnvironment, machineBase, uriOf } from '@ahpd/sdk';
+import { bag, childEnvironment, machineBase, str, uriOf } from '@ahpd/sdk';
 import type { Bag, Listed, SessionMachine } from '@ahpd/sdk';
 import { connectAcp } from './connection.js';
 import { connectEmbeddedClaude, embeddedClaudeEntry } from './embedded-claude.js';
@@ -147,11 +147,20 @@ const keyOf = (provider: string, id: string): string => `${provider}\n${id}`;
  */
 const NOT_FOUND = -32002;
 
-/** Only the requested native thread's unmaterialized rollout, never a generic internal error. */
+/**
+ * Only the requested native thread's unmaterialized rollout, never a generic internal error.
+ *
+ * Codex 2.8.0 says it in JSON-RPC `data.details` and leaves the message the generic "Internal error", so the cause
+ * is read from both places (#42317).
+ */
 export function isNoRollout(error: unknown, id: string): boolean {
   const value = bag(error);
-  return value.code === -32603 && typeof value.message === 'string'
-    && value.message.endsWith(`no rollout found for thread id ${id}`);
+  if (value.code !== -32603) return false;
+  const said = `no rollout found for thread id ${id}`;
+  const message = str(value.message);
+  if (message !== undefined && message.endsWith(said)) return true;
+  const details = str(bag(value.data).details);
+  return details !== undefined && details.includes(said);
 }
 
 /** The listing connection a provider holds, by the options that opened it. */

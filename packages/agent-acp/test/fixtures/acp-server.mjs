@@ -2180,6 +2180,16 @@ const onLine = (line) => {
     return;
   }
 
+  // #42317: Codex 2.8.0 says the same fact the way a JSON-RPC error carries it - the code and message are the
+  // generic pair, and the cause rides in data.details.
+  if ((message.method === "session/load" || message.method === "session/resume") && process.argv.includes("--no-rollout-details")) {
+    write({ jsonrpc: "2.0", id: message.id, error: {
+      code: -32603, message: "Internal error",
+      data: { details: `no rollout found for thread id ${message.params?.sessionId}` },
+    } });
+    return;
+  }
+
   // #35117: the native id can exist while its never-materialized rollout cannot be loaded or resumed.
   if ((message.method === 'session/load' || message.method === 'session/resume') && process.argv.includes('--no-rollout')) {
     write({ jsonrpc: '2.0', id: message.id, error: {
