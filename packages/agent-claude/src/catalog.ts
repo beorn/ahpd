@@ -287,16 +287,23 @@ async function entriesOf(file: string): Promise<SessionStoreEntry[] | null> {
   return entries;
 }
 
-/** A subagent's `.meta.json`, or `undefined` where there is none or it does not parse as an object. */
+/**
+ * A subagent's `.meta.json`, or `undefined` where there is none. One that is
+ * there and does not read as an object is skipped as the SDK's own import
+ * skips it, and said on stderr with its path, so a worker restored with no
+ * link to its call is never silent.
+ */
 function metaOf(file: string): Record<string, unknown> | undefined {
   if (!existsSync(file)) return undefined;
-  try {
-    const meta: unknown = JSON.parse(readFileSync(file, 'utf8'));
-    return typeof meta === 'object' && meta !== null && !Array.isArray(meta) ? meta as Record<string, unknown> : undefined;
-  }
-  catch {
+  let meta: unknown;
+  try { meta = JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) {
+    process.stderr.write(`ahpd agent-claude: skipping the unreadable subagent metadata ${file}: ${error instanceof Error ? error.message : String(error)}\n`);
     return undefined;
   }
+  if (typeof meta === 'object' && meta !== null && !Array.isArray(meta)) return meta as Record<string, unknown>;
+  process.stderr.write(`ahpd agent-claude: skipping the subagent metadata ${file}: it is not a JSON object\n`);
+  return undefined;
 }
 
 /** Every `.jsonl` under a session's folder, as the `subpath` the SDK's import gives it. */
