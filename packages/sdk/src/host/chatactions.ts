@@ -407,6 +407,27 @@ export function chatAction(
   if (type === 'chat/toolCallConfirmed' && action.approved === false && typeof action.reason !== 'string') action.reason = 'denied';
 
   /** The message an action carries, which its text and its attachments ride on. */
+  /**
+   * #42460: the reference host's words for a turn in a session or a chat
+   * filed away, or undefined when neither is. The admission further down says
+   * them once a start is applied; a start that would wake a sleeping session
+   * or queue behind a running turn hears them first, because both of those
+   * roads reach a turn without passing that admission. On hab1's Trial host a
+   * restart's wakes ran turns in six archived sessions that way, one acting
+   * as a seat that ran elsewhere by then.
+   */
+  const archivedWords = (uri: string, chat: string): string | undefined => {
+    const id = idOf(uri);
+    if ((kept.flags(id) & Status.IsArchived) !== 0) {
+      return 'This session is archived and read-only. Restore the session to continue the conversation.';
+    }
+    const lead = sessions.get(uri)?.defaultChat
+      ?? ctx.recordedChats(id).find((one) => one.default === true)?.uri ?? chatUriFor(ctx.nameOf(id));
+    if (chat !== lead && (kept.chatFlags(id, chat) & Status.IsArchived) !== 0) {
+      return 'This chat is archived and read-only. Restore the chat to continue the conversation.';
+    }
+    return undefined;
+  };
   const messageOf = (one: Record<string, unknown>): Record<string, unknown> =>
     (typeof one.message === 'object' && one.message !== null ? one.message : {}) as Record<string, unknown>;
   /*
@@ -934,6 +955,11 @@ export function chatAction(
     // The session the chat belongs to, which is not the chat's own name:
     // a chat URI carries its session rather than being derived from it.
     const uri = sessionFor(channel);
+    const filedAway = archivedWords(uri, channel);
+    if (filedAway !== undefined) {
+      no(filedAway);
+      return;
+    }
     const release = hold(uri);
     return wake(uri, channel, connection).then(
       () => {
@@ -1225,6 +1251,11 @@ export function chatAction(
       if ((from === undefined || from.kind === 'user') && runningTurn !== '' && runningTurn !== turnId
         && ctx.ownTurns.get(session.chatUri) !== runningTurn
         && !ctx.commandTurns.has(commandTurnKey(session.chatUri, runningTurn))) {
+        const filedAway = archivedWords(session.uri, session.chatUri);
+        if (filedAway !== undefined) {
+          no(filedAway);
+          break;
+        }
         ctx.enqueue(session.chatUri, turnId, text, messageFrom(message),
           { connection, owner: ownerFor(connection) }, { model: modelIn(message.model) });
         // The action is answered once, as every client action is: the turn it

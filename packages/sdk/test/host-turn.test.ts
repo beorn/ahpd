@@ -729,6 +729,30 @@ describe('a turn asked for while one is running', () => {
   });
 
   /*
+   * #42460: a start that would queue behind a running turn in an archived
+   * session is refused in the archive's words, not queued: the queue's drain
+   * starts a turn without passing the admission that refuses an archived one,
+   * which is how a restart's wakes ran turns in archived sessions on hab1.
+   */
+  it('refuses, rather than queues, a second start in an archived session', async () => {
+    const { client, peer: p, uri, chatUri } = await busy();
+    await client.handle({ method: 'dispatchAction', params: { channel: uri, action: { type: 'session/isArchivedChanged', isArchived: true } } });
+    await settle();
+
+    say(client, chatUri, 't2', 'second');
+    await settle();
+    const refused = actions(p, chatUri)
+      .filter((e) => e.action.type === 'chat/turnStarted' && e.action.turnId === 't2')
+      .map((e) => e.rejectionReason);
+    expect(refused).toEqual(['This session is archived and read-only. Restore the session to continue the conversation.']);
+    expect(actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.id === 't2')).toBe(false);
+
+    await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 5, user_message_uuids: [sdk.uuids[0]] });
+    await settle(8);
+    expect(sdk.said, 'nothing drained after the turn in front ended').toEqual(['first']);
+  });
+
+  /*
    * A second start while the turn before it is still switching its model is
    * queued too (#41279): the turn the chat holds is the one being answered, and
    * a replacement would lose its answer, so the second waits its turn.

@@ -339,6 +339,46 @@ describe('a session that already happened', () => {
     expect(chat.activeTurn).toBeDefined();
   });
 
+  /*
+   * #42460: an archived session is put away, not asleep. On hab1's Trial host
+   * a restart's wakes started turns in six archived sessions, and one acted
+   * as a seat that ran elsewhere by then. Whoever sends the turn, the session
+   * says no by name and nothing is resumed; a restore takes it back first.
+   */
+  it('refuses a turn in an archived session by name, and resumes nothing', async () => {
+    const archived = 'ahp-session:/older';
+    const archive = 'session/isArchivedChanged';
+    sdk.sessions.push(older);
+    sdk.transcript.push({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'earlier' } });
+    wrote(older.sessionId, older.cwd);
+    const p = peer();
+    const client = serving(WORK).accept(p);
+    await client.handle(hello(['0.9.0']));
+    await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/older' } });
+    await client.handle({ method: 'dispatchAction', params: { channel: archived, action: { type: archive, isArchived: true } } });
+    await settle();
+
+    await client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chatUriFor('ahp-session:/older'),
+        clientSeq: 9,
+        action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'and now?' } },
+      },
+    }).catch(() => undefined);
+    await settle(6);
+
+    expect(sessionQueries(), 'nothing was resumed').toHaveLength(0);
+    expect(sdk.said).toEqual([]);
+    const refused = p.notes
+      .filter((one) => one.method === 'action')
+      .map((one) => one.params as { channel?: string; origin?: { clientSeq?: number }; rejectionReason?: string })
+      .filter((one) => one.origin?.clientSeq === 9);
+    expect(refused.map((one) => one.rejectionReason)).toEqual([
+      'This session is archived and read-only. Restore the session to continue the conversation.',
+    ]);
+  });
+
   it('refuses a session that is neither running nor in the catalogue', async () => {
     const client = open();
     await client.handle(hello(['0.9.0']));
