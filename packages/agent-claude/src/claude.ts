@@ -687,7 +687,7 @@ export function claude(options: ClaudeOptions): Agent<Session> {
      * which is one file read where a listing is every transcript on the
      * machine.
      */
-    find: (id) => findSession(id),
+    find: (id) => findSession(id, recordStore()),
 
     /*
      * The transcript on disk, which is the CLI's own record of a session, and
@@ -716,11 +716,12 @@ export function claude(options: ClaudeOptions): Agent<Session> {
 
     // The session's turns, read by its id wherever it ran, as VS Code's
     // Claude agent reads them; nothing for an id the store does not hold.
+    // The store is the login the record names (#41494), as for `stateFile`.
     // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeSavedChatReader.ts#L67-L68
     transcript: async (id, _at, outputs) => {
-      if (await findSession(id) === undefined) return undefined;
+      if (await findSession(id, recordStore()) === undefined) return undefined;
       const forkAnchorUuids = new Map<string, string>();
-      const turns = await turnsOf(id, forkAnchorUuids);
+      const turns = await turnsOf(id, forkAnchorUuids, recordStore());
       readForkAnchorUuids.set(id, forkAnchorUuids);
       /*
        * The transcript holds what the model was sent, so a `Bash` call whose
@@ -744,12 +745,12 @@ export function claude(options: ClaudeOptions): Agent<Session> {
      * reads them through the SDK's readers instead, linked as VS Code links them.
      */
     subagents: async (id, turns) => {
-      if (await findSession(id) === undefined) return undefined;
-      const main = turns ?? await turnsOf(id);
+      if (await findSession(id, recordStore()) === undefined) return undefined;
+      const main = turns ?? await turnsOf(id, undefined, recordStore());
       const record = options.presetOf?.() ?? options.preset ?? {};
       return record['subagentsFrom'] === 'sdk'
-        ? subagentsBySdk(id, main, record['subagentTitleMax'])
-        : subagentsOf(id, main, record['subagentTitleMax']);
+        ? subagentsBySdk(id, main, record['subagentTitleMax'], recordStore())
+        : subagentsOf(id, main, record['subagentTitleMax'], recordStore());
     },
 
     /*

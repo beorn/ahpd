@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { projectOf } from './catalog.js';
+import { projectOf, storeFor } from './catalog.js';
+import { configDirOf } from './session/disk.js';
 import { getClaudeInvocationMessage, getClaudePastTenseMessage, getClaudeToolInputString, questionAnswers, questionRequest, titleOf } from './input.js';
 import { claudeToolDenialCode, getClaudeToolDisplayName, resultContent, toolMetaOf } from './kinds.js';
 import { ranOn } from './models.js';
@@ -70,15 +71,21 @@ function resultText(content: unknown): string | undefined {
  * `forkAnchorUuids`, when given, is filled with each turn's fork anchor, by
  * turn id: the entry a fork of that turn copies through and a rewind to it
  * keeps.
+ *
+ * `configDir` is the login the record names: on a login other than the
+ * daemon's own, the SDK reads that login's store, as `storeFor` says
+ * (#41494), and the transcript file is looked for there.
  */
-export async function turnsOf(sessionId: string, forkAnchorUuids?: Map<string, string>): Promise<WireTurn<Turn>[]> {
+export async function turnsOf(sessionId: string, forkAnchorUuids?: Map<string, string>, configDir?: string): Promise<WireTurn<Turn>[]> {
+  const sessionStore = storeFor(sessionId, configDir);
+  const options = { includeSystemMessages: true, ...(sessionStore === undefined ? {} : { sessionStore }) };
   let messages: unknown[];
   // A read that fails is tried once more before the session reads as empty.
   try {
-    messages = await getSessionMessages(sessionId, { includeSystemMessages: true });
+    messages = await getSessionMessages(sessionId, options);
   } catch {
     try {
-      messages = await getSessionMessages(sessionId, { includeSystemMessages: true });
+      messages = await getSessionMessages(sessionId, options);
     } catch {
       return [];
     }
@@ -88,7 +95,7 @@ export async function turnsOf(sessionId: string, forkAnchorUuids?: Map<string, s
   /** The session's transcript file, looked up once and only when a read needs it. */
   const file = (): string | undefined => {
     if (found === undefined) {
-      const files = sessionFiles(sessionId);
+      const files = sessionFiles(sessionId, configDir);
       found = files === undefined ? null : join(files.project, `${files.session}.jsonl`);
     }
     return found ?? undefined;
@@ -330,10 +337,11 @@ async function systemIn(file: string, wanted: Set<string>): Promise<Map<string, 
  * conversations that ran inside its calls - with a `.meta.json` beside each
  * naming the tool call that spawned it. They are in whichever project holds
  * the session's transcript, found by its id alone wherever the session ran,
- * as the SDK finds a session asked for by its id.
+ * as the SDK finds a session asked for by its id. `configDir` is the login
+ * the record names, or the daemon's own (#41494).
  */
-function sessionFiles(sessionId: string): { project: string; session: string } | undefined {
-  const projects = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects');
+function sessionFiles(sessionId: string, configDir?: string): { project: string; session: string } | undefined {
+  const projects = join(configDir ?? configDirOf(), 'projects');
   let names: string[];
   try { names = readdirSync(projects); }
   catch { return undefined; }
@@ -431,8 +439,8 @@ export function agentIdIn(turns: WireTurn<Turn>[], agentId: string): string | un
  * there, and a session with an orphaned file on disk still opens. `titleMax`
  * is the record's `subagentTitleMax`, which a title is cut to as a live one is.
  */
-export function subagentsOf(sessionId: string, mainTurns: WireTurn<Turn>[], titleMax?: unknown): RestoredSubagent[] {
-  const files = sessionFiles(sessionId);
+export function subagentsOf(sessionId: string, mainTurns: WireTurn<Turn>[], titleMax?: unknown, configDir?: string): RestoredSubagent[] {
+  const files = sessionFiles(sessionId, configDir);
   if (files === undefined) return [];
   const folder = join(files.project, files.session, 'subagents');
   if (!existsSync(folder)) return [];
@@ -559,16 +567,18 @@ function lastAssistantText(messages: unknown[]): string | undefined {
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeSubagentRegistry.ts#L232-L271
  * `titleMax` is the record's `subagentTitleMax`, as for `subagentsOf`.
  */
-export async function subagentsBySdk(sessionId: string, mainTurns: WireTurn<Turn>[], titleMax?: unknown): Promise<RestoredSubagent[]> {
+export async function subagentsBySdk(sessionId: string, mainTurns: WireTurn<Turn>[], titleMax?: unknown, configDir?: string): Promise<RestoredSubagent[]> {
+  const sessionStore = storeFor(sessionId, configDir);
+  const options = sessionStore === undefined ? undefined : { sessionStore };
   let agentIds: string[];
-  try { agentIds = await listSubagents(sessionId); }
+  try { agentIds = await listSubagents(sessionId, options); }
   catch { return []; }
   const read = new Map<string, unknown[]>();
   for (const agentId of agentIds) {
-    try { read.set(agentId, await getSubagentMessages(sessionId, agentId)); }
+    try { read.set(agentId, await getSubagentMessages(sessionId, agentId, options)); }
     catch { /* A worker the SDK cannot read is no chat to restore. */ }
   }
-  const files = sessionFiles(sessionId);
+  const files = sessionFiles(sessionId, configDir);
   const out: RestoredSubagent[] = [];
   const agents = new Map<RestoredSubagent, string>();
   const claimed = new Set<string>();

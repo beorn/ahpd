@@ -1,7 +1,8 @@
 import { deleteSession, getSessionInfo, listSessions } from '@anthropic-ai/claude-agent-sdk';
-import { existsSync, readdirSync, realpathSync, rmSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import type { SDKSessionInfo } from '@anthropic-ai/claude-agent-sdk';
+import { createReadStream, existsSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { SDKSessionInfo, SessionStore, SessionStoreEntry } from '@anthropic-ai/claude-agent-sdk';
 import { uriOf } from '@ahpd/sdk';
 import type { Listed } from '@ahpd/sdk';
 import { configDirOf } from './session/disk.js';
@@ -51,8 +52,9 @@ export async function catalogue(): Promise<Listed[]> {
  * a listing would have offered.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L2239
  */
-export async function findSession(id: string): Promise<Listed | undefined> {
-  const info = await getSessionInfo(id).catch(() => undefined);
+export async function findSession(id: string, configDir?: string): Promise<Listed | undefined> {
+  const sessionStore = storeFor(id, configDir);
+  const info = await getSessionInfo(id, sessionStore === undefined ? undefined : { sessionStore }).catch(() => undefined);
   return info === undefined ? undefined : listed(info);
 }
 
@@ -215,4 +217,92 @@ export async function forgetSession(id: string, directory: string | undefined, c
     if (transcriptOf(id, directory, store) === undefined) return;
     throw error;
   }
+}
+
+/**
+ * The store the SDK's readers are pointed at for a record on another login (#41494).
+ *
+ * The SDK reads the daemon's own store - the one `CLAUDE_CONFIG_DIR` names
+ * when a read is made - and one host carries agents on several logins, each
+ * record's transcripts written under its own `CLAUDE_CONFIG_DIR`. So the
+ * record's store is handed to the same readers through their `sessionStore`
+ * option (@cto c8b519ed: one reader, pointed at the record's store, never a
+ * second one beside it): the SDK still builds every message, and this only
+ * says where the entries are. Keys map to files as the SDK's own
+ * `importSessionToStore` maps them: no `subpath` is the session's
+ * transcript, a `subpath` is a file under the folder of the session's id
+ * without its `.jsonl`, and the `.meta.json` beside it is its last
+ * `agent_metadata` entry.
+ *
+ * `undefined` for the daemon's own login, which the SDK reads as it always
+ * did. The store only reads: a read never appends, and an append here would be
+ * a write to another login, so it throws.
+ */
+export function storeFor(id: string, configDir: string | undefined): SessionStore | undefined {
+  if (configDir === undefined || resolve(configDir) === resolve(configDirOf())) return undefined;
+  const file = transcriptOf(id, undefined, configDir);
+  const folder = file === undefined ? undefined : join(dirname(file), id);
+  return {
+    append: async () => {
+      throw new Error(`ahpd: the store of the login ${configDir} is read here, never written (#41494)`);
+    },
+    load: async (key) => {
+      if (key.sessionId !== id || file === undefined || folder === undefined) return null;
+      if (key.subpath === undefined) return entriesOf(file);
+      const part = join(folder, `${key.subpath}.jsonl`);
+      if (relative(folder, part).startsWith('..')) return null;
+      const entries = await entriesOf(part);
+      if (entries === null) return null;
+      const meta = metaOf(part.replace(/\.jsonl$/, '.meta.json'));
+      return meta === undefined ? entries : [...entries, { type: 'agent_metadata', ...meta }];
+    },
+    listSubkeys: async (key) => (key.sessionId !== id || folder === undefined ? [] : subkeysIn(folder)),
+  };
+}
+
+/**
+ * A transcript file's entries, line by line because the file of a long session
+ * can be longer than one string can be; `null` for a file that is not there.
+ * A line that does not parse is skipped, as the SDK's own reader skips it.
+ */
+async function entriesOf(file: string): Promise<SessionStoreEntry[] | null> {
+  if (!existsSync(file)) return null;
+  const entries: SessionStoreEntry[] = [];
+  const input = createReadStream(file);
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      if (line.trim() === '') continue;
+      let entry: unknown;
+      try { entry = JSON.parse(line); }
+      catch { continue; }
+      if (typeof entry === 'object' && entry !== null && typeof (entry as { type?: unknown }).type === 'string') {
+        entries.push(entry as SessionStoreEntry);
+      }
+    }
+  }
+  finally {
+    input.destroy();
+  }
+  return entries;
+}
+
+/** A subagent's `.meta.json`, or `undefined` where there is none or it does not parse as an object. */
+function metaOf(file: string): Record<string, unknown> | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    const meta: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    return typeof meta === 'object' && meta !== null && !Array.isArray(meta) ? meta as Record<string, unknown> : undefined;
+  }
+  catch {
+    return undefined;
+  }
+}
+
+/** Every `.jsonl` under a session's folder, as the `subpath` the SDK's import gives it. */
+function subkeysIn(folder: string): string[] {
+  let names: string[];
+  try { names = readdirSync(folder, { recursive: true }) as string[]; }
+  catch { return []; }
+  return names.filter((name) => name.endsWith('.jsonl')).map((name) => name.slice(0, -'.jsonl'.length).split(sep).join('/'));
 }
