@@ -151,7 +151,11 @@ async function running(home: string, store: SessionStore) {
     params: { channel: chat, clientSeq, action: { type: 'chat/pendingMessageSet', kind: 'steering', id, message: { text, origin: { kind: 'user' } } } },
   });
   const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
-  return { p, host, chat, queue, steer, state };
+  const archive = () => client.handle({
+    method: 'dispatchAction',
+    params: { channel: SESSION, action: { type: 'session/isArchivedChanged', isArchived: true } },
+  });
+  return { p, host, chat, queue, steer, state, archive };
 }
 
 const queuedIds = (state: Bag): unknown[] => ((state.queuedMessages as Bag[] | undefined) ?? []).filter((one) => one.kind !== 'steering').map((one) => one.id);
@@ -213,6 +217,32 @@ it('restores two acknowledged queued inputs after the host is killed, in order, 
   expect(turns.map((one) => store.sender('steady', String(one.id)))).toEqual(['root:host', 'root:host']);
   // Settled: the store holds none of them, so a further restart runs nothing again.
   expect(onDisk(killed)).toEqual([]);
+});
+
+/*
+ * #42460: hab queues a Tribe wake behind a seat's running turn; the seat is then
+ * archived, which ends that turn, and the input stays kept. On hab1's Trial host
+ * the next start woke six archived sessions for such inputs and ran them, one as
+ * a seat that ran elsewhere by then. An archived session is not woken for them:
+ * they stay kept, said once, for when it is restored.
+ */
+it('wakes no archived session for the queued inputs it kept, and keeps them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const first = await running(dir, fileSessions({ dir: join(dir, 'sessions') }));
+  await first.queue(2, 'q1', 'first queued');
+  await until(() => answerTo(first.p, first.chat, 2) !== undefined, 'the acknowledgement');
+  await first.archive();
+  await settle();
+  const killed = join(dir, 'killed');
+  cpSync(join(dir, 'sessions'), killed, { recursive: true });
+
+  const lines: string[] = [];
+  await restart(dir, killed, first.chat, (line) => { lines.push(line); });
+  await settle(10);
+  expect(lines.filter((line) => line.startsWith('resumed ')), 'nothing was woken').toEqual([]);
+  expect(lines.filter((line) => line.includes('is archived') && line.includes('1 queued input'))).toHaveLength(1);
+  expect(onDisk(killed), 'the input is still kept').toEqual([['q1', 'root:host', 'first queued']]);
 });
 
 // An input a turn admitted may have reached its backend before the kill. A host that starts again never runs it a

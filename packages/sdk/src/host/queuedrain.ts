@@ -695,6 +695,17 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       await ctx.kept.commit(id);
     }
     const name = ctx.nameOf(id);
+    /*
+     * #42460: an archived session is not woken for the inputs it kept. They
+     * stay kept for when it is restored, and its queue would wait anyway (see
+     * tryConsume). On hab1's Trial host a start woke six archived sessions for
+     * Tribe wakes hab had queued behind turns their archive ended, and ran them.
+     */
+    if ((ctx.kept.flags(id) & Status.IsArchived) !== 0) {
+      const count = held.reduce((sum, entry) => sum + entry.pending.length, 0);
+      log(`${name} is archived: ${String(count)} queued input${count === 1 ? '' : 's'} kept and not run until it is restored`, 'warn');
+      return;
+    }
     const lost = new Set(admitted.map(([chat]) => chat));
     const kept = ctx.kept.queuedInputs?.(id) ?? [];
     const chats = [...kept, ...[...lost].filter((uri) => !kept.some((entry) => entry.uri === uri)).map((uri) => ({ uri, pending: [] }))];
