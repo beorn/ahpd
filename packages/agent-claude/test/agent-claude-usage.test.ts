@@ -199,7 +199,7 @@ const round = (usage: Bag, output: number): Record<string, unknown>[] => [
 ];
 
 /** Replay frames through a real session with a recording host seam. */
-async function replay(frames: Record<string, unknown>[], resume?: string) {
+async function replay(frames: Record<string, unknown>[], resume?: string, preset?: Bag) {
   sdk.reset();
   const main: Bag[] = [];
   const workers = new Map<string, Bag[]>();
@@ -220,6 +220,7 @@ async function replay(frames: Record<string, unknown>[], resume?: string) {
     emit: (_channel, action) => { main.push(action as Bag); },
     subagent,
     ...(resume === undefined ? {} : { resume }),
+    ...(preset === undefined ? {} : { preset }),
   });
   await settle();
   // The turn the frames answer.
@@ -586,5 +587,19 @@ it('charges a fresh conversation from zero, whatever a transcript under its id s
   await inConfig(transcriptWith(RESUMED, 19.017), async () => {
     const { main } = await replay([...fixture('claude-answered-round.jsonl'), result(0.5)]);
     expect(payload(reports(main).at(-1))?._meta).toMatchObject({ 'ahpd.cost': { amount: 0.5, currency: 'USD' } });
+  });
+});
+
+/**
+ * @failure #42434: a record on another login resumes with the daemon's store read for its saved total, so its first
+ * turn is charged everything the conversation ever spent, or nothing, instead of what that turn added.
+ */
+it('charges a resumed turn on the record\'s login only what it added to the total that login\'s transcript saved', async () => {
+  const daemon = mkdtempSync(join(tmpdir(), 'ahpd-usage-daemon-'));
+  await inConfig(daemon, async () => {
+    const login = transcriptWith(RESUMED, 12.5, 19.017);
+    const { main } = await replay([...fixture('claude-answered-round.jsonl'), result(19.272)], RESUMED, { env: { CLAUDE_CONFIG_DIR: login } });
+    const cost = (payload(reports(main).at(-1))?._meta as Bag)['ahpd.cost'] as Bag;
+    expect(cost.amount).toBeCloseTo(0.255, 9);
   });
 });

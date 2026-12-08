@@ -5,7 +5,6 @@ import type { Bag, OnWire, RestoredSubagent, WireTurn } from '@ahpd/sdk';
 import { bag, SENT_BYTES_KEY, sentBytesOf, steerPart, str, toolCallDurationMs, withToolCallDuration } from '@ahpd/sdk';
 import { createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { projectOf, storeFor } from './catalog.js';
@@ -361,8 +360,8 @@ function sessionFiles(sessionId: string, configDir?: string): { project: string;
  * Absent when the transcript is not on this host, cannot be read, or holds no
  * such line.
  */
-export function lastCostState(sessionId: string): Record<string, number> | undefined {
-  const states = costStates(sessionId);
+export function lastCostState(sessionId: string, configDir?: string): Record<string, number> | undefined {
+  const states = costStates(sessionId, configDir);
   return states[states.length - 1];
 }
 
@@ -371,8 +370,8 @@ export function lastCostState(sessionId: string): Record<string, number> | undef
  * wrote them, each as what it had spent on each model. A model whose
  * `costUSD` is not a number is left out of its line.
  */
-export function costStates(sessionId: string): Record<string, number>[] {
-  const files = sessionFiles(sessionId);
+export function costStates(sessionId: string, configDir?: string): Record<string, number>[] {
+  const files = sessionFiles(sessionId, configDir);
   if (files === undefined) return [];
   let text: string;
   try { text = readFileSync(join(files.project, `${files.session}.jsonl`), 'utf8'); }
@@ -1087,7 +1086,8 @@ function summed(messages: Bag[]): Bag {
 }
 
 /** `<config>/projects`, where the CLI keeps every conversation it wrote. */
-const projectsFolder = (): string => join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'), 'projects');
+/** `<config>/projects` of the login `configDir` names, or of the daemon's own (#42434). */
+const projectsFolder = (configDir?: string): string => join(configDir ?? configDirOf(), 'projects');
 
 /** One entry of a session file, as the writer builds it. */
 type Frame = Bag;
@@ -1291,9 +1291,9 @@ export function framesFor(turns: Turn[], about: { sessionId: string; cwd: string
  */
 export function writeImportedHistory(
   turns: Turn[],
-  about: { sessionId: string; folder: string; model?: string },
+  about: { sessionId: string; folder: string; model?: string; configDir?: string },
 ): string {
-  const project = join(projectsFolder(), projectOf(about.folder));
+  const project = join(projectsFolder(about.configDir), projectOf(about.folder));
   mkdirSync(project, { recursive: true });
   const file = join(project, `${about.sessionId}.jsonl`);
   const frames = framesFor(turns, {

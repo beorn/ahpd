@@ -783,9 +783,11 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       const folder = workingDirectory(imported.workingDirectory);
       const named = idOf(imported.uri);
       const sessionId = UUID.test(named) ? named : randomUUID();
+      // Under the login the record names, where its CLI resumes it (#42434).
       writeImportedHistory(imported.turns, {
         sessionId,
         folder,
+        configDir: recordStore(),
         ...(imported.model === undefined ? {} : { model: imported.model.id }),
       });
       importedAs.set(imported.uri, sessionId);

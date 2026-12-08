@@ -822,7 +822,8 @@ export function createQuery(ctx: SessionContext): Query {
     const cutAt = (options as { resumeSessionAt?: unknown }).resumeSessionAt;
     if (typeof resumed !== 'string') ctx.seedCost({});
     else {
-      const saved = cutAt === undefined && ctx.options.spawn === undefined ? lastCostState(resumed) : undefined;
+      // The total is read from the login the record names, where its CLI saved it (#42434).
+      const saved = cutAt === undefined && ctx.options.spawn === undefined ? lastCostState(resumed, configDirOf(ownEnvOf(ctx.values))) : undefined;
       if (saved === undefined) ctx.costUnknown();
       else ctx.seedCost(saved);
     }

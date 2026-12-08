@@ -25,12 +25,17 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
     const file = transcriptOf(id);
     if (file !== undefined) rmSync(file, { force: true });
   },
-  // The SDK's read of a session's entries, from the file the CLI wrote.
-  getSessionMessages: async (id: string) => {
-    const file = transcriptOf(id);
-    if (file === undefined) return [];
-    return readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '')
-      .map((line) => JSON.parse(line) as Record<string, unknown>)
+  // The SDK's read of a session's entries, from the file the CLI wrote, or from the `sessionStore` a read names, as
+  // the real SDK reads one (#42434: a record on another login is read through its store).
+  getSessionMessages: async (id: string, options?: { sessionStore?: { load: (key: { projectKey: string; sessionId: string }) => Promise<Record<string, unknown>[] | null> } }) => {
+    let entries: Record<string, unknown>[];
+    if (options?.sessionStore !== undefined) entries = await options.sessionStore.load({ projectKey: '', sessionId: id }) ?? [];
+    else {
+      const file = transcriptOf(id);
+      if (file === undefined) return [];
+      entries = readFileSync(file, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as Record<string, unknown>);
+    }
+    return entries
       .filter((one) => typeof one.uuid === 'string' && one.isSidechain !== true
         && (one.type === 'user' || one.type === 'assistant' || one.type === 'system'))
       .map((one) => ({
@@ -213,4 +218,23 @@ it('resumes the session from the file it wrote', async () => {
   expect(started).toMatchObject({ resume: WRITTEN });
   // Resumed, not started over: the SDK is handed no new session id.
   expect(started).not.toHaveProperty('sessionId');
+});
+
+/**
+ * @failure #42434: a conversation imported for a record on another login is written under the daemon's login, so the
+ * record's CLI resumes with no transcript and the history lands in a login that is not the record's.
+ */
+it('writes an imported conversation under the login the record names, where that record reads it back', async () => {
+  const login = join(home, 'other-login');
+  const id = '0a0a0a0a-1111-4111-8111-000000000042';
+  const agent = claude({ paths: [FOLDER], preset: { env: { CLAUDE_CONFIG_DIR: login } } });
+  if (agent.importConversation === undefined) throw new Error('claude cannot import a conversation');
+  await agent.importConversation({ uri: `ahp-session:/${id}`, workingDirectory: FOLDER, settings: {}, turns, title: 'Imported' });
+
+  const projects = join(login, 'projects');
+  const written = existsSync(projects) ? readdirSync(projects).filter((one) => existsSync(join(projects, one, `${id}.jsonl`))) : [];
+  expect(written).toHaveLength(1);
+  // Nothing under the daemon's own login.
+  expect(transcriptOf(id)).toBeUndefined();
+  expect((await turnsOf(id, undefined, login)).map((one) => one.message.text)).toEqual(['run the tests', 'thanks']);
 });
