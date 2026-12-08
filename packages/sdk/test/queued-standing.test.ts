@@ -40,7 +40,7 @@ function fixture() {
     ownerFor: () => undefined,
     principalFor: (owner: Owner | undefined) => (owner === undefined ? undefined : known.get(owner)),
     senders: new Map(),
-    kept: { setSender: () => undefined },
+    kept: { setSender: () => undefined, flags: () => 0, chatFlags: () => 0 },
     forgetSender: () => undefined,
     forgetKeys: () => undefined,
     messageAttachments: () => ({ attachments: [] }),

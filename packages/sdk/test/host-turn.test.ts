@@ -752,6 +752,23 @@ describe('a turn asked for while one is running', () => {
     expect(sdk.said, 'nothing drained after the turn in front ended').toEqual(['first']);
   });
 
+  it('holds a message queued before its session was archived until the session is restored', async () => {
+    const { client, peer: p, uri, chatUri } = await busy();
+    say(client, chatUri, 't2', 'second');
+    await settle();
+    await client.handle({ method: 'dispatchAction', params: { channel: uri, action: { type: 'session/isArchivedChanged', isArchived: true } } });
+    await settle();
+
+    await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 5, user_message_uuids: [sdk.uuids[0]] });
+    await settle(8);
+    expect(sdk.said, 'the queued message waits while the session is archived').toEqual(['first']);
+    expect(actions(p, chatUri).some((e) => e.action.type === 'chat/turnStarted' && e.action.queuedMessageId === 't2')).toBe(false);
+
+    await client.handle({ method: 'dispatchAction', params: { channel: uri, action: { type: 'session/isArchivedChanged', isArchived: false } } });
+    await settle(8);
+    expect(sdk.said, 'and runs once it is restored').toEqual(['first', 'second']);
+  });
+
   /*
    * A second start while the turn before it is still switching its model is
    * queued too (#41279): the turn the chat holds is the one being answered, and

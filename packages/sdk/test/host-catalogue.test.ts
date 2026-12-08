@@ -379,6 +379,38 @@ describe('a session that already happened', () => {
     ]);
   });
 
+  /*
+   * #42460 (@dev/1's review): hab resumes a stopped hosted seat, whose session
+   * it archived to sleep it, by sending the restore as a notification it never
+   * awaits and the turn right behind it on the same connection. The restore is
+   * applied first, so that turn is the one that resumes it.
+   */
+  it('resumes an archived session for a turn sent right behind its restore on one connection', async () => {
+    sdk.sessions.push(older);
+    sdk.transcript.push({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'earlier' } });
+    wrote(older.sessionId, older.cwd);
+    const p = peer();
+    const client = serving(WORK).accept(p);
+    await client.handle(hello(['0.9.0']));
+    await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/older' } });
+    await client.handle({ method: 'dispatchAction', params: { channel: 'ahp-session:/older', action: { type: 'session/isArchivedChanged', isArchived: true } } });
+    await settle();
+
+    void client.handle({ method: 'dispatchAction', params: { channel: 'ahp-session:/older', action: { type: 'session/isArchivedChanged', isArchived: false } } });
+    void client.handle({
+      method: 'dispatchAction',
+      params: {
+        channel: chatUriFor('ahp-session:/older'),
+        clientSeq: 9,
+        action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'and now?' } },
+      },
+    }).catch(() => undefined);
+    await settle(6);
+
+    expect(sessionQueries()).toHaveLength(1);
+    expect(sdk.said).toEqual(['and now?']);
+  });
+
   it('refuses a session that is neither running nor in the catalogue', async () => {
     const client = open();
     await client.handle(hello(['0.9.0']));

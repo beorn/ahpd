@@ -1157,6 +1157,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
          */
         const held = sessions.get(uri);
         if (held !== undefined) ctx.leadOf(held)?.flag?.(read ? 'read' : 'archived', on, 'session');
+        // #42460: an archived session's queue waits (queuedrain.ts); a restore
+        // starts it again, as turning an agent back on does (sleep.ts).
+        if (!read && !on && moved && held !== undefined) for (const chat of held.chats.keys()) ctx.drainQueue(chat);
         const sole = chats.length === 1 ? chats[0] : undefined;
         if (sole !== undefined && sole.read !== on) chatFlag(ctx, uri, sole.uri, Status.IsRead, on);
       };

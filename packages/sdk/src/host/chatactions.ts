@@ -406,7 +406,6 @@ export function chatAction(
   if (type === 'chat/toolCallConfirmed' && action.approved === true && typeof action.confirmed !== 'string') action.confirmed = 'user-action';
   if (type === 'chat/toolCallConfirmed' && action.approved === false && typeof action.reason !== 'string') action.reason = 'denied';
 
-  /** The message an action carries, which its text and its attachments ride on. */
   /**
    * #42460: the reference host's words for a turn in a session or a chat
    * filed away, or undefined when neither is. The admission further down says
@@ -428,6 +427,7 @@ export function chatAction(
     }
     return undefined;
   };
+  /** The message an action carries, which its text and its attachments ride on. */
   const messageOf = (one: Record<string, unknown>): Record<string, unknown> =>
     (typeof one.message === 'object' && one.message !== null ? one.message : {}) as Record<string, unknown>;
   /*

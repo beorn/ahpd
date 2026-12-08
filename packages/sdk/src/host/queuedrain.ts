@@ -20,7 +20,7 @@
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import type { ChatAction, ChatState } from '@microsoft/agent-host-protocol';
 import { isDeepStrictEqual } from 'node:util';
-import { holdsTheQueue, idOf } from '../sessions/catalog.js';
+import { holdsTheQueue, idOf, Status } from '../sessions/catalog.js';
 import { canCheckStanding, checkPendingStanding, isNestedHub, standingTimesOf } from '../queued-standing.js';
 import type { StandingFailure } from '../queued-standing.js';
 import { agentRefusal } from './common.js';
@@ -470,6 +470,11 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     // An agent turned off or paused starts nothing: the queue waits in the
     // chat's state, through a sleep, and runs when the agent is on again.
     if (agentRefusal(ctx.options.disabledAgents?.(), ctx.options.pausedAgents?.(), provider) !== undefined) return;
+    // #42460: nor does an archived session or chat: its queue waits, and runs
+    // once it is restored. A message queued before the archive would otherwise
+    // start in it, past the admission a client's start meets.
+    if ((ctx.kept.flags(idOf(owner.uri)) & Status.IsArchived) !== 0
+      || (chat !== lead?.defaultChat && (ctx.kept.chatFlags(idOf(owner.uri), chat) & Status.IsArchived) !== 0)) return;
     const id = String(head.id ?? '');
     const message = (head.message ?? {}) as Bag;
     const checkpoint = activeCheckpoint(profileSessionId(chat));
