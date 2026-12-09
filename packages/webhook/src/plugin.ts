@@ -258,6 +258,32 @@ export function botSeams(host: PluginHost, open: () => Promise<Opened>, timeout:
     }
     return session;
   };
+  /**
+   * Whether a session is one with this bot: the bot its config names, which a
+   * read of the session answers in `config.values`, as `makeSession` named it.
+   * A session an endpoint made before its bot was changed is another bot's.
+   */
+  const isWith = async (session: string, bot: string): Promise<boolean> => {
+    let slug: string;
+    try {
+      slug = new URL(bot).host;
+    }
+    catch {
+      return false;
+    }
+    const conn = await peer();
+    try {
+      const opened = await conn.request('subscribe', { channel: session }) as { snapshot?: { state?: { config?: { values?: { bot?: unknown } } } } };
+      return opened.snapshot?.state?.config?.values?.bot === slug;
+    }
+    catch (error) {
+      problem(`could not read ${session}, which needs the grant session:read: ${reason(error)}`);
+      return false;
+    }
+    finally {
+      conn.notify('unsubscribe', { channel: session });
+    }
+  };
   // Each callback's wait for its next attempt, ended when the plugin closes.
   const waits = new Map<NodeJS.Timeout, (error: Error) => void>();
   host.registerClose(() => {
@@ -280,7 +306,7 @@ export function botSeams(host: PluginHost, open: () => Promise<Opened>, timeout:
      * made every call open a new session - a cold start per wake (#41307).
      * The map lives in memory, so a daemon that restarted knows no session:
      * the one a thread's record names, `was`, is taken up again where the
-     * host still opens it, before a new one is made.
+     * host still opens it and it is with this bot, before a new one is made.
      */
     session: async (bot, was): Promise<string | undefined> => {
       const kept = withBot.get(bot);
@@ -288,7 +314,7 @@ export function botSeams(host: PluginHost, open: () => Promise<Opened>, timeout:
         const session = await kept;
         if (session !== undefined && await host.sessionOpens(session)) return session;
       }
-      if (was !== undefined && await host.sessionOpens(was)) {
+      if (was !== undefined && await host.sessionOpens(was) && await isWith(was, bot)) {
         withBot.set(bot, Promise.resolve(was));
         return was;
       }

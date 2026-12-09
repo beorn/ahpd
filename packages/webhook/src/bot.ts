@@ -32,7 +32,7 @@ export interface BotSeams {
    * The plugin's session with the bot, made with `createSession` where it has
    * none, or nothing when the host made none. `was` is the session a thread's
    * record names, taken up again where the plugin knows none, a daemon that
-   * restarted, and the host still opens it.
+   * restarted, the host still opens it, and its config names this bot.
    */
   session(bot: string, was?: string): Promise<string | undefined>;
   /**

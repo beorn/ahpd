@@ -658,18 +658,21 @@ describe('the callback', () => {
 describe('the session with a bot, across calls and restarts', () => {
   /**
    * A daemon's webhook bot target over the real seams, on a thread store and a
-   * host's sessions that outlive it: `opens` is what the host can open, and
-   * `owner` whose each session is, nobody where it is not given.
+   * host's sessions that outlive it: `opens` is what the host can open, each
+   * with the bot its config names, which a read of the session answers in
+   * `config.values`, and `owner` whose each session is, nobody where it is
+   * not given.
    */
-  const daemon = (threads: Awaited<ReturnType<ReturnType<typeof memoryRecords>['collection']>>, opens: Set<string>, options: { owner?: string; threadSessions?: boolean } = {}) => {
+  const daemon = (threads: Awaited<ReturnType<ReturnType<typeof memoryRecords>['collection']>>, opens: Map<string, string>, options: { owner?: string; threadSessions?: boolean } = {}) => {
     const created: string[] = [];
     const chats: string[] = [];
     const sent: string[] = [];
     const conn = {
-      request: async (method: string, params: { channel: string; chat?: string }) => {
-        if (method === 'createSession') { created.push(params.channel); opens.add(params.channel); return {}; }
+      request: async (method: string, params: { channel: string; chat?: string; config?: { bot?: string } }) => {
+        if (method === 'createSession') { created.push(params.channel); opens.set(params.channel, String(params.config?.bot)); return {}; }
         if (method === 'createChat') { chats.push(String(params.chat)); return {}; }
-        return { snapshot: { state: { defaultChat: `${params.channel}/chat` } } };
+        const bot = opens.get(params.channel);
+        return { snapshot: { state: { defaultChat: `${params.channel}/chat`, ...(bot === undefined ? {} : { config: { values: { bot } } }) } } };
       },
       notify: () => {},
       onMessage: () => {},
@@ -690,7 +693,7 @@ describe('the session with a bot, across calls and restarts', () => {
 
   it('keeps one session for two calls on one thread where no person owns it', async () => {
     const threads = await threadStore();
-    const one = daemon(threads, new Set());
+    const one = daemon(threads, new Map());
     expect((await one.target(endpoint(), call({ thread: 'pr-12', text: 'one' }))).status).toBe(202);
     expect((await one.target(endpoint(), call({ thread: 'pr-12', text: 'two' }))).status).toBe(202);
     expect(one.created).toHaveLength(1);
@@ -700,7 +703,7 @@ describe('the session with a bot, across calls and restarts', () => {
 
   it('keeps a thread\'s own session for two calls where no person owns it, with threadSessions', async () => {
     const threads = await threadStore();
-    const one = daemon(threads, new Set(), { threadSessions: true });
+    const one = daemon(threads, new Map(), { threadSessions: true });
     await one.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
     await one.target(endpoint(), call({ thread: 'pr-12', text: 'two' }));
     expect(one.created).toHaveLength(1);
@@ -709,7 +712,7 @@ describe('the session with a bot, across calls and restarts', () => {
 
   it('resumes the session and chat a thread\'s record names after a restart, where the host still opens it', async () => {
     const threads = await threadStore();
-    const opens = new Set<string>();
+    const opens = new Map<string, string>();
     const before = daemon(threads, opens, { owner: 'plugin:webhook' });
     await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
     const [session] = before.created;
@@ -733,7 +736,7 @@ describe('the session with a bot, across calls and restarts', () => {
 
   it('resumes the session after a restart where no person owns it', async () => {
     const threads = await threadStore();
-    const opens = new Set<string>();
+    const opens = new Map<string, string>();
     const before = daemon(threads, opens);
     await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
     const after = daemon(threads, opens);
@@ -742,9 +745,26 @@ describe('the session with a bot, across calls and restarts', () => {
     expect(after.sent).toEqual(before.chats);
   });
 
+  it('makes a new session after a restart where the endpoint now names another bot than the session the record names', async () => {
+    const threads = await threadStore();
+    const opens = new Map<string, string>();
+    const before = daemon(threads, opens, { owner: 'plugin:webhook' });
+    await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
+    const [kept] = await threads.list();
+
+    // The endpoint is changed to another bot, and the daemon starts again.
+    const after = daemon(threads, opens, { owner: 'plugin:webhook' });
+    await after.target(endpoint({ bot: 'bot://other' }), call({ thread: 'pr-12', text: 'two' }));
+    expect(after.created).toHaveLength(1);
+    expect(after.created[0]).not.toBe(before.created[0]);
+    expect(opens.get(String(after.created[0]))).toBe('other');
+    expect(after.sent).toEqual(after.chats);
+    expect(await threads.list()).toEqual([{ ...kept, session: after.created[0], chat: after.chats[0] }]);
+  });
+
   it('makes a new session and chat after a restart where the host can no longer open the one the record names', async () => {
     const threads = await threadStore();
-    const opens = new Set<string>();
+    const opens = new Map<string, string>();
     const before = daemon(threads, opens, { owner: 'plugin:webhook' });
     await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
     const [kept] = await threads.list();
