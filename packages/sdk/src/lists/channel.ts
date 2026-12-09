@@ -110,18 +110,29 @@ const takesPart = (list: ServedList, kind: ServedListKind, query: ListQuery): bo
     if (schema === undefined) return false;
     if (type === 'enum' && !Array.isArray(schema['enum'])) return false;
     if (type === 'boolean' && schema['type'] !== 'boolean') return false;
+    if (type === 'any' && schema['type'] !== 'array') return false;
   }
   if (query.search !== undefined && !(list.search ?? []).some((field) => fieldOf(kind, field) !== undefined)) return false;
   if (query.sort !== undefined && fieldOf(kind, query.sort.replace(/^-/, '')) === undefined) return false;
   return true;
 };
 
-/** Whether one row of a kind that takes part matches a query: each filter's values, and the search as text. */
+/**
+ * Whether one row of a kind that takes part matches a query: each filter's values, and the search as text.
+ *
+ * The one matcher: a snapshot keeps only the rows it passes and a change is sent by what it says, so the two never
+ * disagree (hh #42498). An `any` filter matches a field holding several values when one of them is asked.
+ */
 const matches = (list: ServedList, row: ListRow, query: ListQuery): boolean => {
   if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(row.instance ?? '')) return false;
   for (const [field, values] of Object.entries(query.filters)) {
     if (values.length === 0) continue;
-    if (!values.includes(String(row.record[field]))) return false;
+    const held = row.record[field];
+    if (list.filters?.find((one) => one.field === field)?.type === 'any') {
+      if (!Array.isArray(held) || !held.some((one) => values.includes(String(one)))) return false;
+      continue;
+    }
+    if (!values.includes(String(held))) return false;
   }
   if (query.search !== undefined && query.search !== '') {
     const text = query.search.toLowerCase();
@@ -282,8 +293,11 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       .flatMap((kind) => instancesOf(kind, reader, query.instances).map((instance) => ({ kind, instance })));
     const answers = await Promise.all(asked.map(async ({ kind, instance }) => {
       try {
+        // A kind may answer more than the query asks; the snapshot keeps what matches() passes, as a change does.
         return (await kind.rows.list(query, instance?.id, reader))
-          .map((row) => served(kind, instance === undefined ? row : { ...row, instance: instance.id }));
+          .map((row) => (instance === undefined ? row : { ...row, instance: instance.id }))
+          .filter((row) => matches(list, row, query))
+          .map((row) => served(kind, row));
       }
       catch (error) {
         // A refusal is the reader's answer, by the kind's own code and words: never an empty or partial list (hh #42497).

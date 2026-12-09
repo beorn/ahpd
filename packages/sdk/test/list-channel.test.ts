@@ -213,3 +213,94 @@ it('asks todo:get of a subscriber, and lists the list\'s grants', () => {
   expect(channel.channel.grant).toBe('todo:get');
   expect(folded.options.grants?.['todo']?.operations).toEqual(['get', 'put', 'delete']);
 });
+
+/*
+ * hh #42498: a list whose rows sit in several places at once. `nodes` holds
+ * each place a note is listed in, and the list filters it with `any`. The
+ * kind answers every row whatever the query asks, so the snapshot is cut by
+ * the same matcher a change is sent by.
+ */
+function placed() {
+  const notes = new Map<string, ListRow>([
+    ['n-1', { id: 'n-1', record: { title: 'In both', nodes: ['plan', 'roadmap'], state: 'open' } }],
+    ['n-2', { id: 'n-2', record: { title: 'Plan only', nodes: ['plan'], state: 'done' } }],
+    ['n-3', { id: 'n-3', record: { title: 'Nowhere', nodes: [], state: 'open' } }],
+  ]);
+  let handle: ListKindHandle | undefined;
+  const { host, contribution } = pluginHost('notes', context());
+  host.registerList({
+    name: 'note',
+    channel: 'x-ahpd-notes',
+    title: 'Notes',
+    filters: [{ field: 'nodes', type: 'any' }, { field: 'state', type: 'enum' }],
+    sorts: ['title'],
+    defaultSort: 'title',
+  });
+  handle = host.registerKind({
+    channel: 'x-ahpd-notes',
+    name: 'note',
+    title: 'Note',
+    schema: { type: 'object', properties: { title: { type: 'string' }, nodes: { type: 'array', items: { type: 'string' } }, state: { type: 'string', enum: ['open', 'done'] } } },
+    rows: { list: () => [...notes.values()], read: (id) => notes.get(id) },
+    invoke: () => undefined,
+  });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  expect(folded.problems).toEqual([]);
+  const channel = folded.options.channels!['x-ahpd-notes'] as ServedChannel;
+  const sent: { uri: string; action: Record<string, unknown> }[] = [];
+  const watching = new Set<string>();
+  channel.publish = (uri, action) => { sent.push({ uri, action }); };
+  channel.subscribers = (uri) => (watching.has(uri) ? [{ client: 'c1', reader: undefined }] : []);
+  const ids = async (uri: string): Promise<string[]> => {
+    const state = await channel.channel.snapshot(uri, undefined, 'c1') as { records: { id: string }[] };
+    watching.add(uri);
+    return state.records.map((one) => one.id);
+  };
+  const move = (id: string, nodes: string[]): void => {
+    const row = notes.get(id)!;
+    notes.set(id, { ...row, record: { ...row.record, nodes } });
+    handle!.changed(undefined, id);
+  };
+  const settle = async (): Promise<void> => { for (let n = 0; n < 5; n += 1) await Promise.resolve(); };
+  return { ids, move, sent, settle };
+}
+
+it('an any filter answers a row listed in two places in each place\'s query, and the snapshot keeps only what matches', async () => {
+  const { ids } = placed();
+  expect(await ids('x-ahpd-notes://?nodes=plan')).toEqual(['n-1', 'n-2']);
+  expect(await ids('x-ahpd-notes://?nodes=roadmap')).toEqual(['n-1']);
+  expect(await ids('x-ahpd-notes://?nodes=plan,roadmap')).toEqual(['n-1', 'n-2']);
+  expect(await ids('x-ahpd-notes://?nodes=elsewhere')).toEqual([]);
+  expect(await ids('x-ahpd-notes://')).toEqual(['n-1', 'n-3', 'n-2']);
+});
+
+it('taking a row out of one place sends removed to that place\'s query only, and putting it in sends added', async () => {
+  const { ids, move, sent, settle } = placed();
+  await ids('x-ahpd-notes://?nodes=plan');
+  await ids('x-ahpd-notes://?nodes=roadmap');
+
+  move('n-1', ['roadmap']);
+  await settle();
+  expect(sent.filter((one) => one.action['id'] === 'n-1').map((one) => [one.uri, one.action['type']])).toEqual([
+    ['x-ahpd-notes://?nodes=plan', 'x-ahpd-notes/removed'],
+    ['x-ahpd-notes://?nodes=roadmap', 'x-ahpd-notes/changed'],
+  ]);
+
+  sent.length = 0;
+  move('n-3', ['plan']);
+  await settle();
+  expect(sent.filter((one) => one.action['id'] === 'n-3').map((one) => [one.uri, one.action['type']])).toEqual([
+    ['x-ahpd-notes://?nodes=plan', 'x-ahpd-notes/added'],
+  ]);
+});
+
+it('a single-value filter matches as before, in the snapshot and in a change, beside an any filter', async () => {
+  const { ids, move, sent, settle } = placed();
+  expect(await ids('x-ahpd-notes://?state=open')).toEqual(['n-1', 'n-3']);
+  expect(await ids('x-ahpd-notes://?state=done&nodes=plan')).toEqual(['n-2']);
+  move('n-2', ['roadmap']);
+  await settle();
+  expect(sent.filter((one) => one.action['id'] === 'n-2').map((one) => [one.uri, one.action['type']])).toEqual([
+    ['x-ahpd-notes://?state=done&nodes=plan', 'x-ahpd-notes/removed'],
+  ]);
+});

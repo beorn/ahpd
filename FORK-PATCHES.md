@@ -104,6 +104,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 - (the commit that adds this row) · `listRefusal(code, message, facts)` and `refusalOf` (`packages/sdk/src/lists/refusal.ts`, a `Symbol.for` mark so a plugin built against another sdk copy is still understood). In `lists/channel.ts` `rowsOf`, a kind's refusal refuses the subscribe with `{ refused, kind, facts }`; any other throw stays a warning beside the other kinds' rows. The live instances path still warns. · hh #42497 step 1 (hh #42481, @cto 5325c3b0 condition 4) · upstream ask not written.
 - (the commit that adds this line) · a comment in `host/admission.ts` `admit`: Hightea's host plugin start probe (`<list>://?sort=`) depends on admission checking a subscribe's grant before the list channel parses its query. Keep that order, or tell hh #42481's owner. · hh #42481 (@cto 78be9026) · not upstreamable: documents a fork consumer's dependency.
 
+### Lists: an `any` filter, and one matcher for the snapshot and each change
+
+- (the commit that adds this row) · `ListFilterType` gains `any`: a filter over a field holding several values (an `array`) matches a row when any one of them is asked, so a row listed in two places answers a query for either; single-value `enum` and `boolean` filters match as before (`types/lists.ts`, `plugins/validate.ts` `LIST_FILTER_STEPS`, `lists/channel.ts` `takesPart`/`matches`). `rowsOf` keeps only the rows `matches()` passes, the function a change is sent by, so a snapshot and a change never disagree and a kind may answer more than asked. · hh #42498 (@cto/hightea 813f6612) · upstreamable: offered with the other list changes once the operator says yes (#42657).
+
 ### Host: withdraw a spent inbox wake at queue admission
 
 - `a359df7f` · written on the #40560 branch. Add one optional embedder check for local queued messages from an authenticated root client. Commit a withdrawal only against the same reserved head, using `chat/pendingMessageRemoved`. Unknown, failed, or timed-out checks preserve delivery. The embedder owns settlement and membership. · #40560 · upstream ask not written.

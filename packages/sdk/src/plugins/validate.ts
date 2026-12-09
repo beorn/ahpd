@@ -1188,6 +1188,7 @@ const checkKindOperations = (
 /** The filter types step 1 builds, and the step that builds each other one. */
 const LIST_FILTER_STEPS: Readonly<Record<string, string | undefined>> = {
   enum: undefined,
+  any: undefined,
   boolean: undefined,
   range: 'a later step of lists, which builds range filters',
   uri: 'a later step of lists, which builds uri filters and relations',
@@ -1232,10 +1233,10 @@ export const checkList = (value: unknown, by: string): string => {
       stringy(filter, 'field', by, method);
       const type = filter.type;
       if (typeof type !== 'string' || !(type in LIST_FILTER_STEPS)) {
-        throw new Error(miss(by, method, `filter ${String(filter.field)} type`, 'enum, range, uri or boolean'));
+        throw new Error(miss(by, method, `filter ${String(filter.field)} type`, 'enum, any, range, uri or boolean'));
       }
       const step = LIST_FILTER_STEPS[type];
-      if (step !== undefined) throw new Error(miss(by, method, `filter ${String(filter.field)}`, `an enum or boolean filter: ${type} waits for ${step}`));
+      if (step !== undefined) throw new Error(miss(by, method, `filter ${String(filter.field)}`, `an enum, any or boolean filter: ${type} waits for ${step}`));
     }
   }
   for (const member of ['search', 'sorts']) {

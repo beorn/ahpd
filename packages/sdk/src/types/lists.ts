@@ -18,11 +18,14 @@ import type { Principal } from './users.js';
 /**
  * How a filter matches a kind's field.
  *
- * `enum` matches a field with `enum`, and `boolean` a `boolean` field. `range`
- * and `uri` are named so a declaration reads as the brief writes it; they are
- * refused until the step that builds them.
+ * `enum` matches a field with `enum`, and `boolean` a `boolean` field. `any`
+ * matches a field that holds several values (an `array`): a row matches when
+ * any one of its values is among those asked, so a row listed in two places
+ * answers a query for either (hh #42498). `range` and `uri` are named so a
+ * declaration reads as the brief writes it; they are refused until the step
+ * that builds them.
  */
-export type ListFilterType = 'enum' | 'range' | 'uri' | 'boolean';
+export type ListFilterType = 'enum' | 'any' | 'range' | 'uri' | 'boolean';
 
 /** One filter of a list: the field a query names, and how a kind's field matches it. */
 export interface ListFilter {
