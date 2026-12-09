@@ -932,7 +932,7 @@ describe('what a session tool asks of the turn it runs in', () => {
       ['move_session', { session: link, relationship: 'independent' }],
       ['move_session', { into: theirs.held }],
     ];
-    const answers: { name: string; said: string; isError?: boolean }[] = [];
+    const answers: { name: string; said: string; isError: boolean | undefined }[] = [];
     for (const [name, input] of asks) {
       const answer = await call(name, input, 0);
       answers.push({ name, said: said(answer), isError: answer.isError });
