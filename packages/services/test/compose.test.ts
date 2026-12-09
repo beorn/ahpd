@@ -6,9 +6,10 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import {
-  CHANGES_BYTES_MAX, acknowledgeFiles, changesAt, controlService, listServices, putService, removeService, serviceLogs,
-  type ComposeMachine,
+  CHANGES_BYTES_MAX, acknowledgeFiles, changesAt, controlService, listServices, putDeploy, putService, removeDeploy, removeService, serviceLogs,
+  type ComposeMachine, type Machine,
 } from '../src/compose.js';
+import { readDeployOnly } from '../src/record.js';
 import { REMOTE_COMMANDS_OFF } from '../src/switches.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -684,5 +685,227 @@ describe('the change log by byte position (#38277, @cto 720ff22b: whole lines, t
     const answer = changes();
     expect(answer.lines).toEqual([{ op: 'ok' }, { unreadable: true, offset: 12, bytes: 7 }, { op: 'after' }]);
     expect(JSON.stringify(answer)).not.toContain('hunter2');
+  });
+});
+
+/*
+ * #38276 Arc B (@cto 82511412): put and remove for a deploy-only row under the top-level `x-hh-deploys:` map. The row
+ * is validated by the reader's own readDeployOnly (one schema), refused by name, and written with the same lock,
+ * ifVersion, change log and splice as a process entry.
+ */
+describe('deploy-only rows: put-deploy and remove-deploy (#38276 Arc B, @cto 82511412)', () => {
+  const FILE = '# machine-local services\nprocesses:\n  web:\n    command: one   # keep this comment\n';
+  const shared = (tail: readonly string[]) => ['/hh/dev/tools/shared-main-updater.ts', ...tail];
+  const hab = ['--repo', '/hh/dev', '--hab-root', '/hh/main.hab'];
+  /** hh's planned "dev" row, as /hh/var/@dev29/38276-slice4/move-dev-deploy.plan.txt writes it under x-hh-deploys. */
+  const DEV_ROW = {
+    'x-hh-owner': '@dev/29',
+    'x-hh-deploy': {
+      repo: '/hh/dev',
+      ref: 'main',
+      migrations: 'expand-only',
+      releases: '/hh/dev-rev',
+      build: { command: 'bun', args: shared(['build-release', ...hab]), cwd: '/hh/dev', timeoutMs: 1800000 },
+      check: {
+        command: 'bun',
+        args: shared(['hand-off', ...hab, '--urgent-content', 'km:packages/km-cli/src/daemon-protocol.ts', '--urgent-content', 'km:packages/km-storage-kernel/src/db/schema-version.ts']),
+        cwd: '/hh/dev',
+        timeoutMs: 300000,
+      },
+      keep: { command: 'bun', args: shared(['in-use', ...hab]), cwd: '/hh/dev', timeoutMs: 60000 },
+    },
+  };
+  const DEV_TEXT = `x-hh-deploys:
+  dev:
+    x-hh-deploy:
+      repo: /hh/dev
+      ref: main
+      migrations: expand-only
+      keep:
+        command: bun
+        args:
+          - /hh/dev/tools/shared-main-updater.ts
+          - in-use
+          - --repo
+          - /hh/dev
+          - --hab-root
+          - /hh/main.hab
+        cwd: /hh/dev
+        timeoutMs: 60000
+      releases: /hh/dev-rev
+      build:
+        command: bun
+        args:
+          - /hh/dev/tools/shared-main-updater.ts
+          - build-release
+          - --repo
+          - /hh/dev
+          - --hab-root
+          - /hh/main.hab
+        cwd: /hh/dev
+        timeoutMs: 1800000
+      check:
+        command: bun
+        args:
+          - /hh/dev/tools/shared-main-updater.ts
+          - hand-off
+          - --repo
+          - /hh/dev
+          - --hab-root
+          - /hh/main.hab
+          - --urgent-content
+          - km:packages/km-cli/src/daemon-protocol.ts
+          - --urgent-content
+          - km:packages/km-storage-kernel/src/db/schema-version.ts
+        cwd: /hh/dev
+        timeoutMs: 300000
+    x-hh-owner: "@dev/29"
+`;
+  const deploysOf = () => {
+    const listing = listServices(machine);
+    if (!listing.ok) throw new Error(listing.message);
+    return listing.deploys;
+  };
+  beforeEach(() => { writeFileSync(local, FILE); });
+
+  it('creates x-hh-deploys: and hh\'s "dev" row in a file without one, and the reader answers the same record', async () => {
+    const answer = await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: sha(FILE) });
+    const record = readDeployOnly('dev', DEV_ROW);
+    expect(typeof record).toBe('object');
+    expect(answer).toEqual({ ok: true, changed: true, file: local, ifVersion: sha(read()), record });
+    expect(read()).toBe(`${FILE}${DEV_TEXT}`);
+    expect(deploysOf()).toEqual([record]);
+    expect(readDeployOnly('dev', (parse(read()) as Record<string, Record<string, unknown>>)['x-hh-deploys']!['dev'])).toEqual(record);
+    // A deploy-only row is no process: process-compose ignores it, so nothing is reloaded.
+    expect(seen).toEqual([]);
+  });
+
+  it('replaces an existing row under ifVersion, refuses a stale one, and "absent" only creates', async () => {
+    await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: sha(FILE) });
+    const written = read();
+    const moved = { ...DEV_ROW, 'x-hh-owner': '@dev/16', 'x-hh-deploy': { ...DEV_ROW['x-hh-deploy'], ref: 'release' } };
+    // A remote caller too: a deploy row has no process command, so allowRemoteCommands (off here) does not apply.
+    const answer = await putDeploy(machine, REMOTE, { name: 'dev', row: moved, ifVersion: sha(written) });
+    expect(answer).toMatchObject({ ok: true, changed: true, record: { owner: '@dev/16', deploy: { ref: 'release' } } });
+    expect(read()).toBe(written.replace('ref: main', 'ref: release').replace('"@dev/29"', '"@dev/16"'));
+    expect(deploysOf()).toEqual([readDeployOnly('dev', moved)]);
+
+    const again = read();
+    const stale = await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: sha(written) });
+    expect(stale).toMatchObject({ ok: false, code: 'STALE_VERSION', message: expect.stringContaining(`${local} has changed since version ${sha(written)}`) });
+    expect(read()).toBe(again);
+
+    const exists = await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: 'absent' });
+    expect(exists).toEqual({ ok: false, code: 'EXISTS', message: `dev already exists in ${local}; a restore never overwrites` });
+    expect(read()).toBe(again);
+    const created = await putDeploy(machine, LOCAL_ONLY, { name: 'site', row: { 'x-hh-deploy': { repo: '/srv/site', ref: 'main' } }, ifVersion: 'absent' });
+    expect(created).toMatchObject({ ok: true, changed: true });
+    expect(read()).toBe(`${again}  site:\n    x-hh-deploy:\n      repo: /srv/site\n      ref: main\n`);
+
+    const same = await putDeploy(machine, LOCAL_ONLY, { name: 'site', row: { 'x-hh-deploy': { repo: '/srv/site', ref: 'main' } }, ifVersion: sha(read()) });
+    expect(same).toMatchObject({ ok: true, changed: false });
+  });
+
+  it('refuses an unknown key, a missing x-hh-deploy and a bad field in the reader\'s own sentences, and writes nothing', async () => {
+    const cases: unknown[] = [
+      { ...DEV_ROW, command: 'sleep 1' },
+      { 'x-hh-owner': '@dev/29' },
+      { ...DEV_ROW, 'x-hh-deploy': { ...DEV_ROW['x-hh-deploy'], branch: 'main' } },
+      { ...DEV_ROW, 'x-hh-deploy': { ...DEV_ROW['x-hh-deploy'], keep: 3 } },
+    ];
+    for (const row of cases) {
+      const answer = await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row, ifVersion: sha(FILE) });
+      expect(answer).toEqual({ ok: false, code: 'INVALID', message: `x-hh-deploys.dev: ${readDeployOnly('dev', row) as string}` });
+    }
+    const messages = logLines().map((line) => (line['refused'] as { message: string }).message);
+    expect(messages[0]).toContain('command is not a deploy-only row field');
+    expect(messages[1]).toContain('a deploy-only row needs x-hh-deploy');
+    expect(messages[2]).toContain('branch is not a deploy field');
+    expect(await putDeploy(machine, LOCAL_ONLY, { name: '', row: DEV_ROW, ifVersion: sha(FILE) })).toMatchObject({ ok: false, code: 'INVALID' });
+    expect(read()).toBe(FILE);
+  });
+
+  it('refuses a name that is a process, here or in a shared file, naming both places, and writes nothing', async () => {
+    writeFileSync(base, 'processes:\n  shared:\n    command: base-version\n');
+    const here = await putDeploy(machine, LOCAL_ONLY, { name: 'web', row: DEV_ROW, ifVersion: sha(FILE) });
+    expect(here).toEqual({
+      ok: false, code: 'EXISTS',
+      message: `web would be declared twice: as a process under processes: in ${local} and as a deploy-only row under x-hh-deploys: in ${local}; nothing was written`,
+    });
+    const elsewhere = await putDeploy(machine, LOCAL_ONLY, { name: 'shared', row: DEV_ROW, ifVersion: 'absent' });
+    expect(elsewhere).toMatchObject({ ok: false, code: 'EXISTS', message: expect.stringContaining(`as a process under processes: in ${base} and as a deploy-only row under x-hh-deploys: in ${local}`) });
+    expect(await removeDeploy(machine, LOCAL_ONLY, { name: 'web', ifVersion: sha(FILE) })).toEqual({
+      ok: false, code: 'NOT_FOUND', message: `web is not a deploy-only row in ${local}: it is a process under processes: in ${local}; remove it with remove`,
+    });
+    expect(read()).toBe(FILE);
+    expect(readFileSync(base, 'utf8')).toBe('processes:\n  shared:\n    command: base-version\n');
+    // A name the file already declares both ways stays read-only with the reader's own reason.
+    const twice = `${FILE}x-hh-deploys:\n  web:\n    x-hh-deploy: { repo: /srv/web, ref: main }\n`;
+    writeFileSync(local, twice);
+    expect(await putDeploy(machine, LOCAL_ONLY, { name: 'web', row: DEV_ROW, ifVersion: sha(twice) })).toMatchObject({
+      ok: false, code: 'READ_ONLY', message: expect.stringContaining('it is declared twice: as a process under processes:'),
+    });
+    expect(read()).toBe(twice);
+  });
+
+  it('removes one row and leaves other rows, processes and comments byte for byte; a missing row is NOT_FOUND as remove says', async () => {
+    const text = `${FILE}# deploy-only rows
+x-hh-deploys:
+  site:   # the web site
+    x-hh-deploy: { repo: /srv/site, ref: main }
+  dev:
+    x-hh-owner: "@dev/29"
+    x-hh-deploy:
+      repo: /hh/dev
+      ref: main
+  docs:
+    x-hh-deploy: { repo: /srv/docs, ref: main }
+# trailing comment
+`;
+    writeFileSync(local, text);
+    const answer = await removeDeploy(machine, LOCAL_ONLY, { name: 'dev', ifVersion: sha(text) });
+    expect(answer).toEqual({ ok: true, file: local, ifVersion: sha(read()) });
+    expect(read()).toBe(text.replace('  dev:\n    x-hh-owner: "@dev/29"\n    x-hh-deploy:\n      repo: /hh/dev\n      ref: main\n', ''));
+    expect(deploysOf().map((one) => one.name)).toEqual(['site', 'docs']);
+    expect(seen).toEqual([]);
+
+    const missing = await removeDeploy(machine, LOCAL_ONLY, { name: 'dev', ifVersion: sha(read()) });
+    expect(missing).toEqual({ ok: false, code: 'NOT_FOUND', message: `dev is not a deploy-only row in ${local}` });
+    const stale = await removeDeploy(machine, LOCAL_ONLY, { name: 'site', ifVersion: sha(text) });
+    expect(stale).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+  });
+
+  it('leaves x-hh-deploys: {} when the last row goes, as remove leaves processes, and a later put writes into it', async () => {
+    await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: sha(FILE) });
+    await removeDeploy(machine, LOCAL_ONLY, { name: 'dev', ifVersion: sha(read()) });
+    expect(read()).toBe(`${FILE}x-hh-deploys:\n  {}\n`);
+    expect(deploysOf()).toEqual([]);
+    const back = await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: sha(read()) });
+    expect(back).toMatchObject({ ok: true, changed: true });
+    expect(read()).toBe(`${FILE}${DEV_TEXT}`);
+  });
+
+  it('logs one line per write and per refusal under the deploy op names', async () => {
+    await putDeploy(machine, REMOTE, { name: 'dev', row: DEV_ROW, ifVersion: sha(FILE) });
+    const written = read();
+    await putDeploy(machine, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: sha(FILE) });
+    await removeDeploy(machine, LOCAL_ONLY, { name: 'dev', ifVersion: sha(written) });
+    await removeDeploy(machine, LOCAL_ONLY, { name: 'dev', ifVersion: sha(read()) });
+    const record = readDeployOnly('dev', DEV_ROW);
+    const [put, stale, removed, missing, ...rest] = logLines();
+    expect(rest).toEqual([]);
+    expect(put).toMatchObject({ principal: REMOTE.principal, op: 'put-deploy', name: 'dev', before: null, after: record, fileHashBefore: sha(FILE), fileHashAfter: sha(written) });
+    expect(put).not.toHaveProperty('refused');
+    expect(stale).toMatchObject({ op: 'put-deploy', name: 'dev', before: record, refused: { code: 'STALE_VERSION' }, fileHashBefore: sha(written), fileHashAfter: sha(written) });
+    expect(removed).toMatchObject({ op: 'remove-deploy', name: 'dev', before: record, after: null, fileHashBefore: sha(written), fileHashAfter: sha(read()) });
+    expect(missing).toMatchObject({ op: 'remove-deploy', name: 'dev', before: null, refused: { code: 'NOT_FOUND' } });
+  });
+
+  it('is refused by name on a systemd-user machine, as every compose-only call is', async () => {
+    const systemd = { ...machine, backend: { kind: 'systemd-user' } } as unknown as Machine;
+    expect(await putDeploy(systemd, LOCAL_ONLY, { name: 'dev', row: DEV_ROW, ifVersion: 'absent' })).toEqual({
+      ok: false, code: 'NOT_SUPPORTED', message: 'put-deploy is not supported by the systemd-user driver on test-machine',
+    });
+    expect(await removeDeploy(systemd, LOCAL_ONLY, { name: 'dev', ifVersion: 'absent' })).toMatchObject({ ok: false, code: 'NOT_SUPPORTED', message: expect.stringContaining('remove-deploy') });
   });
 });

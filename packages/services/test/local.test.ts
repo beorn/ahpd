@@ -73,6 +73,21 @@ describe('localServices', () => {
     expect(Object.keys((known as { files: Record<string, string> }).files)).toEqual([local]);
   });
 
+  it('puts and removes a deploy-only row as the local user, recorded for drift as a put is (#38276 Arc B)', async () => {
+    const person = localServices(dir, 'bjorn');
+    if (typeof person === 'string') throw new Error(person);
+    const put = await person.putDeploy({ name: 'dev', row: { 'x-hh-deploy': { repo: '/hh/dev', ref: 'main' } }, ifVersion: version() });
+    expect(put).toMatchObject({ ok: true, changed: true, record: { name: 'dev', deployOnly: true } });
+    expect(readFileSync(local, 'utf8')).toBe('processes:\n  web:\n    command: one\nx-hh-deploys:\n  dev:\n    x-hh-deploy:\n      repo: /hh/dev\n      ref: main\n');
+    const known = (): Record<string, string> => (JSON.parse(readFileSync(join(dir, 'services', 'drift.json'), 'utf8')) as { files: Record<string, string> }).files;
+    expect(known()).toEqual({ [local]: version() });
+    const removed = await person.removeDeploy({ name: 'dev', ifVersion: version() });
+    expect(removed).toMatchObject({ ok: true });
+    expect(known()).toEqual({ [local]: version() });
+    const log = readFileSync(join(dir, 'services', 'changes.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(log.map((line) => [line['principal'], line['op'], line['name']])).toEqual([['local:bjorn', 'put-deploy', 'dev'], ['local:bjorn', 'remove-deploy', 'dev']]);
+  });
+
   it('names why there is no local driver: no config, no services entry, two entries, bad options', () => {
     expect(localServices(join(dir, 'nowhere'))).toMatch(/cannot read .*config\.json/);
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ plugins: [{ source: '/opt/x/@ahpd/agent-acp' }] }));

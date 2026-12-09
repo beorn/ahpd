@@ -5,8 +5,8 @@
  *
  * A client subscribes to `x-hh-services://` under `service:watch` and reads one
  * row per service: its record, its state as process-compose has it, and the
- * drift alerts about it. The snapshot lists the operations (put, remove, start,
- * stop, restart, accept), each under its own grant, and
+ * drift alerts about it. The snapshot lists the operations (put, remove,
+ * put-deploy, remove-deploy, start, stop, restart, accept), each under its grant, and
  * `x-ahpd/invokeOperation` runs them. Three resources are read with
  * `resourceRead`:
  * - `hh-service://<name>/logs`: raw output, under `service:logs`;
@@ -25,9 +25,9 @@
 import {
   LANDING_REFUSED_REF,
   type LandingRestartObservation,
-  acknowledgeFiles, changesAt, controlService, listServices, putService, removeService, serviceLogs,
-  type AcknowledgeParams, type Answer, type Caller, type Listing, type Machine, type MemoryEpisode, type PutParams,
-  type Refusal,
+  acknowledgeFiles, changesAt, controlService, listServices, putDeploy, putService, removeDeploy, removeService, serviceLogs,
+  type AcknowledgeParams, type Answer, type Caller, type Listing, type Machine, type MemoryEpisode, type PutDeployParams, type PutParams,
+  type Refusal, type RemoveDeployParams,
 } from './compose.js';
 import { DRIFT_REF, type DriftAlert, type DriftFacts } from './drift.js';
 import { CUT_COMMAND_REF, GAVE_UP_REF, NOT_READY_REF, RESTART_LOOP_REF, SCHEDULED_FAILED_REF } from './watch.js';
@@ -86,6 +86,8 @@ export interface Driver {
   readonly list: typeof listServices;
   readonly put: typeof putService;
   readonly remove: typeof removeService;
+  readonly putDeploy: typeof putDeploy;
+  readonly removeDeploy: typeof removeDeploy;
   readonly control: typeof controlService;
   readonly logs: typeof serviceLogs;
   readonly acknowledge: typeof acknowledgeFiles;
@@ -93,7 +95,7 @@ export interface Driver {
 }
 
 export const DRIVER: Driver = {
-  list: listServices, put: putService, remove: removeService, control: controlService, logs: serviceLogs, acknowledge: acknowledgeFiles,
+  list: listServices, put: putService, remove: removeService, putDeploy, removeDeploy, control: controlService, logs: serviceLogs, acknowledge: acknowledgeFiles,
   changes: changesAt,
 };
 
@@ -120,6 +122,13 @@ export const OPERATIONS: readonly ServiceOperation[] = [
     }, ['service', 'ifVersion'])),
   operation('remove', 'Remove a service', 'Takes one service out of this machine\'s own file, against the version read.', [SUBJECT],
     schema({ ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['ifVersion'])),
+  // #38276 Arc B (@cto 82511412): a deploy-only row is its own pair of operations, because put's input and checks are a
+  // process's (command, wrapper, switches, landing). They are gated by put's and remove's own grants, so whoever may
+  // put or remove a service may put or remove a row, and nobody else. A row is no snapshot row, so its name is input.
+  { ...operation('put-deploy', 'Put a deploy-only row', 'Creates or replaces one deploy-only row under x-hh-deploys: in this machine\'s own file, against the version read.', ['list'],
+    schema({ name: { type: 'string' }, row: { type: 'object' }, ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['name', 'row', 'ifVersion'])), grant: `${SUBJECT}:put` },
+  { ...operation('remove-deploy', 'Remove a deploy-only row', 'Takes one deploy-only row out of x-hh-deploys: in this machine\'s own file, against the version read.', ['list'],
+    schema({ name: { type: 'string' }, ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['name', 'ifVersion'])), grant: `${SUBJECT}:remove` },
   operation('start', 'Start', 'Starts one process under this machine\'s process-compose.', [SUBJECT]),
   operation('stop', 'Stop', 'Stops one process under this machine\'s process-compose.', [SUBJECT]),
   operation('restart', 'Restart', 'Restarts one process under this machine\'s process-compose.', [SUBJECT]),
@@ -318,6 +327,8 @@ export function servicesChannel(context: ChannelContext): ServicesChannel {
         switch (asked.id) {
           case 'put': answer = answered(written(await driver.put(machine, who, given as unknown as PutParams))); break;
           case 'remove': answer = answered(written(await driver.remove(machine, who, { ...(given as { ifVersion: string; seen?: string }), name: target! }))); break;
+          case 'put-deploy': answer = answered(written(await driver.putDeploy(machine, who, given as unknown as PutDeployParams))); break;
+          case 'remove-deploy': answer = answered(written(await driver.removeDeploy(machine, who, given as unknown as RemoveDeployParams))); break;
           case 'start': case 'stop': case 'restart':
             answer = answered(await driver.control(machine, who, { name: target!, verb: asked.id })); break;
           case 'accept': answer = answered(driver.acknowledge(machine, who, given as unknown as AcknowledgeParams, context.wrote)); break;

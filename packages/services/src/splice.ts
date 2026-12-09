@@ -145,6 +145,8 @@ function planMap(text: string, map: YAMLMap, tree: Map<string, Tree>, step: numb
     if (!node.children) {
       if (node.value === undefined) continue;
       if (Array.isArray(node.value)) {
+        // A list that is already exactly this one stays where it is, as an unchanged scalar does.
+        if (pair && isSeq(value) && JSON.stringify(value.toJSON()) === JSON.stringify(node.value)) continue;
         needsBlock(`setting ${key}`);
         if (pair) {
           const [start, end] = pairLines(text, pair, here);
@@ -224,13 +226,19 @@ export function splice(text: string, edits: readonly Edit[]): string {
   return out;
 }
 
-/** The `processes` map of a document, or nothing when the file has none. */
-export function processesOf(doc: Document): YAMLMap | undefined {
-  const node = doc.get('processes', true);
+/**
+ * A top-level map of entries by name, or nothing when the file has none: `processes`, or `x-hh-deploys` for the
+ * deploy-only rows (#38276 Arc B), which take their entries by the same edits.
+ */
+export function entriesOf(doc: Document, under: string): YAMLMap | undefined {
+  const node = doc.get(under, true);
   if (node === undefined || node === null || (isScalar(node) && node.value === null)) return undefined;
-  if (!isMap(node)) throw new LayoutError('processes is not a mapping');
+  if (!isMap(node)) throw new LayoutError(`${under} is not a mapping`);
   return node;
 }
+
+/** The `processes` map of a document, or nothing when the file has none. */
+export const processesOf = (doc: Document): YAMLMap | undefined => entriesOf(doc, 'processes');
 
 /** The file's indent step, read from how far an entry's keys sit inside `processes`. */
 const stepOf = (text: string, processes: YAMLMap | undefined): number => {
@@ -242,39 +250,51 @@ const stepOf = (text: string, processes: YAMLMap | undefined): number => {
   return step > 0 ? step : 2;
 };
 
-/** Apply native changes to the existing entry `name`: only the changed keys' bytes move. */
-export function editEntry(text: string, doc: Document, name: string, changes: readonly NativeChange[]): string {
-  const processes = processesOf(doc);
-  const entry = processes ? pairOf(processes, name)?.value : undefined;
-  if (!isMap(entry)) throw new LayoutError(`processes.${name} is not a mapping`);
-  const { edits } = planMap(text, entry, treeOf(changes), stepOf(text, processes), `processes.${name}`);
+/** Apply native changes to the existing entry `name` under `under`: only the changed keys' bytes move. */
+export function editEntry(text: string, doc: Document, name: string, changes: readonly NativeChange[], under = 'processes'): string {
+  const entries = entriesOf(doc, under);
+  const entry = entries ? pairOf(entries, name)?.value : undefined;
+  if (!isMap(entry)) throw new LayoutError(`${under}.${name} is not a mapping`);
+  const { edits } = planMap(text, entry, treeOf(changes), stepOf(text, entries), `${under}.${name}`);
   return splice(text, edits);
 }
 
-/** Append a new entry as a block at the end of `processes` (or add `processes` at the end of the file). */
-export function addEntry(text: string, doc: Document, name: string, changes: readonly NativeChange[]): string {
-  const processes = processesOf(doc);
-  const step = stepOf(text, processes);
+/**
+ * Append a new entry as a block at the end of `under` (or add `under` at the end of the file). An empty `{}`,
+ * what removing the last entry leaves, is taken back as a block: its own lines are replaced, nothing else moves.
+ */
+export function addEntry(text: string, doc: Document, name: string, changes: readonly NativeChange[], under = 'processes'): string {
+  const entries = entriesOf(doc, under);
+  // The indent step of the map itself, or of `processes` while the map has no entry to read it from.
+  const step = stepOf(text, entries?.items.length ? entries : processesOf(doc));
   const block = renderBlock(name, { children: treeOf(changes) }, 0, step);
-  if (!processes) {
+  const fresh = (): string => `${renderKey(under)}:\n${block.split('\n').map((line) => (line === '' ? line : spaces(step) + line)).join('\n')}`;
+  if (!entries) {
     const lead = text === '' || text.endsWith('\n') ? '' : '\n';
-    return `${text}${lead}processes:\n${block.split('\n').map((line) => (line === '' ? line : spaces(step) + line)).join('\n')}`;
+    return `${text}${lead}${fresh()}`;
   }
-  if (processes.flow) throw new LayoutError('processes is a flow mapping, so adding an entry would reformat it');
-  const { at, col } = insertionOf(text, processes, 'processes');
+  if (entries.flow && entries.items.length === 0) {
+    const pair = isMap(doc.contents) ? pairOf(doc.contents, under) : undefined;
+    if (pair) {
+      const [start, end] = pairLines(text, pair, under);
+      if (column(text, rangeOf(pair.key)![0]) === 0) return splice(text, [{ start, end, text: fresh() }]);
+    }
+  }
+  if (entries.flow) throw new LayoutError(`${under} is a flow mapping, so adding an entry would reformat it`);
+  const { at, col } = insertionOf(text, entries, under);
   const indented = block.split('\n').map((line) => (line === '' ? line : spaces(col) + line)).join('\n');
   return splice(text, [{ start: at, end: at, text: at > 0 && text[at - 1] !== '\n' ? `\n${indented}` : indented }]);
 }
 
-/** Remove the entry `name`: its whole lines go; a `processes` left empty becomes `{}`. */
-export function removeEntry(text: string, doc: Document, name: string): string {
-  const processes = processesOf(doc);
-  const pair = processes ? pairOf(processes, name) : undefined;
-  if (!processes || !pair) throw new LayoutError(`processes.${name} is not in the file`);
-  if (processes.flow) throw new LayoutError('processes is a flow mapping, so removing an entry would reformat it');
-  const [start, end] = pairLines(text, pair, `processes.${name}`);
+/** Remove the entry `name` under `under`: its whole lines go; a map left empty becomes `{}`. */
+export function removeEntry(text: string, doc: Document, name: string, under = 'processes'): string {
+  const entries = entriesOf(doc, under);
+  const pair = entries ? pairOf(entries, name) : undefined;
+  if (!entries || !pair) throw new LayoutError(`${under}.${name} is not in the file`);
+  if (entries.flow) throw new LayoutError(`${under} is a flow mapping, so removing an entry would reformat it`);
+  const [start, end] = pairLines(text, pair, `${under}.${name}`);
   const keyAt = rangeOf(pair.key)![0];
-  const empty = processes.items.length === 1 ? `${spaces(column(text, keyAt))}{}\n` : '';
+  const empty = entries.items.length === 1 ? `${spaces(column(text, keyAt))}{}\n` : '';
   return splice(text, [{ start, end, text: empty }]);
 }
 

@@ -934,6 +934,41 @@ export function nativeChanges(before: ServiceRecord | undefined, after: ServiceR
       leaf(['readiness_probe', 'http_get', 'scheme'], health.http.scheme);
     }
   }
+  out.push(...declarationChanges(before, after));
+  if (changed('memory')) {
+    if (after.memory === undefined) leaf([MEMORY_KEY], undefined);
+    else {
+      leaf([MEMORY_KEY, 'alarm'], after.memory.alarm);
+      leaf([MEMORY_KEY, 'kill'], after.memory.kill);
+      leaf([MEMORY_KEY, 'max'], after.memory.max);
+      leaf([MEMORY_KEY, 'swapMax'], after.memory.swapMax);
+      leaf([MEMORY_KEY, 'oomGroup'], after.memory.oomGroup);
+    }
+  }
+  if (changed('schedule')) {
+    const schedule = after.schedule;
+    if (schedule === undefined) leaf(['schedule'], undefined);
+    else {
+      leaf(['schedule', 'cron'], schedule.cron);
+      leaf(['schedule', 'interval'], schedule.interval);
+      leaf(['schedule', 'timezone'], schedule.timezone);
+      leaf(['schedule', 'run_on_start'], schedule.run_on_start);
+    }
+  }
+  return out;
+}
+
+/** The keys a process entry and a deploy-only row both carry, spelled the same in both (#38276 Arc B). */
+type Declared = Pick<ServiceRecord, 'deploy' | 'source' | 'owner'>;
+
+/**
+ * The native changes for `x-hh-deploy`, `x-hh-source` and `x-hh-owner`: one writer for a process entry's
+ * declaration and a deploy-only row (#38276 Arc B, @cto 82511412), so the two are never spelled two ways.
+ */
+export function declarationChanges(before: Declared | undefined, after: Declared): NativeChange[] {
+  const out: NativeChange[] = [];
+  const changed = (field: keyof Declared): boolean => before === undefined || !same(before[field], after[field]);
+  const leaf = (path: string[], value: NativeValue | undefined): void => { out.push([path, value === undefined ? REMOVE : value]); };
   if (changed('deploy')) {
     const deploy = after.deploy;
     if (deploy === undefined) leaf([DEPLOY_KEY], undefined);
@@ -975,25 +1010,5 @@ export function nativeChanges(before: ServiceRecord | undefined, after: ServiceR
     }
   }
   if (changed('owner')) leaf([OWNER_KEY], after.owner);
-  if (changed('memory')) {
-    if (after.memory === undefined) leaf([MEMORY_KEY], undefined);
-    else {
-      leaf([MEMORY_KEY, 'alarm'], after.memory.alarm);
-      leaf([MEMORY_KEY, 'kill'], after.memory.kill);
-      leaf([MEMORY_KEY, 'max'], after.memory.max);
-      leaf([MEMORY_KEY, 'swapMax'], after.memory.swapMax);
-      leaf([MEMORY_KEY, 'oomGroup'], after.memory.oomGroup);
-    }
-  }
-  if (changed('schedule')) {
-    const schedule = after.schedule;
-    if (schedule === undefined) leaf(['schedule'], undefined);
-    else {
-      leaf(['schedule', 'cron'], schedule.cron);
-      leaf(['schedule', 'interval'], schedule.interval);
-      leaf(['schedule', 'timezone'], schedule.timezone);
-      leaf(['schedule', 'run_on_start'], schedule.run_on_start);
-    }
-  }
   return out;
 }

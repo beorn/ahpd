@@ -208,7 +208,8 @@ describe('apply', () => {
     expect(state.rows[0]!.record).toMatchObject({ name: 'web', command: 'sleep 2' });
     expect(state.alerts).toEqual([]);
     expect(state.operations.map((one) => [one.id, one.grant, one.scopes])).toEqual([
-      ['put', 'service:put', ['list']], ['remove', 'service:remove', ['service']], ['start', 'service:start', ['service']],
+      ['put', 'service:put', ['list']], ['remove', 'service:remove', ['service']],
+      ['put-deploy', 'service:put', ['list']], ['remove-deploy', 'service:remove', ['list']], ['start', 'service:start', ['service']],
       ['stop', 'service:stop', ['service']], ['restart', 'service:restart', ['service']], ['accept', 'service:accept', ['list']],
     ]);
     expect(made.published.at(-1)).toEqual({ uri: CHANNEL, action: { type: CHANGED, state } });
@@ -240,6 +241,30 @@ describe('the operations, through invokeOperation', () => {
     expect(readFileSync(join(dir, 'local.yaml'), 'utf8')).toContain('serve --port 8080');
     expect(logLines().at(-1)).toMatchObject({ op: 'put', name: 'api', principal: 'user:ana' });
     expect(JSON.stringify(logLines())).not.toContain('mallory');
+    await made.close();
+  });
+
+  it('runs put-deploy under service:put and remove-deploy under service:remove, and an unknown key reaches the caller by name (#38276 Arc B)', async () => {
+    const made = host();
+    apply(made.served, options());
+    const row = { 'x-hh-owner': '@dev/29', 'x-hh-deploy': { repo: '/hh/dev', ref: 'main' } };
+    const put = { channel: CHANNEL, operationId: 'put-deploy', input: { name: 'dev', row, ifVersion: ifVersion() } };
+    await expect(made.invoke().handle(put, holding(['service:watch', 'service:remove']), 'pipe-1', 'user:ana')).rejects.toThrow('service:put');
+    const bad = { ...put, input: { ...put.input, row: { ...row, command: 'sleep 1' } } };
+    await expect(made.invoke().handle(bad, holding(['service:put']), 'pipe-1', 'user:ana'))
+      .rejects.toMatchObject({ code: -32602, message: expect.stringContaining('x-hh-deploys.dev: command is not a deploy-only row field'), data: { code: 'INVALID' } });
+    expect(readFileSync(join(dir, 'local.yaml'), 'utf8')).not.toContain('x-hh-deploys');
+
+    const answer = await made.invoke().handle(put, holding(['service:put']), 'pipe-1', 'user:ana');
+    expect(answer).toMatchObject({ changed: true, file: join(dir, 'local.yaml'), record: { name: 'dev', deployOnly: true, owner: '@dev/29' } });
+    expect(readFileSync(join(dir, 'local.yaml'), 'utf8')).toContain('x-hh-deploys:\n  dev:\n');
+    expect(logLines().at(-1)).toMatchObject({ op: 'put-deploy', name: 'dev', principal: 'user:ana' });
+
+    const remove = { channel: CHANNEL, operationId: 'remove-deploy', input: { name: 'dev', ifVersion: ifVersion() } };
+    await expect(made.invoke().handle(remove, holding(['service:put']), 'pipe-1', 'user:ana')).rejects.toThrow('service:remove');
+    await made.invoke().handle(remove, holding(['service:remove']), 'pipe-1', 'user:ana');
+    expect(readFileSync(join(dir, 'local.yaml'), 'utf8')).not.toContain('dev:');
+    expect(logLines().at(-1)).toMatchObject({ op: 'remove-deploy', name: 'dev', principal: 'user:ana' });
     await made.close();
   });
 
@@ -433,7 +458,7 @@ describe('who and drift', () => {
   });
 
   it('lists every operation the snapshot offers', () => {
-    expect(OPERATIONS.map((one) => one.id)).toEqual(['put', 'remove', 'start', 'stop', 'restart', 'accept']);
+    expect(OPERATIONS.map((one) => one.id)).toEqual(['put', 'remove', 'put-deploy', 'remove-deploy', 'start', 'stop', 'restart', 'accept']);
   });
 });
 

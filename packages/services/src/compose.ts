@@ -37,9 +37,9 @@ import { isAlias, isMap, isPair, isScalar, parseDocument, visit, type Document, 
 import { REMOTE_COMMANDS_OFF, machineSwitches } from './switches.js';
 import {
   CONDITIONS, DEPLOYS_KEY, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, fromNative, landingConflict, nativeChanges,
-  readDeployOnly, same, type DeployOnlyRecord, type ServicePatch, type ServiceRecord,
+  declarationChanges, readDeployOnly, same, type DeployOnlyRecord, type ServicePatch, type ServiceRecord,
 } from './record.js';
-import { LayoutError, addEntry, editEntry, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
+import { LayoutError, addEntry, editEntry, entriesOf, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
 import { ROUTES, pcFailure, pcRequest, type PcSocket } from './pc.js';
 import { isWrapperCommand } from './self-command.js';
 import { checkCgroupCap } from './cgroup-cap.js';
@@ -171,6 +171,8 @@ interface State {
   readonly reports: Map<string, number[]>;
   /** Deploy-only rows from the top-level `x-hh-deploys:` map (#38276 Arc B). */
   readonly deploys: Map<string, DeployOnlyRecord>;
+  /** Every name under `x-hh-deploys:`, readable or not: what tells a deploy row's name from a process's. */
+  readonly deployNames: Set<string>;
 }
 
 const parseFile = (file: string, text: string): Document => {
@@ -290,15 +292,17 @@ function readState(machine: ComposeMachine): State {
   // #38276 Arc B (@cto 60968658): deploy-only rows. A name declared both as a process and here is refused with both
   // places named, and the driver edits neither; it never picks one by order.
   const deploys = new Map<string, DeployOnlyRecord>();
+  const deployNames = new Set<string>();
   const declared = doc.get(DEPLOYS_KEY, true);
   if (declared !== undefined && !isMap(declared)) throw new FileError(`${file}: ${DEPLOYS_KEY} is a map of deploy-only rows by name`);
   for (const pair of isMap(declared) ? declared.items : []) {
     if (!isScalar(pair.key)) continue;
     const name = String(pair.key.value);
+    deployNames.add(name);
     if (services.has(name) || readOnly.has(name)) {
       const process = readOnlyIn.get(name) ?? file;
       services.delete(name);
-      readOnly.set(name, `it is declared twice: as a process under processes: in ${process} and as a deploy-only row under ${DEPLOYS_KEY}: in ${file}; remove one of them`);
+      readOnly.set(name, `it is declared twice: ${bothPlaces(process, file)}; remove one of them`);
       readOnlyIn.set(name, file);
       continue;
     }
@@ -306,8 +310,19 @@ function readState(machine: ComposeMachine): State {
     if (typeof record === 'string') { readOnly.set(name, `${DEPLOYS_KEY}.${name}: ${record}; ${where(file)}`); readOnlyIn.set(name, file); continue; }
     deploys.set(name, record);
   }
-  return { file, text, doc, ifVersion: hash, services, readOnly, readOnlyIn, plainEnv, reports, deploys };
+  return { file, text, doc, ifVersion: hash, services, readOnly, readOnlyIn, plainEnv, reports, deploys, deployNames };
 }
+
+/** A name declared both as a process and as a deploy-only row, said the same by the reader and by the deploy-row put. */
+const bothPlaces = (process: string, file: string): string =>
+  `as a process under processes: in ${process} and as a deploy-only row under ${DEPLOYS_KEY}: in ${file}`;
+
+/** The file a process of this name is declared in (this one or a shared one), or nothing when it is no process. */
+const processIn = (state: State, name: string): string | undefined => {
+  if (state.deployNames.has(name)) return undefined;
+  if (state.services.has(name)) return state.file;
+  return state.readOnly.has(name) ? state.readOnlyIn.get(name) ?? state.file : undefined;
+};
 
 /** Make sure the change log can be appended to before anything is changed, so no change goes unlogged. */
 const openLog = (changeLog: string): Refusal | undefined => {
@@ -326,8 +341,8 @@ export interface LogLine {
   readonly principal: string;
   readonly op: string;
   readonly name: string;
-  readonly before: ServiceRecord | null;
-  readonly after: ServiceRecord | null;
+  readonly before: ServiceRecord | DeployOnlyRecord | null;
+  readonly after: ServiceRecord | DeployOnlyRecord | null;
   readonly fileHashBefore: string | null;
   readonly fileHashAfter: string | null;
   /** A put that selected a different native wrapper executable. */
@@ -755,6 +770,167 @@ export async function removeService(machine: Machine, caller: Caller, params: { 
       const reloadRefusal = await reload(machine, state.file, hashAfter);
       if (reloadRefusal) return done(reloadRefusal, hashAfter);
       writeLog(machine.changeLog, { principal: caller.principal, op: 'remove', name, before, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
+      return { ok: true, ifVersion: hashAfter, file: state.file };
+    });
+  }
+  catch (error) {
+    const refusal = failed(error);
+    try { return done(refusal); } catch { return refusal; }
+  }
+}
+
+/** A deploy-only row put's arguments (#38276 Arc B): its name, the row, the version it was made against, and that version's text. */
+export interface PutDeployParams {
+  readonly name: string;
+  /**
+   * The row exactly as the file holds it under `x-hh-deploys.<name>`: `x-hh-deploy` (required), `x-hh-owner`,
+   * `x-hh-source`. It is read by the reader's own readDeployOnly, so there is one schema for both.
+   */
+  readonly row: unknown;
+  /** The file's sha256 as read, or `"absent"` to create only, as for put. */
+  readonly ifVersion: string;
+  readonly seen?: string;
+}
+
+/** A deploy-only row remove's arguments. */
+export interface RemoveDeployParams {
+  readonly name: string;
+  readonly ifVersion: string;
+  readonly seen?: string;
+}
+
+/**
+ * `put-deploy` (#38276 Arc B, @cto 82511412): create or replace one deploy-only row under the top-level
+ * `x-hh-deploys:` map, which is made when the file has none. Put's lock, ifVersion (`"absent"` included), change log
+ * and splice; the row is validated by readDeployOnly, the reader's own schema, and refused in its sentence, which names
+ * an unknown key. A name that is a process is refused with both places named, as the reader refuses one declared twice.
+ *
+ * process-compose ignores top-level `x-` keys (record.ts, DEPLOYS_KEY), so there is nothing to reload: the deploy
+ * driver reads the file fresh.
+ */
+export async function putDeploy(machine: Machine, caller: Caller, params: PutDeployParams): Promise<Answer<{ ifVersion: string; file: string; record: DeployOnlyRecord; changed: boolean }>> {
+  if (!isCompose(machine)) return unsupported('put-deploy', machine);
+  const name = typeof params?.name === 'string' ? params.name : '';
+  let before: DeployOnlyRecord | undefined;
+  let intended: DeployOnlyRecord | null = null;
+  let hashBefore: string | null = null;
+  const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
+    writeLog(machine.changeLog, {
+      principal: caller.principal, op: 'put-deploy', name, before: before ?? null, after: intended, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
+      refused: { code: logged.code, message: logged.message },
+    });
+    return refusal;
+  };
+  try {
+    const unwritable = openLog(machine.changeLog);
+    if (unwritable) return unwritable;
+    return await withWriter(machine, done, async () => {
+      let state: State;
+      try {
+        state = readState(machine);
+      }
+      catch (error) {
+        if (error instanceof FileError) return done(refuse('FILE_UNREADABLE', error.message));
+        throw error;
+      }
+      hashBefore = state.ifVersion;
+      before = state.deploys.get(name);
+      if (name === '') return done(refuse('INVALID', 'a deploy-only row needs a name'));
+      const record = readDeployOnly(name, params.row);
+      if (typeof record === 'string') return done(refuse('INVALID', `${DEPLOYS_KEY}.${name}: ${record}`));
+      intended = record;
+      const process = processIn(state, name);
+      if (process !== undefined) return done(refuse('EXISTS', `${name} would be declared twice: ${bothPlaces(process, state.file)}; nothing was written`));
+      const reason = state.readOnly.get(name);
+      const createOnly = params.ifVersion === ABSENT;
+      if (createOnly && (before !== undefined || reason !== undefined)) return done(refuse('EXISTS', `${name} already exists in ${state.file}; a restore never overwrites`));
+      if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
+      if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      // allowRemoteCommands gates a new process command (put's newCommand). A deploy-only row has none, and put never
+      // counts a deploy declaration's steps as one either, so the switch does not apply here, for the same reason.
+      let text: string;
+      try {
+        const changes = declarationChanges(before, record);
+        text = before === undefined ? addEntry(state.text, state.doc, name, changes, DEPLOYS_KEY) : editEntry(state.text, state.doc, name, changes, DEPLOYS_KEY);
+      }
+      catch (error) {
+        if (error instanceof LayoutError) return done(refuse('UNSUPPORTED_LAYOUT', `${error.message} in ${state.file}; edit it in ${state.file} on ${machine.name}`));
+        throw error;
+      }
+      if (text === state.text) {
+        writeLog(machine.changeLog, { principal: caller.principal, op: 'put-deploy', name, before: before ?? null, after: record, fileHashBefore: hashBefore, fileHashAfter: hashBefore });
+        return { ok: true, ifVersion: state.ifVersion, file: state.file, record, changed: false };
+      }
+      // The edit must read back, through the same reader, as exactly the row it was meant to write, or nothing is written.
+      const check = parseDocument(text);
+      const rows = check.errors.length === 0 ? entriesOf(check, DEPLOYS_KEY) : undefined;
+      const entry = rows?.items.find((pair) => isScalar(pair.key) && String(pair.key.value) === name);
+      const readBack = entry ? readDeployOnly(name, isMap(entry.value) ? entry.value.toJSON() : entry.value) : 'it is missing after the edit';
+      if (!same(readBack, record)) {
+        return done(failed(new Error(`the edit to ${DEPLOYS_KEY}.${name} did not read back as the row (${typeof readBack === 'string' ? readBack : JSON.stringify(readBack)}); nothing was written`)));
+      }
+      if (!writeAtomic(state.file, text, state.ifVersion)) {
+        return done(refuse('STALE_VERSION', `${state.file} changed while this put-deploy ran; nothing was written; read it again`));
+      }
+      const hashAfter = sha256(text);
+      remember(hashAfter, text);
+      writeLog(machine.changeLog, { principal: caller.principal, op: 'put-deploy', name, before: before ?? null, after: record, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
+      return { ok: true, ifVersion: hashAfter, file: state.file, record, changed: true };
+    });
+  }
+  catch (error) {
+    const refusal = failed(error);
+    try { return done(refusal); } catch { return refusal; }
+  }
+}
+
+/** `remove-deploy` (#38276 Arc B, @cto 82511412): take one deploy-only row out, as remove takes a service; a map left empty is `{}`. */
+export async function removeDeploy(machine: Machine, caller: Caller, params: RemoveDeployParams): Promise<Answer<{ ifVersion: string; file: string }>> {
+  if (!isCompose(machine)) return unsupported('remove-deploy', machine);
+  const name = typeof params?.name === 'string' ? params.name : '';
+  let before: DeployOnlyRecord | undefined;
+  let hashBefore: string | null = null;
+  const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
+    writeLog(machine.changeLog, {
+      principal: caller.principal, op: 'remove-deploy', name, before: before ?? null, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
+      refused: { code: logged.code, message: logged.message },
+    });
+    return refusal;
+  };
+  try {
+    const unwritable = openLog(machine.changeLog);
+    if (unwritable) return unwritable;
+    return await withWriter(machine, done, async () => {
+      let state: State;
+      try {
+        state = readState(machine);
+      }
+      catch (error) {
+        if (error instanceof FileError) return done(refuse('FILE_UNREADABLE', error.message));
+        throw error;
+      }
+      hashBefore = state.ifVersion;
+      before = state.deploys.get(name);
+      const process = processIn(state, name);
+      if (process !== undefined) return done(refuse('NOT_FOUND', `${name} is not a deploy-only row in ${state.file}: it is a process under processes: in ${process}; remove it with remove`));
+      const reason = state.readOnly.get(name);
+      if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
+      if (before === undefined) return done(refuse('NOT_FOUND', `${name} is not a deploy-only row in ${state.file}`));
+      if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      let text: string;
+      try {
+        text = removeEntry(state.text, state.doc, name, DEPLOYS_KEY);
+      }
+      catch (error) {
+        if (error instanceof LayoutError) return done(refuse('UNSUPPORTED_LAYOUT', `${error.message} in ${state.file}; edit it in ${state.file} on ${machine.name}`));
+        throw error;
+      }
+      if (!writeAtomic(state.file, text, state.ifVersion)) {
+        return done(refuse('STALE_VERSION', `${state.file} changed while this remove-deploy ran; nothing was written; read it again`));
+      }
+      const hashAfter = sha256(text);
+      remember(hashAfter, text);
+      writeLog(machine.changeLog, { principal: caller.principal, op: 'remove-deploy', name, before, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
       return { ok: true, ifVersion: hashAfter, file: state.file };
     });
   }
