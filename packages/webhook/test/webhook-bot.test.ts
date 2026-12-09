@@ -642,3 +642,120 @@ describe('the callback', () => {
     expect(waited).toEqual([120_000]);
   });
 });
+
+/*
+ * One session with a bot across calls and across a restart (#41307).
+ *
+ * The plugin's own session with a bot has no person for its owner - the plugin
+ * opened it - so the question that says the host still holds it is
+ * `sessionOpens`, as the bot plugin asks it, never "whose is it". And the
+ * plugin's map of bot to session lives in memory only, so after a restart the
+ * session a thread's record names is the one to resume where the host still
+ * opens it: a new session there is a new Front and Back pair, a cold start,
+ * and the thread's talk lost. A session the host can no longer open is made
+ * again, as before.
+ */
+describe('the session with a bot, across calls and restarts', () => {
+  /**
+   * A daemon's webhook bot target over the real seams, on a thread store and a
+   * host's sessions that outlive it: `opens` is what the host can open, and
+   * `owner` whose each session is, nobody where it is not given.
+   */
+  const daemon = (threads: Awaited<ReturnType<ReturnType<typeof memoryRecords>['collection']>>, opens: Set<string>, options: { owner?: string; threadSessions?: boolean } = {}) => {
+    const created: string[] = [];
+    const chats: string[] = [];
+    const sent: string[] = [];
+    const conn = {
+      request: async (method: string, params: { channel: string; chat?: string }) => {
+        if (method === 'createSession') { created.push(params.channel); opens.add(params.channel); return {}; }
+        if (method === 'createChat') { chats.push(String(params.chat)); return {}; }
+        return { snapshot: { state: { defaultChat: `${params.channel}/chat` } } };
+      },
+      notify: () => {},
+      onMessage: () => {},
+    } as unknown as PluginPeer;
+    const host = {
+      on: () => {},
+      problem: () => {},
+      records: () => threads,
+      registerClose: () => {},
+      sessionOwner: async (uri: string) => (opens.has(uri) ? options.owner : undefined),
+      sessionOpens: async (uri: string) => opens.has(uri),
+    } as unknown as Parameters<typeof botSeams>[0];
+    const sender = { dispatch: async (channel: string) => { sent.push(channel); return { taken: true } as Dispatched; } };
+    const target = botTarget(botSeams(host, async () => ({ conn, sender }), 10, options.threadSessions === true));
+    return { target, created, chats, sent };
+  };
+  const threadStore = async () => await memoryRecords().collection('webhook-threads');
+
+  it('keeps one session for two calls on one thread where no person owns it', async () => {
+    const threads = await threadStore();
+    const one = daemon(threads, new Set());
+    expect((await one.target(endpoint(), call({ thread: 'pr-12', text: 'one' }))).status).toBe(202);
+    expect((await one.target(endpoint(), call({ thread: 'pr-12', text: 'two' }))).status).toBe(202);
+    expect(one.created).toHaveLength(1);
+    expect(one.chats).toHaveLength(1);
+    expect(one.sent).toEqual([one.chats[0], one.chats[0]]);
+  });
+
+  it('keeps a thread\'s own session for two calls where no person owns it, with threadSessions', async () => {
+    const threads = await threadStore();
+    const one = daemon(threads, new Set(), { threadSessions: true });
+    await one.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
+    await one.target(endpoint(), call({ thread: 'pr-12', text: 'two' }));
+    expect(one.created).toHaveLength(1);
+    expect(one.sent).toEqual([`${String(one.created[0])}/chat`, `${String(one.created[0])}/chat`]);
+  });
+
+  it('resumes the session and chat a thread\'s record names after a restart, where the host still opens it', async () => {
+    const threads = await threadStore();
+    const opens = new Set<string>();
+    const before = daemon(threads, opens, { owner: 'plugin:webhook' });
+    await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
+    const [session] = before.created;
+    const [chat] = before.chats;
+    const record = await threads.list();
+
+    // A daemon killed and started again: the store and the host's sessions are what is left.
+    const after = daemon(threads, opens, { owner: 'plugin:webhook' });
+    expect((await after.target(endpoint(), call({ thread: 'pr-12', text: 'two' }))).status).toBe(202);
+    expect(after.created).toEqual([]);
+    expect(after.chats).toEqual([]);
+    expect(after.sent).toEqual([chat]);
+    expect(await threads.list()).toEqual(record);
+
+    // Another thread of the bot gets a chat of its own in the same session.
+    await after.target(endpoint(), call({ thread: 'pr-13', text: 'three' }));
+    expect(after.created).toEqual([]);
+    expect(after.chats).toHaveLength(1);
+    expect((await threads.list()).map((one) => one['session'])).toEqual([session, session]);
+  });
+
+  it('resumes the session after a restart where no person owns it', async () => {
+    const threads = await threadStore();
+    const opens = new Set<string>();
+    const before = daemon(threads, opens);
+    await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
+    const after = daemon(threads, opens);
+    await after.target(endpoint(), call({ thread: 'pr-12', text: 'two' }));
+    expect(after.created).toEqual([]);
+    expect(after.sent).toEqual(before.chats);
+  });
+
+  it('makes a new session and chat after a restart where the host can no longer open the one the record names', async () => {
+    const threads = await threadStore();
+    const opens = new Set<string>();
+    const before = daemon(threads, opens, { owner: 'plugin:webhook' });
+    await before.target(endpoint(), call({ thread: 'pr-12', text: 'one' }));
+    const [kept] = await threads.list();
+    opens.clear();
+
+    const after = daemon(threads, opens, { owner: 'plugin:webhook' });
+    await after.target(endpoint(), call({ thread: 'pr-12', text: 'two' }));
+    expect(after.created).toHaveLength(1);
+    expect(after.created[0]).not.toBe(before.created[0]);
+    expect(after.chats).toHaveLength(1);
+    expect(after.sent).toEqual(after.chats);
+    expect(await threads.list()).toEqual([{ ...kept, session: after.created[0], chat: after.chats[0] }]);
+  });
+});

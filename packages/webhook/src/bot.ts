@@ -28,8 +28,13 @@ type Ending = Omit<TurnEnd, 'text'>;
 export interface BotSeams {
   /** The `webhook-threads` collection. */
   threads: RecordCollection;
-  /** The plugin's session with the bot, made with `createSession` where it has none, or nothing when the host made none. */
-  session(bot: string): Promise<string | undefined>;
+  /**
+   * The plugin's session with the bot, made with `createSession` where it has
+   * none, or nothing when the host made none. `was` is the session a thread's
+   * record names, taken up again where the plugin knows none, a daemon that
+   * restarted, and the host still opens it.
+   */
+  session(bot: string, was?: string): Promise<string | undefined>;
   /**
    * Whether a thread has a session of its own, the option `threadSessions`,
    * rather than a chat of the plugin's one session with the bot.
@@ -218,9 +223,9 @@ export function botTarget(seams: BotSeams): Target {
       await seams.threads.put({ ...record });
       return record;
     }
-    const session = await seams.session(bot);
-    if (session === undefined) return undefined;
     const kept = await findThread(seams.threads, endpoint.id, thread);
+    const session = await seams.session(bot, kept?.session);
+    if (session === undefined) return undefined;
     // The session is the one it was, so the record already says where this
     // thread talks. A session started again is a new chat for the thread,
     // written down under the record's own id.
