@@ -268,16 +268,20 @@ export function addEntry(text: string, doc: Document, name: string, changes: rea
   // The indent step of the map itself, or of `processes` while the map has no entry to read it from.
   const step = stepOf(text, entries?.items.length ? entries : processesOf(doc));
   const block = renderBlock(name, { children: treeOf(changes) }, 0, step);
-  const fresh = (): string => `${renderKey(under)}:\n${block.split('\n').map((line) => (line === '' ? line : spaces(step) + line)).join('\n')}`;
+  const fresh = (comment = ''): string => `${renderKey(under)}:${comment}\n${block.split('\n').map((line) => (line === '' ? line : spaces(step) + line)).join('\n')}`;
   if (!entries) {
     const lead = text === '' || text.endsWith('\n') ? '' : '\n';
     return `${text}${lead}${fresh()}`;
   }
   if (entries.flow && entries.items.length === 0) {
     const pair = isMap(doc.contents) ? pairOf(doc.contents, under) : undefined;
-    if (pair) {
+    const braces = rangeOf(pair?.value);
+    if (pair && braces && column(text, rangeOf(pair.key)![0]) === 0) {
       const [start, end] = pairLines(text, pair, under);
-      if (column(text, rangeOf(pair.key)![0]) === 0) return splice(text, [{ start, end, text: fresh() }]);
+      // The comment on the `{}` line stays, with the spacing it had after the braces: `x-hh-deploys:   # note`.
+      const rest = text.slice(braces[1], lineEndAfter(text, braces[1])).replace(/\r?\n$/u, '');
+      const comment = /^\s*#/u.test(rest) ? rest : '';
+      return splice(text, [{ start, end, text: fresh(comment) }]);
     }
   }
   if (entries.flow) throw new LayoutError(`${under} is a flow mapping, so adding an entry would reformat it`);

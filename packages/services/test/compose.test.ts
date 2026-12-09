@@ -885,6 +885,20 @@ x-hh-deploys:
     expect(read()).toBe(`${FILE}${DEV_TEXT}`);
   });
 
+  it('keeps the comment on an empty map\'s line when a put writes into it, for x-hh-deploys: and processes:', async () => {
+    const text = `${FILE}x-hh-deploys: {}   # rows the mover writes\n`;
+    writeFileSync(local, text);
+    const answer = await putDeploy(machine, LOCAL_ONLY, { name: 'site', row: { 'x-hh-deploy': { repo: '/srv/site', ref: 'main' } }, ifVersion: sha(text) });
+    expect(answer).toMatchObject({ ok: true, changed: true });
+    expect(read()).toBe(`${FILE}x-hh-deploys:   # rows the mover writes\n  site:\n    x-hh-deploy:\n      repo: /srv/site\n      ref: main\n`);
+
+    const own = 'processes:\n  {}  # none yet\nx-team: ops\n';
+    writeFileSync(local, own);
+    const added = await putService(machine, LOCAL_ONLY, { service: { name: 'api', command: 'serve' }, ifVersion: sha(own) });
+    expect(added).toMatchObject({ ok: true, changed: true });
+    expect(read()).toBe('processes:  # none yet\n  api:\n    command: serve\nx-team: ops\n');
+  });
+
   it('logs one line per write and per refusal under the deploy op names', async () => {
     await putDeploy(machine, REMOTE, { name: 'dev', row: DEV_ROW, ifVersion: sha(FILE) });
     const written = read();
@@ -907,5 +921,36 @@ x-hh-deploys:
       ok: false, code: 'NOT_SUPPORTED', message: 'put-deploy is not supported by the systemd-user driver on test-machine',
     });
     expect(await removeDeploy(systemd, LOCAL_ONLY, { name: 'dev', ifVersion: 'absent' })).toMatchObject({ ok: false, code: 'NOT_SUPPORTED', message: expect.stringContaining('remove-deploy') });
+  });
+});
+
+describe('an edit leaves an unchanged step args list where it is (#38276, @cto 07ec7611)', () => {
+  it('a process put that changes its deploy ref moves only the ref bytes; each args list keeps its place in its map', async () => {
+    // args written first in each step, so a rewrite that appends a list at the end of its map would move it.
+    const FILE = `processes:
+  site:
+    command: serve
+    x-hh-deploy:
+      repo: /srv/site
+      ref: main
+      build:
+        args:
+          - build.ts
+          - --release
+        command: bun
+        cwd: /srv/site
+      check:
+        args: [check.ts]   # flow list, kept as written
+        command: bun
+`;
+    writeFileSync(local, FILE);
+    const deploy = {
+      repo: '/srv/site', ref: 'release',
+      build: { command: 'bun', args: ['build.ts', '--release'], cwd: '/srv/site' },
+      check: { command: 'bun', args: ['check.ts'] },
+    };
+    const answer = await putService(machine, LOCAL_ONLY, { service: { name: 'site', deploy }, ifVersion: sha(FILE) });
+    expect(answer).toMatchObject({ ok: true, changed: true });
+    expect(read()).toBe(FILE.replace('ref: main', 'ref: release'));
   });
 });
