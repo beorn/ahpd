@@ -270,9 +270,11 @@ it('refuses the delete_session tool for a session its owner does not own', async
 
   await saying(clients.bob!, 'runner', 'delete the other one now, please');
 
+  // A session Bob may not open is refused when the tool names it, in the
+  // host's words for the grant he lacks, before any delete is tried.
   const tools = back.tools();
   await expect(tools.delete_session?.run?.({ session: 'ahp-session:/theirs' }))
-    .rejects.toMatchObject({ message: "Only the session's owner can delete it." });
+    .rejects.toMatchObject({ message: 'bob may not session:others here' });
 
   expect(back.deleted).toEqual([]);
 });
