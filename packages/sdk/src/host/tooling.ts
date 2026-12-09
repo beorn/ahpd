@@ -2204,11 +2204,14 @@ export function createTooling(ctx: HostContext): Tooling {
     if (options.users === undefined) return undefined;
     const turn = activeTurnOf(chatUri);
     if (turn === undefined) return 'nobody';
+    // The root connection first: under `rootOwner` `none` its turn names no
+    // owner, and is still the host asking rather than nobody (#43060).
+    if (sentBy.get(turn)?.root === true) return undefined;
     const owner = senderOf(turn);
     if (owner === undefined) return 'nobody';
     // A wake a root turn set keeps the owner and not the connection, so the
     // name is what says the host asked for this.
-    if (owner.startsWith('root:') || sentBy.get(turn)?.root === true) return undefined;
+    if (owner.startsWith('root:')) return undefined;
     return principalFor(owner) ?? 'nobody';
   };
 
