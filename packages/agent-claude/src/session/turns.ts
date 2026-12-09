@@ -393,7 +393,9 @@ export function createTurns(ctx: SessionContext): Turns {
      * message that waited its turn is told what is true when its turn comes:
      * the client that can report back may have joined, or left, in between.
      */
-    ctx.hostInstructions = { turn, said: options?.instructions?.() ?? [] };
+    // A server that holds no token on this turn is named, so the model knows why its tools are missing (hh #42655).
+    const unavailable = ctx.toolsUnavailable();
+    ctx.hostInstructions = { turn, said: [...(options?.instructions?.() ?? []), ...(unavailable === undefined ? [] : [unavailable])] };
     ctx.newTurn();
     ctx.startedAt = Date.now();
     ctx.failed = undefined;

@@ -48,6 +48,11 @@ export interface Servers {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts#L1084
    */
   reconcileMcpServerEnablement: () => Promise<void>;
+  /**
+   * What the host tells the model about servers that hold no token on this turn: one `[host] tools unavailable` line
+   * each, or nothing. Asked after the send's reconcile (hh #42655).
+   */
+  toolsUnavailable: () => string | undefined;
   /** The plugins this session switched, by `enabledPlugins` id, as the CLI's `enabledPlugins` setting takes them. */
   enabledPlugins: () => Record<string, boolean>;
   /** Stop the watch of the Claude folders, and let go of the served skills' folder. */
@@ -63,6 +68,19 @@ export interface Servers {
     stopMcpServer: (id: string) => Promise<boolean>;
   };
 }
+
+/** The most of a server's name a `[host] tools unavailable` line carries (hh #42655). */
+export const SHOWN_SERVER_NAME_MAX = 64;
+
+/**
+ * A server's configured name as the host's line shows it: kept as written, control characters replaced so it stays on
+ * its line, and cut to {@link SHOWN_SERVER_NAME_MAX} characters with an ellipsis (hh #42655).
+ */
+export const shownServerName = (name: string): string => {
+  // eslint-disable-next-line no-control-regex
+  const chars = [...name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/gu, '\uFFFD')];
+  return chars.length <= SHOWN_SERVER_NAME_MAX ? chars.join('') : `${chars.slice(0, SHOWN_SERVER_NAME_MAX - 1).join('')}…`;
+};
 
 export function createServers(ctx: SessionContext): Servers {
   /**
@@ -133,6 +151,12 @@ export function createServers(ctx: SessionContext): Servers {
    * no `Authorization`.
    */
   const held = new Set<string>();
+
+  /**
+   * The servers whose token arrived while a CLI ran, and the CLI did not connect again with it, by name, until a
+   * token is applied or runs out. The server still waits for a token, so the turn says why it has none (hh #42655).
+   */
+  const unapplied = new Set<string>();
 
   /**
    * The servers a client's stop switched off, by name.
@@ -802,6 +826,33 @@ export function createServers(ctx: SessionContext): Servers {
     if (moved) await refreshMcp();
   };
 
+  /**
+   * The host's line for each server that needs a client's token and holds none on this turn (hh #42655).
+   *
+   * Without it the model meets a server with no tools, or one that asks it to sign in, and guesses why. It is read
+   * after the send's reconcile, so a token that arrived and was applied in time is not named. The reasons are the facts
+   * this session holds, and nothing a client or the cloud sent: whether a token ever reached the server, whether it ran
+   * out, or whether the CLI failed to connect again with it. The line starts with `[host]`, so the model does not take it
+   * for the person's words.
+   *
+   * The server's name is the host's own configuration (the key of the session's `mcpServers`), never a client's or the
+   * cloud's text. It is kept as written, bounded to 64 characters, with control characters replaced, so a name cannot
+   * end the line and start another. No token, header, URL or person is in it (ADR-005).
+   */
+  const toolsUnavailable = (): string | undefined => {
+    const lines: string[] = [];
+    for (const name of wanted.keys()) {
+      if (ctx.mcpServers[name] === undefined || desired.get(name) === false || stopRequested.has(name)) continue;
+      const why = unapplied.has(name)
+        ? 'its token could not be applied'
+        : lapsed.has(name)
+          ? 'its token ran out'
+          : 'no token was sent for this turn';
+      lines.push(`[host] tools unavailable: ${shownServerName(name)} (${why})`);
+    }
+    return lines.length === 0 ? undefined : lines.join('\n');
+  };
+
   const methods: Servers['methods'] = {
     /**
      * Turn one on or off.
@@ -954,6 +1005,7 @@ export function createServers(ctx: SessionContext): Servers {
         }
         catch (error) {
           ctx.options.log?.(`@ahpd/agent-claude: the MCP server ${named} did not reconnect with its token: ${error instanceof Error ? error.message : String(error)}`, 'warn');
+          unapplied.add(named);
           return false;
         }
       }
@@ -962,6 +1014,7 @@ export function createServers(ctx: SessionContext): Servers {
       // Retain the resource for renewals and expiry, including before launch.
       wanted.delete(named);
       lapsed.delete(named);
+      unapplied.delete(named);
       signedIn.set(named, { ...published, resource });
       if (to === undefined) publishProvisional();
       else await refreshMcp();
@@ -994,6 +1047,7 @@ export function createServers(ctx: SessionContext): Servers {
       ctx.mcpServers[named] = Object.keys(headers).length > 0 ? { ...rest, headers } : rest;
       signedIn.delete(named);
       held.delete(named);
+      unapplied.delete(named);
       wanted.set(named, published);
       lapsed.add(named);
       if (to === undefined) {
@@ -1056,6 +1110,7 @@ export function createServers(ctx: SessionContext): Servers {
     reloadPlugins,
     provisionalCustomizations,
     reconcileMcpServerEnablement,
+    toolsUnavailable,
     enabledPlugins: () => Object.fromEntries([...switched.values()].map((one) => [pluginIdOf(one.plugin), one.enabled])),
     unwatch: () => {
       unwatch?.();
