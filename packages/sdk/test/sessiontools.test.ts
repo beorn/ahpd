@@ -1291,6 +1291,23 @@ describe('what a session tool asks of the turn it runs in', () => {
     const rows = JSON.parse(said(await call('list_sessions', {}, at))) as { sessions: { session: string }[] };
     expect(rows.sessions.map((row) => row.session)).toContain(theirs.held);
   });
+
+  it('opens every session for a root turn under rootOwner none, which names no sender (#43060 control)', async () => {
+    // Under `rootOwner` `none` a root connection's turn carries no owner, so it
+    // is the connection rather than a sender that says the host asked for it.
+    const { host } = hosting({ other: MEMBER }, { rootOwner: 'none' });
+    const { client: other } = await signing(host, 'other');
+    const theirs = await opening(other, 'theirs');
+    await answeredFirst(other, theirs.uri);
+    const rooted = host.accept(peer(), undefined, true);
+    await hello(rooted);
+    const mine = await opening(rooted, 'mine');
+    await saying(rooted, mine.chat, 'r1', 'look around');
+    const at = builtCount('host') - 1;
+    expect(said(await call('get_session_context', { session: theirs.held }, at))).toContain('transcript');
+    const rows = JSON.parse(said(await call('list_sessions', {}, at))) as { sessions: { session: string }[] };
+    expect(rows.sessions.map((row) => row.session)).toContain(theirs.held);
+  });
 });
 
 /*
