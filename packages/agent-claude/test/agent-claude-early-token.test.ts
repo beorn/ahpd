@@ -26,6 +26,8 @@ const sdk = vi.hoisted(() => ({
   calls: [] as string[],
   /** Run as the CLI is spawned, before the session holds its query. */
   onSpawn: undefined as (() => void) | undefined,
+  /** How many reconnects the CLI refuses before it takes one. */
+  refuseReconnects: 0,
 }));
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/test/support/warmed.js')).warmed({
@@ -47,7 +49,10 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
       setModel: async () => {},
       applyFlagSettings: async () => {},
       toggleMcpServer: async () => {},
-      reconnectMcpServer: async (name: string) => { sdk.calls.push(`reconnect ${name}`); },
+      reconnectMcpServer: async (name: string) => {
+        if (sdk.refuseReconnects > 0) { sdk.refuseReconnects -= 1; throw new Error(`${name} did not connect`); }
+        sdk.calls.push(`reconnect ${name}`);
+      },
       setMcpServers: async (servers: Record<string, Bag>) => { sdk.declared.push(structuredClone(servers)); },
       initializationResult: async () => ({}),
       mcpServerStatus: async () => [{ name: 'docs', status: 'connected' }],
@@ -74,6 +79,7 @@ const header = (servers: Record<string, unknown> | undefined): unknown =>
 const open = (cliStart: 'send' | 'open', entry: Bag = { type: 'http', url: URL, requiresClientToken: true }) => {
   sdk.built = [];
   sdk.declared = [];
+  sdk.refuseReconnects = 0;
   sdk.calls = [];
   const logged: string[] = [];
   const session = createSession({
@@ -147,5 +153,25 @@ it('refuses by name a token for a server with no URL to send it to', async () =>
   expect(await session.authenticated?.(URL, TOKEN, DOCS)).toBe(false);
   expect(logged.join('\n')).toMatch(/docs.*has no URL/u);
   expect(logged.join('\n')).not.toContain(TOKEN);
+  await session.close();
+});
+
+it('keeps a held token whose reconnect failed, so the next send applies it', async () => {
+  let taken: Promise<boolean | undefined> | undefined;
+  sdk.onSpawn = () => { taken = session.authenticated?.(URL, TOKEN, DOCS); };
+  const { session } = open('open');
+  await settle();
+  expect(await taken).toBe(true);
+  sdk.refuseReconnects = 1;
+  // The CLI refuses the reconnect, so this send's turn fails by name and no prompt goes out.
+  session.sendMessage('t1', 'hello');
+  await settle();
+  expect(sdk.calls).not.toContain('prompt');
+  // The next send brings the CLI to the token it still holds, before its prompt.
+  session.sendMessage('t2', 'again');
+  await settle();
+  expect(sdk.calls.indexOf('reconnect docs')).toBeGreaterThanOrEqual(0);
+  expect(sdk.calls.indexOf('reconnect docs')).toBeLessThan(sdk.calls.indexOf('prompt'));
+  expect(header(sdk.declared.at(-1))).toBe(`Bearer ${TOKEN}`);
   await session.close();
 });

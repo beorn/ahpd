@@ -778,10 +778,13 @@ export function createServers(ctx: SessionContext): Servers {
     // server connected again, before the prompt can call it. A CLI that was
     // started after the token already has it, and connects once more.
     if (held.size > 0) {
-      const named = [...held];
-      held.clear();
+      // A name leaves only once its server connected again, so a send that
+      // fails here leaves it for the next.
       await to.setMcpServers(ctx.mcpServers as never);
-      for (const server of named) await to.reconnectMcpServer(server);
+      for (const server of [...held]) {
+        await to.reconnectMcpServer(server);
+        held.delete(server);
+      }
       moved = true;
     }
     if (desired.size === 0) {
