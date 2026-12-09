@@ -137,6 +137,19 @@ it('lists the list in ahpd.channels with both kinds and every operation in full'
   expect(entry.kinds!['todo']!.operations[3]).not.toHaveProperty('offered');
 });
 
+it('carries the list filters on its ahpd.channels entry, and none on a plain channel', async () => {
+  todos.clear();
+  const { host: plugin, contribution } = pluginHost('plain', context());
+  plugin.registerGrants('plain', { operations: ['look'] });
+  plugin.registerChannel('x-plain', { grant: 'plain:look', snapshot: () => ({}) });
+  const { fold } = served();
+  const { meta } = await clientOf(createHost(fold([todoPlugin(), issuePlugin(), contribution])), 'ana');
+  expect(entryOf(meta)).toHaveProperty('filters', [{ field: 'done', type: 'boolean' }]);
+  const plain = (meta['ahpd.channels'] as { scheme: string }[]).find((one) => one.scheme === 'x-plain');
+  expect(plain).toMatchObject({ scheme: 'x-plain', grant: 'plain:look' });
+  expect(plain).not.toHaveProperty('filters');
+});
+
 it('creates, completes and removes a todo through invokeOperation, and a second client gets each action', async () => {
   todos.clear();
   const { host } = served();

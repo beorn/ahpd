@@ -378,6 +378,11 @@ export interface PluginChannel {
   /** The operations on the channel as a whole that no kind holds, each in full, read when the host advertises it. */
   listOperations?(locale?: string): unknown[];
   /**
+   * The filters a query of the channel may set, as its list declared them,
+   * read when the host advertises it. Only a list has them.
+   */
+  filters?(): { field: string; type: string; channel?: string }[];
+  /**
    * The operations this channel offers to `x-ahpd/invokeOperation`, which
    * serves them at `<scheme>://` beside the daemon's own channels. Only that
    * URI: the channel's other URIs are read and watched, and offer nothing.

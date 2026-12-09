@@ -212,7 +212,7 @@ export interface Root {
   /** Whether a key the root's config holds is the daemon's to show, a plugin removed while the daemon runs among them. */
   daemonHeld(key: string): boolean;
   advertisedSchemes(): Record<string, unknown> | undefined;
-  advertisedChannels(locale?: string): { scheme: string; title: string; description?: string; grant: string; kinds?: Record<string, unknown>; operations?: unknown[] }[] | undefined;
+  advertisedChannels(locale?: string): { scheme: string; title: string; description?: string; grant: string; kinds?: Record<string, unknown>; operations?: unknown[]; filters?: { field: string; type: string; channel?: string }[] }[] | undefined;
   advertisedMethods(): { method: string; title: string; description?: string; grant: string }[] | undefined;
   advertisedGrants(): Record<string, unknown>;
   /** The daemon's own config values, as its port answers them now, or none on a host with no daemon keys. */
@@ -717,18 +717,19 @@ export function createRoot(ctx: HostContext): Root {
   /**
    * The channels plugins serve, one entry each: the scheme, what a client
    * shows for it, the grant a subscribe needs, and the kinds of a channel that
-   * holds them, such as a list.
+   * holds them, such as a list, with the filters a list's query may set.
    *
    * The title is the scheme where the channel does not describe itself.
    * Absent when no plugin serves one, as `ahpd.resourceProviders` is.
    */
-  const advertisedChannels = (locale?: string): { scheme: string; title: string; description?: string; grant: string; kinds?: Record<string, unknown>; operations?: unknown[] }[] | undefined => {
+  const advertisedChannels = (locale?: string): { scheme: string; title: string; description?: string; grant: string; kinds?: Record<string, unknown>; operations?: unknown[]; filters?: { field: string; type: string; channel?: string }[] }[] | undefined => {
     const served = Object.values(options.channels ?? {});
     if (served.length === 0) return undefined;
     return served.map(({ scheme, channel }) => {
       const said = typeof channel.describe === 'function' ? channel.describe() : undefined;
       const kinds = typeof channel.kinds === 'function' ? channel.kinds(locale) : undefined;
       const operations = typeof channel.listOperations === 'function' ? channel.listOperations(locale) : undefined;
+      const filters = typeof channel.filters === 'function' ? channel.filters() : undefined;
       return {
         scheme,
         title: said?.title ?? scheme,
@@ -736,6 +737,7 @@ export function createRoot(ctx: HostContext): Root {
         grant: channel.grant,
         ...(kinds === undefined ? {} : { kinds }),
         ...(operations === undefined || operations.length === 0 ? {} : { operations }),
+        ...(filters === undefined ? {} : { filters }),
       };
     });
   };

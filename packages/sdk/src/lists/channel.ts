@@ -509,6 +509,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     describe: () => ({ title: list.title, ...(list.description === undefined ? {} : { description: list.description }) }),
     listOperations: (locale) => addedOnList().map((added) => inLocale(listOperation(added), locale, undefined, added))
       .map(({ status: _status, error: _error, kind: _kind, offered: _offered, ...rest }) => rest),
+    filters: () => (list.filters ?? []).map(({ field, type, channel }) => ({ field, type, ...(type === 'uri' && channel !== undefined ? { channel } : {}) })),
     kinds: (locale) => Object.fromEntries(kinds().map((kind) => {
       const description = kind.description === undefined ? undefined : translated(['kinds', kind.name, 'description'], kind.description, locale, kind.catalogs);
       return [kind.name, {

@@ -107,6 +107,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### Lists: an `any` filter, and one matcher for the snapshot and each change
 
 - (the commit that adds this row) · `ListFilterType` gains `any`: a filter over a field holding several values (an `array`) matches a row when any one of them is asked, so a row listed in two places answers a query for either; single-value `enum` and `boolean` filters match as before (`types/lists.ts`, `plugins/validate.ts` `LIST_FILTER_STEPS`, `lists/channel.ts` `takesPart`/`matches`). `rowsOf` keeps only the rows `matches()` passes, the function a change is sent by, so a snapshot and a change never disagree and a kind may answer more than asked. · hh #42498 (@cto/hightea 813f6612) · upstreamable: offered with the other list changes once the operator says yes (#42657).
+- (the commit that adds this line) · a list's `ahpd.channels` entry carries `filters: [{ field, type, channel? }]`, copied from its `registerList` declaration (`channel` only on a `uri` filter), so a client draws a list's filters without asking for them; a plain channel carries no `filters` key. New optional `PluginChannel.filters()` (`types/plugin.ts`), set by `lists/channel.ts` and read by `host/root.ts` `advertisedChannels` beside `kinds()`. · hh #42498 (@cto/hightea 65f7b298) · upstreamable: offered with the other list changes once the operator says yes (#42657).
 
 ### Host: withdraw a spent inbox wake at queue admission
 
