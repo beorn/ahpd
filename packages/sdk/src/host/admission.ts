@@ -532,6 +532,11 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     throw new RpcError(-32009, sessionOthersRefusal(owner));
   };
 
+  // ORDER DEPENDENCY (hh #42481, @cto 78be9026): a subscribe is admitted here, by its channel's grant, BEFORE the
+  // list channel parses the query (lists/channel.ts queryOf, in snapshot). Hightea's host plugin
+  // (ahpd-plugin-hightea host-lists.ts) proves its shared lists' grants at start by subscribing `<list>://?sort=`:
+  // a missing grant is refused here by name, and an allowed one is then refused by queryOf before any row is read. If
+  // this order ever flips, that probe stops failing the start and the missing grant is found by readers instead.
   const admit = (method: string, params: Record<string, unknown>): void | Promise<void> => {
     if (!heldToGrants(connection, ctx.options.users !== undefined)) return;
     spelled(params, 'channel');

@@ -94,6 +94,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### Lists: a kind's refusal reaches the reader, never an empty list
 
 - (the commit that adds this row) · `listRefusal(code, message, facts)` and `refusalOf` (`packages/sdk/src/lists/refusal.ts`, a `Symbol.for` mark so a plugin built against another sdk copy is still understood). In `lists/channel.ts` `rowsOf`, a kind's refusal refuses the subscribe with `{ refused, kind, facts }`; any other throw stays a warning beside the other kinds' rows. The live instances path still warns. · hh #42497 step 1 (hh #42481, @cto 5325c3b0 condition 4) · upstream ask not written.
+- (the commit that adds this line) · a comment in `host/admission.ts` `admit`: Hightea's host plugin start probe (`<list>://?sort=`) depends on admission checking a subscribe's grant before the list channel parses its query. Keep that order, or tell hh #42481's owner. · hh #42481 (@cto 78be9026) · not upstreamable: documents a fork consumer's dependency.
 
 ### Host: withdraw a spent inbox wake at queue admission
 
