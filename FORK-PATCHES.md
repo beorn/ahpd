@@ -91,6 +91,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 ## Patches
 
+### agent-claude: a token that arrives while the CLI is spawned reaches it
+
+- (the commit that adds this row) · `session/servers.ts`: a client's token that finds no CLI query (none yet, or one still being spawned on the set before it) is put on the session's set as before and kept in `held`; `reconcileMcpServerEnablement`, which each send runs once its CLI is open and before the prompt, re-declares the set and reconnects each held server. Every case where `authenticated` takes no token now logs a warning naming the case, never the token. · hh #42590 (@cto/hightea: no silent drop; a token before the server entry is held and applied) · upstream ask not written
+
 ### Lists: a kind's refusal reaches the reader, never an empty list
 
 - (the commit that adds this row) · `listRefusal(code, message, facts)` and `refusalOf` (`packages/sdk/src/lists/refusal.ts`, a `Symbol.for` mark so a plugin built against another sdk copy is still understood). In `lists/channel.ts` `rowsOf`, a kind's refusal refuses the subscribe with `{ refused, kind, facts }`; any other throw stays a warning beside the other kinds' rows. The live instances path still warns. · hh #42497 step 1 (hh #42481, @cto 5325c3b0 condition 4) · upstream ask not written.

@@ -124,6 +124,17 @@ export function createServers(ctx: SessionContext): Servers {
   const lapsed = new Set<string>();
 
   /**
+   * The servers whose token arrived while the session held no CLI to declare it
+   * to, by name, until a send brings a CLI to them.
+   *
+   * The header is on the session's set at once, so a CLI started after it has
+   * it. A CLI already being spawned read the set before, and the host hands a
+   * token once, so without this its first call of the server would go out with
+   * no `Authorization`.
+   */
+  const held = new Set<string>();
+
+  /**
    * The servers a client's stop switched off, by name.
    *
    * The CLI stops a server by its disabled flag, the same flag a switch sets,
@@ -761,9 +772,23 @@ export function createServers(ctx: SessionContext): Servers {
    */
   const reconcileMcpServerEnablement = async (): Promise<void> => {
     const to = ctx.query;
-    if (to === undefined || desired.size === 0) return;
-    const observed = new Map((await to.mcpServerStatus()).map((server) => [server.name, server.status !== 'disabled']));
+    if (to === undefined) return;
     let moved = false;
+    // A token that arrived with no CLI to declare it to: declared now, and its
+    // server connected again, before the prompt can call it. A CLI that was
+    // started after the token already has it, and connects once more.
+    if (held.size > 0) {
+      const named = [...held];
+      held.clear();
+      await to.setMcpServers(ctx.mcpServers as never);
+      for (const server of named) await to.reconnectMcpServer(server);
+      moved = true;
+    }
+    if (desired.size === 0) {
+      if (moved) await refreshMcp();
+      return;
+    }
+    const observed = new Map((await to.mcpServerStatus()).map((server) => [server.name, server.status !== 'disabled']));
     for (const [server, enabled] of desired) {
       const current = observed.get(server);
       if (current === undefined || current === enabled || stopRequested.has(server)) continue;
@@ -895,17 +920,26 @@ export function createServers(ctx: SessionContext): Servers {
      * which is when the CLI tries the header.
      */
     authenticated: async (resource, token, server) => {
+      // A token no server takes is said, by its case and never its value: the
+      // host hands it once, so one dropped in silence is a call that fails later
+      // with nothing to say why.
+      const refuse = (why: string): false => {
+        ctx.options.log?.(`@ahpd/agent-claude: a client's token for ${resource} was not taken: ${why}`, 'warn');
+        return false;
+      };
       const named = server === undefined
         ? [...wanted.entries()].find(([, published]) => published.resource === resource)?.[0]
         : serverNamed(server);
-      if (named === undefined || isHostInjectedMcpServerName(named)) return false;
+      if (named === undefined) return refuse(server === undefined ? 'no server of this session waits for it' : `${server} names no MCP server`);
+      if (isHostInjectedMcpServerName(named)) return refuse(`${named} is the session's own in-process server`);
       const to = ctx.query;
       const published = wanted.get(named) ?? signedIn.get(named);
-      if (published !== undefined && published.resource !== resource) return false;
+      if (published !== undefined && published.resource !== resource) return refuse(`${named} waits under ${published.resource}, not ${resource}`);
       // The set the session holds now, its in-process servers among it: the
       // client tools' declarations replace the set the session started with.
       const config = ctx.mcpServers[named];
-      if (config === undefined || urlOf(config) === undefined) return false;
+      if (config === undefined) return refuse(`${named} is not a server this session has`);
+      if (urlOf(config) === undefined) return refuse(`${named} has no URL to send it to`);
       const headers = typeof config.headers === 'object' && config.headers !== null
         ? config.headers as Record<string, string>
         : {};
@@ -920,6 +954,8 @@ export function createServers(ctx: SessionContext): Servers {
           return false;
         }
       }
+      // With no CLI to tell, the next send brings whichever CLI it runs on to it.
+      else held.add(named);
       // Retain the resource for renewals and expiry, including before launch.
       wanted.delete(named);
       lapsed.delete(named);
@@ -954,6 +990,7 @@ export function createServers(ctx: SessionContext): Servers {
       const { headers: _held, ...rest } = config;
       ctx.mcpServers[named] = Object.keys(headers).length > 0 ? { ...rest, headers } : rest;
       signedIn.delete(named);
+      held.delete(named);
       wanted.set(named, published);
       lapsed.add(named);
       if (to === undefined) {
