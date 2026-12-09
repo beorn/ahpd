@@ -1177,6 +1177,9 @@ describe('what a session tool asks of the turn it runs in', () => {
     }
     return answers;
   };
+  /** One chat's state as its watcher reads it, without the host-wide sequence a later action moves. */
+  const stateOf = async (client: Client, chat: string): Promise<string> =>
+    JSON.stringify(((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: unknown } }).snapshot.state);
   const NOBODY_REFUSED = [
     { name: 'get_session_context', said: 'this turn may not session:others here', isError: true },
     { name: 'send_message', said: 'this turn may not session:write here', isError: true },
@@ -1190,7 +1193,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     const { client: other } = await signing(host, 'other');
     const theirs = await opening(other, 'theirs');
     await answeredFirst(other, theirs.uri);
-    const before = JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }));
+    const before = await stateOf(other, theirs.chat);
     store.create('ahp-automation:/hook', {
       title: 'Hook', enabled: true, message: { text: 'look around' },
       session: { provider: 'claude', workingDirectories: [uriOf(root)] }, triggers: [],
@@ -1207,7 +1210,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     // call nobody is behind writes nothing.
     expect(await refusedAll(run, theirs)).toEqual(NOBODY_REFUSED);
     await settle(8);
-    expect(JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }))).toBe(before);
+    expect(await stateOf(other, theirs.chat)).toBe(before);
 
     // Its own session it reads as before.
     const own = said(await call('get_current_session', {}, run));
@@ -1236,7 +1239,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     const { client: other } = await signing(after, 'other');
     const theirs = await opening(other, 'theirs');
     await answeredFirst(other, theirs.uri);
-    const seen = JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }));
+    const seen = await stateOf(other, theirs.chat);
 
     time.pass(2);
     await settle(8);
@@ -1246,7 +1249,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     // call nobody is behind writes nothing.
     expect(await refusedAll(woken, theirs)).toEqual(NOBODY_REFUSED);
     await settle(8);
-    expect(JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }))).toBe(seen);
+    expect(await stateOf(other, theirs.chat)).toBe(seen);
 
     // Its own session it reads as before.
     expect(said(await call('get_current_session', {}, woken))).toContain(waiting.held);

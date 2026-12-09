@@ -2778,16 +2778,27 @@ export function createTooling(ctx: HostContext): Tooling {
      * it is the one place a session's own person is not enough: `list_sessions`
      * answers the rows of whoever asked, and every other tool asks `may` about
      * the grant it needs and is given the answer about one session rather than
-     * a list of them. Nothing is cut on a host with no users directory, nor for
-     * a call nobody is behind, which reads as it did.
+     * a list of them. Nothing is cut here on a host with no users directory,
+     * nor for a call nobody is behind; `mayOpen` is the owner cut.
      */
     sessions: async () => {
       const summaries = await listSessions();
       return mayDo(chatUri, 'session:read') ? summaries : [];
     },
+    /*
+     * Whether this call may open another session.
+     *
+     * A host with no users directory, and a root turn, open every one. A call
+     * nobody is behind opens none (#43060): an automation nobody owns, which a
+     * connector's call starts, a wake whose owner this process has not met
+     * since it started, and a call with no turn running are not a person who
+     * owns anything, so they keep the session they run in - which `reaches`
+     * answers before asking here - and nothing past it.
+     */
     mayOpen: (session) => {
       const person = personOf(chatUri);
-      if (person === undefined || person === 'nobody') return true;
+      if (person === undefined) return true;
+      if (person === 'nobody') return false;
       if (person.can('session:others')) return true;
       // A plugin opens the sessions of an agent it registered, as it does on the wire.
       if (ownAgentExcused(ctx, person, session, 'session:read')) return true;

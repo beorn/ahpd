@@ -842,14 +842,14 @@ export const sessionTools = (): HostTool[] => [
     run: async (input, at) => {
       const tool = 'list_sessions';
       /*
-       * Cut to what the caller may open before any input filter: a person is
-       * listed what they own plus whatever `session:others` opens, and a call
-       * nobody is behind - which holds the read half - is listed every row it
-       * may read, as it is. The catalogue `at.sessions()` is the whole of what
-       * they may read; the owner cut is the listing's own.
+       * Cut to what the caller may open before any input filter: the calling
+       * session, and what a person owns plus whatever `session:others` opens.
+       * A call nobody is behind is listed its own session alone (#43060). The
+       * catalogue `at.sessions()` is the whole of what they may read; the
+       * owner cut is the listing's own.
        */
       const rows = await at.sessions();
-      const found = filterSessions(rows.filter((row) => at.mayOpen(row.resource)), input, tool);
+      const found = filterSessions(rows.filter((row) => reaches(at, row)), input, tool);
       const asked = input.limit;
       if (asked !== undefined && (typeof asked !== 'number' || !Number.isFinite(asked) || asked < 1))
         throw new Error(`Invalid ${tool} input: limit must be a positive number.`);
