@@ -77,6 +77,22 @@ describe('deploy driver (#38276)', () => {
     expect(journal.map((one) => one.event)).toContain('switched');
   });
 
+  it('keeps the resolved sha in the lock through every later step, so a crash names where it was going (#38276)', async () => {
+    // The rehearsal (2026-12-09) read to:"" in the lock at build, switch and check: each step rewrote the lock from the
+    // body taken before the sha was resolved.
+    const { repo, main, stateDir } = fixture();
+    const lockPath = join(stateDir, 'deploy', 'svc', 'deploy.lock');
+    const result = await deploy({
+      stateDir,
+      service: 'svc',
+      version: 'main',
+      declaration: declaration(repo, { check: { command: 'cat', args: [lockPath] } }),
+    });
+    expect(result.outcome.state).toBe('switched, checked');
+    const held = JSON.parse(result.steps.find((one) => one.step === 'check')?.output ?? '{}') as Record<string, unknown>;
+    expect(held).toMatchObject({ step: 'check', to: main });
+  });
+
   it('says switched, unchecked when the declaration has no check, and never healthy', async () => {
     const { repo, stateDir } = fixture();
     const result = await deploy({ stateDir, service: 'svc', version: 'main', declaration: { repo, ref: 'main' } });

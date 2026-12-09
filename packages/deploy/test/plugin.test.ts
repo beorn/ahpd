@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { REPLACED_IN, apply, deployMethods, METHODS } from '../src/index.js';
+import { REPLACED_IN, apply, deployChildArgs, deployMethods, METHODS } from '../src/index.js';
 import { gitSync } from '../../../tools/git.ts';
 import type { DeployDeclaration, DeployHost, DeployMethod, DeployRefusal, DeployRequest } from '../src/index.js';
 
@@ -206,6 +206,15 @@ describe('the deploy plugin (#38276 slice 2)', () => {
     const answer = await methods(stateDir).report({ service: 'web' });
     expect(answer).toMatchObject({ ok: true, deployed: true, last: { event: 'finished', outcome: 'switched, checked' } });
     expect(JSON.stringify(answer)).not.toContain('output');
+  });
+});
+
+describe('the deploy child the plugin starts (#38276)', () => {
+  it('names the plugin\'s own state directory, so the child takes the lock where the plugin waits for it', () => {
+    // Rehearsal 2026-12-09: with options.stateDir set, the child took its lock under the config directory while the
+    // plugin polled under stateDir, killed a deploy already building after 5 s and journaled a false "not started".
+    const args = deployChildArgs('/srv/ahpd-state', { service: 'web', version: 'main' }, '/srv/ahpd-state/deploy/web/request.json');
+    expect(args).toEqual(['deploy', 'web', 'main', '--request', '/srv/ahpd-state/deploy/web/request.json', '--state-dir', '/srv/ahpd-state']);
   });
 });
 

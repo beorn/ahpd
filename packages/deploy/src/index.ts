@@ -788,8 +788,9 @@ export const deploy = async (options: DeployOptions): Promise<DeployResult> => {
     releaseLock(layout);
     throw error;
   }
-  const resolving = { ...lock, to: sha };
-  rewriteLock(layout, resolving);
+  // Every later step rewrites the lock from this body, so the resolved sha has to be in it (#38276 rehearsal).
+  lock = { ...lock, to: sha };
+  rewriteLock(layout, lock);
 
   const steps: DeployStepResult[] = [];
   // What a remote reader needs: which steps ran, how long, and how each ended - never the output, which a build may
@@ -944,7 +945,7 @@ export const deploy = async (options: DeployOptions): Promise<DeployResult> => {
 };
 
 // #38276 slice 2: the package is also an ahpd plugin, `x-ahpd/deploy/run` and `x-ahpd/deploy/report` (plugin.ts).
-export { apply, deployMethods, METHODS, REPLACED_IN, RETIRED, name, title, startChild, REQUEST_FILE } from './plugin.js';
+export { apply, deployChildArgs, deployMethods, METHODS, REPLACED_IN, RETIRED, name, title, startChild, REQUEST_FILE } from './plugin.js';
 export type { DeployChannelHandle, DeployHost, DeployMethod, DeployRefusal, DeployRefusalCode, DeployMethodsOptions, DeployRequest, HandedRequest } from './plugin.js';
 export * from './channel.js';
 

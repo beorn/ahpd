@@ -427,6 +427,15 @@ export const apply = (host: DeployHost, options: Record<string, unknown>): void 
 };
 
 /**
+ * The words after `ahpd` for one accepted deploy. The child is told the plugin's state directory, because the plugin
+ * waits for the lock there: left out, the child took its lock under the configuration directory, and with
+ * options.stateDir set the plugin killed a deploy that was already building (#38276 rehearsal, 2026-12-09).
+ */
+export function deployChildArgs(stateDir: string, request: Pick<DeployRequest, 'service' | 'version'>, file: string): string[] {
+  return ['deploy', request.service, request.version, '--request', file, '--state-dir', stateDir];
+}
+
+/**
  * Starts `ahpd deploy` in its own process group, with the request written beside the service's state.
  *
  * The child is given one file rather than a line of flags: a build command arrives as a program and its arguments,
@@ -438,7 +447,7 @@ export function startChild(machine: Machine, stateDir: string, request: DeployRe
   const file = join(root, REQUEST_FILE);
   const handed: HandedRequest = { deployId: request.deployId, declaration: request.declaration };
   writeFileSync(file, `${JSON.stringify(handed, null, 2)}\n`, { mode: 0o600 });
-  const child = spawn(process.execPath, [...process.execArgv, process.argv[1] ?? '', 'deploy', request.service, request.version, '--request', file], {
+  const child = spawn(process.execPath, [...process.execArgv, process.argv[1] ?? '', ...deployChildArgs(stateDir, request, file)], {
     detached: true,
     stdio: 'ignore',
     env: { ...process.env, ...(machine.name === '' ? {} : { AHPD_MACHINE: machine.name }) },
