@@ -153,8 +153,9 @@ export function createServers(ctx: SessionContext): Servers {
   const held = new Set<string>();
 
   /**
-   * The servers whose token arrived while a CLI ran, and the CLI did not connect again with it, by name, until a
-   * token is applied or runs out. The server still waits for a token, so the turn says why it has none (hh #42655).
+   * The servers a client's token was given to that are not using it, by name, until a token is applied or runs out:
+   * the running CLI did not connect again with it, or the server asked for a sign-in again after it was applied. The
+   * server still waits for a token, so the turn says why it has none (hh #42655).
    */
   const unapplied = new Set<string>();
 
@@ -345,8 +346,10 @@ export function createServers(ctx: SessionContext): Servers {
       if (name === undefined || str(server.status) !== 'needs-auth' || wanted.has(name)) return;
       const before = signedIn.get(name);
       if (before !== undefined) {
+        // The server asked again for a sign-in after a token was applied: it did not take that token (hh #42655).
         signedIn.delete(name);
         wanted.set(name, before);
+        unapplied.add(name);
         return;
       }
       const url = urlOf(ctx.mcpServers[name] ?? server.config);
@@ -458,6 +461,7 @@ export function createServers(ctx: SessionContext): Servers {
       wanted.delete(name);
       signedIn.delete(name);
       lapsed.delete(name);
+      unapplied.delete(name);
     }
     for (const entry of [...ctx.customizations]) {
       if (str(entry.type) !== 'mcpServer' || still.has(str(entry.name) ?? '')) continue;
@@ -827,13 +831,15 @@ export function createServers(ctx: SessionContext): Servers {
   };
 
   /**
-   * The host's line for each server that needs a client's token and holds none on this turn (hh #42655).
+   * The host's line for each server that waits for a client's token and holds none on this turn (hh #42655): one
+   * declared with `requiresClientToken`, or one the CLI reported needing a sign-in, which a client's token also serves.
    *
    * Without it the model meets a server with no tools, or one that asks it to sign in, and guesses why. It is read
    * after the send's reconcile, so a token that arrived and was applied in time is not named. The reasons are the facts
    * this session holds, and nothing a client or the cloud sent: whether a token ever reached the server, whether it ran
-   * out, or whether the CLI failed to connect again with it. The line starts with `[host]`, so the model does not take it
-   * for the person's words.
+   * out, or whether the server is not using one it was given. The CLI's own status is not read: a marked server can
+   * report connected while it still needs the client's token. The line starts with `[host]`, so the model does not take
+   * it for the person's words.
    *
    * The server's name is the host's own configuration (the key of the session's `mcpServers`), never a client's or the
    * cloud's text. It is kept as written, bounded to 64 characters, with control characters replaced, so a name cannot

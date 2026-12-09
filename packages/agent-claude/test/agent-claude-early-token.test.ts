@@ -30,6 +30,8 @@ const sdk = vi.hoisted(() => ({
   onSpawn: undefined as (() => void) | undefined,
   /** How many reconnects the CLI refuses before it takes one. */
   refuseReconnects: 0,
+  /** What the CLI reports of the `docs` server. */
+  docsStatus: 'connected',
 }));
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/test/support/warmed.js')).warmed({
@@ -58,7 +60,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
       },
       setMcpServers: async (servers: Record<string, Bag>) => { sdk.declared.push(structuredClone(servers)); },
       initializationResult: async () => ({}),
-      mcpServerStatus: async () => [{ name: 'docs', status: 'connected' }],
+      mcpServerStatus: async () => [{ name: 'docs', status: sdk.docsStatus }],
       reloadSkills: async () => ({ skills: [] }),
       reloadPlugins: async () => ({ plugins: [] }),
       supportedModels: async () => [],
@@ -83,6 +85,7 @@ const open = (cliStart: 'send' | 'open', entry: Bag = { type: 'http', url: URL, 
   sdk.built = [];
   sdk.declared = [];
   sdk.refuseReconnects = 0;
+  sdk.docsStatus = 'connected';
   sdk.calls = [];
   const logged: string[] = [];
   const session = createSession({
@@ -241,6 +244,18 @@ it('says a token could not be applied when the running CLI did not connect again
   expect(told).toBe('[host] tools unavailable: docs (its token could not be applied)');
   expect(told).not.toContain(TOKEN);
   expect(logged.join('\n')).not.toContain(TOKEN);
+  await session.close();
+});
+
+it('says a token could not be applied when the server asked for a sign-in again after it was applied', async () => {
+  const { session } = open('open');
+  await settle();
+  // The CLI connects with the token, and the server answers that it still needs a sign-in: it refused the token.
+  sdk.docsStatus = 'needs-auth';
+  expect(await session.authenticated?.(URL, TOKEN, DOCS)).toBe(true);
+  session.sendMessage('t1', 'hello');
+  await settle();
+  expect(await toldOnTurn()).toBe('[host] tools unavailable: docs (its token could not be applied)');
   await session.close();
 });
 
