@@ -685,6 +685,9 @@ describe('what a session tool asks of the turn it runs in', () => {
   // A refusal is a tool result too: the backend hands the model the message as
   // text, marked as an error, which is how a model hears what it got wrong.
   const said = (one: Answer): string => one.content[0]?.text ?? '';
+  /** One chat's state as its watcher reads it, without the host-wide sequence a later action moves. */
+  const stateOf = async (client: Client, chat: string): Promise<string> =>
+    JSON.stringify(((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: unknown } }).snapshot.state);
 
   /**
    * A member: the read half of sessions and the write half.
@@ -918,7 +921,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     await answeredFirst(other, theirs.uri);
     // A turn the member sent, still running, so every call below is the member's.
     await saying(client, lead.chat, 't1', 'look around');
-    const before = JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }));
+    const before = await stateOf(other, theirs.chat);
 
     // Each tool that names a session, given the other person's: no read, no
     // message, no change - the host's own refusal for the grant the member lacks.
@@ -942,7 +945,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     await settle(8);
 
     // Their session is as it was: no turn sent into it, no rename, not archived.
-    expect(JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }))).toBe(before);
+    expect(await stateOf(other, theirs.chat)).toBe(before);
     const own = JSON.parse(said(await call('list_sessions', {}, 0))) as { sessions: { session: string }[] };
     expect(own.sessions.map((one) => one.session)).not.toContain(theirs.held);
   });
@@ -1177,9 +1180,6 @@ describe('what a session tool asks of the turn it runs in', () => {
     }
     return answers;
   };
-  /** One chat's state as its watcher reads it, without the host-wide sequence a later action moves. */
-  const stateOf = async (client: Client, chat: string): Promise<string> =>
-    JSON.stringify(((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: unknown } }).snapshot.state);
   const NOBODY_REFUSED = [
     { name: 'get_session_context', said: 'this turn may not session:others here', isError: true },
     { name: 'send_message', said: 'this turn may not session:write here', isError: true },
