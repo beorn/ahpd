@@ -138,6 +138,30 @@ describe('a per-run memory cap (#39156 C)', () => {
     expect(again.alarmed).toMatchObject([{ name: 'backup', bytes: Math.round(3.5 * 1024 ** 3) }]);
   });
 
+  // #43127: probe-c-mem, a test service removed from every file and from process-compose, stayed "kill" in
+  // memory.json and paged as unmeasured for hours, because nothing could ever measure it again.
+  it('forgets an episode whose service is neither declared nor listed, and says so once', async () => {
+    writeFileSync(join(dir, 'memory.json'), `${JSON.stringify({ gone: 'kill' })}\n`);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.active).toHaveLength(0);
+    expect(JSON.parse(readFileSync(join(dir, 'memory.json'), 'utf8'))).toEqual({});
+    expect(changeLog().filter((one) => one.op === 'memory-forgotten')).toEqual([
+      expect.objectContaining({ name: 'gone', forgotten: { condition: 'kill' } }),
+    ]);
+  });
+
+  it('keeps an undeclared episode while process-compose still lists the service', async () => {
+    writeFileSync(join(dir, 'memory.json'), `${JSON.stringify({ api: 'alarm' })}\n`);
+    // 'api' has no cap and no memory figure (NaN serializes as null), but process-compose still lists it by name.
+    mem.set('api', Number.NaN);
+    const answer = await checkMemory(machine, LOCAL_ONLY);
+    if (!answer.ok) throw new Error(answer.message);
+    expect(answer.active).toEqual([
+      { name: 'api', condition: 'alarm', unmeasured: 'process-compose reported no memory for this pid' },
+    ]);
+  });
+
   it('restarts the process once above the kill value, never stops it, and records both pids', async () => {
     mem.set('backup', 4.5 * 1024 ** 3);
     const answer = await checkMemory(machine, LOCAL_ONLY);

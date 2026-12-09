@@ -357,6 +357,8 @@ export interface LogLine {
   readonly memoryAlarm?: MemoryAlarm;
   /** A slot a scheduled service missed while the driver was down, and whether a run caught it up (#39156 C). */
   readonly missedRun?: MissedRun;
+  /** A memory episode dropped because its service is gone from every file and from process-compose (#43127). */
+  readonly forgotten?: { readonly condition: string };
   readonly refused?: { readonly code: RefusalCode; readonly message: string };
 }
 
@@ -1198,9 +1200,11 @@ export async function checkMemory(machine: Machine, caller: Caller, options: { r
     if (!Array.isArray(data)) return refuse('DRIVER_FAILED', `memory: GET /processes answered without a list of named processes: ${JSON.stringify(answer.body)}`);
     const bytes = new Map<string, number>();
     const pids = new Map<string, number>();
+    const listed = new Set<string>();
     for (const one of data as Array<{ name?: unknown; mem?: unknown; pid?: unknown }>) {
       if (typeof one?.name === 'string' && typeof one.mem === 'number') bytes.set(one.name, one.mem);
       if (typeof one?.name === 'string' && typeof one.pid === 'number') pids.set(one.name, one.pid);
+      if (typeof one?.name === 'string') listed.add(one.name);
     }
     let state: Record<string, string>;
     try {
@@ -1276,6 +1280,16 @@ export async function checkMemory(machine: Machine, caller: Caller, options: { r
         principal: caller.principal, op: 'memory-kernel-unread', name: one.name, before: null, after: null,
         fileHashBefore: null, fileHashAfter: null,
         refused: { code: 'DRIVER_FAILED' as const, message: `the kernel cap of ${one.name} is not watched: ${one.why}` },
+      });
+    }
+    // #43127: an episode is held unmeasured so a running service never reads as recovered. A name that no file declares
+    // and process-compose no longer lists can never be measured again, so holding it paged forever (probe-c-mem): forget it.
+    for (const [name, condition] of Object.entries(state)) {
+      if (caps.has(name) || listed.has(name)) continue;
+      delete state[name];
+      writeLog(machine.changeLog, {
+        principal: caller.principal, op: 'memory-forgotten', name, before: null, after: null,
+        fileHashBefore: null, fileHashAfter: null, forgotten: { condition },
       });
     }
     writeFileSync(memoryStateFile(machine), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
