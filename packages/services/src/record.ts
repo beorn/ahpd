@@ -121,8 +121,31 @@ export interface ServiceDeployDeclaration {
   readonly before_switch?: ServiceDeployCommand;
   /** Runs after the switch. Its absence is what makes a deploy `switched, unchecked`. */
   readonly check?: ServiceDeployCommand;
-  /** How many release folders to keep, current included. */
-  readonly keep?: number;
+  /**
+   * How many release folders to keep, current included; or (#38276 Arc B, @cto f5b5ee2b) a command that prints the
+   * shas to keep, one per line, beside current and the previous release. A failing keep command prunes nothing.
+   */
+  readonly keep?: number | ServiceDeployCommand;
+  /**
+   * Where the releases live, when not in the driver's own state (#38276 Arc B, @cto f5b5ee2b): each release is
+   * `<releases>/<sha>` and the link is `<releases>/current`. With it the driver fetches nothing; the declared build
+   * makes the release. It needs a keep command, so pruning by commit time never touches such a home.
+   */
+  readonly releases?: string;
+}
+
+/**
+ * A deploy-only row (#38276 Arc B, @cto 60968658): a deploy declaration with no process. It lives in the file's
+ * top-level `x-hh-deploys:` map, which process-compose ignores (1.124.0 --dry-run, measured), so it never becomes a
+ * process; the services listing answers it under `deploys`, never `services`, so no drift, health or landing pass
+ * that walks the services ever sees it.
+ */
+export interface DeployOnlyRecord {
+  readonly name: string;
+  readonly deployOnly: true;
+  readonly deploy: ServiceDeployDeclaration;
+  readonly source?: ServiceSource;
+  readonly owner?: string;
 }
 
 /** What put a service on this machine: the four places one can come from (#38278, @cto b6ff041e). */
@@ -211,6 +234,9 @@ export const MEMORY_KEY = 'x-hh-memory';
  */
 export const OWNER_KEY = 'x-hh-owner';
 
+/** The top-level key deploy-only rows are written under (#38276 Arc B): process-compose ignores top-level `x-` keys. */
+export const DEPLOYS_KEY = 'x-hh-deploys';
+
 /** A seat name as Wire writes it: one `@`-led path of letters, digits, `_`, `.` or `-`. */
 const SEAT = /^@[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9][A-Za-z0-9_.-]*)*$/u;
 
@@ -269,7 +295,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /** The deploy declaration's fields, in the order a refusal lists them. */
-const DEPLOY_KEYS = ['repo', 'ref', 'migrations', 'build', 'before_switch', 'check', 'keep'] as const;
+const DEPLOY_KEYS = ['repo', 'ref', 'migrations', 'build', 'before_switch', 'check', 'keep', 'releases'] as const;
 /** The steps of a deploy, each one a command. */
 const DEPLOY_STEPS = ['build', 'before_switch', 'check'] as const;
 
@@ -327,12 +353,28 @@ export function readDeploy(value: unknown): ServiceDeployDeclaration | string {
   const migrations = value['migrations'];
   if (migrations !== undefined && migrations !== 'expand-only') return `migrations knows one value, expand-only; it was given ${String(migrations)}`;
   const keep = value['keep'];
-  if (keep !== undefined && (typeof keep !== 'number' || !Number.isInteger(keep) || keep < 2 || keep > 60)) {
-    return 'keep is a whole number of release folders from 2 to 60: one kept release is a folder with no way back';
+  let keepRead: number | ServiceDeployCommand | undefined;
+  if (isObject(keep)) {
+    if (keep['env'] !== undefined) return 'keep.env is not taken: a keep command only reads what is in use, and needs no secret';
+    const step = readDeployStep(keep, 'keep');
+    if (typeof step === 'string') return step;
+    keepRead = step;
+  }
+  else if (keep !== undefined && (typeof keep !== 'number' || !Number.isInteger(keep) || keep < 2 || keep > 60)) {
+    return 'keep is a whole number of release folders from 2 to 60 (one kept release is a folder with no way back), or a command { command, args?, cwd?, timeoutMs? } that prints the shas to keep';
+  }
+  else keepRead = keep;
+  const releases = value['releases'];
+  if (releases !== undefined && (typeof releases !== 'string' || !releases.startsWith('/') || releases.includes('{{'))) {
+    return 'releases is an absolute directory path without "{{": each release is <releases>/<sha>';
+  }
+  if (releases !== undefined && (keepRead === undefined || typeof keepRead === 'number')) {
+    return 'releases needs keep as a command that prints the shas in use: a release home outside the driver is never pruned by commit time';
   }
   const out: Record<string, unknown> = { repo, ref };
   if (migrations !== undefined) out['migrations'] = 'expand-only';
-  if (keep !== undefined) out['keep'] = keep;
+  if (keepRead !== undefined) out['keep'] = keepRead;
+  if (releases !== undefined) out['releases'] = releases;
   for (const step of DEPLOY_STEPS) {
     const held = value[step];
     if (held === undefined) continue;
@@ -341,6 +383,34 @@ export function readDeploy(value: unknown): ServiceDeployDeclaration | string {
     out[step] = read;
   }
   return out as unknown as ServiceDeployDeclaration;
+}
+
+/**
+ * One deploy-only row from the top-level `x-hh-deploys:` map, or the sentence saying why it is not one. Its fields are
+ * the entry keys a process entry would carry for the same facts: `x-hh-deploy` (required), `x-hh-owner`, `x-hh-source`.
+ */
+export function readDeployOnly(name: string, value: unknown): DeployOnlyRecord | string {
+  if (!isObject(value)) return 'it is an object { x-hh-deploy, x-hh-owner?, x-hh-source? }';
+  for (const key of Object.keys(value)) {
+    if (key !== DEPLOY_KEY && key !== OWNER_KEY && key !== SOURCE_KEY) {
+      return `${key} is not a deploy-only row field; the fields are ${DEPLOY_KEY}, ${OWNER_KEY}, ${SOURCE_KEY} (a row with a command is a process: write it under processes:)`;
+    }
+  }
+  if (value[DEPLOY_KEY] === undefined) return `a deploy-only row needs ${DEPLOY_KEY}`;
+  const deploy = readDeploy(value[DEPLOY_KEY]);
+  if (typeof deploy === 'string') return `${DEPLOY_KEY}: ${deploy}`;
+  const out: { name: string; deployOnly: true; deploy: ServiceDeployDeclaration; source?: ServiceSource; owner?: string } = { name, deployOnly: true, deploy };
+  if (value[OWNER_KEY] !== undefined) {
+    const owner = readOwner(value[OWNER_KEY]);
+    if ('why' in owner) return `${OWNER_KEY}: ${owner.why}`;
+    out.owner = owner.owner;
+  }
+  if (value[SOURCE_KEY] !== undefined) {
+    const source = readSource(value[SOURCE_KEY]);
+    if (typeof source === 'string') return `${SOURCE_KEY}: ${source}`;
+    out.source = source;
+  }
+  return out;
 }
 
 /** One page owner, or the sentence saying why the value is not one. */
@@ -871,7 +941,17 @@ export function nativeChanges(before: ServiceRecord | undefined, after: ServiceR
       leaf([DEPLOY_KEY, 'repo'], deploy.repo);
       leaf([DEPLOY_KEY, 'ref'], deploy.ref);
       leaf([DEPLOY_KEY, 'migrations'], deploy.migrations);
-      leaf([DEPLOY_KEY, 'keep'], deploy.keep);
+      const keep = deploy.keep;
+      if (keep === undefined || typeof keep === 'number') leaf([DEPLOY_KEY, 'keep'], keep);
+      else {
+        // #38276 Arc B: a keep command; a number written before is taken off first, so the key can become a map.
+        if (typeof before?.deploy?.keep === 'number') leaf([DEPLOY_KEY, 'keep'], undefined);
+        leaf([DEPLOY_KEY, 'keep', 'command'], keep.command);
+        leaf([DEPLOY_KEY, 'keep', 'args'], keep.args);
+        leaf([DEPLOY_KEY, 'keep', 'cwd'], keep.cwd);
+        leaf([DEPLOY_KEY, 'keep', 'timeoutMs'], keep.timeoutMs);
+      }
+      leaf([DEPLOY_KEY, 'releases'], deploy.releases);
       for (const step of DEPLOY_STEPS) {
         const held = deploy[step];
         const at = [DEPLOY_KEY, step];

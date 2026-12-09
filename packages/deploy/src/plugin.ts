@@ -141,7 +141,9 @@ const gateRefusal = (switches: MachineSwitches): string | undefined =>
 
 /** The two methods over one machine's deploy state. */
 export function deployMethods(options: DeployMethodsOptions): { run: DeployMethod; report: DeployMethod } {
-  const stateOf = (service: string): DeployLayout => ({ stateDir: options.stateDir, service });
+  // #38276 Arc B: a declaration with `releases` keeps its releases and `current` there; journal and lock stay in state.
+  const stateOf = (service: string, declaration?: DeployDeclaration): DeployLayout =>
+    (declaration?.releases === undefined ? { stateDir: options.stateDir, service } : { stateDir: options.stateDir, service, releases: declaration.releases });
   return {
     run: {
       grant: 'deploy:run',
@@ -182,7 +184,7 @@ export function deployMethods(options: DeployMethodsOptions): { run: DeployMetho
         const why = gateRefusal(switches);
         if (why !== undefined) return refused('NOT_ALLOWED', why);
 
-        const layout = stateOf(service);
+        const layout = stateOf(service, declaration);
         const running = status(layout).lock;
         if (running !== undefined) {
           // A lock whose process is gone is not "running": the child will answer `outcome unknown` by name instead.
@@ -257,7 +259,14 @@ export function deployMethods(options: DeployMethodsOptions): { run: DeployMetho
         if (unknown.length > 0) return refused('INVALID', `report has no ${unknown.join(', ')}; it takes service`);
         const service = params['service'];
         if (typeof service !== 'string' || service.trim() === '') return refused('INVALID', 'service is a non-empty name');
-        const layout = stateOf(service);
+        let held: DeployDeclaration | undefined;
+        try {
+          const read = await options.declaration(service);
+          held = 'ok' in read ? undefined : read;
+        } catch {
+          held = undefined;
+        }
+        const layout = stateOf(service, held);
         const read = status(layout);
         const last = readJournal(layout).at(-1);
         return {
@@ -303,7 +312,13 @@ export const apply = (host: DeployHost, options: Record<string, unknown>): void 
     operations: ['deploy', 'status'],
   });
   const stateDir = typeof options['stateDir'] === 'string' ? options['stateDir'] : host.configDir;
-  const layout = (service: string): DeployLayout => ({ stateDir, service });
+  // #38276 Arc B: the channel's layout carries a row's `releases` when the services listing can be read; otherwise
+  // (an unreadable listing, an unknown name) it is the state directory alone, as before.
+  let releasesOf = (_service: string): string | undefined => undefined;
+  const layout = (service: string): DeployLayout => {
+    const releases = releasesOf(service);
+    return releases === undefined ? { stateDir, service } : { stateDir, service, releases };
+  };
   // The options read are this entry's, and the deploy plugin reads the same services the services plugin watches, so
   // the sentence names `deploy` rather than sending a person to a services entry that is fine.
   const read = machineOf(host.configDir, options, 'deploy plugin');
@@ -331,13 +346,21 @@ export const apply = (host: DeployHost, options: Record<string, unknown>): void 
     const listing = listServices(machine);
     // A listing that cannot be read is a refusal with its own sentence, never an empty list that reads as "none".
     if (!listing.ok) throw new Error(listing.message);
-    return listing.services.map((one) => one.name);
+    return [...listing.services.map((one) => one.name), ...listing.deploys.map((one) => one.name)];
+  };
+  // #38276 Arc B (@cto 60968658): a deploy-only row is found by name like a service; the parser already refused a name
+  // declared in both places, so this lookup never chooses by order.
+  const recordOf = (listing: Extract<ReturnType<typeof listServices>, { ok: true }>, service: string) =>
+    listing.services.find((one) => one.name === service) ?? listing.deploys.find((one) => one.name === service);
+  releasesOf = (service: string): string | undefined => {
+    const listing = listServices(machine);
+    return listing.ok ? recordOf(listing, service)?.deploy?.releases : undefined;
   };
   // #38549: the declaration is the service's own record, mapped from its neutral step names to this package's.
   const declarationNow = (service: string): DeployDeclaration | DeployRefusal => {
     const listing = listServices(machine);
     if (!listing.ok) return refused('NOT_CONFIGURED', `this machine's services could not be read: ${listing.message}`);
-    const record = listing.services.find((one) => one.name === service);
+    const record = recordOf(listing, service);
     if (record === undefined) return refused('UNKNOWN_SERVICE', `this machine runs no service called ${service}`);
     const held = record.deploy;
     if (held === undefined) {
@@ -351,6 +374,7 @@ export const apply = (host: DeployHost, options: Record<string, unknown>): void 
       ...(held.build === undefined ? {} : { build: held.build }),
       ...(held.before_switch === undefined ? {} : { beforeSwitch: held.before_switch }),
       ...(held.check === undefined ? {} : { check: held.check }),
+      ...(held.releases === undefined ? {} : { releases: held.releases }),
     };
   };
   let handle: DeployChannelHandle | undefined;

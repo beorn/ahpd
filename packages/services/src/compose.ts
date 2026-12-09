@@ -36,8 +36,8 @@ import { tryAcquireFlock } from '@bearly/flock';
 import { isAlias, isMap, isPair, isScalar, parseDocument, visit, type Document, type Node } from 'yaml';
 import { REMOTE_COMMANDS_OFF, machineSwitches } from './switches.js';
 import {
-  CONDITIONS, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, fromNative, landingConflict, nativeChanges, same,
-  type ServicePatch, type ServiceRecord,
+  CONDITIONS, DEPLOYS_KEY, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, fromNative, landingConflict, nativeChanges,
+  readDeployOnly, same, type DeployOnlyRecord, type ServicePatch, type ServiceRecord,
 } from './record.js';
 import { LayoutError, addEntry, editEntry, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
 import { ROUTES, pcFailure, pcRequest, type PcSocket } from './pc.js';
@@ -114,6 +114,8 @@ export interface Listing {
    */
   readonly services: ReadonlyArray<ServiceRecord & { readonly plainEnv?: readonly string[]; readonly reports?: readonly number[] }>;
   readonly readOnly: ReadonlyArray<{ readonly name: string; readonly reason: string }>;
+  /** Deploy-only rows (#38276 Arc B): a deploy declaration and no process, never among `services`. */
+  readonly deploys: readonly DeployOnlyRecord[];
   readonly capabilities: typeof CAPABILITIES;
   readonly ifVersion: string;
   readonly file: string;
@@ -167,6 +169,8 @@ interface State {
   readonly plainEnv: Map<string, string[]>;
   /** Exit codes an entry declares report-only (`x-hh-reports`): a nonzero exit that is an answer, not a failure. */
   readonly reports: Map<string, number[]>;
+  /** Deploy-only rows from the top-level `x-hh-deploys:` map (#38276 Arc B). */
+  readonly deploys: Map<string, DeployOnlyRecord>;
 }
 
 const parseFile = (file: string, text: string): Document => {
@@ -283,7 +287,26 @@ function readState(machine: ComposeMachine): State {
   for (const [name, other] of shared) {
     if (!services.has(name) && !readOnly.has(name)) { readOnly.set(name, `it is defined in ${other}; ${where(other)}`); readOnlyIn.set(name, other); }
   }
-  return { file, text, doc, ifVersion: hash, services, readOnly, readOnlyIn, plainEnv, reports };
+  // #38276 Arc B (@cto 60968658): deploy-only rows. A name declared both as a process and here is refused with both
+  // places named, and the driver edits neither; it never picks one by order.
+  const deploys = new Map<string, DeployOnlyRecord>();
+  const declared = doc.get(DEPLOYS_KEY, true);
+  if (declared !== undefined && !isMap(declared)) throw new FileError(`${file}: ${DEPLOYS_KEY} is a map of deploy-only rows by name`);
+  for (const pair of isMap(declared) ? declared.items : []) {
+    if (!isScalar(pair.key)) continue;
+    const name = String(pair.key.value);
+    if (services.has(name) || readOnly.has(name)) {
+      const process = readOnlyIn.get(name) ?? file;
+      services.delete(name);
+      readOnly.set(name, `it is declared twice: as a process under processes: in ${process} and as a deploy-only row under ${DEPLOYS_KEY}: in ${file}; remove one of them`);
+      readOnlyIn.set(name, file);
+      continue;
+    }
+    const record = readDeployOnly(name, isMap(pair.value) ? pair.value.toJSON() : pair.value);
+    if (typeof record === 'string') { readOnly.set(name, `${DEPLOYS_KEY}.${name}: ${record}; ${where(file)}`); readOnlyIn.set(name, file); continue; }
+    deploys.set(name, record);
+  }
+  return { file, text, doc, ifVersion: hash, services, readOnly, readOnlyIn, plainEnv, reports, deploys };
 }
 
 /** Make sure the change log can be appended to before anything is changed, so no change goes unlogged. */
@@ -426,6 +449,7 @@ export function listServices(machine: Machine): Answer<Listing> {
         return Object.keys(extra).length === 0 ? record : { ...record, ...extra };
       }),
       readOnly: [...state.readOnly].map(([name, reason]) => ({ name, reason })),
+      deploys: [...state.deploys.values()],
       capabilities: CAPABILITIES,
       ifVersion: state.ifVersion,
       file: state.file,
