@@ -37,7 +37,7 @@ import {
 import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type KernelOom, type MemoryEpisode, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
-import { GAVE_UP_REF, NOT_READY_REF, captureProbe, healthAlerts, readOutcomes, watchAlerts, writeOutcomes, type RestartSample } from './watch.js';
+import { GAVE_UP_REF, captureProbe, healthAlerts, notReadyRows, readOutcomes, watchAlerts, writeOutcomes, type RestartSample } from './watch.js';
 
 export { DRIVER, callerOf, type Driver } from './channel.js';
 
@@ -336,17 +336,18 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
       try { writeOutcomes(outcomes, carried); }
       catch (error) { host.alert({ level: 'error', text: `cannot record what failed in ${outcomes}: ${(error as Error).message}`, ref: `${DRIFT_REF}outcomes` }); }
       // #38276 B (@cto 63ef9fff): a failing readiness probe and a restart loop, paged to the row's owner by the steward.
+      // The failing probes are run once, together, before the alerts are built, so each page carries what it printed.
       const listed = driver.list(machine);
-      let health = healthAlerts(machine.name, listed, running, restartHistory, new Date(), probeOutputs);
-      const failing = new Set(health.filter((alert) => alert.ref.startsWith(NOT_READY_REF)).map((alert) => alert.ref.slice(NOT_READY_REF.length)));
-      for (const name of [...probeOutputs.keys()]) if (!failing.has(name)) probeOutputs.delete(name);
-      const uncaptured = listed.ok ? listed.services.filter((record) => failing.has(record.name) && !probeOutputs.has(record.name)) : [];
+      const failing = notReadyRows(listed, running);
+      const failingNames = new Set(failing.map((record) => record.name));
+      for (const name of [...probeOutputs.keys()]) if (!failingNames.has(name)) probeOutputs.delete(name);
+      const uncaptured = failing.filter((record) => !probeOutputs.has(record.name));
       if (uncaptured.length > 0) {
-        for (const record of uncaptured) probeOutputs.set(record.name, await captureProbe(record, machine.configDir));
+        const captured = await Promise.all(uncaptured.map(async (record) => [record.name, await captureProbe(record, machine.configDir)] as const));
         if (closed) return;
-        // A copy of the window: this pass's sample is already in it, so the re-read must not count it twice.
-        health = healthAlerts(machine.name, listed, running, new Map([...restartHistory].map(([name, samples]) => [name, samples.slice(0, -1)])), new Date(), probeOutputs);
+        for (const [name, output] of captured) probeOutputs.set(name, output);
       }
+      const health = healthAlerts(machine.name, listed, running, restartHistory, new Date(), probeOutputs);
       alerts = [...drift, ...watched, ...health];
       raised = showDrift(host, raised, alerts);
     }

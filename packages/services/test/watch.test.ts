@@ -424,7 +424,7 @@ describe('a readiness probe that fails, and a restart loop (#38276 B)', () => {
       level: 'error',
       ref: `${NOT_READY_REF}watcher`,
       text: 'watcher on test-machine fails its readiness probe (process-compose says Not Ready) after 2 restarts, last exit 1; '
-        + 'probe `test -s /nonexistent` said: stat: cannot statx; pages @chief (x-hh-owner)',
+        + 'probe `test -s /nonexistent` said, run again under ahpd\'s environment and the row\'s plain env: stat: cannot statx; pages @chief (x-hh-owner)',
     }]);
   });
 
@@ -481,6 +481,10 @@ describe('the probe run at the edge (#38276 B condition 2)', () => {
   it('says a probe that passes when run again passed, and an empty failure by its exit code', async () => {
     expect(await captureProbe(record('echo fine'), tmpdir())).toBe('fine (it passed when run again)');
     expect(await captureProbe(record('exit 7'), tmpdir())).toBe('nothing, exit 7');
+  });
+  it("passes the row's plain env to the probe, as process-compose does", async () => {
+    const withEnv = { ...record('echo "socket=$TRIBE_SOCKET"; exit 1'), env: { TRIBE_SOCKET: { plain: '/run/test.sock' } } };
+    expect(await captureProbe(withEnv, tmpdir())).toBe('socket=/run/test.sock');
   });
   it('never runs anything for an http probe', async () => {
     expect(await captureProbe({ name: 'web', command: 'sleep 1', health: { http: { port: 1 } } }, tmpdir())).toContain('an http probe');

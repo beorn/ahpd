@@ -198,6 +198,16 @@ const pagesWhom = (record: Listing['services'][number]): string =>
 const probeOf = (record: Listing['services'][number]): string =>
   record.health === undefined ? 'none' : 'exec' in record.health ? `\`${record.health.exec}\`` : `GET port ${record.health.http.port}${record.health.http.path ?? '/'}`;
 
+/** The probed rows process-compose holds `Running` and marks `Not Ready`: the not-ready alert's rows, and the ones to capture. */
+export function notReadyRows(listing: Answer<Listing>, running: DriftFacts['running'] | undefined): Listing['services'] {
+  if (!listing.ok || typeof running !== 'object') return [];
+  const rows = new Map(running.map((one) => [one.name, one]));
+  return listing.services.filter((record) => {
+    const row = rows.get(record.name);
+    return record.health !== undefined && row?.status === 'Running' && row.ready === 'Not Ready';
+  });
+}
+
 /**
  * The two health alerts (#38276 B, @cto 63ef9fff): process-compose restarts a failing row but tells no one, so the
  * driver says it, and the steward pages the row's owner from these alerts.
@@ -222,17 +232,18 @@ export function healthAlerts(
   const out: DriftAlert[] = [];
   const rows = new Map(running.map((one) => [one.name, one]));
   const nowMs = now.getTime();
+  const failing = new Set(notReadyRows(listing, running).map((record) => record.name));
   for (const record of [...listing.services].sort((a, b) => a.name.localeCompare(b.name))) {
     const row = rows.get(record.name);
     if (row === undefined) { history.delete(record.name); continue; }
-    if (record.health !== undefined && row.status === 'Running' && row.ready === 'Not Ready') {
+    if (failing.has(record.name)) {
       const output = outputs.get(record.name);
       out.push({
         level: 'error',
         ref: `${NOT_READY_REF}${record.name}`,
         text: `${record.name} on ${machine} fails its readiness probe (process-compose says Not Ready) after ${row.restarts ?? 0} restarts`
           + `${row.exitCode === undefined ? '' : `, last exit ${row.exitCode}`}; probe ${probeOf(record)} `
-          + `${output === undefined ? 'ran, and its output was not captured' : `said: ${output}`}; ${pagesWhom(record)}`,
+          + `${output === undefined ? 'ran, and its output was not captured' : `said, run again under ahpd's environment and the row's plain env: ${output}`}; ${pagesWhom(record)}`,
       });
     }
     if (row.restarts === undefined) continue;
@@ -261,8 +272,9 @@ export const PROBE_CAPTURE_MS = 15_000;
 /**
  * Run a row's exec readiness probe once, at the edge where it turned failing, for what it printed (#38276 B condition
  * 2): process-compose keeps a probe's output to itself. The command is the entry's own, the one process-compose runs
- * every period, so running it once more reads nothing new. An http probe, or a run that times out or cannot start,
- * comes back as a sentence saying so, never as a pass.
+ * every period, so running it once more reads nothing new. It runs under ahpd's environment plus the row's plain env
+ * values; a secret reference is not resolved here, and the alert says which environment it ran under. An http probe,
+ * or a run that times out or cannot start, comes back as a sentence saying so, never as a pass.
  */
 export async function captureProbe(record: Listing['services'][number], cwd: string): Promise<string> {
   const health = record.health;
@@ -270,6 +282,7 @@ export async function captureProbe(record: Listing['services'][number], cwd: str
   return await new Promise<string>((done) => {
     execFile('sh', ['-c', health.exec], {
       cwd: record.cwd ?? cwd, timeout: PROBE_CAPTURE_MS, maxBuffer: 64 * 1024, encoding: 'utf8',
+      env: { ...process.env, ...Object.fromEntries(Object.entries(record.env ?? {}).flatMap(([key, value]) => ('plain' in value ? [[key, value.plain]] : []))) },
     }, (error, stdout, stderr) => {
       const printed = `${stdout}${stderr}`.replace(/\s+/gu, ' ').trim();
       const tail = printed.length > 300 ? `…${printed.slice(-299)}` : printed;
