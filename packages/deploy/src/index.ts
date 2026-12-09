@@ -614,6 +614,9 @@ const pruneByCommand = async (
 ): Promise<CommandPrune> => {
   const releases = paths(layout).releases;
   if (!existsSync(releases)) return { removed: [], failed: [], kept: [], deferred: 0 };
+  // @cto 8f2fb0ff: in releases mode the release serving current must be read, never inferred. A missing, dangling or
+  // unreadable link (a hand edit, a half-finished flip, a restore) would leave it guarded by the keep command alone.
+  if (layout.releases !== undefined && currentRelease(layout) === null) return { skipped: 'current could not be read; nothing was pruned' };
   const timeout = command.timeoutMs ?? KEEP_TIMEOUT_MS;
   const ran = await runCommand(command, releases, secrets, machine, timeout, {}, layout.releases !== undefined);
   if (!ran.ok) {

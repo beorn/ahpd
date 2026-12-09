@@ -127,6 +127,25 @@ describe('deploy with a releases home (#38276 Arc B slice 1)', () => {
     expect(String(readJournal(layout).filter((one) => one.event === 'prune-skipped')[1]?.['reason'])).toMatch(/"not-a-sha", which is not a 40-hex sha; nothing was pruned/u);
   });
 
+  it('prunes nothing when current cannot be read, even when the keep command lists nothing (@cto 8f2fb0ff)', async () => {
+    const { repo, commit, stateDir, releases } = fixture();
+    const layout = { stateDir, service: 'svc' };
+    expect((await deploy({ stateDir, service: 'svc', version: 'main', declaration: declaration(repo, releases) })).outcome.state).toBe('switched, checked');
+    const old = fakeSha('1');
+    mkdirSync(join(releases, old));
+    // The check leaves current dangling after the switch (a hand edit or a half-finished flip in the window before the
+    // prune); the keep command lists nothing, so only the guard keeps the releases.
+    const next = commit('two');
+    const dangling = await deploy({ stateDir, service: 'svc', version: next, declaration: declaration(repo, releases, {
+      check: sh('ln -sfn gone "$PWD/../current"'),
+    }) });
+    expect(dangling.outcome.state).toBe('switched, checked');
+    expect(readdirSync(releases)).toContain(old);
+    expect(readJournal(layout).filter((one) => one.event === 'prune-skipped').at(-1)).toMatchObject({
+      deployId: dangling.deployId, reason: 'current could not be read; nothing was pruned',
+    });
+  });
+
   it('refuses the flip when the build leaves no release folder or one that names another sha, and current stays put', async () => {
     const { repo, main, side, commit, stateDir, releases } = fixture();
     expect((await deploy({ stateDir, service: 'svc', version: 'main', declaration: declaration(repo, releases) })).outcome.state).toBe('switched, checked');
