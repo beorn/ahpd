@@ -2204,14 +2204,11 @@ export function createTooling(ctx: HostContext): Tooling {
     if (options.users === undefined) return undefined;
     const turn = activeTurnOf(chatUri);
     if (turn === undefined) return 'nobody';
-    // The root connection first: under `rootOwner` `none` its turn names no
-    // owner, and is still the host asking rather than nobody (#43060).
-    if (sentBy.get(turn)?.root === true) return undefined;
     const owner = senderOf(turn);
     if (owner === undefined) return 'nobody';
     // A wake a root turn set keeps the owner and not the connection, so the
     // name is what says the host asked for this.
-    if (owner.startsWith('root:')) return undefined;
+    if (owner.startsWith('root:') || sentBy.get(turn)?.root === true) return undefined;
     return principalFor(owner) ?? 'nobody';
   };
 
@@ -2797,11 +2794,19 @@ export function createTooling(ctx: HostContext): Tooling {
      * since it started, and a call with no turn running are not a person who
      * owns anything, so they keep the session they run in - which `reaches`
      * answers before asking here - and nothing past it.
+     *
+     * The one turn nobody is behind that still opens every session is the
+     * root connection's under `rootOwner` `none`, which names no sender and
+     * so is `'nobody'` to `personOf`: it reads every session as it did, and
+     * `mayDo` still refuses it every write.
      */
     mayOpen: (session) => {
       const person = personOf(chatUri);
       if (person === undefined) return true;
-      if (person === 'nobody') return false;
+      if (person === 'nobody') {
+        const turn = activeTurnOf(chatUri);
+        return turn !== undefined && sentBy.get(turn)?.root === true;
+      }
       if (person.can('session:others')) return true;
       // A plugin opens the sessions of an agent it registered, as it does on the wire.
       if (ownAgentExcused(ctx, person, session, 'session:read')) return true;
