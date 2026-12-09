@@ -460,8 +460,32 @@ const positive = (value: unknown, field: string, tool: string): number => {
 const self = async (at: AnyToolCall): Promise<Summary | undefined> =>
   (await at.sessions()).find((row) => row.resource === at.session);
 
+/**
+ * Whether a tool's caller may open a session: the calling session itself, and
+ * any session `list_sessions` shows them.
+ */
+const reaches = (at: AnyToolCall, row: Summary): boolean => row.resource === at.session || at.mayOpen(row.resource);
+
+/**
+ * The sessions a search may find: the ones `list_sessions` shows this caller.
+ */
+const reachable = async (at: AnyToolCall): Promise<Summary[]> =>
+  (await at.sessions()).filter((row) => reaches(at, row));
+
+/**
+ * A session a tool names, refused where the caller may not open it.
+ *
+ * Another person's session needs `session:others` on the wire, for a read and
+ * for every action sent into it, and a tool is held to the same rule in the
+ * same words `allowed` uses: the host's own refusal for the grant.
+ */
+const opened = <T extends { session: Summary }>(at: AnyToolCall, found: T | undefined): T | undefined => {
+  if (found !== undefined && !reaches(at, found.session)) throw new Error(at.refusal('session:others'));
+  return found;
+};
+
 const known = async (at: AnyToolCall, asked: string, tool: string): Promise<{ session: Summary; chatId?: string }> => {
-  const found = sessionMeant(asked, await at.sessions());
+  const found = opened(at, sessionMeant(asked, await at.sessions()));
   if (found === undefined)
     throw new Error(`Invalid ${tool} input: session must match the URI of a known session (see list_sessions).`);
   return found;
@@ -1124,7 +1148,7 @@ export const sessionTools = (): HostTool[] => [
       const config = settingsOf(input.config, tool);
       // Read on every call, as VS Code reads `sessionModelOptions`; off, both options are ignored.
       const modelOptions = createdModelOptionsOf(input, sessionModelOptionsOf(at.rootConfig()) !== 'off');
-      const rows = await at.sessions();
+      const rows = await reachable(at);
       const calling = at.session;
       const mine = calling === undefined ? undefined : rows.find((row) => row.resource === calling);
       if (relationship === 'currentSession') {
@@ -1327,7 +1351,7 @@ export const sessionTools = (): HostTool[] => [
         if (read === undefined)
           throw new Error(`Invalid ${tool} input: chat must name a valid chat id; omit the chat id to archive the whole session.`);
       }
-      const found = sessionMeant(asked, await at.sessions());
+      const found = opened(at, sessionMeant(asked, await at.sessions()));
       if (found === undefined)
         throw new Error(`Invalid ${tool} input: chat must be an agent-host-session:// link targeting a known chat (see list_sessions).`);
       /*
@@ -1574,7 +1598,7 @@ export const sessionTools = (): HostTool[] => [
       let wholeSession: boolean;
       let provider: string;
       if (sessionInput !== undefined) {
-        const found = sessionMeant(sessionInput, rows);
+        const found = opened(at, sessionMeant(sessionInput, rows));
         if (found === undefined)
           throw new Error(`Invalid ${tool} input: session must be an \`agent-host-session://\` link or the URI of a known session (see list_sessions).`);
         const moving = chatOf(found.session.resource, found.chatId);
@@ -1606,7 +1630,7 @@ export const sessionTools = (): HostTool[] => [
         }
         return `Nested session moved to its own session (${openLink(moved.session, provider)}).`;
       }
-      const into = sessionMeant(intoInput as string, rows);
+      const into = opened(at, sessionMeant(intoInput as string, rows));
       if (into === undefined)
         throw new Error(`Invalid ${tool} input: into must be an \`agent-host-session://\` link or the URI of a known session (see list_sessions).`);
       /*
@@ -1616,7 +1640,7 @@ export const sessionTools = (): HostTool[] => [
        */
       let after = 'end';
       if (afterInput !== undefined) {
-        const anchor = sessionMeant(afterInput, rows);
+        const anchor = opened(at, sessionMeant(afterInput, rows));
         const target = anchor === undefined || anchor.session.resource !== into.session.resource
           ? undefined
           : chatOf(into.session.resource, anchor.chatId);

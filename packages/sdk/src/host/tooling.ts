@@ -38,7 +38,7 @@ import { HOST_ASK } from './asking.js';
 import { unattended } from './shellauth.js';
 import { preambleOf } from './preamble.js';
 import { chatFlag, readAggregate, sessionFlag, startsRead } from './chatactions.js';
-import { heldToGrants, ownsSession, refusalReason } from './gate.js';
+import { heldToGrants, ownAgentExcused, ownsSession, refusalReason } from './gate.js';
 import { tokensForConnection } from './auth.js';
 import { createChatMover } from './sessionmethods.js';
 import type { Bag } from '../types/common.js';
@@ -2789,6 +2789,8 @@ export function createTooling(ctx: HostContext): Tooling {
       const person = personOf(chatUri);
       if (person === undefined || person === 'nobody') return true;
       if (person.can('session:others')) return true;
+      // A plugin opens the sessions of an agent it registered, as it does on the wire.
+      if (ownAgentExcused(ctx, person, session, 'session:read')) return true;
       return ownsSession(kept.owner(idOf(session)), person);
     },
     chats: chatsOf,
@@ -3174,6 +3176,7 @@ export function createTooling(ctx: HostContext): Tooling {
       mayOpen: (session) => {
         if (caller.principal === undefined) return true;
         if (caller.principal.can('session:others')) return true;
+        if (ownAgentExcused(ctx, caller.principal, session, 'session:read')) return true;
         return ownsSession(kept.owner(idOf(session)), caller.principal);
       },
       chats: chatsOf,
