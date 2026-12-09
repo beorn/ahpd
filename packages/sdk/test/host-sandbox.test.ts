@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { createHost, GATE, ROOT } from '../src/host.js';
 import { createSandbox } from '../src/host/sandbox.js';
+import { memorySessions } from '../src/sessions/sessions.js';
 import { SANDBOX_ENABLED_PROPERTY } from '../src/types/sandbox.js';
 import { echo } from '../../../examples/echo/agent.js';
 import { directory, hello, signIn, watching } from './users-gate-helpers.js';
@@ -463,4 +464,42 @@ it('needs config:change to push a sandbox profile, and refuses a member without 
     .filter((one) => one.method === 'action' && typeof one.params.rejectionReason === 'string')
     .map((one) => String(one.params.rejectionReason));
   expect(refusals).toEqual(['m may not config:change here']);
+});
+
+/*
+ * A session stored while a client could send the switch as a boolean keeps
+ * what it meant on an agent that offers the switch: the host reads `true` as
+ * `on` and `false` as `off` before it checks the stored value against the
+ * switch's three words, so an upgrade never runs a session less sandboxed
+ * than it was (upstream ac82289d0, #43047).
+ */
+it.each([[true, 'on'], [false, 'off']] as const)('reads a stored sandboxEnabled of %s as %s on an agent that offers the switch', async (stored, read) => {
+  const started: Start[] = [];
+  const store = memorySessions();
+  store.setConfig('kept', { sandboxEnabled: stored });
+  store.setProvider('kept', 'echo');
+  // The agent lists the stored session, as a backend's catalogue lists one a host held before a restart.
+  const stamp = new Date(0).toISOString();
+  const agent: Agent = {
+    ...switched(started),
+    list: async () => [{ id: 'kept', title: 'Kept', createdAt: stamp, modifiedAt: stamp, workingDirectories: ['file:///tmp'] }],
+    transcript: async () => [],
+  };
+  const lines: string[] = [];
+  const client = await opened([], { path: DIR, agents: [agent], sessions: store, computers: port(), onEvent: (line) => { lines.push(line); } });
+  const listed = await client.handle({ method: 'listSessions', params: { channel: ROOT } }) as { items: { resource: string }[] };
+  const session = listed.items[0]?.resource ?? '';
+  const chat = ((await client.handle({ method: 'subscribe', params: { channel: session } })) as { snapshot: { state: { defaultChat: string } } }).snapshot.state.defaultChat;
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'carry on', origin: { kind: 'user' } } } },
+  });
+  await settle();
+
+  // The turn started the stored session again, with the switch as it was stored.
+  expect(started).toHaveLength(1);
+  expect(started[0]?.settings.sandboxEnabled).toBe(read);
+  expect(started[0]?.computers?.sandbox?.()?.enabled).toBe(read);
+  // Read as what it meant, so nothing says it was dropped.
+  expect(lines.filter((line) => line.includes('stored sandboxEnabled'))).toEqual([]);
 });

@@ -1,4 +1,5 @@
 import { accepts } from '../utils/configvalues.js';
+import { SANDBOX_ENABLED_KEY } from '../types/sandbox.js';
 import { frozenCopy } from '../utils/frozen.js';
 import { HOSTS_OWN, HOSTS_TAKEN } from './common.js';
 import type { SessionConfigAnswerer, SessionConfigAsk } from '../types/completions.js';
@@ -586,6 +587,30 @@ export function createSessionConfig(ctx: HostContext): SessionConfig {
     return held;
   };
 
+  /*
+   * A stored value in a spelling its property no longer takes, read as the
+   * value it meant, before the check against the property.
+   *
+   * A `worktreeIncludeFiles` string is the list it spells: the property is an
+   * array of patterns, and a session may hold the comma-separated form.
+   *
+   * A `sandboxEnabled` of `true` is `on`, and `false` is `off`: the picker
+   * offers the three words, and a session stored while a client could send a
+   * boolean keeps what it meant, so an upgrade never runs a session less
+   * sandboxed than it was. Every agent's session is read here, so one mapping
+   * holds for each.
+   *
+   * The check still runs on what this answers, so a value that is neither
+   * spelling is still refused.
+   */
+  const storedSpelling = (key: string, value: unknown): unknown => {
+    if (key === 'worktreeIncludeFiles' && typeof value === 'string') {
+      return value.split(',').map((one) => one.trim()).filter((one) => one !== '');
+    }
+    if (key === SANDBOX_ENABLED_KEY && typeof value === 'boolean') return value ? 'on' : 'off';
+    return value;
+  };
+
   /** The stored values already said to be dropped, by session id, key and value, so each is said once. */
   const droppedSaid = new Set<string>();
   /**
@@ -605,17 +630,7 @@ export function createSessionConfig(ctx: HostContext): SessionConfig {
       : {}) as Bag;
     const held: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(kept.config(id) ?? {})) {
-      /*
-       * A stored `worktreeIncludeFiles` string, read as the list it spells.
-       *
-       * The property is an array of patterns, and a session may hold the
-       * comma-separated string form, which the array type would refuse and
-       * replace with the default. The check below still runs, so a stored
-       * value that is neither spelling is still refused.
-       */
-      const given = key === 'worktreeIncludeFiles' && typeof value === 'string'
-        ? value.split(',').map((one) => one.trim()).filter((one) => one !== '')
-        : value;
+      const given = storedSpelling(key, value);
       if (properties[key] === undefined || accepts(properties[key], given)) {
         held[key] = given;
         continue;
