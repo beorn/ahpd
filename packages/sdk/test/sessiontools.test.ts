@@ -7,6 +7,7 @@ import { localPath, uriOf } from '../src/resources/fileuri.js';
 import { Status, idOf } from '../src/sessions/catalog.js';
 import { ROOT, createHost } from '../src/host.js';
 import { fileSessions } from '../src/sessions/sessions.js';
+import { memoryAutomations } from '../src/automations/automations.js';
 import { chatScratchRoot } from '../src/host/chatworkspace.js';
 import { hostTools } from '../src/tools/index.js';
 import {
@@ -24,7 +25,7 @@ import type { BoundTool } from '../src/types/agent.js';
 import type { HostEvent } from '../src/types/events.js';
 import { DEFAULT_ORCHESTRATION_LIMITS } from '../src/host/tooling.js';
 import type { HostOptions, HostTool, ToolCall, ToolCaller } from '../src/types/host.js';
-import type { Contribution, LoaderContext } from '../src/types/plugin.js';
+import type { Contribution, LoaderContext, PluginTriggers } from '../src/types/plugin.js';
 import type { Grant, Principal, Users } from '../src/types/users.js';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/claude-sdk.js')).fake);
@@ -1152,6 +1153,140 @@ describe('what a session tool asks of the turn it runs in', () => {
     expect(said(await call('rename_chat', { title: 'Woken' }, 0))).toBe('Renamed chat to "Woken".');
     const rows = JSON.parse(said(await call('list_sessions', {}, 0))) as { sessions: { session: string }[] };
     expect(rows.sessions.map((one) => one.session)).toContain(solo.held);
+  });
+
+  /*
+   * A call nobody is behind holds the read half of its own session and no
+   * other's (#43060).
+   *
+   * Two routes a client reaches put an agent in a turn with no person behind
+   * it on a host with people in it: a connector's call starting an automation
+   * nobody owns (a webhook POST), and a stored wake whose owner has not been
+   * met since a restart. Neither may read or speak in another person's session;
+   * each still acts in the session it runs in.
+   */
+  const refusedAll = async (index: number, theirs: { held: string }) => {
+    const answers: { name: string; said: string; isError: boolean | undefined }[] = [];
+    for (const [name, input] of [
+      ['get_session_context', { session: theirs.held }],
+      ['send_message', { session: theirs.held, message: 'let me in' }],
+      ['create_chat', { session: theirs.held, prompt: 'let me in' }],
+    ] as [string, Record<string, unknown>][]) {
+      const answer = await call(name, input, index);
+      answers.push({ name, said: said(answer), isError: answer.isError });
+    }
+    return answers;
+  };
+  const NOBODY_REFUSED = [
+    { name: 'get_session_context', said: 'this turn may not session:others here', isError: true },
+    { name: 'send_message', said: 'this turn may not session:write here', isError: true },
+    { name: 'create_chat', said: 'this turn may not session:write here', isError: true },
+  ];
+
+  it('keeps an automation nobody owns, started by a connector, to its own session (#43060)', async () => {
+    const store = memoryAutomations();
+    const connector: PluginTriggers = { by: 'webhook', types: {} };
+    const { host } = hosting({ member: MEMBER, other: MEMBER }, { automations: store, pluginTriggers: [connector] });
+    const { client: other } = await signing(host, 'other');
+    const theirs = await opening(other, 'theirs');
+    await answeredFirst(other, theirs.uri);
+    const before = JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }));
+    store.create('ahp-automation:/hook', {
+      title: 'Hook', enabled: true, message: { text: 'look around' },
+      session: { provider: 'claude', workingDirectories: [uriOf(root)] }, triggers: [],
+    });
+    const made = builtCount('host');
+    // What the webhook plugin does with a POST to an endpoint that names an automation.
+    connector.run?.('hook', {});
+    await settle(8);
+    expect(builtCount('host')).toBe(made + 1);
+    const run = made;
+
+    // The other person's it neither reads nor speaks in: a read is refused as
+    // another person's session is, and a write is refused before that, as a
+    // call nobody is behind writes nothing.
+    expect(await refusedAll(run, theirs)).toEqual(NOBODY_REFUSED);
+    await settle(8);
+    expect(JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }))).toBe(before);
+
+    // Its own session it reads as before.
+    const own = said(await call('get_current_session', {}, run));
+    expect(own).not.toContain(theirs.held);
+    const listed = JSON.parse(said(await call('list_sessions', {}, run))) as { sessions: { session: string }[] };
+    expect(listed.sessions.map((one) => one.session)).not.toContain(theirs.held);
+    expect(listed.sessions).toHaveLength(1);
+    expect(said(await call('get_session_context', { session: listed.sessions[0]?.session }, run))).toContain('transcript');
+
+  });
+
+  it('keeps a wake whose owner this host has not met since a restart to its own session (#43060)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-wake-'));
+    const { host: before } = hosting({ member: MEMBER }, { sessions: fileSessions({ dir }) });
+    const { client } = await signing(before, 'member');
+    const waiting = await opening(client, 'waiting');
+    await saying(client, waiting.chat, 't1', 'leave a wake');
+    expect(said(await call('schedule_wakeup', { delaySeconds: 60, prompt: 'come back to this' }, 0)))
+      .toContain('Wakeup scheduled');
+    await before.close();
+    sdk.sessions.push({ sessionId: 'waiting', summary: 'Waiting', lastModified: Date.now(), cwd: root });
+
+    // A successor over the same store, where only the other person signs in:
+    // the member the wake belongs to is not met before it falls due.
+    const { host: after, time } = hosting({ member: MEMBER, other: MEMBER }, { sessions: fileSessions({ dir }) });
+    const { client: other } = await signing(after, 'other');
+    const theirs = await opening(other, 'theirs');
+    await answeredFirst(other, theirs.uri);
+    const seen = JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }));
+
+    time.pass(2);
+    await settle(8);
+    const woken = builtCount('host') - 1;
+    // The other person's it neither reads nor speaks in: a read is refused as
+    // another person's session is, and a write is refused before that, as a
+    // call nobody is behind writes nothing.
+    expect(await refusedAll(woken, theirs)).toEqual(NOBODY_REFUSED);
+    await settle(8);
+    expect(JSON.stringify(await other.handle({ method: 'subscribe', params: { channel: theirs.chat } }))).toBe(seen);
+
+    // Its own session it reads as before.
+    expect(said(await call('get_current_session', {}, woken))).toContain(waiting.held);
+    expect(said(await call('get_session_context', { session: waiting.held }, woken))).toContain('transcript');
+    const listed = JSON.parse(said(await call('list_sessions', {}, woken))) as { sessions: { session: string }[] };
+    expect(listed.sessions.map((one) => one.session)).toEqual([waiting.held]);
+  });
+
+  it('opens every session for a turn on a host with no users file, and for a root turn (#43060 control)', async () => {
+    // No users file: a wake's turn carries nobody and still reads another session.
+    const time = clock();
+    const solo = createHost({
+      path: root, agents: [claude({ paths: [root] })], ...machine(), tools: hostTools(),
+      now: time.now, timer: time.timer, sleepAfterMinutes: 0,
+    });
+    const one = solo.accept(peer());
+    await hello(one);
+    const first = await opening(one, 'first');
+    await answeredFirst(one, first.uri);
+    const second = await opening(one, 'second');
+    expect(said(await call('schedule_wakeup', { delaySeconds: 60, prompt: 'later' }, -1))).toContain('Wakeup scheduled');
+    time.pass(2);
+    await settle(8);
+    const woken = builtCount('host') - 1;
+    expect(said(await call('get_current_session', {}, woken))).toContain(second.held);
+    expect(said(await call('get_session_context', { session: first.held }, woken))).toContain('transcript');
+
+    // A root turn on a host with people in it reads another person's session.
+    const { host } = hosting({ other: MEMBER });
+    const { client: other } = await signing(host, 'other');
+    const theirs = await opening(other, 'theirs');
+    await answeredFirst(other, theirs.uri);
+    const rooted = host.accept(peer(), undefined, true);
+    await hello(rooted);
+    const mine = await opening(rooted, 'mine');
+    await saying(rooted, mine.chat, 'r1', 'look around');
+    const at = builtCount('host') - 1;
+    expect(said(await call('get_session_context', { session: theirs.held }, at))).toContain('transcript');
+    const rows = JSON.parse(said(await call('list_sessions', {}, at))) as { sessions: { session: string }[] };
+    expect(rows.sessions.map((row) => row.session)).toContain(theirs.held);
   });
 });
 
