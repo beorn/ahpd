@@ -1308,6 +1308,34 @@ describe('what a session tool asks of the turn it runs in', () => {
     const rows = JSON.parse(said(await call('list_sessions', {}, at))) as { sessions: { session: string }[] };
     expect(rows.sessions.map((row) => row.session)).toContain(theirs.held);
   });
+
+  it('still refuses a root turn under rootOwner none every write, as before (#43060 control)', async () => {
+    // A root turn under `rootOwner` `none` names nobody, which holds the read
+    // half and nothing else: it opens another session and writes in none.
+    const { host } = hosting({ other: MEMBER }, { rootOwner: 'none' });
+    const { client: other } = await signing(host, 'other');
+    const theirs = await opening(other, 'theirs');
+    await answeredFirst(other, theirs.uri);
+    const before = await stateOf(other, theirs.chat);
+    const rooted = host.accept(peer(), undefined, true);
+    await hello(rooted);
+    const mine = await opening(rooted, 'mine');
+    await saying(rooted, mine.chat, 'r1', 'look around');
+    const at = builtCount('host') - 1;
+    const answers: { name: string; said: string; isError: boolean | undefined }[] = [];
+    for (const [name, input] of [
+      ['send_message', { session: theirs.held, message: 'from the root' }],
+      ['create_chat', { session: theirs.held, prompt: 'from the root' }],
+      ['rename_chat', { chat: openLink(theirs.held, 'claude'), title: 'Root now' }],
+    ] as [string, Record<string, unknown>][]) {
+      const answer = await call(name, input, at);
+      answers.push({ name, said: said(answer), isError: answer.isError });
+    }
+    expect(answers).toEqual(['send_message', 'create_chat', 'rename_chat']
+      .map((name) => ({ name, said: 'this turn may not session:write here', isError: true })));
+    await settle(8);
+    expect(await stateOf(other, theirs.chat)).toBe(before);
+  });
 });
 
 /*
