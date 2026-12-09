@@ -17,6 +17,7 @@
  * Both are pure functions of what the driver already read; the plugin raises and
  * clears them by `ref` with the drift alerts.
  */
+import { execFile } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Node } from 'yaml';
 import { isMap, isScalar, Scalar } from 'yaml';
@@ -173,4 +174,108 @@ export function readOutcomes(file: string): Record<string, TerminalFailure> {
 /** Write the held failures back; 0600, because the file is the machine's own record of what failed. */
 export function writeOutcomes(file: string, held: Record<string, TerminalFailure>): void {
   writeFileSync(file, `${JSON.stringify(held, null, 2)}\n`, { mode: 0o600 });
+}
+
+/** The ref prefix of the alert for a row whose readiness probe fails (#38276 B, @cto 63ef9fff). */
+export const NOT_READY_REF = 'services-not-ready:';
+/** The ref prefix of the alert for a row process-compose keeps restarting (#38276 B, @cto 63ef9fff condition 2). */
+export const RESTART_LOOP_REF = 'services-restart-loop:';
+/** A restart loop, named: this many restarts inside this window. */
+export const RESTART_LOOP = { restarts: 3, windowMs: 10 * 60 * 1000 } as const;
+
+/** One restart count as a pass saw it; the plugin keeps these per row between passes, in memory. */
+export interface RestartSample {
+  readonly atMs: number;
+  readonly restarts: number;
+}
+
+/** Who a health page goes to, as the alert says it: the entry's `x-hh-owner`, or the steward's recipient. */
+const pagesWhom = (record: Listing['services'][number]): string =>
+  record.owner === undefined
+    ? 'no x-hh-owner is declared, so it pages the steward\'s recipient'
+    : `pages ${record.owner} (x-hh-owner)`;
+
+const probeOf = (record: Listing['services'][number]): string =>
+  record.health === undefined ? 'none' : 'exec' in record.health ? `\`${record.health.exec}\`` : `GET port ${record.health.http.port}${record.health.http.path ?? '/'}`;
+
+/**
+ * The two health alerts (#38276 B, @cto 63ef9fff): process-compose restarts a failing row but tells no one, so the
+ * driver says it, and the steward pages the row's owner from these alerts.
+ *
+ * - **Not ready**: a probed row that is `Running` and process-compose marks `Not Ready`. The alert holds while it stays
+ *   so and goes when the probe passes, which the steward turns into one page and one close. `outputs` is what the probe
+ *   printed when the plugin ran it at the edge; without it the text says so rather than inventing one.
+ * - **Restart loop**: {@link RESTART_LOOP} restarts inside its window, for any row. `history` is the per-row restart
+ *   counts the plugin keeps between passes; a count that goes down (process-compose itself restarted) starts it over.
+ *
+ * An unreadable process list says nothing either way: drift already alerts that the machine cannot be read.
+ */
+export function healthAlerts(
+  machine: string,
+  listing: Answer<Listing>,
+  running: DriftFacts['running'] | undefined,
+  history: Map<string, RestartSample[]>,
+  now: Date = new Date(),
+  outputs: ReadonlyMap<string, string> = new Map(),
+): DriftAlert[] {
+  if (!listing.ok || typeof running !== 'object') return [];
+  const out: DriftAlert[] = [];
+  const rows = new Map(running.map((one) => [one.name, one]));
+  const nowMs = now.getTime();
+  for (const record of [...listing.services].sort((a, b) => a.name.localeCompare(b.name))) {
+    const row = rows.get(record.name);
+    if (row === undefined) { history.delete(record.name); continue; }
+    if (record.health !== undefined && row.status === 'Running' && row.ready === 'Not Ready') {
+      const output = outputs.get(record.name);
+      out.push({
+        level: 'error',
+        ref: `${NOT_READY_REF}${record.name}`,
+        text: `${record.name} on ${machine} fails its readiness probe (process-compose says Not Ready) after ${row.restarts ?? 0} restarts`
+          + `${row.exitCode === undefined ? '' : `, last exit ${row.exitCode}`}; probe ${probeOf(record)} `
+          + `${output === undefined ? 'ran, and its output was not captured' : `said: ${output}`}; ${pagesWhom(record)}`,
+      });
+    }
+    if (row.restarts === undefined) continue;
+    const kept = (history.get(record.name) ?? []).filter((one) => nowMs - one.atMs <= RESTART_LOOP.windowMs);
+    const last = kept.at(-1);
+    const samples = last !== undefined && row.restarts < last.restarts ? [] : kept;
+    samples.push({ atMs: nowMs, restarts: row.restarts });
+    history.set(record.name, samples);
+    const first = samples[0]!;
+    const count = row.restarts - first.restarts;
+    if (count >= RESTART_LOOP.restarts) {
+      out.push({
+        level: 'error',
+        ref: `${RESTART_LOOP_REF}${record.name}`,
+        text: `${record.name} on ${machine} restarted ${count} times in the last ${RESTART_LOOP.windowMs / 60_000} minutes `
+          + `(restarts ${first.restarts} -> ${row.restarts}); ${pagesWhom(record)}`,
+      });
+    }
+  }
+  return out;
+}
+
+/** How long the edge-time probe run may take before its output is given up as not captured. */
+export const PROBE_CAPTURE_MS = 15_000;
+
+/**
+ * Run a row's exec readiness probe once, at the edge where it turned failing, for what it printed (#38276 B condition
+ * 2): process-compose keeps a probe's output to itself. The command is the entry's own, the one process-compose runs
+ * every period, so running it once more reads nothing new. An http probe, or a run that times out or cannot start,
+ * comes back as a sentence saying so, never as a pass.
+ */
+export async function captureProbe(record: Listing['services'][number], cwd: string): Promise<string> {
+  const health = record.health;
+  if (health === undefined || !('exec' in health)) return 'nothing (an http probe; its answer was not kept)';
+  return await new Promise<string>((done) => {
+    execFile('sh', ['-c', health.exec], {
+      cwd: record.cwd ?? cwd, timeout: PROBE_CAPTURE_MS, maxBuffer: 64 * 1024, encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      const printed = `${stdout}${stderr}`.replace(/\s+/gu, ' ').trim();
+      const tail = printed.length > 300 ? `…${printed.slice(-299)}` : printed;
+      if (error === null) done(`${tail === '' ? 'nothing' : tail} (it passed when run again)`);
+      else if (error.killed === true) done(`nothing within ${PROBE_CAPTURE_MS / 1000} s (the run was stopped)`);
+      else done(tail === '' ? `nothing, exit ${String(error.code ?? error.message)}` : tail);
+    });
+  });
 }

@@ -30,7 +30,7 @@ import {
   type Refusal,
 } from './compose.js';
 import { DRIFT_REF, type DriftAlert, type DriftFacts } from './drift.js';
-import { CUT_COMMAND_REF, GAVE_UP_REF, SCHEDULED_FAILED_REF } from './watch.js';
+import { CUT_COMMAND_REF, GAVE_UP_REF, NOT_READY_REF, RESTART_LOOP_REF, SCHEDULED_FAILED_REF } from './watch.js';
 import type { ServiceRecord } from './record.js';
 
 /** The channel's scheme, and its one URI. */
@@ -171,7 +171,7 @@ export interface ServicesState {
   readonly error?: string;
 }
 
-const NAMED = [`${DRIFT_REF}not-loaded:`, `${DRIFT_REF}not-in-files:`, `${DRIFT_REF}memory:`, GAVE_UP_REF, CUT_COMMAND_REF, SCHEDULED_FAILED_REF, LANDING_REFUSED_REF];
+const NAMED = [`${DRIFT_REF}not-loaded:`, `${DRIFT_REF}not-in-files:`, `${DRIFT_REF}memory:`, GAVE_UP_REF, NOT_READY_REF, RESTART_LOOP_REF, CUT_COMMAND_REF, SCHEDULED_FAILED_REF, LANDING_REFUSED_REF];
 
 /** The service a drift alert is about, or nothing for one about the machine. */
 const aboutService = (alert: DriftAlert): string | undefined => {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServices, type ComposeMachine } from '../src/compose.js';
 import { driftFacts } from '../src/drift.js';
-import { CUT_COMMAND_REF, GAVE_UP_REF, SCHEDULED_FAILED_REF, readOutcomes, watchAlerts, writeOutcomes } from '../src/watch.js';
+import { CUT_COMMAND_REF, GAVE_UP_REF, NOT_READY_REF, RESTART_LOOP, RESTART_LOOP_REF, SCHEDULED_FAILED_REF, captureProbe, healthAlerts, readOutcomes, watchAlerts, writeOutcomes } from '../src/watch.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
@@ -387,4 +387,102 @@ describe('the real process-compose, through a scheduled run that failed', () => 
     expect(row.status).toBe('Scheduled');
     expect(typeof row.endedAt).toBe('string');
   }, 40_000);
+});
+
+/*
+ * #38276 B (@cto 63ef9fff): a failed readiness probe pages the row's owner, and so does a restart loop. process-compose
+ * marks a probed row `Not Ready` and restarts it, but restarting alone pages no one, so a watcher that keeps going silent
+ * would loop unseen. These are edges: the alert exists while the condition holds and clears when it ends, and the
+ * steward turns that into one page and one close.
+ */
+describe('a readiness probe that fails, and a restart loop (#38276 B)', () => {
+  const PROBED = `processes:
+  watcher:
+    command: "sleep 120"
+    availability:
+      restart: always
+    readiness_probe:
+      exec:
+        command: "test -s /nonexistent"
+    x-hh-owner: "@chief"
+  plain:
+    command: "sleep 120"
+`;
+  const listing = (): ReturnType<typeof listServices> => {
+    const answer = listServices(machineFor(PROBED));
+    if (!answer.ok) throw new Error(answer.message);
+    return answer;
+  };
+  const at = (ms: number): Date => new Date(Date.UTC(2026, 11, 9, 10, 0, 0) + ms);
+
+  it('raises one not-ready alert naming the probe, its output, the restarts and the owner', () => {
+    const alerts = healthAlerts('test-machine', listing(), [
+      { name: 'watcher', status: 'Running', ready: 'Not Ready', exitCode: 1, restarts: 2 },
+      { name: 'plain', status: 'Running', ready: '-', exitCode: 0, restarts: 0 },
+    ], new Map(), at(0), new Map([['watcher', 'stat: cannot statx']]));
+    expect(alerts).toEqual([{
+      level: 'error',
+      ref: `${NOT_READY_REF}watcher`,
+      text: 'watcher on test-machine fails its readiness probe (process-compose says Not Ready) after 2 restarts, last exit 1; '
+        + 'probe `test -s /nonexistent` said: stat: cannot statx; pages @chief (x-hh-owner)',
+    }]);
+  });
+
+  it('says the output was not captured rather than inventing one', () => {
+    const [alert] = healthAlerts('test-machine', listing(), [{ name: 'watcher', status: 'Running', ready: 'Not Ready', restarts: 0 }], new Map(), at(0));
+    expect(alert!.text).toContain('its output was not captured');
+  });
+
+  it('is quiet when ready, without a probe, not running, or when the process list is unreadable', () => {
+    const answer = listing();
+    expect(healthAlerts('test-machine', answer, [{ name: 'watcher', status: 'Running', ready: 'Ready', restarts: 0 }], new Map(), at(0))).toEqual([]);
+    expect(healthAlerts('test-machine', answer, [{ name: 'plain', status: 'Running', ready: 'Not Ready', restarts: 0 }], new Map(), at(0))).toEqual([]);
+    expect(healthAlerts('test-machine', answer, [{ name: 'watcher', status: 'Restarting', ready: 'Not Ready', restarts: 1 }], new Map(), at(0))).toEqual([]);
+    expect(healthAlerts('test-machine', answer, 'cannot reach process-compose', new Map(), at(0))).toEqual([]);
+    expect(healthAlerts('test-machine', answer, undefined, new Map(), at(0))).toEqual([]);
+  });
+
+  it(`raises a restart-loop alert at ${RESTART_LOOP.restarts} restarts inside ${RESTART_LOOP.windowMs / 60_000} minutes, and clears once the window holds fewer`, () => {
+    const answer = listing();
+    const history = new Map();
+    const pass = (ms: number, restarts: number) =>
+      healthAlerts('test-machine', answer, [{ name: 'plain', status: 'Running', ready: '-', restarts }], history, at(ms))
+        .filter((alert) => alert.ref.startsWith(RESTART_LOOP_REF));
+    expect(pass(0, 5)).toEqual([]);
+    expect(pass(60_000, 6)).toEqual([]);
+    expect(pass(120_000, 7)).toEqual([]);
+    const [loop] = pass(180_000, 8);
+    expect(loop).toEqual({
+      level: 'error',
+      ref: `${RESTART_LOOP_REF}plain`,
+      text: `plain on test-machine restarted 3 times in the last ${RESTART_LOOP.windowMs / 60_000} minutes (restarts 5 -> 8); `
+        + 'no x-hh-owner is declared, so it pages the steward\'s recipient',
+    });
+    // Quiet again once the window no longer holds the earlier counts.
+    expect(pass(180_000 + RESTART_LOOP.windowMs + 1, 8)).toEqual([]);
+  });
+
+  it('starts the window over when the restart count goes down (process-compose itself restarted)', () => {
+    const answer = listing();
+    const history = new Map();
+    const pass = (ms: number, restarts: number) =>
+      healthAlerts('test-machine', answer, [{ name: 'plain', status: 'Running', ready: '-', restarts }], history, at(ms));
+    pass(0, 40);
+    pass(60_000, 0);
+    expect(pass(120_000, 2)).toEqual([]);
+  });
+});
+
+describe('the probe run at the edge (#38276 B condition 2)', () => {
+  const record = (exec: string) => ({ name: 'watcher', command: 'sleep 1', health: { exec } });
+  it('returns what a failing probe printed', async () => {
+    expect(await captureProbe(record('echo stale since 200s >&2; exit 1'), tmpdir())).toBe('stale since 200s');
+  });
+  it('says a probe that passes when run again passed, and an empty failure by its exit code', async () => {
+    expect(await captureProbe(record('echo fine'), tmpdir())).toBe('fine (it passed when run again)');
+    expect(await captureProbe(record('exit 7'), tmpdir())).toBe('nothing, exit 7');
+  });
+  it('never runs anything for an http probe', async () => {
+    expect(await captureProbe({ name: 'web', command: 'sleep 1', health: { http: { port: 1 } } }, tmpdir())).toContain('an http probe');
+  });
 });

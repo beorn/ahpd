@@ -44,6 +44,8 @@ export interface DriftFacts {
     readonly status: string;
     readonly exitCode?: number;
     readonly restarts?: number;
+    /** process-compose's `is_ready` (#38276 B): `Ready`, `Not Ready`, or `-` for a row without a readiness probe. */
+    readonly ready?: string;
     readonly startedAt?: string;
     readonly endedAt?: string;
   }> | string;
@@ -227,11 +229,12 @@ export async function driftFacts(machine: ComposeMachine, stateFile: string): Pr
       running = `GET /processes answered without a list of named processes: ${JSON.stringify(answer.body)}`;
     }
     else {
-      running = data.map((one: { name: string; status?: unknown; exit_code?: unknown; restarts?: unknown; process_start_time?: unknown; process_end_time?: unknown }) => ({
+      running = data.map((one: { name: string; status?: unknown; exit_code?: unknown; restarts?: unknown; is_ready?: unknown; process_start_time?: unknown; process_end_time?: unknown }) => ({
         name: one.name,
         status: String(one.status ?? 'unknown'),
         ...(typeof one.exit_code === 'number' ? { exitCode: one.exit_code } : {}),
         ...(typeof one.restarts === 'number' ? { restarts: one.restarts } : {}),
+        ...(typeof one.is_ready === 'string' ? { ready: one.is_ready } : {}),
         ...(typeof one.process_start_time === 'string' ? { startedAt: one.process_start_time } : {}),
         ...(typeof one.process_end_time === 'string' && one.process_end_time !== '' ? { endedAt: one.process_end_time } : {}),
       }));
