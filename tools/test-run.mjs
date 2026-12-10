@@ -48,6 +48,19 @@ const env = { ...process.env };
 for (const name of ASKPASS_VARS) delete env[name];
 
 /*
+ * Git reads an identity and config from the environment before it reads the
+ * run's own home: a caller that sets `GIT_AUTHOR_NAME`, `GIT_COMMITTER_EMAIL`
+ * or `GIT_CONFIG_GLOBAL`, or passes config through `GIT_CONFIG_COUNT` and its
+ * pairs or `GIT_CONFIG_PARAMETERS`, would sign the tests' commits with its own
+ * name. The run's home is the only git config a test reads.
+ */
+const IDENTITY = /^GIT_(?:AUTHOR|COMMITTER)_/;
+const CONFIG = /^GIT_CONFIG_(?:GLOBAL|COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/;
+for (const name of Object.keys(env)) {
+  if (IDENTITY.test(name) || CONFIG.test(name)) delete env[name];
+}
+
+/*
  * Vitest in a process group of its own, so a Ctrl-C at the terminal reaches
  * this process only, which passes it on and is still there when vitest has
  * gone. No input: a process outside the terminal's group that reads it is
