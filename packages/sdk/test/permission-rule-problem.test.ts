@@ -125,6 +125,16 @@ const serving = async (warnings: string[]) => {
   };
   /** A turn begun, and the question its backend puts in it. */
   const turn = async (turnId: string): Promise<void> => {
+    // A start while the chat's turn runs is queued under a host turn id (#41279),
+    // so a second turn waits for the one in front to end.
+    await until(() => {
+      const open = new Set<string>();
+      for (const one of p.heard) {
+        if (one.type === 'chat/turnStarted') open.add(String(one.turnId));
+        else if (one.type === 'chat/turnComplete' || one.type === 'chat/turnCancelled' || one.type === 'chat/error') open.delete(String(one.turnId));
+      }
+      return open.size === 0;
+    }, 'the turn in front to end');
     await dispatch(CHAT, { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind: 'user' } } });
     await until(() => p.heard.some((one) => one.type === 'chat/toolCallReady' && one.turnId === turnId), 'the question');
     await settle();

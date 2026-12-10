@@ -142,6 +142,10 @@ const turn = async (
     },
   });
   await settle(8);
+  // The turn ends, as `spoken`'s does: a start while it runs would be queued
+  // under a host turn id, not relaunch the session (#41279).
+  await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 4 });
+  await settle(8);
 };
 
 /** One client action on `channel`, under `clientSeq`. */

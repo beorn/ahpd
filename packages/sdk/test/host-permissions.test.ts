@@ -84,6 +84,17 @@ const until = async (ready: () => boolean, what: string, ms = WAIT_MS): Promise<
   throw new Error(`${what} never happened in ${ms} ms`);
 };
 
+/** The turns a client heard start and has not heard end, completed or refused. */
+const openTurns = (heard: readonly Heard[]): string[] => {
+  const open = new Set<string>();
+  for (const { action } of heard) {
+    const id = String(action.turnId ?? '');
+    if (action.type === 'chat/turnStarted') open.add(id);
+    else if (action.type === 'chat/turnComplete' || action.type === 'chat/turnCancelled' || action.type === 'chat/error') open.delete(id);
+  }
+  return [...open];
+};
+
 /** One answer a backend was handed: the call, whether it was approved, and the option. */
 type Answer = [string, boolean, string | undefined];
 
@@ -165,6 +176,9 @@ const serving = async (agent: Agent, over: Partial<HostOptions> = {}, as?: { res
   };
   /** A turn begun, and the question its backend puts in it, by a person or an automation. */
   const turn = async (turnId: string, kind = 'user'): Promise<Bag> => {
+    // A start while the chat's turn runs is queued under a turn id of the host's
+    // own (#41279), so a second turn waits for the one in front to end.
+    await until(() => openTurns(p.heard).length === 0, 'the turn in front to end');
     await dispatch(CHAT, { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind } } });
     await until(() => p.heard.some((one) => one.action.type === 'chat/toolCallReady' && one.action.turnId === turnId), 'the question');
     await settle();
@@ -484,6 +498,8 @@ const whoseTurn = async (over: Partial<HostOptions> = {}, { command = 'ls', owne
   }
   /** The question a turn sent by `who`, with its message from `kind`, raised, once it is put. */
   const ask = async (who: typeof ana, turnId: string, kind = 'user'): Promise<Bag | undefined> => {
+    // A start while the chat's turn runs is queued under a host turn id (#41279).
+    await until(() => openTurns(who.p.heard).length === 0, 'the turn in front to end');
     await who.client.handle({
       method: 'dispatchAction',
       params: { channel: chat, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind } } } },
