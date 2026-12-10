@@ -37,7 +37,7 @@ import {
 import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type KernelOom, type MemoryEpisode, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
-import { GAVE_UP_REF, captureProbe, healthAlerts, notReadyRows, readOutcomes, watchAlerts, writeOutcomes, type RestartSample } from './watch.js';
+import { GAVE_UP_REF, captureProbe, healthAlerts, notReadyRows, readOutcomes, recordRestarts, watchAlerts, writeOutcomes, type RestartSample } from './watch.js';
 
 export { DRIVER, callerOf, type Driver } from './channel.js';
 
@@ -309,6 +309,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   const check = async (): Promise<void> => {
     try {
       checkUnreadable();
+      const sampledAt = new Date();
       const drift = await checkDrift(machine, stateFile, (facts) => { running = facts.running; });
       if (closed) return;
       // @cto 8f8fafce (2, 5): a program process-compose gave up on, and a command YAML cut short, beside the drift.
@@ -347,7 +348,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
         if (closed) return;
         for (const [name, output] of captured) probeOutputs.set(name, output);
       }
-      const health = healthAlerts(machine.name, listed, running, restartHistory, new Date(), probeOutputs);
+      const health = healthAlerts(machine.name, listed, running, restartHistory, sampledAt, probeOutputs);
       alerts = [...drift, ...watched, ...health];
       raised = showDrift(host, raised, alerts);
     }
@@ -404,7 +405,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
       });
       connection.on('message', (data) => {
         if (stream !== connection) return;
-        let event: { snapshot?: unknown; state?: { name?: unknown; status?: unknown } } | undefined;
+        let event: { snapshot?: unknown; state?: { name?: unknown; status?: unknown; restarts?: unknown; exit_code?: unknown } } | undefined;
         try {
           event = JSON.parse(data.toString()) as typeof event;
         }
@@ -418,6 +419,12 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
           failure = 'a state event had no process name or status';
           connection.terminate();
           return;
+        }
+        // On returning to Running the counter has advanced and the exit code is still the previous run's.
+        if (row.status === 'Running' && typeof row.restarts === 'number'
+          && row.restarts !== restartHistory.get(row.name)?.at(-1)?.restarts) {
+          const exitCode = typeof row.exit_code === 'number' ? row.exit_code : undefined;
+          recordRestarts(restartHistory, row.name, Date.now(), row.restarts, exitCode);
         }
         // The existing check reads the current state and the acknowledged stop journal together.
         if (event?.snapshot !== true && (row.status === 'Completed' || raised.has(`${GAVE_UP_REF}${row.name}`))) {

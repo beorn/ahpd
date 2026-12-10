@@ -14,9 +14,9 @@ import {
 } from '../src/channel.js';
 import { listServices } from '../src/compose.js';
 import type { DriftAlert } from '../src/drift.js';
-import { GAVE_UP_REF } from '../src/watch.js';
+import { GAVE_UP_REF, RESTART_LOOP_REF } from '../src/watch.js';
 import {
-  MEMORY_EVERY_MS, REPLACED_IN, RETIRED, UNREADABLE_REF, apply, callerOf, showDrift,
+  DRIFT_EVERY_MS, MEMORY_EVERY_MS, REPLACED_IN, RETIRED, UNREADABLE_REF, apply, callerOf, showDrift,
   type ServicesChannelHandle, type ServicesHost, type ServicesMethod,
 } from '../src/plugin.js';
 import { clearFolder } from '../../../tools/holders.ts';
@@ -184,6 +184,27 @@ describe('apply', () => {
       await until(() => made.alerts.some((alert) => alert.ref === ref && alert.text.includes('pc.sock')));
       await vi.advanceTimersByTimeAsync(60_000);
       await until(() => processStates.clients.size === 1 && made.cleared.includes(ref));
+    }
+    finally {
+      await made.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the supervisor stream to see clean relaunches between drift checks', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const row = (restarts: number) => ({ name: 'web', status: 'Running', exit_code: 0, restarts });
+    pcProcesses[0] = row(0);
+    const made = host();
+    apply(made.served, options());
+    try {
+      await until(() => processStates.clients.size === 1 && made.published.length > 0);
+      for (const restarts of [1, 2, 3, 4]) pushProcessState(row(restarts));
+      pcProcesses[0] = row(4);
+      const before = made.published.length;
+      await vi.advanceTimersByTimeAsync(DRIFT_EVERY_MS);
+      await until(() => made.published.length > before);
+      expect(made.alerts.map((alert) => alert.ref)).not.toContain(`${RESTART_LOOP_REF}web`);
     }
     finally {
       await made.close();

@@ -455,7 +455,8 @@ describe('a readiness probe that fails, and a restart loop (#38276 B)', () => {
     expect(loop).toEqual({
       level: 'error',
       ref: `${RESTART_LOOP_REF}plain`,
-      text: `plain on test-machine restarted 3 times in the last ${RESTART_LOOP.windowMs / 60_000} minutes (restarts 5 -> 8); `
+      text: `plain on test-machine had 3 restarts without a confirmed clean exit in the last ${RESTART_LOOP.windowMs / 60_000} minutes `
+        + '(total restarts 5 -> 8); '
         + 'no x-hh-owner is declared, so it pages the steward\'s recipient',
     });
     // Quiet again once the window no longer holds the earlier counts.
@@ -470,6 +471,39 @@ describe('a readiness probe that fails, and a restart loop (#38276 B)', () => {
     pass(0, 40);
     pass(60_000, 0);
     expect(pass(120_000, 2)).toEqual([]);
+  });
+
+  it('keeps normal Yrd relaunches quiet and counts failures between them', () => {
+    const answer = listServices(machineFor(`processes:
+  yrd:
+    command: "sleep 120"
+    availability:
+      restart: always
+      backoff_seconds: 5
+`));
+    expect(answer.ok).toBe(true);
+    const history = new Map();
+    const pass = (restarts: number, exitCode: number) =>
+      healthAlerts('trial', answer, [{ name: 'yrd', status: 'Running', restarts, exitCode }], history, at((restarts - 133) * 60_000));
+
+    expect(pass(133, 0)).toEqual([]);
+    expect(pass(134, 0)).toEqual([]);
+    expect(pass(135, 0)).toEqual([]);
+    expect(pass(136, 0)).toEqual([]);
+    expect(pass(137, 2)).toEqual([]);
+    expect(pass(138, 0)).toEqual([]);
+    expect(pass(139, 2)).toEqual([]);
+    expect(pass(140, 2).map((alert) => alert.ref)).toEqual([`${RESTART_LOOP_REF}yrd`]);
+    expect(pass(141, 0).map((alert) => alert.ref)).toEqual([`${RESTART_LOOP_REF}yrd`]);
+  });
+
+  it('does not treat a jump in the counter as several confirmed clean exits', () => {
+    const answer = listing();
+    const history = new Map();
+    expect(healthAlerts('trial', answer, [{ name: 'plain', status: 'Running', restarts: 5, exitCode: 0 }], history, at(0))).toEqual([]);
+    expect(healthAlerts('trial', answer, [{ name: 'plain', status: 'Running', restarts: 8, exitCode: 0 }], history, at(60_000))).toEqual([]);
+    expect(healthAlerts('trial', answer, [{ name: 'plain', status: 'Running', restarts: 9 }], history, at(120_000))
+      .map((alert) => alert.ref)).toEqual([`${RESTART_LOOP_REF}plain`]);
   });
 });
 

@@ -187,6 +187,27 @@ export const RESTART_LOOP = { restarts: 3, windowMs: 10 * 60 * 1000 } as const;
 export interface RestartSample {
   readonly atMs: number;
   readonly restarts: number;
+  readonly countedRestarts: number;
+}
+
+/** Process Compose reports one exit code even when the cumulative counter advances by several. */
+export function recordRestarts(
+  history: Map<string, RestartSample[]>, name: string, atMs: number, restarts: number, exitCode: number | undefined,
+): RestartSample[] {
+  const kept = (history.get(name) ?? []).filter((sample) => atMs - sample.atMs <= RESTART_LOOP.windowMs);
+  const last = kept.at(-1);
+  // A stream event can arrive while a drift check is still reading its process list.
+  if (last !== undefined && atMs < last.atMs) return kept;
+  if (last === undefined || restarts < last.restarts) {
+    const baseline = [{ atMs, restarts, countedRestarts: 0 }];
+    history.set(name, baseline);
+    return baseline;
+  }
+  const increase = restarts - last.restarts;
+  const clean = increase > 0 && exitCode === 0 ? 1 : 0;
+  kept.push({ atMs, restarts, countedRestarts: last.countedRestarts + increase - clean });
+  history.set(name, kept);
+  return kept;
 }
 
 /** Who a health page goes to, as the alert says it: the entry's `x-hh-owner`, or the steward's recipient. */
@@ -215,8 +236,8 @@ export function notReadyRows(listing: Answer<Listing>, running: DriftFacts['runn
  * - **Not ready**: a probed row that is `Running` and process-compose marks `Not Ready`. The alert holds while it stays
  *   so and goes when the probe passes, which the steward turns into one page and one close. `outputs` is what the probe
  *   printed when the plugin ran it at the edge; without it the text says so rather than inventing one.
- * - **Restart loop**: {@link RESTART_LOOP} restarts inside its window, for any row. `history` is the per-row restart
- *   counts the plugin keeps between passes; a count that goes down (process-compose itself restarted) starts it over.
+ * - **Restart loop**: {@link RESTART_LOOP} restarts without a confirmed clean exit inside its window. `history`
+ *   combines supervisor events and drift checks. A counter that goes down starts the window over.
  *
  * An unreadable process list says nothing either way: drift already alerts that the machine cannot be read.
  */
@@ -247,19 +268,16 @@ export function healthAlerts(
       });
     }
     if (row.restarts === undefined) continue;
-    const kept = (history.get(record.name) ?? []).filter((one) => nowMs - one.atMs <= RESTART_LOOP.windowMs);
-    const last = kept.at(-1);
-    const samples = last !== undefined && row.restarts < last.restarts ? [] : kept;
-    samples.push({ atMs: nowMs, restarts: row.restarts });
-    history.set(record.name, samples);
+    const samples = recordRestarts(history, record.name, nowMs, row.restarts, row.exitCode);
     const first = samples[0]!;
-    const count = row.restarts - first.restarts;
+    const last = samples.at(-1)!;
+    const count = last.countedRestarts - first.countedRestarts;
     if (count >= RESTART_LOOP.restarts) {
       out.push({
         level: 'error',
         ref: `${RESTART_LOOP_REF}${record.name}`,
-        text: `${record.name} on ${machine} restarted ${count} times in the last ${RESTART_LOOP.windowMs / 60_000} minutes `
-          + `(restarts ${first.restarts} -> ${row.restarts}); ${pagesWhom(record)}`,
+        text: `${record.name} on ${machine} had ${count} restarts without a confirmed clean exit in the last ${RESTART_LOOP.windowMs / 60_000} minutes `
+          + `(total restarts ${first.restarts} -> ${last.restarts}); ${pagesWhom(record)}`,
       });
     }
   }
