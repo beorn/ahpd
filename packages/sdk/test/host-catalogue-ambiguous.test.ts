@@ -96,8 +96,15 @@ describe('a row two harnesses list and no record answers for', () => {
     });
     await settle(40);
 
-    expect(actions(watched, chatUriFor('ahp-session:/shared')).map((one) => one.rejectionReason))
-      .toEqual(['session shared is listed by one and two and no record says whose it is; open it from its own harness once so the host records it']);
+    const reason = 'session shared is listed by one and two and no record says whose it is; open it from its own harness once so the host records it';
+    const seen = actions(watched, chatUriFor('ahp-session:/shared'));
+    // The refused start, echoed with its reason, then the end of the turn it named: the client keeps the start it
+    // sent until a turn ends, so a refusal alone would leave it a turn that never finishes (#41547, G7 #39629).
+    expect(seen.map((one) => one.rejectionReason)).toEqual([reason, undefined]);
+    expect(seen.map((one) => one.action)).toMatchObject([
+      { type: 'chat/turnStarted', turnId: 't1' },
+      { type: 'chat/error', turnId: 't1', part: { kind: 'error', error: { errorType: 'rejected', message: reason } } },
+    ]);
 
     // The same refusal, with its code, on the road a window attaches one by.
     const refused = await client.handle({ method: 'vscode/importSession', params: { session: 'ahp-session:/shared' } })
