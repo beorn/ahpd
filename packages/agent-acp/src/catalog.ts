@@ -930,6 +930,14 @@ const listedBy = async (
     cursor = nextCursor;
   }
   for (const info of sessions) {
+    /*
+     * A listing of another folder (`at`, a find for a session recorded there) never moves a session this server
+     * already placed: a bridge that declares its session id answers every folder with that session, placed in the
+     * folder asked about, and the host asks every agent about a stray record's folder. Moving it would load the
+     * record's own conversation in that folder, where its transcript is not (hh: @dev/12 opened @dev/14's probe
+     * folder on resume).
+     */
+    if (at !== undefined && placeOf.has(keyOf(provider, info.sessionId))) continue;
     placeOf.set(keyOf(provider, info.sessionId), info.cwd);
     if (machine !== undefined) machineOf.set(keyOf(provider, info.sessionId), machine);
   }

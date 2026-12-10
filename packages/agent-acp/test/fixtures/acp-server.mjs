@@ -2405,7 +2405,13 @@ const onLine = (line) => {
 
     case 'session/list': {
       const asked = message.params?.cwd;
-      const held = typeof asked === 'string' ? LISTED.filter((one) => one.cwd === asked) : LISTED;
+      // A bridge that declares its session id (ag's claude-acp-over-tui, #37272) answers every folder with that one
+      // session, placed in the folder asked about when it is not there.
+      const declared = process.env.ACP_DECLARED;
+      const own = declared === undefined ? undefined : LISTED.find((one) => one.sessionId === declared);
+      const held = declared !== undefined
+        ? [own !== undefined && (typeof asked !== 'string' || own.cwd === asked) ? own : { sessionId: declared, cwd: asked, title: declared }]
+        : typeof asked === 'string' ? LISTED.filter((one) => one.cwd === asked) : LISTED;
       respond(message.id, cursors !== undefined ? unending(message.params?.cursor)
         : process.argv.includes('--pages') ? paged(held, message.params?.cursor)
           : { sessions: held });

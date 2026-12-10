@@ -1339,6 +1339,33 @@ describe('the folder a record lists', () => {
     expect(askedFolders(log)).toEqual([a, tree]);
   });
 
+  /*
+   * A bridge that declares its session id answers a listing of any folder with that session, placed in the folder
+   * asked about (ag's claude-acp-over-tui). The host asks every agent about a stray record's folder when the record's
+   * own provider is not loaded, so a find for somebody else's session in another folder must not move this record's
+   * own session there: its next load would run in that folder and its transcript would not be found (hh: @dev/12's
+   * resume opened -hh-var--dev14-33127-probe-cwd after a lookup of an old probe record).
+   */
+  it('keeps where its own session ran when a find for another session lists another folder', async () => {
+    const { a, tree } = store();
+    const listed = JSON.stringify([{ sessionId: 'in-a', cwd: a, title: 'A' }]);
+    const log = join(scratch(), 'requests.jsonl');
+    const agent = acpAgent({
+      command: process.execPath,
+      args: [FIXTURE],
+      env: { ACP_LOG: log, ACP_LISTED: listed, ACP_DECLARED: 'in-a' },
+      provider: 'acp-declared',
+      cwd: a,
+    });
+
+    expect((await agent.list?.())?.map((one) => one.id)).toEqual(['in-a']);
+    expect(await agent.find?.('stray', { workingDirectory: tree })).toBeUndefined();
+    expect(askedFolders(log)).toEqual([a, tree]);
+
+    await agent.transcript?.('in-a');
+    expect(requests(log).filter((one) => one.method === 'session/load').map((one) => one.params?.cwd)).toEqual([a]);
+  });
+
   it('shares concurrent and recent finds only within the same recorded folder', async () => {
     const { a, b, tree, listed } = store();
     const { agent, log } = record(listed, 'acp-folder-shared', a, 60_000);
