@@ -2146,7 +2146,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // A plugin loaded later acts on the host as its own client, as one loaded
     // at start does, and it can only be handed the host once the host exists.
     for (const one of now.pluginConnects ?? []) one.host = host;
-    for (const line of answer.problems) stamp(line);
+    // #43194: a plugin a reload skipped is an error: it serves nothing until fixed.
+    for (const line of answer.problems) stamp(line, 'error');
     // The record always describes the load now running: a plugin this reload
     // skipped is kept there, and one that skipped none takes the file away.
     const failure = writePluginFailures(configDir(), answer.alerts, answer.loaded.map((one) => one.name));
@@ -2192,7 +2193,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // The trigger types a save is now checked against: the host's own two are the
   // store's, and these are what the plugins brought.
   pluginTypes = pluginTriggerTypes(folded.pluginTriggers);
-  for (const problem of problems) stamp(problem);
+  // #43194: each refusal (a plugin skipped, an id configured twice) is an error, so a host that serves less than its
+  // configuration names is seen at start, not at the first wake that needs what it skipped.
+  for (const problem of problems) stamp(problem, 'error');
   // What this start skipped is kept beside the configuration, after the lines
   // that say it in the log; a start that skipped none leaves no record.
   const keptFailure = writePluginFailures(configDir(), alerts, loaded.map((one) => one.name));
@@ -2348,10 +2351,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     if (planned.plugins.length > 0) {
       const file = options.configFile ?? configPath();
       const named = options.noPlugins ? 'named with --plugin' : options.typedPlugins.length > 0 ? `in ${file} and named with --plugin` : `in ${file}`;
-      stamp(`No backend is loaded, so no session can start until one is. The plugins ${named} loaded none; if they are from an older release, run ahpd plugin update all, or update them from a client.`);
+      stamp(`No backend is loaded, so no session can start until one is. The plugins ${named} loaded none; if they are from an older release, run ahpd plugin update all, or update them from a client.`, 'error');
     }
     else
-      stamp(`No backend is loaded, so no session can start until one is. Run ahpd plugin install @ahpd/agent-claude${flag} to install Claude Code and add it to "plugins" in ${options.configFile ?? configPath()}, or run npm i in ${configDir()} and add the package to "plugins" yourself.`);
+      stamp(`No backend is loaded, so no session can start until one is. Run ahpd plugin install @ahpd/agent-claude${flag} to install Claude Code and add it to "plugins" in ${options.configFile ?? configPath()}, or run npm i in ${configDir()} and add the package to "plugins" yourself.`, 'error');
   }
 
   /*

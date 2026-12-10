@@ -98,7 +98,8 @@ it('asks nothing when there is no configuration file and no terminal, and starts
   // Nothing was written, so the offer was open; stdin is a pipe, so it was not
   // put, and the run says what a first run is missing.
   expect(said).not.toContain('Run ahpd configure now?');
-  expect(said).toContain('No backend is loaded');
+  // #43194: a daemon that can start no session says so at error, not info.
+  expect(said).toContain('[error] No backend is loaded');
   expect(said).toContain('ahpd plugin install @ahpd/agent-claude ');
 }, 60000);
 
@@ -113,7 +114,10 @@ it('names the update when the plugins it was given loaded no backend', async () 
   writeFileSync(join(old, 'index.mjs'), 'export function apply() {}\n');
   const { code, said } = await run({ plugins: [old] });
   expect(code).toBe(0);
-  expect(said).toContain('No backend is loaded');
+  // #43194: the refusal names the plugin it skipped, and both lines are errors, so a host that serves no agent is
+  // seen at start rather than at its first wake.
+  expect(said).toMatch(/\[error\] [^\n]*old-agent/u);
+  expect(said).toContain('[error] No backend is loaded');
   expect(said).toContain('ahpd plugin update all');
   // The plugin is installed, so installing it is not the fix.
   expect(said).not.toContain('ahpd plugin install');
