@@ -1309,26 +1309,15 @@ export interface PluginHost extends PluginContext {
    */
   sessionKept(uri: string): Promise<boolean>;
   /**
-   * Whose a session this host has is, or nothing where it has none.
+   * The recorded owner of a session at its stored URI, when known.
    *
-   * A plugin that adopts a session somebody else started - a bot linking one
-   * its owner already has - has to know whose it is before it can say the link
-   * is theirs to make, and the store that knows is the host's own. A URI this
-   * host has never opened answers nothing, which is a different answer from a
-   * session of the host's own that nobody owns.
-   *
-   * A legacy row without creation intent is not a session. Its metadata
-   * outlives the process that ran it, and a session that ran no turn leaves nothing on a
-   * backend's disk for a restart to read back - so its owner is answered only
-   * where this host can still open it, running now or in its catalogue. A
-   * plugin that reuses a session is told nothing for the one that is gone and
-   * starts a new one, rather than sending to a session `No agent for session`
-   * answers.
+   * The owner can outlive the session. Ask `sessionOpens` separately before
+   * reusing it. This lookup reads metadata without restoring a session or
+   * calling its backend.
    *
    * A durable creation reservation answers its saved owner at its exact
    * canonical URI even before creation completes or after its naming callback
-   * rejects. This is a metadata read: it does not restore, admit or start the
-   * reserved session. Missing required creation metadata rejects the read.
+   * rejects. Missing required creation metadata rejects the read.
    *
    * Read the way `sessionKept` is, and for the same reason: the store is named
    * by the fold that runs after every plugin has applied, so a plugin asking

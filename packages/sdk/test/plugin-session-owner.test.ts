@@ -1,3 +1,5 @@
+import { stat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { loggerOf } from '../src/log.js';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
@@ -20,17 +22,8 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('./support/c
 beforeEach(resetSdk);
 
 /*
- * Whose a session is, and whether there is one.
- *
- * The store keeps what was recorded about a session - its owner, its chats -
- * and a row outlives the session itself: a process that ran no turn leaves
- * nothing on a backend's disk, so after a restart the row is all there is and
- * a subscribe to that URI answers `No agent for session`.
- *
- * `sessionOwner` is what a plugin reusing a session asks, so it answers an
- * owner only where the host can open the session: running now, or in its
- * catalogue. Nothing means a session to start again, and that is the whole of
- * what a bot's wake and a bot's read need to hear.
+ * The stored owner remains readable after a session stops being openable.
+ * A plugin asks sessionOpens when it needs to reuse a session.
  */
 
 const DIR = WORK;
@@ -43,18 +36,17 @@ const context = (): LoaderContext => ({
 /**
  * A plugin folded into a host the way the loader folds one.
  *
- * The host is real rather than stubbed: `sessionOwner` reads the live
- * catalogue through the contribution, so a version of this that skipped the
- * fold would be asking a store and nothing else.
+ * The real host folds in the catalogue and the backend. An ownership lookup
+ * can therefore exercise restoration if it accidentally asks the catalogue.
  */
-function owned(tokens: Record<string, Grant[]> = { soft: ['session:*'] }) {
+function owned(tokens: Record<string, Grant[]> = { soft: ['session:*'] }, agent = claude({ paths: [DIR] })) {
   const sessions = memorySessions();
   // The store the host keeps is the one the plugin reads its rows from, as the
   // daemon wires it: one store, reached from both sides.
   const { host: plugin, contribution } = pluginHost('bots', context(), { sessions: () => sessions });
   const base: HostOptions = {
     path: DIR,
-    agents: [claude({ paths: [DIR] })],
+    agents: [agent],
     ...machine(),
     sessions,
     users: directory(tokens),
@@ -64,18 +56,30 @@ function owned(tokens: Record<string, Grant[]> = { soft: ['session:*'] }) {
   return { plugin, host, sessions };
 }
 
-it('answers nothing for a session only the store remembers', async () => {
-  const { plugin, sessions } = owned();
-  /*
-   * The row a restart leaves behind: an owner, and nothing the host can open.
-   * The backend has no transcript for this id and no process is running it, so
-   * the answer is the one a plugin starts a new session on rather than the
-   * owner that made it reuse a session `No agent for session` answers.
-   */
+it('reads the recorded owner without restoring a session whose working directory is gone', async () => {
+  const missing = join(DIR, 'removed-worktree');
+  const transcript = vi.fn<NonNullable<ReturnType<typeof claude>['transcript']>>(async (_id, at) => {
+    if (at?.workingDirectory === undefined) throw new Error('The backend did not get the recorded working directory');
+    await stat(at.workingDirectory);
+    return [];
+  });
+  const { plugin, host, sessions } = owned(undefined, { ...claude({ paths: [DIR] }), transcript });
+  const uri = 'claude:/gone';
   sessions.setOwner('gone', 'user:soft');
   sessions.setProvider('gone', 'claude');
+  sessions.setUri?.('gone', uri);
+  sessions.setWorkingDirectory?.('gone', missing);
 
-  expect(await plugin.sessionOwner('claude:/gone')).toBeUndefined();
+  await expect(plugin.sessionOwner(uri)).resolves.toBe('user:soft');
+  await expect(plugin.sessionOwner('ahp-session:/gone')).resolves.toBeUndefined();
+  expect(transcript).not.toHaveBeenCalled();
+
+  const client = host.accept(peer());
+  await hello(client, 'soft');
+  await signIn(client, 'soft');
+  const opened = client.handle({ method: 'subscribe', params: { channel: uri } });
+  await expect(opened).rejects.toThrow('could not load session gone');
+  await expect(opened).rejects.toThrow(missing);
 });
 
 // A rejected callback leaves a durable reservation, not a missing session to
@@ -108,25 +112,16 @@ it('answers the owner of a session this host is running', async () => {
   await hello(client, 'soft');
   await signIn(client, 'soft');
 
-  // A session a plugin started, with nobody speaking in it: the process is
-  // running, which is the first of the two answers that keeps the owner.
+  // Starting a session writes its owner and canonical URI.
   const uri = await plugin.startSession({ owner: 'user:soft' });
 
   expect(await plugin.sessionOwner(uri)).toBe('user:soft');
 });
 
-it('answers the owner of a session on a backend\'s disk', async () => {
+it('uses the stored provider scheme for a legacy row without a URI', async () => {
   const { plugin, sessions } = owned();
-  /*
-   * A transcript the backend wrote before this process started: nothing here
-   * is running it, and a read of it is what a subscribe would serve. Its owner
-   * is kept in the store, which is the row a restart reads back.
-   */
-  sdk.sessions.push({
-    sessionId: 'kept', lastModified: Date.now(), cwd: DIR,
-    createdAt: Date.now(), summary: 'Kept',
-  });
   sessions.setOwner('kept', 'user:soft');
+  sessions.setProvider('kept', 'claude');
 
   // By the URI the row is listed under: a row this host keeps a record for
   // keeps its provider's scheme, and that is the one name it is answered by.
@@ -149,8 +144,8 @@ it('answers the owner of a reserved start at its own URI, without a restore', as
   sessions.setCreation('held', { phase: 'reserved', initialPrompt: 'none' });
 
   expect(await plugin.sessionOwner('ahp-session:/held')).toBe('user:soft');
-  // Not under another name, and not once the creation is complete and nothing opens it.
+  // The stored owner stays at that URI after creation completes.
   expect(await plugin.sessionOwner('ahp-session:/other')).toBeUndefined();
   sessions.setCreation('held', { phase: 'complete', initialPrompt: 'none' });
-  expect(await plugin.sessionOwner('ahp-session:/held')).toBeUndefined();
+  expect(await plugin.sessionOwner('ahp-session:/held')).toBe('user:soft');
 });

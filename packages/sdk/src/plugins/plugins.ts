@@ -1720,6 +1720,14 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
     };
   };
 
+  const matchesRecordedUri = (sessions: SessionStore, id: string, uri: string): boolean => {
+    const held = sessions.uri?.(id);
+    if (held !== undefined) return held === uri;
+    // Older rows stored the provider scheme as the name.
+    const provider = sessions.provider(id);
+    return provider !== undefined && provider === schemeOf(uri);
+  };
+
   /*
    * Whether the host's store keeps the session at this URI, under this name:
    * the answer `sessionKept` gives, and `sessionOpens` with no host built.
@@ -1736,24 +1744,8 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
    */
   const recorded = async (uri: string): Promise<boolean> => {
     const sessions = await options.sessions?.();
-    if (sessions === undefined || sessions.config(idOf(uri)) === undefined) return false;
-    /*
-     * The URI has to be the name this host holds the session under.
-     *
-     * A session id comes from the client's channel, so a client that opens
-     * `echo:/one` after a session named `acp:/one` has gone writes the same
-     * row, and a leftover labelled for that id would be adopted as though it
-     * were a session of this kind - a machine with another backend's needs
-     * charged to a session that cannot run in it.
-     *
-     * A row written before names were kept has no name, and is compared with
-     * the provider as it was: the scheme was the name then, and a machine
-     * made for that session records it.
-     */
-    const held = sessions.uri?.(idOf(uri));
-    return held === undefined
-      ? sessions.provider(idOf(uri)) === schemeOf(uri)
-      : held === uri;
+    const id = idOf(uri);
+    return sessions !== undefined && sessions.config(id) !== undefined && matchesRecordedUri(sessions, id, uri);
   };
 
   const host: PluginHost = {
@@ -1884,46 +1876,16 @@ export function pluginHost(by: string, given: LoaderContext, options: HostRecord
      * built over this plugin, the store's answer is all there is.
      */
     sessionOpens: async (uri) => (starts.opens === undefined ? await recorded(uri) : await starts.opens(uri)),
-    /*
-     * Whose a session is, asked of the same store `sessionKept` reads and
-     * awaited for the same reason. Nothing where this host keeps no sessions
-     * and nothing where it has never opened this one, which are the two
-     * answers a plugin linking somebody else's session has to tell apart.
-     *
-     * A legacy row without creation intent is not a session. The store keeps
-     * one for longer than the session lasts: a process that ran no turn leaves nothing on a
-     * backend's disk, so after a restart the row is all there is and the host
-     * answers `No agent for session` to a subscribe. The owner is therefore
-     * answered only where the host can still open the session, which is the
-     * question `opens` asks of the live catalogue - so a plugin reusing a
-     * session starts a new one instead of sending to the one that is gone.
-     *
-     * A durable creation reservation is different: its canonical URI and
-     * owner are metadata even if its callback rejected or creation has not
-     * completed. Reading that owner must not restore or admit the session.
-     *
-     * With no host built over this plugin there is no catalogue to ask, and
-     * the store's answer is the whole of what is known: a host handed to a
-     * test rather than folded into one behaves as it always did.
-     */
+    // Ownership is stored metadata. Callers that intend to reuse a session ask sessionOpens separately.
     sessionOwner: async (uri) => {
       const sessions = await options.sessions?.();
+      if (sessions === undefined) return undefined;
       const id = idOf(uri);
-      const owner = sessions?.owner(id);
-      /*
-       * A reserved start is not restored to be asked about: its URI and owner
-       * are what the host wrote down before it called `named`, so they answer
-       * from the row. Only its own URI answers.
-       */
-      const creation = sessions?.creation(id);
-      if (creation !== undefined && creation.phase !== 'complete') {
-        const canonical = sessions?.uri?.(id);
-        // Fork (@dev/12 c47099fa1): a reservation that lost its URI is refused by name, never answered as nobody's.
-        if (canonical === undefined) throw new Error(`Session creation ${id} has no canonical URI; repair its stored metadata before reuse`);
-        return canonical === uri ? owner : undefined;
+      const creation = sessions.creation(id);
+      if (creation !== undefined && creation.phase !== 'complete' && sessions.uri?.(id) === undefined) {
+        throw new Error(`Session creation ${id} has no canonical URI; repair its stored metadata before reuse`);
       }
-      if (owner === undefined || starts.opens === undefined) return owner;
-      return await starts.opens(uri) ? owner : undefined;
+      return matchesRecordedUri(sessions, id, uri) ? sessions.owner(id) : undefined;
     },
     /*
      * Not a registration, so it is not refused after `apply` returned. The

@@ -119,6 +119,7 @@ it('gives a plugin YAML functions that throw where the loader gave none', () => 
 it('answers whose a session is, from the store and by the id in the URI', async () => {
   const store = memorySessions();
   store.setOwner('one', 'user:soft');
+  store.setUri?.('one', 'echo:/one');
   const context: LoaderContext = {
     path: '/tmp/plugin-host',
     paths: ['/tmp/plugin-host'],
@@ -129,9 +130,9 @@ it('answers whose a session is, from the store and by the id in the URI', async 
     say: () => {},
   };
 
-  // Keyed by the id inside the URI, the way the store is: a plugin holding a
-  // URI a client gave it is asking about the session that URI names.
+  // Only the stored URI names this owner.
   expect(await pluginHost('fixture', context, { sessions: () => store }).host.sessionOwner('echo:/one')).toBe('user:soft');
+  expect(await pluginHost('fixture', context, { sessions: () => store }).host.sessionOwner('acp:/one')).toBeUndefined();
   // A session this host has never opened, and a host that keeps none, are the
   // same answer here - nothing - which is what a link checks against.
   expect(await pluginHost('fixture', context, { sessions: () => store }).host.sessionOwner('echo:/two')).toBeUndefined();
