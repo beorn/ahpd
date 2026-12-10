@@ -91,6 +91,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 ## Patches
 
+### Agents: a hab seat's row names the one conversation it runs
+
+- (the commit that adds this row) · new optional engine hook `publishedSessionOf(record)` (`types/agents.ts`), read by `agents/channel.ts` `row()` off the record as stored, never the vault, and published as `session: { key, uri }`; put still drops unknown fields. agent-acp's `env` schema keeps `HAB_ACP_SESSION_URI` and `HAB_ACP_CHAT_URI` plain by name (identifiers the host already serves as `resource` and `defaultChat`); every other variable stays vaulted, `HAB_ACP_SESSION_ID` and `HAB_ACP_PID_PREFIX` included. agent-acp answers the hook for a record with `HAB_ACP_PID_PREFIX` and a plain URI; a record stored with the URI as a `$secret` reference publishes none until it is put again. Test: `agent-acp-published-session.test.ts` (real daemon over stdio, restart included). · hh #43361, hh #43311 (@cto 6449d314, f676ddfc) · the hook is upstreamable (upstream ask not written); the agent-acp half is not upstreamable: it speaks hab's `HAB_ACP_*` child protocol.
+
 ### agent-claude: a token that arrives while the CLI is spawned reaches it
 
 - (the commit that adds this row) · `session/servers.ts`: a client's token that finds no CLI query (none yet, or one still being spawned on the set before it) is put on the session's set as before and kept in `held`; `reconcileMcpServerEnablement`, which each send runs once its CLI is open and before the prompt, re-declares the set and reconnects each held server. Every case where `authenticated` takes no token now logs a warning naming the case, never the token. · hh #42590 (@cto/hightea: no silent drop; a token before the server entry is held and applied) · upstream ask not written

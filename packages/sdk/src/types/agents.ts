@@ -195,6 +195,16 @@ export interface Engine {
    */
   keyVariables?: string[];
   /**
+   * The one conversation a record runs, when it runs only one.
+   *
+   * The host publishes the answer on the record's row as `session`, so a client
+   * attaches to that conversation rather than starting another. Read from the
+   * record as it is kept, never from the vault: a value the engine's schema
+   * vaults is a `{ "$secret" }` reference here, and an engine answers nothing
+   * from one. Left out, a row carries no `session`.
+   */
+  publishedSessionOf?(record: { id: string; config: Record<string, unknown> }): { key: string; uri: string } | undefined;
+  /**
    * Build the backend for one record.
    *
    * Called once when a record is made, and when the daemon starts with it

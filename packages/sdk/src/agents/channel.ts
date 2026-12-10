@@ -567,13 +567,36 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     return templateOf(record, engine)?.icons ?? [];
   };
 
+  /**
+   * The conversation a record runs, as its engine reads it off the stored record.
+   *
+   * The engine is handed the record as kept, never what the vault holds, so a
+   * vaulted value is a reference and a listing still carries no secret
+   * (hh #43361). Its answer is spread over the record, so it is what the row says.
+   */
+  const sessionOf = (record: StoredRecord): { key: string; uri: string } | undefined => {
+    const engine = engineOf(record);
+    if (engine?.publishedSessionOf === undefined) return undefined;
+    try {
+      const session = engine.publishedSessionOf({ id: record.id, config: configOf(record) });
+      return session !== undefined && typeof session.key === 'string' && typeof session.uri === 'string' && session.uri !== ''
+        ? { key: session.key, uri: session.uri }
+        : undefined;
+    } catch (error) {
+      problem(`${record.id}: its engine could not say which conversation it runs: ${reason(error)}`);
+      return undefined;
+    }
+  };
+
   /** One stored record as a client is shown it: its record, its state, its operations and its alerts where it has some. */
   const row = (record: StoredRecord): Record<string, unknown> => {
     const held = alerts.get(record.id)?.list() ?? [];
     const icons = iconsOf(record);
     const shows = views.of(record.id);
+    const session = sessionOf(record);
     return {
       ...record,
+      ...(session === undefined ? {} : { session }),
       // A row always says which write it is, even one read from a file written
       // before the host counted: 0 is "no write yet" and the first edit is 1.
       revision: revisionOf(record),

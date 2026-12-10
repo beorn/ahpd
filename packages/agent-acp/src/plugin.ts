@@ -39,6 +39,34 @@ export const title = 'Agent ACP';
 /** One option's value in a record's `env`: a variable, or the name of a secret it is. */
 const envValue = { type: 'string', secret: true, secretAtUse: true };
 
+/**
+ * The `env` variables a record keeps as written, by name: every other one is vaulted.
+ *
+ * A hab seat's conversation and its chat are identifiers, not secrets: the host
+ * already answers the session URI as `resource` in `listSessions` and the chat
+ * URI as its `defaultChat`, and acting on either still needs an authenticated
+ * connection with the grants and the engine's own authority check. Kept plain,
+ * the row can say which conversation the record runs (`publishedSessionOf`)
+ * without reading the vault. `HAB_ACP_SESSION_ID` and `HAB_ACP_PID_PREFIX` stay
+ * vaulted with the rest (hh #43361, @cto 6449d314, f676ddfc).
+ */
+const PLAIN_ENV = ['HAB_ACP_SESSION_URI', 'HAB_ACP_CHAT_URI'] as const;
+const plainEnv = Object.fromEntries(PLAIN_ENV.map((variable) => [variable, { type: 'string' }]));
+
+/**
+ * The conversation a hab one-conversation record runs, from its stored `env`.
+ *
+ * Only a record with `HAB_ACP_PID_PREFIX` admits a single conversation, and only
+ * a plain stored URI is read: a `$secret` reference (a record stored before the
+ * URI was kept plain) publishes nothing rather than a read of the vault.
+ */
+const publishedSessionOf = (record: { config: Record<string, unknown> }): { key: string; uri: string } | undefined => {
+  const env = bag(record.config['env']);
+  const uri = env['HAB_ACP_SESSION_URI'];
+  if (env['HAB_ACP_PID_PREFIX'] === undefined || typeof uri !== 'string' || uri === '') return undefined;
+  return { key: 'default', uri };
+};
+
 /** The vendor key variables, as the names a template sets empty for a person to fill in. */
 const KEY_VARIABLE = new Set(KEY_VARIABLES);
 
@@ -117,7 +145,7 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
     description: "How to install this agent, by system, as the vendor's own docs give it. A system's key wins over all, and a system with no line is left to page.",
   },
   page: { type: 'string', description: "The vendor's install page, for a system the install lines do not cover." },
-  env: { type: 'object', additionalProperties: envValue, description: "Environment variables merged over the base the host gives an agent for the child, by variable name. The base is an allowlist of the daemon's names plus its `childEnvPass`, not its whole environment: a key the daemon holds reaches the server only as { \"fromEnv\": \"NAME\" } here. A variable is a credential wherever the server keeps one, so each answers <set>; a value written { \"$secret\": \"host:<name>\" } is read from the vault for this agent's owner." },
+  env: { type: 'object', properties: plainEnv, additionalProperties: envValue, description: "Environment variables merged over the base the host gives an agent for the child, by variable name. The base is an allowlist of the daemon's names plus its `childEnvPass`, not its whole environment: a key the daemon holds reaches the server only as { \"fromEnv\": \"NAME\" } here. A variable is a credential wherever the server keeps one, so each answers <set>, except HAB_ACP_SESSION_URI and HAB_ACP_CHAT_URI, which are identifiers and kept as written; a value written { \"$secret\": \"host:<name>\" } is read from the vault for this agent's owner." },
   cwd: { type: 'string', description: "The directory the server runs in; the session's working directory when absent." },
   sessionIdEnv: { type: 'string', description: 'Host-only environment variable supported by this server for its forced conversation UUID.' },
   spawnGuard: { type: 'string', enum: ['inherited-fd-v1'], description: 'Qualified bridge capability: retain the inherited child guard until OS exit.' },
@@ -572,6 +600,7 @@ const engineOf = (host: PluginHost, values: Record<string, unknown>): Engine => 
     },
     hostOnly: ['base', 'command', 'args', 'cwd', 'machine', 'install', 'sessionIdEnv', 'spawnGuard'],
     keyVariables: KEY_VARIABLES,
+    publishedSessionOf,
     open: (record) => acpAgent({
       ...optionsOfRecord(shared, record),
       // #39059: the same reader a record's `env` is read through, so a `$secret` in a record's `mcpServers` entry
