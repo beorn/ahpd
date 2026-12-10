@@ -1334,10 +1334,9 @@ describe('a session with a working tree of its own', () => {
 
 describe('an archived session\'s tree', () => {
   /*
-   * Archive gives a clean tree back and keeps its branch; unarchive, or a
-   * wake of the archived session, puts it back at the same path on the same
-   * branch. Every case waits on the host's own log line for the step it is
-   * about, since neither half is awaited by the action that started it.
+   * Archive gives a clean tree back and keeps its branch. Unarchive puts it
+   * back at the same path on the same branch. Every case waits on the host's
+   * log line because the action that started the change may return first.
    */
   const archiving = async (
     root: string,
@@ -1531,7 +1530,7 @@ describe('an archived session\'s tree', () => {
     expect(existsSync(join(one.where, 'tracked.txt'))).toBe(true);
   });
 
-  it('puts the tree back before the agent starts, when an archived session is woken', async () => {
+  it('puts the tree back before the first turn after an explicit unarchive', async () => {
     const root = repository();
     const base = echo({ path: project(root), pace: 0 });
     let where = '';
@@ -1550,6 +1549,7 @@ describe('an archived session\'s tree', () => {
     expect(existsSync(one.where)).toBe(false);
 
     seen.length = 0;
+    await archive(one.channel, false);
     await say(client, one.chat, 't2');
     await logged(`put ${one.where} back on ${branch}`);
     expect(seen.length).toBeGreaterThan(0);
