@@ -55,6 +55,9 @@ export interface ListServing {
   close(): Promise<void>;
 }
 
+/** Maximum number of values accepted for one values filter (`enum`, `value`, `any`; hh #44322). */
+const MAX_FILTER_VALUES = 100;
+
 /** The query a list URI asks, checked against what the list declares. */
 const queryOf = (list: ServedList, uri: string): ListQuery => {
   const at = uri.indexOf('?');
@@ -80,7 +83,11 @@ const queryOf = (list: ServedList, uri: string): ListQuery => {
     if (!(list.filters ?? []).some((one) => one.field === key)) {
       throw new RpcError(INVALID_PARAMS, `${list.channel}:// has no filter ${key}; it filters by ${(list.filters ?? []).map((one) => one.field).join(', ') || 'nothing'}`);
     }
-    query.filters[key] = value.split(',').filter((one) => one !== '');
+    const values = value.split(',').filter((one) => one !== '');
+    if (values.length > MAX_FILTER_VALUES) {
+      throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${key} takes at most ${MAX_FILTER_VALUES} values, got ${values.length}`);
+    }
+    query.filters[key] = values;
   }
   return query;
 };
@@ -109,6 +116,7 @@ const takesPart = (list: ServedList, kind: ServedListKind, query: ListQuery): bo
     const type = list.filters?.find((one) => one.field === field)?.type;
     if (schema === undefined) return false;
     if (type === 'enum' && !Array.isArray(schema['enum'])) return false;
+    if (type === 'value' && schema['type'] !== 'string' && schema['type'] !== 'number' && schema['type'] !== 'integer') return false;
     if (type === 'boolean' && schema['type'] !== 'boolean') return false;
     if (type === 'any' && schema['type'] !== 'array') return false;
   }

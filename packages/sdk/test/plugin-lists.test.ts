@@ -61,11 +61,12 @@ describe('registerList', () => {
     expect(() => host.registerList(todoList({ page: { size: 50 } }))).toThrow(/registerList.*page.*merged cursor/);
   });
 
-  it('refuses a range or uri filter, naming the step that builds it', () => {
+  it('refuses a range or uri filter, naming the step that builds it, and accepts a scalar value filter', () => {
     const { host } = pluginHost('alpha', context());
     expect(() => host.registerList(todoList({ filters: [{ field: 'createdAt', type: 'range' }] }))).toThrow(/filter createdAt.*range waits/);
     expect(() => host.registerList(todoList({ filters: [{ field: 'client', type: 'uri', channel: 'x-ahpd-clients' }] }))).toThrow(/filter client.*uri waits/);
     expect(() => host.registerList(todoList({ filters: [{ field: 'done', type: 'colour' as never }] }))).toThrow(/filter done type/);
+    expect(() => host.registerList(todoList({ name: 'todo-v', filters: [{ field: 'address', type: 'value' }] }))).not.toThrow();
   });
 
   it('refuses a defaultSort that is not one of the sorts, with or without -', () => {

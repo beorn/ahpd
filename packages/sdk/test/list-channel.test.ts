@@ -304,3 +304,122 @@ it('a single-value filter matches as before, in the snapshot and in a change, be
     ['x-ahpd-notes://?state=done&nodes=plan', 'x-ahpd-notes/removed'],
   ]);
 });
+
+// hh #44322 (@cto fa59f9f1): scalar `value` filter shares `enum`'s matcher for string/number/integer fields,
+// excludes kinds whose field is non-scalar, and caps values filters (value, enum, any) at 100 values with named refusal.
+it('a value filter matches scalar string, number and integer fields in snapshot and live deltas, excluding non-scalar kinds', async () => {
+  const rows = new Map<string, ListRow>([
+    ['i-1', { id: 'i-1', record: { address: '@i/1', rank: 1, score: 1.5, title: 'One' } }],
+    ['i-2', { id: 'i-2', record: { address: '@i/2', rank: 2, score: 2.5, title: 'Two' } }],
+    ['i-3', { id: 'i-3', record: { address: '@i/3', rank: 3, score: 3.5, title: 'Three' } }],
+  ]);
+  let handle: ListKindHandle | undefined;
+  const { host: p1, contribution: c1 } = pluginHost('issues', context());
+  p1.registerList({
+    name: 'issue',
+    channel: 'x-ahpd-issues',
+    title: 'Issues',
+    filters: [
+      { field: 'address', type: 'value' },
+      { field: 'rank', type: 'value' },
+      { field: 'score', type: 'value' },
+    ],
+    sorts: ['title'],
+    defaultSort: 'title',
+  });
+  handle = p1.registerKind({
+    channel: 'x-ahpd-issues',
+    name: 'issue',
+    title: 'Issue',
+    schema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string' },
+        rank: { type: 'integer' },
+        score: { type: 'number' },
+        title: { type: 'string' },
+      },
+    },
+    rows: { list: () => [...rows.values()], read: (id) => rows.get(id) },
+    invoke: () => undefined,
+  });
+  // A second kind whose `address` field is a non-scalar array must not take part in `?address=...`.
+  const { host: p2, contribution: c2 } = pluginHost('other', context());
+  p2.registerKind({
+    channel: 'x-ahpd-issues',
+    name: 'other',
+    title: 'Other',
+    schema: {
+      type: 'object',
+      properties: {
+        address: { type: 'array', items: { type: 'string' } },
+        title: { type: 'string' },
+      },
+    },
+    rows: { list: () => [{ id: 'o-1', record: { address: ['@i/1'], title: 'Non-scalar' } }], read: () => undefined },
+    invoke: () => undefined,
+  });
+
+  const folded = foldHostOptions({ path: root, agents: [] }, [c1, c2]);
+  expect(folded.problems).toEqual([]);
+  const channel = folded.options.channels!['x-ahpd-issues'] as ServedChannel;
+  const sent: { uri: string; action: Record<string, unknown> }[] = [];
+  const watching = new Set<string>();
+  channel.publish = (uri, action) => { sent.push({ uri, action }); };
+  channel.subscribers = (uri) => (watching.has(uri) ? [{ client: 'c1', reader: undefined }] : []);
+  const ids = async (uri: string): Promise<string[]> => {
+    const state = await channel.channel.snapshot(uri, undefined, 'c1') as { records: { id: string }[] };
+    watching.add(uri);
+    return state.records.map((one) => one.id);
+  };
+
+  expect(await ids('x-ahpd-issues://?address=@i/1,@i/3')).toEqual(['i-1', 'i-3']);
+  expect(await ids('x-ahpd-issues://?rank=2')).toEqual(['i-2']);
+  expect(await ids('x-ahpd-issues://?score=1.5,3.5')).toEqual(['i-1', 'i-3']);
+
+  rows.set('i-2', { id: 'i-2', record: { address: '@i/1', rank: 2, score: 2.5, title: 'Two' } });
+  handle!.changed(undefined, 'i-2');
+  for (let n = 0; n < 5; n += 1) await Promise.resolve();
+  expect(sent.filter((one) => one.action['id'] === 'i-2').map((one) => [one.uri, one.action['type']])).toEqual([
+    ['x-ahpd-issues://?address=@i/1,@i/3', 'x-ahpd-issues/added'],
+    ['x-ahpd-issues://?rank=2', 'x-ahpd-issues/changed'],
+  ]);
+});
+
+it('caps values filters (value, enum, any) at 100 values with a named refusal', async () => {
+  const { host, contribution } = pluginHost('capped', context());
+  host.registerList({
+    name: 'capped',
+    channel: 'x-ahpd-capped',
+    title: 'Capped',
+    filters: [
+      { field: 'address', type: 'value' },
+      { field: 'state', type: 'enum' },
+      { field: 'tags', type: 'any' },
+    ],
+  });
+  host.registerKind({
+    channel: 'x-ahpd-capped',
+    name: 'capped',
+    title: 'Capped',
+    schema: {
+      type: 'object',
+      properties: {
+        address: { type: 'string' },
+        state: { type: 'string', enum: ['open', 'done'] },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    rows: { list: () => [], read: () => undefined },
+    invoke: () => undefined,
+  });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  const channel = folded.options.channels!['x-ahpd-capped'] as ServedChannel;
+  const values = (n: number) => Array.from({ length: n }, (_, i) => `v${i}`).join(',');
+
+  for (const field of ['address', 'state', 'tags']) {
+    await expect(channel.channel.snapshot(`x-ahpd-capped://?${field}=${values(100)}`, undefined, 'c1')).resolves.toBeDefined();
+    await expect(channel.channel.snapshot(`x-ahpd-capped://?${field}=${values(101)}`, undefined, 'c1'))
+      .rejects.toThrow(new RegExp(`filter ${field} takes at most 100 values, got 101`));
+  }
+});
