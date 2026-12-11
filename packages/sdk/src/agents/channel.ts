@@ -106,7 +106,7 @@ import { isRecordSlug } from '../resources/records.js';
 import { recordsChannel, type RecordsChannel } from '../resources/recordschannel.js';
 import { recordViews } from '../plugins/views.js';
 import { createHash } from 'node:crypto';
-import { prepareProfileHandoff, profileHandoffComplete, stageProfileHandoff } from './profile-handoff.js';
+import { prepareProfileHandoff, profileHandoffComplete, profileHandoffKey, stageProfileHandoff } from './profile-handoff.js';
 import type { ProfileHandoff } from './profile-handoff.js';
 import { alertList, dropOpenAlerts, raiseOpenAlerts } from '../plugins/alerts.js';
 import { bag, isRecord, reason } from '../utils/values.js';
@@ -361,27 +361,64 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     return handoff !== undefined && enabledHandoffs.get(record.id) === handoffKey(handoff) ? 'enabled' : 'paused';
   };
 
+  /** Fixed host refusal reasons safe to surface directly in RPC checkpoint errors. */
+  const SAFE_CHECKPOINT_REFUSALS = new Set([
+    'The session store cannot keep a profile handoff',
+    'A current chat has no matching resumable backend',
+    'A retained chat has no matching resumable backend',
+    'A retained queue has no recorded chat',
+    'Steering remains pending',
+    'The host cannot verify a pending input sender',
+    'The pending input is not a message',
+  ]);
+
   const handoffComplete = (id: string, handoff: ProfileHandoff): boolean => {
     const serving = open.get(id);
-    const check = serving === undefined ? undefined : profileHandoffComplete.get(serving.agent);
+    const check = serving === undefined ? undefined : profileHandoffComplete.get(profileHandoffKey(serving.agent));
     return check?.(handoff) === true;
   };
 
-  const stageHandoff = async (id: string, profile: { key: string; path: string }, replace: boolean) => {
+  const failedHandoff = (
+    id: string,
+    stage: string,
+    state: AgentState,
+    profile?: string,
+    detail?: string,
+  ): RpcError => new RpcError(
+    INTERNAL_ERROR,
+    detail === undefined
+      ? `${id} remains ${state}: account handoff failed during ${stage}`
+      : `${id} remains ${state}: ${detail}`,
+    { reason: 'ACCOUNT_HANDOFF_FAILED', stage, state, ...(profile === undefined ? {} : { profile }) },
+  );
+
+  const stageHandoff = async (
+    id: string,
+    profile: { key: string; path: string },
+    replace: boolean,
+    state: AgentState,
+  ) => {
+    const label = profileLabel(profile);
     const serving = open.get(id);
-    const stage = serving === undefined ? undefined : stageProfileHandoff.get(serving.agent);
-    if (stage === undefined) throw failedHandoff(id, 'checkpoint', profileLabel(profile));
+    if (serving === undefined) {
+      problem(`${id}: account handoff hook unavailable during checkpoint (record is not open on this host)`);
+      throw failedHandoff(id, 'checkpoint', state, label, 'account handoff hook unavailable during checkpoint (record is not open on this host)');
+    }
+    const stage = stageProfileHandoff.get(profileHandoffKey(serving.agent));
+    if (stage === undefined) {
+      problem(`${id}: account handoff hook unavailable during checkpoint (host registered no handoff hook for this agent)`);
+      throw failedHandoff(id, 'checkpoint', state, label, 'account handoff hook unavailable during checkpoint (host registered no handoff hook for this agent)');
+    }
     try {
       return { ...await stage(), fingerprint: fingerprint(profile), replace };
-    } catch {
-      throw failedHandoff(id, 'checkpoint', profileLabel(profile));
+    } catch (error) {
+      const safe = error instanceof Error && SAFE_CHECKPOINT_REFUSALS.has(error.message)
+        ? `account handoff failed during checkpoint: ${error.message}`
+        : 'account handoff failed during checkpoint (unexpected error)';
+      problem(`${id}: ${safe}`);
+      throw failedHandoff(id, 'checkpoint', state, label, safe);
     }
   };
-
-  const failedHandoff = (id: string, stage: string, profile?: string): RpcError => new RpcError(
-    INTERNAL_ERROR, `${id} remains paused: account handoff failed during ${stage}`,
-    { reason: 'ACCOUNT_HANDOFF_FAILED', stage, ...(profile === undefined ? {} : { profile }) },
-  );
   /**
    * The ids a removal is taking out right now.
    *
@@ -1339,14 +1376,15 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     let checkpoint: unknown = before?.profileHandoff;
     if (before !== undefined && before.engine !== engineName && checkpoint !== undefined) {
       const retained = handoffOf(checkpoint);
-      if (retained === undefined || !handoffComplete(id, retained)) throw failedHandoff(id, 'admission');
+      if (retained === undefined || !handoffComplete(id, retained)) throw failedHandoff(id, 'admission', stateOf(before));
       checkpoint = undefined;
     }
     if (changedProfile !== undefined) {
+      const currentState = before === undefined ? 'paused' : stateOf(before);
       let retained = handoffOf(checkpoint);
       if (retained === undefined) {
-        if (checkpoint !== undefined) throw failedHandoff(id, 'checkpoint', profileLabel(changedProfile));
-        retained = await stageHandoff(id, changedProfile, true);
+        if (checkpoint !== undefined) throw failedHandoff(id, 'checkpoint', currentState, profileLabel(changedProfile));
+        retained = await stageHandoff(id, changedProfile, true, currentState);
       }
       checkpoint = { ...retained, fingerprint: fingerprint(changedProfile), replace: true };
     }
@@ -1598,23 +1636,24 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     }
     const handoff = handoffOf(before.profileHandoff);
     const oldMode = modeFor(before);
+    const currentState = stateOf(before);
     if (mode === 'disabled' && before.profileHandoff !== undefined && (handoff === undefined || !handoffComplete(id, handoff))) {
-      throw failedHandoff(id, 'admission');
+      throw failedHandoff(id, 'admission', currentState);
     }
     if (mode === 'enabled' && oldMode === 'paused' && before.engine === 'acp') {
       const served = open.get(id);
       const profile = profileOf(served?.view.config ?? configOf(before));
-      if (before.profileHandoff !== undefined && handoff === undefined) throw failedHandoff(id, 'checkpoint');
+      if (before.profileHandoff !== undefined && handoff === undefined) throw failedHandoff(id, 'checkpoint', currentState);
       if (handoff !== undefined && (profile === undefined || fingerprint(profile) !== handoff.fingerprint)) {
-        throw failedHandoff(id, 'profile', profile === undefined ? undefined : profileLabel(profile));
+        throw failedHandoff(id, 'profile', currentState, profile === undefined ? undefined : profileLabel(profile));
       }
       const label = profile === undefined ? undefined : profileLabel(profile);
       if (label !== undefined) {
-        const prepare = served === undefined ? undefined : prepareProfileHandoff.get(served.agent);
+        const prepare = served === undefined ? undefined : prepareProfileHandoff.get(profileHandoffKey(served.agent));
         if (prepare !== undefined) await prepare(label, handoff?.replace === true, handoff);
         else if (handoff !== undefined) {
-          throw new RpcError(INTERNAL_ERROR, `${id} remains paused: no host can resume profile ${label}`, {
-            reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', profile: label,
+          throw new RpcError(INTERNAL_ERROR, `${id} remains ${currentState}: no host can resume profile ${label}`, {
+            reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'resume', state: currentState, profile: label,
           });
         }
       }
@@ -1627,7 +1666,7 @@ export function agentsChannel(options: AgentsChannelOptions): AgentsChannel {
     try {
       if (tracksPause && (handoff === undefined || handoffComplete(id, handoff))) {
         const profile = profileOf(open.get(id)?.view.config ?? configOf(before));
-        if (profile !== undefined) record.profileHandoff = await stageHandoff(id, profile, false);
+        if (profile !== undefined) record.profileHandoff = await stageHandoff(id, profile, false, currentState);
       }
       if (mode === 'disabled') delete record.profileHandoff;
       await options.collection.put(record);

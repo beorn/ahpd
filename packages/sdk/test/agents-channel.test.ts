@@ -273,6 +273,10 @@ async function served(options: {
   plugins?: Contribution[];
   /** The session store the host keeps its rows in, where a case reads them. */
   sessions?: SessionStore;
+  /** Fold record agents through foldHostOptions's records parameter (keptAgent view), as the daemon does. */
+  foldRecords?: boolean;
+  /** Inspect the folded HostOptions handed to createHost / host.replace. */
+  onFolded?: (folded: HostOptions) => void;
 } = {}) {
   const register = options.register ?? true;
   const collection: RecordCollection = await memoryRecords().collection('agents', { format: 'json' });
@@ -309,20 +313,24 @@ async function served(options: {
   let host: Host | undefined;
   let wire: ReturnType<typeof servedRecords>;
   /** The options the host is built over, with the records' agents beside the base. */
-  const hostOptions = (agents: Agent[]): HostOptions => foldHostOptions({
-    path: home,
-    agents: [baseAgent, ...agents],
-    resources,
-    channels: wire.channels,
-    methods: wire.methods,
-    users,
-    // Whose each record is, as the daemon hands it over: the list a caller is
-    // sent holds the agents it may use, so `cy` reads the one it owns.
-    agentOwners: () => lists.owners(),
-    ...(options.agentOffSessions === undefined ? {} : { agentOffSessions: options.agentOffSessions }),
-    ...(options.modes === true ? { disabledAgents: () => lists.disabled(), pausedAgents: () => lists.paused() } : {}),
-    ...(options.sessions === undefined ? {} : { sessions: options.sessions }),
-  }, options.plugins ?? []).options;
+  const hostOptions = (agents: Agent[]): HostOptions => {
+    const folded = foldHostOptions({
+      path: home,
+      agents: options.foldRecords === true ? [baseAgent] : [baseAgent, ...agents],
+      resources,
+      channels: wire.channels,
+      methods: wire.methods,
+      users,
+      // Whose each record is, as the daemon hands it over: the list a caller is
+      // sent holds the agents it may use, so `cy` reads the one it owns.
+      agentOwners: () => lists.owners(),
+      ...(options.agentOffSessions === undefined ? {} : { agentOffSessions: options.agentOffSessions }),
+      ...(options.modes === true ? { disabledAgents: () => lists.disabled(), pausedAgents: () => lists.paused() } : {}),
+      ...(options.sessions === undefined ? {} : { sessions: options.sessions }),
+    }, options.plugins ?? [], options.foldRecords === true ? agents : []).options;
+    options.onFolded?.(folded);
+    return folded;
+  };
   const lists = agentsChannel({
     collection,
     engines: () => engines,
@@ -1414,6 +1422,174 @@ it.each(['exit', 'resume'])('lets an authorized plugin retain the paused queue a
     expect(completed['queuedMessages'] ?? []).toEqual([]);
     const recovered = stage === 'exit' ? ['close /profiles/first', resumed] : [resumed];
     expect(attempts).toEqual([...failed, ...recovered]);
+  } finally {
+    await close();
+  }
+});
+
+it('pauses and resumes a fold-wrapped stored ACP record with a queued message while keeping provider frozen', async () => {
+  const sessions = memorySessions();
+  let lastFolded: HostOptions | undefined;
+  const { host, users, engines, close } = await served({
+    modes: true,
+    sessions,
+    foldRecords: true,
+    onFolded: (folded) => { lastFolded = folded; },
+  });
+  const caller = await as(host, users, pluginOf('accounts', ['agent:list', 'agent:put', 'agent:host']));
+  const backend = echo({ path: home, pace: 30 });
+  engines['acp'] = {
+    ...engines['slow']!,
+    name: 'ACP',
+    open: (record) => ({
+      ...backend,
+      provider: record.id,
+      create: (start) => backend.create(start),
+    }),
+  };
+  const record = { engine: 'acp', owner: 'host', name: 'Mine', config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } } };
+  try {
+    const { reads, queue } = await running(host, caller, record);
+    const wrapped = lastFolded?.agents.find((one) => one.provider === 'mine');
+    expect(wrapped).toBeDefined();
+    const providerDescriptor = Object.getOwnPropertyDescriptor(wrapped!, 'provider');
+    expect(providerDescriptor).toMatchObject({ value: 'mine', writable: false, configurable: false, enumerable: true });
+
+    await queue('q1', 'queued behind running turn');
+    await reads((held) => ((held['queuedMessages'] as Bag[] | undefined) ?? []).length === 1);
+
+    const paused = await caller.call('x-ahpd/agents/pause', { id: 'mine' });
+    expect(paused).toMatchObject({ result: { mode: 'paused', state: 'paused', revision: expect.any(Number) } });
+
+    const afterTurn1 = await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
+    await new Promise((done) => { setTimeout(done, 50); });
+    expect((afterTurn1['queuedMessages'] as Bag[]).map((one) => one['id'])).toEqual(['q1']);
+    expect(((await reads(() => true))['turns'] as Bag[])).toHaveLength(1);
+
+    const resumed = await caller.call('x-ahpd/agents/enable', { id: 'mine' });
+    expect(resumed).toMatchObject({ result: { mode: 'enabled', state: 'ready' } });
+    const completed = await reads((state) => (state['turns'] as Bag[]).length === 2 && state['activeTurn'] == null);
+    expect((completed['turns'] as Bag[])[1]).toMatchObject({ message: { text: 'queued behind running turn' }, state: 'complete' });
+    expect(completed['queuedMessages'] ?? []).toEqual([]);
+
+    // profileHandoffComplete also resolves through the wrapped agent so disable succeeds once drained.
+    expect(await caller.call('x-ahpd/agents/disable', { id: 'mine' })).toMatchObject({ result: { mode: 'disabled', state: 'disabled' } });
+  } finally {
+    await close();
+  }
+});
+
+it('reports the real record state and distinct causes when pause checkpoint is unavailable or fails', async () => {
+  const collection: RecordCollection = await memoryRecords().collection('agents', { format: 'json' });
+  const problems: string[] = [];
+  const vault = made();
+  const engines: Record<string, ServedEngine> = {
+    acp: {
+      name: 'ACP',
+      by: 'test',
+      schema: { type: 'object', properties: { env: { type: 'object' } } },
+      open: (record) => ({
+        ...echo({ path: home, pace: 30 }),
+        provider: record.id,
+      }),
+    },
+  };
+  const lists = agentsChannel({
+    collection,
+    engines: () => engines,
+    vault: () => vault,
+    check,
+    // Deliberately does NOT wire into createHost, so no profile handoff hook exists for this agent.
+    refold: async (agents) => new Set(agents.map((one) => one.provider)),
+    onProblem: (line) => { problems.push(line); },
+  });
+  await lists.openAll();
+  const putRes = await lists.methods['x-ahpd/agents/put']!.handle(
+    { id: 'unwired', engine: 'acp', owner: 'host', name: 'Unwired', config: { env: { CODEX_HOME: '/profiles/first' } } },
+    undefined,
+  ) as Bag;
+  expect(putRes).toMatchObject({ state: 'ready', revision: 1 });
+
+  // Case A: unavailable hook -> names real state ('ready', NOT 'paused') and distinct unavailable-hook wording.
+  let unavailableErr: unknown;
+  try {
+    await lists.methods['x-ahpd/agents/pause']!.handle({ id: 'unwired' }, undefined);
+  } catch (error) {
+    unavailableErr = error;
+  }
+  expect(unavailableErr).toMatchObject({
+    message: expect.stringMatching(/unwired remains ready: account handoff hook unavailable during checkpoint/i),
+    data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'checkpoint', state: 'ready', profile: 'CODEX_HOME "first"' },
+  });
+  expect((unavailableErr as Error).message).not.toContain('remains paused');
+  expect(problems.some((line) => line.includes('unwired') && line.includes('unavailable during checkpoint'))).toBe(true);
+  expect(await collection.get('unwired')).toMatchObject({ revision: 1 });
+
+  // Case B: known checkpoint refusal (store cannot keep profile handoff) -> names real state ('ready') and refusal cause.
+  const storeWithoutHandoff: SessionStore = { ...memorySessions(), setProfileHandoff: undefined };
+  const withoutHandoff = await served({ modes: true, sessions: storeWithoutHandoff, foldRecords: true });
+  const callerNoHandoff = await as(withoutHandoff.host, withoutHandoff.users, pluginOf('accounts', ['agent:list', 'agent:put', 'agent:host']));
+  const backendA = echo({ path: home, pace: 30 });
+  withoutHandoff.engines['acp'] = {
+    ...withoutHandoff.engines['slow']!,
+    name: 'ACP',
+    open: (record) => ({ ...backendA, provider: record.id, create: (start) => backendA.create(start) }),
+  };
+  try {
+    const { reads } = await running(withoutHandoff.host, callerNoHandoff, {
+      engine: 'acp', owner: 'host', name: 'NoHandoff', config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } },
+    });
+    const refused = await callerNoHandoff.call('x-ahpd/agents/pause', { id: 'mine' });
+    expect(refused).toMatchObject({
+      message: expect.stringMatching(/mine remains ready: account handoff failed during checkpoint: The session store cannot keep a profile handoff/),
+      data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'checkpoint', state: 'ready', profile: 'CODEX_HOME "first"' },
+    });
+    expect(String(refused.message)).not.toContain('remains paused');
+    expect(withoutHandoff.problems.some((line) => line.includes('mine: account handoff failed during checkpoint: The session store cannot keep a profile handoff'))).toBe(true);
+    await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
+  } finally {
+    await withoutHandoff.close();
+  }
+
+  // Case C: unexpected store/provider exception -> names real state ('ready') and omits raw exception text from both RPC and onProblem/log.
+  const baseSessions = memorySessions();
+  const failingSessions: SessionStore = {
+    ...baseSessions,
+    setProfileHandoff: () => { throw new Error('disk ENOSPC at /secret/internal/token=abc123'); },
+  };
+  const { host, users, engines: liveEngines, problems: liveProblems, collection: liveCollection, close } = await served({
+    modes: true,
+    sessions: failingSessions,
+    foldRecords: true,
+  });
+  const caller = await as(host, users, pluginOf('accounts', ['agent:list', 'agent:put', 'agent:host']));
+  const backend = echo({ path: home, pace: 30 });
+  liveEngines['acp'] = {
+    ...liveEngines['slow']!,
+    name: 'ACP',
+    open: (record) => ({
+      ...backend,
+      provider: record.id,
+      create: (start) => backend.create(start),
+    }),
+  };
+  try {
+    const { reads } = await running(host, caller, {
+      engine: 'acp', owner: 'host', name: 'Failing', config: { target: 'a', env: { CODEX_HOME: '/profiles/first' } },
+    });
+    const before = await liveCollection.get('mine');
+    const refused = await caller.call('x-ahpd/agents/pause', { id: 'mine' });
+    expect(refused).toMatchObject({
+      message: expect.stringMatching(/mine remains ready: account handoff failed during checkpoint \(unexpected error\)/i),
+      data: { reason: 'ACCOUNT_HANDOFF_FAILED', stage: 'checkpoint', state: 'ready', profile: 'CODEX_HOME "first"' },
+    });
+    expect(String(refused.message)).not.toContain('remains paused');
+    expect(String(refused.message)).not.toContain('token=abc123');
+    expect(String(refused.message)).not.toContain('disk ENOSPC');
+    expect(liveProblems.some((line) => line.includes('mine: account handoff failed during checkpoint (unexpected error)'))).toBe(true);
+    expect(liveProblems.some((line) => line.includes('token=abc123') || line.includes('disk ENOSPC'))).toBe(false);
+    expect(await liveCollection.get('mine')).toEqual(before);
+    await reads((held) => (held['turns'] as Bag[]).length === 1 && held['activeTurn'] == null);
   } finally {
     await close();
   }

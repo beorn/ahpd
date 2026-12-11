@@ -45,6 +45,7 @@ import { readSecret } from '../access/vault.js';
 import { checkAdapter, checkAgent, checkEngine, checkChannel, checkChatRequest, checkGrants, checkMethod, checkPort, checkResourceProvider, checkRoute, checkScheme, checkSessionRequest, checkTool, listedOperations, checkTriggerType, checkTunnelKind, checkList, checkListKind, checkListOperation, declared, miss, reservedName, type CheckedSchema } from './validate.js';
 import { checkView, VIEW_SURFACES } from './view.js';
 import { gapLine, schemaGaps } from './schemagaps.js';
+import { rememberKeptAgent } from '../agents/profile-handoff.js';
 
 /**
  * One contributed backend, as the host keeps it: the plugin's own agent with a
@@ -70,7 +71,9 @@ import { gapLine, schemaGaps } from './schemagaps.js';
  * always answered for it.
  */
 function keptAgent(agent: Agent): Agent {
-  return Object.create(agent, { provider: { value: agent.provider, enumerable: true } }) as Agent;
+  const kept = Object.create(agent, { provider: { value: agent.provider, enumerable: true } }) as Agent;
+  rememberKeptAgent(kept, agent);
+  return kept;
 }
 
 /**
