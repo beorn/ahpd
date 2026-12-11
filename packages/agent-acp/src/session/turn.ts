@@ -7,6 +7,18 @@ import type { PendingTurn, SessionContext } from './context.js';
 
 type TurnFailure = Extract<TurnEndReason, { kind: 'error' }>['error'];
 
+function confirmedUsageLimit(value: unknown): { period?: 'five_hour' | 'seven_day'; resetAt?: string } | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const { period, resetAt } = bag(value);
+  if (period !== undefined && period !== 'five_hour' && period !== 'seven_day') return undefined;
+  if (resetAt !== undefined) {
+    if (typeof resetAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/u.test(resetAt)) return undefined;
+    const reset = new Date(resetAt);
+    if (!Number.isFinite(reset.getTime()) || reset.toISOString().slice(0, 19) !== resetAt.slice(0, 19)) return undefined;
+  }
+  return { ...(period === undefined ? {} : { period }), ...(resetAt === undefined ? {} : { resetAt }) };
+}
+
 /**
  * What each stop reason that is not an answer says, by name: the model ran out
  * of room, the session used up the requests it was allowed, or the agent
@@ -803,16 +815,20 @@ export function createTurn(ctx: SessionContext): Turn {
       // ran, and not where the record keeps the trace from clients.
       const ran = opened?.path === undefined || ctx.options.stderrTail === 'log' ? '' : `\n${opened.command} was started with PATH ${opened.path}`;
       const raw = bag(why);
-      const confirmedLimit = bag(raw.data).codex_error_info === 'usage_limit_exceeded';
+      const data = bag(raw.data);
+      const confirmedLimit = data.codex_error_info === 'usage_limit_exceeded';
+      const usageLimit = confirmedUsageLimit(data.usageLimit);
       // A turn this client ended by one of its own bounds (`endedByBound`) is
       // typed `timedOut`, so a host starts the chat's queue behind it; a server
       // that failed the turn is `sendFailed`, and the queue holds (#41279).
       const byBound = (why as { errorType?: unknown }).errorType === 'timedOut';
       failed({
-        errorType: byBound ? 'timedOut' : 'sendFailed', message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}`,
-        ...(confirmedLimit ? { _meta: { 'ag.acpError': {
+        errorType: byBound ? 'timedOut' : 'sendFailed',
+        message: usageLimit === undefined ? `${said}${ran}${tail === '' ? '' : `\n${tail}`}` : 'The agent reached its usage limit.',
+        ...(confirmedLimit || usageLimit !== undefined ? { _meta: { 'ag.acpError': {
           ...(typeof raw.code === 'number' && Number.isFinite(raw.code) ? { code: raw.code } : {}),
-          codex_error_info: 'usage_limit_exceeded',
+          ...(confirmedLimit ? { codex_error_info: 'usage_limit_exceeded' } : {}),
+          ...(usageLimit === undefined ? {} : { usageLimit }),
         } } } : {}),
       });
     }

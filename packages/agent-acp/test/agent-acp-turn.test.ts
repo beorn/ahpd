@@ -1249,6 +1249,30 @@ it('ends a turn whose prompt failed as a failed send, in the failure\'s own word
   expect(part?.error).toEqual({ errorType: 'sendFailed', message: expect.stringContaining('the model gave up at the end') });
 });
 
+it.each([
+  { name: 'reset and period', data: { period: 'seven_day', resetAt: '2026-11-27T14:00:00.000Z', privateDetail: 'redact' },
+    expected: { period: 'seven_day', resetAt: '2026-11-27T14:00:00.000Z' } },
+  { name: 'no reset information', data: {}, expected: {} },
+  { name: 'invalid reset information', data: { resetAt: '2026-02-30T00:00:00Z' }, expected: undefined },
+])('publishes one Claude usage failure with $name', async ({ data, expected }) => {
+  const { client, peer: p, chatUri } = await talking();
+  begin(client, chatUri, 't1', `claudeerror ${JSON.stringify([data])}`);
+  await until(() => types(p, chatUri).includes('chat/error'));
+  const failures = actions(p, chatUri).filter((event) => event.action.type === 'chat/error');
+  expect(failures).toHaveLength(1);
+  const part = failures[0]?.action.part;
+  if (expected === undefined) {
+    expect(part).toEqual({ kind: 'error', error: {
+      errorType: 'sendFailed', message: expect.stringContaining('private provider error and account'),
+    } });
+  } else {
+    expect(part).toEqual({ kind: 'error', error: {
+      errorType: 'sendFailed', message: 'The agent reached its usage limit.',
+      _meta: { 'ag.acpError': { code: -32603, usageLimit: expected } },
+    } });
+  }
+});
+
 // #40639: generic-error and mock-backend queue tests miss the real ACP error
 // envelope, and a resumable flag without a backend retry leaves work held forever.
 it('retries a confirmed quota failure as the same turn before queued work', async () => {

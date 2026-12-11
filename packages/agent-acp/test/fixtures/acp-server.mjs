@@ -872,6 +872,13 @@ let commandsSent = false;
  */
 const promptScript = async (id, params) => {
   const text = textOf(params);
+  if (text.startsWith('claudeerror ')) {
+    const [usageLimit] = JSON.parse(text.slice('claudeerror '.length));
+    write({ jsonrpc: '2.0', id, error: {
+      code: -32603, message: 'private provider error and account', data: { usageLimit, privateDetail: 'do not forward' },
+    } });
+    return;
+  }
   // A confirmed limit before any work, once per native conversation across
   // subprocess restarts. Extra provider data must not leave the ACP bridge.
   if (text.includes('quotaonce')) {
