@@ -1932,7 +1932,8 @@ async function managedFront() {
     mcpServers: { local: { type: 'http', url } }, schema: () => ({}), emit,
   } as unknown as Start;
   const heard = vi.fn();
-  const agent = botChatAgent(configDir, store, heard, undefined, undefined, undefined,
+  const fronts = new Map<string, TurnHandle>();
+  const agent = botChatAgent(configDir, store, heard, undefined, undefined, fronts,
     { bot: 'backer', server: 'local', read: 'question', reply: 'reply' });
   const session = await agent.create(start);
   const server = session.customizations?.()[0]?.id as string;
@@ -1940,7 +1941,7 @@ async function managedFront() {
   const key = (chatId: string) => 'fixture.' + Buffer.from(JSON.stringify({
     chatId, deliveryId: 'delivery', turnId: 't1', exp: Date.now() / 1000 + 60,
   })).toString('base64url') + '.fixture';
-  return { session, server, url, key, emit, heard, agent, start };
+  return { session, server, url, key, emit, heard, store, fronts };
 }
 
 it('refuses absent or revoked Front authority without starting protected work', async () => {
@@ -1964,7 +1965,7 @@ it('refuses absent or revoked Front authority without starting protected work', 
 });
 
 it('revokes Front authority while the Back is working, before a reply can be posted', async () => {
-  const { session, server, url, key, emit, heard } = await managedFront();
+  const { session, server, url, key, emit, heard, fronts } = await managedFront();
   const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: {} }))
     .mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: 'question' }] } }));
   try {
@@ -1976,6 +1977,8 @@ it('revokes Front authority while the Back is working, before a reply can be pos
     expect(await session.expired?.(url, server)).toBe(true);
     expect(grant.current()).toBe(false);
     await expect(grant.reply('late')).rejects.toThrow('Ineligible');
+    // A spontaneous Back post must not open an ordinary turn after revocation.
+    expect(fronts.get(CHAT_OWN)?.speak).toBeUndefined();
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(emit).toHaveBeenCalledWith('chat', expect.objectContaining({ type: 'chat/error', turnId: 't1' }));
   } finally {
@@ -2007,3 +2010,22 @@ it('keeps the authenticated target on the original Front and cancels a read befo
   }
 });
 
+
+it('fails a managed Front when the bot changes during the read', async () => {
+  const { session, server, url, key, emit, heard, store } = await managedFront();
+  const read = Promise.withResolvers<Response>();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: {} })).mockReturnValueOnce(read.promise);
+  try {
+    expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(true);
+    session.sendMessage('t1', 'wake');
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await store.put({ ...store.get('backer')!, name: 'Replacement' });
+    read.resolve(Response.json({ result: { content: [{ type: 'text', text: 'earlier bot only' }] } }));
+    await headTaken();
+    expect(heard).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledWith('chat', expect.objectContaining({ type: 'chat/error', turnId: 't1' }));
+  } finally {
+    session.close();
+    fetch.mockRestore();
+  }
+});

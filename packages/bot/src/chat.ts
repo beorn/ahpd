@@ -1081,7 +1081,13 @@ export function botChatAgent(
       if (!service) return heard(message, handle);
       const held = open;
       if (held && held.id === message.turnId) {
-        void service.wake(message, () => open === held && store.get(bot.id) === bot, handle, heard);
+        void service.wake(message, () => {
+          if (open !== held) return false;
+          if (store.get(bot.id) === bot) return true;
+          handle.fail?.('The bot changed during its authenticated turn');
+          handle.onCancel?.(start.uri, held.id);
+          return false;
+        }, handle, heard);
       }
     };
     /*
@@ -1097,6 +1103,8 @@ export function botChatAgent(
       }, 0);
     }
     if (cancelled !== undefined) handle.onCancel = cancelled;
+    // Opening a spontaneous turn would let a late Back bypass the managed wake.
+    if (service) delete handle.speak;
     fronts?.set(start.chatUri, handle);
 
     /**

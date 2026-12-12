@@ -74,6 +74,14 @@ WHEN the host sets `frontTools` for one bot and a configured loopback server
 THEN the original Front advertises that server and accepts a credential for one turn and delivery.
 The Front calls the configured read tool with no arguments. It hands only the returned text to the Back.
 
+WHEN the turn starts before its credential arrives
+THEN the Front waits up to nine seconds for that turn's credential before failing.
+It does no protected work while waiting. A revoked or expired credential cannot authorize a reply.
+
+WHEN the bot changes during a protected read
+THEN the original turn fails without handing its text to the replacement.
+Late work from a cancelled turn cannot open a spontaneous turn or cancel the next occupant of a reused Back.
+
 WHEN the root Back takes that wake and makes one explicit `post_message` call
 AND the backend supplies the executing call id and the host confirms one matching live call on that turn
 AND the Back finishes successfully while the grant still holds

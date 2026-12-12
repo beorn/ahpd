@@ -219,8 +219,10 @@ async function sitting(
     },
     send: async (channel, action) => {
       sent.push({ channel, action });
-      if (sendHeld !== undefined) await sendHeld;
-      return sendRefusal;
+      const refusal = sendRefusal, pause = sendHeld;
+      sendHeld = undefined;
+      if (pause !== undefined) await pause;
+      return refusal;
     },
     ...(mayUse === undefined ? {} : { mayUse }),
     problem: (line) => { problems.push(line); },
@@ -235,7 +237,7 @@ async function sitting(
       held = new Promise<void>((resolve) => { go = () => { resolve(); }; });
       return go;
     },
-    refuseSend: (line: string) => { sendRefusal = line; },
+    refuseSend: (line: string | undefined) => { sendRefusal = line; },
     /** Hold every send from here, and answer with what lets them go. */
     holdSend: (): (() => void) => {
       let go = (): void => {};
@@ -892,4 +894,31 @@ it('keeps overlapping Front deliveries separate when the second Back answers fir
     b.session.close();
     server.close();
   }
+});
+
+it('keeps a later Back occupant when an earlier managed send fails or is cancelled', async () => {
+  const one = await sitting();
+  const first = turn(), second = turn();
+  let live = true;
+  first.handle.managed = { current: () => live, reply: async () => {} };
+  second.handle.managed = { current: () => true, reply: async () => {} };
+  const release = one.holdSend();
+  one.refuseSend('first refused');
+  const pending = one.wake.woken(message('old', 'old'), first.handle);
+  await vi.waitFor(() => expect(one.sent).toHaveLength(1));
+  live = false;
+  await one.wake.stopped(CHAT, 'old');
+  // Only the original send remains in flight.
+  one.refuseSend(undefined);
+  await one.wake.woken(message('new', 'new'), second.handle);
+  one.running.set(BACK, 'r2');
+  one.posts.set(BACK, ['new-call']);
+  one.wake.taken(BACK, 'r2', String(one.sent.at(-1)?.action.id));
+  release();
+  await pending;
+  expect(first.failures).toEqual([]);
+  expect(await one.wake.post(CHAT, BACK, 'late', { toolCallId: 'old-call', turn: () => 'r2' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'right', { toolCallId: 'new-call', turn: () => 'r2' })).toBe(true);
+  await one.wake.stopped(CHAT, 'new');
+  expect(one.sent.at(-1)?.action).toMatchObject({ type: 'chat/turnCancelled', turnId: 'r2' });
 });

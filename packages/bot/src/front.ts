@@ -87,14 +87,12 @@ export function frontService(start: Start, tools: NonNullable<ReturnType<typeof 
         handle.fail?.('No authenticated delivery for this Front turn');
         return;
       }
-      const abort = new AbortController();
-      const live = () => !closed && !abort.signal.aborted && active?.id === id && current();
+      const live = () => !closed && active?.id === id && current();
       const authorized = () => live() && key.expiresAt > Date.now();
       const client = createMcpHttpClient({
         name: server, url, requiresClientToken: true,
         tokenNow: () => authorized() ? key.token : undefined,
-        fetch: (input, init) => fetch(input, { ...init, redirect: 'error',
-          signal: init?.signal ? AbortSignal.any([init.signal, abort.signal]) : abort.signal }),
+        fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
       });
       const revoke = () => {
         if (!live()) return;
@@ -104,7 +102,6 @@ export function frontService(start: Start, tools: NonNullable<ReturnType<typeof 
       const timer = setTimeout(revoke, Math.min(key.expiresAt - Date.now(), 2_147_483_647));
       active = { id, revoke, close: () => {
         clearTimeout(timer);
-        abort.abort();
         client.close();
       } };
       let claimed = false;

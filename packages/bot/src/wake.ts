@@ -404,7 +404,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
    * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentSideEffects.ts#L1470-L1483
    * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/workbench/contrib/chat/browser/agentSessions/agentHost/agentHostSessionHandler.ts#L2030-L2035
    */
-  const cancelSubagent = async (back: string): Promise<void> => {
+  const cancelSubagent = async (back: string, original?: Answering): Promise<void> => {
     let looked: Looked;
     try {
       looked = await seams.look(back);
@@ -414,6 +414,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
       return;
     }
     if (looked.turn === undefined) return;
+    if (original?.handle.managed && (looked.chat !== original.chat || looked.turn !== original.sourceTurn)) return;
     const clock = startedTurns.get(back);
     const duration = clock?.turn === looked.turn ? Date.now() - clock.at : 0;
     let refused: string | undefined;
@@ -765,7 +766,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
       for (const [back, held] of backs) {
         if (held.handle.managed !== undefined && answering.get(back) === held) answering.delete(back);
         if (pending === undefined) await removePendingMessages(back, held.waiting);
-        await cancelSubagent(back);
+        await cancelSubagent(back, held);
       }
     },
 
@@ -841,6 +842,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
          * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L218-L228
          */
         const failed = (words: string): void => {
+          if (handle.managed && !handle.managed.current()) return;
           if (message.steering !== undefined) {
             seams.problem(`a steer of ${message.turnId} in ${message.session} was dropped: ${words}`);
             handle.steeringConsumed?.(message.steering);
@@ -963,7 +965,8 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
            * session's turn ended while the steer was on its way.
            */
           waiting.delete(queuedId);
-          if (message.steering === undefined || !same) answering.delete(back);
+          if ((!handle.managed || answering.get(back)?.waiting === waiting) &&
+            (message.steering === undefined || !same)) answering.delete(back);
           failed(`${bot.name} was not woken: ${refused}`);
           const now = answering.get(back);
           if (!delivery.stopped && now?.waiting === waiting && waiting.size === 0 && now.ended !== undefined) {
@@ -989,7 +992,9 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
         // running there is stopped as well.
         if (delivery.stopped) {
           await removePendingMessages(back, waiting);
-          await cancelSubagent(back);
+          // A managed stop already cancelled the exact turn it observed. Do not
+          // cancel a later occupant of the same chat after this send returns.
+          if (!handle.managed) await cancelSubagent(back);
         }
       }
       finally {
