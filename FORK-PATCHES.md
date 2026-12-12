@@ -352,6 +352,15 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `6019a9fcf` · trigger the services check from Process Compose state events and keep periodic checks during a stream outage · #38222 · not upstreamable: same Hightea package
 - `dc9d98850`, `b88e3b509`, `f28e320f4`, `673b1aa4a`, `05563a814` (@dev/8, replayed by @dev/16 onto `ad42233c`, range-diff equal to `feat/39512-cgroup-exec` @ `e0ed3ae3`), plus a one-line test fix: a kernel memory cap for a service row. `ahpd cgroup exec` places the process in a leaf under the row's cgroup. `x-hh-memory` takes an optional `max`/`swapMax`/`oomGroup`, using the kernel's names. With `max` set, the alarm must sit below it and the poll's kill is refused (one cap wins); `swapMax`/`oomGroup` without `max` are refused. An `oom_group_kill` pages the alarm's owner with the row, the cap and `memory.peak`. Inert until a row sets `max`. The test fix adds the missing `type CgroupFs` import to `cgroup-placement.test.ts`: `e0ed3ae3` failed the root typecheck (3 × TS2304/TS7006) because the server package's own tsconfig does not include its tests · #39512 · @cto GO 7d7dc109 (option A) · not upstreamable: `@hallohuman/hightea-services` is a Hightea package
 
+### Bots with a managed Front
+
+Pending fork review for #40828 on `fix/40828-bot-front`. These commits are not yet counted on the release line.
+
+- `9c36b4b33`, `a81f6a31e`, `11e33a509` · One configured bot reads and answers through its Front while the Back supplies an explicit reply. The Front handles either order of turn start and authentication, and ties cancellation to the original turn.
+- `0660e7ddf` · A provider change between messages keeps the same conversation and takes effect on the next turn.
+
+These changes use the fork's managed delivery contract for Hightea. No upstream change has been proposed.
+
 ### Webhook: one session with a bot
 - `5d9f1b5da`, the commit that adds this clause · the bot target keeps one session with a bot across calls and restarts: held is `sessionOpens`, not `sessionOwner` (a plugin's own session has no person for its owner, so a host with no users file opened a session per POST), and after a restart the session a thread's record names is resumed where the host still opens it and its `config.values.bot` names the endpoint's bot (an endpoint switched to another bot gets a new session), before a new one is made · #41307 (carries the intent of @dev/11's `5ced9fb19`, which never reached `main`) · upstream status not checked: this clone has no upstream remote; its author checks it
 

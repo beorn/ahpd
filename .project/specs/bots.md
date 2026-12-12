@@ -68,6 +68,31 @@ A session that a plugin creates is not refused.
 WHEN a person reads `bot://<slug>`
 THEN the answer has `session`, the person's own talk, when the host still holds it.
 
+### A managed Front
+
+WHEN the host sets `frontTools` for one bot and a configured loopback server
+THEN the original Front advertises that server and accepts a credential for one turn and delivery.
+The Front calls the configured read tool with no arguments. It hands only the returned text to the Back.
+
+WHEN the turn starts before its credential arrives
+THEN the Front waits up to nine seconds for that turn's credential before failing.
+It does no protected work while waiting. A revoked or expired credential cannot authorize a reply.
+
+WHEN the bot changes during a protected read
+THEN the original turn fails without handing its text to the replacement.
+Late work from a cancelled turn cannot open a spontaneous turn or cancel the next occupant of a reused Back.
+
+WHEN the same bot changes provider between turns
+THEN the next message continues in the same Front using the current bot record.
+
+WHEN the root Back takes that wake and makes one explicit `post_message` call
+AND the backend supplies the executing call id and the host confirms one matching live call on that turn
+AND the Back finishes successfully while the grant still holds
+THEN the Front calls the configured reply tool once with the text before releasing the turn.
+It refuses worker calls, steering, missing evidence and duplicate answers. Display text cannot authorize a reply.
+
+See [`code://packages/bot/src/front.ts`](../../packages/bot/src/front.ts) for the target and [`code://packages/bot/src/wake.ts`](../../packages/bot/src/wake.ts) for the caller checks.
+
 ### The Back of a talk
 
 WHEN a message arrives in the Front, which is the default chat of a talk

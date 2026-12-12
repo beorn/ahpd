@@ -88,7 +88,7 @@ export function postMessage(wake: Wake): HostTool {
        * A post while no turn of the person's waits is said in a turn of the
        * bot's own.
        */
-      if (!await wake.post(at.session, at.chat, text)) {
+      if (!await wake.post(at.session, at.chat, text, at)) {
         return 'This chat is not under a main chat, so there is nothing to post to.';
       }
       return 'Posted to the main chat.';

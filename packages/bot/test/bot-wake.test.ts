@@ -1,7 +1,11 @@
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { botChatAgent } from '../src/chat.js';
+import type { Start } from '@ahpd/sdk';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { memoryRecords } from '../../sdk/src/resources/records.js';
 import { backSessions, currentBacks, frontSessions, frontsOf, sessionsOf } from '../src/names.js';
 import { botStore } from '../src/store.js';
@@ -164,6 +168,7 @@ async function sitting(
   const owners = new Map<string, Owner>([[CHAT, PERSON]]);
   /** The turn running in a Back chat, where a case names one. */
   const running = new Map<string, string>();
+  const posts = new Map<string, string[]>();
   const starts: { session: string; wanted: ChatRequest }[] = [];
   const sent: { channel: string; action: Bag }[] = [];
   const problems: string[] = [];
@@ -210,19 +215,21 @@ async function sitting(
     },
     look: async (chat) => {
       const turn = running.get(chat);
-      return { chat, ...(turn === undefined ? {} : { turn }) };
+      return { chat, posts: posts.get(chat) ?? [], ...(turn === undefined ? {} : { turn }) };
     },
     send: async (channel, action) => {
       sent.push({ channel, action });
-      if (sendHeld !== undefined) await sendHeld;
-      return sendRefusal;
+      const refusal = sendRefusal, pause = sendHeld;
+      sendHeld = undefined;
+      if (pause !== undefined) await pause;
+      return refusal;
     },
     ...(mayUse === undefined ? {} : { mayUse }),
     problem: (line) => { problems.push(line); },
   }, 'post', 'text', agentChange);
 
   return {
-    wake, current: currentBacks(() => currentRows), backs, fronts, starts, sent, problems, running, store, during, chats, owners,
+    wake, current: currentBacks(() => currentRows), backs, fronts, starts, sent, problems, running, posts, store, during, chats, owners,
     refuseStart: (line: string) => { startRefusal = line; },
     /** Hold every start from here, and answer with what lets them go. */
     holdStart: (): (() => void) => {
@@ -230,7 +237,7 @@ async function sitting(
       held = new Promise<void>((resolve) => { go = () => { resolve(); }; });
       return go;
     },
-    refuseSend: (line: string) => { sendRefusal = line; },
+    refuseSend: (line: string | undefined) => { sendRefusal = line; },
     /** Hold every send from here, and answer with what lets them go. */
     holdSend: (): (() => void) => {
       let go = (): void => {};
@@ -755,4 +762,163 @@ it('reads the current Back off its row in another daemon', async () => {
   const rows = await records.collection('backs');
   await currentBacks(() => rows).put('backer', MAIN, { chat: SECOND, agent: 'pi', model: '' });
   expect(await currentBacks(() => rows).get('backer', MAIN)).toEqual({ chat: SECOND, agent: 'pi', model: '' });
+});
+
+it('commits only the root Back call for the original queued turn after successful completion', async () => {
+  const one = await sitting();
+  const said = turn();
+  const replies: string[] = [];
+  said.handle.managed = { current: () => true, reply: async text => { replies.push(text); } };
+  await one.wake.woken(message('t1', 'ask'), said.handle);
+  const source = { toolCallId: 'call', turn: () => 'r1' };
+  one.running.set(BACK, 'r1');
+  one.posts.set(BACK, ['call']);
+  one.wake.taken(BACK, 'r1', 'not-our-queue');
+  expect(await one.wake.post(CHAT, BACK, 'unrelated', source)).toBe(false);
+  one.wake.taken(BACK, 'r1', String(one.sent[0]?.action['id']));
+  expect(await one.wake.post(CHAT, BACK, 'worker', { ...source, from: 'worker' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'missing')).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'previous', { ...source, turn: () => 'old' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'wrong', { ...source, toolCallId: 'other' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'answer', source)).toBe(true);
+  expect(replies).toEqual([]);
+  one.wake.finished(BACK, 'old', undefined, 'old');
+  expect(replies).toEqual([]);
+  one.wake.finished(BACK, 'ignore', undefined, 'r1');
+  one.wake.finished(BACK, 'again', undefined, 'r1');
+  await Promise.resolve();
+  expect(replies).toEqual(['answer']);
+  expect(said.endings).toEqual(['ended']);
+});
+
+it('keeps a reused Back silent on stale calls, duplicate posts, failed turns and absent posts', async () => {
+  const one = await sitting();
+  const replies: string[] = [];
+  for (const mode of ['duplicate', 'failed', 'silent', 'cancelled']) {
+    const said = turn();
+    let current = true;
+    said.handle.managed = { current: () => current, reply: async text => { replies.push(text); } };
+    await one.wake.woken(message(mode, 'ask'), said.handle);
+    one.running.set(BACK, mode);
+    one.posts.set(BACK, [mode]);
+    one.wake.taken(BACK, mode, String(one.sent.at(-1)?.action['id']));
+    const source = { toolCallId: mode, turn: () => mode };
+    if (mode !== 'silent') {
+      const post = one.wake.post(CHAT, BACK, 'answer', source);
+      if (mode === 'cancelled') current = false;
+      expect(await post).toBe(current);
+    }
+    if (mode === 'duplicate') expect(await one.wake.post(CHAT, BACK, 'again', source)).toBe(false);
+    one.wake.finished(BACK, 'fallback', mode === 'failed' ? 'failed' : undefined, mode);
+    if (current) expect(said.failures).toHaveLength(1);
+  }
+  expect(replies).toEqual([]);
+});
+
+it('keeps overlapping Front deliveries separate when the second Back answers first', async () => {
+  const one = await sitting();
+  const calls: unknown[] = [];
+  const tokens = new Map<string, string>();
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const { method, params, id } = JSON.parse(raw);
+    const delivery = tokens.get(req.headers.authorization ?? '');
+    if (method !== 'initialize' && !delivery) { res.writeHead(401).end(); return; }
+    if (method === 'tools/call') calls.push([delivery, params.name, params.arguments]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'initialize' ? {}
+      : { content: [{ type: 'text', text: 'marker-' + delivery }] } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No loopback port');
+  const url = 'http://127.0.0.1:' + address.port + '/mcp';
+  const finished: string[] = [];
+  const heard: string[] = [];
+  const agent = botChatAgent(mkdtempSync(join(tmpdir(), 'front-')), one.store, (message, handle) => {
+    heard.push(message.text);
+    void one.wake.woken(message, handle);
+  }, undefined, undefined, undefined, { bot: 'backer', server: 'local', read: 'question', reply: 'answer' });
+  const open = async (delivery: string) => {
+    const uri = 'bot-chat:/' + delivery, chatUri = 'ahp-chat:/' + delivery;
+    const turnId = 'turn-' + delivery;
+    one.owners.set(uri, PERSON);
+    one.chats.set(uri, [{ resource: chatUri, origin: { kind: 'user' } }]);
+    const session = await agent.create({
+      uri, chatUri, sessionConversation: true, settings: { bot: 'backer' },
+      mcpServers: { local: { type: 'http', url } }, schema: () => ({}),
+      emit: (_: string, action: Bag) => { if (action.type === 'chat/turnComplete') finished.push(String(action.turnId)); },
+    } as unknown as Start);
+    const target = session.customizations?.()[0]?.id as string;
+    const token = 'fixture.' + Buffer.from(JSON.stringify({
+      chatId: chatUri, deliveryId: delivery, turnId, exp: Date.now() / 1000 + 60,
+    })).toString('base64url') + '.fixture';
+    tokens.set('Bearer ' + token, delivery);
+    return { session, target, token, uri, turnId };
+  };
+  const a = await open('first'), b = await open('second');
+  try {
+    for (const [index, front] of [a, b].entries()) {
+      const { session, target, token, turnId } = front;
+      session.sendMessage(turnId, 'untrusted');
+      expect(await session.authenticated?.(url, front === a ? b.token : a.token, target)).toBe(false);
+      expect(await session.authenticated?.(url, token, target)).toBe(true);
+      await vi.waitFor(() => expect(one.sent).toHaveLength(index + 1));
+      const { channel, action } = one.sent[index]!;
+      one.running.set(channel, 'root-' + turnId);
+      one.posts.set(channel, ['call-' + turnId]);
+      one.wake.taken(channel, 'root-' + turnId, String(action.id));
+    }
+    expect(heard).toEqual(['marker-first', 'marker-second']);
+    expect(finished).toEqual([]);
+    for (const [index, front, other, text] of [[1, b, a, 'marker-second'], [0, a, b, 'marker-first']] as const) {
+      const { channel } = one.sent[index]!;
+      const source = { toolCallId: 'call-' + front.turnId, turn: () => 'root-' + front.turnId };
+      expect(await one.wake.post(other.uri, channel, 'swapped', source)).toBe(false);
+      expect(await one.wake.post(front.uri, channel, 'stale', { ...source, toolCallId: 'call-' + other.turnId })).toBe(false);
+      expect(await one.wake.post(front.uri, channel, text, source)).toBe(true);
+      one.wake.finished(channel, '', undefined, source.turn());
+      one.wake.finished(channel, '', undefined, source.turn());
+      await vi.waitFor(() => expect(finished.at(-1)).toBe(front.turnId));
+      expect(await one.wake.post(front.uri, channel, 'late', source)).toBe(false);
+    }
+    expect(finished).toEqual([b.turnId, a.turnId]);
+    expect(calls).toEqual([
+      ['first', 'question', {}], ['second', 'question', {}],
+      ['second', 'answer', { text: 'marker-second' }], ['first', 'answer', { text: 'marker-first' }],
+    ]);
+  } finally {
+    a.session.close();
+    b.session.close();
+    server.close();
+  }
+});
+
+it('keeps a later Back occupant when an earlier managed send fails or is cancelled', async () => {
+  const one = await sitting();
+  const first = turn(), second = turn();
+  let live = true;
+  first.handle.managed = { current: () => live, reply: async () => {} };
+  second.handle.managed = { current: () => true, reply: async () => {} };
+  const release = one.holdSend();
+  one.refuseSend('first refused');
+  const pending = one.wake.woken(message('old', 'old'), first.handle);
+  await vi.waitFor(() => expect(one.sent).toHaveLength(1));
+  live = false;
+  await one.wake.stopped(CHAT, 'old');
+  // Only the original send remains in flight.
+  one.refuseSend(undefined);
+  await one.wake.woken(message('new', 'new'), second.handle);
+  one.running.set(BACK, 'r2');
+  one.posts.set(BACK, ['new-call']);
+  one.wake.taken(BACK, 'r2', String(one.sent.at(-1)?.action.id));
+  release();
+  await pending;
+  expect(first.failures).toEqual([]);
+  expect(await one.wake.post(CHAT, BACK, 'late', { toolCallId: 'old-call', turn: () => 'r2' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'right', { toolCallId: 'new-call', turn: () => 'r2' })).toBe(true);
+  await one.wake.stopped(CHAT, 'new');
+  expect(one.sent.at(-1)?.action).toMatchObject({ type: 'chat/turnCancelled', turnId: 'r2' });
 });

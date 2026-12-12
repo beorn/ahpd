@@ -8,6 +8,7 @@ import type { BotCatalogue } from './catalogue.js';
 import { agentsWatch } from './agentswatch.js';
 import { botMethods } from './commands.js';
 import { botChatAgent, openTalks } from './chat.js';
+import { frontTools } from './front.js';
 import type { TurnHandle } from './chat.js';
 import { prepareAgentsTemplate } from './folder.js';
 import { backSessions, BOTS_DIR, currentBacks, currentBacksOf, frontSessions, frontsOf, LEGACY_CHATS, LEGACY_SESSIONS, sessionsOf } from './names.js';
@@ -760,7 +761,13 @@ export const apply: Plugin['apply'] = (host, options) => {
     look: async (chat) => {
       const { channels } = await connection();
       const active = await channels.hold(chat, (held) => held?.['activeTurn'] as Bag | undefined);
-      return { chat, ...(typeof active?.['id'] === 'string' ? { turn: active['id'] } : {}) };
+      const parts = Array.isArray(active?.responseParts) ? active.responseParts as Bag[] : [];
+      const posts = parts.flatMap(part => {
+        const call = part.toolCall as Bag | undefined;
+        return call?.toolName === 'post_message' && call.status === 'running' && typeof call.toolCallId === 'string'
+          ? [call.toolCallId] : [];
+      });
+      return { chat, posts, ...(typeof active?.['id'] === 'string' ? { turn: active['id'] } : {}) };
     },
     send,
     mayUse,
@@ -884,6 +891,12 @@ export const apply: Plugin['apply'] = (host, options) => {
       return;
     }
     if (event.channel !== held.chat) return;
+    if (held.handle.managed) {
+      if (held.session !== event.session) return;
+      const refused = event.reason.kind === 'success' ? undefined : `Back ended with ${event.reason.kind}`;
+      wake.finished(event.channel, '', refused, event.turnId);
+      return;
+    }
     /*
      * Whether this is still the main turn waiting when the read comes back: a
      * message that arrived meanwhile holds its own turn in the same chat, and
@@ -945,5 +958,5 @@ export const apply: Plugin['apply'] = (host, options) => {
     wake.stopped(session, turnId).catch((error: unknown) => {
       host.problem(`${name}: the work behind ${turnId} in ${session} was not stopped: ${reason(error)}`);
     });
-  }, talks, frontHandles));
+  }, talks, frontHandles, frontTools(options.frontTools)));
 };
