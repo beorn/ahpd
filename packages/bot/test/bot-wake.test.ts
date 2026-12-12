@@ -1,7 +1,11 @@
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { botChatAgent } from '../src/chat.js';
+import type { Start } from '@ahpd/sdk';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { memoryRecords } from '../../sdk/src/resources/records.js';
 import { backSessions, currentBacks, frontSessions, frontsOf, sessionsOf } from '../src/names.js';
 import { botStore } from '../src/store.js';
@@ -807,4 +811,85 @@ it('keeps a reused Back silent on stale calls, duplicate posts, failed turns and
     if (current) expect(said.failures).toHaveLength(1);
   }
   expect(replies).toEqual([]);
+});
+
+it('keeps overlapping Front deliveries separate when the second Back answers first', async () => {
+  const one = await sitting();
+  const calls: unknown[] = [];
+  const tokens = new Map<string, string>();
+  const server = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const { method, params, id } = JSON.parse(raw);
+    const delivery = tokens.get(req.headers.authorization ?? '');
+    if (method !== 'initialize' && !delivery) { res.writeHead(401).end(); return; }
+    if (method === 'tools/call') calls.push([delivery, params.name, params.arguments]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'initialize' ? {}
+      : { content: [{ type: 'text', text: 'marker-' + delivery }] } }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No loopback port');
+  const url = 'http://127.0.0.1:' + address.port + '/mcp';
+  const finished: string[] = [];
+  const heard: string[] = [];
+  const agent = botChatAgent(mkdtempSync(join(tmpdir(), 'front-')), one.store, (message, handle) => {
+    heard.push(message.text);
+    void one.wake.woken(message, handle);
+  }, undefined, undefined, undefined, { bot: 'backer', server: 'local', read: 'question', reply: 'answer' });
+  const open = async (delivery: string) => {
+    const uri = 'bot-chat:/' + delivery, chatUri = 'ahp-chat:/' + delivery;
+    const turnId = 'turn-' + delivery;
+    one.owners.set(uri, PERSON);
+    one.chats.set(uri, [{ resource: chatUri, origin: { kind: 'user' } }]);
+    const session = await agent.create({
+      uri, chatUri, sessionConversation: true, settings: { bot: 'backer' },
+      mcpServers: { local: { type: 'http', url } }, schema: () => ({}),
+      emit: (_: string, action: Bag) => { if (action.type === 'chat/turnComplete') finished.push(String(action.turnId)); },
+    } as unknown as Start);
+    const target = session.customizations?.()[0]?.id as string;
+    const token = 'fixture.' + Buffer.from(JSON.stringify({
+      chatId: chatUri, deliveryId: delivery, turnId, exp: Date.now() / 1000 + 60,
+    })).toString('base64url') + '.fixture';
+    tokens.set('Bearer ' + token, delivery);
+    return { session, target, token, uri, turnId };
+  };
+  const a = await open('first'), b = await open('second');
+  try {
+    for (const [index, front] of [a, b].entries()) {
+      const { session, target, token, turnId } = front;
+      session.sendMessage(turnId, 'untrusted');
+      expect(await session.authenticated?.(url, front === a ? b.token : a.token, target)).toBe(false);
+      expect(await session.authenticated?.(url, token, target)).toBe(true);
+      await vi.waitFor(() => expect(one.sent).toHaveLength(index + 1));
+      const { channel, action } = one.sent[index]!;
+      one.running.set(channel, 'root-' + turnId);
+      one.posts.set(channel, ['call-' + turnId]);
+      one.wake.taken(channel, 'root-' + turnId, String(action.id));
+    }
+    expect(heard).toEqual(['marker-first', 'marker-second']);
+    expect(finished).toEqual([]);
+    for (const [index, front, other, text] of [[1, b, a, 'marker-second'], [0, a, b, 'marker-first']] as const) {
+      const { channel } = one.sent[index]!;
+      const source = { toolCallId: 'call-' + front.turnId, turn: () => 'root-' + front.turnId };
+      expect(await one.wake.post(other.uri, channel, 'swapped', source)).toBe(false);
+      expect(await one.wake.post(front.uri, channel, 'stale', { ...source, toolCallId: 'call-' + other.turnId })).toBe(false);
+      expect(await one.wake.post(front.uri, channel, text, source)).toBe(true);
+      one.wake.finished(channel, '', undefined, source.turn());
+      one.wake.finished(channel, '', undefined, source.turn());
+      await vi.waitFor(() => expect(finished.at(-1)).toBe(front.turnId));
+      expect(await one.wake.post(front.uri, channel, 'late', source)).toBe(false);
+    }
+    expect(finished).toEqual([b.turnId, a.turnId]);
+    expect(calls).toEqual([
+      ['first', 'question', {}], ['second', 'question', {}],
+      ['second', 'answer', { text: 'marker-second' }], ['first', 'answer', { text: 'marker-first' }],
+    ]);
+  } finally {
+    a.session.close();
+    b.session.close();
+    server.close();
+  }
 });

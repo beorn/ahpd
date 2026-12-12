@@ -25,7 +25,8 @@ export function frontService(start: Start, tools: NonNullable<ReturnType<typeof 
     kind: 'authRequired', reason: 'required', resource: { resource: url, resource_name: server },
   });
   const pending = new Map<string, { deliveryId: string; token: string; expiresAt: number }>();
-  let active: { id: string; close(): void } | undefined;
+  let active: { id: string; close(): void; revoke(): void } | undefined;
+  let waiting: { id: string; resume(): void } | undefined;
   let closed = false;
 
   return {
@@ -38,14 +39,19 @@ export function frontService(start: Start, tools: NonNullable<ReturnType<typeof 
       const held = pending.get(turn.turnId);
       if (held && held.deliveryId !== turn.deliveryId) return false;
       pending.set(turn.turnId, { ...turn, token });
+      if (waiting?.id === turn.turnId) waiting.resume();
       return true;
     },
     expired: async (resource: string, id: string) => {
       if (id !== target.id || resource !== url) return false;
-      for (const [key, held] of pending) if (held.expiresAt <= Date.now()) pending.delete(key);
+      // The host also sends this on explicit revocation, before the JWT expires.
+      pending.clear();
+      waiting?.resume();
+      active?.revoke();
       return true;
     },
     end(id: string) {
+      if (waiting?.id === id) waiting.resume();
       pending.delete(id);
       if (active?.id !== id) return;
       active.close();
@@ -53,27 +59,54 @@ export function frontService(start: Start, tools: NonNullable<ReturnType<typeof 
     },
     close() {
       closed = true;
+      waiting?.resume();
       active?.close();
       pending.clear();
     },
     async wake(message: ChatMessage, current: () => boolean, handle: TurnHandle,
       heard: (message: ChatMessage, handle: TurnHandle) => void) {
       const id = message.turnId;
+      // A newly opened session can receive its targeted authentication after turnStarted.
+      // Wait only on the original turn and leave time for the host to report a refusal.
+      if (!closed && !active && !pending.has(id) && !used(id)) {
+        await new Promise<void>(resolve => {
+          const resume = () => {
+            clearTimeout(timer);
+            waiting = undefined;
+            resolve();
+          };
+          const timer = setTimeout(resume, 9_000);
+          waiting = { id, resume };
+        });
+      }
+      if (closed || !current()) return;
       const key = pending.get(id);
       pending.delete(id);
-      if (!key || active || closed || message.bot !== tools.bot ||
+      if (!key || key.expiresAt <= Date.now() || active || used(id) || message.bot !== tools.bot ||
           message.chat !== start.chatUri || message.session !== start.uri) {
         handle.fail?.('No authenticated delivery for this Front turn');
         return;
       }
-      const live = () => !closed && active?.id === id && current();
+      const abort = new AbortController();
+      const live = () => !closed && !abort.signal.aborted && active?.id === id && current();
       const authorized = () => live() && key.expiresAt > Date.now();
       const client = createMcpHttpClient({
         name: server, url, requiresClientToken: true,
         tokenNow: () => authorized() ? key.token : undefined,
-        fetch: (input, init) => fetch(input, { ...init, redirect: 'error' }),
+        fetch: (input, init) => fetch(input, { ...init, redirect: 'error',
+          signal: init?.signal ? AbortSignal.any([init.signal, abort.signal]) : abort.signal }),
       });
-      active = { id, close: () => client.close() };
+      const revoke = () => {
+        if (!live()) return;
+        handle.fail?.('Front authority expired or revoked');
+        handle.onCancel?.(start.uri, id);
+      };
+      const timer = setTimeout(revoke, Math.min(key.expiresAt - Date.now(), 2_147_483_647));
+      active = { id, revoke, close: () => {
+        clearTimeout(timer);
+        abort.abort();
+        client.close();
+      } };
       let claimed = false;
       const managed = {
         current: live,

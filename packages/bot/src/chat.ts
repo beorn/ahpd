@@ -643,7 +643,7 @@ export function botChatAgent(
 
     const touch = (): void => { modified = new Date().toISOString(); };
     const service = tools?.bot === bot.id && start.sessionConversation === true
-      ? frontService(start, tools, turn => turns.some(one => one.id === turn) || open?.id === turn)
+      ? frontService(start, tools, turn => turns.some(one => one.id === turn))
       : undefined;
     const customizations = () => service === undefined ? start.seedCustomizations ?? []
       : [...start.seedCustomizations ?? [], service.target];

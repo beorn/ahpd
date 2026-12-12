@@ -1919,16 +1919,17 @@ it('runs the next message of an open talk on the agent an edit names, and back o
 });
 
 
-it('keeps the authenticated target on the original Front and cancels a read before it can wake a Back', async () => {
+async function managedFront() {
   const { host, configDir, records } = made({}, ['session:trust']);
   const client = await anyone(host);
   await client.handle({ method: 'x-ahpd/bots/put', params: { id: 'backer', record: { name: 'Backer' }, createOnly: true } });
   const store = botStore(await records.collection('bots'), await records.collection('bots-gone'), () => {}, { yaml: { parseYaml, stringifyYaml } });
   await store.ready();
   const url = 'http://127.0.0.1:7041/mcp';
+  const emit = vi.fn();
   const start = {
     uri: HELD, chatUri: CHAT_OWN, sessionConversation: true, settings: { bot: 'backer' },
-    mcpServers: { local: { type: 'http', url } }, schema: () => ({}), emit: () => {},
+    mcpServers: { local: { type: 'http', url } }, schema: () => ({}), emit,
   } as unknown as Start;
   const heard = vi.fn();
   const agent = botChatAgent(configDir, store, heard, undefined, undefined, undefined,
@@ -1939,13 +1940,60 @@ it('keeps the authenticated target on the original Front and cancels a read befo
   const key = (chatId: string) => 'fixture.' + Buffer.from(JSON.stringify({
     chatId, deliveryId: 'delivery', turnId: 't1', exp: Date.now() / 1000 + 60,
   })).toString('base64url') + '.fixture';
+  return { session, server, url, key, emit, heard, agent, start };
+}
+
+it('refuses absent or revoked Front authority without starting protected work', async () => {
+  const { session, server, url, key, emit, heard } = await managedFront();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'));
+  vi.useFakeTimers();
+  try {
+    expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(true);
+    expect(await session.expired?.(url, server)).toBe(true);
+    session.sendMessage('t1', 'wake');
+    await vi.advanceTimersByTimeAsync(9_001);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(heard).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledWith('chat', expect.objectContaining({ type: 'chat/error', turnId: 't1' }));
+    expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    session.close();
+    fetch.mockRestore();
+  }
+});
+
+it('revokes Front authority while the Back is working, before a reply can be posted', async () => {
+  const { session, server, url, key, emit, heard } = await managedFront();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: {} }))
+    .mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: 'question' }] } }));
+  try {
+    expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(true);
+    session.sendMessage('t1', 'wake');
+    await vi.waitFor(() => expect(heard).toHaveBeenCalledTimes(1));
+    const grant = (heard.mock.calls[0]![1] as TurnHandle).managed!;
+    expect(grant.current()).toBe(true);
+    expect(await session.expired?.(url, server)).toBe(true);
+    expect(grant.current()).toBe(false);
+    await expect(grant.reply('late')).rejects.toThrow('Ineligible');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(emit).toHaveBeenCalledWith('chat', expect.objectContaining({ type: 'chat/error', turnId: 't1' }));
+  } finally {
+    session.close();
+    fetch.mockRestore();
+  }
+});
+
+it('keeps the authenticated target on the original Front and cancels a read before it can wake a Back', async () => {
+  const { session, server, url, key, heard } = await managedFront();
   expect(await session.authenticated?.(url, key('elsewhere'), server)).toBe(false);
   expect(await session.authenticated?.(url, key(CHAT_OWN), 'wrong')).toBe(false);
-  expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(true);
   const read = Promise.withResolvers<Response>();
   const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: {} })).mockReturnValueOnce(read.promise);
   try {
     session.sendMessage('t1', 'wake');
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(true);
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
     expect(await session.sendSteeringMessage?.({ id: 's', text: 'replace the ask' })).toBe(false);
     session.abort();
