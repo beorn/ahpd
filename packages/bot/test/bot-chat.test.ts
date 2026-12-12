@@ -1938,11 +1938,40 @@ async function managedFront() {
   const session = await agent.create(start);
   const server = session.customizations?.()[0]?.id as string;
   expect(server).toBeTruthy();
-  const key = (chatId: string) => 'fixture.' + Buffer.from(JSON.stringify({
-    chatId, deliveryId: 'delivery', turnId: 't1', exp: Date.now() / 1000 + 60,
+  const key = (chatId: string, turnId = 't1') => 'fixture.' + Buffer.from(JSON.stringify({
+    chatId, deliveryId: 'delivery-' + turnId, turnId, exp: Date.now() / 1000 + 60,
   })).toString('base64url') + '.fixture';
   return { session, server, url, key, emit, heard, store, fronts };
 }
+
+it('continues the same managed conversation after a provider change between turns', async () => {
+  const { session, server, url, key, heard, store } = await managedFront();
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  const providers: string[] = [];
+  heard.mockImplementation((message: ChatMessage, handle: TurnHandle) => {
+    providers.push(store.get(message.bot)?.provider ?? 'default');
+    handle.complete(message.text);
+  });
+  const send = async (id: string) => {
+    fetch.mockResolvedValueOnce(Response.json({ result: {} }))
+      .mockResolvedValueOnce(Response.json({ result: { content: [{ type: 'text', text: id }] } }));
+    await session.authenticated?.(url, key(CHAT_OWN, id), server);
+    session.sendMessage(id, 'wake');
+    await vi.waitFor(() => expect(heard).toHaveBeenCalledWith(
+      expect.objectContaining({ turnId: id, session: HELD, chat: CHAT_OWN, bot: 'backer', text: id }),
+      expect.anything(),
+    ));
+  };
+  try {
+    await send('first');
+    await store.put({ ...store.get('backer')!, provider: 'second' });
+    await send('next');
+    expect(providers).toEqual(['default', 'second']);
+  } finally {
+    session.close();
+    fetch.mockRestore();
+  }
+});
 
 it('refuses absent or revoked Front authority without starting protected work', async () => {
   const { session, server, url, key, emit, heard } = await managedFront();

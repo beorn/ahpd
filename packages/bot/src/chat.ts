@@ -1081,9 +1081,17 @@ export function botChatAgent(
       if (!service) return heard(message, handle);
       const held = open;
       if (held && held.id === message.turnId) {
+        // A provider edit between turns keeps the talk. Hold the record for
+        // this turn only, so the next message picks up the new provider.
+        const record = store.get(bot.id);
+        if (!record || record.createdAt !== bot.createdAt || record.owner !== bot.owner ||
+            record.workspace !== bot.workspace || record.computer !== bot.computer) {
+          handle.fail?.('The original bot is no longer available for this talk');
+          return;
+        }
         void service.wake(message, () => {
           if (open !== held) return false;
-          if (store.get(bot.id) === bot) return true;
+          if (store.get(bot.id) === record) return true;
           handle.fail?.('The bot changed during its authenticated turn');
           handle.onCancel?.(start.uri, held.id);
           return false;

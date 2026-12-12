@@ -82,6 +82,9 @@ WHEN the bot changes during a protected read
 THEN the original turn fails without handing its text to the replacement.
 Late work from a cancelled turn cannot open a spontaneous turn or cancel the next occupant of a reused Back.
 
+WHEN the same bot changes provider between turns
+THEN the next message continues in the same Front using the current bot record.
+
 WHEN the root Back takes that wake and makes one explicit `post_message` call
 AND the backend supplies the executing call id and the host confirms one matching live call on that turn
 AND the Back finishes successfully while the grant still holds
