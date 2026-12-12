@@ -164,6 +164,7 @@ async function sitting(
   const owners = new Map<string, Owner>([[CHAT, PERSON]]);
   /** The turn running in a Back chat, where a case names one. */
   const running = new Map<string, string>();
+  const posts = new Map<string, string[]>();
   const starts: { session: string; wanted: ChatRequest }[] = [];
   const sent: { channel: string; action: Bag }[] = [];
   const problems: string[] = [];
@@ -210,7 +211,7 @@ async function sitting(
     },
     look: async (chat) => {
       const turn = running.get(chat);
-      return { chat, ...(turn === undefined ? {} : { turn }) };
+      return { chat, posts: posts.get(chat) ?? [], ...(turn === undefined ? {} : { turn }) };
     },
     send: async (channel, action) => {
       sent.push({ channel, action });
@@ -222,7 +223,7 @@ async function sitting(
   }, 'post', 'text', agentChange);
 
   return {
-    wake, current: currentBacks(() => currentRows), backs, fronts, starts, sent, problems, running, store, during, chats, owners,
+    wake, current: currentBacks(() => currentRows), backs, fronts, starts, sent, problems, running, posts, store, during, chats, owners,
     refuseStart: (line: string) => { startRefusal = line; },
     /** Hold every start from here, and answer with what lets them go. */
     holdStart: (): (() => void) => {
@@ -755,4 +756,55 @@ it('reads the current Back off its row in another daemon', async () => {
   const rows = await records.collection('backs');
   await currentBacks(() => rows).put('backer', MAIN, { chat: SECOND, agent: 'pi', model: '' });
   expect(await currentBacks(() => rows).get('backer', MAIN)).toEqual({ chat: SECOND, agent: 'pi', model: '' });
+});
+
+it('commits only the root Back call for the original queued turn after successful completion', async () => {
+  const one = await sitting();
+  const said = turn();
+  const replies: string[] = [];
+  said.handle.managed = { current: () => true, reply: async text => { replies.push(text); } };
+  await one.wake.woken(message('t1', 'ask'), said.handle);
+  const source = { toolCallId: 'call', turn: () => 'r1' };
+  one.running.set(BACK, 'r1');
+  one.posts.set(BACK, ['call']);
+  one.wake.taken(BACK, 'r1', 'not-our-queue');
+  expect(await one.wake.post(CHAT, BACK, 'unrelated', source)).toBe(false);
+  one.wake.taken(BACK, 'r1', String(one.sent[0]?.action['id']));
+  expect(await one.wake.post(CHAT, BACK, 'worker', { ...source, from: 'worker' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'missing')).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'previous', { ...source, turn: () => 'old' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'wrong', { ...source, toolCallId: 'other' })).toBe(false);
+  expect(await one.wake.post(CHAT, BACK, 'answer', source)).toBe(true);
+  expect(replies).toEqual([]);
+  one.wake.finished(BACK, 'old', undefined, 'old');
+  expect(replies).toEqual([]);
+  one.wake.finished(BACK, 'ignore', undefined, 'r1');
+  one.wake.finished(BACK, 'again', undefined, 'r1');
+  await Promise.resolve();
+  expect(replies).toEqual(['answer']);
+  expect(said.endings).toEqual(['ended']);
+});
+
+it('keeps a reused Back silent on stale calls, duplicate posts, failed turns and absent posts', async () => {
+  const one = await sitting();
+  const replies: string[] = [];
+  for (const mode of ['duplicate', 'failed', 'silent', 'cancelled']) {
+    const said = turn();
+    let current = true;
+    said.handle.managed = { current: () => current, reply: async text => { replies.push(text); } };
+    await one.wake.woken(message(mode, 'ask'), said.handle);
+    one.running.set(BACK, mode);
+    one.posts.set(BACK, [mode]);
+    one.wake.taken(BACK, mode, String(one.sent.at(-1)?.action['id']));
+    const source = { toolCallId: mode, turn: () => mode };
+    if (mode !== 'silent') {
+      const post = one.wake.post(CHAT, BACK, 'answer', source);
+      if (mode === 'cancelled') current = false;
+      expect(await post).toBe(current);
+    }
+    if (mode === 'duplicate') expect(await one.wake.post(CHAT, BACK, 'again', source)).toBe(false);
+    one.wake.finished(BACK, 'fallback', mode === 'failed' ? 'failed' : undefined, mode);
+    if (current) expect(said.failures).toHaveLength(1);
+  }
+  expect(replies).toEqual([]);
 });

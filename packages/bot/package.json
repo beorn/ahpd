@@ -93,6 +93,18 @@
       "type": "object",
       "properties": {
         "root": { "type": "string", "description": "Folder for bot workspaces, one '<root>/<slug>' per bot. Defaults to '~/.bots'. Cannot be inside the configuration folder." },
+        "frontTools": {
+          "type": "object",
+          "description": "Use authenticated Front turns for one bot on a configured loopback server.",
+          "required": ["bot", "server", "read", "reply"],
+          "additionalProperties": false,
+          "properties": {
+            "bot": { "type": "string" },
+            "server": { "type": "string" },
+            "read": { "type": "string" },
+            "reply": { "type": "string" }
+          }
+        },
         "mainTurnPostMessageAbsent": {
           "type": "string",
           "description": "What the bot's chat shows when its work session ends without post_message. 'post' (default) shows the session's last words; 'notice' shows a notice; 'silence' shows nothing; 'postNotice' shows the last words, or the notice when there are none."

@@ -3,7 +3,7 @@ import { idOf, openLink, reason } from '@ahpd/sdk';
 import { contextBlock, timeWithOffset } from './context.js';
 import { prepareFolder } from './folder.js';
 import { backTitle, CHAT_PROVIDER, namedBy, NOT_ITS_OWN_FRONT, userOf } from './names.js';
-import type { Bag, ChatRequest, Owner } from '@ahpd/sdk';
+import type { Bag, ChatRequest, Owner, ToolCall } from '@ahpd/sdk';
 import type { ChatMessage, TurnHandle } from './chat.js';
 import type { BackSessions, FrontSessions, CurrentBacks } from './names.js';
 import { folderHere } from './record.js';
@@ -46,6 +46,8 @@ import type { BotStore } from './store.js';
 
 /** One Back chat, as the host answers it. */
 export interface Looked {
+  /** Running post_message calls recorded on this chat's active turn. */
+  posts?: string[];
   /** The Back chat: where a message is sent. */
   chat: string;
   /** The turn running in it, where one is: what a stop of the Front turn cancels. */
@@ -142,6 +144,10 @@ export interface WakeSeams {
 
 /** The Front's open turn that one Back chat is answering. */
 export interface Answering {
+  /** Only the Back turn that took the original queue entry can answer it. */
+  sourceTurn?: string;
+  answer?: string;
+  duplicate?: boolean;
   /** The session of the Front, which the Back chat is a chat of. */
   session: string;
   /** The turn in it that stays open until the work is answered. */
@@ -289,7 +295,7 @@ export interface Wake {
    * Add an answer to the Front turn the chat reaches, opening one where none
    * waits. False for a chat that is under no Front.
    */
-  post(session: string, chat: string, text: string): Promise<boolean>;
+  post(session: string, chat: string, text: string, source?: Pick<ToolCall, 'turn' | 'toolCallId' | 'from'>): Promise<boolean>;
   /**
    * A turn of the Back's own ended, one no message of this wake and no person
    * sent, such as the one the harness starts when a background task ends. Its
@@ -319,7 +325,7 @@ export interface Wake {
    * `failed` is the sentence a turn that failed ended with, and the main turn
    * fails with it.
    */
-  finished(backChat: string, text: string, failed?: string): void;
+  finished(backChat: string, text: string, failed?: string, sourceTurn?: string): void;
   /**
    * The connectors one session may use, by alias, read live.
    *
@@ -559,9 +565,28 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
     },
   });
 
-  const finished = (backChat: string, text: string, failed?: string): void => {
+  const finished = (backChat: string, text: string, failed?: string, sourceTurn?: string): void => {
     const held = answering.get(backChat);
     if (held === undefined) return;
+    const grant = held.handle.managed;
+    if (grant !== undefined) {
+      if (!sourceTurn || held.sourceTurn !== sourceTurn) return;
+      // Claim before the first await. No second completion can spend the same wake.
+      answering.delete(backChat);
+      if (!grant.current()) return;
+      const refused = failed ?? (held.duplicate ? 'Duplicate post_message' :
+        !held.answer ? 'No eligible post_message' : undefined);
+      if (refused !== undefined || !held.answer) {
+        held.handle.fail?.(refused ?? 'No eligible post_message');
+        return;
+      }
+      void grant.reply(held.answer).then(() => {
+        if (grant.current()) held.handle.complete();
+      }, (error: unknown) => {
+        if (grant.current()) held.handle.fail?.(reason(error));
+      });
+      return;
+    }
     // A message this wake sent still waits there, and the main turn is
     // answered by the turn it becomes; the ending is kept for the case where
     // that message is dropped.
@@ -682,9 +707,27 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
 
     ours,
 
-    post: async (session, chat, text) => {
+    post: async (session, chat, text, source) => {
+      const held = answering.get(chat);
+      const grant = held?.handle.managed;
+      if (held !== undefined && grant !== undefined) {
+        const turn = held.sourceTurn;
+        const id = source?.toolCallId;
+        if (!turn || !id || source.from !== undefined || !text.trim() ||
+          session !== held.session || held.chat !== chat || source.turn() !== turn || !grant.current()) return false;
+        const state = await seams.look(chat);
+        if (answering.get(chat) !== held || !grant.current() || source.turn() !== turn ||
+          state.chat !== chat || state.turn !== turn || state.posts?.filter(one => one === id).length !== 1) return false;
+        if (held.answer !== undefined) {
+          held.duplicate = true;
+          return false;
+        }
+        held.answer = text;
+        held.handle.responsePart(text);
+        return true;
+      }
       const found = await reach(session, chat);
-      if (found === undefined) return false;
+      if (found === undefined || found.held.handle.managed !== undefined) return false;
       found.held.posted = true;
       found.held.handle.responsePart(text);
       await settle(found.back);
@@ -720,6 +763,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
        */
       const backs = [...answering].filter(([, held]) => held.session === session && held.turnId === turnId);
       for (const [back, held] of backs) {
+        if (held.handle.managed !== undefined && answering.get(back) === held) answering.delete(back);
         if (pending === undefined) await removePendingMessages(back, held.waiting);
         await cancelSubagent(back);
       }
@@ -755,7 +799,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
 
     posted: (backChat, text) => {
       const held = answering.get(backChat);
-      if (held === undefined) return false;
+      if (held === undefined || held.handle.managed !== undefined) return false;
       // The turn stays held: the back turn is still running, and its end is
       // what ends the main turn.
       held.posted = true;
@@ -766,6 +810,13 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
     finished,
 
     woken: async (message, handle) => {
+      if (handle.managed && (message.steering !== undefined || !handle.managed.current())) {
+        if (message.steering !== undefined) {
+          seams.problem('A managed wake cannot accept steering');
+          handle.steeringConsumed?.(message.steering);
+        }
+        return;
+      }
       // On its way from here, so a stop of the main turn meanwhile finds it.
       const key = `${message.session} ${message.turnId}`;
       const delivery = delivering.get(key) ?? { count: 0, stopped: false };
@@ -872,6 +923,7 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
          * turn, the messages it sent still waiting, and the ending they hold.
          */
         const before = answering.get(back);
+        if (handle.managed && !handle.managed.current()) return;
         const same = before !== undefined && before.handle === handle && before.turnId === message.turnId;
         // A steer goes into the back turn that already answers this main turn,
         // so it is waited on only while it is being sent.
@@ -949,6 +1001,11 @@ export function botWake(seams: WakeSeams, absent: MainTurnAbsence = 'post', cont
     taken: (backChat, backTurn, queuedMessageId) => {
       const held = answering.get(backChat);
       if (held === undefined) return;
+      if (held.handle.managed) {
+        if (!queuedMessageId || !held.waiting.has(queuedMessageId) || held.sourceTurn ||
+          !held.handle.managed.current()) return;
+        held.sourceTurn = backTurn;
+      }
       // A turn of the session runs again, and its own end is the one that counts.
       delete held.ended;
       if (queuedMessageId !== undefined) {

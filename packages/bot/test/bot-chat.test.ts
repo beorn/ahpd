@@ -1918,3 +1918,44 @@ it('runs the next message of an open talk on the agent an edit names, and back o
   expect(talk.snapshot.state.chats).toHaveLength(4);
 });
 
+
+it('keeps the authenticated target on the original Front and cancels a read before it can wake a Back', async () => {
+  const { host, configDir, records } = made({}, ['session:trust']);
+  const client = await anyone(host);
+  await client.handle({ method: 'x-ahpd/bots/put', params: { id: 'backer', record: { name: 'Backer' }, createOnly: true } });
+  const store = botStore(await records.collection('bots'), await records.collection('bots-gone'), () => {}, { yaml: { parseYaml, stringifyYaml } });
+  await store.ready();
+  const url = 'http://127.0.0.1:7041/mcp';
+  const start = {
+    uri: HELD, chatUri: CHAT_OWN, sessionConversation: true, settings: { bot: 'backer' },
+    mcpServers: { local: { type: 'http', url } }, schema: () => ({}), emit: () => {},
+  } as unknown as Start;
+  const heard = vi.fn();
+  const agent = botChatAgent(configDir, store, heard, undefined, undefined, undefined,
+    { bot: 'backer', server: 'local', read: 'question', reply: 'reply' });
+  const session = await agent.create(start);
+  const server = session.customizations?.()[0]?.id as string;
+  expect(server).toBeTruthy();
+  const key = (chatId: string) => 'fixture.' + Buffer.from(JSON.stringify({
+    chatId, deliveryId: 'delivery', turnId: 't1', exp: Date.now() / 1000 + 60,
+  })).toString('base64url') + '.fixture';
+  expect(await session.authenticated?.(url, key('elsewhere'), server)).toBe(false);
+  expect(await session.authenticated?.(url, key(CHAT_OWN), 'wrong')).toBe(false);
+  expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(true);
+  const read = Promise.withResolvers<Response>();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ result: {} })).mockReturnValueOnce(read.promise);
+  try {
+    session.sendMessage('t1', 'wake');
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    expect(await session.sendSteeringMessage?.({ id: 's', text: 'replace the ask' })).toBe(false);
+    session.abort();
+    read.resolve(Response.json({ result: { content: [{ type: 'text', text: 'late' }] } }));
+    await headTaken();
+    expect(heard).not.toHaveBeenCalled();
+    expect(await session.authenticated?.(url, key(CHAT_OWN), server)).toBe(false);
+  } finally {
+    session.close();
+    fetch.mockRestore();
+  }
+});
+

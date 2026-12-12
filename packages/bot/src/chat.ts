@@ -8,6 +8,7 @@ import { mayChat, mayRead } from './provider.js';
 import type { BotRecord } from './record.js';
 import type { BotStore } from './store.js';
 import type { Talks } from './talks.js';
+import { frontService, type frontTools } from './front.js';
 
 /**
  * A chat with a bot: a session of its own that runs no model.
@@ -151,6 +152,8 @@ export interface ChatMessage {
  * says to a bot reaches the session that does the work.
  */
 export interface TurnHandle {
+  /** Private to the original managed wake. Displayed text never enters this path. */
+  managed?: { current(): boolean; reply(text: string): Promise<void> };
   /**
    * Complete the open turn, the protocol's `chat/turnComplete`: with this as its
    * answer where one is given, and with what `responsePart` gave it otherwise.
@@ -576,6 +579,7 @@ export function botChatAgent(
   cancelled?: (session: string, turnId: string) => void,
   talks?: Talks,
   fronts?: Map<string, TurnHandle>,
+  tools?: ReturnType<typeof frontTools>,
 ): Agent<Promise<Session>> {
   /**
    * One chat: the turns it holds and the bot it is a chat with.
@@ -638,6 +642,11 @@ export function botChatAgent(
     const listed = new Map<string, Bag>();
 
     const touch = (): void => { modified = new Date().toISOString(); };
+    const service = tools?.bot === bot.id && start.sessionConversation === true
+      ? frontService(start, tools, turn => turns.some(one => one.id === turn) || open?.id === turn)
+      : undefined;
+    const customizations = () => service === undefined ? start.seedCustomizations ?? []
+      : [...start.seedCustomizations ?? [], service.target];
 
     /**
      * `SessionStatus`: an open turn is `InProgress`, because the chat is
@@ -871,6 +880,7 @@ export function botChatAgent(
      * https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/reducer.ts#L172-L211
      */
     const finish = (held: OpenTurn, state: Ending, parts: Bag[]): void => {
+      service?.end(held.id);
       open = undefined;
       /*
        * A steer the work behind the turn holds and never took in is over with
@@ -1066,7 +1076,14 @@ export function botChatAgent(
         talks.keep(bot.id, talk.owner, start.uri).catch(() => {});
       }
       : undefined;
-    if (heard !== undefined) handle.onMessage = (message) => { lastUsed?.(); heard(message, handle); };
+    if (heard !== undefined) handle.onMessage = (message) => {
+      lastUsed?.();
+      if (!service) return heard(message, handle);
+      const held = open;
+      if (held && held.id === message.turnId) {
+        void service.wake(message, () => open === held && store.get(bot.id) === bot, handle, heard);
+      }
+    };
     /*
      * The turn a restart left open is handed to the listener as a new one is,
      * once the host holds the chat this create answers: the bot is woken
@@ -1170,7 +1187,8 @@ export function botChatAgent(
       // beside the host's. Empty lists are real answers.
       models: () => [],
       agentId: () => id,
-      customizations: () => start.seedCustomizations ?? [],
+      customizations,
+      ...(service ? { authenticated: service.authenticated, expired: service.expired } : {}),
 
       // The turns that are over. One still open is not here: it is what
       // `chatState().activeTurn` is for, as it is for every other backend.
@@ -1192,7 +1210,7 @@ export function botChatAgent(
         defaultChat: start.chatUri,
         chats: [{ resource: start.chatUri, title: bot.name }],
         workingDirectories: [uriOf(bot.workspace)],
-        customizations: start.seedCustomizations ?? [],
+        customizations: customizations(),
         // The schema *and* what is in force: a client reads
         // `config.schema.properties` to know which controls to draw and
         // `config.values` to know where each one sits.
@@ -1272,6 +1290,7 @@ export function botChatAgent(
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/agent.ts#L1943-L1948
        */
       sendSteeringMessage: ({ id: pendingId, text, attachments, from }) => {
+        if (service) return false;
         const held = open;
         if (held === undefined || handle.onMessage === undefined) return false;
         const message = messageOf(text, from, undefined, attachments);
@@ -1389,7 +1408,10 @@ export function botChatAgent(
       settings: () => ({ ...start.settings }),
 
       // Nothing runs between turns: no process to stop and no timer to clear.
-      close: () => { if (fronts?.get(start.chatUri) === handle) fronts.delete(start.chatUri); },
+      close: () => {
+        service?.close();
+        if (fronts?.get(start.chatUri) === handle) fronts.delete(start.chatUri);
+      },
     };
   }
 
