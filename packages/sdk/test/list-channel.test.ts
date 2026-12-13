@@ -5,7 +5,7 @@ import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
 import { LIST_REFUSAL, listRefusal, refusalOf } from '../src/lists/refusal.js';
 import { RpcError } from '../src/rpc.js';
 import { sdkVersion } from '../src/version.js';
-import type { ListKindHandle, ListRow } from '../src/types/lists.js';
+import type { ListKindHandle, ListQuery, ListRow } from '../src/types/lists.js';
 import type { LoaderContext, ServedChannel } from '../src/types/plugin.js';
 import type { Principal } from '../src/types/users.js';
 
@@ -25,16 +25,17 @@ const holding = (grants: string[]): Principal => ({ id: 'ana', roles: [], can: (
 const TODO_SCHEMA = {
   type: 'object',
   required: ['title'],
-  properties: { title: { type: 'string' }, done: { type: 'boolean' } },
+  properties: { title: { type: 'string' }, done: { type: 'boolean' }, node: { type: 'string' } },
 };
 
 /** The two plugins, the fold, the command, and what each subscriber was sent. */
-function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean } = {}) {
+function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean; page?: number; honorPage?: boolean } = {}) {
   const todos = new Map<string, ListRow>([
-    ['t-milk', { id: 't-milk', owner: 'user:ana', record: { title: 'Buy milk', done: false } }],
-    ['t-bob', { id: 't-bob', owner: 'user:ana', record: { title: 'Call Bob', done: true } }],
+    ['t-milk', { id: 't-milk', owner: 'user:ana', record: { title: 'Buy milk', done: false, node: 'pm/plan' } }],
+    ['t-bob', { id: 't-bob', owner: 'user:ana', record: { title: 'Call Bob', done: true, node: 'pm/other' } }],
   ]);
   const invoked: string[] = [];
+  const pages: (ListQuery['page'])[] = [];
   let handle: ListKindHandle | undefined;
   let next = 0;
   const { host: todoPlugin, contribution: todoContribution } = pluginHost('todos', context());
@@ -42,10 +43,11 @@ function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean } = {})
     name: 'todo',
     channel: 'x-ahpd-todos',
     title: 'Todos',
-    filters: [{ field: 'done', type: 'boolean' }],
+    filters: [{ field: 'done', type: 'boolean' }, { field: 'node', type: 'text' }],
     search: ['title'],
     sorts: ['title'],
     defaultSort: 'title',
+    ...(options.page === undefined ? {} : { page: { size: options.page } }),
   });
   handle = todoPlugin.registerKind({
     channel: 'x-ahpd-todos',
@@ -57,7 +59,22 @@ function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean } = {})
       { id: 'reopen', label: 'Not done', offered: (record) => record['done'] === true },
     ],
     rows: {
-      list: (query) => [...todos.values()].filter((row) => (query.filters['done'] ?? []).every((value) => String(row.record['done']) === value)),
+      list: (query) => {
+        pages.push(query.page);
+        let rows = [...todos.values()].filter((row) => (query.filters['done'] ?? []).every((value) => String(row.record['done']) === value));
+        // A kind that keeps its rows elsewhere reads only its own page, as a source with a cursor does.
+        if (options.honorPage === true && query.page !== undefined) {
+          const sort = query.sort ?? 'title';
+          const way = sort.startsWith('-') ? -1 : 1;
+          const after = query.page.after;
+          rows = rows
+            .filter((row) => after === undefined
+              || way * String(row.record[sort.replace(/^-/, '')]).localeCompare(String(after.value)) > 0
+              || (String(row.record[sort.replace(/^-/, '')]) === String(after.value) && row.id.localeCompare(after.id) > 0))
+            .slice(0, query.page.size);
+        }
+        return rows;
+      },
       read: (id) => todos.get(id),
     },
     invoke: (operation, row, input) => {
@@ -115,7 +132,7 @@ function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean } = {})
     method.handle({ channel: 'x-ahpd-todos://', operationId, ...extra }, holding(['todo:put', 'todo:delete']), 'c1');
   /** Let the reads a changed starts settle. */
   const settle = async (): Promise<void> => { for (let n = 0; n < 5; n += 1) await Promise.resolve(); };
-  return { folded, channel, subscribe, invoke, invoked, sent, settle, todos };
+  return { folded, channel, subscribe, invoke, invoked, sent, settle, todos, pages };
 }
 
 it('answers a snapshot with the rows of both kinds, in the default sort, each with its kind and operations', async () => {
@@ -123,8 +140,8 @@ it('answers a snapshot with the rows of both kinds, in the default sort, each wi
   const state = await subscribe('x-ahpd-todos://');
   expect(state['records']).toEqual([
     { id: 'i-1', kind: 'issue', record: { title: 'A broken build', priority: 'high' }, operations: ['issue/update', 'issue/remove'] },
-    { id: 't-milk', kind: 'todo', owner: 'user:ana', record: { title: 'Buy milk', done: false }, operations: ['todo/update', 'todo/remove', 'todo/complete'] },
-    { id: 't-bob', kind: 'todo', owner: 'user:ana', record: { title: 'Call Bob', done: true }, operations: ['todo/update', 'todo/remove', 'todo/reopen'] },
+    { id: 't-milk', kind: 'todo', owner: 'user:ana', record: { title: 'Buy milk', done: false, node: 'pm/plan' }, operations: ['todo/update', 'todo/remove', 'todo/complete'] },
+    { id: 't-bob', kind: 'todo', owner: 'user:ana', record: { title: 'Call Bob', done: true, node: 'pm/other' }, operations: ['todo/update', 'todo/remove', 'todo/reopen'] },
   ]);
   expect(state['operations']).toEqual([{ id: 'todo/create', status: 'idle' }, { id: 'issue/create', status: 'idle' }]);
 });
@@ -135,6 +152,110 @@ it('leaves out the rows of a kind with no done field while done is set, and refu
   expect((state['records'] as { id: string }[]).map((one) => one.id)).toEqual(['t-bob']);
   await expect(subscribe('x-ahpd-todos://?colour=red')).rejects.toThrow(/no filter colour/);
   await expect(subscribe('x-ahpd-todos://?sort=priority')).rejects.toThrow(/sorts by title, not priority/);
+});
+
+// hh #42497 step 2: a text filter matches a field's whole value, so a list is read "under this node"; a kind that
+// lacks the field takes no part in the query, as it does for every filter.
+it('filters by a text field, equal to the value asked, and leaves out a kind with no such field', async () => {
+  const { subscribe } = served();
+  const ids = (state: Record<string, unknown>) => (state['records'] as { id: string }[]).map((one) => one.id);
+  expect(ids(await subscribe('x-ahpd-todos://?node=pm%2Fplan'))).toEqual(['t-milk']);
+  expect(ids(await subscribe('x-ahpd-todos://?node=pm'))).toEqual([]);
+  expect(ids(await subscribe('x-ahpd-todos://?node=pm%2Fplan,pm%2Fother'))).toEqual(['t-milk', 't-bob']);
+});
+
+// hh #42497 step 3: a list that declares a page answers one page and an opaque cursor for the next; the page merges
+// every kind in one order, keyed so no row repeats or goes missing across a page boundary.
+it('answers one page of the merged list, then the rest after its opaque cursor', async () => {
+  const { subscribe, pages } = served({ page: 2 });
+  const ids = (state: Record<string, unknown>) => (state['records'] as { id: string }[]).map((one) => one.id);
+  const first = await subscribe('x-ahpd-todos://');
+  expect(ids(first)).toEqual(['i-1', 't-milk']);
+  // Each kind is asked one row past the page, so the host can tell there is more; the todo kind's first page starts at
+  // the beginning, and its second at the last todo it sent.
+  expect(pages[0]).toEqual({ size: 3 });
+  const cursor = first['nextCursor'];
+  expect(typeof cursor).toBe('string');
+  const second = await subscribe(`x-ahpd-todos://?cursor=${encodeURIComponent(String(cursor))}`);
+  expect(ids(second)).toEqual(['t-bob']);
+  expect(pages[1]).toMatchObject({ size: 3, after: { value: 'Buy milk', id: 't-milk' } });
+  expect(second).not.toHaveProperty('nextCursor');
+  const whole = await served({ page: 3 }).subscribe('x-ahpd-todos://');
+  expect(whole).not.toHaveProperty('nextCursor');
+});
+
+it('keeps one order across pages when two rows carry the same sort value', async () => {
+  const { subscribe, todos } = served({ page: 1 });
+  todos.set('t-milk', { ...todos.get('t-milk')!, record: { ...todos.get('t-milk')!.record, title: 'A broken build' } });
+  const ids = (state: Record<string, unknown>) => (state['records'] as { id: string }[]).map((one) => one.id);
+  const seen: string[] = [];
+  let uri = 'x-ahpd-todos://';
+  for (let pages = 0; pages < 4; pages += 1) {
+    const state = await subscribe(uri);
+    seen.push(...ids(state));
+    const cursor = state['nextCursor'];
+    if (typeof cursor !== 'string') break;
+    uri = `x-ahpd-todos://?cursor=${encodeURIComponent(cursor)}`;
+  }
+  expect(seen).toEqual(['i-1', 't-milk', 't-bob']);
+});
+
+it('asks each kind for its own page after where it stopped, so a source that pages reads no row twice', async () => {
+  const { subscribe, pages } = served({ page: 1, honorPage: true });
+  const ids = (state: Record<string, unknown>) => (state['records'] as { id: string }[]).map((one) => one.id);
+  const seen: string[] = [];
+  let uri = 'x-ahpd-todos://';
+  for (let count = 0; count < 4; count += 1) {
+    const state = await subscribe(uri);
+    seen.push(...ids(state));
+    const cursor = state['nextCursor'];
+    if (typeof cursor !== 'string') break;
+    uri = `x-ahpd-todos://?cursor=${encodeURIComponent(cursor)}`;
+  }
+  expect(seen).toEqual(['i-1', 't-milk', 't-bob']);
+  expect(pages.map((one) => one?.after?.id)).toEqual([undefined, undefined, 't-milk']);
+});
+
+it('refuses a cursor from another query or a word it did not mint, and takes no cursor on a list that does not page', async () => {
+  const { subscribe } = served({ page: 2 });
+  const first = await subscribe('x-ahpd-todos://');
+  const cursor = encodeURIComponent(String(first['nextCursor']));
+  await expect(subscribe(`x-ahpd-todos://?sort=-title&cursor=${cursor}`)).rejects.toThrow(/not one a page/);
+  await expect(subscribe('x-ahpd-todos://?cursor=not-a-cursor')).rejects.toThrow(/not one a page/);
+  const { subscribe: unpaged } = served();
+  await expect(unpaged('x-ahpd-todos://?cursor=anything')).rejects.toThrow(/answers every row/);
+});
+
+it('tells a paged URI only about the rows its page holds, and the next page about the rows after it', async () => {
+  const { subscribe, invoke, sent, settle } = served({ page: 2 });
+  const firstUri = 'x-ahpd-todos://';
+  const first = await subscribe(firstUri);
+  const secondUri = `x-ahpd-todos://?cursor=${encodeURIComponent(String(first['nextCursor']))}`;
+  const second = await subscribe(secondUri);
+  expect((second['records'] as { id: string }[]).map((one) => one.id)).toEqual(['t-bob']);
+
+  sent.length = 0;
+  // "Bz" sorts after the first page's last row and before the second page's, so only the second page hears of it.
+  await invoke('todo/create', { input: { title: 'Bz', node: 'x' } });
+  await settle();
+  const addedOn = (uri: string) => sent.filter((one) => one.uri === uri && one.action['type'] === 'x-ahpd-todos/added').map((one) => one.action['id']);
+  expect(addedOn(firstUri)).toEqual([]);
+  expect(addedOn(secondUri)).toEqual(['t-1']);
+
+  sent.length = 0;
+  // "Aa" sorts before the first page's rows: the first page hears of it, and the second page's start bound leaves it out.
+  await invoke('todo/create', { input: { title: 'Aa' } });
+  await settle();
+  expect(addedOn(firstUri)).toEqual(['t-2']);
+  expect(addedOn(secondUri)).toEqual([]);
+
+  sent.length = 0;
+  // A row already on the first page changes; the second page is not told.
+  await invoke('todo/complete', { target: { id: 't-milk' } });
+  await settle();
+  const changedOn = (uri: string) => sent.filter((one) => one.uri === uri && one.action['type'] === 'x-ahpd-todos/changed').map((one) => one.action['id']);
+  expect(changedOn(firstUri).at(-1)).toBe('t-milk');
+  expect(changedOn(secondUri)).toEqual([]);
 });
 
 it('answers the other kind\'s rows when one kind throws', async () => {

@@ -18,14 +18,18 @@ import type { Principal } from './users.js';
 /**
  * How a filter matches a kind's field.
  *
- * `enum` matches a field with `enum`, and `boolean` a `boolean` field. `any`
- * matches a field that holds several values (an `array`): a row matches when
- * any one of its values is among those asked, so a row listed in two places
- * answers a query for either (hh #42498). `range` and `uri` are named so a
- * declaration reads as the brief writes it; they are refused until the step
- * that builds them.
+ * `enum` matches a field with `enum`, `boolean` a `boolean` field, and `text`
+ * a `string` field equal to one of the values asked, so a list is read under
+ * one node or one name (hh #42497 step 2). `any` matches a field that holds
+ * several values (an `array`): a row matches when any one of its values is
+ * among those asked, so a row listed in two places answers a query for either
+ * (hh #42498). `range` and `uri` are named so a declaration reads as the
+ * brief writes it; they are refused until the step that builds them.
  */
-export type ListFilterType = 'enum' | 'any' | 'range' | 'uri' | 'boolean';
+export type ListFilterType = 'enum' | 'any' | 'text' | 'range' | 'uri' | 'boolean';
+
+/** The largest page a list may declare: more is a snapshot dressed as a page, and a client draws a page at a time. */
+export const LIST_PAGE_MOST = 1000;
 
 /** One filter of a list: the field a query names, and how a kind's field matches it. */
 export interface ListFilter {
@@ -60,7 +64,12 @@ export interface ListDeclaration {
   sorts?: string[];
   /** The order with none asked: a field of `sorts`, with `-` for descending. */
   defaultSort?: string;
-  /** The page size. Refused until the step that builds the merged cursor. */
+  /**
+   * The page size. A snapshot then answers one page and a `nextCursor` for the
+   * next, which a client sends back as `?cursor=`; the cursor is the host's,
+   * and no client reads what it holds. Without it a snapshot holds every row
+   * of the query.
+   */
   page?: { size: number };
 }
 
@@ -75,6 +84,13 @@ export interface ListQuery {
   instances?: string[];
   search?: string;
   sort?: string;
+  /**
+   * The page asked for when the list declares one: at most `size` rows after
+   * `after` in the query's order. A kind that keeps its rows elsewhere pages
+   * at its source with it; a kind that answers more is cut by the host, so it
+   * may leave this unread.
+   */
+  page?: { size: number; after?: { value?: unknown; id: string } };
 }
 
 /** One row as a kind answers it: its id, who made it, and the fields of the kind's schema. */

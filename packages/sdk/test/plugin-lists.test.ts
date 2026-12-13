@@ -54,15 +54,19 @@ describe('registerList', () => {
     expect(() => host.registerList({} as never)).toThrow(/alpha.*registerList.*name/);
   });
 
-  it('refuses instances that are not a boolean, and a page, naming the step that builds it', () => {
+  it('refuses instances that are not a boolean, and a page size that is not a positive integer within the cap', () => {
     const { host } = pluginHost('alpha', context());
     expect(() => host.registerList(todoList({ instances: 'yes' as never }))).toThrow(/registerList.*instances/);
     expect(() => host.registerList(todoList({ name: 'todo-i', instances: true }))).not.toThrow();
-    expect(() => host.registerList(todoList({ page: { size: 50 } }))).toThrow(/registerList.*page.*merged cursor/);
+    expect(() => host.registerList(todoList({ name: 'todo-p', page: { size: 50 } }))).not.toThrow();
+    expect(() => host.registerList(todoList({ name: 'todo-0', page: { size: 0 } }))).toThrow(/registerList.*page.*size/);
+    expect(() => host.registerList(todoList({ name: 'todo-f', page: { size: 1.5 } }))).toThrow(/registerList.*page.*size/);
+    expect(() => host.registerList(todoList({ name: 'todo-m', page: { size: 1001 } }))).toThrow(/registerList.*page.*size/);
   });
 
-  it('refuses a range or uri filter, naming the step that builds it', () => {
+  it('takes a text filter, and refuses a range or uri filter, naming the step that builds it', () => {
     const { host } = pluginHost('alpha', context());
+    expect(() => host.registerList(todoList({ name: 'todo-t', filters: [{ field: 'node', type: 'text' }] }))).not.toThrow();
     expect(() => host.registerList(todoList({ filters: [{ field: 'createdAt', type: 'range' }] }))).toThrow(/filter createdAt.*range waits/);
     expect(() => host.registerList(todoList({ filters: [{ field: 'client', type: 'uri', channel: 'x-ahpd-clients' }] }))).toThrow(/filter client.*uri waits/);
     expect(() => host.registerList(todoList({ filters: [{ field: 'done', type: 'colour' as never }] }))).toThrow(/filter done type/);

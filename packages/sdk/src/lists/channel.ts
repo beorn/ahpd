@@ -26,6 +26,7 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { refusalOf } from './refusal.js';
 import { reason } from '../utils/values.js';
 import type { ChannelOperation, Operation, OperationStatus } from '../types/kinds.js';
+import { LIST_PAGE_MOST } from '../types/lists.js';
 import type { ListInstance, ListQuery, ListRow, ProcessLifecycle, ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
 import { onTeam } from '../channels/owners.js';
 import type { PluginChannel, ServedChannel } from '../types/plugin.js';
@@ -55,12 +56,110 @@ export interface ListServing {
   close(): Promise<void>;
 }
 
-/** The query a list URI asks, checked against what the list declares. */
-const queryOf = (list: ServedList, uri: string): ListQuery => {
+/** Where one row sits in a list's merged order: the value it was sorted by, and the key that breaks a tie. */
+interface PagePosition {
+  readonly value?: unknown;
+  readonly key: string;
+}
+
+/** One row of the merged list, with the kind that answered it. */
+interface PlacedRow {
+  readonly kind: ServedListKind;
+  readonly row: ServedRow;
+}
+
+/** The rows one paged URI holds: after the previous page's last position, through this page's last when another follows. */
+interface PageWindow {
+  readonly after?: PagePosition;
+  readonly through?: PagePosition;
+}
+
+/** A query a list URI asks, and the page it asks for: none when the list sends every row. */
+interface Asked {
+  readonly query: ListQuery;
+  readonly size: number | undefined;
+  readonly after: PagePosition | undefined;
+  readonly positions: readonly AskedPosition[];
+}
+
+/** Where one kind and instance stopped in the last page sent: the sort value and the id of its last row there. */
+interface AskedPosition {
+  readonly kind: string;
+  readonly instance?: string;
+  readonly value?: unknown;
+  readonly id: string;
+}
+
+/** The cursor's own version: one of another shape is refused rather than read as this one. */
+const CURSOR_VERSION = 1;
+
+const isPosition = (value: unknown): value is PagePosition =>
+  typeof value === 'object' && value !== null && typeof (value as { key?: unknown }).key === 'string';
+
+const isAskedPosition = (value: unknown): value is AskedPosition => {
+  if (typeof value !== 'object' || value === null) return false;
+  const held = value as Record<string, unknown>;
+  return typeof held['kind'] === 'string' && typeof held['id'] === 'string'
+    && (held['instance'] === undefined || typeof held['instance'] === 'string');
+};
+
+/** The query as a cursor compares it: filter and instance order do not matter, and an empty filter asks nothing. */
+const queryKey = (list: ServedList, query: ListQuery): string => JSON.stringify({
+  filters: Object.keys(query.filters).sort()
+    .filter((field) => (query.filters[field] ?? []).length > 0)
+    .map((field) => [field, [...(query.filters[field] ?? [])].sort()]),
+  sort: query.sort ?? list.defaultSort ?? null,
+  search: query.search === undefined || query.search === '' ? null : query.search,
+  instances: [...(query.instances ?? [])].sort(),
+});
+
+/** The refusal a cursor gets when it is not one this list minted for this query: read again from the start. */
+const cursorRefusal = (list: ServedList): RpcError =>
+  new RpcError(INVALID_PARAMS, `This cursor is not one a page of ${list.channel}:// answered for this query: read again from the start.`);
+
+/** The opaque cursor a page answers for the next: only the host reads what it holds. */
+const mintCursor = (list: ServedList, query: ListQuery, size: number, after: PagePosition | undefined, positions: readonly AskedPosition[]): string =>
+  Buffer.from(JSON.stringify({
+    v: CURSOR_VERSION,
+    list: list.name,
+    channel: list.channel,
+    query: queryKey(list, query),
+    size,
+    ...(after === undefined ? {} : { after }),
+    positions,
+  }), 'utf8').toString('base64url');
+
+/** Where the page a cursor asks for starts, after checking it is one this list minted for this query. */
+const readCursor = (list: ServedList, query: ListQuery, size: number, value: string): { after: PagePosition | undefined; positions: AskedPosition[] } => {
+  let held: unknown;
+  try { held = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')); }
+  catch { throw cursorRefusal(list); }
+  if (typeof held !== 'object' || held === null) throw cursorRefusal(list);
+  const cursor = held as Record<string, unknown>;
+  if (cursor['v'] !== CURSOR_VERSION
+    || cursor['list'] !== list.name
+    || cursor['channel'] !== list.channel
+    || cursor['query'] !== queryKey(list, query)
+    || cursor['size'] !== size) throw cursorRefusal(list);
+  const after = cursor['after'];
+  if (after !== undefined && !isPosition(after)) throw cursorRefusal(list);
+  const positions = cursor['positions'];
+  if (positions !== undefined && (!Array.isArray(positions) || positions.some((one) => !isAskedPosition(one)))) throw cursorRefusal(list);
+  return { after, positions: (positions ?? []) as AskedPosition[] };
+};
+
+/** The query a list URI asks, checked against what the list declares, and the page its cursor names. */
+const queryOf = (list: ServedList, uri: string): Asked => {
   const at = uri.indexOf('?');
   const params = new URLSearchParams(at < 0 ? '' : uri.slice(at + 1));
   const query: ListQuery = { filters: {} };
+  let cursor: string | undefined;
   for (const [key, value] of params) {
+    if (key === 'cursor') {
+      if (list.page === undefined) throw new RpcError(INVALID_PARAMS, `${list.channel}:// answers every row and takes no cursor`);
+      cursor = value;
+      continue;
+    }
     if (key === 'sort') {
       const field = value.startsWith('-') ? value.slice(1) : value;
       if (!(list.sorts ?? []).includes(field)) throw new RpcError(INVALID_PARAMS, `${list.channel}:// sorts by ${(list.sorts ?? []).join(', ') || 'nothing'}, not ${field}`);
@@ -82,7 +181,11 @@ const queryOf = (list: ServedList, uri: string): ListQuery => {
     }
     query.filters[key] = value.split(',').filter((one) => one !== '');
   }
-  return query;
+  if (list.page === undefined) return { query, size: undefined, after: undefined, positions: [] };
+  const size = Math.min(LIST_PAGE_MOST, Math.max(1, Math.floor(list.page.size)));
+  if (cursor === undefined) return { query, size, after: undefined, positions: [] };
+  const opened = readCursor(list, query, size, cursor);
+  return { query, size, after: opened.after, positions: opened.positions };
 };
 
 /** The fields a kind's schema marks `x-ahpd-live`, which what runs sets and no form writes. */
@@ -110,6 +213,7 @@ const takesPart = (list: ServedList, kind: ServedListKind, query: ListQuery): bo
     if (schema === undefined) return false;
     if (type === 'enum' && !Array.isArray(schema['enum'])) return false;
     if (type === 'boolean' && schema['type'] !== 'boolean') return false;
+    if (type === 'text' && !(schema['type'] === 'string' || (Array.isArray(schema['type']) && schema['type'].includes('string')))) return false;
     if (type === 'any' && schema['type'] !== 'array') return false;
   }
   if (query.search !== undefined && !(list.search ?? []).some((field) => fieldOf(kind, field) !== undefined)) return false;
@@ -204,6 +308,8 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   const running = new Map<string, { id: string; status: OperationStatus; error?: string }>();
   /** The ids last sent to each URI a subscriber was answered at. */
   const shown = new Map<string, Set<string>>();
+  /** The window each paged URI was answered with, so a change reaches only the page that holds it. */
+  const pageWindow = new Map<string, PageWindow>();
 
   /** The operations other plugins added onto a kind. */
   const addedOnto = (kind: ServedListKind): ServedListOperation[] => (list.operations ?? []).filter((one) => one.onto?.includes(kind.name) === true);
@@ -287,17 +393,56 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     };
   };
 
+  /** Where one row sits in the merged order: the sort value it is placed by, and the key that breaks a tie. */
+  const positionOf = (placed: PlacedRow, sort: string | undefined): PagePosition => ({
+    ...(sort === undefined ? {} : { value: placed.row.record[sort.replace(/^-/, '')] }),
+    key: `${placed.kind.name}\u0000${keyOf(placed.row)}`,
+  });
+
+  /** Order two positions as the query's sort does; the key breaks a tie, and is the whole order when nothing is sorted. */
+  const positionCompare = (left: PagePosition, right: PagePosition, sort: string | undefined): number => {
+    if (sort !== undefined) {
+      const byValue = compare(left.value, right.value) * (sort.startsWith('-') ? -1 : 1);
+      if (byValue !== 0) return byValue;
+    }
+    return left.key.localeCompare(right.key);
+  };
+
+  /** Whether a row comes after where one kind and instance stopped, in the query's order. */
+  const afterSource = (placed: PlacedRow, held: AskedPosition, sort: string | undefined): boolean => {
+    if (sort !== undefined) {
+      const byValue = compare(placed.row.record[sort.replace(/^-/, '')], held.value) * (sort.startsWith('-') ? -1 : 1);
+      if (byValue !== 0) return byValue > 0;
+    }
+    return placed.row.id.localeCompare(held.id) > 0;
+  };
+
   /** Every row a query asks for, from each kind that takes part, merged in the order asked. */
-  const rowsOf = async (query: ListQuery, reader: Principal | undefined): Promise<ServedRow[]> => {
+  const rowsOf = async (
+    query: ListQuery,
+    reader: Principal | undefined,
+    page: { size: number; positions: readonly AskedPosition[] } | undefined,
+  ): Promise<{ rows: PlacedRow[]; sources: { kind: ServedListKind; instance: string | undefined }[] }> => {
     const asked = kinds().filter((kind) => takesPart(list, kind, query))
       .flatMap((kind) => instancesOf(kind, reader, query.instances).map((instance) => ({ kind, instance })));
+    const sort = query.sort ?? list.defaultSort;
     const answers = await Promise.all(asked.map(async ({ kind, instance }) => {
+      const held = page?.positions.find((one) => one.kind === kind.name && one.instance === instance?.id);
       try {
+        // A kind that keeps its rows elsewhere pages at its source; one that answers more is cut below.
+        const askedFor = page === undefined ? query : {
+          ...query,
+          page: {
+            size: page.size + 1,
+            ...(held === undefined ? {} : { after: { ...(held.value === undefined ? {} : { value: held.value }), id: held.id } }),
+          },
+        };
         // A kind may answer more than the query asks; the snapshot keeps what matches() passes, as a change does.
-        return (await kind.rows.list(query, instance?.id, reader))
+        const placed = (await kind.rows.list(askedFor, instance?.id, reader))
           .map((row) => (instance === undefined ? row : { ...row, instance: instance.id }))
           .filter((row) => matches(list, row, query))
-          .map((row) => served(kind, row));
+          .map((row) => ({ kind, row: served(kind, row) }));
+        return held === undefined ? placed : placed.filter((one) => afterSource(one, held, sort));
       }
       catch (error) {
         // A refusal is the reader's answer, by the kind's own code and words: never an empty or partial list (hh #42497).
@@ -310,11 +455,37 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       }
     }));
     const rows = answers.flat();
-    const sort = query.sort ?? list.defaultSort;
-    if (sort === undefined) return rows;
-    const field = sort.replace(/^-/, '');
-    const way = sort.startsWith('-') ? -1 : 1;
-    return rows.sort((left, right) => way * compare(left.record[field], right.record[field]));
+    const sources = asked.map(({ kind, instance }) => ({ kind, instance: instance?.id }));
+    if (sort === undefined && page === undefined) return { rows, sources };
+    return { rows: [...rows].sort((left, right) => positionCompare(positionOf(left, sort), positionOf(right, sort), sort)), sources };
+  };
+
+  /** Where each kind and instance stopped in the page just sent: its last row there, or where it stopped before. */
+  const nextPositions = (
+    sources: readonly { kind: ServedListKind; instance: string | undefined }[],
+    page: readonly PlacedRow[],
+    before: readonly AskedPosition[],
+    sort: string | undefined,
+  ): AskedPosition[] => {
+    const last = new Map<string, PlacedRow>();
+    for (const one of page) last.set(`${one.kind.name}\u0000${one.row.instance ?? ''}`, one);
+    const positions: AskedPosition[] = [];
+    for (const source of sources) {
+      const placed = last.get(`${source.kind.name}\u0000${source.instance ?? ''}`);
+      if (placed !== undefined) {
+        const value = sort === undefined ? undefined : placed.row.record[sort.replace(/^-/, '')];
+        positions.push({
+          kind: source.kind.name,
+          ...(source.instance === undefined ? {} : { instance: source.instance }),
+          ...(value === undefined ? {} : { value }),
+          id: placed.row.id,
+        });
+        continue;
+      }
+      const held = before.find((one) => one.kind === source.kind.name && one.instance === source.instance);
+      if (held !== undefined) positions.push(held);
+    }
+    return positions;
   };
 
   /**
@@ -352,7 +523,10 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   /** The URIs a subscriber is on now; one nobody watches any more is forgotten. */
   const watched = (): string[] => {
     for (const uri of [...shown.keys()]) {
-      if ((servedChannel.subscribers?.(uri) ?? []).length === 0) shown.delete(uri);
+      if ((servedChannel.subscribers?.(uri) ?? []).length === 0) {
+        shown.delete(uri);
+        pageWindow.delete(uri);
+      }
     }
     return [...shown.keys()];
   };
@@ -366,16 +540,24 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     const found = await find(key, undefined);
     const { instance, id } = partsOf(key);
     const held = instance === undefined ? undefined : found?.kind.instances?.get(instance);
+    const row = found === undefined ? undefined : served(found.kind, found.row);
     for (const uri of watched()) {
       const ids = shown.get(uri)!;
-      let query: ListQuery;
-      try { query = queryOf(list, uri); }
+      let asked: Asked;
+      try { asked = queryOf(list, uri); }
       catch { continue; }
-      const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
+      const sort = asked.query.sort ?? list.defaultSort;
+      const window = pageWindow.get(uri) ?? {};
+      const position = found === undefined || row === undefined ? undefined : positionOf({ kind: found.kind, row }, sort);
+      const inPage = position !== undefined
+        && (window.after === undefined || positionCompare(position, window.after, sort) > 0)
+        && (window.through === undefined || positionCompare(position, window.through, sort) <= 0);
+      const belongs = found !== undefined && row !== undefined && inPage
+        && takesPart(list, found.kind, asked.query) && matches(list, found.row, asked.query);
       if (belongs) {
         const type = ids.has(key) ? 'changed' : 'added';
         ids.add(key);
-        send(uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
+        send(uri, { type: `${scheme}/${type}`, ...row }, held);
       }
       else if (ids.has(key)) {
         ids.delete(key);
@@ -409,9 +591,10 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         }
         continue;
       }
-      let query: ListQuery;
-      try { query = queryOf(list, uri); }
+      let asked: Asked;
+      try { asked = queryOf(list, uri); }
       catch { continue; }
+      const query = asked.query;
       if (instance === undefined || !takesPart(list, kind, query)) continue;
       if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) continue;
       let rows: ListRow[];
@@ -420,10 +603,18 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
         continue;
       }
+      const sort = query.sort ?? list.defaultSort;
+      const window = pageWindow.get(uri) ?? {};
       for (const row of rows) {
+        const held = { ...row, instance: id };
+        const placed = { kind, row: served(kind, held) };
+        const position = positionOf(placed, sort);
+        const inPage = (window.after === undefined || positionCompare(position, window.after, sort) > 0)
+          && (window.through === undefined || positionCompare(position, window.through, sort) <= 0);
+        if (!inPage || !matches(list, held, query)) continue;
         const key = `${id}/${row.id}`;
         ids.add(key);
-        send(uri, { type: `${scheme}/added`, ...served(kind, { ...row, instance: id }) }, instance);
+        send(uri, { type: `${scheme}/added`, ...placed.row }, instance);
       }
     }
   };
@@ -523,10 +714,29 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       }];
     })),
     snapshot: async (uri, reader) => {
-      const query = queryOf(list, uri);
-      const records = await rowsOf(query, reader);
-      shown.set(uri, new Set(records.map((one) => keyOf(one))));
-      return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
+      const asked = queryOf(list, uri);
+      const size = asked.size;
+      const fetched = await rowsOf(asked.query, reader, size === undefined ? undefined : { size, positions: asked.positions });
+      const sort = asked.query.sort ?? list.defaultSort;
+      const placed = fetched.rows;
+      const rest = asked.after === undefined
+        ? placed
+        : placed.filter((one) => positionCompare(positionOf(one, sort), asked.after!, sort) > 0);
+      const page = size === undefined ? rest : rest.slice(0, size);
+      const more = size !== undefined && rest.length > size;
+      const through = more ? positionOf(page[page.length - 1]!, sort) : undefined;
+      if (size !== undefined) pageWindow.set(uri, {
+        ...(asked.after === undefined ? {} : { after: asked.after }),
+        ...(through === undefined ? {} : { through }),
+      });
+      shown.set(uri, new Set(page.map((one) => keyOf(one.row))));
+      const records = page.map((one) => one.row);
+      return {
+        records,
+        ...(more ? { nextCursor: mintCursor(list, asked.query, size, through, nextPositions(fetched.sources, page, asked.positions, sort)) } : {}),
+        ...(list.instances === true ? { instances: instancesFor(reader) } : {}),
+        operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })),
+      };
     },
     operations: {
       operations: () => operations(),
