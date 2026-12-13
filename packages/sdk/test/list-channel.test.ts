@@ -67,10 +67,11 @@ function served(options: { issuesThrow?: boolean; issuesRefuse?: boolean; page?:
           const sort = query.sort ?? 'title';
           const way = sort.startsWith('-') ? -1 : 1;
           const after = query.page.after;
+          const byCodeUnit = (one: string, two: string): number => (one < two ? -1 : one > two ? 1 : 0);
           rows = rows
             .filter((row) => after === undefined
-              || way * String(row.record[sort.replace(/^-/, '')]).localeCompare(String(after.value)) > 0
-              || (String(row.record[sort.replace(/^-/, '')]) === String(after.value) && row.id.localeCompare(after.id) > 0))
+              || way * byCodeUnit(String(row.record[sort.replace(/^-/, '')]), String(after.value)) > 0
+              || (String(row.record[sort.replace(/^-/, '')]) === String(after.value) && byCodeUnit(row.id, after.id) > 0))
             .slice(0, query.page.size);
         }
         return rows;
@@ -214,6 +215,75 @@ it('asks each kind for its own page after where it stopped, so a source that pag
   }
   expect(seen).toEqual(['i-1', 't-milk', 't-bob']);
   expect(pages.map((one) => one?.after?.id)).toEqual([undefined, undefined, 't-milk']);
+});
+
+/**
+ * One list whose only kind pages at its own store, ordered by (sort value, id) in
+ * code units as a SQL source does. Its ids are read in a different order by locale,
+ * so a merged page that ties by locale sends a row twice or loses it.
+ */
+function pagingServed(ids: readonly string[]) {
+  const rows = new Map<string, ListRow>(ids.map((id) => [id, { id, record: { title: 'same' } }]));
+  const asked: (ListQuery['page'])[] = [];
+  const { host: plugin, contribution } = pluginHost('pager', context());
+  plugin.registerList({
+    name: 'item',
+    channel: 'x-ahpd-items',
+    title: 'Items',
+    sorts: ['title'],
+    defaultSort: 'title',
+    page: { size: 1 },
+  });
+  plugin.registerKind({
+    channel: 'x-ahpd-items',
+    name: 'item',
+    title: 'Item',
+    schema: { type: 'object', properties: { title: { type: 'string' } } },
+    rows: {
+      list: (query) => {
+        asked.push(query.page);
+        const byCodeUnit = (one: string, two: string): number => (one < two ? -1 : one > two ? 1 : 0);
+        const sort = String(query.sort ?? 'title').replace(/^-/, '');
+        const way = String(query.sort ?? '').startsWith('-') ? -1 : 1;
+        let out = [...rows.values()].sort((one, two) => way * byCodeUnit(String(one.record[sort]), String(two.record[sort]))
+          || byCodeUnit(one.id, two.id));
+        const after = query.page?.after;
+        if (after !== undefined) {
+          out = out.filter((one) => String(one.record[sort]) === String(after.value)
+            ? byCodeUnit(one.id, after.id) > 0
+            : way * byCodeUnit(String(one.record[sort]), String(after.value)) > 0);
+        }
+        return query.page === undefined ? out : out.slice(0, query.page.size);
+      },
+      read: (id) => rows.get(id),
+    },
+    invoke: () => undefined,
+  });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  expect(folded.problems).toEqual([]);
+  const channel = folded.options.channels!['x-ahpd-items'] as ServedChannel;
+  channel.publish = () => {};
+  channel.subscribers = () => [];
+  const subscribe = async (uri: string): Promise<Record<string, unknown>> => await channel.channel.snapshot(uri, undefined, 'c1') as Record<string, unknown>;
+  return { subscribe, asked };
+}
+
+it('reads a source that pages in code-unit id order across three pages, each row once and in order', async () => {
+  const { subscribe, asked } = pagingServed(['B', 'a', 'z']);
+  const ids = (state: Record<string, unknown>) => (state['records'] as { id: string }[]).map((one) => one.id);
+  const seen: string[] = [];
+  let uri = 'x-ahpd-items://';
+  for (let count = 0; count < 5; count += 1) {
+    const state = await subscribe(uri);
+    seen.push(...ids(state));
+    const cursor = state['nextCursor'];
+    if (typeof cursor !== 'string') break;
+    uri = `x-ahpd-items://?cursor=${encodeURIComponent(cursor)}`;
+  }
+  // Code units read "B" before "a", while locale reads "a" first: the merged tie order has to be the store's.
+  expect(seen).toEqual(['B', 'a', 'z']);
+  expect(seen).not.toEqual([...seen].sort((one, two) => one.localeCompare(two)));
+  expect(asked.map((one) => one?.after?.id)).toEqual([undefined, 'B', 'a']);
 });
 
 it('refuses a cursor from another query or a word it did not mint, and takes no cursor on a list that does not page', async () => {

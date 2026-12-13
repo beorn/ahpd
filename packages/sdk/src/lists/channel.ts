@@ -258,6 +258,13 @@ const compare = (left: unknown, right: unknown): number => {
 };
 
 /**
+ * Order two keys as their code units read, never by locale: a kind that pages at
+ * its source orders ids as its store does (SQL's code-unit or binary order), so the
+ * merged page must break ties the same way or a row at a tie is skipped or sent twice.
+ */
+const byCodeUnit = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
+
+/**
  * Serve one folded list: its channel, with the snapshot, the operations and
  * the live actions, and the scheme of one row.
  *
@@ -405,7 +412,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       const byValue = compare(left.value, right.value) * (sort.startsWith('-') ? -1 : 1);
       if (byValue !== 0) return byValue;
     }
-    return left.key.localeCompare(right.key);
+    return byCodeUnit(left.key, right.key);
   };
 
   /** Whether a row comes after where one kind and instance stopped, in the query's order. */
@@ -414,7 +421,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       const byValue = compare(placed.row.record[sort.replace(/^-/, '')], held.value) * (sort.startsWith('-') ? -1 : 1);
       if (byValue !== 0) return byValue > 0;
     }
-    return placed.row.id.localeCompare(held.id) > 0;
+    return byCodeUnit(placed.row.id, held.id) > 0;
   };
 
   /** Every row a query asks for, from each kind that takes part, merged in the order asked. */

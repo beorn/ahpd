@@ -88,7 +88,9 @@ export interface ListQuery {
    * The page asked for when the list declares one: at most `size` rows after
    * `after` in the query's order. A kind that keeps its rows elsewhere pages
    * at its source with it; a kind that answers more is cut by the host, so it
-   * may leave this unread.
+   * may leave this unread. A kind that pages at its source orders by the sort
+   * value, then by id in code-unit order, and returns rows strictly after
+   * `after`.
    */
   page?: { size: number; after?: { value?: unknown; id: string } };
 }
