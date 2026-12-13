@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -996,6 +996,68 @@ describe('hostId', () => {
       vi.doUnmock('node:fs');
       vi.resetModules();
     }
+  });
+
+  /*
+   * Two sessions starting on one node start a host each, in the node's one
+   * folder, and the second used to read the first's host-id after the name was
+   * there and before its id was written: an empty file, which it refused as if
+   * it were a misconfiguration, and that session's turn was lost (#44886).
+   */
+  it('waits for the daemon that is writing the id instead of refusing the start that lost the race', async () => {
+    mkdirSync(join(home, 'ahpd'), { recursive: true });
+    const file = join(home, 'ahpd', 'host-id');
+    const ready = join(home, 'writer-ready');
+    const said = randomUUID();
+    // A writer already past its start, so only the file's state is timed: it
+    // fills the name it finds as soon as it appears, the way the daemon that
+    // created it does after its open.
+    const writer = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      fs.writeFileSync(process.env.READY, 'ready');
+      const poll = setInterval(() => {
+        if (!fs.existsSync(process.env.FILE)) return;
+        fs.writeFileSync(process.env.FILE, process.env.ID + '\\n');
+        clearInterval(poll);
+      }, 1);
+    `], { stdio: 'ignore', env: { ...process.env, FILE: file, READY: ready, ID: said } });
+    try {
+      const until = Date.now() + 10_000;
+      while (!existsSync(ready)) {
+        if (Date.now() > until) throw new Error('the writer never started');
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      writeFileSync(file, '', { mode: 0o600 });
+      expect(hostId()).toBe(said);
+    }
+    finally {
+      writer.kill('SIGKILL');
+    }
+  });
+
+  /*
+   * The wait is bounded, and what it gives up on is still refused: a file that
+   * was made and never filled is not replaced, and the sentence names it.
+   */
+  it('refuses a file that is there and stays empty, naming it', () => {
+    mkdirSync(join(home, 'ahpd'), { recursive: true });
+    const file = join(home, 'ahpd', 'host-id');
+    writeFileSync(file, '', { mode: 0o600 });
+    expect(() => hostId()).toThrow(`${file} is there and still holds nothing`);
+    expect(existsSync(file)).toBe(true);
+  });
+
+  /*
+   * A name that is a link to nothing is refused in words, not followed into a
+   * create that can never win: the name is taken by the link itself, so the
+   * start would either crash or loop.
+   */
+  it('refuses a link to a file that is not there, with a sentence and no crash', () => {
+    mkdirSync(join(home, 'ahpd'), { recursive: true });
+    const file = join(home, 'ahpd', 'host-id');
+    symlinkSync(join(home, 'ahpd', 'not-made.json'), file);
+    expect(() => hostId()).toThrow(`${file} is a link to a file that is not there`);
+    expect(lstatSync(file).isSymbolicLink()).toBe(true);
   });
 });
 
