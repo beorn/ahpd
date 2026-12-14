@@ -42,4 +42,12 @@ refs:
 
 ## Resume
 
-`startSession({ owner, resume })` runs `resumeReserved`, which serializes behind the original start, refuses a stranger and an unknown URI alike, never mints a URI, and sends the first prompt only when it is `pending`. Tests in `plugin-start-session.test.ts` pass.
+The host stores the provider before the URI because the store discards a name alone.
+An older, silent plugin start can lack its URI after admission.
+The file reader derives the name from the saved id only when the original unspoken default chat confirms that id.
+The owner and exact URI must still match on resume.
+
+`startSession({ owner, resume })` runs `resumeReserved` after the original start.
+It refuses a stranger and an unknown URI alike.
+It never mints a URI and sends the first prompt only when it is `pending`.
+Tests in `plugin-start-session.test.ts` cover these cases.

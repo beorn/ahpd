@@ -1,7 +1,7 @@
 /** What this daemon was told before anybody typed a flag, and where it is. */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -907,13 +907,50 @@ export const hostId = (): string => saidIn(hostIdPath());
 
 /** The id that file holds, a new one made where there is nothing, and a refusal otherwise. */
 const saidIn = (file: string): string => {
-  const said = readIn(file);
-  if (said === undefined) return made(file);
-  if (!HOST_ID.test(said)) {
-    throw new Error(`${file} does not hold a daemon id, and this daemon will not replace it: a machine is found by the id of the daemon that made it, so a new one here would orphan every machine this one made`);
-  }
-  return said;
+  const found = waitForId(file);
+  return found ?? made(file);
 };
+
+/**
+ * The id in a file once it holds one, waiting out a daemon that has made the
+ * name and not yet written its id; nothing where there is no name at all.
+ *
+ * Two sessions opening together on one node each start a host in the node's one
+ * folder, so the second can read the first's host-id after the name exists and
+ * before its id is written. That empty file used to stop the second start as if
+ * it were a misconfiguration, while the daemon that made it went on running, and
+ * the session that read it lost its turn (#44886). The name is still never taken
+ * over: a file that stays empty is refused in its own sentence.
+ */
+const waitForId = (file: string): string | undefined => {
+  const until = Date.now() + HOST_ID_WAIT_MS;
+  for (;;) {
+    const said = readIn(file);
+    if (said === undefined) {
+      // A name that is there but cannot be followed is a link to nothing, not
+      // an absent file. Saying so beats the first-start path, which would find
+      // the name taken by what it is about to create and never get past it.
+      if (there(file)) {
+        throw new Error(`${file} is a link to a file that is not there, so this daemon cannot tell which machines are its own: fix or move that file`);
+      }
+      return undefined;
+    }
+    if (HOST_ID.test(said)) return said;
+    if (said !== '') {
+      throw new Error(`${file} does not hold a daemon id, and this daemon will not replace it: a machine is found by the id of the daemon that made it, so a new one here would orphan every machine this one made`);
+    }
+    if (Date.now() >= until) {
+      throw new Error(`${file} is there and still holds nothing after ${HOST_ID_WAIT_MS} ms: the daemon that made it did not write its id. Fix or move that file`);
+    }
+    Atomics.wait(HOST_ID_PAUSE, 0, 0, HOST_ID_PAUSE_MS);
+  }
+};
+
+/** How long a daemon waits for the id of another that made the name first. */
+const HOST_ID_WAIT_MS = 2_000;
+/** The step of that wait, and the array it sleeps on without a timer. */
+const HOST_ID_PAUSE_MS = 5;
+const HOST_ID_PAUSE = new Int32Array(new SharedArrayBuffer(4));
 
 /**
  * What that file says, and nothing where there is no file.
@@ -932,6 +969,17 @@ const readIn = (file: string): string | undefined => {
   }
 };
 
+/** Whether the name is there at all, a link to nothing included. */
+const there = (file: string): boolean => {
+  try {
+    lstatSync(file);
+    return true;
+  }
+  catch {
+    return false;
+  }
+};
+
 /** A new id, kept to whichever daemon gets to the file first. */
 const made = (file: string): string => {
   const mine = randomUUID();
@@ -946,11 +994,11 @@ const made = (file: string): string => {
   }
   catch (error) {
     if (isTaken(error)) {
-      // The other daemon's id is the one that stays, and it is a file this one
-      // can read: the create failed only because the file is there. Not the
-      // other way round, which would leave two daemons disagreeing.
-      const theirs = readIn(file);
-      if (theirs !== undefined && HOST_ID.test(theirs)) return theirs;
+      // The other daemon's id is the one that stays: the create failed only
+      // because the name is there. It may not be written yet, so wait for it
+      // the same way, and never take the name over.
+      const theirs = waitForId(file);
+      if (theirs !== undefined) return theirs;
       throw new Error(`${file} was taken by another daemon starting at the same time, and does not hold an id this one can use: fix or move that file`);
     }
     throw new Error(`${file} cannot be written, so this daemon has no id of its own: ${reason(error)}`);

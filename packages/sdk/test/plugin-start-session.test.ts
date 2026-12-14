@@ -1,8 +1,8 @@
 import { loggerOf } from '../src/log.js';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { idOf } from '../src/sessions/catalog.js';
+import { idOf, uriFor } from '../src/sessions/catalog.js';
 import { ROOT } from '../src/host.js';
 import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
 import { fileSessions, memorySessions } from '../src/sessions/sessions.js';
@@ -69,7 +69,7 @@ async function open(host: ReturnType<typeof createHost>, who: string) {
  * the contribution, so a version of this that skipped the fold would be testing
  * something no daemon does.
  */
-function starting(tokens: Record<string, Grant[]>, over: Partial<HostOptions> = {}) {
+function starting(tokens: Record<string, Grant[]> | undefined, over: Partial<HostOptions> = {}) {
   const sessions = over.sessions ?? memorySessions();
   const { host: plugin, contribution } = pluginHost('bots', context(), { sessions: () => sessions });
   const base: HostOptions = {
@@ -77,7 +77,7 @@ function starting(tokens: Record<string, Grant[]>, over: Partial<HostOptions> = 
     agents: [claude({ paths: [DIR] })],
     ...machine(),
     sessions,
-    users: directory(tokens),
+    ...(tokens === undefined ? {} : { users: directory(tokens) }),
     ...over,
   };
   const { options, problems } = foldHostOptions(base, [contribution]);
@@ -226,6 +226,96 @@ it('awaits the mapping callback before the backend spawns', async () => {
   });
   expect(uri).toMatch(/^ahp-session:\//);
   expect(order).toEqual(['named', 'mapped', 'spawn']);
+});
+
+it.each(['admission', 'backend', 'legacy backend'])('resumes a plugin-owned start on disk after a failure at %s', async (point) => {
+  const dir = join(DIR, `restart-${crypto.randomUUID()}`);
+  const store = fileSessions({ dir });
+  const owner = 'plugin:bots';
+  const restart = point === 'admission' ? `${dir}-snapshot` : dir;
+  const failure = new Error('interrupted start');
+  const commit = store.commit.bind(store);
+  store.commit = async (id) => {
+    await commit(id);
+    if (point === 'admission' && store.creation(id)?.phase === 'admitted') {
+      // Preserve the committed bytes before graceful shutdown can roll them back.
+      const file = `${encodeURIComponent(id)}.json`;
+      mkdirSync(restart);
+      copyFileSync(join(dir, file), join(restart, file));
+      throw failure;
+    }
+  };
+  const create = vi.fn(() => { throw failure; });
+  // With a users directory the host has already stored a null billing scope before reservation.
+  const first = starting(undefined, { sessions: store, agents: [{ ...watched([]), promptStart: 'reported', create }] });
+  let uri = '';
+  try {
+    await expect(first.plugin.startSession({ owner, provider: 'watched', workingDirectory: DIR }, (one) => {
+      uri = one;
+    })).rejects.toThrow('interrupted start');
+    expect(create).toHaveBeenCalledTimes(point === 'admission' ? 0 : 1);
+  } finally { await first.host.close(); }
+
+  const id = idOf(uri);
+  const path = join(restart, `${id}.json`);
+  const saved = JSON.parse(readFileSync(path, 'utf8'));
+  expect(saved.uri).toBe(uri);
+  if (point === 'legacy backend') {
+    delete saved.uri;
+    writeFileSync(path, JSON.stringify(saved));
+  }
+  const order: string[] = [];
+  const next = starting(undefined, { sessions: fileSessions({ dir: restart }), agents: [watched(order)] });
+  try {
+    expect(next.sessions.creation(id)).toEqual({ phase: 'admitted', initialPrompt: 'none' });
+    expect(next.sessions.uri?.(id)).toBe(uri);
+    const chat = next.sessions.chats(id)[0]?.uri;
+    expect(await next.plugin.sessionOwner(uri)).toBe(owner);
+    await expect(next.plugin.startSession({ owner: 'plugin:other', resume: uri })).rejects.toThrow();
+    expect(await next.plugin.startSession({ owner, resume: uri })).toBe(uri);
+    expect(await next.plugin.startSession({ owner, resume: uri })).toBe(uri);
+    expect(next.sessions.chats(id)[0]?.uri).toBe(chat);
+    expect(next.sessions.creation(id)).toEqual({ phase: 'complete', initialPrompt: 'none' });
+    expect(order).toEqual(['spawn']);
+  } finally { await next.host.close(); }
+});
+
+it('recovers only an unambiguous silent plugin reservation missing its name on disk', async () => {
+  const dir = join(DIR, `legacy-${crypto.randomUUID()}`);
+  mkdirSync(dir, { recursive: true });
+  const owner = 'plugin:bots';
+  const saved = (ambiguous: boolean) => {
+    const id = crypto.randomUUID();
+    const chat = { uri: `ahp-chat:/${crypto.randomUUID()}`, default: true, neverSpoken: true, backendId: id };
+    const row = {
+      version: 1, id, owner, provider: 'watched', config: {},
+      creation: { phase: 'admitted', initialPrompt: 'none' },
+      chats: ambiguous ? [chat, { ...chat, uri: `ahp-chat:/${crypto.randomUUID()}` }] : [chat],
+    };
+    writeFileSync(join(dir, `${id}.json`), JSON.stringify(row));
+    return uriFor(id);
+  };
+  const other = saved(true);
+  const uri = saved(false);
+  const order: string[] = [];
+  const { host, plugin } = starting(undefined, { sessions: fileSessions({ dir }), agents: [watched(order)] });
+  try {
+    await expect(plugin.sessionOwner(other)).rejects.toThrow('no canonical URI');
+    await expect(plugin.startSession({ owner, resume: other })).rejects.toThrow('exact owned creation');
+    await expect(plugin.startSession({ owner: 'plugin:other', resume: uri })).rejects.toThrow('exact owned creation');
+    await expect(plugin.startSession({ owner, resume: `watched:/${idOf(uri)}` })).rejects.toThrow('exact owned creation');
+    expect(order).toEqual([]);
+    expect(await plugin.sessionOwner(uri)).toBe(owner);
+    expect(await plugin.startSession({ owner, resume: uri })).toBe(uri);
+    expect(await plugin.startSession({ owner, resume: uri })).toBe(uri);
+    expect(order).toEqual(['spawn']);
+  } finally { await host.close(); }
+  const reopened = fileSessions({ dir });
+  try {
+    expect(reopened.uri?.(idOf(uri))).toBe(uri);
+    expect(reopened.creation(idOf(uri))).toEqual({ phase: 'complete', initialPrompt: 'none' });
+    expect(reopened.uri?.(idOf(other))).toBeUndefined();
+  } finally { reopened.close?.(); }
 });
 
 it('resumes the same reservation after a lost mapping acknowledgment', async () => {

@@ -6,6 +6,8 @@ import { tryAcquireFlock } from '@bearly/flock';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readJson, writeJsonAtomic } from '../utils/jsonfile.js';
 import { asCreatedBy, asMultiRoot, asOrigin } from './remotesession.js';
+import { uriFor } from './catalog.js';
+import { getCanonicalOpaqueChatUuid, isUUID } from '../vscode/chatid.js';
 import type { Scope } from '../usage/scopes.js';
 import type { ChangesSummary } from '../types/changes.js';
 import type { AutomationOrigin, CreatedBy, MultiRoot, NestedRecord, ProfileHandoffCheckpoint, ProfileHandoffInput, QueuedInputs, PullRequestBaseline, RemoteOrigin, SessionCreation, SessionStore, StoredChat, StoredWorktree } from '../types/sessions.js';
@@ -1299,6 +1301,19 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // one this store answers for a session it knows nothing about.
       const chats = chatsOf(row.chats);
       if (chats !== undefined) inner.setChats(row.id, chats);
+      // Older plugin starts could write the name before the first durable field (#44915).
+      // Only a silent, admitted start with its original default chat identifies the lost name.
+      // Derive it from the file id, never from a caller. The next normal commit persists it.
+      if (row.uri === undefined && row.creation?.phase === 'admitted' && row.creation.initialPrompt === 'none'
+        && owner?.startsWith('plugin:') && isUUID(row.id) && inner.provider(row.id) !== undefined
+        && inner.config(row.id) !== undefined && row.nested === undefined && row.external === undefined
+        && row.queued === undefined && row.senders === undefined && Array.isArray(row.chats) && row.chats.length === 1) {
+        const chat = chats?.[0];
+        if (chat?.default === true && chat.neverSpoken === true && chat.backendId === row.id
+          && (chat.provider === undefined || chat.provider === row.provider) && getCanonicalOpaqueChatUuid(chat.uri) !== undefined) {
+          inner.setUri?.(row.id, uriFor(row.id));
+        }
+      }
       if (row.profileHandoff !== undefined) inner.setProfileHandoff?.(row.id, row.profileHandoff);
       if (row.queued !== undefined) inner.setQueuedInputs?.(row.id, queuedInputsOf(row.queued));
       // Where a window sent this session from, read back through the same
