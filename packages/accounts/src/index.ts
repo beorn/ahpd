@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { realpath } from 'node:fs/promises';
+import { realpath, stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import { SUPPORTED_PROTOCOL_VERSIONS } from '@microsoft/agent-host-protocol';
-import { bag, reason, secretRef, str } from '@ahpd/sdk';
+import { bag, isRecordSlug, reason, secretRef, str } from '@ahpd/sdk';
 import type { Bag, Plugin, PluginPeer, TurnEndEvent } from '@ahpd/sdk';
 
 const exec = promisify(execFile);
@@ -33,8 +34,32 @@ const latestError = (state: Bag, turnId: string): boolean => {
 export const name = 'accounts';
 export const title = 'Accounts';
 
+function readRecords(options: Bag): Map<string, ReadonlyMap<string, string> | undefined> {
+  const entries = options.records;
+  if (!Array.isArray(entries) || entries.length === 0) throw new Error('Accounts requires at least one record in its options');
+  const records = new Map<string, ReadonlyMap<string, string> | undefined>();
+  for (const entry of entries) {
+    const { id, homes } = bag(entry);
+    if (typeof id !== 'string' || !isRecordSlug(id)) throw new Error(`Accounts has an invalid record id: ${String(id)}`);
+    if (records.has(id)) throw new Error(`Accounts lists record ${id} twice`);
+    if (homes === undefined) {
+      records.set(id, undefined);
+      continue;
+    }
+    if (homes === null || typeof homes !== 'object' || Array.isArray(homes)) throw new Error(`Accounts homes for ${id} must name account directories`);
+    const paths = new Map<string, string>();
+    for (const [account, path] of Object.entries(homes)) {
+      if (account === '' || typeof path !== 'string' || !isAbsolute(path)) throw new Error(`Accounts home for ${id}/${account} must be an absolute directory`);
+      paths.set(account, path);
+    }
+    records.set(id, paths);
+  }
+  return records;
+}
+
 /** Ag chooses; the host owns account replacement, native resume and queue admission. */
-export const apply: Plugin['apply'] = (host) => {
+export const apply: Plugin['apply'] = (host, options) => {
+  const allowed = readRecords(options);
   let peer: PluginPeer | undefined;
   let ready: Promise<PluginPeer> | undefined;
   let closed = false;
@@ -54,7 +79,6 @@ export const apply: Plugin['apply'] = (host) => {
     if (closed || event.reason.kind !== 'error') return;
     const evidence = event.reason.error._meta?.['ag.acpError'];
     if (evidence === undefined) return;
-    if (!event.reason.resumable) throw new Error('the confirmed failure has no supported turn retry; its agent was not changed');
     const conn = await connected();
     const state = async (channel: string): Promise<Bag> => {
       const response = bag(await conn.request('subscribe', { channel }));
@@ -65,6 +89,12 @@ export const apply: Plugin['apply'] = (host) => {
     const session = await state(event.session);
     const id = str(session.provider);
     if (id === undefined) throw new Error(`the host returned no provider for ${event.session}`);
+    if (!allowed.has(id)) return;
+    const homes = allowed.get(id);
+    const prior = tried.get(event.session);
+    const attempt = prior?.turn === event.turnId ? prior : { turn: event.turnId, accounts: new Set<string>() };
+    tried.set(event.session, attempt);
+    if (!event.reason.resumable) throw new Error('the confirmed failure has no supported turn retry; its agent was not changed');
     const beforeChat = await state(event.channel);
     if (!latestError(beforeChat, event.turnId)) return;
     const native = str(bag(beforeChat._meta)['ahpd/backendSessionId']);
@@ -113,6 +143,13 @@ export const apply: Plugin['apply'] = (host) => {
       return answer as Bag;
     };
     const profile = async (accountName: string): Promise<string> => {
+      if (homes !== undefined) {
+        const declared = homes.get(accountName);
+        if (declared === undefined) throw new Error(`Accounts has no declared home for ${id}/${accountName}`);
+        const resolved = await realpath(declared);
+        if (!(await stat(resolved)).isDirectory()) throw new Error(`Accounts home for ${id}/${accountName} is not a directory: ${declared}`);
+        return resolved;
+      }
       const answer = await callAg(['profile', 'codex', 'roots', accountName, '--json']);
       const path = str(answer.profileDir);
       if (answer.provider !== 'codex' || answer.account !== accountName || path === undefined) {
@@ -120,7 +157,10 @@ export const apply: Plugin['apply'] = (host) => {
       }
       return realpath(path);
     };
-    if (await profile(account.value) !== currentHome) throw new Error(`${id}'s --account and CODEX_HOME name different profiles`);
+    const expectedHome = await profile(account.value);
+    if (expectedHome !== currentHome) {
+      throw new Error(`${id}'s CODEX_HOME ${currentHome} does not match the home ${expectedHome} for account ${account.value}`);
+    }
     stillOpen();
     const paused = bag(await conn.request('x-ahpd/agents/pause', { id, ifRevision: revision(record) }));
     const model = str(record.model) ?? flag(args.slice(acp + 2), '--model')?.value;
@@ -133,10 +173,7 @@ export const apply: Plugin['apply'] = (host) => {
     if (target.provider !== 'codex' || next === undefined || next === account.value || next === 'auto') {
       throw new Error(`Ag returned no distinct same-provider account for ${id}`);
     }
-    const prior = tried.get(event.session);
-    const attempt = prior?.turn === event.turnId ? prior : { turn: event.turnId, accounts: new Set<string>() };
     attempt.accounts.add(account.value);
-    tried.set(event.session, attempt);
     if (attempt.accounts.has(next)) throw new Error(`Ag selected an account already limited on this turn (${next}); ${id} remains paused`);
     const nextHome = await profile(next);
     if (nextHome === currentHome) throw new Error('Ag selected a different account name for the same profile directory');
@@ -167,8 +204,7 @@ export const apply: Plugin['apply'] = (host) => {
   };
   host.on('turn_end', (event) => {
     if (event.reason.kind === 'success') {
-      tried.delete(event.session);
-      host.clearAlert(`${name}:${event.session}`);
+      if (tried.delete(event.session)) host.clearAlert(`${name}:${event.session}`);
       return;
     }
     if (event.reason.kind !== 'error' || event.reason.error._meta?.['ag.acpError'] === undefined) return;
