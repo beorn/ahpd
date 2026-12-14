@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { MEMBER_ASK_META_KEY, MEMBER_ASK_PLUGIN, actorFields, actorOf, askerOf, claimedBy, formatTurnLine, habFields, habInstanceOf, proofText, provenBy, absent, weakest } from '../src/access/actor.js';
+import { MAX_HAB_ACT_DEPTH, MEMBER_ASK_META_KEY, MEMBER_ASK_PLUGIN, actorFields, actorOf, askerOf, claimedBy, formatTurnLine, habFields, habInstanceOf, proofText, provenBy, absent, weakest } from '../src/access/actor.js';
 import type { Principal } from '../src/types/users.js';
 import { parseAccessLine } from '../src/access/auditline.js';
 import { resetSdk, running, settle } from './support/host.js';
@@ -57,6 +57,9 @@ describe('one actor, three ids', () => {
     // The key id is spelled for the cross-system verifiers the union will grow
     // to name (Hightea's member-ask key, hab's JWT); none is writable today.
     expect(proofText(provenBy('plugin-binding', 'key-7'))).toBe('proven:plugin-binding:key-7');
+    // #45113: hab-id-token is in the closed ProvenBy union.
+    expect(proofText(provenBy('hab-id-token'))).toBe('proven:hab-id-token');
+    expect(proofText(provenBy('hab-id-token', 'hab-k1'))).toBe('proven:hab-id-token:hab-k1');
   });
 
   it('the ADR\'s proof is the weakest link, derived and never stored', () => {
@@ -108,6 +111,23 @@ describe('the turn line', () => {
     expect(() => habInstanceOf('a.b.c')).toThrow(/JSON claims payload/u);
     expect(() => habInstanceOf(habToken({ act: { sub: 'dev-8' } }))).toThrow(/names no sid/u);
     expect(() => habInstanceOf(habToken({ sid: 'sid-1', act: { sub: 'dev-8' }, gen: 1.5 }))).toThrow(/safe integer/u);
+    // #45113: nested RFC 8693 act.act chain and top-level sub round-trip, and malformed/deep chains fail loudly.
+    expect(habInstanceOf(habToken({
+      sub: 'hh',
+      sid: 'sid-nested',
+      act: { sub: 'hightea-host', kind: 'service', act: { sub: '@dev/23' } },
+      gen: 2,
+    }))).toEqual({
+      sid: 'sid-nested',
+      actor: 'hightea-host',
+      gen: 2,
+      sub: 'hh',
+      act: { sub: 'hightea-host', kind: 'service', act: { sub: '@dev/23' } },
+    });
+    expect(() => habInstanceOf(habToken({ sid: 'sid-1', act: { sub: 'outer', act: { sub: '' } } }))).toThrow(/names no sid or no act\.sub/u);
+    let deep: Record<string, unknown> = { sub: 'leaf' };
+    for (let i = 0; i < MAX_HAB_ACT_DEPTH; i++) deep = { sub: `hop-${String(i)}`, act: deep };
+    expect(() => habInstanceOf(habToken({ sid: 'sid-1', act: deep }))).toThrow(/exceeds maximum nesting depth/u);
   });
 });
 

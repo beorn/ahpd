@@ -28,15 +28,13 @@ export type ActorKind = 'person' | 'agent-instance' | 'plugin';
 /**
  * The verifiers ahpd can name, as a closed union.
  *
- * `ahpd-auth` is a credential this host issued or holds; `plugin-binding` is a
- * plugin principal this host bound at load; `member-ask-key` is the Hightea
- * ask check that plugin runs, which this host reads off the turn's dispatch and
- * believes only from that plugin's own connection (@cto 719c511b). The first
- * two are this host checking its own records; the third is a bound plugin's
- * check, and a verifier not on this list is a type change and a review, never a
- * new string a call site can invent (@cto 96ce1d46).
+ * `hab-id-token` is a hab identity JWT verified by hab's daemon (ADR-0020, #45113); `ahpd-auth` is a credential this
+ * host issued or holds; `plugin-binding` is a plugin principal this host bound at load; `member-ask-key` is the
+ * Hightea ask check that plugin runs, which this host reads off the turn's dispatch and believes only from that
+ * plugin's own connection (@cto 719c511b). Adding any verifier outside this union is a type change and a review,
+ * never a new string a call site can invent (@cto 96ce1d46, 810193db).
  */
-export type ProvenBy = 'ahpd-auth' | 'plugin-binding' | 'member-ask-key';
+export type ProvenBy = 'hab-id-token' | 'ahpd-auth' | 'plugin-binding' | 'member-ask-key';
 
 /** How one id came to be known, and by whom. */
 export type Provenance =
@@ -47,11 +45,23 @@ export type Provenance =
   /** Nobody said, and the line says so rather than leaving it off. */
   | { readonly state: 'absent' };
 
-/** What an ADR-0020 identity names: the launch, its actor, and the generation it is. */
+/** Maximum RFC 8693 `act` chain depth accepted on a hab identity token (#45113). */
+export const MAX_HAB_ACT_DEPTH = 8;
+
+/** Recursive RFC 8693 §4.1 `act` claim on a hab identity token: outer `act` acts now, earlier hands nest inside `act`. */
+export interface HabActClaim {
+  readonly sub: string;
+  readonly kind?: 'service' | 'participant';
+  readonly act?: HabActClaim;
+}
+
+/** What an ADR-0020 identity names: the launch, its actor, optional nested RFC 8693 `act` chain, and the generation it is. */
 export interface HabInstance {
   readonly sid: string;
   readonly actor: string;
   readonly gen?: number;
+  readonly sub?: string;
+  readonly act?: HabActClaim;
 }
 
 /** One actor, as the audit line and the record keep it. */
@@ -256,22 +266,54 @@ export const formatTurnLine = (
  * the claim-shape rules per `hab-session-env.ts`); this host does not depend on
  * that package, so the shape is checked here, once, for both ends.
  */
+const parseHabActClaim = (raw: unknown, depth = 0): HabActClaim => {
+  if (depth >= MAX_HAB_ACT_DEPTH) {
+    throw new Error(`the hab identity token act chain exceeds maximum nesting depth of ${String(MAX_HAB_ACT_DEPTH)}`);
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('the hab identity token names no sid or no act.sub');
+  }
+  const obj = raw as { readonly sub?: unknown; readonly kind?: unknown; readonly act?: unknown };
+  if (typeof obj.sub !== 'string' || obj.sub === '') {
+    throw new Error('the hab identity token names no sid or no act.sub');
+  }
+  if (obj.kind !== undefined && obj.kind !== 'service' && obj.kind !== 'participant') {
+    throw new Error(`the hab identity token has unsupported act.kind "${String(obj.kind)}"`);
+  }
+  const nested = obj.act === undefined ? undefined : parseHabActClaim(obj.act, depth + 1);
+  return {
+    sub: obj.sub,
+    ...(obj.kind === undefined ? {} : { kind: obj.kind }),
+    ...(nested === undefined ? {} : { act: nested }),
+  };
+};
+
 export const habInstanceOf = (token: string | undefined): HabInstance | undefined => {
   if (token === undefined || token === '') return undefined;
   const payload = token.split('.')[1];
   if (payload === undefined) throw new Error('the hab identity token is not a three-part JWT');
-  let claims: { readonly sid?: unknown; readonly gen?: unknown; readonly act?: { readonly sub?: unknown } };
+  let claims: { readonly sub?: unknown; readonly sid?: unknown; readonly gen?: unknown; readonly act?: unknown };
   try {
     claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as typeof claims;
   } catch {
     throw new Error('the hab identity token has no readable JSON claims payload');
   }
-  const { sid, gen, act } = claims ?? {};
-  if (typeof sid !== 'string' || sid === '' || typeof act?.sub !== 'string' || act.sub === '') {
+  const { sub, sid, gen, act } = claims ?? {};
+  if (typeof sid !== 'string' || sid === '') {
     throw new Error('the hab identity token names no sid or no act.sub');
   }
+  const parsedAct = parseHabActClaim(act);
   if (gen !== undefined && (typeof gen !== 'number' || !Number.isSafeInteger(gen))) {
     throw new Error('the hab identity token names a generation that is not a safe integer');
   }
-  return { sid, actor: act.sub, ...(gen === undefined ? {} : { gen }) };
+  if (sub !== undefined && (typeof sub !== 'string' || sub === '')) {
+    throw new Error('the hab identity token names a non-string or empty sub');
+  }
+  return {
+    sid,
+    actor: parsedAct.sub,
+    ...(gen === undefined ? {} : { gen }),
+    ...(sub === undefined ? {} : { sub }),
+    ...(parsedAct.act === undefined ? {} : { act: parsedAct }),
+  };
 };
