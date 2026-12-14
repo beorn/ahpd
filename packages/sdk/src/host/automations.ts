@@ -960,8 +960,9 @@ export function createAutomations(ctx: HostContext): Automations {
         throw new Error('Session store cannot preserve creation identity and folder');
       }
       const id = idOf(uri);
-      kept.setUri(id, uri);
+      // A name alone is discarded. Hosts without a users directory may have no row yet.
       kept.setProvider(id, provider);
+      kept.setUri(id, uri);
       kept.setConfig(id, { ...config });
       if (where !== undefined) kept.setWorkingDirectory?.(id, localPath(where));
       if (owner !== undefined) kept.setOwner(id, owner);
