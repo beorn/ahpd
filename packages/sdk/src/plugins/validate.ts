@@ -21,6 +21,7 @@ import type { StartSession } from '../types/automations.js';
 import type { ChatRequest, PluginContracts, PortKey, SessionRequest } from '../types/plugin.js';
 import type { Owner } from '../types/usage.js';
 import type { ChannelOperation } from '../types/kinds.js';
+import { LIST_PAGE_MOST } from '../types/lists.js';
 import { SUBJECTS, grantProblem, isGrant, isOperationWord } from '../access/users.js';
 import { isSecret, secretFields } from '../channels/owners.js';
 import { RECORD_SLUG, isRecordSlug } from '../resources/records.js';
@@ -1200,9 +1201,9 @@ const LIST_FILTER_STEPS: Readonly<Record<string, string | undefined>> = {
  *
  * The name is a slug a plugin may name a scheme with, because it is the
  * scheme of one row and the subject of the list's grants. The channel is an
- * extension scheme, `x-` and more. `instances`, `page`, a `range` or `uri`
- * filter are refused with the step that builds each, so a declaration written
- * for later says so at load rather than being served half.
+ * extension scheme, `x-` and more. A `range` or `uri` filter is refused with
+ * the step that builds it, so a declaration written for later says so at load
+ * rather than being served half.
  */
 export const checkList = (value: unknown, by: string): string => {
   const method = 'registerList';
@@ -1225,7 +1226,11 @@ export const checkList = (value: unknown, by: string): string => {
     throw new Error(miss(by, method, 'instances', 'true, false or nothing'));
   }
   if (object.page !== undefined) {
-    throw new Error(miss(by, method, 'page', 'nothing: paging waits for a later step of lists, which builds the merged cursor'));
+    const page = asObject(object.page, by, method, 'page');
+    const size = page.size;
+    if (typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > LIST_PAGE_MOST) {
+      throw new Error(miss(by, method, 'page size', `a whole number from 1 to ${String(LIST_PAGE_MOST)}`));
+    }
   }
   if (object.filters !== undefined) {
     if (!Array.isArray(object.filters)) throw new Error(miss(by, method, 'filters', 'a list of filters, or nothing'));

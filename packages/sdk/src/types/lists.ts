@@ -30,6 +30,9 @@ import type { Principal } from './users.js';
  */
 export type ListFilterType = 'enum' | 'value' | 'any' | 'range' | 'uri' | 'boolean';
 
+/** The largest page a list may declare. */
+export const LIST_PAGE_MOST = 1000;
+
 /** One filter of a list: the field a query names, and how a kind's field matches it. */
 export interface ListFilter {
   /** The field's name in a query and in each kind's schema. */
@@ -63,7 +66,13 @@ export interface ListDeclaration {
   sorts?: string[];
   /** The order with none asked: a field of `sorts`, with `-` for descending. */
   defaultSort?: string;
-  /** The page size. Refused until the step that builds the merged cursor. */
+  /**
+   * The default and maximum page size. A snapshot answers one page and a
+   * `nextCursor` while rows remain. A client can request a smaller `limit`
+   * and sends back the cursor with the same limit. A cursor is opaque and
+   * expires when this list is reopened on another host or after a restart.
+   * A list without a page declaration answers every matching row.
+   */
   page?: { size: number };
 }
 
@@ -78,6 +87,16 @@ export interface ListQuery {
   instances?: string[];
   search?: string;
   sort?: string;
+  /**
+   * The page asked for when the list declares one: at most `size` rows after
+   * `after` in the query's order. A kind that keeps its rows elsewhere pages
+   * at its source with it. Apply the query's filters before limiting rows.
+   * Order numbers numerically and text by code unit, with missing values
+   * last in ascending order. Break ties by id in code-unit order regardless
+   * of sort direction, and return rows strictly after `after`. An in-memory
+   * kind can return all its rows and let the host filter, order and page them.
+   */
+  page?: { size: number; after?: { value?: unknown; id: string } };
 }
 
 /** One row as a kind answers it: its id, who made it, and the fields of the kind's schema. */

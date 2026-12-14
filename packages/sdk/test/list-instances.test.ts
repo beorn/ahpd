@@ -18,7 +18,7 @@ const root = '/nonexistent-list-instances';
 const context = (): LoaderContext => ({ path: root, paths: [root], version: sdkVersion(), hostName: 'test', configDir: root, log: loggerOf(() => {}), say: () => {} });
 const reader = (id: string, memberships: string[] = []): Principal => ({ id, roles: [], memberships, can: (grant: string) => ['ticket:get', 'ticket:put'].includes(grant) });
 
-function served() {
+function served(paged = false) {
   const tickets: Record<string, ListRow[]> = {
     prod: [{ id: '18432', record: { title: 'Ramal', status: 'open' } }],
     staging: [{ id: '18432', record: { title: 'Teste', status: 'open' } }],
@@ -26,7 +26,10 @@ function served() {
   const invoked: string[] = [];
   let handle: ListKindHandle | undefined;
   const { host, contribution } = pluginHost('desk', context());
-  host.registerList({ name: 'ticket', channel: 'x-ahpd-tickets', title: 'Tickets', instances: true, filters: [{ field: 'status', type: 'enum' }] });
+  host.registerList({
+    name: 'ticket', channel: 'x-ahpd-tickets', title: 'Tickets', instances: true, filters: [{ field: 'status', type: 'enum' }],
+    ...(paged ? { sorts: ['title'], defaultSort: '-title', page: { size: 1 } } : {}),
+  });
   handle = host.registerKind({
     channel: 'x-ahpd-tickets', name: 'desk-ticket', title: 'Desk ticket',
     schema: { type: 'object', properties: { title: { type: 'string' }, status: { type: 'string', enum: ['open', 'closed'] } } },
@@ -54,7 +57,11 @@ function served() {
   list.publish = (uri, action, options) => { if (options.visible === undefined || options.visible(undefined, 'c1')) sent.push({ uri, action }); };
   list.subscribers = (uri) => (watching.has(uri) ? [{ client: 'c1', reader: undefined }] : []);
   const subscribe = async (uri: string, who?: Principal) => {
-    const state = await list.channel.snapshot(uri, who, 'c1') as { records: { id: string; instance?: string; record: Record<string, unknown> }[]; instances?: { id: string }[] };
+    const state = await list.channel.snapshot(uri, who, 'c1') as {
+      records: { id: string; instance?: string; record: Record<string, unknown> }[];
+      instances?: { id: string }[];
+      nextCursor?: string;
+    };
     watching.add(uri);
     return state;
   };
@@ -80,6 +87,17 @@ it('shows a team\'s instance to its members only, and the host\'s to every reade
   expect(outsider.instances?.map((one) => one.id)).toEqual(['prod']);
   const member = await subscribe('x-ahpd-tickets://', reader('ana', ['qa']));
   expect(member.records.map((one) => one.instance).sort()).toEqual(['prod', 'staging']);
+});
+
+it('rechecks access to the cursor’s source before reading the next page', async () => {
+  const { subscribe } = served(true);
+  const first = await subscribe('x-ahpd-tickets://', reader('ana', ['qa']));
+  expect(first.records.map((one) => one.instance)).toEqual(['staging']);
+  expect(first.nextCursor).toEqual(expect.any(String));
+  const next = `x-ahpd-tickets://?cursor=${encodeURIComponent(first.nextCursor!)}`;
+  expect((await subscribe(next, reader('ana', ['qa']))).records.map((one) => one.instance)).toEqual(['prod']);
+  await expect(subscribe(next, reader('ana'))).rejects.toThrow(/not one a page/);
+  expect((await subscribe('x-ahpd-tickets://', reader('ana'))).records.map((one) => one.instance)).toEqual(['prod']);
 });
 
 it('runs an operation on <instance>/<id>, handing the kind the row with its instance', async () => {
