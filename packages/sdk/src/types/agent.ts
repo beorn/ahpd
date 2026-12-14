@@ -306,6 +306,13 @@ export interface Listed {
 export interface SessionAt {
   /** The session's working folder, as a path. Absent where none was recorded. */
   workingDirectory?: string;
+  /**
+   * The host is filling in its catalogue. A backend may answer a miss from
+   * the folder listing it still holds. ACP discovers an external chat on
+   * the next pass after findFreshMs (30 seconds by default). A direct open
+   * leaves this unset so a missing id gets an immediate lookup.
+   */
+  readonly fromListing?: true;
   /** Checked positive original-chat provenance after the host store's write barrier; absent means unknown. */
   readonly neverSpoken?: boolean;
 }

@@ -255,7 +255,7 @@ export interface AcpOptions {
    * How long a listing answers later reads, in milliseconds.
    *
    * 30000, the default: a listing serves later reads of the same store and
-   * folder. A cached miss triggers one refresh. 0 joins only the listing in
+   * folder. A direct lookup refreshes a miss. 0 joins only the listing in
    * flight, as VS Code's Codex shares a listing while it runs.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/codex/codexAgent.ts#L7960-L7963
    */

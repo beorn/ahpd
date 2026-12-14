@@ -209,7 +209,7 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
   findFreshMs: {
     type: 'integer',
     minimum: 0,
-    description: "How long, in milliseconds, a catalogue answers later reads of its store and folder. A lookup missing from cached rows refreshes them once. 0 joins only a listing in flight. Defaults to 30000.",
+    description: "How long, in milliseconds, a catalogue answers later reads of its store and folder. Background scans reuse it even on a miss. Direct lookups refresh a miss immediately. 0 joins only a listing in flight. Defaults to 30000.",
   },
   listingIdleMs: {
     type: 'integer',

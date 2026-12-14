@@ -239,7 +239,7 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
      * on the handshake, because a server that cannot list still has the watched
      * records to answer from.
      */
-    find: (id: string, at?: SessionAt): Promise<Listed | undefined> => findListed(options, provider, id, at?.workingDirectory),
+    find: (id: string, at?: SessionAt): Promise<Listed | undefined> => findListed(options, provider, id, at),
 
     /*
      * What this process watched of a session, or what the server replays of one
