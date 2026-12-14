@@ -20,6 +20,25 @@
     "description": "Ask Ag for a successor after a confirmed Codex limit, retain the native conversation, and retry the held turn.",
     "grants": ["agent:list", "agent:put", "agent:host", "session:state", "chat:turns", "chat:send"],
     "contracts": { "closers": ["the host connection and any pending Ag process"] },
-    "optionsSchema": { "type": "object", "additionalProperties": false }
+    "optionsSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["records"],
+      "properties": {
+        "records": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": {
+              "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,39}$" },
+              "homes": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } }
+            }
+          }
+        }
+      }
+    }
   }
 }

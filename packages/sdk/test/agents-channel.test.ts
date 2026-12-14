@@ -1597,14 +1597,21 @@ it('reports the real record state and distinct causes when pause checkpoint is u
 
 // #40639: the earlier handoff case calls each host method itself. This checks
 // that the real plugin reacts to an ACP limit through its own granted peer.
-it('hands a confirmed ACP limit to the accounts plugin and resumes its turn before the queue', async () => {
+it.each(['canonical', 'isolated', 'unrecognized', 'missing destination'])('handles a confirmed ACP limit with %s profile configuration', async (mode) => {
   const logs: string[] = [];
   let vault: Vault;
   const plugin = pluginHost('accounts', {
     path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
     log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
   }, { vault: () => vault, grants: ['agent:list', 'agent:put', 'agent:host', 'session:state', 'chat:turns', 'chat:send'] });
-  await accounts(plugin.host, {});
+  const rootA = join(home, 'profile-a');
+  const rootB = join(home, 'profile-b');
+  const a = mode === 'canonical' ? rootA : join(rootA, 'seats', 'mine');
+  const b = mode === 'canonical' ? rootB : join(rootB, 'seats', 'mine');
+  mkdirSync(a, { recursive: true });
+  mkdirSync(b, { recursive: true });
+  const configured = mode === 'canonical' ? {} : { homes: mode === 'missing destination' ? { a } : { a, b } };
+  await accounts(plugin.host, { records: [{ id: 'mine', ...configured }] });
   const acp = pluginHost('agent-acp', {
     path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
     log: loggerOf((line: string) => { logs.push(line); }), say: () => {},
@@ -1613,10 +1620,6 @@ it('hands a confirmed ACP limit to the accounts plugin and resumes its turn befo
   const servedHost = await served({ modes: true, plugins: [plugin.contribution, acp.contribution] });
   const { host, users, collection, engines, close } = servedHost;
   vault = servedHost.vault;
-  const a = join(home, 'profile-a');
-  const b = join(home, 'profile-b');
-  mkdirSync(a);
-  mkdirSync(b);
   const requests = join(home, 'ag-requests.jsonl');
   const chooser = join(home, 'ag-fixture.mjs');
   const fixture = new URL('../../agent-acp/test/fixtures/acp-server.mjs', import.meta.url).href;
@@ -1627,7 +1630,7 @@ it('hands a confirmed ACP limit to the accounts plugin and resumes its turn befo
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(requests)}, JSON.stringify(args) + '\\n');
 if (args[0] === 'route') console.log(JSON.stringify({kind:'handover',to:{provider:'codex',account:'b'}}));
-else if (args[0] === 'profile') console.log(JSON.stringify({provider:'codex',account:args[3],profileDir:args[3]==='a'?${JSON.stringify(a)}:${JSON.stringify(b)}}));
+else if (args[0] === 'profile') console.log(JSON.stringify({provider:'codex',account:args[3],profileDir:args[3]==='a'?${JSON.stringify(rootA)}:${JSON.stringify(rootB)}}));
 else if (args[0] === 'acp') { appendFileSync(${JSON.stringify(requests)}, JSON.stringify({pid:process.pid,startedWith:process.env.CODEX_HOME}) + '\\n'); await import(${JSON.stringify(fixture)}); }
 else throw new Error('unexpected Ag command');
 `);
@@ -1635,7 +1638,7 @@ else throw new Error('unexpected Ag command');
   try {
     const owner = await as(host, users, 'fa');
     expect(await owner.call('x-ahpd/agents/put', { id: 'mine', engine: 'acp', owner: 'host', name: 'Mine',
-      config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: a, ACP_LOG: protocol } },
+      config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: mode === 'unrecognized' ? rootA : a, ACP_LOG: protocol } },
     })).toMatchObject({ result: { id: 'mine' } });
     const root = host.accept({ send: () => {}, notify: () => {}, request: async () => ({}), answered: () => {}, close: () => {} }, undefined, true);
     await root.handle({ method: 'initialize', params: { clientId: 'root', protocolVersions: ['0.9.0'] } });
@@ -1643,6 +1646,19 @@ else throw new Error('unexpected Ag command');
     await root.handle({ method: 'dispatchAction', params: { channel: ROOT, action: {
       type: 'root/configChanged', config: { workspaceTrust: { enabled: true, trustedUris: [uriOf(home)] } },
     } } });
+    if (mode === 'isolated') {
+      const other = 'ahp-session:/unlisted';
+      await owner.call('x-ahpd/agents/put', { id: 'unlisted', engine: 'acp', owner: 'host', name: 'Unlisted',
+        config: { command: process.execPath, args: [chooser, 'acp', 'codex', '--account', 'a'], env: { CODEX_HOME: rootA, ACP_LOG: join(home, 'unlisted-acp.jsonl') } },
+      });
+      await root.handle({ method: 'createSession', params: { channel: other, provider: 'unlisted', workingDirectories: [uriOf(home)] } });
+      const otherState = (await root.handle({ method: 'subscribe', params: { channel: other } })) as Bag;
+      const otherChat = otherState.snapshot.state.defaultChat;
+      await root.handle({ method: 'dispatchAction', params: { channel: otherChat, action: {
+        type: 'chat/turnStarted', turnId: 'unlisted-limit', startedAt: new Date().toISOString(), message: { text: 'quotaonce', origin: { kind: 'user' } },
+      } } });
+      await until(async () => ((await root.handle({ method: 'subscribe', params: { channel: otherChat } })) as Bag).snapshot.state.turns?.at(-1)?.state === 'error');
+    }
     await root.handle({ method: 'createSession', params: { channel: session, provider: 'mine', workingDirectories: [uriOf(home)] } });
     const sessionState = (await root.handle({ method: 'subscribe', params: { channel: session } })) as Bag;
     const chat = sessionState.snapshot.state.defaultChat;
@@ -1653,6 +1669,16 @@ else throw new Error('unexpected Ag command');
     expect((await state()).turns.at(-1).responseParts.at(-1)).toMatchObject({
       resumable: true, error: { _meta: { 'ag.acpError': { codex_error_info: 'usage_limit_exceeded' } } },
     });
+    if (mode === 'unrecognized') {
+      await until(() => logs.some((line) => line.includes('CODEX_HOME') && line.includes(a)));
+      expect(await collection.get('mine')).toMatchObject({ revision: 1, config: { args: [chooser, 'acp', 'codex', '--account', 'a'] } });
+      return;
+    }
+    if (mode === 'missing destination') {
+      await until(() => logs.some((line) => line.includes('no declared home for mine/b')));
+      expect(await collection.get('mine')).toMatchObject({ mode: 'paused', config: { args: [chooser, 'acp', 'codex', '--account', 'a'] } });
+      return;
+    }
     await dispatch({ type: 'chat/pendingMessageSet', kind: 'queued', id: 'q1', message: { text: 'after handover', origin: { kind: 'user' } } });
     await until(async () => {
       const held = await state();
@@ -1667,6 +1693,10 @@ else throw new Error('unexpected Ag command');
     ]);
     const calls = readFileSync(requests, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag | string[]);
     expect(calls.filter((one) => Array.isArray(one) && one[0] === 'route')).toHaveLength(1);
+    if (mode === 'isolated') {
+      expect(await collection.get('unlisted')).toMatchObject({ revision: 1, config: { args: [chooser, 'acp', 'codex', '--account', 'a'] } });
+      expect(calls.some((one) => Array.isArray(one) && one[0] === 'profile')).toBe(false);
+    }
     const homes = new Map(calls.filter((one): one is Bag => !Array.isArray(one)).map((one) => [one.pid, one.startedWith]));
     const frames = readFileSync(protocol, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Bag);
     expect(frames.filter((one) => one.method === 'session/prompt').map((one) => homes.get(one.pid))).toEqual([a, b, b]);
@@ -1682,6 +1712,14 @@ else throw new Error('unexpected Ag command');
   } finally {
     await close();
   }
+});
+
+it.each([{}, { records: [] }])('refuses to start Accounts without a record list (%j)', (options) => {
+  const plugin = pluginHost('accounts', {
+    path: home, paths: [home], version: '0.16.0', hostName: 'test', configDir: home,
+    log: loggerOf(() => {}), say: () => {},
+  });
+  expect(() => accounts(plugin.host, options)).toThrow(/at least one record/i);
 });
 
 it('pauses an agent: it stays open, its row is paused and its alerts show', async () => {
