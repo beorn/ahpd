@@ -502,7 +502,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     if (query.projectedSearch?.mode === 'owners') {
       const records = rows.map(({ id, record }) => {
         const { owner } = record;
-        if (typeof id !== 'string' || id === '' || typeof owner !== 'string' || owner === '') {
+        if (typeof id !== 'string' || id === '' || (owner !== null && (typeof owner !== 'string' || owner === ''))) {
           throw new Error(`${list.channel}:// kind ${kind.name} returned an invalid projected owner.`);
         }
         return { id, record: { owner } };

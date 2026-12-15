@@ -352,9 +352,9 @@ function projectedFixture(supported: boolean) {
       list: (query, _instance, reader) => {
         asks.push({ query, reader: reader?.id });
         if (query.projectedSearch === undefined) return [row('ordinary')];
-        if (query.projectedSearch.mode === 'owners') return {
-          rows: [{ id: 'opaque-owner-key', record: { owner: 'owner,one', title: 'private issue title' } }], total: 1,
-        };
+        if (query.projectedSearch.mode === 'owners') return query.projectedSearch.scope === 'unowned-only'
+          ? { rows: [{ id: 'unowned-generation-key', record: { owner: null, title: 'private unowned title' } }], total: 1 }
+          : { rows: [{ id: 'opaque-owner-key', record: { owner: 'owner,one', title: 'private issue title' } }], total: 1 };
         if (query.page?.cursor !== undefined) {
           if (query.page.cursor !== 'opaque-source-cursor' || query.projectedSearch.scope !== projectedSearch.scope) {
             throw listRefusal('INVALID_CURSOR', 'The source generation or scope changed. Read again from the start.');
@@ -379,6 +379,10 @@ it('passes projected search through the list grant and preserves source order, t
 
   const reader = await withRole(made, 'reader');
   const read = async (channel: string) => await call(reader.client, 'subscribe', { channel }) as Bag;
+  expect(await read('x-ahpd-issues://?projectedSearch=')).toMatchObject({
+    code: -32602, message: 'x-ahpd-issues:// takes projectedSearch in owners or match mode.',
+  });
+  expect(asks).toEqual([]);
   expect(await read(projectedAddress())).toMatchObject({ result: { snapshot: { state: {
     records: [{ id: 'z-source-first' }, { id: 'a-source-second' }], total: 3, nextCursor: 'opaque-source-cursor',
   } } } });
@@ -413,6 +417,13 @@ it('returns only an opaque key and raw owner in owners mode, and keeps a blank m
   const blank = { mode: 'match' as const, text: '', filter: {}, matchingOwners: [], scope: projectedSearch.scope };
   expect((await read(projectedAddress(blank))).result?.snapshot.state.records).toMatchObject([{ id: 'z-source-first' }, { id: 'a-source-second' }]);
   expect(asks[1]?.query.projectedSearch).toEqual(blank);
+});
+
+it('keeps a generation key when all admitted rows are unowned', async () => {
+  const { made } = projectedFixture(true);
+  const reader = await withRole(made, 'reader');
+  const response = await call(reader.client, 'subscribe', { channel: projectedAddress({ mode: 'owners', scope: 'unowned-only' }) }) as Bag;
+  expect(response.result?.snapshot.state).toEqual({ records: [{ id: 'unowned-generation-key', record: { owner: null } }], total: 1 });
 });
 
 it('refuses projectedSearch before calling a kind on a list without the capability', async () => {
