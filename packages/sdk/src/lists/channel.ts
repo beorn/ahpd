@@ -101,6 +101,38 @@ interface AskedPosition {
   readonly id: string;
 }
 
+const MAX_PROJECTED_PAGE = 500;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const strings = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === 'string');
+
+function projectedSearchOf(value: string, list: ServedList): NonNullable<ListQuery['projectedSearch']> {
+  const invalid = new RpcError(INVALID_PARAMS, `${list.channel}:// takes projectedSearch in owners or match mode.`);
+  let body: unknown;
+  try { body = JSON.parse(value); }
+  catch { throw invalid; }
+  if (!isRecord(body)) throw invalid;
+  const { mode, text, filter, matchingOwners, scope } = body;
+  if (typeof scope !== 'string' || scope.trim() === '') throw invalid;
+  if (mode === 'owners' && Object.keys(body).length === 2) return { mode, scope };
+  if (mode !== 'match' || Object.keys(body).length !== 5 || typeof text !== 'string' || !isRecord(filter) || !strings(matchingOwners)) throw invalid;
+  const entries = Object.entries(filter).map(([field, values]) => {
+    if (!strings(values)) throw invalid;
+    return [field, values] as const;
+  });
+  return { mode, text, filter: Object.fromEntries(entries), matchingOwners, scope };
+}
+
+const refusedBy = (kind: ServedListKind, error: unknown): RpcError | undefined => {
+  const refusal = refusalOf(error);
+  return refusal === undefined ? undefined : new RpcError(INVALID_PARAMS, reason(error), {
+    refused: refusal.code, kind: kind.name, ...(refusal.facts === undefined ? {} : { facts: refusal.facts }),
+  });
+};
+
 /** The cursor's own version: one of another shape is refused rather than read as this one. */
 const CURSOR_VERSION = 1;
 
@@ -174,9 +206,16 @@ const queryOf = (key: Buffer, list: ServedList, uri: string): Asked => {
   const at = uri.indexOf('?');
   const params = new URLSearchParams(at < 0 ? '' : uri.slice(at + 1));
   const query: ListQuery = { filters: {} };
+  let projectedSearch: ListQuery['projectedSearch'];
   let cursor: string | undefined;
   let size = list.page?.size;
   for (const [key, value] of params) {
+    if (key === 'projectedSearch') {
+      if (list.projectedSearch !== true) throw new RpcError(INVALID_PARAMS, `${list.channel}:// does not support projectedSearch.`);
+      if (projectedSearch !== undefined) throw new RpcError(INVALID_PARAMS, `${list.channel}:// takes projectedSearch once.`);
+      projectedSearch = projectedSearchOf(value, list);
+      continue;
+    }
     if (key === 'cursor') {
       if (list.page === undefined) throw new RpcError(INVALID_PARAMS, `${list.channel}:// answers every row and takes no cursor`);
       cursor = value;
@@ -214,6 +253,13 @@ const queryOf = (key: Buffer, list: ServedList, uri: string): Asked => {
       throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${key} takes at most ${MAX_FILTER_VALUES} values, got ${values.length}`);
     }
     query.filters[key] = values;
+  }
+  if (projectedSearch !== undefined) {
+    if (size === undefined || size > MAX_PROJECTED_PAGE || query.search !== undefined) {
+      throw new RpcError(INVALID_PARAMS, `${list.channel}:// takes projectedSearch with a page of at most ${MAX_PROJECTED_PAGE} rows and no separate search.`);
+    }
+    const page = { size, ...(cursor === undefined ? {} : { cursor }) };
+    return { query: { ...query, page, projectedSearch }, size, after: undefined, positions: [] };
   }
   if (size === undefined || cursor === undefined) return { query, size, after: undefined, positions: [] };
   const opened = readCursor(key, list, query, size, cursor);
@@ -414,6 +460,9 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     ...addedOnList().map(listOperation),
   ];
 
+  const operationStatuses = () => operations().filter((one) => one.scopes.includes('list'))
+    .map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) }));
+
   /** One row as a client reads it. */
   const served = (kind: ServedListKind, row: ListRow): ServedRow => {
     const key = keyOf(row);
@@ -430,6 +479,37 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       ...(operation === undefined ? {} : { operation }),
       ...(kind.class === 'runtime' && run !== undefined ? { process: { uri: run, ...(lifecycle === undefined ? {} : { lifecycle }) } } : {}),
     };
+  };
+
+  /** The source owns both the order and the cursor. A projected page has no row-by-row subscription. */
+  const projectedPage = async (query: ListQuery, size: number, reader: Principal | undefined) => {
+    const sources = kinds();
+    const kind = sources[0];
+    if (sources.length !== 1 || kind === undefined || list.instances === true) {
+      throw new RpcError(INVALID_PARAMS, `${list.channel}:// needs one kind without instances for projectedSearch.`);
+    }
+    const answer = await Promise.resolve().then(() => kind.rows.list(query, undefined, reader))
+      .catch((error: unknown) => { throw refusedBy(kind, error) ?? error; });
+    if (Array.isArray(answer)) {
+      throw new Error(`${list.channel}:// kind ${kind.name} must answer projectedSearch with rows and an exact total.`);
+    }
+    const { rows, total, nextCursor } = answer;
+    if (!Array.isArray(rows) || rows.length > size || typeof total !== 'number' || !Number.isSafeInteger(total) || total < rows.length
+      || (nextCursor !== undefined && (typeof nextCursor !== 'string' || nextCursor === '' || rows.length === 0))) {
+      throw new Error(`${list.channel}:// kind ${kind.name} returned an invalid projectedSearch page.`);
+    }
+    const page = { total, ...(nextCursor === undefined ? {} : { nextCursor }) };
+    if (query.projectedSearch?.mode === 'owners') {
+      const records = rows.map(({ id, record }) => {
+        const { owner } = record;
+        if (typeof id !== 'string' || id === '' || (owner !== null && (typeof owner !== 'string' || owner === ''))) {
+          throw new Error(`${list.channel}:// kind ${kind.name} returned an invalid projected owner.`);
+        }
+        return { id, record: { owner } };
+      });
+      return { records, ...page };
+    }
+    return { records: rows.map((row) => served(kind, row)), ...page, operations: operationStatuses() };
   };
 
   /** Where one row sits in the merged order: the sort value it is placed by, and the key that breaks a tie. */
@@ -481,7 +561,8 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
           },
         };
         // A kind may answer more than the query asks; the snapshot keeps what matches() passes, as a change does.
-        const placed = (await kind.rows.list(askedFor, instance?.id, reader))
+        const answer = await kind.rows.list(askedFor, instance?.id, reader);
+        const placed = (Array.isArray(answer) ? answer : answer.rows)
           .map((row) => (instance === undefined ? row : { ...row, instance: instance.id }))
           .filter((row) => matches(list, row, query))
           .map((row) => ({ kind, row }));
@@ -489,10 +570,8 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       }
       catch (error) {
         // A refusal is the reader's answer, by the kind's own code and words: never an empty or partial list (hh #42497).
-        const refused = refusalOf(error);
-        if (refused !== undefined) {
-          throw new RpcError(INVALID_PARAMS, error instanceof Error ? error.message : String(error), { refused: refused.code, kind: kind.name, ...(refused.facts === undefined ? {} : { facts: refused.facts }) });
-        }
+        const refused = refusedBy(kind, error);
+        if (refused !== undefined) throw refused;
         warn(kind, `kind ${kind.name} could not list its rows of ${list.name}${instance === undefined ? '' : ` in ${instance.id}`}: ${reason(error)}`);
         return [];
       }
@@ -659,8 +738,11 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       const query = asked.query;
       if (instance === undefined || !takesPart(list, kind, query)) continue;
       if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) continue;
-      let rows: ListRow[];
-      try { rows = await kind.rows.list(query, id, undefined); }
+      let rows: readonly ListRow[];
+      try {
+        const answer = await kind.rows.list(query, id, undefined);
+        rows = Array.isArray(answer) ? answer : answer.rows;
+      }
       catch (error) {
         warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
         continue;
@@ -778,6 +860,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     snapshot: async (uri, reader, client) => {
       const asked = askedAt(uri);
       const size = asked.size;
+      if (asked.query.projectedSearch !== undefined && size !== undefined) return projectedPage(asked.query, size, reader);
       const read: OpeningList = { uri, changes: new Map() };
       opening.add(read);
       try {
@@ -806,7 +889,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
           records: page.map(({ kind, row }) => served(kind, row)),
           ...(more ? { nextCursor: mintCursor(cursorKey, list, asked.query, size, through, nextPositions(fetched.sources, page, asked.positions, sort)) } : {}),
           ...(list.instances === true ? { instances: instancesFor(reader) } : {}),
-          operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })),
+          operations: operationStatuses(),
         };
       }
       finally {

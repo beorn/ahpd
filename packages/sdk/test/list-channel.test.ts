@@ -8,7 +8,7 @@ import { sdkVersion } from '../src/version.js';
 import type { ListKindHandle, ListQuery, ListRow } from '../src/types/lists.js';
 import type { LoaderContext, ServedChannel } from '../src/types/plugin.js';
 import type { Principal } from '../src/types/users.js';
-import { call, hello, host, root as hostRoot, watching as watchPeer } from './users-gate-helpers.js';
+import { call, directory, hello, host, root as hostRoot, watching as watchPeer, withRole } from './users-gate-helpers.js';
 import type { Bag } from './users-gate-helpers.js';
 
 /*
@@ -332,6 +332,106 @@ it('refuses a cursor from another query or a word it did not mint, and takes no 
   await expect(otherHost(`x-ahpd-todos://?cursor=${cursor}`)).rejects.toThrow(/not one a page/);
   const { subscribe: unpaged } = served();
   await expect(unpaged('x-ahpd-todos://?cursor=anything')).rejects.toThrow(/answers every row/);
+});
+
+const projectedSearch = { mode: 'match' as const, text: 'Ana', filter: { state: ['open'] }, matchingOwners: ['owner,one', 'user:ana'], scope: 'member-a:projection-1' };
+const projectedAddress = (search: ListQuery['projectedSearch'] = projectedSearch, cursor?: string, size = 2) =>
+  `x-ahpd-issues://?${new URLSearchParams({ limit: String(size), projectedSearch: JSON.stringify(search), ...(cursor === undefined ? {} : { cursor }) })}`;
+
+function projectedFixture(supported: boolean) {
+  const { host: plugin, contribution } = pluginHost('issues', context());
+  plugin.registerList({
+    name: 'issue', channel: 'x-ahpd-issues', title: 'Issues', page: { size: 500 },
+    sorts: ['title'], defaultSort: 'title', ...(supported ? { projectedSearch: true as const } : {}),
+  });
+  const asks: { query: ListQuery; reader: string | undefined }[] = [];
+  const row = (id: string): ListRow => ({ id, record: { title: id } });
+  const handle = plugin.registerKind({
+    channel: 'x-ahpd-issues', name: 'issue', title: 'Issue', schema: TODO_SCHEMA, invoke: () => undefined,
+    rows: {
+      list: (query, _instance, reader) => {
+        asks.push({ query, reader: reader?.id });
+        if (query.projectedSearch === undefined) return [row('ordinary')];
+        if (query.projectedSearch.mode === 'owners') return query.projectedSearch.scope === 'unowned-only'
+          ? { rows: [{ id: 'unowned-generation-key', record: { owner: null, title: 'private unowned title' } }], total: 1 }
+          : { rows: [{ id: 'opaque-owner-key', record: { owner: 'owner,one', title: 'private issue title' } }], total: 1 };
+        if (query.page?.cursor !== undefined) {
+          if (query.page.cursor !== 'opaque-source-cursor' || query.projectedSearch.scope !== projectedSearch.scope) {
+            throw listRefusal('INVALID_CURSOR', 'The source generation or scope changed. Read again from the start.');
+          }
+          return { rows: [row('second-page')], total: 3 };
+        }
+        return { rows: [row('z-source-first'), row('a-source-second')], total: 3, nextCursor: 'opaque-source-cursor' };
+      },
+      read: (id) => row(id),
+    },
+  });
+  const folded = foldHostOptions({ path: hostRoot, agents: [] }, [contribution]);
+  expect(folded.problems).toEqual([]);
+  return { asks, handle, made: host({ ...folded.options, users: directory({ reader: ['issue:get'], denied: [] }) }) };
+}
+
+it('passes projected search through the list grant and preserves source order, total and continuation', async () => {
+  const { asks, handle, made } = projectedFixture(true);
+  const denied = await withRole(made, 'denied');
+  expect(await call(denied.client, 'subscribe', { channel: projectedAddress() })).toMatchObject({ code: -32009 });
+  expect(asks).toEqual([]);
+
+  const reader = await withRole(made, 'reader');
+  const read = async (channel: string) => await call(reader.client, 'subscribe', { channel }) as Bag;
+  expect(await read('x-ahpd-issues://?projectedSearch=')).toMatchObject({
+    code: -32602, message: 'x-ahpd-issues:// takes projectedSearch in owners or match mode.',
+  });
+  expect(asks).toEqual([]);
+  expect(await read(projectedAddress())).toMatchObject({ result: { snapshot: { state: {
+    records: [{ id: 'z-source-first' }, { id: 'a-source-second' }], total: 3, nextCursor: 'opaque-source-cursor',
+  } } } });
+  expect(asks[0]).toEqual({ query: { filters: {}, projectedSearch, page: { size: 2 } }, reader: 'reader' });
+  expect(await read(projectedAddress(projectedSearch, 'opaque-source-cursor', 1))).toMatchObject({ result: { snapshot: { state: {
+    records: [{ id: 'second-page' }], total: 3,
+  } } } });
+  expect(asks[1]?.query.page).toEqual({ size: 1, cursor: 'opaque-source-cursor' });
+  expect(await read(projectedAddress({ ...projectedSearch, scope: 'different' }, 'opaque-source-cursor'))).toMatchObject({
+    message: 'The source generation or scope changed. Read again from the start.', data: { refused: 'INVALID_CURSOR' },
+  });
+  expect(await read('x-ahpd-issues://?projectedSearch=%7B%22scope%22%3A%22member-a%22%7D')).toMatchObject({
+    message: expect.stringMatching(/takes projectedSearch in owners or match mode/),
+  });
+  expect(asks).toHaveLength(3);
+  expect(await read('x-ahpd-issues://')).toMatchObject({ result: { snapshot: { state: { records: [{ id: 'ordinary' }] } } } });
+  handle.changed(undefined, 'ordinary');
+  // Wait for the normal URI to receive a real row update, then check the projected page did not receive one.
+  const updates = () => reader.seen.seen.filter(({ method, params }) => method === 'action' && params.action?.id === 'ordinary');
+  await expect.poll(() => updates().map(({ params }) => params.channel)).toContain('x-ahpd-issues://');
+  expect(updates().every(({ params }) => params.channel === 'x-ahpd-issues://')).toBe(true);
+});
+
+it('returns only an opaque key and raw owner in owners mode, and keeps a blank match in match mode', async () => {
+  const { asks, made } = projectedFixture(true);
+  const reader = await withRole(made, 'reader');
+  const owners = { mode: 'owners' as const, scope: projectedSearch.scope };
+  const read = async (channel: string) => await call(reader.client, 'subscribe', { channel }) as Bag;
+  const response = await read(projectedAddress(owners));
+  expect(response.result?.snapshot.state.records).toEqual([{ id: 'opaque-owner-key', record: { owner: 'owner,one' } }]);
+  expect(asks[0]?.query.projectedSearch).toEqual(owners);
+  const blank = { mode: 'match' as const, text: '', filter: {}, matchingOwners: [], scope: projectedSearch.scope };
+  expect((await read(projectedAddress(blank))).result?.snapshot.state.records).toMatchObject([{ id: 'z-source-first' }, { id: 'a-source-second' }]);
+  expect(asks[1]?.query.projectedSearch).toEqual(blank);
+});
+
+it('keeps a generation key when all admitted rows are unowned', async () => {
+  const { made } = projectedFixture(true);
+  const reader = await withRole(made, 'reader');
+  const response = await call(reader.client, 'subscribe', { channel: projectedAddress({ mode: 'owners', scope: 'unowned-only' }) }) as Bag;
+  expect(response.result?.snapshot.state).toEqual({ records: [{ id: 'unowned-generation-key', record: { owner: null } }], total: 1 });
+});
+
+it('refuses projectedSearch before calling a kind on a list without the capability', async () => {
+  const { asks, made } = projectedFixture(false);
+  const reader = await withRole(made, 'reader');
+  const result = await call(reader.client, 'subscribe', { channel: projectedAddress() });
+  expect(result).toMatchObject({ message: expect.stringMatching(/x-ahpd-issues.*does not support projectedSearch/) });
+  expect(asks).toEqual([]);
 });
 
 it('replays a row changed during the first page read at a sequence beyond the snapshot', async () => {
