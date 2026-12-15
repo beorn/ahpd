@@ -35,7 +35,7 @@ export const apply: Plugin['apply'] = (host) => {
     displayName: 'Kept',
     transcript: async (...args) => (await base.transcript?.(...args)) ?? (probe === undefined ? undefined : [{
       id: 'held', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: first },
-      state: 'complete', responseParts: [],
+      state: 'complete', responseParts: [], usage: undefined,
     }]),
     list: async (): Promise<Listed[]> => {
       let held = '';

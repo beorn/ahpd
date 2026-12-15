@@ -6,8 +6,9 @@
 import { posix } from '../../../tools/posix.ts';
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileUsers } from '@ahpd/sdk';
 import { describe, expect, it } from 'vitest';
-import { alive, announced, BACKEND, cli, config, fakeSystemctl, foreground, freePort, gone, home, INITIALIZE, KEPT, knock, put, recordOf, rpc, signalled, SKIPS, SLOW_STOP, spawned, supervised, systemctlAsked } from './cli.js';
+import { alive, announced, BACKEND, cli, config, fakeSystemctl, foreground, freePort, gone, home, INITIALIZE, KEPT, knock, put, recordOf, rpc, signalled, SKIPS, SLOW_STOP, spawned, supervised, systemctlAsked, users } from './cli.js';
 
 const fixtureAuth = ['--connection-token', 'restart-fixture'] as const;
 
@@ -187,7 +188,10 @@ describe('start, stop and status', () => {
 
   it.skipIf(!posix)('runs a kept wake exactly once after the daemon stops and a successor starts (#45376)', async () => {
     const events = join(home, 'queue-restart.jsonl');
-    const serve = () => supervised(['--path', home, '--plugin', KEPT, '--sessions', 'file', ...fixtureAuth],
+    const directory = fileUsers({ path: users });
+    await directory.add('fixture-sender', ['admin']);
+    const credential = await directory.mint('fixture-sender');
+    const serve = () => supervised(['--path', home, '--plugin', KEPT, '--sessions', 'file', '--users', users],
       { AHPD_QUEUED_RESTART_PROBE: events });
     const readEvents = (): { pid: number; type: string; turnId?: string; turn?: string; text?: string; queuedMessageId?: string; reason?: { kind: string } }[] =>
       readFileSync(events, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
@@ -198,13 +202,14 @@ describe('start, stop and status', () => {
     };
     const before = await serve();
     const channel = 'ahp-session:/restart-with-wake';
-    const url = String(recordOf().connectUrl);
-    const [, , open] = await rpc(url, [INITIALIZE, { method: 'createSession', params: { channel, provider: 'kept' } },
+    const url = new URL('/', before.url);
+    url.searchParams.set('tkn', credential);
+    const [, , open] = await rpc(url.href, [INITIALIZE, { method: 'createSession', params: { channel, provider: 'kept' } },
       { method: 'subscribe', params: { channel } }]) as [unknown, unknown, { snapshot: { state: { defaultChat: string } } }];
     const chat = open.snapshot.state.defaultChat;
     const id = 'coalesced-wake-across-daemons';
     const text = 'run this wake exactly once';
-    const [, , , , queued] = await rpc(url, [INITIALIZE, { method: 'subscribe', params: { channel: chat } }, {
+    const [, , , , queued] = await rpc(url.href, [INITIALIZE, { method: 'subscribe', params: { channel: chat } }, {
       method: 'dispatchAction',
       params: { channel: chat, clientSeq: 1, action: { type: 'chat/turnStarted', turnId: 'held', startedAt: new Date().toISOString(),
         message: { origin: { kind: 'user' }, text: 'hold this turn until the daemon stops' } } },
@@ -213,7 +218,7 @@ describe('start, stop and status', () => {
       params: { channel: chat, clientSeq: 2, action: { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { origin: { kind: 'user' }, text } } },
     }, { method: 'subscribe', params: { channel: chat } }]);
     expect(queued).toMatchObject({ snapshot: { state: { activeTurn: { id: 'held' }, queuedMessages: [{ id }] } } });
-    expect(savedQueue(), before.said()).toMatchObject([{ id, message: { text } }]);
+    expect(savedQueue(), before.said()).toMatchObject([{ id, sender: 'user:fixture-sender', message: { text } }]);
 
     process.kill(before.pid, 'SIGTERM');
     expect(await before.ended, before.said()).toBe(0);
