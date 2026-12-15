@@ -1297,6 +1297,55 @@ describe('a turn and a restart that is stopping the daemon', () => {
     await host.close();
   });
 
+  it.each([
+    { result: 'fails', failed: true, refusal: 'config.json is not JSON' },
+    { result: 'passes', failed: false, refusal: 'It is stopping.' },
+  ])('keeps the queued wake held when an earlier restart check $result during shutdown (#45376)', async ({ failed, refusal }) => {
+    const { host, client, said, chat } = await live(100);
+    const preflight = Promise.withResolvers<string | undefined>();
+    const stopping = Promise.withResolvers<void>();
+    const exited = Promise.withResolvers<number>();
+    const way = lifecycle({
+      down: async () => {
+        host.refuseTurns('This host is stopping');
+        await stopping.promise;
+        await host.close();
+      },
+      start: async () => { throw new Error('A failed preflight cannot start a successor'); },
+      stop: () => {},
+      forget: () => {},
+      log: () => {},
+      exit: exited.resolve,
+      later: (step) => { step(); },
+    });
+    const restart = checkedRestart(() => preflight.promise, () => host.turning(), way, host.refuseTurns, holding(), () => {});
+    const id = 'wake-behind-held-turn';
+    await say(client, chat, 'hold this turn open', 'held');
+    expect(host.turning()).toHaveLength(1);
+    await client.handle({
+      method: 'dispatchAction',
+      params: { channel: chat, action: { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { text: 'later', origin: { kind: 'user' } } } },
+    });
+
+    try {
+      const refused = expect(restart(ARGV, false)).rejects.toThrow(refusal);
+      way.shutdown();
+      if (failed) preflight.reject(new Error('config.json is not JSON'));
+      else preflight.resolve('successor-token');
+      await refused;
+      await quiet(host);
+      await settle();
+      expect(said.notes.filter((note) => note.method === 'action' &&
+        (note.params as { action?: { queuedMessageId?: string } }).action?.queuedMessageId === id)).toEqual([]);
+      expect(await client.handle({ method: 'subscribe', params: { channel: chat } }))
+        .toMatchObject({ snapshot: { state: { queuedMessages: [{ id }] } } });
+    }
+    finally {
+      stopping.resolve();
+      expect(await exited.promise).toBe(0);
+    }
+  });
+
   it('takes turns again when its line cannot run, or a restart is already under way', async () => {
     const { host, client, said, chat } = await live();
     const asked: string[][] = [];

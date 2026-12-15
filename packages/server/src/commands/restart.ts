@@ -287,6 +287,8 @@ export async function restartUnderManager(steps: Managed, code = 0): Promise<voi
 export interface Lifecycle {
   /** SIGINT and SIGTERM: down once, then exit; during a restart, the restart gives way and leaves nothing running. */
   shutdown(): void;
+  /** A stop or accepted restart owns the turn hold until this process exits. */
+  restartRefusal(): string | undefined;
   /**
    * Restart with that line, and the connection token it was read to have, once
    * the answer in hand has gone; refused while a restart runs or once a stop has begun.
@@ -326,26 +328,25 @@ export interface LifecycleSteps extends Omit<InPlace, 'close' | 'stopped' | 'sta
  * failure would end the daemon mid-restart.
  */
 export function lifecycle(steps: LifecycleSteps): Lifecycle {
-  /** The way down, once it has begun. */
-  let going: Promise<void> | undefined;
   /** A restart under way, VS Code's agent host manager's pending start. */
   let pendingStart = false;
-  /** A stop asked during that restart, the manager's quit requested. */
+  /** A stop has been requested. During a restart it takes precedence over starting the successor. */
   let wasQuitRequested = false;
+  const restartRefusal = (): string | undefined => pendingStart ? 'A restart is already under way.'
+    : wasQuitRequested ? 'It is stopping.' : undefined;
   return {
+    restartRefusal,
     shutdown: () => {
-      if (pendingStart) {
-        wasQuitRequested = true;
-        return;
-      }
       // Both signals are wired, and `ahpd stop` sends one to a daemon a person
       // may also be holding a terminal on: twice would take a tunnel down under
       // the handler still bringing it down.
-      if (going !== undefined) return;
+      if (wasQuitRequested) return;
+      wasQuitRequested = true;
+      if (pendingStart) return;
       // Before the way down, so a log read while it runs says where the daemon
       // was when the stop arrived, and not only that it went.
       steps.log(STOPPING);
-      going = steps.down();
+      const going = steps.down();
       /*
        * The record goes with the daemon, on the way down and on a way down
        * that failed.
@@ -370,14 +371,11 @@ export function lifecycle(steps: LifecycleSteps): Lifecycle {
       });
     },
     restart: (argv, token) => {
-      if (pendingStart) conflict('A restart is already under way.');
-      if (going !== undefined) conflict('It is stopping.');
+      const refusal = restartRefusal();
+      if (refusal !== undefined) conflict(refusal);
       pendingStart = true;
       steps.later(() => {
-        const close = (): Promise<void> => {
-          going = steps.down();
-          return going;
-        };
+        const close = (): Promise<void> => steps.down();
         const hand = steps.hand;
         void (hand === undefined
           ? restartInPlace(argv, {
@@ -542,24 +540,33 @@ export const parking = (turning: () => string[], soon: (step: () => void) => voi
 export const checkedRestart = (
   read: (argv: string[] | undefined) => Promise<string | undefined>,
   turning: () => string[],
-  way: Pick<Lifecycle, 'restart'>,
+  way: Pick<Lifecycle, 'restart'> & Partial<Pick<Lifecycle, 'restartRefusal'>>,
   hold: (why: string | undefined) => void,
   parked: Pick<Parking, 'park'>,
   log: (line: string, level?: LogLevel) => void,
 ): ((argv: string[], force: boolean) => Promise<RestartOutcome>) => {
+  const checkLifecycle = (): void => {
+    const refusal = way.restartRefusal?.();
+    if (refusal !== undefined) conflict(refusal);
+  };
+  const release = (): void => {
+    if (way.restartRefusal?.() === undefined) hold(undefined);
+  };
   const restart = async (argv: string[], force: boolean): Promise<RestartOutcome> => {
+    checkLifecycle();
     hold(RESTARTING);
     let token: string | undefined;
     try {
       token = await read(argv);
     }
     catch (error) {
-      hold(undefined);
+      release();
       conflict(`${UNRUNNABLE}${wordsOf(error)}`);
     }
+    checkLifecycle();
     const now = turning();
     if (now.length > 0 && !force) {
-      hold(undefined);
+      release();
       parked.park(() => {
         void restart(argv, false).then(
           (outcome) => { if ('restartDelayMs' in outcome) log(RESUMED); },
@@ -572,7 +579,7 @@ export const checkedRestart = (
       way.restart(argv, token);
     }
     catch (error) {
-      hold(undefined);
+      release();
       throw error;
     }
     return { restartDelayMs: RESTART_DELAY_MS };
