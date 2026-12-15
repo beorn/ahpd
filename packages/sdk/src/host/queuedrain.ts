@@ -129,11 +129,14 @@ export interface QueueDrain {
   forgetChatQueue(chat: string): void;
   /** Put every queued input a store kept back in its chat, once, as a host starts (#40764). */
   startQueuedRecovery(): void;
+  /** Finish pending queue commits before the host closes its session store. */
+  settleQueueWrites(): Promise<void>;
 }
 
 export function createQueueDrain(ctx: HostContext): QueueDrain {
   const standingTimes = standingTimesOf(ctx.options.standingCheck);
   const { byChat, sessions, dispatch, log } = ctx;
+  const refusesTurns = (): boolean => ctx.closed || ctx.refusing !== undefined;
   const chats = new Map<string, Kept>();
   const keptOf = (chat: string): Kept => {
     const one: Kept = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), admitted: new Map<string, string>(), askedStops: new Set<string>(), hooks: new Map<string, QueuedHooks>() };
@@ -192,11 +195,14 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     return owner === root || owner?.startsWith('user:') ? owner : undefined;
   };
 
-  /** A session row can hold several chats. Their commits share one writer. */
+  /**
+   * A session row can hold several chats. Their commits share one writer.
+   * An admission whose start could not be published returns false and restores the prior queue.
+   */
   const changeProfileQueue = (
     chat: string,
     change: (pending: readonly ProfileHandoffInput[]) => readonly ProfileHandoffInput[],
-    applied: () => void | Promise<void>,
+    applied: () => boolean | void | Promise<boolean | void>,
     handoffId?: string,
   ): Promise<void> | undefined => {
     const id = profileSessionId(chat);
@@ -224,7 +230,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
             throw error;
           }
         }
-        await applied();
+        if (await applied() === false && pending !== was) {
+          ctx.kept.setQueuedInputs?.(id, current.length === 0 ? undefined : current);
+          await ctx.kept.commit(id);
+        }
       });
       checkpointWrites.set(id, result);
       writeKinds.set(id, 'queued');
@@ -256,7 +265,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           throw error;
         }
       }
-      await applied();
+      if (await applied() === false && pending !== target.pending) {
+        save(id, current);
+        await ctx.kept.commit(id);
+      }
     });
     checkpointWrites.set(id, result);
     writeKinds.set(id, 'handoff');
@@ -370,7 +382,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L175-L243
    */
   const handSteering = (chat: string): void => {
-    if (relayed(chat)) return;
+    if (refusesTurns() || relayed(chat)) return;
     const state = ctx.stateOf(chat);
     const steering = state?.steeringMessage as Bag | undefined;
     const kept = chats.get(chat);
@@ -388,6 +400,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     // The message as the chat holds it, as the reference host hands steering on.
     const attachments = Array.isArray(message.attachments) ? message.attachments as MessageAttachment[] : undefined;
     const deliver = (): void => {
+      if (refusesTurns()) return;
       submitted.add(id);
       const handoff = session.sendSteeringMessage?.({
         id,
@@ -423,7 +436,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const turnId = (state.activeTurn as Bag).id;
     const current = (): boolean => {
       const now = ctx.stateOf(chat);
-      return chats.get(chat) === held && held.checking === reservation && byChat.get(chat)?.chat === session
+      return !refusesTurns() && chats.get(chat) === held && held.checking === reservation && byChat.get(chat)?.chat === session
         && now?.steeringMessage === steering && (now.activeTurn as Bag | undefined)?.id === turnId && senders.get(id) === sender;
     };
     void checkPendingStanding(hub, owner.uri, id, standingTimes, current, (why) => { reportStanding(hub, chat, id, why); }).then((failure) => {
@@ -454,7 +467,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/queueDrain/queueDrainContribution.ts#L245-L326
    */
   const tryConsume = (chat: string, checkedHead?: Bag): void => {
-    if (relayed(chat)) return;
+    if (refusesTurns() || relayed(chat)) return;
     const state = ctx.stateOf(chat);
     const owner = byChat.get(chat);
     if (state === undefined || owner === undefined || state.activeTurn !== undefined) return;
@@ -514,7 +527,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const reservation = Symbol();
     const current = (): boolean => {
       const now = ctx.stateOf(chat);
-      return kept.checking === reservation && chats.get(chat) === kept && byChat.get(chat)?.uri === owner.uri
+      return !refusesTurns() && kept.checking === reservation && chats.get(chat) === kept && byChat.get(chat)?.uri === owner.uri
         && now?.activeTurn === undefined && kept.senders.get(id) === sender
         && (now?.steeringMessage ?? (now?.queuedMessages as Bag[] | undefined)?.[0]) === head;
     };
@@ -578,6 +591,8 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostTurnStarter.ts#L95-L111
      */
     const ended = (ending: 'rejected' | 'error', errorType: string, why: string): void => {
+      // A host-wide hold leaves the input pending for when it can take turns again.
+      if (refusesTurns() && !started) { release(); return; }
       if (saved !== undefined && !started) {
         release();
         log(`${chat}: the persisted queued input ${id} could not be admitted: ${why}`, 'warn');
@@ -639,7 +654,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
               throw new Error('The queue head does not match its durable record');
             }
             return [{ ...first, admittedTurnId: turnId }, ...entries.slice(1)];
-          }, () => { admitted = project(); });
+          }, () => (admitted = project()));
           if (write === undefined) throw new Error('The durable queue record was lost');
           await write;
           return admitted;
@@ -671,7 +686,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     ctx.beginTurn(
       () => ctx.beginOrRun(owner.chat, provider, turnId, String(message.text ?? ''), ctx.modelIn(message.model), ctx.messageFrom(message),
-        sender?.connection, attached.attachments, () => undefined, () => ctx.cancelledTurns.get(chat)?.has(turnId) === true,
+        sender?.connection, attached.attachments, () => undefined, () => refusesTurns() || ctx.cancelledTurns.get(chat)?.has(turnId) === true,
         undefined, sender?.principal, queuedAdmission),
       rejected,
       (why) => { ended('error', 'sendFailed', why); },
@@ -945,6 +960,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           log(`queued inputs of session ${id} kept for the next start: ${error instanceof Error ? error.message : String(error)}`, 'warn');
         });
       }
+    },
+    settleQueueWrites: async () => {
+      while (checkpointWrites.size > 0) await Promise.allSettled(checkpointWrites.values());
     },
   };
 }

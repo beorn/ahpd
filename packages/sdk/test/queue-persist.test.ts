@@ -68,18 +68,18 @@ const onDisk = (dir: string): unknown[] => readdirSync(dir).filter((name) => nam
  * memory, so the new process's copy holds none; a real backend reads its own
  * back, the turn the kill cut short among them. That one turn stands in for it.
  */
-const restart = async (dir: string, killed: string, chat: string, onEvent?: (line: string, level?: string) => void) => {
-  const base = steady(dir, 0);
+const restart = async (dir: string, killed: string, chat: string, onEvent?: (line: string, level?: string) => void, base = steady(dir, 0)) => {
   const cut = { id: 't1', startedAt: new Date().toISOString(), message: { text: 'first words here', origin: { kind: 'user' as const } }, state: 'complete' as const, responseParts: [] };
   const read = base.transcript;
   const transcript: Agent['transcript'] = async (...args) => (await read?.(...args)) ?? [cut] as unknown as Awaited<ReturnType<NonNullable<Agent['transcript']>>>;
   const store = fileSessions({ dir: killed });
   const again = createHost({ path: dir, agents: [{ ...base, transcript }], sessions: store, ...(onEvent === undefined ? {} : { onEvent }) });
   onTestFinished(async () => { await again.close(); });
-  const client = again.accept(peer(), undefined, true);
+  const p = peer();
+  const client = again.accept(p, undefined, true);
   await client.handle({ method: 'initialize', params: { clientId: 'again', protocolVersions: ['0.9.0'] } });
   const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
-  return { store, state };
+  return { store, state, p };
 };
 
 /** The example under one name, taking the steering it is handed while its turn runs, as host-steering.test.ts's does. */
@@ -126,9 +126,9 @@ function gated(store: SessionStore) {
 }
 
 /** A host with a long turn running in its chat, so what is queued waits behind it. */
-async function running(home: string, store: SessionStore) {
+async function running(home: string, store: SessionStore, agent = steady(home, 10_000)) {
   const p = peer();
-  const host = createHost({ path: home, agents: [steady(home, 10_000)], sessions: store });
+  const host = createHost({ path: home, agents: [agent], sessions: store });
   onTestFinished(async () => { await host.close(); });
   // On the deployment's own token, as the fleet's seats connect: a sender the host can name.
   const client = host.accept(p, undefined, true);
@@ -159,6 +159,89 @@ async function running(home: string, store: SessionStore) {
 }
 
 const queuedIds = (state: Bag): unknown[] => ((state.queuedMessages as Bag[] | undefined) ?? []).filter((one) => one.kind !== 'steering').map((one) => one.id);
+
+it.each([
+  { boundary: 'while closing', when: 'close' },
+  { boundary: 'during the admission write', when: 'write' },
+  { boundary: 'after the daemon holds new turns', when: 'hold' },
+])('keeps a queued input for the next host when stopping $boundary (#45376)', async ({ when }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-close-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const sessions = join(dir, 'sessions');
+  const accepted: { turnId: string; text: string }[] = [];
+  const base = steady(dir, 0);
+  let finish: (() => void) | undefined;
+  const held: Agent = {
+    ...base,
+    create: async (start) => {
+      const session = await base.create(start);
+      return {
+        ...session,
+        sendMessage: (turnId, text) => {
+          accepted.push({ turnId, text });
+          if (turnId === 't1') finish = () => start.emit('chat', { type: 'chat/turnComplete', turnId, duration: 1 });
+        },
+      };
+    },
+  };
+  const gate = gated(fileSessions({ dir: sessions }));
+  onTestFinished(() => gate.release());
+  const first = await running(dir, gate.store, held);
+  const id = 'coalesced-wake-close-proof';
+  const text = 'queued while the host is stopping';
+  await first.queue(2, id, text);
+  await until(() => answerTo(first.p, first.chat, 2) !== undefined, 'the queued wake acknowledgement');
+  expect(answerTo(first.p, first.chat, 2)?.rejectionReason).toBeUndefined();
+  expect(onDisk(sessions)).toEqual([[id, 'root:host', text]]);
+  if (finish === undefined) throw new Error('The backend did not accept the held turn');
+  if (when === 'write') {
+    gate.hold();
+    finish();
+    await until(() => gate.waiting() === 1, 'the queued wake admission write');
+  } else if (when === 'hold') {
+    first.host.refuseTurns('This host is stopping');
+    finish();
+    // The daemon waits for its stopping handlers before it closes the host.
+    await settle(2);
+  }
+  const closing = first.host.close();
+  if (when === 'write') gate.release();
+  if (when === 'close') finish();
+  await closing;
+  const actions = (p: ReturnType<typeof peer>) => p.notes
+    .filter((note) => note.method === 'action' && (note.params as Note).channel === first.chat)
+    .map((note) => (note.params as Note).action);
+  const starts = (p: ReturnType<typeof peer>) => actions(p)
+    .filter((action) => action.type === 'chat/turnStarted' && action.queuedMessageId === id);
+  expect(starts(first.p), 'closing must not publish a queued start').toEqual([]);
+  expect(accepted, 'the closing backend only received the original turn').toEqual([{ turnId: 't1', text: 'first words here' }]);
+  expect(onDisk(sessions), 'the old host still holds the queued input on disk').toEqual([[id, 'root:host', text]]);
+
+  const restored: Agent = {
+    ...base,
+    create: async (start) => {
+      const session = await base.create(start);
+      return {
+        ...session,
+        sendMessage: (turnId, message, from, attachments) => {
+          accepted.push({ turnId, text: message });
+          return session.sendMessage(turnId, message, from, attachments);
+        },
+      };
+    },
+  };
+  const again = await restart(dir, sessions, first.chat, undefined, restored);
+  await until(async () => {
+    const now = await again.state().catch(() => undefined);
+    return now !== undefined && ((now.turns as Bag[] | undefined) ?? [])
+      .some((turn) => turn.state === 'complete' && (turn.message as Bag).text === text);
+  }, 'the recovered queued wake to complete');
+  await until(() => onDisk(sessions).length === 0, 'the delivered wake to leave the file store');
+  const delivered = accepted.filter((entry) => entry.text === text);
+  expect(delivered).toHaveLength(1);
+  expect(starts(again.p).map((action) => action.turnId)).toEqual([delivered[0]!.turnId]);
+  expect(actions(again.p).filter((action) => action.type === 'chat/turnComplete' && action.turnId === delivered[0]!.turnId)).toHaveLength(1);
+});
 
 it('writes an ordinary queued input to the session store before it acknowledges it, and acknowledges nothing it could not write', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-persist-'));

@@ -2735,6 +2735,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   let controlListener: ControlServer | undefined;
   const way = lifecycle({
     down: async () => {
+      host.refuseTurns('This host is stopping');
       // A restart parked until the turns end is one this way down replaces,
       // and the turns it ends would otherwise run it.
       parked.drop();

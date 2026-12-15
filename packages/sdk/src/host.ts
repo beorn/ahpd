@@ -2728,6 +2728,7 @@ export function createHost(options: HostOptions): Host {
          */
         await step('the automation rules', () => ctx.stop());
         await step('the automation store', () => options.automations?.close?.());
+        await ctx.settleQueueWrites();
         await step('the session store', () => kept.close?.());
         // The file listings still running, as VS Code's host kills its ripgrep
         // children when it is disposed.
@@ -2758,7 +2759,13 @@ export function createHost(options: HostOptions): Host {
      * handover to another process - and the client that asked for a turn is
      * owed that reason rather than a silence.
      */
-    refuseTurns: (why) => { ctx.refusing = why; },
+    refuseTurns: (why) => {
+      const wasRefusing = ctx.refusing !== undefined;
+      ctx.refusing = why;
+      if (why === undefined && wasRefusing && !ctx.closed) {
+        for (const chat of byChat.keys()) ctx.drainQueue(chat);
+      }
+    },
     /*
      * The root's config says the mark from here on, through the host's own
      * `root/configChanged`, and a connection watching the root is also told
