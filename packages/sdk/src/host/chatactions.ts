@@ -4,7 +4,7 @@ import { localPath, uriOf } from '../resources/fileuri.js';
 import { readMultiRoot } from '../sessions/remotesession.js';
 import { filesOf, needsAsyncRewrite, snapshot } from './attachments.js';
 import { chatUriFor, isRootChannel, RELAYED, ROOT, spaceOf, WORKER_ACTIONS } from './channels.js';
-import { AGENT_MERGE_SESSION_KEYS, HOSTS_OWN, HOSTS_TAKEN } from './common.js';
+import { AGENT_MERGE_SESSION_KEYS, CLOSING, HOSTS_OWN, HOSTS_TAKEN } from './common.js';
 import { ALLOW_ALL_SESSION_OPTION_ID, grantOf, withGrant } from './permissions.js';
 import { approvalSetting, filePersonRules, personOf } from '../access/personrules.js';
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
@@ -2235,6 +2235,19 @@ export function chatAction(
         : {}) as Record<string, unknown>;
       if (kind !== 'steering' && kind !== 'queued') {
         no(`${kind} is neither a steering message nor a queued one`);
+        break;
+      }
+      const hold = ctx.refusing ?? (ctx.closed ? CLOSING : undefined);
+      if (hold !== undefined) {
+        no(hold);
+        if (kind === 'queued') {
+          const sender = ctx.ownerFor(connection);
+          ctx.raiseTurnEnd({
+            session: session.uri, channel: session.chatUri, turnId: crypto.randomUUID(), queuedMessageId: id,
+            reason: { kind: 'rejected', error: { errorType: 'rejected', message: hold }, recoverable: true },
+            ...(sender === undefined ? {} : { sender }),
+          });
+        }
         break;
       }
       /*
