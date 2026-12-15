@@ -18,10 +18,25 @@ export const name = 'kept';
 export const apply: Plugin['apply'] = (host) => {
   const file = join(host.path, 'kept-sessions.jsonl');
   const base = echo({ path: host.path, pace: 0 });
+  const probe = process.env.AHPD_QUEUED_RESTART_PROBE;
+  const first = 'hold this turn until the daemon stops';
+  let finish: (() => void) | undefined;
+  const record = (event: object): void => {
+    if (probe !== undefined) appendFileSync(probe, `${JSON.stringify({ pid: process.pid, ...event })}\n`);
+  };
+  if (probe !== undefined) {
+    host.on('stopping', () => { record({ type: 'stopping' }); finish?.(); });
+    host.on('turn_start', (event) => record(event));
+    host.on('turn_end', (event) => record(event));
+  }
   host.registerAgent({
     ...base,
     provider: 'kept',
     displayName: 'Kept',
+    transcript: async (...args) => (await base.transcript?.(...args)) ?? (probe === undefined ? undefined : [{
+      id: 'held', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: first },
+      state: 'complete', responseParts: [],
+    }]),
     list: async (): Promise<Listed[]> => {
       let held = '';
       try { held = readFileSync(file, 'utf8'); }
@@ -40,7 +55,19 @@ export const apply: Plugin['apply'] = (host) => {
         };
         appendFileSync(file, `${JSON.stringify(row)}\n`);
       }
-      return base.create(start);
+      const session = base.create(start);
+      if (probe === undefined) return session;
+      return {
+        ...session,
+        sendMessage: (turnId, text, from, attachments) => {
+          record({ type: 'accepted', turnId, text });
+          if (text === first) {
+            finish = () => start.emit('chat', { type: 'chat/turnComplete', turnId, duration: 1 });
+            return;
+          }
+          return session.sendMessage(turnId, text, from, attachments);
+        },
+      };
     },
   });
 };

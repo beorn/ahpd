@@ -4,7 +4,7 @@
  * `restart`, from the terminal and over HTTP, which starts two daemons a case.
  */
 import { posix } from '../../../tools/posix.ts';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { alive, announced, BACKEND, cli, config, fakeSystemctl, foreground, freePort, gone, home, INITIALIZE, KEPT, knock, put, recordOf, rpc, signalled, SKIPS, SLOW_STOP, spawned, supervised, systemctlAsked } from './cli.js';
@@ -184,6 +184,55 @@ describe('start, stop and status', () => {
     const [, listed] = await rpc(String(after.connectUrl), [INITIALIZE, { method: 'listSessions', params: {} }]) as [unknown, { items: { resource: string }[] }];
     expect(listed.items.map((row) => row.resource)).toContain('ahp-session:/kept-1');
   }, 90000);
+
+  it.skipIf(!posix)('runs a kept wake exactly once after the daemon stops and a successor starts (#45376)', async () => {
+    const events = join(home, 'queue-restart.jsonl');
+    const serve = () => supervised(['--path', home, '--plugin', KEPT, '--sessions', 'file', ...fixtureAuth],
+      { AHPD_QUEUED_RESTART_PROBE: events });
+    const readEvents = (): { pid: number; type: string; turnId?: string; turn?: string; text?: string; queuedMessageId?: string; reason?: { kind: string } }[] =>
+      readFileSync(events, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+    const savedQueue = () => {
+      const dir = join(home, 'ahpd', 'sessions');
+      return readdirSync(dir).filter((file) => file.endsWith('.json')).flatMap((file) =>
+        (JSON.parse(readFileSync(join(dir, file), 'utf8')).queued ?? []).flatMap((entry: { pending: unknown[] }) => entry.pending));
+    };
+    const before = await serve();
+    const channel = 'ahp-session:/restart-with-wake';
+    const url = String(recordOf().connectUrl);
+    const [, , open] = await rpc(url, [INITIALIZE, { method: 'createSession', params: { channel, provider: 'kept' } },
+      { method: 'subscribe', params: { channel } }]) as [unknown, unknown, { snapshot: { state: { defaultChat: string } } }];
+    const chat = open.snapshot.state.defaultChat;
+    const id = 'coalesced-wake-across-daemons';
+    const text = 'run this wake exactly once';
+    const [, , , , queued] = await rpc(url, [INITIALIZE, { method: 'subscribe', params: { channel: chat } }, {
+      method: 'dispatchAction',
+      params: { channel: chat, clientSeq: 1, action: { type: 'chat/turnStarted', turnId: 'held', startedAt: new Date().toISOString(),
+        message: { origin: { kind: 'user' }, text: 'hold this turn until the daemon stops' } } },
+    }, {
+      method: 'dispatchAction',
+      params: { channel: chat, clientSeq: 2, action: { type: 'chat/pendingMessageSet', kind: 'queued', id, message: { origin: { kind: 'user' }, text } } },
+    }, { method: 'subscribe', params: { channel: chat } }]);
+    expect(queued).toMatchObject({ snapshot: { state: { activeTurn: { id: 'held' }, queuedMessages: [{ id }] } } });
+    expect(savedQueue(), before.said()).toMatchObject([{ id, message: { text } }]);
+
+    process.kill(before.pid, 'SIGTERM');
+    expect(await before.ended, before.said()).toBe(0);
+    expect(readEvents().filter((event) => event.pid === before.pid && event.queuedMessageId === id)).toEqual([]);
+    expect(savedQueue()).toMatchObject([{ id, message: { text } }]);
+
+    const after = await serve();
+    expect(after.pid).not.toBe(before.pid);
+    await expect.poll(() => readEvents().filter((event) => event.pid === after.pid && event.type === 'turn_end'), { timeout: 10000 }).toHaveLength(1);
+    process.kill(after.pid, 'SIGTERM');
+    expect(await after.ended, after.said()).toBe(0);
+    const proof = readEvents();
+    const starts = proof.filter((event) => event.type === 'turn_start' && event.queuedMessageId === id);
+    expect(starts).toMatchObject([{ pid: after.pid, turn: expect.any(String) }]);
+    const turnId = starts[0]!.turn;
+    expect(proof.filter((event) => event.type === 'accepted' && event.text === text)).toMatchObject([{ pid: after.pid, turnId }]);
+    expect(proof.filter((event) => event.type === 'turn_end' && event.turnId === turnId)).toMatchObject([{ pid: after.pid, reason: { kind: 'success' } }]);
+    expect(savedQueue()).toEqual([]);
+  }, 60000);
 
   it('lets a stop sent while a restart is stopping win, and leaves no daemon running', async () => {
     const release = join(home, 'release');

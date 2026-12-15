@@ -324,7 +324,7 @@ const credentialed = (args: readonly string[]): boolean =>
 export const supervised = async (args: readonly string[] = [], env: Record<string, string> = {}): Promise<Supervised> => {
   const child = spawn(
     process.execPath,
-    [MAIN, '--port', '0', '--plugin', BACKEND, '--sessions', 'memory', '--automations', 'memory', '--no-update-check',
+    [MAIN, '--port', '0', '--plugin', BACKEND, ...(args.includes('--sessions') ? [] : ['--sessions', 'memory']), '--automations', 'memory', '--no-update-check',
       ...(credentialed(args) ? [] : ['--without-connection-token']), ...args],
     { cwd: REPO, env: daemonEnv({ AHPD_SERVICE: 'systemd', ...env }), stdio: ['pipe', 'pipe', 'pipe'] },
   );
