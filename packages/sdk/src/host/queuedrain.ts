@@ -577,7 +577,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       if (stillPending) clearStandingHold(chat, kept, id);
       release();
       if (stillPending) sayStart();
-      else queueMicrotask(() => { handSteering(chat); tryConsume(chat); });
+      else if (durableHead === undefined) queueMicrotask(() => { drain(chat); });
       return stillPending;
     };
     if (hub === undefined && durableHead === undefined) sayStart();
@@ -657,6 +657,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           }, () => (admitted = project()));
           if (write === undefined) throw new Error('The durable queue record was lost');
           await write;
+          if (!admitted) drain(chat);
           return admitted;
         } catch {
           release();
@@ -686,7 +687,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     };
     ctx.beginTurn(
       () => ctx.beginOrRun(owner.chat, provider, turnId, String(message.text ?? ''), ctx.modelIn(message.model), ctx.messageFrom(message),
-        sender?.connection, attached.attachments, () => undefined, () => refusesTurns() || ctx.cancelledTurns.get(chat)?.has(turnId) === true,
+        sender?.connection, attached.attachments, () => undefined, () => ctx.closed || ctx.cancelledTurns.get(chat)?.has(turnId) === true,
         undefined, sender?.principal, queuedAdmission),
       rejected,
       (why) => { ended('error', 'sendFailed', why); },

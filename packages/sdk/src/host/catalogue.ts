@@ -1198,7 +1198,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
   const computingChangesSummaries = new Set<string>();
   const queuedChangesSummaries = new Map<string, boolean>();
   const refreshSessionChangesSummary = async (uri: string, running = false): Promise<void> => {
-    if (ctx.dirOf(uri) === undefined) return;
+    if (ctx.closed || ctx.dirOf(uri) === undefined) return;
     if (computingChangesSummaries.has(uri)) {
       queuedChangesSummaries.set(uri, running);
       return;
@@ -1226,6 +1226,8 @@ export function createCatalogue(ctx: HostContext): Catalogue {
             : await source?.sessionSummary?.(dir, idOf(uri), whileRunning);
         }
         catch { /* a count that could not be read is the count that was there */ }
+        // The summary is derived. A read that outlives the host has no store to update.
+        if (ctx.closed) return;
         /*
          * Counts nobody can give leave the stored ones as they were read last
          * and say unknown on the row, with why; counts read again clear it.
@@ -1248,6 +1250,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
             if (branch) {
               try { mine = await source?.sessionSummary?.(dir, idOf(uri), whileRunning); }
               catch { /* a count that could not be read is the count that was there */ }
+              if (ctx.closed) return;
             }
             // A chat's entry has no `_meta` of its own: unknown is no counts.
             own = mine === undefined ? undefined : isChangesUnknown(mine) ? {} : mine;
