@@ -110,18 +110,20 @@ const strings = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === 'string');
 
 function projectedSearchOf(value: string, list: ServedList): NonNullable<ListQuery['projectedSearch']> {
-  const invalid = new RpcError(INVALID_PARAMS, `${list.channel}:// takes projectedSearch with text, filter, matchingOwners and scope.`);
+  const invalid = new RpcError(INVALID_PARAMS, `${list.channel}:// takes projectedSearch in owners or match mode.`);
   let body: unknown;
   try { body = JSON.parse(value); }
   catch { throw invalid; }
   if (!isRecord(body)) throw invalid;
-  const { text, filter, matchingOwners, scope } = body;
-  if (typeof text !== 'string' || !isRecord(filter) || !strings(matchingOwners) || typeof scope !== 'string' || scope === '') throw invalid;
+  const { mode, text, filter, matchingOwners, scope } = body;
+  if (typeof scope !== 'string' || scope.trim() === '') throw invalid;
+  if (mode === 'owners' && Object.keys(body).length === 2) return { mode, scope };
+  if (mode !== 'match' || Object.keys(body).length !== 5 || typeof text !== 'string' || !isRecord(filter) || !strings(matchingOwners)) throw invalid;
   const entries = Object.entries(filter).map(([field, values]) => {
     if (!strings(values)) throw invalid;
     return [field, values] as const;
   });
-  return { text, filter: Object.fromEntries(entries), matchingOwners, scope };
+  return { mode, text, filter: Object.fromEntries(entries), matchingOwners, scope };
 }
 
 const refusedBy = (kind: ServedListKind, error: unknown): RpcError | undefined => {
@@ -496,7 +498,18 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       || (nextCursor !== undefined && (typeof nextCursor !== 'string' || nextCursor === '' || rows.length === 0))) {
       throw new Error(`${list.channel}:// kind ${kind.name} returned an invalid projectedSearch page.`);
     }
-    return { records: rows.map((row) => served(kind, row)), total, ...(nextCursor === undefined ? {} : { nextCursor }), operations: operationStatuses() };
+    const page = { total, ...(nextCursor === undefined ? {} : { nextCursor }) };
+    if (query.projectedSearch?.mode === 'owners') {
+      const records = rows.map(({ id, record }) => {
+        const { owner } = record;
+        if (typeof id !== 'string' || id === '' || typeof owner !== 'string' || owner === '') {
+          throw new Error(`${list.channel}:// kind ${kind.name} returned an invalid projected owner.`);
+        }
+        return { id, record: { owner } };
+      });
+      return { records, ...page };
+    }
+    return { records: rows.map((row) => served(kind, row)), ...page, operations: operationStatuses() };
   };
 
   /** Where one row sits in the merged order: the sort value it is placed by, and the key that breaks a tie. */

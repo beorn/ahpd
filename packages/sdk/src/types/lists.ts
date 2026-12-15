@@ -89,13 +89,16 @@ export interface ListQuery {
   instances?: string[];
   search?: string;
   sort?: string;
-  /** Search terms and raw matching owner values resolved by the reader's admitted projection. */
-  readonly projectedSearch?: {
-    readonly text: string;
-    readonly filter: Readonly<Record<string, readonly string[]>>;
-    readonly matchingOwners: readonly string[];
-    readonly scope: string;
-  };
+  /** An admitted projection asks for distinct owners or matches its visible owner keys. */
+  readonly projectedSearch?:
+    | { readonly mode: 'owners'; readonly scope: string }
+    | {
+      readonly mode: 'match';
+      readonly text: string;
+      readonly filter: Readonly<Record<string, readonly string[]>>;
+      readonly matchingOwners: readonly string[];
+      readonly scope: string;
+    };
   /**
    * The page asked for when the list declares one: at most `size` rows after
    * `after` in the query's order. A kind that keeps its rows elsewhere pages
@@ -142,7 +145,7 @@ type ListAnswer = ListRow[] | {
   readonly rows: readonly ListRow[];
   /** Exact count for a projected query, including its other pages. */
   readonly total?: number;
-  /** The source's projected continuation, bound to the query, scope, generation and page size. */
+  /** The source's continuation, bound to the query, position, scope and generation. A smaller page can continue there. */
   readonly nextCursor?: string;
 };
 
