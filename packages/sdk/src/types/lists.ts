@@ -74,6 +74,8 @@ export interface ListDeclaration {
    * A list without a page declaration answers every matching row.
    */
   page?: { size: number };
+  /** One kind serves an exact projected page from its own row store. */
+  readonly projectedSearch?: true;
 }
 
 /**
@@ -87,6 +89,13 @@ export interface ListQuery {
   instances?: string[];
   search?: string;
   sort?: string;
+  /** Search terms and raw matching owner values resolved by the reader's admitted projection. */
+  readonly projectedSearch?: {
+    readonly text: string;
+    readonly filter: Readonly<Record<string, readonly string[]>>;
+    readonly matchingOwners: readonly string[];
+    readonly scope: string;
+  };
   /**
    * The page asked for when the list declares one: at most `size` rows after
    * `after` in the query's order. A kind that keeps its rows elsewhere pages
@@ -96,7 +105,7 @@ export interface ListQuery {
    * of sort direction, and return rows strictly after `after`. An in-memory
    * kind can return all its rows and let the host filter, order and page them.
    */
-  page?: { size: number; after?: { value?: unknown; id: string } };
+  page?: { size: number; after?: { value?: unknown; id: string }; readonly cursor?: string };
 }
 
 /** One row as a kind answers it: its id, who made it, and the fields of the kind's schema. */
@@ -129,8 +138,16 @@ export interface ListInstance {
  * `instance` is undefined until instances are built. `reader` is the person
  * asking, so a kind may answer only what they may read.
  */
+type ListAnswer = ListRow[] | {
+  readonly rows: readonly ListRow[];
+  /** Exact count for a projected query, including its other pages. */
+  readonly total?: number;
+  /** The source's projected continuation, bound to the query, scope, generation and page size. */
+  readonly nextCursor?: string;
+};
+
 export interface ListRows {
-  list(query: ListQuery, instance: string | undefined, reader: Principal | undefined): ListRow[] | Promise<ListRow[]>;
+  list(query: ListQuery, instance: string | undefined, reader: Principal | undefined): ListAnswer | Promise<ListAnswer>;
   read(id: string, instance: string | undefined, reader: Principal | undefined): ListRow | undefined | Promise<ListRow | undefined>;
 }
 
