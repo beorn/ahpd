@@ -777,3 +777,76 @@ it('caps values filters (value, enum, any) at 100 values with a named refusal', 
       .rejects.toThrow(new RegExp(`filter ${field} takes at most 100 values, got 101`));
   }
 });
+
+// hh #45584: an Issue without an Updated time sorts last in both directions, and pages and cursors agree with the
+// unpaged order. The direction must not be applied to the "a missing value goes last" answer.
+function datedServed(options: { page?: number; rows?: ListRow[] } = {}) {
+  const rows: ListRow[] = options.rows ?? [
+    { id: 'd-old', record: { title: 'old', updatedAt: '2026-12-01T00:00:00Z' } },
+    { id: 'd-mid', record: { title: 'mid', updatedAt: '2026-12-08T00:00:00Z' } },
+    { id: 'd-new', record: { title: 'new', updatedAt: '2026-12-14T00:00:00Z' } },
+    { id: 'd-late', record: { title: 'late', updatedAt: '2026-12-15T00:00:00Z' } },
+    { id: 'u-1', record: { title: 'undated one' } },
+    { id: 'u-2', record: { title: 'undated two' } },
+  ];
+  const { host: plugin, contribution } = pluginHost('dates', context());
+  plugin.registerList({
+    name: 'issue',
+    channel: 'x-ahpd-dates',
+    title: 'Issues',
+    filters: [],
+    sorts: ['updatedAt'],
+    defaultSort: '-updatedAt',
+    ...(options.page === undefined ? {} : { page: { size: options.page } }),
+  });
+  plugin.registerKind({
+    channel: 'x-ahpd-dates',
+    name: 'issue',
+    title: 'Issue',
+    schema: { type: 'object', properties: { title: { type: 'string' }, updatedAt: { type: 'string' } } },
+    rows: { list: () => rows, read: (id) => rows.find((one) => one.id === id) },
+    invoke: () => undefined,
+  });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  expect(folded.problems).toEqual([]);
+  const channel = folded.options.channels!['x-ahpd-dates'] as ServedChannel;
+  channel.publish = () => {};
+  channel.subscribers = () => [];
+  const subscribe = (uri: string): Promise<Record<string, unknown>> => channel.channel.snapshot(uri, undefined, 'c1') as Promise<Record<string, unknown>>;
+  const ids = (state: Record<string, unknown>): string[] => (state['records'] as { id: string }[]).map((one) => one.id);
+  return { subscribe, ids };
+}
+
+it('sorts a missing Updated time last ascending and descending, unpaged', async () => {
+  const { subscribe, ids } = datedServed();
+  expect(ids(await subscribe('x-ahpd-dates://?sort=updatedAt'))).toEqual(['d-old', 'd-mid', 'd-new', 'd-late', 'u-1', 'u-2']);
+  expect(ids(await subscribe('x-ahpd-dates://?sort=-updatedAt'))).toEqual(['d-late', 'd-new', 'd-mid', 'd-old', 'u-1', 'u-2']);
+});
+
+it('reads every row exactly once through pages, across the step from dated to undated', async () => {
+  const { subscribe, ids } = datedServed({ page: 2 });
+  const seen: string[] = [];
+  let uri = 'x-ahpd-dates://?sort=-updatedAt';
+  for (let pages = 0; pages < 10; pages += 1) {
+    const state = await subscribe(uri);
+    seen.push(...ids(state));
+    const cursor = state['nextCursor'];
+    if (typeof cursor !== 'string') break;
+    uri = `x-ahpd-dates://?cursor=${encodeURIComponent(cursor)}`;
+  }
+  expect(seen).toEqual(['d-late', 'd-new', 'd-mid', 'd-old', 'u-1', 'u-2']);
+});
+
+it('opens on the newest dated issues with 29,482 made-up issues', async () => {
+  const rows: ListRow[] = Array.from({ length: 29_482 }, (_, n) => {
+    const record: Record<string, unknown> = { title: `issue ${n}` };
+    if (n % 1_000 !== 0) record['updatedAt'] = new Date(Date.UTC(2026, 0, 1) + n * 60_000).toISOString();
+    return { id: `i-${String(n).padStart(5, '0')}`, record };
+  });
+  const { subscribe } = datedServed({ page: 100, rows });
+  const first = await subscribe('x-ahpd-dates://');
+  const records = first['records'] as { id: string; record: Record<string, unknown> }[];
+  expect(records).toHaveLength(100);
+  expect(records[0]!.id).toBe('i-29481');
+  expect(records.every((one) => typeof one.record['updatedAt'] === 'string')).toBe(true);
+});
