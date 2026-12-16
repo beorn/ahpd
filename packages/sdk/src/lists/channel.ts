@@ -330,6 +330,9 @@ const matches = (list: ServedList, row: ListRow, query: ListQuery): boolean => {
 /** Source pages use code-unit order for text, so the store and host agree at the cursor. */
 const byCodeUnit = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 
+/** Whether a value is absent: a missing value sorts last, and the sort's direction must not turn that around (hh #45584). */
+const missing = (value: unknown): boolean => value === undefined || value === null;
+
 /** Order two values of one field: numbers by size, anything else as text; a missing value goes last. */
 const compare = (left: unknown, right: unknown, textOrder: typeof byCodeUnit): number => {
   if (left === undefined || left === null) return right === undefined || right === null ? 0 : 1;
@@ -521,7 +524,9 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   /** Order two positions as the query's sort does; the key breaks a tie, and is the whole order when nothing is sorted. */
   const positionCompare = (left: PagePosition, right: PagePosition, sort: string | undefined): number => {
     if (sort !== undefined) {
-      const byValue = compare(left.value, right.value, byCodeUnit) * (sort.startsWith('-') ? -1 : 1);
+      const direction = sort.startsWith('-') ? -1 : 1;
+      // The "missing goes last" answer is already the order asked; applying the direction to it would put it first.
+      const byValue = compare(left.value, right.value, byCodeUnit) * (missing(left.value) || missing(right.value) ? 1 : direction);
       if (byValue !== 0) return byValue;
     }
     return byCodeUnit(left.key, right.key);
@@ -530,7 +535,9 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   /** Whether a row comes after where one kind and instance stopped, in the query's order. */
   const afterSource = (placed: PlacedRow, held: AskedPosition, sort: string | undefined): boolean => {
     if (sort !== undefined) {
-      const byValue = compare(placed.row.record[sort.replace(/^-/, '')], held.value, byCodeUnit) * (sort.startsWith('-') ? -1 : 1);
+      const direction = sort.startsWith('-') ? -1 : 1;
+      const value = placed.row.record[sort.replace(/^-/, '')];
+      const byValue = compare(value, held.value, byCodeUnit) * (missing(value) || missing(held.value) ? 1 : direction);
       if (byValue !== 0) return byValue > 0;
     }
     return byCodeUnit(placed.row.id, held.id) > 0;
@@ -582,7 +589,11 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       if (sort !== undefined) {
         const field = sort.replace(/^-/, '');
         const way = sort.startsWith('-') ? -1 : 1;
-        rows.sort((left, right) => way * compare(left.row.record[field], right.row.record[field], (a, b) => a.localeCompare(b)));
+        rows.sort((left, right) => {
+          const leftValue = left.row.record[field];
+          const rightValue = right.row.record[field];
+          return compare(leftValue, rightValue, (a, b) => a.localeCompare(b)) * (missing(leftValue) || missing(rightValue) ? 1 : way);
+        });
       }
       return { rows, sources };
     }
