@@ -546,6 +546,8 @@ let burst = null;
 
 /** #40908: how many `initialize` requests this process has taken. */
 let initializeCount = 0;
+/** The outcome a server that takes `_session/steering` answers it with, after which it ends the turn it held. */
+const steers = process.argv.find((one) => one.startsWith('--steers='));
 const write = (message) => {
   if (burst !== null) burst.push(`${JSON.stringify(message)}\n`);
   else process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -2239,6 +2241,7 @@ const onLine = (line) => {
       }
       respond(message.id, {
         protocolVersion: 1,
+        ...(steers === undefined ? {} : { _meta: { steering: { supported: true } } }),
         agentCapabilities: {
           // Presence alone is what a server promises with: the key is there and
           // what it holds is nothing.
@@ -2462,6 +2465,16 @@ const onLine = (line) => {
       // must stay free to deliver them.
       void respondPrompt(message.id, message.params);
       return;
+
+    case '_session/steering': {
+      const outcome = steers.slice('--steers='.length);
+      if (outcome === 'injected') notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `steered ${message.params.prompt[0].text}` } });
+      respond(message.id, { outcome });
+      const held = pending;
+      pending = undefined;
+      respond(held, { stopReason: 'end_turn' });
+      return;
+    }
 
     case 'session/close':
       if (!process.argv.includes('--close-silent')) respond(message.id, {});
