@@ -96,7 +96,7 @@ const text = async (source: ChangesetSource, uri: string): Promise<string | unde
   (await source.read?.(uri))?.data;
 
 /** A connected client with one ACP session, watching both its channels. */
-async function talking(options: { changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
+async function talking(options: { args?: string[]; changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-'));
   /*
    * #38705: a server that answers the first handshake and never a second.
@@ -120,7 +120,7 @@ async function talking(options: { changes?: ChangesetSource; tools?: HostTool[];
   if (options.countStarts === true) {
     writeFileSync(wrapper, `#!/bin/sh\necho start >> "${starts}"\nexec "${process.execPath}" "${FIXTURE}" "$@"\n`, { mode: 0o755 });
   }
-  const fixtureArgs = [FIXTURE];
+  const fixtureArgs = [FIXTURE, ...(options.args ?? [])];
   const host = createHost({
     path,
     agents: [acpAgent({
@@ -872,24 +872,44 @@ it('ends a stopped turn here when the server never answers the prompt it stopped
   }
 }, 15_000);
 
-/*
- * A steering message to this backend is refused, a turn running or not: it
- * has no `sendSteeringMessage`, and the reference host refuses steering to a
- * provider that cannot take it, in its words (agentService.ts L13526-L13529
- * at 6b68d3fe).
- */
-it('refuses a steering message with nothing running, as it cannot steer', async () => {
-  const { client, peer: p, chatUri } = await talking();
-  await client.handle({
-    method: 'dispatchAction',
-    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'now', origin: { kind: 'user' } } } },
-  });
-  await until(() => actions(p, chatUri).some((e) => e.origin?.clientSeq === 8));
+const steer = (client: Awaited<ReturnType<typeof talking>>['client'], chatUri: string) => client.handle({
+  method: 'dispatchAction',
+  params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'now', origin: { kind: 'user' } } } },
+});
+const startsOf = (p: ReturnType<typeof peer>, chatUri: string) => actions(p, chatUri)
+  .filter((e) => e.action.type === 'chat/turnStarted').map((e) => (e.action.message as Bag).text);
 
-  const answers = actions(p, chatUri).filter((e) => e.origin?.clientSeq === 8);
-  expect(answers.map((e) => (e as Note & { rejectionReason?: string }).rejectionReason))
-    .toEqual(['The session provider does not support steering messages.']);
-  expect(types(p, chatUri)).not.toContain('chat/turnStarted');
+it('puts a steering message into the running turn', async () => {
+  const { client, peer: p, chatUri } = await talking({ args: ['--steers=injected'] });
+  begin(client, chatUri, 't1', 'please wait');
+  await until(() => types(p, chatUri).includes('chat/delta'));
+  await steer(client, chatUri);
+  await until(() => finished(p, chatUri, 1));
+
+  expect(prose(p, chatUri)).toContain('steered now');
+  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/pendingMessageRemoved').map((e) => e.action.id)).toEqual(['s1']);
+  expect(startsOf(p, chatUri)).toEqual(['please wait']);
+});
+
+it('runs a steering message as a turn when none is running', async () => {
+  const { client, peer: p, chatUri } = await talking({ args: ['--steers=injected'] });
+  await steer(client, chatUri);
+  await until(() => finished(p, chatUri, 1));
+  expect(startsOf(p, chatUri)).toEqual(['now']);
+  expect(prose(p, chatUri)).not.toContain('steered');
+});
+
+it('runs a steering message the server did not take as the next turn, and logs why', async () => {
+  const lines: string[] = [];
+  const { client, peer: p, chatUri } = await talking({ args: ['--steers=failed'], log: (line) => { lines.push(line); } });
+  begin(client, chatUri, 't1', 'please wait');
+  await until(() => types(p, chatUri).includes('chat/delta'));
+  await steer(client, chatUri);
+  await until(() => lines.some((line) => line.includes('steering s1')));
+  await until(() => finished(p, chatUri, 2));
+
+  expect(startsOf(p, chatUri)).toEqual(['please wait', 'now']);
+  expect(lines.filter((line) => line.includes('steering s1'))).toEqual(['acp: steering s1 was not taken by turn t1, so it runs as the next turn: failed']);
 });
 
 it('stops nothing on a cancel that names no turn', async () => {

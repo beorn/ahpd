@@ -1,5 +1,5 @@
 import type { ContentBlock, StopReason, Usage } from '@agentclientprotocol/sdk';
-import type { Bag, Chosen, MessageAttachment, MessageFrom, TurnEndReason, TurnOptions } from '@ahpd/sdk';
+import type { Bag, Chosen, MessageAttachment, MessageFrom, SteeringMessage, TurnEndReason, TurnOptions } from '@ahpd/sdk';
 import { endedParts, partsOf, titleFrom } from '@ahpd/sdk';
 import type { AcpConnection, AcpTurn } from '../types.js';
 import { bag, messageOf, UNTITLED } from './common.js';
@@ -47,6 +47,8 @@ export interface Turn {
   ): Promise<void>;
   /** Retry the latest resumable error without adding another host turn. */
   resumeTurn(turnId: string): void;
+  /** Put a message into the running turn, as `ChatHandle.sendSteeringMessage` answers it. */
+  steer(message: SteeringMessage): boolean | Promise<boolean>;
   /** The running turn's end, VS Code's turn end, whoever ended it. */
   endTurn(
     turnId: string,
@@ -613,6 +615,7 @@ export function createTurn(ctx: SessionContext): Turn {
     text: string,
     attachments: MessageAttachment[] | undefined,
     instructions: string[],
+    opens = !told,
   ): Promise<ContentBlock[]> => {
     const parts = await partsOf(text, attachments, {
       images: ctx.promptCapabilities?.image === true,
@@ -626,7 +629,7 @@ export function createTurn(ctx: SessionContext): Turn {
       },
     });
     const blocks: ContentBlock[] = [];
-    if (!told && start.instructions !== undefined && start.instructions.length > 0) {
+    if (opens && start.instructions !== undefined && start.instructions.length > 0) {
       blocks.push({ type: 'text', text: wrapped(start.instructions) });
     }
     if (instructions.length > 0) blocks.push({ type: 'text', text: wrapped(instructions) });
@@ -903,5 +906,24 @@ export function createTurn(ctx: SessionContext): Turn {
     return false;
   };
 
-  return { sendMessage, resumeTurn, endTurn, agentTurn, unsentPending };
+  let unsteered: string | undefined;
+  const steer: Turn['steer'] = ({ id, text, attachments }) => {
+    const { live: connection, acpSessionId: sessionId, active: turn } = ctx;
+    if (ctx.disposed || turn === undefined || ctx.cancelRequested || ctx.mapping?.prompted !== true || unsteered === id
+      || connection === undefined || sessionId === undefined) return false;
+    return blocksFor(text, attachments, [], false)
+      .then((blocks) => (connection.steers() ? connection.steer(sessionId, blocks) : 'its server does not offer steering'))
+      .catch((why: unknown) => messageOf(why))
+      .then((outcome) => {
+        if (outcome === 'injected') {
+          emit('chat', { type: 'chat/pendingMessageRemoved', kind: 'steering', id });
+          return true;
+        }
+        unsteered = id;
+        ctx.options.log?.(`${ctx.provider}: steering ${id} was not taken by turn ${String(turn.id)}, so it runs as the next turn: ${outcome}`, 'warn');
+        return false;
+      });
+  };
+
+  return { sendMessage, resumeTurn, endTurn, agentTurn, unsentPending, steer };
 }

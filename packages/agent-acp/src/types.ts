@@ -556,6 +556,10 @@ export interface AcpConnection {
    * handshake's business rather than this connection's.
    */
   prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse>;
+  /** Whether the server's handshake offers `_session/steering`, input for the turn it is running. */
+  steers(): boolean;
+  /** Put a message into the running turn. Answers the server's outcome; only `injected` means the turn has it. */
+  steer(sessionId: string, prompt: ContentBlock[]): Promise<string>;
   /** The ACP cancel notification, which asks the server to stop a running prompt. */
   cancel(sessionId: string): Promise<void>;
   /**

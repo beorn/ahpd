@@ -409,6 +409,7 @@ export function acpSession(
       return ctx.sendMessage(turnId, text, model, from, attachments, turnOptions);
     },
     resumeTurn: ctx.resumeTurn,
+    sendSteeringMessage: ctx.steer,
 
     changeModel: (model) => { chosen = model; },
     // An ACP server is asked as the agent it is, so an agent picked is kept by

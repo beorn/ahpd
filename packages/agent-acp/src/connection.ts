@@ -1091,6 +1091,13 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
       sessionId,
       prompt,
     })), '; the turn is ended', startAnswerMs * AFTER_OUTPUT_FACTOR, options.turnLimitMs).finally(() => { clearTools(); }),
+    steers: (): boolean => bag(bag(initializeResponse?._meta).steering).supported === true,
+    steer: (sessionId: string, prompt: ContentBlock[]): Promise<string> =>
+      answered('_session/steering', heard(() => connection.agent.request('_session/steering', {
+        sessionId,
+        prompt,
+        _meta: { steering: { idleBehavior: 'promptRequired' } },
+      })), '').then((reply) => String(bag(reply).outcome)),
     cancel: (sessionId: string): Promise<void> =>
       heard(() => connection.agent.notify(methods.agent.session.cancel, { sessionId })),
     closeSession: (sessionId: string): Promise<void> =>
