@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -193,6 +193,29 @@ describe('an edit changes only the neutral field it carries (rule: every other b
     expect(read()).toBe(HAND_WRITTEN);
     expect(seen).toEqual([]);
   });
+});
+
+it('keeps the store paths its file names from Nix cleanup, and refuses a new one it cannot keep', async () => {
+  const name = (letter: string): string => `${letter.repeat(32)}-tool`;
+  const command = (letter: string): string => `/nix/store/${name(letter)}/bin/run`;
+  writeFileSync(local, `version: "0.5"\nprocesses:\n  old:\n    command: ${command('g')}\n`);
+  writeFileSync(join(dir, 'nix-store'), `#!/bin/sh\ncase "$2" in *ggg*) echo "no such path" >&2; exit 1;; esac\nln -sfn "$2" "$4"\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    const put = async (letter: string, service = 'web') => await putService(machine, LOCAL_ONLY, { ifVersion: version(), service: { name: service, command: command(letter) } });
+    expect(await put('a')).toMatchObject({ ok: true });
+    expect(await put('b')).toMatchObject({ ok: true });
+    expect(readdirSync(join(dir, 'roots'))).toEqual([name('a'), name('b')]);
+    expect(await put('c')).toMatchObject({ ok: true });
+    expect(readdirSync(join(dir, 'roots'))).toEqual([name('b'), name('c')]);
+    rmSync(join(dir, 'nix-store'));
+    writeFileSync(join(dir, 'nix-store'), '#!/bin/sh\necho "no such path" >&2; exit 1\n', { mode: 0o755 });
+    const before = read();
+    expect(await put('d')).toMatchObject({ ok: false, code: 'INVALID', message: expect.stringContaining('no such path') });
+    expect(read()).toBe(before);
+  }
+  finally { process.env.PATH = path; }
 });
 
 describe('ifVersion (rule: a stale write is refused with the difference, never merged)', () => {

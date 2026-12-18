@@ -26,9 +26,10 @@
  *   throwing into its caller, because it runs inside ahpd and a throw there
  *   is ahpd's crash (@cto's condition for running in-process).
  */
+import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  accessSync, appendFileSync, closeSync, constants, fstatSync, fsyncSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
+  accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync,
   writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -397,6 +398,26 @@ function writeAtomic(file: string, text: string, expect: string): boolean {
   }
 }
 
+const storeNames = (doc: Document): Set<string> =>
+  new Set([...JSON.stringify(doc.toJS()).matchAll(/\/nix\/store\/([0-9a-z]{32}-[\w.+?=-]+)/gu)].map((match) => match[1]!));
+
+function rootStorePaths(file: string, before: ReadonlySet<string>, after: ReadonlySet<string>): string | undefined {
+  const roots = join(dirname(realpathSync(file)), 'roots');
+  if (after.size > 0) mkdirSync(roots, { recursive: true });
+  for (const name of after) {
+    const path = `/nix/store/${name}`;
+    const answer = spawnSync('nix-store', ['--realise', path, '--add-root', join(roots, name), '--option', 'substitute', 'false'], {
+      encoding: 'utf8', timeout: 10_000, env: { ...process.env, PATH: `${process.env.PATH ?? ''}:/nix/var/nix/profiles/default/bin` },
+    });
+    if (answer.status === 0 || (before.has(name) && !existsSync(path))) continue;
+    return `${path} cannot be kept from Nix cleanup: ${answer.error?.message ?? answer.stderr.trim()}`;
+  }
+  if (existsSync(roots)) {
+    for (const name of readdirSync(roots)) if (!before.has(name) && !after.has(name)) unlinkSync(join(roots, name));
+  }
+  return undefined;
+}
+
 /** All callers take the same lock through the reload. */
 async function withWriter<T>(machine: ComposeMachine, refuseWrite: (reason: Refusal) => Refusal, write: () => Promise<Answer<T>>): Promise<Answer<T>> {
   const last = machine.backend.files.at(-1);
@@ -703,6 +724,8 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
       if (!same(readBack, after)) {
         return done(failed(new Error(`the edit to ${name} did not read back as the record (${typeof readBack === 'string' ? readBack : JSON.stringify(readBack)}); nothing was written`)));
       }
+      const unrooted = rootStorePaths(state.file, storeNames(state.doc), storeNames(check));
+      if (unrooted !== undefined) return done(refuse('INVALID', `${unrooted}; nothing was written`));
       if (!writeAtomic(state.file, text, state.ifVersion)) {
         return done(refuse('STALE_VERSION', `${state.file} changed while this put ran; nothing was written; read it again`));
       }
