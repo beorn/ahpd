@@ -1607,7 +1607,7 @@ export function createCatalogue(ctx: HostContext): Catalogue {
         ? asked
         : [...asked.filter((agent) => agent.provider === recorded), ...asked.filter((agent) => agent.provider !== recorded)];
       for (const agent of order) {
-        const row = await agent.find?.(ctx.sessionBackendId(id), { workingDirectory: folder }).catch(() => undefined);
+        const row = await agent.find?.(ctx.sessionBackendId(id), { workingDirectory: folder, fromListing: true }).catch(() => undefined);
         if (row !== undefined) return { agent, row: { ...row, id } };
       }
       return undefined;

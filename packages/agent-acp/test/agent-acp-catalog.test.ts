@@ -1302,6 +1302,47 @@ describe('the folder a record lists', () => {
     .filter((one) => one.method === 'session/list')
     .map((one) => one.params?.cwd);
 
+  it('reuses each folder on a background miss but finds a new chat on the first pass after 30 seconds', async () => {
+    const { a, b, tree } = store();
+    const records = [a, b, tree].map((cwd, index) => {
+      const log = join(scratch(), 'requests.jsonl');
+      const agent = acpAgent({
+        command: process.execPath, args: [FIXTURE, '--remember-sessions'], cwd,
+        provider: `acp-background-${index}`, env: { ACP_LOG: log, ACP_LISTED: '[]' },
+      });
+      return { agent, log };
+    });
+    const pass = () => Promise.all(records.map(({ agent }) => agent.find?.('late', { workingDirectory: tree, fromListing: true })));
+    const starts = () => records.map(({ log }) => requests(log).filter((one) => one.method === 'initialize').length);
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      expect(await pass()).toEqual([undefined, undefined, undefined]);
+      const cold = starts();
+      expect(cold).toEqual([2, 2, 1]);
+      expect(await pass()).toEqual([undefined, undefined, undefined]);
+      expect(starts()).toEqual(cold);
+      appendFileSync(records[0]!.log, JSON.stringify({
+        method: 'fixture/created-session', params: { sessionId: 'late', cwd: tree, title: 'Late' },
+      }) + '\n');
+      now = 29_999;
+      expect(await pass()).toEqual([undefined, undefined, undefined]);
+      expect(starts()).toEqual(cold);
+      now = 30_000;
+      expect((await pass())[0]?.id).toBe('late');
+    }
+    finally {
+      clock.mockRestore();
+    }
+  }, WAIT_MS);
+
+  it('refreshes a background miss every time when findFreshMs is zero', async () => {
+    const { a, tree } = store();
+    const { agent, log } = record('[]', 'acp-background-zero', a, 0);
+    for (let i = 0; i < 2; i++) expect(await agent.find?.('absent', { workingDirectory: tree, fromListing: true })).toBeUndefined();
+    expect(askedFolders(log)).toEqual([a, tree, a, tree]);
+  });
+
   /*
    * Two records on one account, two Codex records on one Codex home, each
    * list their own folder's threads, so a thread goes to the record it ran
@@ -1327,7 +1368,7 @@ describe('the folder a record lists', () => {
     // The last find is answered from the rows the first one read, which is
     // what this case checks. The listing of `tree` between them starts the
     // server again, and on a busy Windows runner that took longer than the
-    // 2 s those rows are kept by default.
+    // former 2 s default.
     const { agent, log } = record(listed, 'acp-folder-tree', a, 60_000);
 
     expect(await agent.find?.('in-tree')).toBeUndefined();

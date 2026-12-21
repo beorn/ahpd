@@ -2611,7 +2611,7 @@ A record of the engine, as `x-ahpd/agents/put` takes it:
 | `cutTurns` | How a turn the server stopped at `max_tokens`, `max_turn_requests` or by a refusal ends: `error`, the default, ends it in `chat/error` typed by the reason, and `complete` completes it, as VS Code's agents do |
 | `modes` | Where this agent's modes come from: `refreshed`, the default, lists the row's until a session hears its server's, then the modes the last session's server named, and `preset` keeps the row's as declared, as VS Code's agents do |
 | `unreportedClientCalls` | What a request for a client's tool that no reported call matched gets: `row`, the default, holds it in a row of its own and asks its owner, and `error` answers it with an error result, as VS Code's client tool server does |
-| `findFreshMs` | How long, in milliseconds, the listing a find made answers the finds after it, a failed one included: `2000` by default, and `0` joins only the listing in flight, as VS Code's agents share a listing |
+| `findFreshMs` | How long a folder listing stays fresh, in milliseconds. The default is `30000`. Background scans reuse it even when a session is missing. A direct lookup refreshes a miss immediately. Set `0` to share only reads in flight. |
 | `listingIdleMs` | How long, in milliseconds, the server a listing spawned stays after its last read: `0` by default, closed once the read is done, as VS Code's Codex closes the connection it opens for an action |
 | `sessionListMaxPages` | How many pages of `session/list` one listing reads at most: `50` by default, as VS Code's Codex stops its own paged listing |
 | `exitGraceMs` | How long, in milliseconds, a call that failed because the server closed its stream waits for the exit code that says why: `1000` by default |

@@ -18,7 +18,7 @@ import { isAbsolute } from 'node:path';
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, SessionInfo, SessionUpdate } from '@agentclientprotocol/sdk';
 import { bag, childEnvironment, machineBase, str, uriOf } from '@ahpd/sdk';
-import type { Bag, Listed, SessionMachine } from '@ahpd/sdk';
+import type { Bag, Listed, SessionAt, SessionMachine } from '@ahpd/sdk';
 import { connectAcp } from './connection.js';
 import { connectEmbeddedClaude, embeddedClaudeEntry } from './embedded-claude.js';
 import { replayedTurns } from './transcript.js';
@@ -194,7 +194,7 @@ interface Listing {
  * several conversations - asks for one id after another, and each of those is
  * that listing again unless the rows it read are kept a moment.
  *
- * A lookup missing from settled rows refreshes them once. A window of 0
+ * A direct lookup missing from settled rows refreshes them once. A window of 0
  * joins only the listing in flight.
  */
 const FIND_FRESH = 30_000;
@@ -1030,7 +1030,10 @@ const sharedListing = (
  * by `catalogueOf` itself. If that listing fails, watched rows still answer
  * the find and the host's existing retry interval limits failed spawns.
  */
-export async function findListed(options: AcpOptions, provider: string, id: string, folder?: string): Promise<Listed | undefined> {
+export async function findListed(options: AcpOptions, provider: string, id: string, at?: SessionAt): Promise<Listed | undefined> {
+  const folder = at?.workingDirectory;
+  // Only a direct lookup needs a new read when this folder lacks the id.
+  const wanted = at?.fromListing ? undefined : id;
   const own = listedFolder(options);
   const recorded = folder !== undefined && isAbsolute(folder) ? folder : undefined;
   const embeddedRestore = recorded !== undefined && embeddedClaudeEntry(options.command) !== undefined;
@@ -1039,7 +1042,7 @@ export async function findListed(options: AcpOptions, provider: string, id: stri
   // default directory would bind the restore to that directory's transcript.
   if (!embeddedRestore) {
     const scoped = recorded !== undefined && own !== undefined && recorded !== own;
-    const rows = await catalogue(options, provider, where?.machines, where?.host, scoped ? undefined : id)
+    const rows = await catalogue(options, provider, where?.machines, where?.host, scoped ? undefined : wanted)
       .catch(() => watchedRows(provider));
     const row = rows.find((one) => one.id === id);
     if (row !== undefined || !scoped) return row;
@@ -1048,7 +1051,7 @@ export async function findListed(options: AcpOptions, provider: string, id: stri
   const due = hostRetry.get(options);
   if (due !== undefined && Date.now() < due.retryAt) return undefined;
   if (locations.get(options)?.host === false) return undefined;
-  return (await sharedListing(options, recorded, id, () => listedIn(options, provider, recorded)))?.find((one) => one.id === id);
+  return (await sharedListing(options, recorded, wanted, () => listedIn(options, provider, recorded)))?.find((one) => one.id === id);
 }
 
 /**

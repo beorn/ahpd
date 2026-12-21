@@ -176,6 +176,13 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `660c4e2` · keep ACP records that use `config.mcpServers`, including an empty list and rejection of malformed entries by position. Upstream `0f9ce0e39` handles the top-level `mcpServers`; its field does not read the ACP config. The ACP preset and catalog tests cover the retained behavior. · #39079
 
 ### ACP: a spawned server gets an allowlisted environment
+
+The Trial package additionally applies `nix/ahpd-trial/agent-acp-host-owned-plugin-root.patch`
+from the dev repository during its Nix build (#40052, dev merge `955db75ad44d`).
+The host supplies `AHPD_PLUGIN_ROOT` at launch. The build checks that a record cannot
+replace that value and that a missing root stops the launch. This packaging change
+is outside the fork commit count.
+
 - `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633
 
 ### ACP: session status reports unshown updates

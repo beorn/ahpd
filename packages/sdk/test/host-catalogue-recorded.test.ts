@@ -108,6 +108,21 @@ const recorded = (store: SessionStore, id: string, folder: string): SessionStore
 };
 
 describe('a session in a folder no backend read', () => {
+  it('marks a background lookup on both the recorded provider and its fallback, in that order', async () => {
+    const asked: [string, SessionAt | undefined][] = [];
+    const reader = (provider: string): Agent => ({
+      ...backend(provider, { listed: [] }, counting()),
+      find: async (id, at) => {
+        asked.push([provider, at]);
+        return provider === 'other' ? row(id, 'Found', BOT) : undefined;
+      },
+    });
+    const { client } = await watching([reader('other'), reader('claude')], recorded(memorySessions(), 'ember', BOT));
+    expect((await list(client)).items).toContainEqual(expect.objectContaining({ title: 'Found' }));
+    const at = { workingDirectory: BOT, fromListing: true };
+    expect(asked.slice(0, 2)).toEqual([['claude', at], ['other', at]]);
+  });
+
   it('is in the first listing after a restart, before anything opens it', async () => {
     const root = mkdtempSync(join(tmpdir(), 'ahpd-recorded-'));
     try {
