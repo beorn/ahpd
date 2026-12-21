@@ -235,6 +235,20 @@ it('roots a file a person wrote at start, and drops a root the file no longer na
   finally { process.env.PATH = path; }
 });
 
+it('a store path missing at start is reported, and a later path the file names is still rooted (#46319)', () => {
+  const name = (letter: string): string => `${letter.repeat(32)}-tool`;
+  const command = (letter: string): string => `/nix/store/${name(letter)}/bin/run`;
+  writeFileSync(local, `version: "0.5"\nprocesses:\n  web:\n    command: ${command('m')}\n  worker:\n    command: ${command('b')}\n`);
+  writeFileSync(join(dir, 'nix-store'), '#!/bin/sh\ncase "$2" in *mmm*) echo "no such path" >&2; exit 1;; esac\nln -sfn "$2" "$4"\n', { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    expect(keepStoreRoots(machine)).toContain(`/nix/store/${name('m')}`);
+    expect(readdirSync(join(dir, 'roots'))).toEqual([name('b')]);
+  }
+  finally { process.env.PATH = path; }
+});
+
 describe('ifVersion (rule: a stale write is refused with the difference, never merged)', () => {
   it('keeps another writer out until the first writer finishes its reload', async () => {
     writeFileSync(local, 'processes:\n  web:\n    command: one\n  worker:\n    command: two\n');

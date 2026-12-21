@@ -404,27 +404,32 @@ const storeNames = (doc: Document): Set<string> =>
 function rootStorePaths(file: string, before: ReadonlySet<string>, after: ReadonlySet<string>): string | undefined {
   const roots = join(dirname(realpathSync(file)), 'roots');
   if (after.size > 0) mkdirSync(roots, { recursive: true });
+  const failed: string[] = [];
   for (const name of after) {
     const path = `/nix/store/${name}`;
     const answer = spawnSync('nix-store', ['--realise', path, '--add-root', join(roots, name), '--option', 'substitute', 'false'], {
       encoding: 'utf8', timeout: 10_000, env: { ...process.env, PATH: `${process.env.PATH ?? ''}:/nix/var/nix/profiles/default/bin` },
     });
     if (answer.status === 0 || (before.has(name) && !existsSync(path))) continue;
-    return `${path} cannot be kept from Nix cleanup: ${answer.error?.message ?? answer.stderr.trim()}`;
+    failed.push(`${path} cannot be kept from Nix cleanup: ${answer.error?.message ?? (answer.stderr.trim() || `nix-store exited ${String(answer.status)}`)}`);
   }
   if (existsSync(roots)) {
     for (const name of readdirSync(roots)) if (!before.has(name) && !after.has(name)) unlinkSync(join(roots, name));
   }
-  return undefined;
+  return failed.length === 0 ? undefined : failed.join('; ');
 }
 
-/** Root every store path the machine's own file names, as starting does (#46319); a refusal, or nothing once kept. */
+/**
+ * Root every store path the machine's own file names, as starting does (#46319); a refusal naming every path it could
+ * not keep, or nothing once all are kept. Nothing is rooted before a start, so a named path that has gone is reported
+ * rather than passed over: the file still names it, and the next start of that service needs it.
+ */
 export function keepStoreRoots(machine: ComposeMachine): string | undefined {
   const last = machine.backend.files.at(-1);
   if (last === undefined || !existsSync(resolve(last))) return undefined;
   const state = readState(machine);
   const named = storeNames(state.doc);
-  return rootStorePaths(state.file, named, named);
+  return rootStorePaths(state.file, new Set(), named);
 }
 
 /** All callers take the same lock through the reload. */
