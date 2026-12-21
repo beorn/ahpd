@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
 import {
-  CHANGES_BYTES_MAX, acknowledgeFiles, changesAt, controlService, listServices, putDeploy, putService, removeDeploy, removeService, serviceLogs,
+  CHANGES_BYTES_MAX, acknowledgeFiles, changesAt, controlService, keepStoreRoots, listServices, putDeploy, putService, removeDeploy, removeService, serviceLogs,
   type ComposeMachine, type Machine,
 } from '../src/compose.js';
 import { readDeployOnly } from '../src/record.js';
@@ -214,6 +214,23 @@ it('keeps the store paths its file names from Nix cleanup, and refuses a new one
     const before = read();
     expect(await put('d')).toMatchObject({ ok: false, code: 'INVALID', message: expect.stringContaining('no such path') });
     expect(read()).toBe(before);
+  }
+  finally { process.env.PATH = path; }
+});
+
+it('roots a file a person wrote at start, and drops a root the file no longer names', () => {
+  const name = (letter: string): string => `${letter.repeat(32)}-tool`;
+  const command = (letter: string): string => `/nix/store/${name(letter)}/bin/run`;
+  writeFileSync(local, `version: "0.5"\nprocesses:\n  web:\n    command: ${command('a')}\n  worker:\n    command: ${command('b')}\n`);
+  mkdirSync(join(dir, 'roots'), { recursive: true });
+  symlinkSync(`/nix/store/${name('z')}`, join(dir, 'roots', name('z')));
+  writeFileSync(join(dir, 'nix-store'), '#!/bin/sh\nln -sfn "$2" "$4"\n', { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  try {
+    expect(keepStoreRoots(machine)).toBeUndefined();
+    expect(readdirSync(join(dir, 'roots')).sort()).toEqual([name('a'), name('b')].sort());
+    expect(readlinkSync(join(dir, 'roots', name('a')))).toBe(`/nix/store/${name('a')}`);
   }
   finally { process.env.PATH = path; }
 });
