@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -137,6 +137,16 @@ const pushProcessState = (row: Record<string, unknown>): void => {
 };
 
 describe('apply', () => {
+  // #46319: a file written by hand or by an installer never went through a put, so the start roots it too, and what
+  // that cannot do is said in place — never thrown into the daemon, where a throw is ahpd's crash.
+  it('says a services file it cannot read at start rather than failing the plugin', () => {
+    rmSync(join(dir, 'local.yaml'));
+    mkdirSync(join(dir, 'local.yaml'));
+    const made = host();
+    apply(made.served, options());
+    expect(made.alerts).toContainEqual(expect.objectContaining({ ref: 'services-roots', level: 'error' }));
+  });
+
   it('checks retry exhaustion as soon as Process Compose reports completion, and holds it while the program runs again', async () => {
     writeFileSync(join(dir, 'local.yaml'), 'processes:\n  web:\n    command: sleep 2\n    availability:\n      restart: on_failure\n      max_restarts: 1\n');
     const tokenFile = join(dir, 'pc.token');

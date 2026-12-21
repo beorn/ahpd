@@ -34,7 +34,7 @@ import {
   rpcError, servicesChannel, serviceProvider, servicesProvider, servicesState,
   type Driver, type ServicesChannel, type ServicesProvider, type ServicesState,
 } from './channel.js';
-import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, measureLandingRestarts, type ComposeMachine, type KernelOom, type MemoryEpisode, type MemoryKill } from './compose.js';
+import { LANDING_REFUSED_REF, RESTART_CONFIRM_MS, checkLandings, checkMemory, checkSchedules, isUnreadableLine, keepStoreRoots, measureLandingRestarts, type ComposeMachine, type KernelOom, type MemoryEpisode, type MemoryKill } from './compose.js';
 import { DRIFT_REF, acknowledge, checkDrift, type DriftAlert, type DriftFacts } from './drift.js';
 import { pcStateStream } from './pc.js';
 import { GAVE_UP_REF, captureProbe, healthAlerts, notReadyRows, readOutcomes, recordRestarts, watchAlerts, writeOutcomes, type RestartSample } from './watch.js';
@@ -52,6 +52,9 @@ export const REPLACED_IN = '@hallohuman/hightea-services 0.16.0';
 
 /** The alert a read of the change log raises for a line it could not read; one per machine, whatever the line. */
 export const UNREADABLE_REF = 'services-changelog:unreadable';
+
+/** The alert a store path the services file names raises when it could not be kept from Nix's cleanup. */
+const ROOTS_REF = 'services-roots';
 
 /** How often drift is checked, after the check at start. */
 export const DRIFT_EVERY_MS = 5 * 60 * 1000;
@@ -208,6 +211,17 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
     return;
   }
   const { machine, stateFile } = read;
+  // #46319: a put keeps the store paths it writes, but a file written by hand or by an installer never went through a
+  // put, so the file is rooted here as well: nothing runs from a path Nix's cleanup could delete, and a path the file
+  // no longer names loses its root.
+  try {
+    const unrooted = keepStoreRoots(machine);
+    if (unrooted === undefined) host.clearAlert(ROOTS_REF);
+    else host.alert({ level: 'error', ref: ROOTS_REF, text: unrooted });
+  }
+  catch (error) {
+    host.alert({ level: 'error', ref: ROOTS_REF, text: `the services file's Nix roots could not be kept: ${(error as Error).message}` });
+  }
   let raised = new Map<string, string>();
   let running: DriftFacts['running'] | undefined;
   let alerts: DriftAlert[] = [];

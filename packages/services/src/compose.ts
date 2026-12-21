@@ -418,6 +418,15 @@ function rootStorePaths(file: string, before: ReadonlySet<string>, after: Readon
   return undefined;
 }
 
+/** Root every store path the machine's own file names, as starting does (#46319); a refusal, or nothing once kept. */
+export function keepStoreRoots(machine: ComposeMachine): string | undefined {
+  const last = machine.backend.files.at(-1);
+  if (last === undefined || !existsSync(resolve(last))) return undefined;
+  const state = readState(machine);
+  const named = storeNames(state.doc);
+  return rootStorePaths(state.file, named, named);
+}
+
 /** All callers take the same lock through the reload. */
 async function withWriter<T>(machine: ComposeMachine, refuseWrite: (reason: Refusal) => Refusal, write: () => Promise<Answer<T>>): Promise<Answer<T>> {
   const last = machine.backend.files.at(-1);
