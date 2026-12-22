@@ -88,7 +88,7 @@
   },
   "dependencies": {
     "@hallohuman/hightea-services": "workspace:*",
-    "tar": "^7.5.23"
+    "tar": "^8.1.12"
   },
   "bin": {
     "ahpd-host-install": "./dist/bin.js"

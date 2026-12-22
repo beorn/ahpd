@@ -28,10 +28,9 @@ const kindOf = (type: string): ArchiveEntry['kind'] =>
 /** Every entry in the archive, in order. Refuses to guess: an entry node-tar cannot read is its own error. */
 export const listArchive = (archive: string): readonly ArchiveEntry[] => {
   const entries: ArchiveEntry[] = [];
-  tarLib.t({
+  tarLib.listSync({
     file: archive,
-    sync: true,
-    onentry: (read) => {
+    onEntry: (read) => {
       entries.push({
         name: read.path,
         kind: kindOf(read.type),
@@ -106,14 +105,13 @@ export const unpackArchive = (archive: string, into: string, topDir: string): re
   // install recovers on the next run; anything else gets this refusal by name (@dev/6 2026-11-25).
   if (existsSync(into)) throw new Error('staging tree ' + into + ' already exists from an earlier run; remove it');
   mkdirSync(into, { recursive: true });
-  tarLib.x({
+  tarLib.extractSync({
     file: archive,
     cwd: into,
-    sync: true,
     strip: 1,
     preservePaths: false,
     preserveOwner: false,
-    noChmod: false,
+    chmod: true,
     // A warning about an entry we could not write is an incomplete release, and a half-written release that reports
     // success is the failure this whole file exists to prevent: any entry node-tar refuses throws instead (@dev/6
     // 2026-11-25). The caller removes the staging tree it was writing into.
