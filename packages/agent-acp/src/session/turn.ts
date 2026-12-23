@@ -441,7 +441,16 @@ export function createTurn(ctx: SessionContext): Turn {
     if (ctx.mapping !== undefined) ctx.settleTerminals();
     // Held as the reducer holds it once the ending is reduced, so a chat first
     // opened after this turn draws what one that watched it end does.
-    turn.responseParts = endedParts(Array.isArray(turn.responseParts) ? turn.responseParts as Bag[] : []);
+    const parts = endedParts(Array.isArray(turn.responseParts) ? turn.responseParts as Bag[] : []);
+    // Copied once whole: a text appended to is held as every piece it was
+    // joined from, which weighs more than the text when they are a few
+    // characters each (#45969).
+    for (const part of parts) if (typeof part.content === 'string') part.content = Buffer.from(part.content).toString();
+    turn.responseParts = parts;
+    if (watched?.turnId === turnId) {
+      watched.parts = [...parts];
+      watched.updates = [];
+    }
     // Before the ending action, not after: the host reads `status()` as it
     // passes that action on, and a turn still active there reads as running.
     for (const tokens of ctx.managedServerTokens.values()) tokens.delete(turnId);

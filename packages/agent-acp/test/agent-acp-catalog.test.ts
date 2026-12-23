@@ -15,6 +15,7 @@ import { acpAgent, watchedRows, watchSession } from '../src/index.js';
 import * as connectionPort from '../src/connection.js';
 import { mapUpdate } from '../src/mapping.js';
 import { MACHINE_KEYS } from '../src/plugin.js';
+import { watchedSession } from '../src/catalog.js';
 import { toolsReachable } from '../src/session/opening.js';
 import { replayedTurns, turnsOf } from '../src/transcript.js';
 import type { AcpOptions, AcpTurn, WatchedSession } from '../src/types.js';
@@ -1722,6 +1723,31 @@ it('reads back the turn this process watched and nothing for one it did not', as
   expect(parts.some((part) => part.kind === 'markdown' && part.content === 'hello there')).toBe(true);
 });
 
+// #45969: a server sends every few characters as an update of its own, and the
+// record of an ended turn kept each of them for the life of the process.
+it('keeps an ended turn by the parts the live one holds and lets its updates go', async () => {
+  const { agent } = backend();
+  const { session, watch } = await start(agent, 'ended');
+  // Thoughts between calls and text, then a call its turn ended without.
+  await runTurn(session, watch, 't1', 'ponder');
+  await runTurn(session, watch, 't2', 'think client cstatus=pending ctitle=Lookup');
+  const id = String(session.agentId());
+  const live = (session.chatState() as { turns: { responseParts: Bag[] }[] }).turns.map((one) => one.responseParts);
+  expect(live.map((parts) => parts.map((part) => part.kind))).toEqual([
+    ['reasoning', 'toolCall', 'reasoning', 'markdown'], ['reasoning', 'toolCall', 'markdown'],
+  ]);
+
+  const record = watchedSession('acp', id) as WatchedSession;
+  expect(record.turns.map((one) => one.updates.length)).toEqual([0, 0]);
+  expect((await agent.transcript?.(id))?.map((one) => one.responseParts)).toEqual(live);
+
+  // A turn run again is told more, and a read of it adds that to a copy.
+  record.turns[1]?.updates.push({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' again' } } });
+  const read = turnsOf(record)[1]?.responseParts as Bag[];
+  expect(read.at(-1)?.content).toBe(`${String(live[1]?.at(-1)?.content)} again`);
+  expect(turnsOf(record)[1]?.responseParts).toEqual(read);
+});
+
 it('reads back each turn with the usage it last reported', async () => {
   const { agent } = backend();
   const { session, watch } = await start(agent, 'usage');
@@ -2427,6 +2453,9 @@ it('reads a loaded session back with its replayed turns ahead of the new one', a
   expect(said(1)).toEqual(['weighing it up', 'we left it for later']);
   expect(said(2)).toEqual(['hello there']);
   expect(turns?.map((one) => one.state)).toEqual(['complete', 'complete', 'complete']);
+  // Both replayed turns are held as the parts they came to, as the new one is.
+  const record = watchedSession('acp', String(session.agentId())) as WatchedSession;
+  expect(record.turns.map((one) => one.updates.length)).toEqual([0, 0, 0]);
 });
 
 it('reads a replayed call with no end back as one its turn ended around, and that turn as stopped', () => {

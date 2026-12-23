@@ -755,10 +755,10 @@ export interface AcpTurn {
 /**
  * One turn this process watched, as the catalogue reads it back.
  *
- * The updates are kept raw rather than as the parts they built, because the
- * transcript is a second rendering of the same notifications: replaying them
- * through the one mapping is what stops a rebuilt conversation from disagreeing
- * with the live one.
+ * The updates are kept raw while the turn runs, because the transcript is a
+ * second rendering of the same notifications: replaying them through the one
+ * mapping is what stops a rebuilt conversation from disagreeing with the live
+ * one. An ended turn keeps the parts they came to instead.
  */
 export interface WatchedTurn {
   /** The turn the client began. */
@@ -789,8 +789,16 @@ export interface WatchedTurn {
    */
   usage?: Bag;
   /**
+   * The parts this turn's updates came to, once it has ended: the live turn's
+   * own, so the text is held once. The updates they were mapped from are let
+   * go, because a server that sends every few characters as an update of its
+   * own left about forty times its text behind for the life of the process
+   * (#45969).
+   */
+  parts?: Bag[];
+  /**
    * Every update the server sent while this turn ran, each with the time it
-   * was received.
+   * was received, and none of them once `parts` holds what they came to.
    *
    * The time is absent on the updates a `session/load` replayed: they carry no
    * time of their own and the replay's own would be wrong.

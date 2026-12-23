@@ -4,9 +4,10 @@
  * ACP has no stored transcript to read: `loadSession` replays notifications
  * rather than returning turns, so the only record of a session this process
  * saw is the one it kept as it went. What is kept is the raw `session/update`
- * stream per turn; what a client wants is `WireTurn`s. This file is the
- * translation between them, and it runs the same `mapUpdate` the live session
- * runs, so a rebuilt turn cannot drift from the one that was streamed.
+ * stream of a turn while it runs and the parts it came to once it has ended;
+ * what a client wants is `WireTurn`s. This file is the translation between
+ * them, and it runs the same `mapUpdate` the live session runs, so a rebuilt
+ * turn cannot drift from the one that was streamed.
  *
  * What a server replays on `session/load` is watched the same way: the updates
  * are split at each user message into turns that sit ahead of the ones this
@@ -45,28 +46,37 @@ export function messageIdOf(update: SessionUpdate): string | undefined {
 }
 
 /**
+ * What a turn's updates come to, after the parts it holds already.
+ *
+ * The part list is the same list the live turn held, because it is the same
+ * function building it. A call still open when its turn ended is held as the
+ * protocol's reducer holds it once the turn's ending is reduced, as the live
+ * session holds it.
+ */
+function builtOf(watched: WatchedTurn): AcpTurn {
+  const built: AcpTurn = {
+    turnId: watched.turnId,
+    parts: (watched.parts ?? []).map((part) => ({ ...part })),
+    calls: new Map(),
+  };
+  for (const { update, at } of watched.updates) mapUpdate(built, update, at);
+  built.parts = endedParts(built.parts);
+  return built;
+}
+
+/**
  * One watched session's turns, in the order they ran.
  *
  * What the host already held comes first, whole: a resume replays nothing, so
  * those turns were never watched here and there are no updates to rebuild them
- * from. The rest start with no part, exactly as the live one does, and every
- * watched update is replayed into it. The part list a replay builds is the
- * same list the live turn held, because it is the same function building it.
+ * from. The rest are built from what their record holds.
  */
 export function turnsOf(session: WatchedSession): TranscriptTurn[] {
   // The host's own turns, which are the shape a client reads already: a cast
   // because a `Bag` states nothing and the wire turn is what was put in it.
   const held = session.held as unknown as TranscriptTurn[];
   return [...held, ...session.turns.map((watched) => {
-    const replay: AcpTurn = {
-      turnId: watched.turnId,
-      parts: [],
-      calls: new Map(),
-    };
-    for (const { update, at } of watched.updates) mapUpdate(replay, update, at);
-    // A call still open when its turn ended is held as the protocol's reducer
-    // holds it once the turn's ending is reduced, as the live session holds it.
-    replay.parts = endedParts(replay.parts);
+    const replay = builtOf(watched);
     /*
      * A turn cut off ends with VS Code's error for one, after its parts. ahpd
      * resumes no ACP turn, so the part is not resumable, which the protocol
@@ -168,8 +178,10 @@ const attachmentOf = (content: ContentBlock): Bag | undefined => {
  * labelled by its name and drawn as an image or a document by its type.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/mapSessionEvents.ts#L1238-L1288
  *
- * The updates are kept raw and read back through `turnsOf` like any watched
- * turn, so a replayed turn and a live one are the same rendering. ACP carries
+ * A turn holds the parts its updates came to, as a watched turn does once it
+ * has ended, so a replayed turn and a live one are the same rendering: the
+ * record of an open chat keeps the whole conversation for the life of the
+ * process, and the updates weigh several times what they say (#45969). ACP carries
  * no turn ids or times for a replay. A server's first assistant messageId,
  * when present, is the same anchor a live turn records; otherwise the id is
  * this process's. The time is when the replay was heard.
@@ -240,6 +252,12 @@ export function replayedTurns(updates: SessionUpdate[], at: string): WatchedTurn
       cut.state = 'error';
       cut.interrupted = true;
     }
+  }
+  for (const turn of turns) {
+    const built = builtOf(turn);
+    turn.parts = built.parts;
+    if (built.usage !== undefined) turn.usage = built.usage;
+    turn.updates = [];
   }
   return turns;
 }
