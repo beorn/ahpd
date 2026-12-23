@@ -359,8 +359,9 @@ export interface AcpOptions {
    *
    * A record is edited while its sessions run, so the session reads this at the
    * start of each turn and spawns another server when what it spawns with has
-   * changed. Absent for a preset, which no running daemon can edit: the values
-   * it was registered with are what it keeps.
+   * changed. The server on this host of a listing, a find, a stored read or a
+   * delete is spawned from it too. Absent for a preset, which no running daemon
+   * can edit: the values it was registered with are what it keeps.
    */
   presetOf?: () => AcpOptions;
 }

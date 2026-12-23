@@ -198,7 +198,7 @@ const engineOf = (
   opened: Opened[],
   probing: boolean,
   handles: Map<string, ViewHandle>,
-  slow?: { echo: Agent; closes: string[] },
+  slow?: { echo: Agent; starts: string[]; closes: string[] },
 ): Engine => ({
   name,
   title: 'Checker',
@@ -222,6 +222,7 @@ const engineOf = (
             ...session,
             close: (why) => { slow.closes.push(String(why)); return session.close(why); },
           });
+          slow.starts.push(String(start.uri));
           const session = base.create(start);
           return session instanceof Promise ? session.then(track) : track(session);
         },
@@ -284,6 +285,7 @@ async function served(options: {
   const problems: string[] = [];
   const ended: string[] = [];
   const stopped: string[] = [];
+  const starts: string[] = [];
   const closes: string[] = [];
   const vault = made();
   /** The view handle each opening was handed, by agent id. */
@@ -300,7 +302,7 @@ async function served(options: {
         },
         misnamed: misnamed(opened, handles),
         linked: { ...engineOf('linked', opened, false, handles), schema: LINKED, by: 'test' },
-        slow: { ...engineOf('slow', opened, false, handles, { echo: echo({ path: home, pace: 200 }), closes }), by: 'test' },
+        slow: { ...engineOf('slow', opened, false, handles, { echo: echo({ path: home, pace: 200 }), starts, closes }), by: 'test' },
       }
     : {};
   // What serves an id the records do not hold: the daemon's own backend, and
@@ -370,7 +372,7 @@ async function served(options: {
   host = createHost(hostOptions([]));
   for (const plugin of options.plugins ?? []) plugin.connects.host = host;
   await lists.openAll();
-  return { host, users, collection, lists, engines, opened, ended, stopped, closes, problems, handles, vault, close: async () => { await host?.close(); } };
+  return { host, users, collection, lists, engines, opened, ended, stopped, starts, closes, problems, handles, vault, close: async () => { await host?.close(); } };
 }
 
 /**
@@ -1110,7 +1112,11 @@ const running = async (host: Host, owner: Awaited<ReturnType<typeof as>>, record
   await say('first', 'one two three four five six seven eight', 1);
   await reads((held) => held['activeTurn'] !== undefined && held['activeTurn'] !== null);
   expect((await state())['activeTurn']).toMatchObject({ id: 'first' });
-  return { say, reads, queue };
+  /** The session stopped the way hab stops a seat: an archive that says it is a stop. */
+  const stop = async (): Promise<void> => {
+    await root.handle({ method: 'dispatchAction', params: { channel: uri, action: { type: 'session/isArchivedChanged', isArchived: true, stopping: true } } });
+  };
+  return { say, reads, queue, stop };
 };
 
 it('puts the sessions of an agent turned off to sleep, its running turn stopped, and resumes them once it is on', async () => {
@@ -1221,6 +1227,38 @@ it('runs a message queued behind a turn its agent turned off stopped once the ag
     ['after the turn', 'complete'],
   ]);
   expect(back['queuedMessages'] ?? []).toEqual([]);
+  await close();
+});
+
+/*
+ * hh #43443, @cto 66c3fc32 condition 2: an account move writes a seat's record while the seat is stopped. A message that was
+ * queued before the stop waits in the archived session. The write alone leaves it there and starts no agent for it.
+ */
+it('starts nothing in a stopped session when the record of its agent is rewritten, though a message waits there', async () => {
+  const { host, users, starts, closes, close } = await served({ modes: true });
+  const cy = await as(host, users, 'cy');
+  const { reads, queue, stop } = await running(host, cy);
+  await queue('q', 'after the turn');
+  await stop();
+  await reads((held) => (held['activeTurn'] ?? null) === null);
+  const now = async (): Promise<unknown> => {
+    const held = await reads(() => true);
+    return {
+      queued: ((held['queuedMessages'] ?? []) as Bag[]).map((one) => one['id']),
+      turns: (held['turns'] as Bag[]).map((one) => one['id']),
+      agentsStarted: starts.length,
+      agentsStopped: closes.length,
+    };
+  };
+  const stopped = { queued: ['q'], turns: ['first'], agentsStarted: 1, agentsStopped: 0 };
+  expect(await now()).toEqual(stopped);
+
+  expect(await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'slow', owner: 'user:cy', name: 'Mine', config: { target: 'b' },
+  })).toMatchObject({ result: { id: 'mine' } });
+  // A start the write had set off would show by then.
+  await new Promise((done) => { setTimeout(done, 100); });
+  expect(await now()).toEqual(stopped);
   await close();
 });
 

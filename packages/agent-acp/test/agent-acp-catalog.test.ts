@@ -1770,6 +1770,137 @@ it('reads back a session this process never watched by loading it from the serve
 });
 
 /*
+ * hh #43443: a seat's account move rewrites its record while the host runs, and the host keeps the agent it opened. The
+ * conversation went to the new account's folder, so a read that still runs on the old one answers from the copy left
+ * behind and, with codex, writes to it; a delete there leaves the live conversation in place.
+ */
+describe('an agent whose record was rewritten after it was opened', () => {
+  /** An agent on a record that logs to `before`. After `rewrite` it logs to `after`; after `spoil` it cannot be used. */
+  const opened = (provider: string, first: Partial<AcpOptions> = {}, next: Partial<AcpOptions> = first) => {
+    const before = join(scratch(), 'requests.jsonl');
+    const after = join(scratch(), 'requests.jsonl');
+    const said: string[] = [];
+    const on = (log: string, more: Partial<AcpOptions>): AcpOptions => ({
+      command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, provider, log: (line) => { said.push(line); }, ...more,
+    });
+    let record: AcpOptions | undefined = on(before, first);
+    const presetOf = (): AcpOptions => {
+      if (record === undefined) throw new Error(`${provider} names no command`);
+      return record;
+    };
+    return {
+      agent: acpAgent({ ...presetOf(), presetOf }), before, after, said,
+      rewrite: (): void => { record = on(after, next); }, spoil: (): void => { record = undefined; },
+    };
+  };
+  const asked = (log: string): (string | undefined)[] => requests(log).map((one) => one.method);
+
+  it('reads a stored session back on the record as it is now', async () => {
+    const { agent, before, after, rewrite } = opened('acp-moved-read', { args: [FIXTURE, '--replay'] });
+    rewrite();
+    const turns = await agent.transcript?.('acp-session-restored');
+    expect(turns?.map((one) => one.message.text)).toEqual(['what did we decide?', 'and the slow one?']);
+    expect(asked(after)).toContain('session/load');
+    expect(asked(before)).toEqual([]);
+  });
+
+  it('lists, finds and deletes on the record as it is now', async () => {
+    const { agent, before, after, rewrite } = opened('acp-moved-list');
+    await agent.list?.();
+    const heard = asked(before);
+    expect(heard).toContain('session/list');
+    rewrite();
+    await agent.list?.();
+    expect(asked(after)).toContain('session/list');
+    expect((await agent.find?.('listed-1'))?.id).toBe('listed-1');
+    await agent.delete?.('listed-1', undefined);
+    expect(asked(after)).toContain('session/delete');
+    expect(asked(before)).toEqual(heard);
+  });
+
+  it('answers a listing that is out during the rewrite from the server it began on, and then ends that server', async () => {
+    const { agent, before, after, rewrite } = opened('acp-moved-out');
+    const out = agent.list?.();
+    rewrite();
+    const next = agent.list?.();
+    for (const rows of [await out, await next]) expect(rows?.map((one) => one.id)).toContain('listed-1');
+    for (const log of [before, after]) {
+      expect(asked(log)).toContain('session/list');
+      const pid = Number(requests(log)[0]?.pid);
+      await until(() => !running(pid), 5_000);
+      expect(running(pid)).toBe(false);
+    }
+  });
+
+  it('goes on with the listing it holds until the record, read through the plugin, says something else', async () => {
+    const repo = join(import.meta.dirname, '../../..');
+    const { options } = await loadPlugins([{ name: './packages/agent-acp/src/index.ts', options: {} }], {
+      base: { path: '/tmp/ahpd-acp-catalog', agents: [echo({ path: '/tmp/ahpd-acp-catalog' })] },
+      configDir: repo,
+      cwd: repo,
+      log: () => {},
+    });
+    const before = join(scratch(), 'requests.jsonl');
+    const after = join(scratch(), 'requests.jsonl');
+    let log = before;
+    const agent = options.engines?.['acp']?.open({
+      id: 'acp-moved-record', engine: 'acp', owner: 'host', name: 'acp-moved-record',
+      description: undefined, icon: undefined, model: undefined,
+      get config() { return { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log } }; },
+    });
+    await agent?.list?.();
+    const heard = asked(before);
+    expect(heard).toContain('session/list');
+    expect((await agent?.find?.('listed-1'))?.id).toBe('listed-1');
+    expect(asked(before)).toEqual(heard);
+    log = after;
+    expect((await agent?.find?.('listed-1'))?.id).toBe('listed-1');
+    expect(asked(after)).toContain('session/list');
+    expect(asked(before)).toEqual(heard);
+  });
+
+  it('asks no server while the record cannot be used, says why once, and still answers for a session it runs', async () => {
+    const { agent, before, said, spoil } = opened('acp-spoiled');
+    const { session, watch } = await start(agent, 'spoiled');
+    await runTurn(session, watch, 't1', 'hi');
+    const own = String(session.agentId());
+    const heard = asked(before);
+    spoil();
+    const why = 'acp-spoiled names no command';
+    for (const read of [() => agent.list?.(), () => agent.transcript?.('listed-1'), () => agent.delete?.('listed-1', undefined)]) {
+      await expect(read()).rejects.toThrow(why);
+    }
+    expect((await agent.transcript?.(own))?.map((one) => one.message.text)).toEqual(['hi']);
+    expect((await agent.find?.(own))?.id).toBe(own);
+    expect((await agent.find?.(own, { workingDirectory: scratch() }))?.id).toBe(own);
+    // Where every kept session ran in a machine, no server on this host is wanted, so the record is not read either.
+    const computers: ComputerPort = { how: async () => ({ command: process.execPath, args: [FIXTURE] }) };
+    expect((await agent.list?.([{ id: 'box', computers }], false))?.map((one) => one.id)).toContain('listed-1');
+    expect(asked(before)).toEqual(heard);
+    expect(said.filter((line) => line.includes(why))).toHaveLength(1);
+  });
+
+  /* A find asks the embedded Claude about the recorded folder alone, so it takes another way than the finds above. */
+  it('asks the embedded Claude at once after a move, though the one on the account before waits after a failure', async () => {
+    const root = scratch();
+    vi.stubEnv('AHPD_PLUGIN_ROOT', root);
+    try {
+      // The bridge is not there, so every start of it fails and says so.
+      const on = (): Partial<AcpOptions> => ({ command: join(root, 'claude-tui-acp.mjs'), env: { CLAUDE_CONFIG_DIR: scratch() } });
+      const { agent, rewrite } = opened('acp-moved-embedded', on(), on());
+      const at = { workingDirectory: scratch() };
+      expect(await agent.list?.()).toEqual([]);
+      expect(await agent.find?.('kept', at)).toBeUndefined();
+      rewrite();
+      await expect(agent.find?.('kept', at)).rejects.toThrow('claude-tui-acp.mjs');
+    }
+    finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+/*
  * A refusal is a decline only where the client said decline, and a cancel
  * otherwise; a skipped question is one nobody answered. VS Code's Claude agent
  * answers its elicitations so.

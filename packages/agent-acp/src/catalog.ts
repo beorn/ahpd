@@ -112,8 +112,38 @@ const HOST_RETRY_MOST_MS = 15 * 60_000;
 /** The listing connections whose server answered the handshake, so a later failure is not taken for a death before it. */
 const handshaken = new WeakSet<AcpConnection>();
 
+/** The reasons a record could not be used that were said already, as the lines about its machines are. */
+const saidUnusable = new WeakMap<AcpOptions, Set<string>>();
+
+/**
+ * What the record behind these options says now, for the server a read is about to spawn (hh #43443).
+ *
+ * The host keeps an agent when its record is rewritten, and a session's turn reads the record again (`presetOf`). After an
+ * account move, a server spawned for a read from the options of the opening would still open the old account, where codex
+ * also writes to the copy of the conversation left behind. Only what is spawned on this host follows the record: what
+ * this file remembers stays with the options of the opening, which the agent's sessions share, and a read that is out
+ * during a rewrite ends on the server it began on. A server in a machine starts from the options of the opening, as ever.
+ *
+ * A record that cannot be used refuses the read, and the log says why once: the server it named before would answer for
+ * the wrong account.
+ */
+const recordNow = (options: AcpOptions): AcpOptions => {
+  try {
+    return options.presetOf?.() ?? options;
+  }
+  catch (error) {
+    const why = error instanceof Error ? error.message : String(error);
+    if (firstWordOn(saidUnusable, options, why)) {
+      options.log?.(`${options.provider ?? 'acp'}: its record cannot be used (${why}), so no server is asked for its sessions`, 'error');
+    }
+    throw error;
+  }
+};
+
 /** What a listing's server is spawned from, as one string to compare; never logged, since `env` may hold a secret. */
-const spawnInputsOf = (options: AcpOptions): string => JSON.stringify([
+const spawnInputsOf = (opened: AcpOptions): string => inputsOf(recordNow(opened));
+
+const inputsOf = (options: AcpOptions): string => JSON.stringify([
   options.command, options.args ?? [], options.cwd ?? process.cwd(), process.env.AHPD_PLUGIN_ROOT,
   Object.entries({
     ...(options.childEnv?.() ?? childEnvironment(process.env).env),
@@ -193,6 +223,8 @@ interface Listing {
   reads: number;
   /** Armed once the last read in flight settles, and disarmed by the next one. */
   idle?: NodeJS.Timeout | undefined;
+  /** The server of a rewritten record is held in its place, so the last read still out here closes this one. */
+  replaced?: boolean;
 }
 
 /**
@@ -662,7 +694,7 @@ export async function loadedSession(
   const cwd = placeOf.get(keyOf(provider, id)) ?? recorded ?? options.cwd ?? process.cwd();
   try {
     connection = machine === undefined
-      ? server(options, { update: (_sessionId, update) => { replay.push(update); } }, cwd)
+      ? server(recordNow(options), { update: (_sessionId, update) => { replay.push(update); } }, cwd)
       : await serverIn(options, machine, { update: (_sessionId, update) => { replay.push(update); } });
     if (connection === undefined) return undefined;
     const handshake = await connection.initialize();
@@ -709,8 +741,9 @@ const listingFor = (options: AcpOptions): Listing => {
     known.idle = undefined;
     return known;
   }
-  if (known !== undefined) dropListing(options, known);
-  const held: Listing = { connection: server(options, { update: () => {} }), inputs, reads: 1 };
+  if (known?.reads === 0) dropListing(options, known);
+  const held: Listing = { connection: server(recordNow(options), { update: () => {} }), inputs, reads: 1 };
+  if (known !== undefined && known.reads > 0) known.replaced = true;
   listings.set(options, held);
   // A server that is gone cannot answer the next read, so it is not kept.
   void held.connection.ended.then(() => { dropListing(options, held); });
@@ -737,6 +770,7 @@ const SESSION_LIST_MAX_PAGES = 50;
 /** End one read, and arm the close of a connection no read is in flight on. */
 const idleClose = (options: AcpOptions, held: Listing): void => {
   held.reads -= 1;
+  if (held.replaced === true && held.reads === 0) void held.connection.close();
   if (listings.get(options) !== held || held.reads > 0) return;
   const idle = options.listingIdleMs ?? IDLE_MS;
   if (idle === 0) {
@@ -864,16 +898,17 @@ async function catalogue(
       await connection?.close();
     }
   }
-  const onHost = host ?? true;
+  // No server on this host is wanted, so the record is not read for one.
+  if (host === false) return listed ? [...rows.values()] : watchedRows(provider);
   const inputs = spawnInputsOf(options);
   const waiting = hostRetry.get(options);
   if (waiting !== undefined && waiting.inputs !== inputs) hostRetry.delete(options);
   const due = hostRetry.get(options);
-  if (onHost && due !== undefined && Date.now() < due.retryAt) {
+  if (due !== undefined && Date.now() < due.retryAt) {
     // Waiting: a record that keeps sessions is answered with the failure, one that keeps none from the watched rows.
     if (machines !== undefined) throw due.error;
   }
-  else if (onHost) {
+  else {
     try {
       const wantedOnHost = wanted !== undefined && !rows.has(wanted) ? wanted : undefined;
       const read = await sharedListing(options, listedFolder(options), wantedOnHost, async () => {
@@ -1019,7 +1054,7 @@ const sharedListing = (
   const inputs = spawnInputsOf(options);
   let scope = listingRows.get(options);
   if (scope?.inputs !== inputs) {
-    invalidateListing(options);
+    // The scope before is left as it is, so a listing still out there answers with what it read.
     scope = { inputs, records: new Map() };
     listingRows.set(options, scope);
   }
@@ -1048,7 +1083,7 @@ const sharedListing = (
     else drop();
   };
   const running = read().then((rows) => {
-    if (records.get(folder) !== held || spawnInputsOf(options) !== inputs) return undefined;
+    if (records.get(folder) !== held) return undefined;
     held.rows = rows;
     held.at = performance.now();
     held.running = undefined;
@@ -1099,9 +1134,9 @@ export async function findListed(options: AcpOptions, provider: string, id: stri
     if (row !== undefined || !scoped) return row;
   }
   if (recorded === undefined) return undefined;
-  const due = hostRetry.get(options);
-  if (due !== undefined && Date.now() < due.retryAt) return undefined;
   if (locations.get(options)?.host === false) return undefined;
+  const due = hostRetry.get(options);
+  if (due?.inputs === spawnInputsOf(options) && Date.now() < due.retryAt) return undefined;
   return (await sharedListing(options, recorded, wanted, () => listedIn(options, provider, recorded)))?.find((one) => one.id === id);
 }
 

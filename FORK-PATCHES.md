@@ -121,6 +121,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 - `a359df7f` · written on the #40560 branch. Add one optional embedder check for local queued messages from an authenticated root client. Commit a withdrawal only against the same reserved head, using `chat/pendingMessageRemoved`. Unknown, failed, or timed-out checks preserve delivery. The embedder owns settlement and membership. · #40560 · upstream ask not written.
 
+### ACP: stored reads, listings and deletes follow a rewritten record
+
+- (the commit that adds this row) · the host keeps the agent it opened when its record is rewritten, and only a session's turn read the record again (`presetOf`). The server of a stored read, a listing, a find or a delete on this host is now spawned from the record as it reads then (`recordNow` in `catalog.ts`), one in a machine is not; what the catalogue remembers stays with the options of the opening, which sessions share, and a read that is out during the rewrite ends on the server it began on. An hh account move rewrites the record of a stopped seat: without this the host read the conversation on the old account, where codex also appends to the copy left behind, and a delete removed that copy and left the live conversation. A record that cannot be used refuses the read, with one line that says why. · hh #43443 (@cto 66c3fc32) · upstream ask not written: small enough to offer, but an outside post is not made now.
+
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
 - `2313e766` · resolve the held command and each argument against the installed trial bundle when both paths have matching managed provenance and relative file paths. Stored records and custom paths keep their original values. · #39837 · not upstreamable: the matcher names hh's Nix trial outputs. Remove when agent records store plugin-root-relative paths and resolve them at spawn (#39840).
