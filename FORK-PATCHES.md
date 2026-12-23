@@ -163,8 +163,14 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### Release: the published tarballs run on node 22
 - `356bd7779` · every package's `engines.node` and the three README badges say `>=22` rather than `>=24`, because the CLI runs on the node our hosts carry (22.23.5) and the stricter gate only refused installs that work · #38500 (@dev/8, 2026-11-29) · upstream ask not written (upstream's release line declares 24)
 
+### Host: the memory a released chat leaves behind
+- `c7534e486`, `645c644be` · a session that sleeps now releases the turns its state held with it, and the adapter stops keeping every chat it has ever read. On a real host built from `b21a1cca` with stand-in agents, the two together took 20 read chats from 106 MB to 53 MB and 40 released chats from 226 MB to 74 MB (@dev/15's probe, `probe/turns-memory-measure.mjs`, `probe/acp-memory/measure.mjs`). The host's `history` map itself is untouched: a byte budget for a watched chat is a design of its own, with @cto. · #45969 · upstream ask not written (not checked against upstream from this seat: this mirror carries no upstream ref)
+
 ### Host: a cancelled turn drains the chat's queue
 - `0b23f7638`, `51feab04a` · a backend cancel advances the queue when it carries `reason: 'cancelled'`. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601) adds `queueAfterOwnCancel` and tracks stops by the client or host. The fork preserves its stamped-cancel behavior when unset and forwards explicit startup settings to the host. · #39357
+
+### Host: a starting service raises nothing, a stuck one pages once
+- `4e92938` · a service that is still starting raises no alert, and one that stays not ready pages once, so a slow start is not an incident and a wedged one is not silence (`packages/services/src/watch.ts`, `plugin.ts`). · #45609 · upstream ask not written (not checked against upstream from this seat: this mirror carries no upstream ref)
 
 ### SDK: idle WebSocket client liveness
 - `ac2ff15b4` · keep clients that answer WebSocket Ping connected and give a real heartbeat timeout a close reason · #39178 · upstream ask not written (upstream `2dda46a83` still sends a reverse JSON-RPC ping from the listener)
