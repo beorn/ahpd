@@ -1865,17 +1865,27 @@ it('leaves no server behind after reading a session back', async () => {
   expect(running(pid)).toBe(false);
 }, CLOSES_MS);
 
-it('answers a second read of the same session from the record, and spawns nothing', async () => {
-  const { agent, log } = backend();
+/*
+ * A read is not a watch, so a second read of the same session is the server's
+ * answer too.
+ *
+ * A record kept in `watched` lives until the chat is deleted, so a chat anyone
+ * had ever opened stayed in memory for the life of the process: on trial that
+ * was the adapter's whole share, 106 MB of 106 with the host's own cache
+ * emptied. @cto ruled the adapter drops chats it no longer serves (989554aa),
+ * and the price is named here: every read loads the session again.
+ */
+it('asks the server again for a second read of the same session, and keeps no record of it', async () => {
+  const { agent, log } = backend(['--replay']);
   const asked = async (): Promise<number | undefined> =>
     (await agent.transcript?.('acp-session-read-once'))?.length;
-  expect(await asked()).toBe(0);
-  const loads = requests(log).filter((one) => one.method === 'session/load');
-
-  // The second read is the host re-subscribing to a row it already opened, and
-  // the record answers it: a server spawned per read would load it every time.
-  expect(await asked()).toBe(0);
-  expect(requests(log).filter((one) => one.method === 'session/load')).toHaveLength(loads.length);
+  expect(await asked()).toBe(2);
+  expect(await asked()).toBe(2);
+  // Two reads, two loads: nothing of the first was held between them.
+  expect(requests(log).filter((one) => one.method === 'session/load')).toHaveLength(2);
+  // And the row it read is still one this process can name, which is what a
+  // listing with no server to ask answers from.
+  expect(watchedRows('acp').map((one) => one.id)).toContain('acp-session-read-once');
 });
 
 it('reads back an interleaved turn with its parts in the order they streamed', async () => {

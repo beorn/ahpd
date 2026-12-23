@@ -36,6 +36,16 @@ import type { AcpConnection, AcpConnectionOptions, AcpHandlers, AcpOptions, Watc
 const watched = new Map<string, WatchedSession>();
 
 /**
+ * The rows of the chats this process read and did not watch, by provider and
+ * the server's own id.
+ *
+ * A read answers one caller and keeps no turns, but a server that cannot list
+ * its own sessions answers a listing from `watchedRows`, and a chat opened from
+ * that listing must not vanish from it after the read (#45969).
+ */
+const readRows = new Map<string, { provider: string; row: Listed }>();
+
+/**
  * Where the server last said each of its sessions lives.
  *
  * A `session/list` carries a `cwd` for every conversation it names, and some
@@ -292,8 +302,13 @@ export const heardCapabilities = (options: AcpOptions, agentCapabilities: AgentC
 };
 
 /** The rows the watched sessions answer with, in the order they were opened. */
-export const watchedRows = (provider: string): Listed[] =>
-  [...watched.values()].filter((one) => one.provider === provider).map(listedOf);
+export const watchedRows = (provider: string): Listed[] => {
+  const rows = [...watched.values()].filter((one) => one.provider === provider).map(listedOf);
+  // A chat read and never watched is still a row this process can name, and one
+  // watched since is in `rows` already.
+  for (const [key, one] of readRows) if (one.provider === provider && !watched.has(key)) rows.push(one.row);
+  return rows;
+};
 
 /** Watch one session, creating the record or refreshing the one already held. */
 export function watchSession(fields: {
@@ -344,6 +359,8 @@ export function watchSession(fields: {
     held: [],
   };
   watched.set(keyOf(fields.provider, fields.id), created);
+  // Watched now, so the read row would be the same chat twice.
+  readRows.delete(keyOf(fields.provider, fields.id));
   prepend(created, fields.replay ?? [], at);
   hold(created, fields.seed ?? []);
   return created;
@@ -375,6 +392,37 @@ function hold(session: WatchedSession, seed: Bag[]): void {
 function prepend(session: WatchedSession, replay: SessionUpdate[], at: string): void {
   if (replay.length === 0 || session.turns.length > 0) return;
   session.turns.push(...replayedTurns(replay, at));
+}
+
+/**
+ * One session's record for a read: what a load replayed, held for the caller
+ * that asked and not kept by this process.
+ *
+ * A read is not a watch. A record in `watched` lives until the chat is deleted,
+ * so a chat read once kept its whole replay for the life of the process, and
+ * the adapter's share of trial's memory was the chats anyone had ever opened,
+ * watched or not (#45969).
+ */
+function readSession(fields: {
+  provider: string;
+  id: string;
+  cwd: string;
+  additional: string[];
+  title: string;
+  replay?: SessionUpdate[];
+}): WatchedSession {
+  const at = new Date().toISOString();
+  return {
+    provider: fields.provider,
+    id: fields.id,
+    cwd: fields.cwd,
+    additional: fields.additional,
+    title: fields.title,
+    createdAt: at,
+    modifiedAt: at,
+    turns: replayedTurns(fields.replay ?? [], at),
+    held: [],
+  };
 }
 
 /** One watched session, or nothing when this process never opened it. */
@@ -533,6 +581,7 @@ export function invalidateListing(options: AcpOptions): void {
 const forgotten = (options: AcpOptions, provider: string, id: string): void => {
   invalidateListing(options);
   watched.delete(keyOf(provider, id));
+  readRows.delete(keyOf(provider, id));
   placeOf.delete(keyOf(provider, id));
   machineOf.delete(keyOf(provider, id));
 };
@@ -633,7 +682,9 @@ export async function loadedSession(
       return { provider, id, cwd, additional: [], title: '', createdAt: at, modifiedAt: at, turns: [], held: [] };
     }
     // A load names no title, so the record holds none, as an untitled row is listed.
-    return watchSession({ provider, id, cwd, additional: [], title: '', replay });
+    const record = readSession({ provider, id, cwd, additional: [], title: '', replay });
+    readRows.set(keyOf(provider, id), { provider, row: listedOf(record) });
+    return record;
   }
   finally {
     connection?.close();
