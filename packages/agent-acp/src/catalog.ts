@@ -124,12 +124,14 @@ const saidUnusable = new WeakMap<AcpOptions, Set<string>>();
  * this file remembers stays with the options of the opening, which the agent's sessions share, and a read that is out
  * during a rewrite ends on the server it began on. A server in a machine starts from the options of the opening, as ever.
  *
- * A record that cannot be used refuses the read, and the log says why once: the server it named before would answer for
- * the wrong account.
+ * A record that cannot be used refuses the read, and the log says why once until it can be used again: the server it
+ * named before would answer for the wrong account.
  */
 const recordNow = (options: AcpOptions): AcpOptions => {
   try {
-    return options.presetOf?.() ?? options;
+    const now = options.presetOf?.() ?? options;
+    saidUnusable.delete(options);
+    return now;
   }
   catch (error) {
     const why = error instanceof Error ? error.message : String(error);

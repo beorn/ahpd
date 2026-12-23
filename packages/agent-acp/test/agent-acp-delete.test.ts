@@ -54,10 +54,10 @@ function backend(flags: string[] = []): { agent: Agent; log: string } {
 }
 
 /** Every request the fixture was sent, in order. */
-const requests = (log: string): { method?: string; params?: Record<string, unknown> }[] => {
+const requests = (log: string): { pid?: number; method?: string; params?: Record<string, unknown> }[] => {
   try {
     return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean)
-      .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
+      .map((line) => JSON.parse(line) as { pid?: number; method?: string; params?: Record<string, unknown> });
   }
   catch {
     return [];
@@ -152,6 +152,22 @@ it('raises a delete the server refused for any other reason', async () => {
   await expect(agent.delete?.('listed-1', '/tmp/one')).rejects.toThrow();
   expect((await agent.list?.())?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
 });
+
+it('fails a delete the server never answers, naming the session, and lets that server go', async () => {
+  const log = join(scratch(), 'requests.jsonl');
+  const agent = acpAgent({
+    command: process.execPath, args: [FIXTURE, '--delete-silent'], env: { ACP_LOG: log }, provider: 'acp', startAnswerMs: 2_000,
+  });
+
+  await expect(agent.delete?.('listed-1', '/tmp/one')).rejects.toThrow('sent nothing for 2000 ms during session/delete of listed-1');
+
+  const pid = Number(requests(log).find((one) => one.method === 'session/delete')?.pid);
+  const server = (): string => {
+    try { return process.kill(pid, 0) ? 'running' : ''; }
+    catch { return 'gone'; }
+  };
+  await expect.poll(server, { timeout: 10_000 }).toBe('gone');
+}, 30_000);
 
 it('has no delete to send to a server whose handshake did not advertise one', async () => {
   const { agent, log } = backend(['--no-delete']);

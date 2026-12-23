@@ -1885,8 +1885,8 @@ describe('an agent whose record was rewritten after it was opened', () => {
     expect(asked(before)).toEqual(heard);
   });
 
-  it('asks no server while the record cannot be used, says why once, and still answers for a session it runs', async () => {
-    const { agent, before, said, spoil } = opened('acp-spoiled');
+  it('asks no server while the record cannot be used, says why once each time, and still answers for a session it runs', async () => {
+    const { agent, before, said, rewrite, spoil } = opened('acp-spoiled');
     const { session, watch } = await start(agent, 'spoiled');
     await runTurn(session, watch, 't1', 'hi');
     const own = String(session.agentId());
@@ -1904,6 +1904,12 @@ describe('an agent whose record was rewritten after it was opened', () => {
     expect((await agent.list?.([{ id: 'box', computers }], false))?.map((one) => one.id)).toContain('listed-1');
     expect(asked(before)).toEqual(heard);
     expect(said.filter((line) => line.includes(why))).toHaveLength(1);
+
+    rewrite();
+    await agent.list?.();
+    spoil();
+    await expect(agent.list?.()).rejects.toThrow(why);
+    expect(said.filter((line) => line.includes(why))).toHaveLength(2);
   });
 
   /* A find asks the embedded Claude about the recorded folder alone, so it takes another way than the finds above. */

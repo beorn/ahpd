@@ -170,7 +170,7 @@
  * which is a server that keeps every conversation it has been given, and
  * `--delete-fails` keeps the capability but answers every `session/delete` with
  * an error of its own, which is a server that admits to the request and cannot
- * carry it out.
+ * carry it out. `--delete-silent` advertises it and never answers it.
  *
  * `--prompt-caps` advertises `promptCapabilities.image` and `embeddedContext`,
  * the two a client must ask for before it may send an image or an embedded
@@ -2481,6 +2481,7 @@ const onLine = (line) => {
       return;
 
     case 'session/delete': {
+      if (process.argv.includes('--delete-silent')) return;
       // A server that cannot delete, for a client that has to tell that apart
       // from one that has already forgotten.
       if (process.argv.includes('--delete-fails')) {

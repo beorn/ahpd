@@ -1103,7 +1103,8 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
     closeSession: (sessionId: string): Promise<void> =>
       heard(() => connection.agent.request(methods.agent.session.close, { sessionId })).then(() => {}),
     deleteSession: (sessionId: string): Promise<void> =>
-      heard(() => connection.agent.request(methods.agent.session.delete, { sessionId })).then(() => {}),
+      answered(`session/delete of ${sessionId}`, heard(() => connection.agent.request(methods.agent.session.delete, { sessionId })), '')
+        .then(() => {}),
     ended,
     close: async (): Promise<void> => {
       closing = true;
