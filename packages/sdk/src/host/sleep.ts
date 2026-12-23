@@ -465,6 +465,9 @@ export function createSleep(ctx: HostContext): Sleep {
       }
     }
     ctx.letStateGo(uri);
+    // The turns read for it go with the state: the cache is an accelerator, and
+    // a released chat kept in it is memory held for nobody (#45969).
+    ctx.releasedSessionState(id);
     recency.delete(uri);
     return true;
   };

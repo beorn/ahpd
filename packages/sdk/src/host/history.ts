@@ -78,6 +78,16 @@ export interface History {
    * written more of them than any held answer carries.
    */
   evictSessionState(row: Summary): void;
+  /**
+   * A session the residency let go, its cached turns dropped and its row left
+   * as it is.
+   *
+   * The cache is an accelerator, not the record: the next open reads the
+   * transcript again. Turns kept here after the release are a chat nobody is
+   * looking at held for the life of the process, which is the memory #45969
+   * measured.
+   */
+  releasedSessionState(id: string): void;
 }
 
 export function createHistory(ctx: HostContext): History {
@@ -570,6 +580,24 @@ export function createHistory(ctx: HostContext): History {
     listedSummaries = [...listedSummaries.filter((one) => idFor(one.resource) !== id), row];
   };
 
+  /**
+   * A session the residency let go: its cached turns dropped, and nothing else
+   * about its row touched, since a release is not a listing change.
+   *
+   * A read already out would put back what this drops when it answers, so the
+   * drop is asked again once it settles; the caller of that read is answered as
+   * promised either way.
+   */
+  const releasedSessionState = (id: string): void => {
+    const forget = (): void => {
+      history.delete(id);
+      subHistory.delete(id);
+    };
+    const out = reading.get(id);
+    if (out === undefined) forget();
+    else void out.catch(() => {}).then(forget);
+  };
+
   /** The chat a session's turns are read into, as `restoreSession` names it. */
   const defaultChat = (id: string): string => ctx.defaultChatFor(nameOf(id));
 
@@ -677,7 +705,8 @@ export function createHistory(ctx: HostContext): History {
 
   return {
     history, subHistory, titles, restoredSubagents, launchWorkingDirectory, restoredParentChat, linkedTurns, refresh,
-    listedSessions, restoreSession, loaded, reloadSession, removeListedSession, evictSessionState, adoptListed,
+    listedSessions, restoreSession, loaded, reloadSession, removeListedSession, evictSessionState, releasedSessionState,
+    adoptListed,
     catalogueRow: (id) => catalogueRow(id, listingEpoch),
   };
 }

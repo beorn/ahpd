@@ -1236,3 +1236,66 @@ it('waits on host close for a sleep whose agent is still closing', async () => {
   await until(() => closed);
   expect(closed).toBe(true);
 });
+
+/*
+ * A session the residency let go gives its turns back too.
+ *
+ * The parsed-turns cache is an accelerator, not the record: a released session
+ * that kept its turns here held a chat nobody was looking at for the life of
+ * the process, which is the memory #45969 measured - 40 stored chats, every one
+ * watched, 226 MB; all clients gone, 74 MB. What is owed after each release is
+ * one read of the transcript on the next open, and this counts it: the same
+ * session opened twice from its record reads it twice.
+ */
+it('drops a released session\'s cached turns, so opening it again reads its transcript', async () => {
+  const reads: number[] = [];
+  const knobs: Knobs = {
+    closes: [],
+    closed: [],
+    read: (turns) => {
+      reads.push(turns.length);
+      return turns;
+    },
+  };
+  const { client, time, open } = await serving(knobs, { sessionResidencyLimit: 1 });
+  const watch = async (one: { channel: string; chatUri: string }): Promise<void> => {
+    await client.handle({ method: 'subscribe', params: { channel: one.channel } });
+    await client.handle({ method: 'subscribe', params: { channel: one.chatUri } });
+  };
+  const unwatch = async (one: { channel: string; chatUri: string }): Promise<void> => {
+    await client.handle({ method: 'unsubscribe', params: { channel: one.chatUri } });
+    await client.handle({ method: 'unsubscribe', params: { channel: one.channel } });
+  };
+  const one = await open('one');
+  await one.leave();
+  // Asleep past the default half hour, and its state still resident: its row
+  // is not one the catalogue knows, so nothing evicts it here.
+  time.pass(31);
+  await until(() => knobs.closes.length > 0);
+  const two = await open('two');
+  await two.leave();
+  // Two resident over a limit of one, so the sweep lets the oldest go.
+  time.pass(1);
+  await settle();
+  // Read back from its transcript, once, and its turns kept: the cache this
+  // case is about, filled.
+  await watch(one);
+  await unwatch(one);
+  expect(reads).toEqual([1]);
+  const three = await open('three');
+  await three.leave();
+  // Read after the two younger sessions, so it is the oldest again and the
+  // sweep lets the same session go a second time.
+  await watch(two);
+  await unwatch(two);
+  await watch(three);
+  await unwatch(three);
+  time.pass(1);
+  await settle();
+  // Released, and what it read is not kept: the record answers again, which
+  // is one more read of it than the cache would have asked for.
+  const before = reads.length;
+  await watch(one);
+  await unwatch(one);
+  expect(reads.length).toBe(before + 1);
+});
