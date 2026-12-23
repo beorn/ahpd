@@ -323,8 +323,8 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
   const check = async (): Promise<void> => {
     try {
       checkUnreadable();
-      const sampledAt = new Date();
       const drift = await checkDrift(machine, stateFile, (facts) => { running = facts.running; });
+      const sampledAt = new Date();
       if (closed) return;
       // @cto 8f8fafce (2, 5): a program process-compose gave up on, and a command YAML cut short, beside the drift.
       // #39156 C (@dev/21): the terminal failure is carried across a re-run, so a restart in flight does not read as
@@ -353,7 +353,7 @@ export const apply = (host: ServicesHost, options: Record<string, unknown>, driv
       // #38276 B (@cto 63ef9fff): a failing readiness probe and a restart loop, paged to the row's owner by the steward.
       // The failing probes are run once, together, before the alerts are built, so each page carries what it printed.
       const listed = driver.list(machine);
-      const failing = notReadyRows(listed, running);
+      const failing = notReadyRows(listed, running, sampledAt);
       const failingNames = new Set(failing.map((record) => record.name));
       for (const name of [...probeOutputs.keys()]) if (!failingNames.has(name)) probeOutputs.delete(name);
       const uncaptured = failing.filter((record) => !probeOutputs.has(record.name));

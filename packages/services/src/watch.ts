@@ -219,13 +219,18 @@ const pagesWhom = (record: Listing['services'][number]): string =>
 const probeOf = (record: Listing['services'][number]): string =>
   record.health === undefined ? 'none' : 'exec' in record.health ? `\`${record.health.exec}\`` : `GET port ${record.health.http.port}${record.health.http.path ?? '/'}`;
 
-/** The probed rows process-compose holds `Running` and marks `Not Ready`: the not-ready alert's rows, and the ones to capture. */
-export function notReadyRows(listing: Answer<Listing>, running: DriftFacts['running'] | undefined): Listing['services'] {
+const READINESS_STARTUP_MS = 15_000;
+
+/** Capture and page only after startup. An absent or unreliable start time cannot excuse a failing probe. */
+export function notReadyRows(listing: Answer<Listing>, running: DriftFacts['running'] | undefined, sampledAt: Date): Listing['services'] {
   if (!listing.ok || typeof running !== 'object') return [];
   const rows = new Map(running.map((one) => [one.name, one]));
   return listing.services.filter((record) => {
     const row = rows.get(record.name);
-    return record.health !== undefined && row?.status === 'Running' && row.ready === 'Not Ready';
+    if (record.health === undefined || row?.status !== 'Running' || row.ready !== 'Not Ready') return false;
+    if (row.startedAt === undefined) return true;
+    const age = sampledAt.getTime() - Date.parse(row.startedAt);
+    return !(age >= 0 && age < READINESS_STARTUP_MS);
   });
 }
 
@@ -253,7 +258,7 @@ export function healthAlerts(
   const out: DriftAlert[] = [];
   const rows = new Map(running.map((one) => [one.name, one]));
   const nowMs = now.getTime();
-  const failing = new Set(notReadyRows(listing, running).map((record) => record.name));
+  const failing = new Set(notReadyRows(listing, running, now).map((record) => record.name));
   for (const record of [...listing.services].sort((a, b) => a.name.localeCompare(b.name))) {
     const row = rows.get(record.name);
     if (row === undefined) { history.delete(record.name); continue; }

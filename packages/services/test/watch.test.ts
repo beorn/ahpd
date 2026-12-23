@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServices, type ComposeMachine } from '../src/compose.js';
 import { driftFacts } from '../src/drift.js';
+import { DRIFT_EVERY_MS, showDrift } from '../src/plugin.js';
 import { CUT_COMMAND_REF, GAVE_UP_REF, NOT_READY_REF, RESTART_LOOP, RESTART_LOOP_REF, SCHEDULED_FAILED_REF, captureProbe, healthAlerts, readOutcomes, watchAlerts, writeOutcomes } from '../src/watch.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -414,6 +415,38 @@ describe('a readiness probe that fails, and a restart loop (#38276 B)', () => {
     return answer;
   };
   const at = (ms: number): Date => new Date(Date.UTC(2026, 11, 9, 10, 0, 0) + ms);
+
+  it('only defers a probe failure during the first fifteen seconds of a known run (#45609)', () => {
+    const answer = listing();
+    const count = (startedAt: string) => healthAlerts('test-machine', answer, [
+      { name: 'watcher', status: 'Running', ready: 'Not Ready', startedAt },
+    ], new Map(), at(0)).length;
+    expect(count(at(-14_999).toISOString())).toBe(0);
+    expect(count(at(-15_000).toISOString())).toBe(1);
+    expect(count(at(1).toISOString())).toBe(1);
+    expect(count('invalid')).toBe(1);
+  });
+
+  it('ignores startup, raises a persistent failure once and clears it once on recovery (#45609)', () => {
+    const answer = listing();
+    const row = { name: 'watcher', status: 'Running', startedAt: at(0).toISOString(), restarts: 0 };
+    const alertsRaised: string[] = [];
+    const clears: string[] = [];
+    let raised = new Map<string, string>();
+    const sample = (ms: number, ready: string) => {
+      const alerts = healthAlerts('test-machine', answer, [{ ...row, ready }], new Map(), at(ms));
+      raised = showDrift({ alert: one => alertsRaised.push(one.text), clearAlert: ref => clears.push(ref) }, raised, alerts);
+    };
+    sample(8_000, 'Not Ready');
+    expect(alertsRaised).toEqual([]);
+    sample(8_000 + DRIFT_EVERY_MS, 'Not Ready');
+    sample(8_000 + 2 * DRIFT_EVERY_MS, 'Not Ready');
+    expect(alertsRaised).toEqual([expect.stringContaining('pages @chief')]);
+    expect(clears).toEqual([]);
+    sample(8_000 + 3 * DRIFT_EVERY_MS, 'Ready');
+    sample(8_000 + 4 * DRIFT_EVERY_MS, 'Ready');
+    expect(clears).toEqual([`${NOT_READY_REF}watcher`]);
+  });
 
   it('raises one not-ready alert naming the probe, its output, the restarts and the owner', () => {
     const alerts = healthAlerts('test-machine', listing(), [
