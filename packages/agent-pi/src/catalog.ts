@@ -338,6 +338,9 @@ export async function* sessionFiles(
     catch { continue; }
     if (file !== undefined) yield { file, directory };
   }
+  // The host asks this for every chat no listing offered, right after pi's own
+  // listing read the whole store: what that didn't name isn't in it.
+  if (at?.fromListing) return;
   let all: Awaited<ReturnType<typeof SessionManager.listAll>> = [];
   try { all = await SessionManager.listAll(options.sessionDir); }
   catch { return; }

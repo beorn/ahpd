@@ -185,6 +185,24 @@ it('finds and reads a session pi keeps for a folder neither recorded nor served'
   expect((await agent.find?.(disk.id, { workingDirectory: root }))?.id).toBe(disk.id);
 });
 
+it('reads pi\'s whole store for an open, and never for the host\'s own list', async () => {
+  const sessionDir = join(root, 'pi');
+  const disk = await sessionOnDisk(sessionDir);
+  const served = join(root, 'served');
+  mkdirSync(served);
+  const agent = piAgent({ sessionDir }, [served]);
+  const { SessionManager } = await loadPi();
+  const store = vi.spyOn(SessionManager, 'listAll');
+  try {
+    expect(await agent.find?.('no-such-session', { workingDirectory: served, fromListing: true })).toBeUndefined();
+    expect((await agent.find?.(disk.id, { workingDirectory: root, fromListing: true }))?.id).toBe(disk.id);
+    expect(store).not.toHaveBeenCalled();
+    expect((await agent.find?.(disk.id, { workingDirectory: served }))?.id).toBe(disk.id);
+    expect(store).toHaveBeenCalledTimes(1);
+  }
+  finally { store.mockRestore(); }
+});
+
 it('asks a recorded folder that is one of the served directories once', async () => {
   const sessionDir = join(root, 'pi');
   await sessionOnDisk(sessionDir);
