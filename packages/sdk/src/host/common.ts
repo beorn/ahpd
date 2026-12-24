@@ -44,6 +44,8 @@ export const mapAtMost = async <T, R>(items: readonly T[], limit: number, work: 
  */
 export const withSenderOn = (action: Bag, sender: Owner): Bag => {
   const message = (typeof action.message === 'object' && action.message !== null ? action.message : {}) as Bag;
+  // A message settled once is known by its own object, so one that already says its sender is handed back as it is.
+  if ([action, message].every((one) => (one._meta as Bag | undefined)?.['ahpd.sender'] === sender)) return action;
   return {
     ...action,
     _meta: { ...(action._meta as Bag | undefined), 'ahpd.sender': sender },

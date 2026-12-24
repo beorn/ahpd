@@ -33,6 +33,7 @@ import type { Bag } from '../src/types/common.js';
 import type { HostOptions } from '../src/types/host.js';
 import type { MessageAttachment, MessageFrom, Session, SteeringMessage } from '../src/types/session.js';
 import type { Peer } from '../src/types/rpc.js';
+import type { Principal, Users } from '../src/types/users.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /** The key the reference client looks for, and the shape it reads. */
@@ -186,13 +187,16 @@ const scripted = (dir: string, said: Said, pace = 0, held = false): Agent => {
   };
 };
 
+/** Somebody who may do everything. */
+const ANA: Principal = { id: 'ana', roles: [], can: () => true, memberships: ['backend:ahpd'], primary: 'backend:ahpd', projects: [{ id: 'ahpd' }], teams: [{ id: 'backend' }] };
+
 /** One client, one session, watching both its channels, on a host given `over` too. */
-async function serving(said: Said, dir = temp(), store = true, pace = 0, held = false, over: Partial<HostOptions> = {}) {
+async function serving(said: Said, dir = temp(), store = true, pace = 0, held = false, over: Partial<HostOptions> = {}, principal?: Principal) {
   const sessions = store ? fileSessions({ dir }) : memorySessions();
   const host = createHost({ path: dir, agents: [scripted(dir, said, pace, held)], sessions, ...over });
   hosts.push(host);
   const p = peer();
-  const client = host.accept(p);
+  const client = host.accept(p, principal);
   await client.handle({
     method: 'initialize',
     params: { clientId: 'window', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] },
@@ -446,6 +450,54 @@ it('reads a resource on another scheme through the client that sent it, and leav
   expect(handed[0]?.uri).toBe(uriOf(join(kept, first(names))));
   expect((handed[0]?._meta as Bag)[TAG]).toEqual({ isSnapshot: true, contentType: 'image/png' });
   expect(handed[1]).toEqual(folder);
+});
+
+const noUsers = (): Users => ({
+  resource: { resource: 'ahpd://users', resource_name: 'ahpd users', authorization_servers: [], required: false },
+  verify: async () => undefined,
+  list: async () => [],
+  grantsOfRoles: async () => [],
+  grantsOfPerson: async () => undefined,
+  add: async () => {},
+  roles: async () => [],
+  addRole: async () => {},
+  removeRole: async () => false,
+  teams: async () => [{ id: 'backend' }],
+  projects: async () => [],
+  addTeam: async () => {},
+  addProject: async () => {},
+  removeTeam: async () => false,
+  removeProject: async () => false,
+  remove: async () => false,
+  mint: async () => 'nonsense',
+});
+
+/*
+ * A client that cannot read back the file it named. The host asks it once and
+ * goes on with the message as it came, also where the message is given its
+ * sender's name, which writes a new message object.
+ */
+it.each(['said', 'kept'] as const)('asks once for a file its client cannot read, and holds no other chat (senders %s)', async (turnSenders) => {
+  const said = saidNothing();
+  const { client, chatUri, peer: p } = await serving(said, undefined, true, 0, false, { users: noUsers(), turnSenders }, ANA);
+  p.request = async (method, params) => {
+    p.asked.push({ method, params: params as Bag });
+    await new Promise((r) => { setTimeout(r, 1); });
+    throw new Error('went unanswered');
+  };
+  await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/two', provider: 'echo' } });
+  const { snapshot } = await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/two' } }) as { snapshot: { state: { defaultChat: string } } };
+  const remote = { type: 'resource', label: 'notes.txt', uri: 'https://files.test/notes.txt' };
+  const start = (channel: string, turnId: string, attachments: Bag[]): Promise<unknown> => client.handle({
+    method: 'dispatchAction',
+    params: { channel, clientSeq: 0, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: turnId, attachments } } },
+  });
+  await Promise.all([start(chatUri, 'with-file', [remote]), start(snapshot.state.defaultChat, 'other-chat', [])]);
+  await until(() => said.begun.length === 2 || p.asked.length > 3);
+
+  expect(said.begun.map((one) => one.turnId)).toEqual(['with-file', 'other-chat']);
+  expect(sent(first(said.begun))).toEqual([remote]);
+  expect(p.asked).toHaveLength(1);
 });
 
 /*
