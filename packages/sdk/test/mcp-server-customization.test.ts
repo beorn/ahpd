@@ -2,15 +2,14 @@ import { createServer } from 'node:http';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { mcpServerCustomization, mcpServerIdOf, protectedResource } from '../src/tools/mcpserver.js';
+import { mcpServerCustomization, protectedResource } from '../src/tools/mcpserver.js';
 
 /*
- * The two builders this helper replaced, as they stood before the move, so the
- * test proves the ids are unchanged byte for byte: a targeted token names a
- * server by this id, and one that moved would stop reaching it.
+ * The builders agent-claude and agent-acp share. The id expressions are the
+ * ones agent-claude wrote inline before the move, so the test proves the ids
+ * are unchanged byte for byte: a targeted token names a server by this id, and
+ * one that moved would stop reaching it.
  */
-const pluginPartsBefore = (where: string, name: string): string =>
-  `${where.replace(/#/g, '%23')}#mcp=${encodeURIComponent(name)}`;
 const agentClaudeBefore = (uri: string, name: string): string =>
   `${uri.replaceAll('#', '%23')}#mcp=${encodeURIComponent(name)}`;
 
@@ -23,18 +22,11 @@ const cases: Array<[string, string]> = [
   ['file:///ünï', 'sérvér'],
 ];
 
-describe('mcpServerIdOf', () => {
-  it.each(cases)('is the id both earlier builders gave %s / %s', (uri, name) => {
-    expect(mcpServerIdOf(uri, name)).toBe(pluginPartsBefore(uri, name));
-    expect(mcpServerIdOf(uri, name)).toBe(agentClaudeBefore(uri, name));
-  });
-
-  it('gives the same server the same id every time it is asked', () => {
-    expect(mcpServerIdOf('acp-internal:/mcp/x', 'x')).toBe(mcpServerIdOf('acp-internal:/mcp/x', 'x'));
-  });
-});
-
 describe('mcpServerCustomization', () => {
+  it.each(cases)('is the id agent-claude gave %s / %s', (uri, name) => {
+    expect(mcpServerCustomization(uri, name, { kind: 'ready' }).id).toBe(agentClaudeBefore(uri, name));
+  });
+
   it('builds agent-claude\'s shapes for starting, ready, authRequired and error', () => {
     const resource = { resource: 'https://desk.example/mcp', authorization_servers: ['https://login.example'] };
     expect(mcpServerCustomization('claude-internal:/mcp/desk', 'desk', { kind: 'starting' })).toEqual({
@@ -53,7 +45,7 @@ describe('mcpServerCustomization', () => {
     }).state).toEqual({ kind: 'error', error: { errorType: 'mcpServerFailed', message: 'The server did not start.' } });
   });
 
-  it('builds the mcpServer customization with the extra fields first', () => {
+  it('puts the extra fields first, so the host\'s identity comes last', () => {
     const built = mcpServerCustomization('claude-internal:/mcp/user', 'gh', { kind: 'ready' }, {
       enablement: [{ kind: 'session', enabled: true }],
     });
@@ -68,12 +60,12 @@ describe('mcpServerCustomization', () => {
     expect(Object.keys(built)).toEqual(['enablement', 'type', 'id', 'name', 'uri', 'state']);
   });
 
-  it('keeps the host\'s identity when extra also names it', () => {
+  it('keeps the host\'s identity when extra names one', () => {
     const built = mcpServerCustomization('claude-internal:/mcp/user', 'gh', { kind: 'ready' }, {
       type: 'other',
-      id: 'other-id',
-      name: 'other',
-      uri: 'file:///other',
+      id: 'somebody-elses',
+      name: 'theirs',
+      uri: 'file:///theirs',
       state: { kind: 'error' },
     });
     expect(built).toEqual({
@@ -83,11 +75,6 @@ describe('mcpServerCustomization', () => {
       uri: 'claude-internal:/mcp/user',
       state: { kind: 'ready' },
     });
-  });
-
-  it('lets an extra field add to the customization and never replace what names it', () => {
-    const built = mcpServerCustomization('acp-internal:/mcp/a', 'a', { kind: 'ready' }, { id: 'other', type: 'skill', name: 'b', uri: 'x:', state: { kind: 'stopped' } });
-    expect(built).toMatchObject({ type: 'mcpServer', id: 'acp-internal:/mcp/a#mcp=a', name: 'a', uri: 'acp-internal:/mcp/a', state: { kind: 'ready' } });
   });
 });
 

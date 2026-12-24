@@ -70,16 +70,17 @@ export const offeredServers = <T>(
  * one that was there. Derived from the name alone, so the same server keeps
  * its id across reloads of a session and a targeted token stays aimed.
  */
-export const mcpServerIdOf = (uri: string, name: string): string =>
+const mcpServerIdOf = (uri: string, name: string): string =>
   `${uri.replaceAll('#', '%23')}#mcp=${encodeURIComponent(name)}`;
 
 /**
- * One MCP server as a session's customization: `type`, `id`, `name`, `uri`,
- * whatever `extra` the backend says of it (such as `enablement`), then its
- * `state`, one of the protocol's `McpServerState`s.
+ * One MCP server as a session's customization: whatever `extra` the backend
+ * says of it (such as `enablement`), then the identity the host gives it -
+ * `type`, `id`, `name` and `uri` - and its `state`, one of the protocol's
+ * `McpServerState`s. The identity comes after `extra` so the backend cannot
+ * replace the server the host published.
  */
 export const mcpServerCustomization = (uri: string, name: string, state: Bag, extra: Bag = {}): Bag => ({
-  // First, so an extra field can add to the customization and never replace what names it.
   ...extra,
   type: 'mcpServer',
   id: mcpServerIdOf(uri, name),
