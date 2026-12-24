@@ -110,7 +110,13 @@ const daemon = (value: unknown, args: string[] = [], env: Record<string, string>
       '--conditions', 'development', '--import', './scripts/dev.mjs', MAIN,
       '--config-file', config, '--port', '0', '--no-update-check', ...args,
     ],
-    { cwd: REPO, env: { ...process.env, XDG_CONFIG_HOME: home, CI: '1', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
+    /*
+     * `AHPD_PLUGIN_ROOT` is taken out of what the daemon inherits: a host the
+     * launcher starts carries its own read-only plugin root there, and an
+     * install in a case must write into this case's directory. An empty value
+     * is a variable nobody set, so the configuration directory is the root.
+     */
+    { cwd: REPO, env: { ...process.env, XDG_CONFIG_HOME: home, CI: '1', AHPD_PLUGIN_ROOT: '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
   );
   let stdout = '';
   let stderr = '';

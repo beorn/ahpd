@@ -172,6 +172,16 @@ export const daemonEnv = (extra: Record<string, string> = {}, unset: readonly st
     ...process.env,
     XDG_CONFIG_HOME: home,
     CI: '1',
+    /*
+     * A host started by the launcher carries its own plugin root in
+     * `AHPD_PLUGIN_ROOT`, which is read-only, and a child inherits it: an
+     * install in a case would then write there and answer that the package is
+     * not a plugin, rather than touching the directory the case made. An empty
+     * value is a variable nobody set - `pluginRoot` and `rootsOf` both read it
+     * that way - so the case's configuration directory is the root, as a run
+     * without the launcher has it.
+     */
+    AHPD_PLUGIN_ROOT: '',
     NODE_OPTIONS: '--conditions development --import ./scripts/dev.mjs',
   };
   delete env.NO_UPDATE_NOTIFIER;
