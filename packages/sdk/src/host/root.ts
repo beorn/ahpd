@@ -202,6 +202,16 @@ export const RESTART_KEY = 'ahpd.restartNeeded';
  */
 export const PROVIDER_SETTINGS_META = 'vscode.agentCustomizationSettings';
 
+/**
+ * The root config keys the host holds and no client writes.
+ *
+ * `trustedFolders` is the person's, written at their terminal (`ahpd config
+ * set`), and `refusedPlaces` is whatever started this host. Neither is a
+ * client's, so a push naming one is not applied and the echo says the host's
+ * value (`actions.ts`), and a `replace` keeps them (`keptOnReplace`).
+ */
+export const HOST_OWNED_KEYS: readonly string[] = ['trustedFolders', 'refusedPlaces'];
+
 /** What the root channel advertises, and the config a client pushes to it. */
 export interface Root {
   rootConfig: Record<string, unknown>;
@@ -467,6 +477,42 @@ export function createRoot(ctx: HostContext): Root {
           },
         },
         required: ['enabled', 'trustedUris'],
+        readOnly: true,
+      },
+      /*
+       * The folders this host's owner has allowed, in the host's own config.
+       *
+       * Not VS Code's `workspaceTrust`: that one is the window's to push and is
+       * re-pushed at every connect, so it cannot say what the person who runs
+       * this computer allows. This key is written by that person alone - the
+       * connect command's yes, or `ahpd config set` - and read beside it where
+       * `trustedBy` answers a start (`spawn.ts`). A folder here is trusted as
+       * itself, and no folder under it, because the words are "only that
+       * folder, never the whole computer"; both sides are compared as the
+       * folder they name, links followed, which is `sameFolder`'s reading.
+       */
+      trustedFolders: {
+        type: 'array',
+        title: 'Trusted Folders',
+        description: 'Folders this computer allows an agent to work in, each one as itself and never a folder under it. Written by the person who runs this computer: by the connect command, or with ahpd config set.',
+        items: { type: 'string', title: 'Folder' },
+      },
+      /*
+       * The places no agent may work in, given to this host by whatever started
+       * it.
+       *
+       * @cto's #41592 condition 2: the list of secrets places belongs to the
+       * machine's own launcher (hab, from ag's SECRET_PLACES), so it is not a
+       * person's setting and no client's: `readOnly`, and held from the start
+       * rather than written to the root config file. A folder in
+       * `trustedFolders` that is one of these, lies inside one, or holds one
+       * is not trusted, however it got into that list (`spawn.ts`).
+       */
+      refusedPlaces: {
+        type: 'array',
+        title: 'Refused Places',
+        description: 'Folders no agent may work in, given by whatever started this host. A folder that is one, lies inside one, or holds one is not trusted.',
+        items: { type: 'string', title: 'Place' },
         readOnly: true,
       },
       /*
@@ -828,7 +874,7 @@ export function createRoot(ctx: HostContext): Root {
   const keptOnReplace = (pushed: Record<string, unknown>): Record<string, unknown> => {
     const held = (ctx.stateOf(ROOT)?.config as { values?: Bag } | undefined)?.values ?? {};
     return Object.fromEntries(Object.entries(held)
-      .filter(([key]) => !Object.hasOwn(pushed, key) && (daemonKey(key) || isAccountKey(key) || key === RESTART_KEY)));
+      .filter(([key]) => !Object.hasOwn(pushed, key) && (daemonKey(key) || isAccountKey(key) || key === RESTART_KEY || HOST_OWNED_KEYS.includes(key))));
   };
 
   const changesNothing = (config: Record<string, unknown>, replace: boolean): boolean => {

@@ -87,7 +87,7 @@ import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configHome, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, REFUSED_PLACES_VARIABLE, refusedPlacesNamed, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configHome, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
@@ -756,6 +756,12 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * the socket is opened after the registry is built.
    */
   const startedAt = new Date().toISOString();
+  // The places the launcher refuses, read once at the start: held for this run
+  // and never written to a file (#41592, @cto's condition 2).
+  const namedPlaces = refusedPlacesNamed(process.env[REFUSED_PLACES_VARIABLE]);
+  for (const entry of namedPlaces.leftOut)
+    stamp(`AHPD_REFUSED_PLACES names ${entry}, which is not a full path from /: no folder here is that place, so it is not counted as one it refuses`, 'warn');
+  const refusedPlaces = namedPlaces.places;
   let boundHost = '';
   let boundPort = 0;
   // Both are this daemon's once the host is built and the socket is open; a
@@ -785,6 +791,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
         startedAt,
         ...(skipped.length === 0 ? {} : { skipped }),
         automations: automationMode,
+        // How many places the launcher refused this run, so a status shows an
+        // empty list rather than saying nothing.
+        refusedPlaces: refusedPlaces.length,
         // The manager that started this process, so a served `ahpd status` says
         // what a local one says about the same daemon.
         ...(service === undefined ? {} : { service }),
@@ -1833,6 +1842,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
       held: {
         githubMcpServerEnabled: false,
         ...(options.clientForwarding ? { clientForwarding: true } : {}),
+        // Whatever started this host says where no agent may work: held for
+        // this run, never written to the file, and no client's to push.
+        refusedPlaces,
       },
       onProblem: (message) => { stamp(message, 'warn'); },
     }),
@@ -2654,6 +2666,9 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     // Its own line rather than the end of the one above, which `daemon.ts`
     // reads the session directories off with a regular expression.
     + `automations ${automationMode}\n`
+    // How many places the launcher refused, always said so that none is a
+    // count a person can see rather than an absence they have to read as one.
+    + `refused places ${String(refusedPlaces.length)}\n`
     // Its own line for the same reason: a client that only needs the names reads
     // one line, and `daemon.ts` keeps matching the two above unchanged.
     + `plugins ${loaded.length === 0 ? 'none' : loaded.map((one) => one.name).join(', ')}\n`

@@ -6,7 +6,7 @@
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Program } from '@cofold/terminal';
@@ -32,8 +32,8 @@ afterEach(() => {
 const put = (held: unknown): void => { writeFileSync(config, `${JSON.stringify(held, null, 2)}\n`); };
 const read = (): Record<string, unknown> => JSON.parse(readFileSync(config, 'utf8')) as Record<string, unknown>;
 
-/** One line as `ahpd` reads it, against the case's own file. */
-const line = async (words: string[]): Promise<{ code: number; said: string }> => {
+/** One line as `ahpd` reads it, as typed. */
+const typed = async (words: string[]): Promise<{ code: number; said: string }> => {
   let said = '';
   const program = new Program({
     name: 'ahpd',
@@ -42,8 +42,11 @@ const line = async (words: string[]): Promise<{ code: number; said: string }> =>
     globals: programGlobals,
     io: { out: (text) => { said += text; }, err: (text) => { said += text; } },
   });
-  return { code: await program.run([...words, '--config-file', config]), said };
+  return { code: await program.run(words), said };
 };
+
+/** One line as `ahpd` reads it, against the case's own daemon file. */
+const line = (words: string[]): Promise<{ code: number; said: string }> => typed([...words, '--config-file', config]);
 
 describe('ahpd config set writes one setting', () => {
   it('reads the value as JSON, and keeps every other key', async () => {
@@ -103,5 +106,77 @@ describe('ahpd config still prints the configuration', () => {
     const got = await line(['config']);
     expect(got.code).toBe(0);
     expect(got.said).toContain('port: 9187');
+  });
+});
+
+describe("ahpd config set writes the owner's folders into the root config", () => {
+  const root = (): Record<string, unknown> => JSON.parse(readFileSync(join(home, 'ahpd', 'root-config.json'), 'utf8')).values;
+  const folder = (name: string): string => {
+    const at = join(home, name);
+    mkdirSync(at, { recursive: true });
+    return at;
+  };
+
+  it('writes the folder in the root config, and leaves the daemon file alone', async () => {
+    put({ port: 9187 });
+    const work = folder('work');
+    const got = await typed(['config', 'set', 'trustedFolders', work]);
+    expect(got.code).toBe(0);
+    expect(got.said).toContain('Set trustedFolders:');
+    expect(root()).toEqual({ trustedFolders: [work] });
+    expect(read()).toEqual({ port: 9187 });
+  });
+
+  it('refuses the home folder, and writes nothing', async () => {
+    await expect(typed(['config', 'set', 'trustedFolders', homedir()])).rejects.toThrow('home folder');
+    expect(() => root()).toThrow();
+  });
+
+  it('refuses --config-file, because the root config is not that file', async () => {
+    const work = folder('work');
+    await expect(line(['config', 'set', 'trustedFolders', work])).rejects.toThrow('write it without --config-file');
+  });
+
+  it('unsets the key', async () => {
+    const work = folder('work');
+    await typed(['config', 'set', 'trustedFolders', work]);
+    expect((await typed(['config', 'unset', 'trustedFolders'])).code).toBe(0);
+    expect(root()).toEqual({});
+  });
+
+  /*
+   * `refusedPlaces` is the launcher's key, and the owner branch used to take it
+   * for another name of `trustedFolders`: `set` wrote a trusted folder under it
+   * and said it had set the key, and `unset` dropped every folder the person had
+   * allowed. The terminal now refuses the key by name and writes nothing.
+   */
+  it('refuses refusedPlaces, which is the launcher\'s, and keeps the folders as they were', async () => {
+    put({ port: 9187 });
+    const work = folder('work');
+    const other = folder('other');
+    await typed(['config', 'set', 'trustedFolders', work]);
+    await expect(typed(['config', 'set', 'refusedPlaces', other])).rejects.toThrow('refusedPlaces is whatever starts this host');
+    expect(root()).toEqual({ trustedFolders: [work] });
+    await expect(typed(['config', 'unset', 'refusedPlaces'])).rejects.toThrow('refusedPlaces is whatever starts this host');
+    expect(root()).toEqual({ trustedFolders: [work] });
+    expect(read()).toEqual({ port: 9187 });
+  });
+
+  /*
+   * The places a launcher names are refused at the terminal as they are at the
+   * start: a folder written into the secret places would be a setting the daemon
+   * never honoured, so the write says why rather than reporting a success.
+   */
+  it('refuses a folder the launcher named as a place this machine keeps its secrets', async () => {
+    const secrets = folder('secrets');
+    const had = process.env.AHPD_REFUSED_PLACES;
+    process.env.AHPD_REFUSED_PLACES = secrets;
+    try {
+      await expect(typed(['config', 'set', 'trustedFolders', secrets])).rejects.toThrow('keeps');
+      expect(() => root()).toThrow();
+    }
+    finally {
+      if (had === undefined) delete process.env.AHPD_REFUSED_PLACES; else process.env.AHPD_REFUSED_PLACES = had;
+    }
   });
 });

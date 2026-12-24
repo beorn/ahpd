@@ -51,6 +51,8 @@ export interface ServedRunning {
   skipped?: string[];
   /** Where automations are kept and whether their schedules fire. */
   automations?: string;
+  /** How many places the launcher refused this host; zero is a count too. */
+  refusedPlaces?: number;
   /** The kind that started this daemon and holds it, when one did. */
   service?: Held;
 }

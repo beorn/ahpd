@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isIPv6 } from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { resolveConfig, type ResolvedConfig } from '@cofold/config';
 import { isManagedDomainBoundaryRule, knownAgents, isShellName, issuerKind, managedRuleOf, reason, type Icon, type IssuerVerify, type ManagedSettingsPermissions, type ConfiguredMcpServer, type PluginContracts, type PluginLink, type PluginSpec, type SessionSandboxPolicy, type ShellEnv, type StandingCheck } from '@ahpd/sdk';
 import type { ProxySetting } from './proxy/providers.js';
@@ -804,6 +804,45 @@ export const shellEnvProblems = (held: unknown): string[] => {
  * a pointer a deployment needs past that boundary is declared here once.
  */
 export const CHILD_ENV_PASS_VARIABLE = 'AHPD_CHILD_ENV_PASS';
+
+/**
+ * The places no agent may work in, as whatever started this host gives them.
+ *
+ * @cto's #41592 condition 2 puts the machine's secrets list in the launcher's
+ * hands - hab reads ag's `SECRET_PLACES`, and this host must not keep a copy
+ * of it - so the host takes the list at its start, from the environment it is
+ * started with, and holds it for that run alone: it is never written to a
+ * file, because the next start has to say its own. Folders are separated by
+ * the platform's path separator, as `PATH` is, and an empty entry says
+ * nothing.
+ */
+export const REFUSED_PLACES_VARIABLE = 'AHPD_REFUSED_PLACES';
+
+/**
+ * The entries the variable names, split into the places and the ones no place
+ * here can be.
+ *
+ * An entry is a place by a full path from `/`: a relative one, or one written
+ * with `~`, names no folder this host reads, so counting it as a refused place
+ * would be a refusal nobody gets - what the caller is given back beside the
+ * places is what it must say rather than drop.
+ */
+export const refusedPlacesNamed = (text: string | undefined): { places: string[]; leftOut: string[] } => {
+  const places: string[] = [];
+  const leftOut: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of (text ?? '').split(delimiter)) {
+    const place = entry.trim();
+    if (place === '' || seen.has(place)) continue;
+    seen.add(place);
+    if (isAbsolute(place)) places.push(place);
+    else leftOut.push(place);
+  }
+  return { places, leftOut };
+};
+
+/** The places the variable names, each kept once, in order. */
+export const refusedPlacesOf = (text: string | undefined): string[] => refusedPlacesNamed(text).places;
 
 /** The pass list as the variable spells it: names separated by whitespace or commas, each kept once, in order. */
 export const childEnvPassOf = (text: string | undefined): string[] => {

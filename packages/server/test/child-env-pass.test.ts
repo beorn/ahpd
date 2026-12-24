@@ -8,7 +8,8 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkConfig } from '../src/commands/options.js';
-import { CHILD_ENV_PASS_VARIABLE, childEnvPassOf, childEnvWarnings } from '../src/config.js';
+import { delimiter } from 'node:path';
+import { CHILD_ENV_PASS_VARIABLE, REFUSED_PLACES_VARIABLE, childEnvPassOf, childEnvWarnings, refusedPlacesNamed, refusedPlacesOf } from '../src/config.js';
 import { childEnvPassProblems } from '../../sdk/src/machines/childenv.js';
 import { createHost, ROOT } from '../../sdk/src/host.js';
 import { Status } from '../../sdk/src/sessions/catalog.js';
@@ -34,6 +35,26 @@ describe('the deployment environment pass list', () => {
     const problems = childEnvPassProblems(childEnvPassOf('ANTHROPIC_API_KEY LUNAROUTE_*'));
     expect(problems).toHaveLength(2);
     expect(problems.every((problem) => problem.includes('@gate/child-env-pass-credential'))).toBe(true);
+  });
+});
+
+describe('the places a launcher refuses', () => {
+  it('reads the path list, each once and in order, and nothing from an empty one', () => {
+    expect(REFUSED_PLACES_VARIABLE).toBe('AHPD_REFUSED_PLACES');
+    expect(refusedPlacesOf(`/a${delimiter}/b${delimiter}/a`)).toEqual(['/a', '/b']);
+    expect(refusedPlacesOf(` /a ${delimiter} ${delimiter}`)).toEqual(['/a']);
+    expect(refusedPlacesOf(undefined)).toEqual([]);
+    expect(refusedPlacesOf('')).toEqual([]);
+  });
+
+  /*
+   * An entry that is not a full path from `/` names no folder this host reads,
+   * so it is handed back as something the start has to say rather than counted
+   * as a place nothing could be refused for.
+   */
+  it('hands back an entry that is not a full path, rather than counting it as a place', () => {
+    expect(refusedPlacesNamed(`/a${delimiter}~/.secrets${delimiter}secrets`)).toEqual({ places: ['/a'], leftOut: ['~/.secrets', 'secrets'] });
+    expect(refusedPlacesNamed('/a')).toEqual({ places: ['/a'], leftOut: [] });
   });
 });
 

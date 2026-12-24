@@ -7,11 +7,11 @@
  * the file is the host's to decide, in `root-config.test.ts`.
  */
 
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
-import { fileRootConfigStore } from '../src/rootconfigstore.js';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { fileRootConfigStore, trustedFoldersIn, writeTrustedFolders } from '../src/rootconfigstore.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 let dir: string;
@@ -58,6 +58,27 @@ it('leaves a file of a version it does not know until the next write, with a wor
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 7, values: { defaultShell: '/bin/zsh' } });
 });
 
+/*
+ * A folder written by hand as something other than its real path is not
+ * trusted, because settling it at each start would follow a link the person
+ * never wrote - and the start says so rather than dropping it in silence.
+ */
+it('says so when a hand-written trusted folder is not a real path here, and keeps the line', () => {
+  const real = join(dir, 'work');
+  const link = join(dir, 'through-a-link');
+  mkdirSync(real);
+  symlinkSync(real, link);
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: [`${real}/`, link] } }));
+
+  expect(open().read()).toEqual({ trustedFolders: [`${real}/`, link] });
+  expect(problems).toHaveLength(2);
+  expect(problems[0]).toContain(`${real}/`);
+  expect(problems[0]).toContain('not the real path');
+  expect(problems[1]).toContain(link);
+  // The file keeps what the person wrote: the start says what it cannot honour, it does not edit their file.
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { trustedFolders: [`${real}/`, link] } });
+});
+
 it('says nothing about a file that is not there, which is a first start', () => {
   expect(open().read()).toEqual({});
   expect(problems).toEqual([]);
@@ -93,4 +114,101 @@ it('keeps a held key the file already held when a push leaves it as it was', () 
   const store = fileRootConfigStore({ file, held: { clientForwarding: true } });
   store.write({ clientForwarding: true, defaultShell: 'zsh' });
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { clientForwarding: true, defaultShell: 'zsh' } });
+});
+
+/*
+ * The owner's folders are written by their terminal, into this file, while a
+ * daemon runs. The daemon holds what it read at its start, so a client push
+ * after that change must not write its older copy of the key back over it.
+ */
+it('keeps the owner\'s folders the file holds, over what a running daemon held', () => {
+  const store = open();
+  store.write({ trustedFolders: [], defaultShell: '/bin/sh' });
+  // `ahpd config set trustedFolders /srv/work`, which writes the file and not
+  // this process.
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: ['/srv/work'], defaultShell: '/bin/sh' } }));
+  store.write({ trustedFolders: [], defaultShell: '/bin/sh' });
+  expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({ trustedFolders: ['/srv/work'], defaultShell: '/bin/sh' });
+});
+
+/** And taking it back is the file losing the key, so the write drops it too. */
+it('drops the owner\'s folders when the file no longer holds the key', () => {
+  const store = open();
+  store.write({ trustedFolders: ['/srv/work'] });
+  writeFileSync(file, JSON.stringify({ version: 1, values: {} }));
+  store.write({ trustedFolders: ['/srv/work'] });
+  expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({});
+});
+
+describe('the folders a person allows, written at their terminal', () => {
+  /** A folder of the case's own, so nothing here touches the suite's home. */
+  const folder = (name: string): string => {
+    const at = join(dir, name);
+    mkdirSync(at, { recursive: true });
+    return at;
+  };
+  const written = (): Record<string, unknown> => (JSON.parse(readFileSync(file, 'utf8')) as { values: Record<string, unknown> }).values;
+
+  it('adds one folder to the list as its real path, beside what the file already holds', () => {
+    const target = folder('work');
+    const link = join(dir, 'work-by-link');
+    symlinkSync(target, link);
+    writeFileSync(file, JSON.stringify({ version: 1, values: { clientForwarding: true } }));
+
+    // A folder given by a link is kept as the folder it is, which is what a
+    // session's folder is compared to.
+    expect(writeTrustedFolders({ file, value: link, places: [] })).toEqual([target]);
+    expect(written()).toEqual({ clientForwarding: true, trustedFolders: [target] });
+
+    // One more keeps the first: a second host on this computer has its own folder.
+    const other = folder('other');
+    expect(writeTrustedFolders({ file, value: other, places: [] })).toEqual([target, other]);
+    expect(trustedFoldersIn(file)).toEqual([target, other]);
+  });
+
+  it('takes an array as the whole list, and unset takes the key away', () => {
+    const one = folder('one');
+    const two = folder('two');
+    writeTrustedFolders({ file, value: [one, two], places: [] });
+    expect(trustedFoldersIn(file)).toEqual([one, two]);
+    // The array replaced the list rather than adding to it.
+    expect(writeTrustedFolders({ file, value: [two], places: [] })).toEqual([two]);
+    expect(writeTrustedFolders({ file, unset: true, places: [] })).toEqual([]);
+    expect(written()).toEqual({});
+  });
+
+  it('refuses the root, the home folder, and a folder that is, lies in, or holds a named place', () => {
+    const secrets = folder('secrets');
+    const inside = folder('secrets/inside');
+    writeFileSync(file, JSON.stringify({ version: 1, values: {} }));
+    const before = readFileSync(file, 'utf8');
+    const places = [{ path: secrets, what: "this computer's secrets" }];
+
+    expect(() => writeTrustedFolders({ file, value: '/', places })).toThrow('every folder on this computer');
+    expect(() => writeTrustedFolders({ file, value: homedir(), places })).toThrow('home folder');
+    expect(() => writeTrustedFolders({ file, value: secrets, places })).toThrow('no agent may work in');
+    expect(() => writeTrustedFolders({ file, value: inside, places })).toThrow('lies inside');
+    // The folder that holds the place would let an agent reach it.
+    expect(() => writeTrustedFolders({ file, value: dir, places })).toThrow('it holds this computer\'s secrets');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('refuses a folder that is not there, a file, and a name that is not a full path', () => {
+    writeFileSync(file, JSON.stringify({ version: 1, values: {} }));
+    const before = readFileSync(file, 'utf8');
+    expect(() => writeTrustedFolders({ file, value: join(dir, 'absent'), places: [] })).toThrow('There is no');
+    const asFile = join(dir, 'a-file');
+    writeFileSync(asFile, '');
+    expect(() => writeTrustedFolders({ file, value: asFile, places: [] })).toThrow('is a file, not a folder');
+    expect(() => writeTrustedFolders({ file, value: 'work', places: [] })).toThrow('is not a full path');
+    expect(() => writeTrustedFolders({ file, value: ['/'] , places: [] })).toThrow('every folder on this computer');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('writes nothing over a root config this version cannot read', () => {
+    writeFileSync(file, JSON.stringify({ version: 7, values: { trustedFolders: ['/srv/work'] } }));
+    expect(() => writeTrustedFolders({ file, value: folder('work'), places: [] })).toThrow('nothing was written over it');
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 7, values: { trustedFolders: ['/srv/work'] } });
+    expect(trustedFoldersIn(file)).toEqual([]);
+  });
 });

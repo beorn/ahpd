@@ -17,7 +17,7 @@ import { HOSTS_OWN } from './common.js';
 import { checkMembers, MEMBERS_KEY } from '../sessions/members.js';
 import { checkParticipants, PARTICIPANTS_KEY } from '../conversations/participants.js';
 import { AUTO_ARCHIVE_KEY, AUTO_DELETE_KEY } from './sessionlifecycle.js';
-import { accountKey, RESTART_KEY } from './root.js';
+import { accountKey, HOST_OWNED_KEYS, RESTART_KEY } from './root.js';
 import { claimOf } from './terminals.js';
 import { writerOf } from './resourceannotations.js';
 import { SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
@@ -510,6 +510,21 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
        * the daemon holds.
        */
       const said: Record<string, unknown> = {};
+      /*
+       * `trustedFolders` is the host owner's own setting and never a client's:
+       * a push that names it is not applied, and the echo carries what the host
+       * holds, as a daemon key's echo carries the port's answer. Said back
+       * rather than refused, because the settings editor re-pushes every
+       * property it draws on a save, and a refusal would fail a save that
+       * changed something else.
+       */
+      if (HOST_OWNED_KEYS.some((key) => Object.hasOwn(config, key)) || action.replace === true) {
+        for (const key of HOST_OWNED_KEYS) {
+          const held = rootConfig[key];
+          if (held === undefined) delete said[key];
+          else said[key] = held;
+        }
+      }
       /**
        * The host's own half, applied and echoed.
        *
@@ -520,7 +535,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
       const apply = (): void => {
         // What the echo carries, which is what a log line about it says too:
         // a value the daemon holds back is not a value the log may print.
-        const echoConfig = { ...config, ...said };
+        // The owner's keys are not the client's to say: one it pushed is taken out before the echo is built, so a
+        // host holding none says none rather than handing the push back as if it were held.
+        const echoConfig = { ...Object.fromEntries(Object.entries(config).filter(([key]) => !HOST_OWNED_KEYS.includes(key))), ...said };
         /*
          * A `replace` keeps what is not the pusher's to clear: the daemon's
          * values and every backend's account stay where they are, so the echo
@@ -557,7 +574,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
          * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentHostStateManager.ts#L2881-L2899
          * https://github.com/microsoft/vscode/blob/8fb60541db0e1a371ea40157e0f58951ae4a485d/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSettingsFileSystemProvider.ts#L52-L67
          */
-        const ours = Object.fromEntries(Object.entries(config).filter(([key]) => !daemonKey(key) && key !== RESTART_KEY));
+        const ours = Object.fromEntries(Object.entries(config).filter(([key]) => !daemonKey(key) && key !== RESTART_KEY && !HOST_OWNED_KEYS.includes(key)));
         const into = (target: Record<string, unknown>, from: Record<string, unknown>): void => {
           for (const [key, value] of Object.entries(from)) {
             // `undefined` is how a key is taken back, and JSON has no such
@@ -568,7 +585,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         };
         const showing = rootConfig.showExternalSessions;
         if (action.replace === true) {
-          for (const key of Object.keys(rootConfig)) delete rootConfig[key];
+          // A replace clears what the client may clear: the owner's keys are not its to clear, so they stay and the
+          // trust a running host acts on is not dropped under it until a restart.
+          for (const key of Object.keys(rootConfig)) if (!HOST_OWNED_KEYS.includes(key)) delete rootConfig[key];
         }
         into(rootConfig, ours);
         // Turning the limits off ends every question they asked: a call

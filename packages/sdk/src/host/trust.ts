@@ -42,6 +42,9 @@ const bare = (path: string): string => (path === parse(path).root ? path : path.
 const compared = (path: string): string => (process.platform === 'win32' || process.platform === 'darwin' ? path.toLowerCase() : path);
 
 /**
+ * The one reading of a path for trust: the session's start, the ACP refusal, a
+ * chat's move and the CLI's write all settle a folder this way.
+ *
  * A path as the folder it names: absolute, and read the way the filesystem
  * reads it - `..` against the component before it, and every symlink followed.
  *
@@ -56,7 +59,7 @@ const compared = (path: string): string => (process.platform === 'win32' || proc
  * what. Nothing for the empty string and for a relative path, which name no
  * folder this host can enter.
  */
-const settled = (path: string): string | undefined => {
+export const settled = (path: string): string | undefined => {
   // Absolute by this system's own rules: `C:\Users\me` on Windows, `/home/me` elsewhere.
   if (path === '' || !isAbsolute(path)) return undefined;
   let there = path;
@@ -120,6 +123,17 @@ export const mayTrust = (who: PluginStarts | undefined, folder: string): boolean
     const own = settled(one);
     return own !== undefined && under(asked, own);
   });
+};
+
+/**
+ * Whether two paths are one folder or either lies inside the other, once both
+ * are settled: what a folder must not be to be allowed beside a refused place.
+ */
+export const overlaps = (one: string, two: string): boolean => {
+  const left = settled(one);
+  const right = settled(two);
+  if (left === undefined || right === undefined) return false;
+  return under(left, right) || under(right, left);
 };
 
 /** Whether two paths name the same folder, once both are settled. */

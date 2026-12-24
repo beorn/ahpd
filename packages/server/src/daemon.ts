@@ -78,6 +78,12 @@ export interface Running {
    */
   automations?: string;
   /**
+   * How many places the launcher refused this host, as the announcement counted
+   * them: zero is a count, so a status line says it rather than nothing. Absent
+   * from a record an older daemon wrote.
+   */
+  refusedPlaces?: number;
+  /**
    * The line the child was started with, after the program: what a restart
    * starts again. Absent from a record an older daemon wrote.
    */
@@ -411,6 +417,7 @@ export function recordOf(
   const url = /ws:\/\/[^\s,]+/.exec(announced)?.[0] ?? announced;
   const automations = /^automations (.+)$/m.exec(announced)?.[1]?.trim();
   const api = apiOf(announced);
+  const refused = /^refused places (\d+)$/m.exec(announced)?.[1];
   const skipped = skippedOf(announced);
   const startFolder = /^start folder (.+)$/m.exec(announced)?.[1]?.trim();
   const noAccessPolicy = new RegExp(`^${NO_ACCESS_POLICY}: (.+)$`, 'm').exec(announced)?.[1]?.trim();
@@ -425,6 +432,7 @@ export function recordOf(
     startedAt: new Date().toISOString(),
     ...(api !== undefined ? { api } : {}),
     ...(automations !== undefined ? { automations } : {}),
+    ...(refused === undefined ? {} : { refusedPlaces: Number(refused) }),
     ...(argv !== undefined ? { argv } : {}),
     ...(skipped.length > 0 ? { skipped } : {}),
     ...(noAccessPolicy === undefined ? {} : { noAccessPolicy }),
