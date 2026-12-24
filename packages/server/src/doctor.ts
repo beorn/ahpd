@@ -32,7 +32,7 @@ import type { Runner } from './install.js';
 import { describePlugin } from './plugins.js';
 import { pipesFix, pty } from './pty.js';
 import type { PluginRow } from './plugins.js';
-import { pluginFailuresPath, readPluginFailures, redactFailurePatterns } from './pluginfailures.js';
+import { pluginFailuresPath, readPluginFailures } from './pluginfailures.js';
 import type { PluginFailures } from './pluginfailures.js';
 import { fileRecords } from './records.js';
 import { installFile, serviceOn } from './service.js';
@@ -79,11 +79,6 @@ export interface DoctorFacts {
   version?: string;
   /** The daemon's record. Defaults to `running`. */
   record?(): Running | undefined;
-  /**
-   * What the last fold could not load, from the record beside the
-   * configuration. Defaults to `readPluginFailures(configDir())`.
-   */
-  pluginFailures?(): PluginFailures | undefined;
   /** Open a WebSocket and settle when it opened. Defaults to `openSocket`. */
   open?(url: string): Promise<void>;
   /** Whether a file is there. Defaults to `existsSync`. */
@@ -325,16 +320,7 @@ export const undeclaredOptions = (options: unknown, schema: unknown, at = ''): s
   });
 };
 
-/**
- * Every plugin the configuration names, and whether it would load.
- *
- * Two questions, and the second is the one a healthy-looking host gets wrong:
- * what the configuration names (read without importing anything), and what the
- * fold now running actually loaded. A plugin that applied and then threw is
- * absent from the running host but present and importable in the configuration,
- * so the static answer alone is a false green - the record beside the
- * configuration is what says the difference.
- */
+/** Every plugin the configuration names, and whether it would load. */
 export const pluginCheck = async (facts: DoctorFacts): Promise<Check> => {
   let plugins: PluginSpec[];
   try {
@@ -365,7 +351,7 @@ export const pluginCheck = async (facts: DoctorFacts): Promise<Check> => {
   }
   if (kept !== undefined && kept.failures.length > 0) {
     const count = kept.failures.length;
-    const line = `the start at ${kept.at} skipped ${String(count)} ${count === 1 ? 'plugin' : 'plugins'}: ${kept.failures.map((one) => `${one.plugin}: ${redactFailurePatterns(one.line)}`).join('; ')}`;
+    const line = `the start at ${kept.at} skipped ${String(count)} ${count === 1 ? 'plugin' : 'plugins'}: ${kept.failures.map((one) => `${one.plugin}: ${one.line}`).join('; ')}`;
     if ((facts.record ?? running)() !== undefined) {
       return {
         name: 'Plugins',

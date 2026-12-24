@@ -39,7 +39,7 @@ import { readCatalogs } from './i18n.js';
 import { satisfies } from './compat.js';
 import { run as runProgram } from './install.js';
 import type { Runner } from './install.js';
-import { redactFailurePatterns } from './pluginfailures.js';
+import { redactSecretsInText, redactToken } from './redaction.js';
 import { RELOAD_PARAM, registerReloadHook } from './reloadhook.js';
 
 /** One spec, turned into a URL to import. */
@@ -1419,7 +1419,7 @@ export const loadProblemOf = (line: string, spec: PluginSpec, schema: Record<str
   if (typeof spec !== 'string') secretsOf(schema, spec.options, found);
   let text = line;
   for (const secret of found) text = text.split(secret).join(SET);
-  return redactFailurePatterns(text);
+  return redactToken(redactSecretsInText(text));
 };
 
 /**

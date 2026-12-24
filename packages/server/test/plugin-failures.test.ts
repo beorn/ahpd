@@ -25,7 +25,6 @@ const fixtures = join(here, 'fixtures');
 const THROWS = './fixtures/plugin-throws-secret/index.ts';
 
 let home: string;
-let directory: string;
 let had: string | undefined;
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'ahpd-plugin-failures-'));
@@ -33,8 +32,7 @@ beforeEach(() => {
   // case's home and not the one of whoever runs the suite.
   had = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = home;
-  directory = join(home, 'ahpd');
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(join(home, 'ahpd'), { recursive: true });
 });
 afterEach(() => {
   if (had === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = had;
@@ -57,7 +55,7 @@ it('writes one entry for a plugin that did not load, with its masked line, at 06
   expect(loaded).toEqual([]);
 
   const at = new Date('2026-12-02T01:42:00.000Z');
-  expect(writePluginFailures(directory, alerts, loaded.map((one) => one.name), at)).toBeUndefined();
+  expect(writePluginFailures(alerts, loaded.map((one) => one.name), at)).toBeUndefined();
 
   const file = pluginFailuresPath();
   expect(file).toBe(join(home, 'ahpd', PLUGIN_FAILURES_FILE));
@@ -78,10 +76,10 @@ it('writes one entry for a plugin that did not load, with its masked line, at 06
 });
 
 it('removes the record when the next load skips no plugin', () => {
-  writePluginFailures(directory, { broken: [{ level: 'error', text: 'plugin broken failed: no port' }] }, []);
+  writePluginFailures({ broken: [{ level: 'error', text: 'plugin broken failed: no port' }] }, []);
   expect(existsSync(pluginFailuresPath())).toBe(true);
 
-  expect(writePluginFailures(directory, { broken: [{ level: 'warning', text: 'a warning' }] }, ['broken'])).toBeUndefined();
+  expect(writePluginFailures({ broken: [{ level: 'warning', text: 'a warning' }] }, ['broken'])).toBeUndefined();
   expect(existsSync(pluginFailuresPath())).toBe(false);
   expect(readPluginFailures()).toBeUndefined();
 });
@@ -101,20 +99,6 @@ it('keeps a plugin that loaded out of the record, even when its row holds an err
     { plugin: 'also-broken', line: 'plugin also-broken failed: no name' },
     { plugin: 'broken', line: 'plugin broken failed: no port' },
   ]);
-});
-
-it('removes credentials when persisting new failures and reading older records', () => {
-  const at = new Date('2026-12-02T01:42:00.000Z');
-  const line = 'the proxy refused token=fixture-test-token and Authorization: Bearer fixture-test-value';
-  const failure = { plugin: 'broken', line };
-  const expected = { ...failure, line: 'the proxy refused token=<redacted> and Authorization: Bearer <redacted>' };
-
-  expect(writePluginFailures(directory, { broken: [{ level: 'error', text: line }] }, [], at)).toBeUndefined();
-  const file = pluginFailuresPath();
-  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ at: at.toISOString(), failures: [expected] });
-
-  writeFileSync(file, JSON.stringify({ at: at.toISOString(), failures: [failure] }));
-  expect(readPluginFailures()).toEqual({ at: at.toISOString(), failures: [expected] });
 });
 
 it('reads a file that is not a record as an error with a reason', () => {

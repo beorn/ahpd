@@ -2192,7 +2192,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     for (const line of answer.problems) stamp(line, 'error');
     // The record always describes the load now running: a plugin this reload
     // skipped is kept there, and one that skipped none takes the file away.
-    const failure = writePluginFailures(configDir(), answer.alerts, answer.loaded.map((one) => one.name));
+    const failure = writePluginFailures(answer.alerts, answer.loaded.map((one) => one.name));
     if (failure !== undefined) stamp(failure);
     await pluginLists.refresh();
     await adapterLists.refresh();
@@ -2240,7 +2240,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   for (const problem of problems) stamp(problem, 'error');
   // What this start skipped is kept beside the configuration, after the lines
   // that say it in the log; a start that skipped none leaves no record.
-  const keptFailure = writePluginFailures(configDir(), alerts, loaded.map((one) => one.name));
+  const keptFailure = writePluginFailures(alerts, loaded.map((one) => one.name));
   if (keptFailure !== undefined) stamp(keptFailure);
 
   /*
