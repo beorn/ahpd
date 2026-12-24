@@ -80,6 +80,10 @@ function served(options: { instances?: boolean } = {}) {
     change: (id: string, title: string, instance = home) => { of(instance).set(id, { id, record: { title } }); say(id, instance); },
     /** A row that is gone, and is said gone, while the snapshot is being read. */
     remove: (id: string, instance = home) => { of(instance).delete(id); say(id, instance); },
+    /** A row an instance loses while it is away, said by nobody: it went with the instance. */
+    drop: (id: string, instance = home) => { of(instance).delete(id); },
+    /** Hold the reads asked for from now on, so a change can be made while one of them waits. */
+    holdReads: () => { hold = true; },
     /** Let the read that is waiting answer, oldest first. */
     answer: (which = 0) => { gates[which]!(); },
     letReadsPass: () => { hold = false; },
@@ -203,6 +207,60 @@ it('publishes the rows of an instance that came while the snapshot was being rea
   await t.settle();
   expect(state.records.map((one) => one.id)).toEqual(['t-1']);
   expect(told(t.sent)).toEqual(['added qa/t-2']);
+});
+
+it('leaves the rows an instance lists now when it went and came back while the snapshot was being read', async () => {
+  const t = served({ instances: true });
+  const pending = t.snapshot();
+  await t.settle();
+  // The instance listings below read the list too, so they must not wait on this test's gate.
+  t.letReadsPass();
+  t.handle.removeInstance('prod');
+  await t.settle();
+  t.drop('t-1', 'prod');
+  t.put('t-2', 'Water plants', 'prod');
+  t.handle.addInstance({ id: 'prod', title: 'Desk', owner: 'host' });
+  await t.settle();
+  t.answer();
+  const state = await pending;
+  await t.settle();
+  // It came back with another row: the read took the row it lost before it went, so the reader is told that one is
+  // gone, and the row it lists now is the reader's — not dropped as a row of an instance that went away.
+  expect(state.records.map((one) => one.id)).toEqual(['t-1']);
+  expect(told(t.sent)).toEqual(['added prod/t-2', 'removed prod/t-1']);
+});
+
+it('says gone the row an open reader still held of an instance that went and came back without it', async () => {
+  const t = served({ instances: true });
+  t.letReadsPass();
+  await t.snapshot();
+  await t.settle();
+  t.subscribe();
+  t.holdReads();
+  const pending = t.snapshot();
+  await t.settle();
+  t.letReadsPass();
+  t.handle.removeInstance('prod');
+  await t.settle();
+  t.drop('t-1', 'prod');
+  t.put('t-2', 'Water plants', 'prod');
+  t.handle.addInstance({ id: 'prod', title: 'Desk', owner: 'host' });
+  await t.settle();
+  t.answer();
+  const state = await pending;
+  await t.settle();
+  // An open reader is also sent the list of instances; the rows are what this reads.
+  const rows = (): string[] => told(t.sent).filter((one) => !one.startsWith('instances '));
+  expect(state.records.map((one) => one.id)).toEqual(['t-1']);
+  expect(rows()).toContain('removed prod/t-1');
+  expect(rows()).toContain('added prod/t-2');
+  // What the list holds is the row the instance lists now: a change to it is a change, and the row it lost is one
+  // the reader no longer has, so it comes to the reader as a row it never had.
+  const before = rows().length;
+  t.change('t-2', 'Water plants more');
+  t.change('t-1', 'Buy milk again');
+  await t.settle();
+  expect(rows().slice(before)).toEqual(['changed prod/t-2', 'added prod/t-1']);
 });
 
 it('takes a change made before the snapshot is asked for once, as the snapshot\'s own row', async () => {

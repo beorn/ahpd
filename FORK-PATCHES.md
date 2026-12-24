@@ -275,7 +275,8 @@ Upstream status is one of:
   subscriber - `removed` included, for a row its own read may have taken - and the host replays it after the
   snapshot it asked for; what the URI holds afterwards is the rows the read listed, plus what arrived, less what
   went, so a row that came and went inside the read is not left behind as a ghost. Instances that come or go
-  during the read are published the same way · #42497 steps 6 and 7 (step 7 first and step 6 with it,
+  during the read are published the same way, and one that goes and comes back leaves the rows it lists now, with
+  the rows it lost while it was away said gone · #42497 steps 6 and 7 (step 7 first and step 6 with it,
   @cpo/hightea 2026-12-23 16:51 PST; both in our own fork, never a wrapper; @cto 422e1a52 answered 2026-12-24
   06:08 PST: normal PASS is enough for the one optional field, name right, one line on the SDK's `ListKind` doc and
   the ledger row kept) · upstream ask not written

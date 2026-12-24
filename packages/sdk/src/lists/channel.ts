@@ -341,6 +341,10 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
    * One entry per read, not per URI: two readers of one URI read at two moments, and the second read's keys are
    * not the first's. Each key and instance a read was told about is kept, so what it answers is the rows it
    * listed, plus the rows that arrived after its own read, less the rows that went while it ran.
+   *
+   * A reader who already had the list open hears a changing key twice, once from the answer it already holds and
+   * once from this read, and may be told `removed` for a row its own filter never matched. Both are taken by id on
+   * the host, so a repeated key and a row the reader does not hold change nothing.
    */
   interface RunningRead {
     uri: string;
@@ -350,6 +354,12 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     removed: Set<string>;
     /** The instances that went away while this read ran. */
     gone: Set<string>;
+    /**
+     * The rows each instance listed when it came back while this read ran, by instance: the rows it lists now. A
+     * key of that instance the read holds and this set does not went while the instance was away, unless it was
+     * published as added since, which is a row that arrived after the return.
+     */
+    returned: Map<string, Set<string>>;
   }
   const reading = new Set<RunningRead>();
 
@@ -437,6 +447,11 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
           run.removed.add(key);
           send(run.uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
         }
+        // A reader who holds rows of it from an earlier answer is told they are gone by the loop below; that is
+        // recorded here, so this read's snapshot does not say it a second time.
+        for (const key of shown.get(run.uri) ?? []) {
+          if (key.startsWith(`${id}/`)) run.removed.add(key);
+        }
         continue;
       }
       if (instance === undefined || !takesPart(list, kind, query)) continue;
@@ -447,6 +462,10 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
         continue;
       }
+      // The instance is here again, so it is no longer one of the gone ones, and the rows it lists now are what
+      // the read's snapshot is reconciled against: a row it still holds of this instance is said gone, not kept.
+      run.gone.delete(id);
+      run.returned.set(id, new Set(rows.map((row) => `${id}/${row.id}`)));
       for (const row of rows) {
         const key = `${id}/${row.id}`;
         run.added.add(key);
@@ -585,7 +604,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       // #42497 step 7: this URI is read for from the first byte of the snapshot, though it is not on the watch
       // list until the answer is sent, so a row that moves while the rows are read is published and replayed
       // after the snapshot rather than dropped until it moves again.
-      const run: RunningRead = { uri, added: new Set(), removed: new Set(), gone: new Set() };
+      const run: RunningRead = { uri, added: new Set(), removed: new Set(), gone: new Set(), returned: new Map() };
       reading.add(run);
       let records: ServedRow[];
       try {
@@ -610,6 +629,19 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         if (parts.instance === undefined || parts.instance === '' || !run.gone.has(parts.instance)) continue;
         keys.delete(key);
         send(uri, { type: `${scheme}/removed`, id: parts.id, instance: parts.instance });
+      }
+      /*
+       * An instance that went and came back while this ran is not one of the gone ones, so the rows it did not list
+       * again are the ones it lost while it was away. They are said here rather than at its return because the
+       * read's own rows are only known now; a key published as added since the return arrived after it and stays.
+       */
+      for (const [instance, listed] of run.returned) {
+        for (const key of [...keys]) {
+          const parts = partsOf(key);
+          if (parts.instance !== instance || listed.has(key) || run.added.has(key)) continue;
+          keys.delete(key);
+          send(uri, { type: `${scheme}/removed`, id: parts.id, instance });
+        }
       }
       shown.set(uri, keys);
       return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
