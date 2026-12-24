@@ -9,8 +9,10 @@
 
 import { output } from '@cofold/commands';
 import type { Command, Registry } from '@cofold/commands';
+import { rootConfigPath } from '../config.js';
 import { NO_ACCESS_POLICY, running, statusLine } from '../daemon.js';
 import { readPluginFailures } from '../pluginfailures.js';
+import { trustedFoldersIn } from '../rootconfigstore.js';
 import { checkingUpdates, updateLine } from '../update.js';
 import { manifest } from '../version.js';
 import { conflict, optionsFrom, flagFields } from './options.js';
@@ -55,6 +57,11 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
     let text = `${statusLine(found)}\n`;
     if (found.paths.length > 0) text += `sessions in ${found.paths.join(', ')}\n`;
     if (found.startFolder !== undefined) text += `start folder ${found.startFolder}\n`;
+    // @cto's fourth condition for #41592: the folders the owner trusts are where
+    // a person reads this host's settings. They are the file's, and a daemon
+    // that runs holds the list it read at its start, which a write says.
+    const folders = trustedFoldersIn(rootConfigPath());
+    if (folders.length > 0) text += `trusted folders ${folders.join(', ')}\n`;
     // Absent from a record written by an older daemon, which is the one case
     // where saying nothing is better than guessing which store it was given.
     if (found.automations !== undefined) text += `automations ${found.automations}\n`;
@@ -71,6 +78,7 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
       pid: found.pid,
       url: found.url,
       paths: found.paths,
+      ...(folders.length === 0 ? {} : { trustedFolders: folders }),
       ...(found.startFolder === undefined ? {} : { startFolder: found.startFolder }),
       startedAt: found.startedAt,
       ...(found.automations === undefined ? {} : { automations: found.automations }),

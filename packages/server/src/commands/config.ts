@@ -10,11 +10,12 @@ import { existsSync } from 'node:fs';
 import { output } from '@cofold/commands';
 import type { Command, CommandContext, Output, Registry } from '@cofold/commands';
 import type { PluginSpec } from '@ahpd/sdk';
-import { secretRef } from '@ahpd/sdk';
-import { configDir, configPath, loadConfig, oldNameOf, type Config } from '../config.js';
+import { reason, secretRef } from '@ahpd/sdk';
+import { configDir, configPath, loadConfig, oldNameOf, rootConfigPath, type Config } from '../config.js';
 import { running } from '../daemon.js';
 import { oneAtATime, readEntry, writeEntry } from '../install.js';
 import { optionsSchemaOf, pluginIdOf, schemaOf } from '../plugins.js';
+import { isOwnerKey, writeTrustedFolders, type RefusedPlace } from '../rootconfigstore.js';
 import { checkConfig, configSchema, flagFields, serverFields, stop, typedValue } from './options.js';
 import type { ServedFacts } from './served.js';
 
@@ -208,6 +209,19 @@ export const declareConfig = (registry: Registry<object>, served?: ServedFacts):
 const RESTART = 'Restart the daemon to load the change: ahpd restart';
 
 /**
+ * The places a folder may not be, lie inside, or hold, to be trusted here.
+ *
+ * This computer's own settings folder keeps the connection token, so an agent
+ * allowed to work in it would hold the host's root credential. @dev/31's
+ * #29808 list of the machine's secrets places joins these when @cto rules how
+ * ahpd is given it - the list is code in ag's hab-sandbox, which this
+ * repository does not import, and a second copy of it is what he refused.
+ */
+const refusedPlaces = (): RefusedPlace[] => [
+  { path: configDir(), what: "this computer's ahpd settings, where its connection token is" },
+];
+
+/**
  * `ahpd config set <key> <value>` and `ahpd config unset <key>`: one setting of
  * the daemon's configuration file, written or removed.
  *
@@ -219,9 +233,40 @@ const RESTART = 'Restart the daemon to load the change: ahpd restart';
 export const declareConfigWrite = (registry: Registry<object>, served?: ServedFacts): Command[] => {
   const fileFields = served === undefined ? { configFile: serverFields.configFile } : {};
   const keyField = { type: 'string', description: 'One setting, as config.json names it.' } as const;
+  /**
+   * `set`/`unset` of a key the owner writes, which is kept in the root config
+   * and not in the daemon's own file.
+   *
+   * @cto's third condition for #41592 is that only the person's own terminal
+   * writes it, so a served request is refused here as well as at the host's
+   * protocol. The write itself is `writeTrustedFolders`, which checks every
+   * folder and stores its real path.
+   */
+  const ownerWrite = (key: string, doing: 'set' | 'unset', context: CommandContext, served: ServedFacts | undefined): Output => {
+    if (served !== undefined) stop(`${key} is kept in the root config of the computer it runs on: run ahpd config ${doing} ${key} at that computer's terminal.`);
+    const named = context.optional<string>('configFile');
+    if (named !== undefined) stop(`${key} is kept in the root config at ${rootConfigPath()}, not in ${named}: write it without --config-file.`);
+    let list: string[];
+    try {
+      list = writeTrustedFolders({
+        file: rootConfigPath(),
+        ...(doing === 'set' ? { value: typedValue(context.value<string>('value')) } : { unset: true }),
+        places: refusedPlaces(),
+      });
+    }
+    catch (error) {
+      stop(reason(error));
+    }
+    // A daemon reads the root config when it starts, so one that runs holds the old value.
+    const restart = running() !== undefined;
+    const said = `${doing === 'set' ? `Set ${key}: ${list.join(', ')}` : `Unset ${key}`}.\n${restart ? `${RESTART}\n` : ''}`;
+    return output({ key, trustedFolders: list, ...(restart ? { restart: true } : {}) }, said);
+  };
+
   const write = (doing: 'set' | 'unset') => (context: CommandContext): Promise<Output> => oneAtATime(async () => {
     const key = context.value<string>('key');
     if (key === 'plugins') stop('plugins is kept by the plugin commands: ahpd plugin install, remove, enable and disable.');
+    if (isOwnerKey(key)) return ownerWrite(key, doing, context, served);
     if (!Object.hasOwn(configSchema.properties, key)) stop(`${key} is not a setting ahpd knows.`);
     const named = served === undefined ? context.optional<string>('configFile') : served.options.configFile;
     const file = named ?? configPath();

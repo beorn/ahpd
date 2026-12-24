@@ -10,6 +10,9 @@
  * config's schema; the file holds what the host gave it.
  */
 
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { bag, readJson, reason, writeJsonAtomic } from '@ahpd/sdk';
 import type { RootConfigStore } from '@ahpd/sdk';
@@ -44,7 +47,10 @@ interface StateFile {
  * holds what it read at its start and would otherwise write that back over a
  * change the CLI made since.
  */
-const OWNER_KEYS: readonly string[] = ['trustedFolders'];
+export const OWNER_KEYS: readonly string[] = ['trustedFolders'];
+
+/** Whether a key is the owner's own, written at their terminal and by no client. */
+export const isOwnerKey = (key: string): boolean => OWNER_KEYS.includes(key);
 
 export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootConfigStore {
   const told = (message: string): void => { options.onProblem?.(message); };
@@ -108,3 +114,114 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
     },
   };
 }
+
+/** A place no agent may be trusted to work in, and what it is, for the sentence that refuses it. */
+export interface RefusedPlace {
+  /** The folder or file, as this computer names it; links are settled before it is compared. */
+  path: string;
+  /** What it is, in the words of the refusal: "this computer's ahpd settings". */
+  what: string;
+}
+
+/** A path as the host compares it: links settled, and no trailing slash but the root's. */
+const realPath = (path: string): string => {
+  const real = realpathSync(path);
+  return real.length > 1 ? real.replace(/\/+$/u, '') : real;
+};
+
+/** A place's path settled, or as written when it is not there - a place need not exist to be kept out of. */
+const settledPath = (path: string): string => {
+  const clean = path.length > 1 ? path.replace(/\/+$/u, '') : path;
+  try { return realPath(clean); }
+  catch { return clean; }
+};
+
+/**
+ * The sentence saying why this folder may not be trusted, or `undefined` when it may.
+ *
+ * @cto's four conditions for #41592, in the one place a folder is written: a
+ * folder is `/`, is the person's home, or is, lies inside, or holds a place no
+ * agent may work in. What the caller is given back is the folder's real path,
+ * which is what the host compares a session's folder to, so a link cannot point
+ * a trusted name at another folder.
+ */
+export const folderRefusal = (folder: string, places: readonly RefusedPlace[]): string | undefined => {
+  if (!isAbsolute(folder)) return `${folder} is not a full path: give the folder from /, as /srv/work.`;
+  if (!existsSync(folder)) return `There is no ${folder} to allow: make the folder first, then allow it here.`;
+  if (!statSync(folder).isDirectory()) return `${folder} is a file, not a folder an agent could work in.`;
+  const real = realPath(folder);
+  if (real === '/') return 'Refusing /: that is every folder on this computer, and an agent is allowed one.';
+  if (real === settledPath(homedir())) {
+    return `Refusing ${folder}: it is this person's home folder, which holds far more than the one folder an agent works in.`;
+  }
+  for (const place of places) {
+    const at = settledPath(place.path);
+    if (real === at) return `Refusing ${folder}: it is ${place.what}, which no agent may work in.`;
+    if (real.startsWith(`${at}/`)) return `Refusing ${folder}: it lies inside ${place.what}, which no agent may work in.`;
+    if (at.startsWith(`${real}/`)) return `Refusing ${folder}: it holds ${place.what}, which an agent allowed this folder could reach.`;
+  }
+  return undefined;
+};
+
+/** What the file holds, or the sentence saying why it may not be written over. */
+const readForWrite = (file: string): { values: Record<string, unknown> } | { refusal: string } => {
+  const read = readJson(file);
+  if (!read.ok) {
+    if (read.kind === 'missing') return { values: {} };
+    return { refusal: `${file} could not be read (${reason(read.error)}), so nothing was written over it: repair or remove it first.` };
+  }
+  const held = bag(read.value) as Partial<StateFile>;
+  if (held.version !== 1) return { refusal: `${file} is not a root config this version can read, so nothing was written over it.` };
+  return { values: bag(held.values) };
+};
+
+/** The folders this host's owner trusts, as the file holds them; `[]` when it says nothing, or says it unreadably. */
+export const trustedFoldersIn = (file: string): string[] => {
+  const read = readForWrite(file);
+  if ('refusal' in read) return [];
+  const held = read.values['trustedFolders'];
+  return Array.isArray(held) ? held.filter((one): one is string => typeof one === 'string') : [];
+};
+
+/**
+ * `trustedFolders` written into the root config by the person at their terminal.
+ *
+ * One folder as the value adds it to the list, and a JSON array is the list
+ * whole, so the connect flow's one folder and a person's own list both reach
+ * this writer and the daemon's file is never written by a second one. Every
+ * folder is checked and stored as its real path (#41592's first two
+ * conditions), and a folder the check refuses writes nothing at all. The key
+ * goes on `unset`.
+ *
+ * What is answered is the list the file holds now. A daemon running on the old
+ * value still holds it until a restart, which the command says.
+ */
+export const writeTrustedFolders = (options: {
+  file: string;
+  value?: unknown;
+  unset?: boolean;
+  places: readonly RefusedPlace[];
+}): string[] => {
+  const read = readForWrite(options.file);
+  if ('refusal' in read) throw new Error(read.refusal);
+  const held = read.values;
+  if (options.unset === true) {
+    delete held['trustedFolders'];
+    writeJsonAtomic(options.file, { version: 1, values: held } satisfies StateFile);
+    return [];
+  }
+  // A single folder is added to the list; the array is the whole list.
+  const whole = Array.isArray(options.value);
+  const typed = whole ? options.value as unknown[] : [options.value];
+  const list: string[] = whole ? [] : trustedFoldersIn(options.file);
+  for (const one of typed) {
+    if (typeof one !== 'string' || one.length === 0) throw new Error(`${JSON.stringify(one) ?? 'nothing'} is not a folder: give a full path, as /srv/work.`);
+    const refusal = folderRefusal(one, options.places);
+    if (refusal !== undefined) throw new Error(refusal);
+    const real = realPath(one);
+    if (!list.includes(real)) list.push(real);
+  }
+  held['trustedFolders'] = list;
+  writeJsonAtomic(options.file, { version: 1, values: held } satisfies StateFile);
+  return list;
+};
