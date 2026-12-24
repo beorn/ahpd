@@ -468,7 +468,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
       const apply = (): void => {
         // What the echo carries, which is what a log line about it says too:
         // a value the daemon holds back is not a value the log may print.
-        const echoConfig = { ...config, ...said };
+        // The owner's keys are not the client's to say: one it pushed is taken out before the echo is built, so a
+        // host holding none says none rather than handing the push back as if it were held.
+        const echoConfig = { ...Object.fromEntries(Object.entries(config).filter(([key]) => !HOST_OWNED_KEYS.includes(key))), ...said };
         /*
          * A `replace` keeps what is not the pusher's to clear: the daemon's
          * values and every backend's account stay where they are, so the echo
@@ -516,7 +518,9 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         };
         const showing = rootConfig.showExternalSessions;
         if (action.replace === true) {
-          for (const key of Object.keys(rootConfig)) delete rootConfig[key];
+          // A replace clears what the client may clear: the owner's keys are not its to clear, so they stay and the
+          // trust a running host acts on is not dropped under it until a restart.
+          for (const key of Object.keys(rootConfig)) if (!HOST_OWNED_KEYS.includes(key)) delete rootConfig[key];
         }
         into(rootConfig, ours);
         // Turning the limits off ends every question they asked: a call

@@ -205,6 +205,16 @@ const trusting = (client: Client, folders: string[]) => client.handle({
   },
 });
 
+/** The root config a client reads back, which is what every window's state shows. */
+const rootOf = async (client: Client): Promise<Record<string, unknown>> =>
+  ((await client.handle({ method: 'subscribe', params: { channel: ROOT } })) as { snapshot: { state: { config: { values: Record<string, unknown> } } } }).snapshot.state.config.values;
+
+/** A push of the root config, as a settings save sends it, with `replace` where the editor sends the whole state. */
+const pushing = async (client: Client, config: Record<string, unknown>, replace = false): Promise<void> => {
+  await client.handle({ method: 'dispatchAction', params: { channel: ROOT, action: { type: 'root/configChanged', config, ...(replace ? { replace: true } : {}) } } });
+  await settle();
+};
+
 /**
  * A session somebody asked for, in one folder, watched by the client that made
  * it, from a multi-root workspace so a window may change its folders.
@@ -855,6 +865,72 @@ it('refuses a folder a session\'s kept trust names when it is a place the launch
   });
   await settle(60);
   expect(about(refused.told(), A)).toBe(false);
+});
+
+/*
+ * A settings save may replace the whole root config, and the owner's keys are
+ * not the pusher's to clear: @dev/32's review found a replace that took the
+ * trusted folder out of the running host until a restart, while every client's
+ * state still listed it.
+ */
+it('keeps the owner\'s folder through a push that replaces the whole root config', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A], refusedPlaces: ['/nowhere'] }), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await settle();
+  await pushing(bo, { defaultShell: '/bin/dash' }, true);
+  const said = (await rootOf(bo)).trustedFolders;
+  await opening(bo, 'rv-one', A);
+  await settle();
+  expect({ said, trusted: about(host.told(), A) }).toEqual({ said: [A], trusted: true });
+});
+
+/** The control for the case above: the push's own keys land, and a push without `replace` changes no folder. */
+it('applies a replacing push\'s own keys, and keeps the folder through one that replaces nothing', async () => {
+  const replacing = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A] }), write: () => {} } });
+  const bo = await replacing.signedIn('bo');
+  await settle();
+  await pushing(bo, { defaultShell: '/bin/dash' }, true);
+  expect((await rootOf(bo)).defaultShell).toBe('/bin/dash');
+
+  const plain = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A] }), write: () => {} } });
+  const ana = await plain.signedIn('ana');
+  await settle();
+  await pushing(ana, { defaultShell: '/bin/dash' });
+  await opening(ana, 'rv-zero', A);
+  await settle();
+  expect(about(plain.told(), A)).toBe(true);
+});
+
+/*
+ * The echo of the owner's keys is the host's, never the push's: a host holding
+ * none says none, so a window's state cannot show a folder that is not trusted.
+ */
+it('says back no owner\'s folder a host holds none of, when a push names one', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({}), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await settle();
+  await pushing(bo, { trustedFolders: [B] });
+  const said = (await rootOf(bo)).trustedFolders;
+  await opening(bo, 'rv-two', B);
+  await settle();
+  expect({ said, trusted: about(host.told(), B) }).toEqual({ said: undefined, trusted: false });
+});
+
+/*
+ * The folder is kept as the real path it was written as, and read as that path
+ * at each start: a name later swapped for a link opens the folder it was
+ * written as, not whatever it points at now.
+ */
+it('does not trust the target of a stored folder that was later swapped for a link', async () => {
+  const was = join(DIR, 'was');
+  const other = join(DIR, 'other');
+  mkdirSync(other);
+  symlinkSync(other, was);
+  const host = serving({ folders: [other], rootConfigStore: { read: () => ({ trustedFolders: [was] }), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await opening(bo, 'rv-three', other);
+  await settle();
+  expect(about(host.told(), other)).toBe(false);
 });
 
 /*

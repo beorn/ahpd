@@ -40,7 +40,7 @@ import type { PermissionRules, ToolApproval } from './permissions.js';
 import { vscodeRootProperties } from '../vscoderootconfig.js';
 import { PENDING_CONFIRMATION_FIELDS } from '../types/agent.js';
 import type { PendingConfirmation } from '../types/agent.js';
-import { overlaps, sameFolder, trusted } from './trust.js';
+import { overlaps, sameFolder, settled, trusted } from './trust.js';
 import { isWorktreeUnderRepository } from '../repo/worktrees.js';
 import { approvalSetting, filePersonRules, personOf } from '../access/personrules.js';
 import { BASELINE_TURN } from '../types/changes.js';
@@ -1698,7 +1698,9 @@ export function createSpawn(ctx: HostContext): Spawn {
     };
     const ownerTrusts = (folder: string): boolean => {
       const folders = ctx.rootConfig.trustedFolders;
-      return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && sameFolder(one, folder));
+      // The entry counts only as the real path it was written as: a folder later swapped for a link is a folder the
+      // person never allowed, and settling a hand-written line at each start would follow it.
+      return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && settled(one) === one && sameFolder(one, folder));
     };
     const trustedBy = (folder: string): boolean => {
       /*

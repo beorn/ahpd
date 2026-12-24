@@ -9,7 +9,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { checkConfig } from '../src/commands/options.js';
 import { delimiter } from 'node:path';
-import { CHILD_ENV_PASS_VARIABLE, REFUSED_PLACES_VARIABLE, childEnvPassOf, childEnvWarnings, refusedPlacesOf } from '../src/config.js';
+import { CHILD_ENV_PASS_VARIABLE, REFUSED_PLACES_VARIABLE, childEnvPassOf, childEnvWarnings, refusedPlacesNamed, refusedPlacesOf } from '../src/config.js';
 import { childEnvPassProblems } from '../../sdk/src/machines/childenv.js';
 import { createHost, ROOT } from '../../sdk/src/host.js';
 import { Status } from '../../sdk/src/sessions/catalog.js';
@@ -45,6 +45,16 @@ describe('the places a launcher refuses', () => {
     expect(refusedPlacesOf(` /a ${delimiter} ${delimiter}`)).toEqual(['/a']);
     expect(refusedPlacesOf(undefined)).toEqual([]);
     expect(refusedPlacesOf('')).toEqual([]);
+  });
+
+  /*
+   * An entry that is not a full path from `/` names no folder this host reads,
+   * so it is handed back as something the start has to say rather than counted
+   * as a place nothing could be refused for.
+   */
+  it('hands back an entry that is not a full path, rather than counting it as a place', () => {
+    expect(refusedPlacesNamed(`/a${delimiter}~/.secrets${delimiter}secrets`)).toEqual({ places: ['/a'], leftOut: ['~/.secrets', 'secrets'] });
+    expect(refusedPlacesNamed('/a')).toEqual({ places: ['/a'], leftOut: [] });
   });
 });
 

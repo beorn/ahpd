@@ -86,7 +86,7 @@ import { controlIn, controlServer } from '../control.js';
 import type { ControlServer } from '../control.js';
 import { here } from '../ask.js';
 import { offerConfigure, askToServe } from './configure.js';
-import { CHILD_ENV_PASS_VARIABLE, REFUSED_PLACES_VARIABLE, refusedPlacesOf, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configHome, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
+import { CHILD_ENV_PASS_VARIABLE, REFUSED_PLACES_VARIABLE, refusedPlacesNamed, childEnvPassOf, agentPluginsDir, childEnvWarnings, automationsDir, automationsPath, automationStatePath, configDir, configHome, configPath, customizationStatePath, daemonLog, hostId, isIdentifier, namedIssuer, policiesPath, rootConfigPath, artifactIntegrationsPath, sessionsDir, sessionsPath, signInIdentifier, urlHost, vaultPath, worktreeRemovalsPath } from '../config.js';
 import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRequests, pluginRoutes, withoutApi, type ApiListener, type ApiOrigins } from '../http.js';
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
@@ -747,7 +747,10 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   const startedAt = new Date().toISOString();
   // The places the launcher refuses, read once at the start: held for this run
   // and never written to a file (#41592, @cto's condition 2).
-  const refusedPlaces = refusedPlacesOf(process.env[REFUSED_PLACES_VARIABLE]);
+  const namedPlaces = refusedPlacesNamed(process.env[REFUSED_PLACES_VARIABLE]);
+  for (const entry of namedPlaces.leftOut)
+    stamp(`AHPD_REFUSED_PLACES names ${entry}, which is not a full path from /: no folder here is that place, so it is not counted as one it refuses`, 'warn');
+  const refusedPlaces = namedPlaces.places;
   let boundHost = '';
   let boundPort = 0;
   // Both are this daemon's once the host is built and the socket is open; a
