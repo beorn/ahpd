@@ -470,6 +470,24 @@ export function createRoot(ctx: HostContext): Root {
         readOnly: true,
       },
       /*
+       * The folders this host's owner has allowed, in the host's own config.
+       *
+       * Not VS Code's `workspaceTrust`: that one is the window's to push and is
+       * re-pushed at every connect, so it cannot say what the person who runs
+       * this computer allows. This key is written by that person alone - the
+       * connect command's yes, or `ahpd config set` - and read beside it where
+       * `trustedBy` answers a start (`spawn.ts`). A folder here is trusted as
+       * itself, and no folder under it, because the words are "only that
+       * folder, never the whole computer"; both sides are compared as the
+       * folder they name, links followed, which is `sameFolder`'s reading.
+       */
+      trustedFolders: {
+        type: 'array',
+        title: 'Trusted Folders',
+        description: 'Folders this computer allows an agent to work in, each one as itself and never a folder under it. Written by the person who runs this computer: by the connect command, or with ahpd config set.',
+        items: { type: 'string', title: 'Folder' },
+      },
+      /*
        * Whether the daemon has to start again for a write it took to apply.
        * The host's own fact and not a setting, so `readOnly`: a client shows
        * it and draws no control to set it (`RESTART_KEY`).

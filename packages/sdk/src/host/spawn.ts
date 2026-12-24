@@ -1680,9 +1680,21 @@ export function createSpawn(ctx: HostContext): Spawn {
       const who = ctx.ownerFor(sender);
       return who !== undefined && who === kept.owner(idOf(uri));
     };
+    /*
+     * The folders the person who runs this computer allowed, in its own config:
+     * each one as itself and never a folder under it, which is why this is
+     * `sameFolder` and not `trusted`'s parent walk. That setting is the
+     * machine's, so it answers for every start, whoever's it is; only the
+     * pushed `workspaceTrust` below is a window's, and gated by `startTrusts`.
+     */
+    const ownerTrusts = (folder: string): boolean => {
+      const folders = ctx.rootConfig.trustedFolders;
+      return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && sameFolder(one, folder));
+    };
     const trustedBy = (folder: string): boolean => {
       const asked = kept.trustedFolder?.(idOf(uri));
       if (asked !== undefined && sameFolder(asked, folder)) return true;
+      if (ownerTrusts(folder)) return true;
       if (!startTrusts()) return false;
       const trust = ctx.rootConfig.workspaceTrust;
       const made = ctx.worktreeOf(uri);
