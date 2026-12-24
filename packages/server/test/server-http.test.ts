@@ -366,6 +366,17 @@ describe('httpApi in the configuration', () => {
   }, 30000);
 });
 
+describe("the owner's folders on the HTTP route", () => {
+  it('refuses the key, because only the person at this computer writes it', async () => {
+    const { one, token } = await guarded();
+    const answered = await post(`http://127.0.0.1:${String(one.apiPort)}/api/config/set`, token, { key: 'trustedFolders', value: '/tmp/work' });
+    expect(answered.status).toBe(400);
+    // The route is a client's, so the answer names the door that is open and
+    // does not write: @cto's third condition for #41592.
+    expect((await answered.json() as { message: string }).message).toContain("run ahpd config set trustedFolders at that computer's terminal");
+  }, 30000);
+});
+
 /** One AHP frame over a real socket: what came back, or a failure when none did. */
 const frame = (port: number, token: string, text: string): Promise<string> => new Promise((done, fail) => {
   const socket = new WebSocket(`ws://127.0.0.1:${String(port)}/?tkn=${token}`);
