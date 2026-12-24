@@ -197,7 +197,7 @@ The host supplies `AHPD_PLUGIN_ROOT` at launch. The build checks that a record c
 replace that value and that a missing root stops the launch. This packaging change
 is outside the fork commit count.
 
-- `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633
+- `bcdbf7af3`, `891ec1d90` · [upstream PR #596](https://github.com/ahpio/ahpd/pull/596) now gives ACP, Claude, Pi shells, terminals and joined hosts one child environment builder. The fork still reads `AHPD_CHILD_ENV_PASS` alongside the file setting, retains managed ACP custody, and checks every inherited name with the same credential classifier used for startup validation. ACP record references supply explicit credentials. · #39633 · rechecked on the v0.18.0 merge (2026-12-24): only the `AHPD_CHILD_ENV_PASS` reading is still ours (`config.ts`, `run.ts`, `join.ts`); the rest is upstream's builder and stays as it is.
 
 ### ACP: session status reports unshown updates
 - `47af0c017` · report updates received outside a turn under `ahpd/unshownUpdateCount`. [Upstream PR #621](https://github.com/ahpio/ahpd/pull/621) adds `ahpd.droppedUpdates` for updates from a superseded connection or from another conversation. The counters describe different cases. · #38163
@@ -292,7 +292,7 @@ is outside the fork commit count.
 - `682418ef5` · `invokeOperation` tells a channel's `run` who sent the command (`caller: { client, owner }`) · #38277 · upstream ask not written (`OperationCaller` absent upstream)
 
 ### Records: exclusive creation
-- `9b4d713d0`, `7c8074aeb`, `d7d038c2d` · arbitrate create-only record creation on disk with an exclusive lock, with the cross-process proof · #35139 · upstream ask not written (`tryAcquireFlock` absent upstream; upstream `createOnly` is an unrelated bot option)
+- `9b4d713d0`, `7c8074aeb`, `d7d038c2d` · arbitrate create-only record creation on disk with an exclusive lock, with the cross-process proof · #35139 · upstream ask not written (`tryAcquireFlock` absent upstream; upstream `createOnly` is an unrelated bot option). Rechecked on the v0.18.0 merge (2026-12-24): kept in full - upstream's `put(record)` takes no options, and Hightea reads create-only at `computer-pairings.ts:137`, `records-store.ts:189/242/256` and `voice-sessions.ts:156/208`, so dropping it is a change of its own and not a sync.
 
 ### Plugins: service identity
 - `88f113085`, `379acf190` · delegate plugin service identity to exact source bindings, and prove record refs cannot recover the startup credential · #35090 · not upstreamable: reads `HAB_ID_TOKEN_FILE`/`AHPD_SERVICE_TOKEN_FILE`, the token files hab writes; `serviceIdentityEnvironment` does not exist upstream
