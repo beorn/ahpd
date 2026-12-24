@@ -1690,26 +1690,24 @@ export function createSpawn(ctx: HostContext): Spawn {
     /*
      * The places whatever started this host refuses, read as the folders they
      * name: a folder that is one, lies inside one, or holds one is never the
-     * owner's to allow, whatever a hand-written list says.
+     * owner's to allow, whatever a hand-written list says. It gates the owner's
+     * own route and the terminal's write of it. A plugin's kept `session:trust`
+     * grant and a window's push are not the owner's setting, and they are how a
+     * chat's own scratch folder - under this host's home, inside wherever that
+     * home is - is trusted at all.
      */
     const refusedHere = (folder: string): boolean => {
       const places = ctx.rootConfig.refusedPlaces;
       return Array.isArray(places) && places.some((one) => typeof one === 'string' && overlaps(one, folder));
     };
     const ownerTrusts = (folder: string): boolean => {
+      if (refusedHere(folder)) return false;
       const folders = ctx.rootConfig.trustedFolders;
       // The entry counts only as the real path it was written as: a folder later swapped for a link is a folder the
       // person never allowed, and settling a hand-written line at each start would follow it.
       return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && settled(one) === one && sameFolder(one, folder));
     };
     const trustedBy = (folder: string): boolean => {
-      /*
-       * A place whatever started this host refuses is nobody's to trust: not the
-       * owner's setting, not a plugin's `session:trust` grant, and not a
-       * window's push. The refusal is the launcher's answer for every start, so
-       * it is asked once here rather than by each way a folder can be trusted.
-       */
-      if (refusedHere(folder)) return false;
       const asked = kept.trustedFolder?.(idOf(uri));
       if (asked !== undefined && sameFolder(asked, folder)) return true;
       if (ownerTrusts(folder)) return true;

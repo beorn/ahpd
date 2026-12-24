@@ -809,30 +809,31 @@ it('does not take the refused places from a client push', async () => {
 });
 
 /*
- * The refusal is the launcher's answer for every start, so it is asked before
- * any way a folder can be trusted is: a folder a window pushed is not trusted
- * when it is a refused place, though the same push still trusts what it says.
+ * A chat without a project works in a scratch folder this host made under its
+ * own home, and a window trusts it by pushing it. On our hosts that home sits
+ * inside a place the launcher refused, so this is the case @dev/15 found: the
+ * list gates the owner's settings, and a window's push still trusts the folder.
  */
-it('refuses a folder a window pushed when it is a place the launcher refused', async () => {
-  const host = serving({ rootConfigStore: { read: () => ({ refusedPlaces: [A] }), write: () => {} } });
+it('still trusts a scratch folder inside a refused place, pushed by a window', async () => {
+  const scratch = join(A, 'state', 'ahpd', 'ahpd-claude-stone', 'home', '.copilot', 'chats', 'c1');
+  mkdirSync(scratch, { recursive: true });
+  const host = serving({ folders: [scratch, A], rootConfigStore: { read: () => ({ trustedFolders: [A], refusedPlaces: [A] }), write: () => {} } });
   const ana = await host.signedIn('ana');
-  await trusting(ana, [A, B]);
-  await opening(ana, 'ana-pushed', A);
-  await saying(ana, 'ana-pushed', 't1');
+  await trusting(ana, [scratch]);
+  await opening(ana, 'ana-scratch', scratch);
+  await saying(ana, 'ana-scratch', 't1');
+  // The push is the scratch folder's answer; the place it lies in is still not
+  // the owner's to allow, and a folder beside it the push did not name is not.
+  expect(about(host.told(), scratch)).toBe(true);
   expect(about(host.told(), A)).toBe(false);
-  await opening(ana, 'ana-kept', B);
-  await saying(ana, 'ana-kept', 't2');
-  // The same push, read for a folder touching no place, is still the answer.
-  expect(about(host.told(), A)).toBe(false);
-  expect(about(host.told(), B)).toBe(true);
 });
 
 /*
- * A grant kept with a session is the plugin's, and the launcher's refusal is
- * still ahead of it: a session a plugin asked to have trusted in a folder that
- * is a refused place starts untrusted, so the grant cannot reach the place.
+ * A grant kept with a session is the plugin's, not the owner's setting, so the
+ * launcher's list is not asked of it: a session a plugin had trusted in a
+ * folder that is a refused place starts trusted, as it did before this change.
  */
-it('refuses a folder a session\'s kept trust names when it is a place the launcher refused', async () => {
+it('still trusts a folder a session\'s kept trust names when it is a refused place', async () => {
   const store = memorySessions();
   const first = serving({ store });
   const bo = await first.signedIn('bo');
@@ -846,25 +847,16 @@ it('refuses a folder a session\'s kept trust names when it is a place the launch
   // The grant a plugin's `session:trust` request keeps with the session.
   store.setTrustedFolder?.(idOf('ahp-session:/bo-one'), A);
 
-  // The red control: with nothing refused, the kept grant is the folder's answer.
-  const plain = serving({ store, listed: true });
-  const plainBo = await plain.signedIn('bo');
-  await plainBo.handle({
-    method: 'dispatchAction',
-    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'go' } } },
-  });
-  await settle(60);
-  expect(about(plain.told(), A)).toBe(true);
-
-  // The same kept grant, on a host started with A refused: nobody's to trust.
+  // The host that starts the session again reads the kept grant, and A refused
+  // is not the owner's route.
   const refused = serving({ store, listed: true, rootConfigStore: { read: () => ({ refusedPlaces: [A] }), write: () => {} } });
   const refusedBo = await refused.signedIn('bo');
   await refusedBo.handle({
     method: 'dispatchAction',
-    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'go' } } },
+    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'go' } } },
   });
   await settle(60);
-  expect(about(refused.told(), A)).toBe(false);
+  expect(about(refused.told(), A)).toBe(true);
 });
 
 /*
