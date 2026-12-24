@@ -114,6 +114,19 @@ describe('registerKind', () => {
     expect(() => host.registerKind(todoKind({ relations: { client: { channel: 'x-ahpd-clients' } } }))).toThrow(/registerKind.*relation client/);
   });
 
+  it('refuses a read-only kind that declares a create, an update or a remove, and a readOnly that is not a boolean', () => {
+    const { host } = pluginHost('alpha', context());
+    expect(() => host.registerKind(todoKind({ readOnly: true, operations: [{ id: 'create' }] }))).toThrow(/registerKind.*readOnly/);
+    expect(() => host.registerKind(todoKind({ readOnly: 'yes' as never }))).toThrow(/registerKind.*readOnly/);
+  });
+
+  it('takes a read-only kind that declares no write, and one whose operations are only its own', () => {
+    const alpha = pluginHost('alpha', context());
+    expect(() => alpha.host.registerKind(todoKind({ readOnly: true }))).not.toThrow();
+    const beta = pluginHost('beta', context());
+    expect(() => beta.host.registerKind(todoKind({ readOnly: true, operations: [{ id: 'complete', label: 'Done' }] }))).not.toThrow();
+  });
+
   it('refuses a name the contracts do not list, and a second kind of one name on one channel', () => {
     expect(() => pluginHost('alpha', context(), { contracts: { kinds: ['note'] } }).host.registerKind(todoKind())).toThrow(/alpha.*kinds.*todo/);
     const { host } = pluginHost('alpha', context());

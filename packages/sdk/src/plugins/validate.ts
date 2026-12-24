@@ -1293,6 +1293,18 @@ export const checkListKind = (value: unknown, by: string): { channel: string; na
     }
   }
   const checked: CheckedSchema[] = [{ where: `kind ${name}`, gaps: schemaProblems(object.schema, true) }];
+  if (object.readOnly !== undefined && typeof object.readOnly !== 'boolean') {
+    throw new Error(miss(by, method, 'readOnly', 'true, false or nothing'));
+  }
+  if (object.readOnly === true) {
+    const writes = Array.isArray(object.operations)
+      ? (object.operations as Record<string, unknown>[]).filter((one) => ['create', 'update', 'remove'].includes(String(one?.id)))
+      : [];
+    const first = writes[0];
+    if (first !== undefined) {
+      throw new Error(miss(by, method, `operation ${String(first.id)}`, 'no create, update or remove, because the kind is readOnly'));
+    }
+  }
   checkKindOperations(object.operations, LIST_KIND_OPERATIONS, `kind ${name}`, by, method, checked);
   if (object.processes !== undefined) {
     const processes = asObject(object.processes, by, method, 'processes');

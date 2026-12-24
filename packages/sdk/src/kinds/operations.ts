@@ -118,6 +118,8 @@ export interface KindShape {
   description?: string;
   /** The JSON Schema of a record, which create and update take as their input. */
   schema: Record<string, unknown>;
+  /** Whether the kind changes nothing: then no create, update or remove is listed for it, and no row offers one. */
+  readOnly?: boolean;
   /** The kind's own verbs. */
   operations?: readonly KindOperation[];
 }
@@ -145,38 +147,41 @@ export interface KindOperationsOptions {
 export const kindOperations = (kind: KindShape, options: KindOperationsOptions): Operation[] => {
   const named = (name: string): string => `${kind.name}/${name}`;
   const put = `${options.subject}:put`;
-  const out: Operation[] = [{
-    id: named('create'),
-    kind: kind.name,
-    label: kind.title,
-    ...(kind.description === undefined ? {} : { description: kind.description }),
-    input: kind.schema,
-    scopes: ['list'],
-    grant: put,
-    ...options.status(named('create')),
-  }];
-  if (options.update) {
+  const out: Operation[] = [];
+  if (kind.readOnly !== true) {
     out.push({
-      id: named('update'),
+      id: named('create'),
       kind: kind.name,
-      label: 'Edit',
-      ...(options.words.update === undefined ? {} : { description: options.words.update }),
+      label: kind.title,
+      ...(kind.description === undefined ? {} : { description: kind.description }),
       input: kind.schema,
-      scopes: [options.scope],
+      scopes: ['list'],
       grant: put,
-      ...options.status(named('update')),
+      ...options.status(named('create')),
+    });
+    if (options.update) {
+      out.push({
+        id: named('update'),
+        kind: kind.name,
+        label: 'Edit',
+        ...(options.words.update === undefined ? {} : { description: options.words.update }),
+        input: kind.schema,
+        scopes: [options.scope],
+        grant: put,
+        ...options.status(named('update')),
+      });
+    }
+    out.push({
+      id: named('remove'),
+      kind: kind.name,
+      label: 'Remove',
+      ...(options.words.remove === undefined ? {} : { description: options.words.remove }),
+      confirmation: options.words.confirmation,
+      scopes: [options.scope],
+      grant: `${options.subject}:delete`,
+      ...options.status(named('remove')),
     });
   }
-  out.push({
-    id: named('remove'),
-    kind: kind.name,
-    label: 'Remove',
-    ...(options.words.remove === undefined ? {} : { description: options.words.remove }),
-    confirmation: options.words.confirmation,
-    scopes: [options.scope],
-    grant: `${options.subject}:delete`,
-    ...options.status(named('remove')),
-  });
   for (const operation of kind.operations ?? []) {
     out.push({
       id: named(operation.id),
@@ -203,8 +208,10 @@ export const kindOperations = (kind: KindShape, options: KindOperationsOptions):
 export const kindOffers = (kind: KindShape, row: Record<string, unknown>, update: boolean): string[] => {
   const named = (name: string): string => `${kind.name}/${name}`;
   const ids: string[] = [];
-  if (update) ids.push(named('update'));
-  ids.push(named('remove'));
+  if (kind.readOnly !== true) {
+    if (update) ids.push(named('update'));
+    ids.push(named('remove'));
+  }
   for (const operation of kind.operations ?? []) {
     if (operation.offered === undefined || operation.offered(row)) ids.push(named(operation.id));
   }

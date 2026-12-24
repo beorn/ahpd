@@ -140,6 +140,13 @@ export interface ListKind {
   schema: Record<string, unknown>;
   /** The kind's own verbs, beside the create, update and remove the host lists for every kind. */
   operations?: KindOperation[];
+  /**
+   * Whether the kind changes nothing, as a list of what a host kept does: the
+   * host lists no create, update or remove for it and no row offers one, so a
+   * client draws no button that would be refused. `invoke` is still given, and
+   * is reached only through the kind's own verbs.
+   */
+  readOnly?: boolean;
   /** Which fields hold the URI of a row of another list. Kept, and served by a later step. */
   relations?: Record<string, ListRelation>;
   /** Where the kind's rows are. */

@@ -192,6 +192,28 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   const running = new Map<string, { id: string; status: OperationStatus; error?: string }>();
   /** The ids last sent to each URI a subscriber was answered at. */
   const shown = new Map<string, Set<string>>();
+  /**
+   * What moved while one read of a URI was running, told once that read's rows
+   * are read. Each read keeps its own list, so a read that fails or answers
+   * late cannot drop or replay another read's changes, and overlapping reads
+   * cannot overwrite each other's answer. While a read runs, `watched` never
+   * forgets its URI: the host counts a subscriber only after `snapshot`
+   * returns, so until then the URI has no subscriber and must not be dropped
+   * as if nobody watched it.
+   */
+  type Reading = {
+    /** The rows that changed. */
+    readonly keys: Set<string>;
+    /** The instances that came (true) or went (false), by id, with the kind they belong to. */
+    readonly instances: Map<string, { kind: ServedListKind; present: boolean }>;
+  };
+  const reading = new Map<string, Set<Reading>>();
+  /** The reads of one URI running now, made on first use. */
+  const readingsOf = (uri: string): Set<Reading> => {
+    const running = reading.get(uri) ?? new Set<Reading>();
+    reading.set(uri, running);
+    return running;
+  };
 
   /** The operations other plugins added onto a kind. */
   const addedOnto = (kind: ServedListKind): ServedListOperation[] => (list.operations ?? []).filter((one) => one.onto?.includes(kind.name) === true);
@@ -332,35 +354,56 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   /** The URIs a subscriber is on now; one nobody watches any more is forgotten. */
   const watched = (): string[] => {
     for (const uri of [...shown.keys()]) {
+      // A URI whose first answer is being read has no subscriber yet: the host
+      // counts one only after `snapshot` returns, and what moved for it is
+      // still to be told. Forgetting it here would lose that for good.
+      if (reading.has(uri)) continue;
       if ((servedChannel.subscribers?.(uri) ?? []).length === 0) shown.delete(uri);
     }
-    return [...shown.keys()];
+    // A URI whose answer is being read is watched already, though nothing has been sent there yet.
+    return [...new Set([...shown.keys(), ...reading.keys()])];
+  };
+
+  /**
+   * Tell one URI what one row means there now, as the row stands in `found`:
+   * `added` where it now belongs and was not sent, `changed` where it was,
+   * `removed` where it was sent and no longer belongs or is gone.
+   */
+  const tell = (uri: string, key: string, found: { kind: ServedListKind; row: ListRow } | undefined): void => {
+    const ids = shown.get(uri);
+    if (ids === undefined) return;
+    const { instance, id } = partsOf(key);
+    const held = instance === undefined ? undefined : found?.kind.instances?.get(instance);
+    let query: ListQuery;
+    try { query = queryOf(list, uri); }
+    catch { return; }
+    const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
+    if (belongs) {
+      const type = ids.has(key) ? 'changed' : 'added';
+      ids.add(key);
+      send(uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
+    }
+    else if (ids.has(key)) {
+      ids.delete(key);
+      send(uri, { type: `${scheme}/removed`, id, ...(instance === undefined ? {} : { instance }) }, held);
+    }
   };
 
   /**
    * Read one row again and tell each watched URI what it means there: `added`
    * where it now belongs and was not sent, `changed` where it was, `removed`
    * where it was sent and no longer belongs or is gone.
+   *
+   * A URI that has been answered is told at once, whatever else is being read
+   * for it: another client's slow first read must not keep its subscribers
+   * from hearing a change. A read that is running also notes the key, so its
+   * own answer tells it against the rows it read.
    */
   const changed = async (key: string): Promise<void> => {
     const found = await find(key, undefined);
-    const { instance, id } = partsOf(key);
-    const held = instance === undefined ? undefined : found?.kind.instances?.get(instance);
     for (const uri of watched()) {
-      const ids = shown.get(uri)!;
-      let query: ListQuery;
-      try { query = queryOf(list, uri); }
-      catch { continue; }
-      const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
-      if (belongs) {
-        const type = ids.has(key) ? 'changed' : 'added';
-        ids.add(key);
-        send(uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
-      }
-      else if (ids.has(key)) {
-        ids.delete(key);
-        send(uri, { type: `${scheme}/removed`, id, ...(instance === undefined ? {} : { instance }) }, held);
-      }
+      if (shown.has(uri)) tell(uri, key, found);
+      for (const running of reading.get(uri) ?? []) running.keys.add(key);
     }
   };
 
@@ -373,38 +416,47 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
    * sent `added` for each row of an instance that came and belongs there, or
    * `removed` for each row it was sent of an instance that went.
    */
-  const instanceMoved = async (kind: ServedListKind, id: string, present: boolean): Promise<void> => {
+  /** Tell one URI that an instance came or went. */
+  const tellInstance = async (uri: string, kind: ServedListKind, id: string, present: boolean): Promise<void> => {
+    const ids = shown.get(uri);
+    // A URI with no snapshot answer yet is told by its own read, once that answers.
+    if (ids === undefined) return;
     const instance = kind.instances?.get(id);
+    // Each subscriber is told the instances they may read.
+    for (const one of servedChannel.subscribers?.(uri) ?? []) {
+      servedChannel.publish?.(uri, { type: `${scheme}/instances`, instances: instancesFor(one.reader) }, { to: one.client, visible: (reader) => reader?.id === one.reader?.id });
+    }
+    if (!present) {
+      for (const key of [...ids]) {
+        if (!key.startsWith(`${id}/`)) continue;
+        ids.delete(key);
+        send(uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
+      }
+      return;
+    }
+    let query: ListQuery;
+    try { query = queryOf(list, uri); }
+    catch { return; }
+    if (instance === undefined || !takesPart(list, kind, query)) return;
+    if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) return;
+    let rows: ListRow[];
+    try { rows = await kind.rows.list(query, id, undefined); }
+    catch (error) {
+      warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
+      return;
+    }
+    for (const row of rows) {
+      const key = `${id}/${row.id}`;
+      ids.add(key);
+      send(uri, { type: `${scheme}/added`, ...served(kind, { ...row, instance: id }) }, instance);
+    }
+  };
+
+  const instanceMoved = async (kind: ServedListKind, id: string, present: boolean): Promise<void> => {
     for (const uri of watched()) {
-      const ids = shown.get(uri)!;
-      // Each subscriber is told the instances they may read.
-      for (const one of servedChannel.subscribers?.(uri) ?? []) {
-        servedChannel.publish?.(uri, { type: `${scheme}/instances`, instances: instancesFor(one.reader) }, { to: one.client, visible: (reader) => reader?.id === one.reader?.id });
-      }
-      if (!present) {
-        for (const key of [...ids]) {
-          if (!key.startsWith(`${id}/`)) continue;
-          ids.delete(key);
-          send(uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
-        }
-        continue;
-      }
-      let query: ListQuery;
-      try { query = queryOf(list, uri); }
-      catch { continue; }
-      if (instance === undefined || !takesPart(list, kind, query)) continue;
-      if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) continue;
-      let rows: ListRow[];
-      try { rows = await kind.rows.list(query, id, undefined); }
-      catch (error) {
-        warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
-        continue;
-      }
-      for (const row of rows) {
-        const key = `${id}/${row.id}`;
-        ids.add(key);
-        send(uri, { type: `${scheme}/added`, ...served(kind, { ...row, instance: id }) }, instance);
-      }
+      // Answered URIs hear it now; a running read hears it against its own rows.
+      if (shown.has(uri)) await tellInstance(uri, kind, id, present);
+      for (const running of reading.get(uri) ?? []) running.instances.set(id, { kind, present });
     }
   };
 
@@ -503,8 +555,42 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     })),
     snapshot: async (uri, reader) => {
       const query = queryOf(list, uri);
-      const records = await rowsOf(query, reader);
-      shown.set(uri, new Set(records.map((one) => keyOf(one))));
+      // The URI is watched before the rows are read, so a change made while they
+      // are read is kept for this read rather than missed, and told against the
+      // rows it read. This read's list is its own: another one running for the
+      // same URI neither shares nor ends it.
+      const running: Reading = { keys: new Set<string>(), instances: new Map<string, { kind: ServedListKind; present: boolean }>() };
+      const runs = readingsOf(uri);
+      runs.add(running);
+      const done = (): void => {
+        runs.delete(running);
+        if (runs.size === 0 && reading.get(uri) === runs) reading.delete(uri);
+      };
+      let records: ListRow[];
+      try { records = await rowsOf(query, reader); }
+      catch (error) { done(); throw error; }
+      // The rows are added to what was sent there rather than replacing it: a
+      // read that answers late must not take away a row a quicker read put in.
+      const shownNow = shown.get(uri) ?? new Set<string>();
+      for (const one of records) shownNow.add(keyOf(one));
+      shown.set(uri, shownNow);
+      // What moved while the rows were read is told against them, and anything
+      // that moves while it is told joins this read. The URI is released only
+      // after that, so `watched` keeps protecting it: the host counts this
+      // subscriber only when this returns, and until then nobody else would.
+      try {
+        while (running.keys.size > 0 || running.instances.size > 0) {
+          for (const key of [...running.keys]) {
+            running.keys.delete(key);
+            tell(uri, key, await find(key, undefined));
+          }
+          for (const [id, move] of [...running.instances]) {
+            running.instances.delete(id);
+            await tellInstance(uri, move.kind, id, move.present);
+          }
+        }
+      }
+      finally { done(); }
       return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
     },
     operations: {
