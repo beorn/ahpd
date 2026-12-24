@@ -737,6 +737,67 @@ it('refuses a folder whose link leads out of the trusted one', async () => {
 });
 
 /*
+ * Whatever starts this host names the places no agent may work in - the
+ * machine's secrets list is the launcher's to know, and this host must not keep
+ * a copy of it. A folder the owner allowed that is one of those places, lies
+ * inside one, or holds one is not trusted, whichever way it reached the list.
+ */
+it('refuses the owner\'s folder when it is a place the launcher refused', async () => {
+  const host = serving({
+    rootConfigStore: { read: () => ({ trustedFolders: [A, B], refusedPlaces: [A] }), write: () => {} },
+  });
+  const bo = await host.signedIn('bo');
+  await opening(bo, 'owner-refused', A);
+  await settle();
+  expect(about(host.told(), A)).toBe(false);
+  // A folder beside it, touching no place, is still the owner's to allow.
+  await opening(bo, 'owner-kept', B);
+  await settle();
+  expect(about(host.told(), B)).toBe(true);
+});
+
+it('refuses the owner\'s folder when it lies inside a refused place, or holds one', async () => {
+  const inside = serving({
+    folders: [AB, A],
+    rootConfigStore: { read: () => ({ trustedFolders: [AB], refusedPlaces: [A] }), write: () => {} },
+  });
+  const bo = await inside.signedIn('bo');
+  await opening(bo, 'owner-inside', AB);
+  await settle();
+  expect(about(inside.told(), AB)).toBe(false);
+
+  // The folder above a place would let an agent reach it, so it is refused too.
+  const holding = serving({
+    folders: [DIR, A],
+    rootConfigStore: { read: () => ({ trustedFolders: [DIR], refusedPlaces: [A] }), write: () => {} },
+  });
+  const ana = await holding.signedIn('bo');
+  await opening(ana, 'owner-holding', DIR);
+  await settle();
+  expect(about(holding.told(), DIR)).toBe(false);
+});
+
+/*
+ * The places are the launcher's, not a client's: a push naming them is not
+ * applied and the echo carries what the host holds, as the owner's folders do.
+ */
+it('does not take the refused places from a client push', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A], refusedPlaces: [] }), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await settle();
+  await bo.handle({
+    method: 'dispatchAction',
+    params: { channel: ROOT, action: { type: 'root/configChanged', config: { refusedPlaces: [A] } } },
+  });
+  await settle();
+  await opening(bo, 'owner-still', A);
+  await settle();
+  expect(about(host.told(), A)).toBe(true);
+  const root = (await bo.handle({ method: 'subscribe', params: { channel: ROOT } })) as { snapshot: { state: { config: { values: Record<string, unknown> } } } };
+  expect(root.snapshot.state.config.values.refusedPlaces).toEqual([]);
+});
+
+/*
  * Only the owner's terminal writes the key. A client's push naming it is not
  * applied, and the echo carries what the host holds, as a daemon key's echo
  * carries the port's answer - a settings editor re-pushes every property it

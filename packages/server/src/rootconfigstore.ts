@@ -38,15 +38,20 @@ interface StateFile {
 }
 
 /*
- * The root config keys this host's owner writes, and no client does.
+ * The root config keys no client writes, and the store leaves to the file.
  *
  * `trustedFolders` is @cto's #41592 setting: the folders the person who runs
- * this computer allows an agent to work in, written by their own terminal. The
- * store keeps the file's copy of such a key at every write, because a daemon
- * holds what it read at its start and would otherwise write that back over a
- * change the CLI made since.
+ * this computer allows an agent to work in, written by their own terminal.
+ * `refusedPlaces` is the launcher's and comes from its environment at each
+ * start, so what the file holds is never what the host acts on; it is kept
+ * here all the same, because a write of ours has no business deleting a line a
+ * person put in their own file.
+ *
+ * The store keeps the file's copy of such a key at every write, because a
+ * daemon holds what it read at its start and would otherwise write that back
+ * over a change the CLI made since.
  */
-export const OWNER_KEYS: readonly string[] = ['trustedFolders'];
+export const OWNER_KEYS: readonly string[] = ['trustedFolders', 'refusedPlaces'];
 
 /** Whether a key is the owner's own, written at their terminal and by no client. */
 export const isOwnerKey = (key: string): boolean => OWNER_KEYS.includes(key);

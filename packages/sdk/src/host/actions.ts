@@ -15,7 +15,7 @@ import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, is
 import { chatAction, chatFlag, readAggregate, sessionFlag } from './chatactions.js';
 import { HOSTS_OWN } from './common.js';
 import { AUTO_ARCHIVE_KEY, AUTO_DELETE_KEY } from './sessionlifecycle.js';
-import { accountKey, RESTART_KEY } from './root.js';
+import { accountKey, HOST_OWNED_KEYS, RESTART_KEY } from './root.js';
 import { claimOf } from './terminals.js';
 import { writerOf } from './resourceannotations.js';
 import { SANDBOX_PROFILE_KEY, SANDBOX_ROOT_KEY } from '../types/sandbox.js';
@@ -451,10 +451,12 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
        * property it draws on a save, and a refusal would fail a save that
        * changed something else.
        */
-      if (Object.hasOwn(config, 'trustedFolders') || action.replace === true) {
-        const held = rootConfig.trustedFolders;
-        if (held === undefined) delete said.trustedFolders;
-        else said.trustedFolders = held;
+      if (HOST_OWNED_KEYS.some((key) => Object.hasOwn(config, key)) || action.replace === true) {
+        for (const key of HOST_OWNED_KEYS) {
+          const held = rootConfig[key];
+          if (held === undefined) delete said[key];
+          else said[key] = held;
+        }
       }
       /**
        * The host's own half, applied and echoed.
@@ -503,7 +505,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
          * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentHostStateManager.ts#L2881-L2899
          * https://github.com/microsoft/vscode/blob/8fb60541db0e1a371ea40157e0f58951ae4a485d/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSettingsFileSystemProvider.ts#L52-L67
          */
-        const ours = Object.fromEntries(Object.entries(config).filter(([key]) => !daemonKey(key) && key !== RESTART_KEY && key !== 'trustedFolders'));
+        const ours = Object.fromEntries(Object.entries(config).filter(([key]) => !daemonKey(key) && key !== RESTART_KEY && !HOST_OWNED_KEYS.includes(key)));
         const into = (target: Record<string, unknown>, from: Record<string, unknown>): void => {
           for (const [key, value] of Object.entries(from)) {
             // `undefined` is how a key is taken back, and JSON has no such

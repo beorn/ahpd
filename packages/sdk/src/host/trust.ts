@@ -125,6 +125,17 @@ export const mayTrust = (who: PluginStarts | undefined, folder: string): boolean
   });
 };
 
+/**
+ * Whether two paths are one folder or either lies inside the other, once both
+ * are settled: what a folder must not be to be allowed beside a refused place.
+ */
+export const overlaps = (one: string, two: string): boolean => {
+  const left = settled(one);
+  const right = settled(two);
+  if (left === undefined || right === undefined) return false;
+  return under(left, right) || under(right, left);
+};
+
 /** Whether two paths name the same folder, once both are settled. */
 export const sameFolder = (one: string, two: string): boolean => {
   const left = settled(one);

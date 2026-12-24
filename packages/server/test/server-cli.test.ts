@@ -155,6 +155,20 @@ describe('the flags of a run', () => {
   }, 20000);
 
   /*
+   * The places no agent may work in come from the launcher, not from a file,
+   * and the count is always said: zero is a fact a person can see rather than
+   * an absence they have to read as one.
+   */
+  it('says how many places the launcher refused, and zero when none', async () => {
+    const args = ['--stdio', '--config-file', config, '--port', '0', '--connection-token', 'secret1234', '--plugin', BACKEND, '--automations', 'memory', '--sessions', 'memory', '--no-update-check'];
+    const some = await cli(args, { env: { AHPD_REFUSED_PLACES: '/a:/b' } });
+    expect(some.code).toBe(0);
+    expect(some.stderr).toContain('refused places 2');
+    const none = await cli(args, { env: { AHPD_REFUSED_PLACES: '' } });
+    expect(none.stderr).toContain('refused places 0');
+  }, 20000);
+
+  /*
    * The session tools are two keys, and the line takes both: the switch as a
    * flag and `--no-session-tools` for the off, and the providers as a list of
    * its own. A bare provider word is the assertion - a flag whose value was

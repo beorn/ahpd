@@ -40,7 +40,7 @@ import type { PermissionRules, ToolApproval } from './permissions.js';
 import { vscodeRootProperties } from '../vscoderootconfig.js';
 import { PENDING_CONFIRMATION_FIELDS } from '../types/agent.js';
 import type { PendingConfirmation } from '../types/agent.js';
-import { sameFolder, trusted } from './trust.js';
+import { overlaps, sameFolder, trusted } from './trust.js';
 import { isWorktreeUnderRepository } from '../repo/worktrees.js';
 import { approvalSetting, filePersonRules, personOf } from '../access/personrules.js';
 import { BASELINE_TURN } from '../types/changes.js';
@@ -1687,7 +1687,17 @@ export function createSpawn(ctx: HostContext): Spawn {
      * machine's, so it answers for every start, whoever's it is; only the
      * pushed `workspaceTrust` below is a window's, and gated by `startTrusts`.
      */
+    /*
+     * The places whatever started this host refuses, read as the folders they
+     * name: a folder that is one, lies inside one, or holds one is never the
+     * owner's to allow, whatever a hand-written list says.
+     */
+    const refusedHere = (folder: string): boolean => {
+      const places = ctx.rootConfig.refusedPlaces;
+      return Array.isArray(places) && places.some((one) => typeof one === 'string' && overlaps(one, folder));
+    };
     const ownerTrusts = (folder: string): boolean => {
+      if (refusedHere(folder)) return false;
       const folders = ctx.rootConfig.trustedFolders;
       return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && sameFolder(one, folder));
     };

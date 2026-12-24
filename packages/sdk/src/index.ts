@@ -26,7 +26,7 @@
 export { createHost, HOST_CLOSE_WAIT_MS, ROOT, refusalReason } from './host.js';
 export { ownsSession } from './host/gate.js';
 // The one reading of a path for trust, so a writer and the host agree on it.
-export { settled } from './host/trust.js';
+export { overlaps, settled } from './host/trust.js';
 export { subagentChatUri } from './host/channels.js';
 export { eachPreset, foldHostOptions, grantsRequiredBy, pluginHost, raise, routeOf, routePrefix, AGENT_CLASH, ROUTE_ROOT } from './plugins/plugins.js';
 export { frozenCopy, deepFreeze } from './utils/frozen.js';

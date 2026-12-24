@@ -57,6 +57,10 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
     let text = `${statusLine(found)}\n`;
     if (found.paths.length > 0) text += `sessions in ${found.paths.join(', ')}\n`;
     if (found.startFolder !== undefined) text += `start folder ${found.startFolder}\n`;
+    // How many places the launcher refused this run, shown as a count so that
+    // an empty list is visible rather than absent (#41592).
+    const refused = 'refusedPlaces' in found ? found.refusedPlaces : undefined;
+    if (refused !== undefined) text += `refused places ${String(refused)}\n`;
     // @cto's fourth condition for #41592: the folders the owner trusts are where
     // a person reads this host's settings. They are the file's, and a daemon
     // that runs holds the list it read at its start, which a write says.
@@ -79,6 +83,7 @@ export const declareStatus = (registry: Registry<object>, served?: ServedFacts):
       url: found.url,
       paths: found.paths,
       ...(folders.length === 0 ? {} : { trustedFolders: folders }),
+      ...(refused === undefined ? {} : { refusedPlaces: refused }),
       ...(found.startFolder === undefined ? {} : { startFolder: found.startFolder }),
       startedAt: found.startedAt,
       ...(found.automations === undefined ? {} : { automations: found.automations }),

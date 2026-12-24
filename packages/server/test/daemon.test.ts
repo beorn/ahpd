@@ -158,6 +158,12 @@ describe('recordOf', () => {
     expect(recordOf(ANNOUNCED, 42, 'abc').skipped).toBeUndefined();
   });
 
+  it('counts the places the launcher refused, zero included, and no field when the line is absent', () => {
+    expect(recordOf(`${ANNOUNCED}refused places 0\n`, 42, 'abc').refusedPlaces).toBe(0);
+    expect(recordOf(`${ANNOUNCED}refused places 5\n`, 42, 'abc').refusedPlaces).toBe(5);
+    expect(recordOf(ANNOUNCED, 42, 'abc').refusedPlaces).toBeUndefined();
+  });
+
   it('carries the control it is given, and no field when it is given none', () => {
     const control: Control = { pipe: '\\\\.\\pipe\\ahpd-abc', connectionToken: 'def' };
     expect(recordOf(ANNOUNCED, 42, 'abc', undefined, control).control).toEqual(control);
