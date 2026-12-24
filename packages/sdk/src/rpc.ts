@@ -262,14 +262,6 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
     return queued > bound.limit() ? queued : undefined;
   };
 
-  const close = (code?: number, reason?: string): void => {
-    for (const [id, held] of [...waiting]) {
-      waiting.delete(id);
-      held.settle(new RpcClosed(held.method));
-    }
-    wire.close(code, reason);
-  };
-
   const peer: Peer = {
     send: (message) => {
       if (!wire.isOpen()) return;
@@ -360,7 +352,15 @@ export function createPeer(wire: Wire, bounding?: Bounding): Peer {
         failure.data,
       ));
     },
-    close,
+    close: (code, reason) => {
+      // Everything in flight, before the socket goes: a promise left pending
+      // on a dead connection never settles at all.
+      for (const [id, held] of [...waiting]) {
+        waiting.delete(id);
+        held.settle(new RpcClosed(held.method));
+      }
+      wire.close(code, reason);
+    },
     // Reported rather than kept: what the socket holds is the socket's own
     // number, and it moves with what the client reads.
     buffered: () => wire.buffered?.(),

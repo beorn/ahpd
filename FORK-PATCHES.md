@@ -144,7 +144,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `b08a80d50` · each plugin refusal (start and reload, an id configured twice included) and the `No backend is loaded` line log at `error`, not `info`, so a host serving less than its configuration names is seen at start, not at its first wake (hh #43194, @cto b521d0b6). The daemon still starts without a backend (upstream's `the-daemon-bundles-no-agent-and-starts-without-one`); a skipped plugin's row on `x-ahpd-plugins` already carries its error alert. Upstream candidate: small, behaviour-only.
 
 ### SDK: revoked principals lose live access
-- `04aa08292`, `c3b258baf`, `331c13ae0` · #39634 · [upstream PR #580](https://github.com/ahpio/ahpd/pull/580) closes removed principals' WebSockets with `4403 principal-removed` and rechecks a queued principal before dispatch. Shared host turns already running continue. The integration uses upstream's socket close API and retains the fork's relayed-client cleanup and checks for joined work.
+- `04aa08292`, `c3b258baf`, `331c13ae0` · #39634 · the code is upstream's since 0.18.0 ([upstream PR #580](https://github.com/ahpio/ahpd/pull/580)). Only two tests stay ours, because upstream has no case for them: a removed person's dev-container relay ends (`container-relay.test.ts`), and a shared turn already running completes (`host-senders.test.ts`).
 - `159ecd2ad`, `fb2e8b6fc`, `0c4810bb4`, `c144eb6de` · #39712 · [upstream PR #588](https://github.com/ahpio/ahpd/pull/588) uses the same standing-check request and adds configurable retries and reconnection. The integration retains the fork's backend-handoff check. It refuses an explicitly unknown sender and holds work pending when the hub cannot answer. An empty retry schedule still makes one standing check.
 
 ### SDK: one access model — actor, resource, rule, one checkpoint, one audit
@@ -296,9 +296,6 @@ is outside the fork commit count.
 
 ### Plugins: service identity
 - `88f113085`, `379acf190` · delegate plugin service identity to exact source bindings, and prove record refs cannot recover the startup credential · #35090 · not upstreamable: reads `HAB_ID_TOKEN_FILE`/`AHPD_SERVICE_TOKEN_FILE`, the token files hab writes; `serviceIdentityEnvironment` does not exist upstream
-
-### Host: agent terminals
-- `3816350c8` · #38983 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) sets `VSCODE_AGENT_ZSH_FIXUPS=1` on zsh session terminals. The fork also accepts terminals without a session claim.
 
 ### Test infrastructure
 - `0535e7929`, `bb37b23c8` · detect checkout Git mutations during ahpd tests, and isolate ahpd workspaces from ancestor Git discovery · #37182 · upstream ask not written (tests only; `AHPD_TEST_REPOSITORY` absent upstream)

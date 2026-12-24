@@ -510,7 +510,7 @@ export function createTerminal(
    * (https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostTerminalManager.ts#L339-L343).
    */
   if (options.preventShellHistory === true) environment.VSCODE_PREVENT_SHELL_HISTORY = '1';
-  if (claim?.kind === 'session' && (file === 'zsh' || file === 'zsh.exe')) environment.VSCODE_AGENT_ZSH_FIXUPS = '1';
+  if (claim.kind === 'session' && (file === 'zsh' || file === 'zsh.exe')) environment.VSCODE_AGENT_ZSH_FIXUPS = '1';
   if (options.nonInteractive === true) {
     environment.LC_ALL = 'C.UTF-8';
     environment.PAGER = '';
