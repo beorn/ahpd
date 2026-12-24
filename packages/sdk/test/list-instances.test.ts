@@ -113,6 +113,79 @@ it('sends the rows of an instance that came, and removes those of one that went'
   expect(sent.filter((one) => one.action['type'] === 'x-ahpd-tickets/removed').map((one) => one.action)).toEqual([{ type: 'x-ahpd-tickets/removed', id: '18432', instance: 'prod' }]);
 });
 
+it('says removed only the rows of the instance that went, not another kind\'s rows of one it shares', async () => {
+  const { host, contribution } = pluginHost('desk', context());
+  host.registerList({ name: 'ticket', channel: 'x-ahpd-tickets', title: 'Tickets', instances: true });
+  const kind = (name: string, id: string): ListKindHandle => host.registerKind({
+    channel: 'x-ahpd-tickets', name, title: name, schema: { type: 'object', properties: { title: { type: 'string' } } },
+    rows: { list: () => [{ id, record: { title: name } }], read: (one) => (one === id ? { id, record: { title: name } } : undefined) },
+    invoke: () => undefined,
+  });
+  const desk = kind('desk-ticket', '18432');
+  const chat = kind('chat', '9');
+  desk.addInstance({ id: 'prod', title: 'Desk', owner: 'host' });
+  chat.addInstance({ id: 'prod', title: 'Desk', owner: 'host' });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  expect(folded.problems).toEqual([]);
+  const list = folded.options.channels!['x-ahpd-tickets'] as ServedChannel;
+  const sent: Record<string, unknown>[] = [];
+  list.publish = (_uri, action) => { if (action['type'] !== 'x-ahpd-tickets/instances') sent.push(action); };
+  list.subscribers = () => [{ client: 'c1', reader: undefined }];
+  const settle = async (): Promise<void> => { for (let n = 0; n < 40; n += 1) await Promise.resolve(); };
+  const state = await list.channel.snapshot('x-ahpd-tickets://', undefined, 'c1') as { records: { id: string }[] };
+  expect(state.records.map((one) => one.id)).toEqual(['18432', '9']);
+  // One kind losing the instance does not take the other kind's row of it: that row is still listed, so it stays
+  // with the reader and only the row the instance really took with it is said gone.
+  chat.removeInstance('prod');
+  await settle();
+  expect(sent).toEqual([{ type: 'x-ahpd-tickets/removed', id: '9', instance: 'prod' }]);
+});
+
+it('keeps a row whose instance comes back while another kind is still being asked for it', async () => {
+  const { host, contribution } = pluginHost('desk', context());
+  host.registerList({ name: 'ticket', channel: 'x-ahpd-tickets', title: 'Tickets', instances: true });
+  let hold = false;
+  const waiting: (() => void)[] = [];
+  /** One kind that shares `prod` with the other; the slow one makes the other kind's read of its row wait. */
+  const kind = (name: string, id: string, slow: boolean): ListKindHandle => host.registerKind({
+    channel: 'x-ahpd-tickets', name, title: name, schema: { type: 'object', properties: { title: { type: 'string' } } },
+    rows: {
+      list: () => [{ id, record: { title: name } }],
+      read: async (one) => {
+        if (slow && hold) await new Promise<void>((resolve) => { waiting.push(resolve); });
+        return one === id ? { id, record: { title: name } } : undefined;
+      },
+    },
+    invoke: () => undefined,
+  });
+  const desk = kind('desk-ticket', '18432', false);
+  const chat = kind('chat', '9', true);
+  const prod = { id: 'prod', title: 'Desk', owner: 'host' };
+  desk.addInstance(prod);
+  chat.addInstance(prod);
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  expect(folded.problems).toEqual([]);
+  const list = folded.options.channels!['x-ahpd-tickets'] as ServedChannel;
+  const sent: Record<string, unknown>[] = [];
+  list.publish = (_uri, action) => { if (action['type'] !== 'x-ahpd-tickets/instances') sent.push(action); };
+  list.subscribers = () => [{ client: 'c1', reader: undefined }];
+  const settle = async (): Promise<void> => { for (let n = 0; n < 40; n += 1) await Promise.resolve(); };
+  await list.channel.snapshot('x-ahpd-tickets://', undefined, 'c1');
+  // The Desk kind loses the instance and gets it back at once, while the chat kind is still being asked for its row.
+  hold = true;
+  desk.removeInstance('prod');
+  await settle();
+  desk.addInstance(prod);
+  await settle();
+  hold = false;
+  for (const release of waiting.splice(0)) release();
+  await settle();
+  // The row was there again before the ask answered, so it is in the list as it stands: the reader keeps it, and the
+  // only thing said is that the instance's row came.
+  expect(sent.filter((one) => one['type'] === 'x-ahpd-tickets/removed')).toEqual([]);
+  expect(sent.filter((one) => one['type'] === 'x-ahpd-tickets/added').map((one) => one['id'])).toEqual(['18432']);
+});
+
 it('refuses an instance id with a slash, and an instance on a list without instances', () => {
   const { handle } = served();
   expect(() => handle.addInstance({ id: 'a/b', title: 'x' })).toThrow(/addInstance.*no slash/);

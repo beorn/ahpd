@@ -408,8 +408,16 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         servedChannel.publish?.(uri, { type: `${scheme}/instances`, instances: instancesFor(one.reader) }, { to: one.client, visible: (reader) => reader?.id === one.reader?.id });
       }
       if (!present) {
+        // Another kind can hold the same instance: a row it still lists is not gone with this one, so each key this
+        // instance had is asked for, and only the one nothing answers for is said removed.
         for (const key of [...ids]) {
           if (!key.startsWith(`${id}/`)) continue;
+          let found = await find(key, undefined);
+          // The instance can come back while each key is asked for, and then this row is there again: ask once more
+          // rather than take a row from the reader that nothing took from it.
+          if (found === undefined && kind.instances?.get(id) !== undefined) found = await find(key, undefined);
+          // A `changed()` that said this row gone while it was asked for has already taken it out of the set.
+          if (found !== undefined || !ids.has(key)) continue;
           ids.delete(key);
           send(uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
         }

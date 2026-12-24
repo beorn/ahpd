@@ -279,8 +279,10 @@ Upstream status is one of:
   first one's. Nothing waits between that answer and what moved being said, so no change lands in the gap. An
   instance that comes or goes while the read runs makes it read the rows again before it answers - and again when one
   goes while a noted row is being read again - at most three times and then a warning, so the answer is the list as
-  it stands and no row is said gone because another kind lost the instance it shared (@fixer/hab 252f81b6, H to J) ·
-  #42497 steps 6 and 7 (step 7 first and step 6 with it,
+  it stands and no row is said gone because another kind lost the instance it shared (@fixer/hab 252f81b6, H to J),
+  and an instance that goes is said gone only for its own kind's rows, a row another kind still lists of it staying
+  with the reader, and a key whose instance came back while it was being asked for is asked again rather than said
+  gone · #42497 steps 6 and 7 (step 7 first and step 6 with it,
   @cpo/hightea 2026-12-23 16:51 PST; both in our own fork, never a wrapper; @cto 422e1a52 answered 2026-12-24
   06:08 PST: normal PASS is enough for the one optional field, name right, one line on the SDK's `ListKind` doc and
   the ledger row kept) · upstream ask not written
