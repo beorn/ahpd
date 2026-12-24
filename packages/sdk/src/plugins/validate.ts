@@ -1278,6 +1278,13 @@ export const checkListKind = (value: unknown, by: string): { channel: string; na
     throw new Error(miss(by, method, 'schema', 'an object, the JSON Schema a client draws the form from'));
   }
   if (typeof object.invoke !== 'function') throw new Error(miss(by, method, 'invoke', 'a function the host calls'));
+  // A kind either is read-only or is not, and the host lists the three on the kinds that are not. A declaration
+  // that is not `true` would be a kind half read-only, so it is refused here rather than read as one or the other
+  // (#42497 step 6). An operation of those three cannot be declared at all - `checkKindOperations` refuses the ids
+  // every kind's channel serves - so no read-only kind can be given one to list.
+  if (object.readOnly !== undefined && object.readOnly !== true) {
+    throw new Error(miss(by, method, 'readOnly', 'true, or nothing'));
+  }
   const rows = asObject(object.rows, by, method, 'rows');
   for (const member of ['list', 'read']) {
     if (typeof rows[member] !== 'function') throw new Error(miss(by, method, `rows.${member}`, 'a function the host calls'));

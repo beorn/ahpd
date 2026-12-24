@@ -138,7 +138,7 @@ export interface ListKind {
   class?: 'data' | 'runtime';
   /** The fields a row has, as JSON Schema with AHP's `enumLabels`. Create and update take it as their form. */
   schema: Record<string, unknown>;
-  /** The kind's own verbs, beside the create, update and remove the host lists for every kind. */
+  /** The kind's own verbs, beside the create, update and remove the host lists for every kind that is not read-only. */
   operations?: KindOperation[];
   /**
    * A kind whose rows a person reads and not changes (#42497 step 6).
@@ -147,6 +147,10 @@ export interface ListKind {
    * so a reader is never offered a change the kind cannot make, and the one
    * command has none to run. The kind's own operations are still listed where
    * it declares them, for what a reader may do without changing a row.
+   *
+   * `registerKind` refuses a value that is not `true`, and declares none of
+   * the three for any kind: a kind that declared one and this field would be
+   * refused, never half read-only.
    */
   readOnly?: true;
   /** Which fields hold the URI of a row of another list. Kept, and served by a later step. */

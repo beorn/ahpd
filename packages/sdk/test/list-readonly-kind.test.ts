@@ -99,3 +99,28 @@ it('still runs an operation a read-only kind declares itself', async () => {
   await expect(invoke('reading/refresh', { target: { id: 'r-1' } })).resolves.toBeDefined();
   expect(invoked).toEqual(['refresh']);
 });
+
+/** A host with nothing on it but the one kind each test asks to register. */
+const emptyHost = () => pluginHost('todos', context()).host;
+
+it('refuses a readOnly that is not `true`, rather than read it as one or the other', () => {
+  const host = emptyHost();
+  const kind = {
+    channel: 'x-ahpd-todos', name: 'reading', title: 'Reading', schema: ROW_SCHEMA,
+    rows: { list: () => [], read: () => undefined }, invoke: () => undefined,
+  };
+  expect(() => host.registerKind({ ...kind, readOnly: true })).not.toThrow();
+  expect(() => host.registerKind({ ...kind, name: 'half', readOnly: false } as never)).toThrow(/readOnly/);
+});
+
+it('refuses a read-only kind that declares one of the three it would not list', () => {
+  const host = emptyHost();
+  // The ids every kind's channel serves are refused for any kind, read-only or not: a kind cannot be given a
+  // create, update or remove to half-list, so `readOnly` never stands beside one.
+  for (const id of ['create', 'update', 'remove']) {
+    expect(() => host.registerKind({
+      channel: 'x-ahpd-todos', name: `reading-${id}`, title: 'Reading', schema: ROW_SCHEMA, readOnly: true,
+      operations: [{ id }], rows: { list: () => [], read: () => undefined }, invoke: () => undefined,
+    } as never)).toThrow(new RegExp(`operation ${id}`));
+  }
+});

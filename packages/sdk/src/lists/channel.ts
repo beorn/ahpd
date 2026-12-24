@@ -330,15 +330,28 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   };
 
   /**
-   * The URIs whose first read is running now, with the keys a change named while it ran (#42497 step 7).
+   * One read of a list running now, and what a change named while it ran (#42497 step 7).
    *
    * A subscriber is not on the watch list until its snapshot is answered, so `shown` cannot hold it yet: a change
    * that lands between the query and the answer was published to nobody and was in the snapshot only if it landed
    * before the kind's own read. Such a change is published here, for this URI alone, and the host reads its
    * sequence number before it asks for the snapshot (`host/snapshots.ts`), so what is published while the read
    * runs is replayed to that subscriber after it, where a key named twice is taken by id.
+   *
+   * One entry per read, not per URI: two readers of one URI read at two moments, and the second read's keys are
+   * not the first's. Each key and instance a read was told about is kept, so what it answers is the rows it
+   * listed, plus the rows that arrived after its own read, less the rows that went while it ran.
    */
-  const reading = new Map<string, Set<string>>();
+  interface RunningRead {
+    uri: string;
+    /** The keys published as added or changed for this read. */
+    added: Set<string>;
+    /** The keys published as removed for this read. */
+    removed: Set<string>;
+    /** The instances that went away while this read ran. */
+    gone: Set<string>;
+  }
+  const reading = new Set<RunningRead>();
 
   /** The URIs a subscriber is on now; one nobody watches any more is forgotten. */
   const watched = (): string[] => {
@@ -357,10 +370,30 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     const found = await find(key, undefined);
     const { instance, id } = partsOf(key);
     const held = instance === undefined ? undefined : found?.kind.instances?.get(instance);
-    // A URI being read now is told too, into the keys this read has seen so far (see `reading`).
-    const targets: { uri: string; ids: Set<string> }[] = watched().map((uri) => ({ uri, ids: shown.get(uri)! }));
-    for (const [uri, ids] of reading) if (!shown.has(uri)) targets.push({ uri, ids });
-    for (const { uri, ids } of targets) {
+    /*
+     * A read running now is told about a key whether or not it has seen it, and in both directions: a row that
+     * went while the read ran may still be in the rows that read took, and a row that arrived after them is only
+     * in the reader's list because it is published here (see `reading`).
+     */
+    for (const run of reading) {
+      let query: ListQuery;
+      try { query = queryOf(list, run.uri); }
+      catch { continue; }
+      const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
+      if (belongs) {
+        const type = run.added.has(key) ? 'changed' : 'added';
+        run.added.add(key);
+        run.removed.delete(key);
+        send(run.uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
+        continue;
+      }
+      if (run.removed.has(key)) continue;
+      run.added.delete(key);
+      run.removed.add(key);
+      send(run.uri, { type: `${scheme}/removed`, id, ...(instance === undefined ? {} : { instance }) }, held);
+    }
+    for (const uri of watched()) {
+      const ids = shown.get(uri)!;
       let query: ListQuery;
       try { query = queryOf(list, uri); }
       catch { continue; }
@@ -388,6 +421,39 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
    */
   const instanceMoved = async (kind: ServedListKind, id: string, present: boolean): Promise<void> => {
     const instance = kind.instances?.get(id);
+    /*
+     * A read running now is told the same way: an instance that went while it ran may still be in the rows it
+     * took, and one that came is in its list only through the rows published here.
+     */
+    for (const run of reading) {
+      let query: ListQuery;
+      try { query = queryOf(list, run.uri); }
+      catch { continue; }
+      if (!present) {
+        run.gone.add(id);
+        for (const key of [...run.added]) {
+          if (!key.startsWith(`${id}/`)) continue;
+          run.added.delete(key);
+          run.removed.add(key);
+          send(run.uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
+        }
+        continue;
+      }
+      if (instance === undefined || !takesPart(list, kind, query)) continue;
+      if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) continue;
+      let rows: ListRow[];
+      try { rows = await kind.rows.list(query, id, undefined); }
+      catch (error) {
+        warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
+        continue;
+      }
+      for (const row of rows) {
+        const key = `${id}/${row.id}`;
+        run.added.add(key);
+        run.removed.delete(key);
+        send(run.uri, { type: `${scheme}/added`, ...served(kind, { ...row, instance: id }) }, instance);
+      }
+    }
     for (const uri of watched()) {
       const ids = shown.get(uri)!;
       // Each subscriber is told the instances they may read.
@@ -519,15 +585,33 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       // #42497 step 7: this URI is read for from the first byte of the snapshot, though it is not on the watch
       // list until the answer is sent, so a row that moves while the rows are read is published and replayed
       // after the snapshot rather than dropped until it moves again.
-      reading.set(uri, new Set());
+      const run: RunningRead = { uri, added: new Set(), removed: new Set(), gone: new Set() };
+      reading.add(run);
       let records: ServedRow[];
       try {
         records = await rowsOf(query, reader);
       }
       finally {
-        reading.delete(uri);
+        reading.delete(run);
       }
-      shown.set(uri, new Set(records.map((one) => keyOf(one))));
+      /*
+       * The keys this reader holds once the snapshot and everything published while it ran are both taken: the
+       * rows it listed, plus what arrived after them, less what went while it ran, less every row of an instance
+       * that went away. A second read of this URI is still on the list, and its keys are this list's too.
+       */
+      const subscribers = servedChannel.subscribers?.(uri) ?? [];
+      const before = subscribers.length > 0 ? shown.get(uri) : undefined;
+      const keys = new Set<string>(before ?? []);
+      for (const one of records) keys.add(keyOf(one));
+      for (const key of run.added) keys.add(key);
+      for (const key of run.removed) keys.delete(key);
+      for (const key of [...keys]) {
+        const parts = partsOf(key);
+        if (parts.instance === undefined || parts.instance === '' || !run.gone.has(parts.instance)) continue;
+        keys.delete(key);
+        send(uri, { type: `${scheme}/removed`, id: parts.id, instance: parts.instance });
+      }
+      shown.set(uri, keys);
       return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
     },
     operations: {
@@ -556,6 +640,12 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       },
       run: async (operation, target, input, reader) => {
         const { kind, added, name } = operationOf(operation);
+        // A read-only kind lists none of the three, and one asked for by id stops here rather than at the kind
+        // (#42497 step 6).
+        if (added === undefined && kind !== undefined && kind.readOnly === true
+          && (name === 'create' || name === 'update' || name === 'remove')) {
+          throw new RpcError(INVALID_PARAMS, `${list.name} is read-only: ${kind.name}/${name} is not an operation it lists`);
+        }
         const found = target === undefined ? undefined : await find(target, reader);
         if (target !== undefined && found === undefined) throw absentResource(list.name, `${list.name}://${target}`);
         // An added operation runs the adding plugin's invoke, and its processes are that plugin's.
