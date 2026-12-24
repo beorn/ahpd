@@ -1606,8 +1606,34 @@ export function createQuery(ctx: SessionContext): Query {
            * stopped at a limit does not.
            * https://github.com/microsoft/vscode/blob/d1a91b3af8869c37d4757aa959f0859b59c33265/src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts#L723-L739
            */
-          if (turn && wrong === undefined && [...ctx.toYield, ...ctx.yielded.values()].some((pending) => pending.turnId === running)) continue;
+          const unanswered = (): boolean => wrong === undefined
+            && [...ctx.toYield, ...ctx.yielded.values()].some((pending) => pending.turnId === running);
+          if (turn && unanswered()) continue;
           if (turn) {
+            /*
+             * The time from the send, on this host's own clock, as VS Code's
+             * pipeline completes a turn with its stopwatch from the send.
+             * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts#L684-L693
+             */
+            const attempt = Date.now() - ctx.startedAt;
+            /*
+             * Asked once the CLI has ended the turn, because it answers from
+             * the state the turn left, and before anything here says the end,
+             * because the turn can be stopped or steered until then. One that a
+             * stop ended meanwhile has ended, and the turn sent after it may be
+             * running. One that was steered stays open, as it would have been
+             * had the message come before the result: the result that names the
+             * message ends it, and asks again.
+             */
+            const figure = await askContext();
+            // The session's own `_meta` keeps the last one, for before the next turn.
+            if (figure !== undefined) ctx.contextFigure = figure;
+            if (ctx.active !== turn) {
+              ctx.interrupted = false;
+              ctx.sendNext();
+              continue;
+            }
+            if (unanswered()) continue;
             /*
              * Every turn that ends says how it ended.
              *
@@ -1619,12 +1645,6 @@ export function createQuery(ctx: SessionContext): Query {
              * reads the snapshot, and the snapshot is this.
              */
             turn.state = wrong !== undefined ? 'error' : 'complete';
-            /*
-             * The time from the send, on this host's own clock, as VS Code's
-             * pipeline completes a turn with its stopwatch from the send.
-             * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts#L684-L693
-             */
-            const attempt = Date.now() - ctx.startedAt;
             // The turn holds its time and usage across a resume, and its
             // usage and ending say this run's.
             const resumedFrom = ctx.resumedFrom;
@@ -1637,13 +1657,6 @@ export function createQuery(ctx: SessionContext): Query {
             // and the result's own main-loop count is then the best there is.
             const used = ctx.sum() ?? ctx.usageOf(message.usage, ctx.ran);
             const cost = ctx.costOf(message);
-            /*
-             * Asked once the turn has ended, because the CLI answers it from
-             * the state the turn left.
-             */
-            const figure = await askContext();
-            // The session's own `_meta` keeps the last one, for before the next turn.
-            if (figure !== undefined) ctx.contextFigure = figure;
             /*
              * The plan limits the login has reported so far, which are the
              * last event's windows and the last usage answer's.

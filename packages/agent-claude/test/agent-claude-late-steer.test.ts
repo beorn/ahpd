@@ -58,12 +58,14 @@ const sdk = vi.hoisted(() => {
     started: [] as Bag[],
     /** What the SDK's transcript reader returns. */
     messages: [] as Record<string, unknown>[],
+    /** What the CLI answers when asked for its context, where a case lets it be asked. */
+    context: undefined as (() => Promise<unknown>) | undefined,
     /** The uuids the session asked the CLI to cancel, and whether the CLI still held them. */
     cancelled: [] as string[],
     holds: true,
     reset() {
       state.held = []; state.wake = undefined; state.handed = []; state.started = []; state.messages = [];
-      state.cancelled = []; state.holds = true;
+      state.cancelled = []; state.holds = true; state.context = undefined;
     },
     push(...frames: Record<string, unknown>[]) {
       state.held.push(...frames);
@@ -94,6 +96,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
         }
       },
       interrupt: async () => {},
+      get getContextUsage() { return sdk.context; },
       // The SDK's request for the CLI's `cancel_async_message`, answering whether it still held the message.
       cancelAsyncMessage: async (uuid: string) => { sdk.cancelled.push(uuid); return sdk.holds; },
       setPermissionMode: async () => {},
@@ -340,6 +343,59 @@ it('answers a steering message the CLI runs after the turn\'s last answer inside
   expect(history(turns)).toEqual([[FIRST, 'complete', ALPHA_TEXT, 'user', ['ALPHA', `steer: ${BETA_TEXT}`, 'BETA']]]);
   // The turn is charged for both of the CLI's turns: the second result's running total.
   expect(((turns[0] as Bag).usage as Bag)?._meta).toMatchObject({ 'ahpd.cost': { amount: 0.00179864, currency: 'USD' } });
+});
+
+/**
+ * The late capture up to its first result, with the CLI asked for its context
+ * and not yet answering, the frames of the message sent late, and the answer.
+ */
+async function asked() {
+  const live = await opened();
+  const frames = fixture('claude-late-steer.jsonl');
+  const end = frames.findIndex((frame) => frame.type === 'result') + 1;
+  const queued = (frame: Record<string, unknown>): boolean => frame.type === 'command_lifecycle' && frame.command_uuid === LATE;
+  live.session.sendMessage(FIRST, ALPHA_TEXT);
+  await settle();
+  let answered = (): void => {};
+  sdk.context = () => new Promise<void>((resolve) => { answered = resolve; });
+  sdk.push(...frames.slice(0, end).filter((frame) => !queued(frame)));
+  await settle();
+  const answer = async (): Promise<void> => {
+    sdk.context = undefined;
+    answered();
+    await settle();
+  };
+  return { ...live, answer, rest: [...frames.slice(0, end).filter(queued), ...frames.slice(end)] };
+}
+
+it('answers a steering message that comes while the CLI is asked for its context at the end of the turn', async () => {
+  const { session, chat, before, answer, rest } = await asked();
+  expect(session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT })).toBe(true);
+  await settle();
+  expect(await lastSent()).toBe(LATE);
+  await answer();
+  sdk.push(...rest);
+  await settle();
+
+  expect(chat.filter((one) => one.type === 'chat/turnComplete' || one.type === 'chat/error')).toMatchObject([{ type: 'chat/turnComplete', turnId: FIRST }]);
+  const turns = replayed(before, chat).turns as Bag[];
+  expect(history(turns)).toEqual([[FIRST, 'complete', ALPHA_TEXT, 'user', ['ALPHA', `steer: ${BETA_TEXT}`, 'BETA']]]);
+  // Charged for both of the CLI's turns, as when the message comes before the first result.
+  expect(((turns[0] as Bag).usage as Bag)?._meta).toMatchObject({ 'ahpd.cost': { amount: 0.00179864, currency: 'USD' } });
+});
+
+it('leaves a turn stopped while the CLI is asked for its context as the stop ended it, and the turn sent after it running', async () => {
+  const { session, chat, answer } = await asked();
+  session.abort();
+  await settle();
+  session.sendMessage(GAMMA, GAMMA_TEXT);
+  await settle();
+  await answer();
+
+  expect(chat.some((one) => one.type === 'chat/turnComplete')).toBe(false);
+  const state = session.chatState() as Bag;
+  expect(history(state.turns as Bag[])).toEqual([[FIRST, 'cancelled', ALPHA_TEXT, 'user', ['ALPHA']]]);
+  expect((state.activeTurn as Bag | undefined)?.id).toBe(GAMMA);
 });
 
 /*
