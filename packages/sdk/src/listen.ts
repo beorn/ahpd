@@ -218,32 +218,6 @@ export const tokenAcceptedBy = (options: DoorOptions) => async (token: string): 
   return (await options.identify(token))?.principal !== undefined;
 };
 
-/**
- * The gate a page from another origin is refused under.
- *
- * A local agent host has no reason to accept a web page's origin: the pages it
- * serves itself are its own, and everything else that connects is a program,
- * which sends none. This is the defence that holds even when a token leaks,
- * because a page cannot read a 0600 file to present one.
- */
-export const FOREIGN_ORIGIN_GATE = '@gate/ws-foreign-origin';
-
-/** The origins a handshake may carry, read per request where a deployment names them. */
-const allowedOrigins = (options: ListenOptions, port: number): readonly string[] => {
-  if (typeof options.origins === 'function') return options.origins(port);
-  if (options.origins !== undefined) return options.origins;
-  // A page this host served itself is the one browser origin it must answer, and it is a loopback name at the
-  // port this listener bound.
-  return ['127.0.0.1', 'localhost', '[::1]']
-    .flatMap((one) => [`http://${one}:${port}`, `https://${one}:${port}`]);
-};
-
-/** The sentence a handshake from a page this host does not serve is refused with, or nothing. */
-export const foreignOrigin = (origin: string | null | undefined, allowed: readonly string[]): string | undefined =>
-  origin === null || origin === undefined || allowed.includes(origin)
-    ? undefined
-    : `${FOREIGN_ORIGIN_GATE}: this host does not answer a web page at ${origin}`;
-
 /** The sentence a refused token is answered with, on the handshake and on a plain request. */
 const TOKEN_REQUIRED = 'A connection token is required';
 
@@ -273,8 +247,9 @@ const SPEAKS_AHP = 'ahpd speaks the Agent Host Protocol over WebSocket';
 /**
  * The headers of a plain answer, and of the 403 that refuses a foreign origin.
  *
- * No `access-control-allow-origin`: a page served from anywhere could otherwise
- * fingerprint a local host by reading a 401, a 426 or a refusal.
+ * `content-type` alone, with no `access-control-allow-origin`, so a page of
+ * another site may not read the body: it cannot test a token, nor find a local
+ * host.
  */
 const PLAIN_HEADERS = { 'content-type': 'text/plain' } as const;
 
@@ -298,6 +273,37 @@ export const plainAnswer = async (door: Door, request: Request): Promise<Respons
   const { status, body, headers } = plainVerdict(await door(request.url, authorization), challengeFor(request.url, authorization));
   return new Response(body, { status, headers });
 };
+
+/**
+ * The origins a socket admits, whichever way the caller gave them.
+ *
+ * A list as it is; a function read per handshake, because the bound port is
+ * known only after the bind. Left out, the loopback names at the bound port,
+ * over `http` and `https`: a client on this machine reaches the socket by one
+ * of them.
+ */
+const originsOf = (options: ListenOptions, port: number): readonly string[] => {
+  const given = options.origins;
+  if (given !== undefined) return typeof given === 'function' ? given(port) : given;
+  const names = ['127.0.0.1', 'localhost', '[::1]'];
+  return names.flatMap((name) => [`http://${name}:${port}`, `https://${name}:${port}`]);
+};
+
+/**
+ * Why a handshake's `Origin` is not one this socket admits, or nothing.
+ *
+ * A page of another site is refused before the token, so it cannot even test
+ * a token against this port. No `Origin` is a caller outside a browser, and
+ * goes on to the door.
+ */
+const foreignOrigin = (origin: string | null, allowed: readonly string[]): string | undefined => {
+  if (origin === null) return undefined;
+  return allowed.includes(origin) ? undefined : origin;
+};
+
+/** The 403 a refused origin is answered with. */
+const foreignSentence = (origin: string): string =>
+  `@gate/ws-foreign-origin: this host does not answer a web page at ${origin}`;
 
 export async function listen(options: ListenOptions, onConnect: OnConnect): Promise<Listener> {
   const here = runtime();
@@ -328,10 +334,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
         // answered in full there and never signed in at this door. Without
         // one, it is answered by its token.
         if (!upgrading(request)) return options.request === undefined ? plainAnswer(identityOf, request) : options.request(request);
-        // Refused before the token, because a page's origin is not a credential question: a page that cannot be
-        // here asks nothing this host will answer, whatever it presents.
-        const page = foreignOrigin(request.headers.get('origin'), allowedOrigins(options, server.port));
-        if (page !== undefined) return new Response(page, { status: 403, headers: PLAIN_HEADERS });
+        // Refused before the token, so a page of another site is told in HTTP
+        // and never reaches the door.
+        const foreign = foreignOrigin(request.headers.get('origin'), originsOf(options, server.port));
+        if (foreign !== undefined) {
+          return new Response(foreignSentence(foreign), { status: 403, headers: PLAIN_HEADERS });
+        }
         // Refused before the upgrade, so an unauthorised client is told in
         // HTTP rather than handed a socket that closes on its first message.
         const identity = await identityOf(request.url, request.headers.get('authorization'));
@@ -432,8 +440,12 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
     const sockets = new Set<DenoSocket>();
     const server = Deno.serve({ port: options.port, hostname: host }, async (request, info) => {
       if (!upgrading(request)) return options.request === undefined ? plainAnswer(identityOf, request) : options.request(request);
-      const page = foreignOrigin(request.headers.get('origin'), allowedOrigins(options, server.addr.port));
-      if (page !== undefined) return new Response(page, { status: 403, headers: PLAIN_HEADERS });
+      // Refused before the token, so a page of another site is told in HTTP
+      // and never reaches the door.
+      const foreign = foreignOrigin(request.headers.get('origin'), originsOf(options, server.addr.port));
+      if (foreign !== undefined) {
+        return new Response(foreignSentence(foreign), { status: 403, headers: PLAIN_HEADERS });
+      }
       const identity = await identityOf(request.url, request.headers.get('authorization'));
       if (!identity.admitted) {
         return new Response(TOKEN_REQUIRED, {
@@ -523,11 +535,11 @@ export async function listen(options: ListenOptions, onConnect: OnConnect): Prom
     info: { req: NodeRequest },
     accept: (allow: boolean, code?: number, message?: string, headers?: Record<string, string>) => void,
   ): void => {
-    const bound = plain.address();
-    const port = typeof bound === 'object' && bound !== null ? bound.port : options.port;
-    const page = foreignOrigin(info.req.headers.origin, allowedOrigins(options, port));
-    if (page !== undefined) {
-      accept(false, 403, page, { 'Content-Type': 'text/plain' });
+    // Refused before the token, so a page of another site is told in HTTP and
+    // never reaches the door.
+    const foreign = foreignOrigin(info.req.headers.origin ?? null, originsOf(options, server.address()?.port ?? options.port));
+    if (foreign !== undefined) {
+      accept(false, 403, foreignSentence(foreign), { 'Content-Type': 'text/plain' });
       return;
     }
     void identityOf(info.req.url, info.req.headers.authorization ?? null).then((identity) => {
