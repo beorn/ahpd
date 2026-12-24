@@ -1,0 +1,124 @@
+# Not (yet) a client.
+id: visitors
+title: Visitantes
+description: Contato que não é cliente - cadastro, comercial, financeiro, IA ou voltar à identificação.
+entry: main
+
+nodes:
+  main:
+    type: ask
+    text: "Como podemos ajudar?"
+    menu: list                    # 5 options: a WhatsApp list (auto would pick it too)
+    button: Ver opções            # the text on the button that opens the list
+    options:
+      - key: signup
+        label: Fazer cadastro
+        description: Quero me tornar cliente
+        match: [{ type: contains, values: ["cadastro", "cadastrar", "contratar"] }]
+        next: signup_name
+      - key: sales
+        label: Falar com Comercial
+        description: Planos, preços e propostas
+        match: [{ type: contains, values: ["comercial", "vendas", "plano", "preço", "preco"] }]
+        next: to_sales
+      - key: finance
+        label: Falar com Financeiro
+        description: Pagamentos e cobranças
+        match: [{ type: contains, values: ["financeiro", "pagamento", "boleto"] }]
+        next: to_finance
+      - key: ai
+        label: Falar com a IA
+        description: Resposta imediata do assistente
+        match: [{ type: contains, values: ["ia", "assistente", "robô", "robo"] }]
+        next: to_ai
+      - key: back
+        label: Voltar
+        description: Já sou cliente, quero me identificar
+        match: [{ type: contains, values: ["voltar", "já sou cliente", "ja sou cliente"] }]
+        next: back
+    attempts: 3
+    on_invalid: { text: "Não entendi. Toque em \"Ver opções\" ou digite o número da opção." }
+    on_max: { text: "Vou te passar para um atendente.", next: to_sales }
+
+  # --- sign up --------------------------------------------------------------
+  signup_name:
+    type: ask
+    text: "Ótimo! Qual é o seu nome completo?"
+    options:
+      - key: name
+        match: [{ type: regex, pattern: "^[A-Za-zÀ-ÿ' ]{3,80}$" }]
+        var: contact.fullName
+        next: signup_email
+    attempts: 3
+    on_invalid: { text: "Envie só o seu nome, por favor." }
+    on_max: { next: to_sales }
+
+  signup_email:
+    type: ask
+    text: "Qual é o seu e-mail?"
+    options:
+      - key: email
+        match: [{ type: email }]
+        var: contact.email
+        next: signup_doc
+    attempts: 3
+    on_invalid: { text: "Esse e-mail não parece válido. Ex.: nome@empresa.com" }
+    on_max: { next: to_sales }
+
+  signup_doc:
+    type: ask
+    text: "E o seu CPF ou CNPJ?"
+    options:
+      - key: doc
+        match: [{ type: br_document }]
+        var: contact.document
+        next: signup_create
+    attempts: 3
+    on_invalid: { text: "CPF/CNPJ inválido. Confira os números e envie de novo." }
+    on_max: { next: to_sales }
+
+  signup_create:
+    type: tool
+    tool: crm_lead_create
+    params:
+      name: "{{contact.fullName}}"
+      phone: "{{contact.phone}}"
+      email: "{{contact.email}}"
+      document: "{{contact.document}}"
+    as: run.lead
+    on_error: to_sales         # the lead is still in the contact vars for the person who picks it up
+    next: signup_done
+    tags: [lead]
+
+  signup_done:
+    type: say
+    text: "Cadastro recebido, {{contact.fullName}}! Seu número de protocolo é {{run.lead.id}}."
+    next: signup_handoff
+
+  signup_handoff:
+    type: handoff
+    team: team:comercial
+    text: "Um consultor vai continuar com você por aqui."
+    note: "Novo cadastro {{run.lead.id}}: {{contact.fullName}}, {{contact.email}}, doc {{contact.document}}"
+
+  # --- hand over ------------------------------------------------------------
+  to_sales:
+    type: handoff
+    team: team:comercial
+    text: "Um consultor comercial vai te atender em instantes."
+
+  to_finance:
+    type: handoff
+    team: team:financeiro
+    text: "Vou te transferir para o financeiro."
+
+  to_ai:
+    type: handoff
+    bot: bot://exo
+    text: "Conectando você com a nossa IA..."
+    note: "Visitante (não cliente). Telefone {{contact.phone}}."
+
+  back:
+    type: flow
+    flow: identify
+    node: ask_doc              # straight to the document, not the phone lookup again

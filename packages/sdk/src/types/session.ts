@@ -2,6 +2,7 @@
 
 import type { ActionOrigin, MessageAttachment } from '@microsoft/agent-host-protocol';
 import type { Bag } from './common.js';
+import type { Owner } from './usage.js';
 import type { FileEdit } from './changes.js';
 import type { BoundTool } from './agent.js';
 import type { Account } from './probe.js';
@@ -425,6 +426,13 @@ export interface SteeringMessage {
 export interface TurnOptions {
   /** What the host wants said on this turn. Empty is a host with nothing to say. */
   instructions?: () => string[];
+  /**
+   * Who sent the turn, as the host recorded it: a person's `user:<id>`, never
+   * what a client wrote in the message. Absent where the host recorded nobody,
+   * as on a host with no users. A session with members reads it to say which
+   * member spoke.
+   */
+  sender?: Owner;
 }
 
 /**
@@ -1002,6 +1010,20 @@ export interface Session {
    * Optional. A backend that is either running or closed leaves it out.
    */
   ended?(): string | undefined;
+
+  /**
+   * Whether at least one client is watching this session or any channel of it.
+   *
+   * Called with `true` when the first watcher arrives, and with `false` when
+   * the last watcher leaves — whether by unsubscribing, closing its
+   * connection, or reconnecting without the channel. A session spawned to
+   * replace one that is already watched (for instance on a restart) is told
+   * `true` on the new object. A disposed or removed session is not told
+   * `false`.
+   *
+   * Optional. A throw is caught and logged at `warn`, and the watch goes on.
+   */
+  watched?(on: boolean): void;
 
   /**
    * End the session and stop its agent.

@@ -140,7 +140,7 @@ Every verb and every flag is one declaration under [`src/commands`](https://gith
 | `--origin <url>` | An origin this host also answers to, such as `http://203.0.113.5:9187`. Repeatable |
 | `--issuer <github\|url>` | An authorization server whose tokens are also accepted: `github`, or an OpenID Connect issuer |
 | `--require-issuer` | Only a token from a person's issuer signs them in |
-| `--advanced-tools` | Deprecated, dropped in 0.18: sets the computer plugin's option `tools`, which turns its tools on |
+| `--advanced-tools` | Deprecated, dropped in 0.19: sets the computer plugin's option `tools`, which turns its tools on |
 | `--client-tool-timeout-ms <ms>` | How long a call a client runs may wait. Default ten minutes; `0` waits for ever |
 | `--delta-window-ms <ms>` | How long a streamed delta waits for the next one before it is sent. Default `75`; `0` sends every delta as it arrives |
 | `--automations <where>` | `file`, the default, keeps them beside the config and fires their schedules. `memory` keeps them until the process ends and fires nothing |
@@ -163,7 +163,7 @@ Every verb and every flag is one declaration under [`src/commands`](https://gith
 | `--version`, `-v` | What version this is |
 | `--help`, `-h` | Every command, then the foreground run's flags |
 
-Every flag is also a key in `config.json` under `$XDG_CONFIG_HOME/ahpd`, spelled the same way without the dashes, except `--stdio`, `--config-file`, `--no-plugins`, `--no-cwd` and `--plugin-option`, which mean something only when typed. A flag beats the file. These keys are set in the file alone and have no flag: `httpApi`, `modelApi`, `mcpTools`, `routes`, `usage`, `modelGateway`, `policies`, `service`, `mcpServers`, `shellEnv`, `commandParser`, `tunnelHosts`, `onPath`, `daemonRecord` and `stopWaitMs`. Run `ahpd config` to see the path and the current values.
+Every flag is also a key in `config.json` under `$XDG_CONFIG_HOME/ahpd`, spelled the same way without the dashes, except `--stdio`, `--config-file`, `--no-plugins`, `--no-cwd` and `--plugin-option`, which mean something only when typed. A flag beats the file. These keys are set in the file alone and have no flag: `httpApi`, `modelApi`, `mcpTools`, `routes`, `usage`, `modelGateway`, `policies`, `service`, `mcpServers`, `shellEnv`, `commandParser`, `tunnelHosts`, `onPath`, `ripgrepPath`, `daemonRecord` and `stopWaitMs`. Run `ahpd config` to see the path and the current values.
 
 ## Directories
 

@@ -3,15 +3,15 @@
     "id": "node",
     "name": "Node",
     "kind": "node",
-    "version": "24.22.3",
+    "version": "24.24.0",
     "archives": {
       "linux-x64": {
-        "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.xz",
-        "sha256": "4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb"
+        "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.xz",
+        "sha256": "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
       },
       "linux-arm64": {
-        "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.xz",
-        "sha256": "6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c"
+        "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.xz",
+        "sha256": "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
       }
     },
     "bin": ["node", "npm", "npx"]
@@ -20,7 +20,7 @@
     "id": "ahpd",
     "name": "ahpd",
     "kind": "ahpd",
-    "version": "0.16.0-rc.4",
+    "version": "0.16.0",
     "requires": ["node"],
     "plugins": ["@ahpd/agent-cofold", "@ahpd/agent-pi"],
     "bin": ["ahpd"]
@@ -29,11 +29,11 @@
     "id": "claude",
     "name": "Claude",
     "kind": "npm",
-    "version": "0.113.0",
+    "version": "0.117.1",
     "requires": ["node"],
     "packages": [
       "@agentclientprotocol/claude-agent-acp",
-      "@anthropic-ai/claude-code@2.1.332"
+      "@anthropic-ai/claude-code@2.1.341"
     ],
     "bin": ["claude-agent-acp", "claude"]
   },
@@ -41,7 +41,7 @@
     "id": "codex",
     "name": "Codex",
     "kind": "npm",
-    "version": "2.12.1",
+    "version": "2.14.0",
     "requires": ["node"],
     "packages": ["@agentclientprotocol/codex-acp"],
     "bin": ["codex-acp"]
@@ -50,7 +50,7 @@
     "id": "gemini",
     "name": "Gemini",
     "kind": "npm",
-    "version": "0.71.1",
+    "version": "0.73.0",
     "requires": ["node"],
     "packages": ["@google/gemini-cli"],
     "bin": ["gemini"]
@@ -59,7 +59,7 @@
     "id": "copilot",
     "name": "Copilot",
     "kind": "npm",
-    "version": "1.0.117",
+    "version": "1.0.125",
     "requires": ["node"],
     "packages": ["@github/copilot"],
     "updates": { "COPILOT_AUTO_UPDATE": "false" },
@@ -69,15 +69,15 @@
     "id": "opencode",
     "name": "OpenCode",
     "kind": "archive",
-    "version": "2.4.3",
+    "version": "2.5.1",
     "archives": {
       "linux-x64": {
-        "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-linux-x64.tar.gz",
-        "sha256": "1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7"
+        "url": "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz",
+        "sha256": "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
       },
       "linux-arm64": {
-        "url": "https://github.com/anomalyco/opencode/releases/download/v2.4.3/opencode-linux-arm64.tar.gz",
-        "sha256": "6c7390a391917b0c241a1530b2efb40ac7255d9a2c49dd363f5c7dc8178adaeb"
+        "url": "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-arm64.tar.gz",
+        "sha256": "6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372"
       }
     },
     "updates": { "OPENCODE_DISABLE_AUTOUPDATE": "1" },
@@ -98,15 +98,15 @@
     "id": "goose",
     "name": "Goose",
     "kind": "archive",
-    "version": "1.61.1",
+    "version": "1.63.0",
     "archives": {
       "linux-x64": {
-        "url": "https://github.com/block/goose/releases/download/v1.61.1/goose-x86_64-unknown-linux-gnu.tar.bz2",
-        "sha256": "34cd9a484a15564d3f462843359d24e4964ae328be3625024003d29f318e586c"
+        "url": "https://github.com/block/goose/releases/download/v1.63.0/goose-x86_64-unknown-linux-gnu.tar.bz2",
+        "sha256": "0d05907fc27413e74c9b1cde6d53a3756aeffac6f2ceca17eb161e7030a4ea6e"
       },
       "linux-arm64": {
-        "url": "https://github.com/block/goose/releases/download/v1.61.1/goose-aarch64-unknown-linux-gnu.tar.bz2",
-        "sha256": "57a5480c7d71c49fb1e1153bb24f08511c2b58cb467babd7659b7020967a4067"
+        "url": "https://github.com/block/goose/releases/download/v1.63.0/goose-aarch64-unknown-linux-gnu.tar.bz2",
+        "sha256": "d60d2370e79d35cc60232c83f35f30a6e80798a9ba19a9f9f64f4c231225464c"
       }
     },
     "bin": ["goose"],
@@ -116,9 +116,9 @@
     "id": "pi",
     "name": "Pi",
     "kind": "npm",
-    "version": "0.0.35",
+    "version": "0.0.36",
     "requires": ["node"],
-    "packages": ["pi-acp", "@earendil-works/pi-coding-agent@1.7.0"],
+    "packages": ["pi-acp", "@earendil-works/pi-coding-agent@1.9.1"],
     "bin": ["pi-acp", "pi"]
   },
   {
@@ -143,15 +143,15 @@
     "id": "devin",
     "name": "Devin",
     "kind": "archive",
-    "version": "3000.15.14",
+    "version": "3000.17.16",
     "archives": {
       "linux-x64": {
-        "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-x86_64-unknown-linux.tar.gz",
-        "sha256": "d219f885ed601d1424ae2ecdf5b37441cf60f15a38a4961d2a6f0b41ec913f28"
+        "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-x86_64-unknown-linux.tar.gz",
+        "sha256": "5cba0c2d804949ef864fc6933efd61fddfd0b413fbc4d66e8c9a966895f6b9f1"
       },
       "linux-arm64": {
-        "url": "https://static.devin.ai/cli/3000.15.14/devin-3000.15.14-aarch64-unknown-linux.tar.gz",
-        "sha256": "66a84d89ffff16bb0c4acdd8597102d752b3f4bf4ab53ff249637ac6ec698f87"
+        "url": "https://static.devin.ai/cli/3000.17.16/devin-3000.17.16-aarch64-unknown-linux.tar.gz",
+        "sha256": "1e79ca5f3ecb7d122c701d26d5dfd61fa43d1d5e831e83c6726c5e2a0f997cde"
       }
     },
     "bin": ["devin"],
@@ -161,15 +161,15 @@
     "id": "cursor",
     "name": "Cursor",
     "kind": "archive",
-    "version": "2026.11.22",
+    "version": "2026.12.10",
     "archives": {
       "linux-x64": {
-        "url": "https://downloads.cursor.com/lab/2026.11.22-e9042b2/linux/x64/agent-cli-package.tar.gz",
-        "sha256": "7663b1c5d1b56e095ef8e23bef38d66df6cfd665c4873470214e0e411f0f97b3"
+        "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/x64/agent-cli-package.tar.gz",
+        "sha256": "05cc4609d415b89d2ef087739d98c08c1cef8e01f96ffaf8ead766bab7794df5"
       },
       "linux-arm64": {
-        "url": "https://downloads.cursor.com/lab/2026.11.22-e9042b2/linux/arm64/agent-cli-package.tar.gz",
-        "sha256": "7b7dd0020fb9a2a9e1e7e3f39e2f9f512d1dd9577174ecda8aa82ac31dbc9565"
+        "url": "https://downloads.cursor.com/lab/2026.12.10-bbb5732/linux/arm64/agent-cli-package.tar.gz",
+        "sha256": "867102a8c063f1dff9333c443eb7f04a4c3a446bae9a4f03227d63afa70395cc"
       }
     },
     "bin": ["cursor-agent"],
@@ -181,7 +181,7 @@
     "kind": "archive",
     "version": "0.13.0",
     "requires": ["node"],
-    "packages": ["@ampcode/cli@0.0.1796011237-g7f4fa4"],
+    "packages": ["@ampcode/cli@0.0.1796976049-g67bbf6"],
     "archives": {
       "linux-x64": {
         "url": "https://github.com/tao12345666333/amp-acp/releases/download/v0.13.0/amp-acp-linux-x86_64.tar.gz",
@@ -199,7 +199,7 @@
     "id": "qwen",
     "name": "Qwen Code",
     "kind": "npm",
-    "version": "0.29.1",
+    "version": "0.29.9",
     "requires": ["node"],
     "packages": ["@qwen-code/qwen-code"],
     "bin": ["qwen"]

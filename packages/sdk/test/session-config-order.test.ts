@@ -13,9 +13,10 @@ beforeEach(resetSdk);
  * The order a session's settings come in.
  *
  * A client draws the form in the order the properties arrive, so the order is
- * the form. The reference host composes it as isolation, then the agent's own
- * settings, then the branch and the worktree keys; the computer a session runs
- * on leads with isolation. The same order is reported on a running session,
+ * the form. Isolation and the branch come first, side by side, then the agent's
+ * own settings, then the other worktree keys; the computer a session runs on
+ * leads with isolation. The reference host puts the branch after the agent's
+ * settings; this host keeps it beside isolation. The same order is reported on a running session,
  * whose schema comes from the other fold and is drawn as the chips above the
  * box.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L11018-L11034
@@ -23,11 +24,12 @@ beforeEach(resetSdk);
 
 /**
  * This host's keys after the agent's, in the order the reference host adds
- * them, `worktreeFolders` after the symlink folders.
+ * them, `worktreeFolders` after the symlink folders. The branch is not among
+ * them: it sits beside isolation.
  * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L11780-L11791
  */
 const TAIL = [
-  'branch', 'worktreeBranchPrefix', 'worktreeIncludeFiles', 'worktreeSymlinkFolders', 'worktreeFolders',
+  'worktreeBranchPrefix', 'worktreeIncludeFiles', 'worktreeSymlinkFolders', 'worktreeFolders',
   'worktreeCreateNewBranch', 'worktreeBranchTrack',
 ];
 
@@ -53,17 +55,17 @@ const form = async (over: Partial<HostOptions> = {}): Promise<string[]> => {
   return Object.keys(cfg.schema.properties);
 };
 
-it('composes the new session form as the reference host does: the computer and isolation, the agent\'s settings, then the branch and worktree keys', async () => {
+it('composes the new session form as the computer, isolation and the branch, the agent\'s settings, then the worktree keys', async () => {
   const keys = await form({ worktrees: repository(), sessionConfig: COMPUTER });
-  expect(keys.slice(0, 2)).toEqual(['computer', 'isolation']);
+  expect(keys.slice(0, 3)).toEqual(['computer', 'isolation', 'branch']);
   expect(keys.slice(-TAIL.length)).toEqual(TAIL);
   // The agent's own settings sit between, in the order it declared them.
-  expect(keys.slice(2, -TAIL.length)).toContain('permissionMode');
+  expect(keys.slice(3, -TAIL.length)).toContain('permissionMode');
 });
 
-it('starts with isolation on a host that serves no computer plugin', async () => {
+it('starts with isolation and the branch on a host that serves no computer plugin', async () => {
   const keys = await form({ worktrees: repository() });
-  expect(keys[0]).toBe('isolation');
+  expect(keys.slice(0, 2)).toEqual(['isolation', 'branch']);
   expect(keys.slice(-TAIL.length)).toEqual(TAIL);
 });
 
@@ -83,7 +85,7 @@ it('reports a running session in the same order', async () => {
   const keys = Object.keys(state.config.schema.properties);
   // One folder, and `worktreeFolders` is offered only for more than one.
   const tail = TAIL.filter((one) => one !== 'worktreeFolders');
-  expect(keys.slice(0, 2)).toEqual(['computer', 'isolation']);
+  expect(keys.slice(0, 3)).toEqual(['computer', 'isolation', 'branch']);
   expect(keys.slice(-tail.length)).toEqual(tail);
-  expect(keys.slice(2, -tail.length)).toContain('permissionMode');
+  expect(keys.slice(3, -tail.length)).toContain('permissionMode');
 });

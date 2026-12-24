@@ -2,7 +2,9 @@ import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerSource } from '../machines/computers.js';
 import { allowed } from '../resources/resources.js';
 import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, ownsSession, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
+import { bag } from '../utils/values.js';
+import { ACTS_FOR_META } from '../sessions/actsfor.js';
+import { NEEDS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import { idOf } from '../sessions/catalog.js';
 import { parseMcpServerLogsChannel } from './mcplogs.js';
@@ -413,11 +415,26 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     const logs = parseMcpServerLogsChannel(channel);
     const session = ownerUriOf(ctx.sessionFor(logs === undefined ? channel : logs.session));
     const owner = ctx.kept.owner(idOf(session));
-    if (ownsSession(owner, who) || who.can('session:others')) return;
+    // The owner a plugin's session acts for reads it as its own owner does.
+    if (ctx.ownsOrActsFor(session, who) || who.can('session:others')) return;
     accessLine(ctx.log, 'deny', actorOfConnection(connection), {
       action: 'session:others', method, session, 'owner-kind': sessionOwnerKind(owner), reason: 'not-owner',
     });
     throw new RpcError(-32009, sessionOthersRefusal(owner));
+  };
+
+  /**
+   * Whether this command names a terminal the host opened for somebody else.
+   *
+   * A terminal `ownedTerminal` opened is its owner's: any command whose
+   * `channel` names it, a subscribe and a dispose among them, is refused to
+   * anybody else but a holder of `*:*`, whatever their terminal grants say.
+   * The refusal never says whose it is.
+   */
+  const ownerOfTerminal = (method: string, channel: string, who: Principal): void => {
+    if (channel === '' || ctx.mayTerminal({ principal: who, root: connection.root }, channel)) return;
+    accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: 'terminal:others', method, resource: channel, reason: 'not-owner' });
+    throw new RpcError(-32009, `@gate/terminal-others ${channel} is another person's terminal`);
   };
 
   /**
@@ -456,7 +473,14 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
      * session of an agent it registered, as a bot's plugin reads its talks.
      */
     const channel = typeof params.channel === 'string' ? params.channel : '';
+    ownerOfTerminal(method, channel, who);
     const own = needed.filter((one) => ownAgentExcused(ctx, who, channel, one));
+    /*
+     * A plugin's session that acts for an owner it names is asked of that
+     * owner, as a plugin's `startSession` is: `createSession` asks the owner's
+     * `session:create` itself, so the plugin's own is not asked here.
+     */
+    if (method === 'createSession' && who.plugin !== undefined && bag(params._meta)[ACTS_FOR_META] !== undefined) own.push('session:create');
     const excused = ownRecord(method, params, who)
       ? new Set<Grant>(['user:get'])
       : excusedBy(method, params, who);

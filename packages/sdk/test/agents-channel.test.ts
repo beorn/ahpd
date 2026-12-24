@@ -464,6 +464,38 @@ it("sends a record with no icon its template's icons, matched by command", async
   await close();
 });
 
+it("sends a record whose own icon is a host mark its template's icons, and not the mark", async () => {
+  const { host, users, close } = await served();
+  const fa = await as(host, users, 'fa');
+
+  // A client that made the record from a template copied the template's `mark:` name into it.
+  // The name is the host's to resolve, so no client can draw it; the template's own icons can be.
+  await fa.call('x-ahpd/agents/put', {
+    id: 'theirs', engine: 'checker', owner: 'host', name: 'Theirs', icon: { src: 'mark:beta' },
+    config: { target: 'a', command: 'checker-beta' },
+  });
+
+  const row = (await fa.rows())['theirs'];
+  expect(row?.['icons']).toEqual(BETA_ICONS);
+  expect(row).not.toHaveProperty('icon');
+  await close();
+});
+
+it('sends a record whose own icon is a host mark no icons when no template has its command', async () => {
+  const { host, users, close } = await served();
+  const fa = await as(host, users, 'fa');
+
+  await fa.call('x-ahpd/agents/put', {
+    id: 'theirs', engine: 'checker', owner: 'host', name: 'Theirs', icon: { src: 'mark:beta' },
+    config: { target: 'a', command: 'checker-other' },
+  });
+
+  const row = (await fa.rows())['theirs'];
+  expect(row).not.toHaveProperty('icons');
+  expect(row).not.toHaveProperty('icon');
+  await close();
+});
+
 it("sends a record no icon the template its engine names, whatever its command", async () => {
   const { host, users, close } = await served();
   const fa = await as(host, users, 'fa');
@@ -602,6 +634,34 @@ it('keeps a key out of every row, answer and log, and puts it in the vault', asy
   expect(vault.held.get('user:cy/agent/mine/env.API_KEY')).toBe('sk-env-2');
   // And what `open` was handed is the value, which is what a session uses.
   expect(rows['mine']).toMatchObject({ state: 'ready' });
+  await close();
+});
+
+it('keeps a key variable sent as null, which unsets it, and takes the key it held out of the vault', async () => {
+  const { host, users, collection, vault, close } = await served();
+  const cy = await as(host, users, 'cy');
+  await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { target: 'a', env: { API_KEY: 'sk-env-2' } },
+  });
+  expect(vault.held.get('user:cy/agent/mine/env.API_KEY')).toBe('sk-env-2');
+
+  const put = await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { target: 'a', env: { API_KEY: null } },
+  });
+  expect(put).toHaveProperty('result');
+  expect((await collection.get('mine'))?.config).toEqual({ target: 'a', env: { API_KEY: null } });
+  expect(vault.held.has('user:cy/agent/mine/env.API_KEY')).toBe(false);
+  await close();
+});
+
+it('refuses null for a secret whose schema takes only a string', async () => {
+  const { host, users, collection, close } = await served();
+  const cy = await as(host, users, 'cy');
+  const put = await cy.call('x-ahpd/agents/put', {
+    id: 'mine', engine: 'checker', owner: 'user:cy', name: 'Mine', config: { target: 'a', secret: null },
+  });
+  expect(put).toMatchObject({ code: -32602 });
+  expect(await collection.get('mine')).toBeUndefined();
   await close();
 });
 
@@ -1705,7 +1765,11 @@ it('lists its operations in the locale the client sent, and in English for one t
 
   // One client id has one locale, so the English client comes after the Portuguese one is read.
   const inPt = await operationsOf(await as(host, users, 'cy', 'pt-BR'));
-  expect(Object.keys(inPt)).toEqual(['enable', 'pause', 'disable', 'check', 'remove']);
+  expect(Object.keys(inPt)).toEqual(['enable', 'pause', 'disable', 'check', 'install', 'login', 'loginCode', 'verify', 'logout', 'remove']);
+  expect(inPt['login']).toMatchObject({ label: 'Entrar' });
+  expect(inPt['verify']).toMatchObject({ label: 'Abrir página de verificação' });
+  expect(inPt['logout']).toMatchObject({ label: 'Sair' });
+  expect(inPt['install']).toMatchObject({ label: 'Instalar' });
   expect(inPt['disable']).toMatchObject({ label: 'Desativar', description: 'Desativa o agente. Ninguém o usa até ele ser ativado de novo.' });
   expect(inPt['remove']).toMatchObject({ label: 'Remover', confirmation: 'Remover este agente? As sessões dele terminam e ele é excluído.' });
   const inEn = await operationsOf(await as(host, users, 'cy'));

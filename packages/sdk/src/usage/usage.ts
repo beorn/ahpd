@@ -154,6 +154,89 @@ export interface FileUsageOptions {
   onProblem?(message: string): void;
 }
 
+/** What this record is charged, in the measures a total reports. */
+const measured = (entry: UsageEntry): Measured => {
+  if (entry.kind === 'model') {
+    /*
+     * Every token the provider handled, the cache included: those are tokens
+     * it billed, and a measure that left them out would not match the cost
+     * beside it. The three counts are kept apart as well, so a report can say
+     * what was sent and what came back.
+     */
+    const input = counted(entry.model.input);
+    const output = counted(entry.model.output);
+    const cache = counted(entry.model.cache?.read) + counted(entry.model.cache?.write);
+    const cost = entry.cost;
+    /*
+     * A record written before there were two costs has only `cost`. One the
+     * harness reported was the provider's own figure, so it is that too; one
+     * worked out from a price list was this host's charge alone.
+     */
+    const provider = entry.providerCost ?? (cost?.from === 'harness' ? cost : undefined);
+    return {
+      usd: inUsd(cost) ? counted(cost?.amount) : 0,
+      providerUsd: inUsd(provider) ? counted(provider?.amount) : 0,
+      // Only the records that split their cost have a side to add.
+      inputUsd: inUsd(cost) ? counted(cost?.input) : 0,
+      outputUsd: inUsd(cost) ? counted(cost?.output) : 0,
+      tokens: input + output + cache,
+      input,
+      output,
+      cache,
+      calls: 1,
+      // A turn is the one record that opened it, however many records follow.
+      turns: entry.opens === true ? 1 : 0,
+      hours: 0,
+    };
+  }
+  const span = counted(entry.seconds) / HOUR_S;
+  return {
+    usd: 0, providerUsd: 0, inputUsd: 0, outputUsd: 0, tokens: 0, input: 0, output: 0, cache: 0, calls: 0,
+    turns: 0, hours: span > 0 ? span : 0,
+  };
+};
+
+/** The pools one record is charged to, and nothing it does not name with a string. */
+const poolsOf = (entry: UsageEntry): string[] =>
+  Array.isArray(entry.pools) ? entry.pools.filter((one): one is string => typeof one === 'string') : [];
+
+/**
+ * Add one record's amount to the meter, for each pool key that names a
+ * measure it counts.
+ *
+ * The meter is fed from a record as it is written rather than at `charge`, which is also the reading of
+ * the folder at construction: a total kept for the last two minutes from a
+ * previous run is a minute this daemon did not count.
+ */
+const feedMeter = (meter: MinuteMeter | undefined, entry: UsageEntry): void => {
+  if (meter === undefined || typeof entry.at !== 'string') return;
+  const at = new Date(entry.at);
+  if (Number.isNaN(at.getTime())) return;
+  const what = measured(entry);
+  for (const pool of poolsOf(entry)) {
+    const measure = meterKey(pool);
+    if (measure !== undefined) meter.add(pool, what[measure], at);
+  }
+};
+
+/**
+ * A store whose every record also reaches the meter.
+ *
+ * `fileUsage` feeds the meter itself. A store a plugin supplies does not know
+ * the daemon's meter, so the daemon wraps it: a minute limit then counts `tokens`,
+ * `usd` and `hours` whatever store keeps the records. The record is fed after
+ * the store has kept it, and not when the store refused it.
+ */
+export function meteredUsage(store: Usage, meter: MinuteMeter): Usage {
+  return {
+    ...store,
+    record: async (entry) => {
+      await store.record(entry);
+      feedMeter(meter, entry);
+    },
+  };
+}
+
 /**
  * Usage in JSON lines, one file per month and kind, and the totals in memory.
  *
@@ -224,72 +307,6 @@ export function fileUsage(options: FileUsageOptions): Usage {
    */
   const dayOf = (entry: UsageEntry): string | undefined =>
     typeof entry.at === 'string' ? dayIn(entry.at) : undefined;
-
-  /** What this record is charged, in the measures a total reports. */
-  const measured = (entry: UsageEntry): Measured => {
-    if (entry.kind === 'model') {
-      /*
-       * Every token the provider handled, the cache included: those are tokens
-       * it billed, and a measure that left them out would not match the cost
-       * beside it. The three counts are kept apart as well, so a report can say
-       * what was sent and what came back.
-       */
-      const input = counted(entry.model.input);
-      const output = counted(entry.model.output);
-      const cache = counted(entry.model.cache?.read) + counted(entry.model.cache?.write);
-      const cost = entry.cost;
-      /*
-       * A record written before there were two costs has only `cost`. One the
-       * harness reported was the provider's own figure, so it is that too; one
-       * worked out from a price list was this host's charge alone.
-       */
-      const provider = entry.providerCost ?? (cost?.from === 'harness' ? cost : undefined);
-      return {
-        usd: inUsd(cost) ? counted(cost?.amount) : 0,
-        providerUsd: inUsd(provider) ? counted(provider?.amount) : 0,
-        // Only the records that split their cost have a side to add.
-        inputUsd: inUsd(cost) ? counted(cost?.input) : 0,
-        outputUsd: inUsd(cost) ? counted(cost?.output) : 0,
-        tokens: input + output + cache,
-        input,
-        output,
-        cache,
-        calls: 1,
-        // A turn is the one record that opened it, however many records follow.
-        turns: entry.opens === true ? 1 : 0,
-        hours: 0,
-      };
-    }
-    const span = counted(entry.seconds) / HOUR_S;
-    return {
-      usd: 0, providerUsd: 0, inputUsd: 0, outputUsd: 0, tokens: 0, input: 0, output: 0, cache: 0, calls: 0,
-      turns: 0, hours: span > 0 ? span : 0,
-    };
-  };
-
-  /** The pools one record is charged to, and nothing it does not name with a string. */
-  const poolsOf = (entry: UsageEntry): string[] =>
-    Array.isArray(entry.pools) ? entry.pools.filter((one): one is string => typeof one === 'string') : [];
-
-  /**
-   * Add one record's amount to the meter, for each pool key that names a
-   * measure it counts.
-   *
-   * The meter is fed here rather than at `charge`, which is also the reading of
-   * the folder at construction: a total kept for the last two minutes from a
-   * previous run is a minute this daemon did not count.
-   */
-  const metered = (entry: UsageEntry): void => {
-    const meter = options.meter;
-    if (meter === undefined || typeof entry.at !== 'string') return;
-    const at = new Date(entry.at);
-    if (Number.isNaN(at.getTime())) return;
-    const what = measured(entry);
-    for (const pool of poolsOf(entry)) {
-      const measure = meterKey(pool);
-      if (measure !== undefined) meter.add(pool, what[measure], at);
-    }
-  };
 
   /** Add one record to every pool it names. */
   const charge = (entry: UsageEntry, day: string): void => {
@@ -403,7 +420,7 @@ export function fileUsage(options: FileUsageOptions): Usage {
        * with a lock.
        */
       charge(entry, day);
-      metered(entry);
+      feedMeter(options.meter, entry);
     }),
     total: async (pool, from, until) => {
       const days = held.get(pool);

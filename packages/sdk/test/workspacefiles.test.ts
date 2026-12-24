@@ -1,8 +1,10 @@
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ripgrepFiles } from '../src/resources/workspacefiles.js';
+import { fileCompletions } from '../src/host/filecompletions.js';
+import { gitSync } from '../../../tools/git.ts';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
@@ -83,4 +85,37 @@ it('fails a listing where the binary is not there, and tries again at the next c
   const files = ripgrepFiles(join(work, 'no-such-rg'));
   await expect(files.getFiles(work)).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(files.getFiles(work)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+describe('without rg on the path', () => {
+  const git = (cwd: string, ...args: string[]): void => {
+    gitSync(['-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { cwd });
+  };
+
+  it('lists the tracked and untracked files of a git folder and skips the ignored', async () => {
+    const work = folder();
+    git(work, 'init', '-q');
+    mkdirSync(join(work, 'src'));
+    writeFileSync(join(work, '.gitignore'), 'ignored.txt\n');
+    writeFileSync(join(work, 'tracked.txt'), '');
+    writeFileSync(join(work, 'src', 'new.ts'), '');
+    writeFileSync(join(work, 'ignored.txt'), '');
+    git(work, 'add', 'tracked.txt');
+    const listed = await ripgrepFiles(join(work, 'no-such-rg')).getFiles(work);
+    expect(listed.isTruncated).toBe(false);
+    expect([...listed.files].sort()).toEqual([join(work, '.gitignore'), join(work, 'src', 'new.ts'), join(work, 'tracked.txt')].sort());
+  });
+
+  it('fails a folder that is not a git repository with the fix, and logs it once', async () => {
+    const work = folder();
+    const files = ripgrepFiles(join(work, 'no-such-rg'));
+    await expect(files.getFiles(work)).rejects.toThrow(/ripgrepPath/u);
+    await expect(files.getFiles(work)).rejects.toThrow(/install ripgrep/u);
+    const log = vi.fn();
+    const at = { token: '', triggerChar: '@', rangeStart: 0, rangeEnd: 1 };
+    await fileCompletions([work], at, files, log);
+    await fileCompletions([work], at, files, log);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls[0]?.[0]).toContain('ripgrepPath');
+  });
 });

@@ -909,6 +909,8 @@ export const restartMethod = (served: ServedFacts): PluginMethod => ({
     }
     catch (error) {
       if (error instanceof RpcError) throw error;
+      // A refusal is the conflict `servedRestart` raises for the API: -32009 here, with its words.
+      if ((error as { status?: unknown }).status === 409) throw new RpcError(REFUSED, wordsOf(error));
       throw new RpcError(INTERNAL_ERROR, wordsOf(error));
     }
   },

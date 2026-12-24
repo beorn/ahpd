@@ -149,11 +149,16 @@ describe('a session\'s tools server', () => {
     const said: string[] = [];
     const servers = toolServers({ origin: () => ORIGIN, timeoutMs: 10, onProblem: (line) => { said.push(line); } });
     let late: (text: string) => void = () => {};
+    let aborted = false;
     const opened = servers.open([{
       definition: { name: 'slow' },
-      run: () => new Promise<string>((resolve) => { late = resolve; }),
+      run: (_input, callFacts) => new Promise<string>((resolve) => {
+        late = resolve;
+        callFacts?.signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
+      }),
     }]) as ToolsEndpoint;
     const { said: answer } = await call(servers, opened, 'tools/call', { name: 'slow' });
+    expect(aborted).toBe(true);
     late('too late');
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(answer.result).toEqual({
@@ -161,6 +166,30 @@ describe('a session\'s tools server', () => {
       isError: true,
     });
     expect(said).toHaveLength(1);
+  });
+
+  it('forwards the HTTP request abort signal to a running host tool', async () => {
+    const servers = toolServers({ origin: () => ORIGIN, timeoutMs: 0 });
+    const seen = new Promise<boolean>((resolve) => {
+      const opened = servers.open([{
+        definition: { name: 'wait' },
+        run: (_input, callFacts) => new Promise<string>((finish) => {
+          callFacts?.signal?.addEventListener('abort', () => {
+            resolve(true);
+            finish('cancelled');
+          }, { once: true });
+        }),
+      }]) as ToolsEndpoint;
+      const controller = new AbortController();
+      void servers.request(new Request(opened.url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${opened.token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'wait' } }),
+        signal: controller.signal,
+      }));
+      setTimeout(() => { controller.abort(); }, 5);
+    });
+    expect(await seen).toBe(true);
   });
 
   it('refuses a token that is not this session\'s, before reading the call', async () => {

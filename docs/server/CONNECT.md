@@ -49,7 +49,9 @@ A web page may open the socket only from an origin this host serves. The host ad
 - the loopback names at its port over `http`,
 - the `resource` origin, when one is set,
 - a tunnel's URL, when `tunnelHosts` is on, as for the API,
-- the windows of its own clients: VS Code's `vscode-file://vscode-app`, and ahp-desk's `ahpw://localhost` and `http://ahpw.localhost`.
+- the windows of its own clients: VS Code's `vscode-file://vscode-app`, ahp-desk's ahpw windows at `ahpw://localhost` and `http://ahpw.localhost`, and ahp-desk's host list at `ahpio://localhost` and `http://ahpio.localhost`.
+
+ahp-desk run with `tauri dev` loads its host list from its dev server at `http://127.0.0.1:5175`: start the host with `--origin http://127.0.0.1:5175` for it.
 
 A client outside a browser, such as ahpc, sends no `Origin`, and goes on to the token check.
 

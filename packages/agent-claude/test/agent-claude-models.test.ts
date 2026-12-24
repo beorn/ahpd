@@ -167,6 +167,28 @@ it('sends the key a record resolved to text, whether it was fromEnv or a secret'
   expect(seen).toEqual([{ url: 'https://models.test/v1/models', auth: 'Bearer sk-from-the-environment' }]);
 });
 
+it('sends a source with no key the record\'s own key, only on the record\'s endpoint', async () => {
+  const { get, seen } = endpoint([{ id: 'deepseek-flash' }]);
+  const own = { baseUrl: 'https://api.deepseek.com/anthropic', token: 'sk-record' };
+  // Same origin as ANTHROPIC_BASE_URL, another path: the record's key.
+  await ownModels([], [{ fetch: 'https://api.deepseek.com/models' }], () => {}, get, own);
+  // Another origin is never sent the record's key.
+  await ownModels([], [{ fetch: 'https://models.test/v1/models' }], () => {}, get, own);
+  // Nor is an origin that only shares the host's name as a prefix.
+  await ownModels([], [{ fetch: 'https://api.deepseek.com.evil.test/models' }], () => {}, get, own);
+  // A key the source names wins over the record's.
+  await ownModels([], [{ fetch: 'https://api.deepseek.com/models', key: 'sk-source' }], () => {}, get, own);
+  // A record with no base URL of its own sends nothing.
+  await ownModels([], [{ fetch: 'https://api.deepseek.com/models' }], () => {}, get, { token: 'sk-record' });
+  expect(seen).toEqual([
+    { url: 'https://api.deepseek.com/models', auth: 'Bearer sk-record' },
+    { url: 'https://models.test/v1/models' },
+    { url: 'https://api.deepseek.com.evil.test/models' },
+    { url: 'https://api.deepseek.com/models', auth: 'Bearer sk-source' },
+    { url: 'https://api.deepseek.com/models' },
+  ]);
+});
+
 it('says so and offers the written models when a fetch fails', async () => {
   const said: string[] = [];
   const { get } = endpoint([], 503);

@@ -58,3 +58,6 @@ Done on 2026-12-04.
 - The ACP case lives in agent-acp, beside the pass-through's other cases, and not in the sdk.
 - `github-mcp-sign-in.test.ts` has 5 cases, `agent-acp-github-mcp.test.ts` 2, and the Claude file 1 more; all pass.
 - Found in the final run: agent-claude's MCP skills reader dialled the default URL in the Claude case, which now points at a closed loopback port.
+- Found on Softov's daemon after #682: the Claude CLI 2.1.325 reports GitHub's server `failed`, not `needs-auth`, so no sign-in was asked for.
+- Fixed: a remote server the CLI reports `failed` is asked once with no token, and a 401 or 403 draws it `authRequired`.
+- `agent-claude-mcp-sign-in.test.ts` holds the CLI's two recorded failures.

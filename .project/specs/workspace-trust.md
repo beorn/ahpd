@@ -176,10 +176,14 @@ See [`code://packages/server/src/commands/configure.ts`](../../packages/server/s
 
 ### No paths and no start folder
 
-WHEN `paths` is empty
+WHEN the config file has no `paths` and no `--path` is given
 THEN the daemon serves the folder it starts in.
 
 WHEN `paths` is empty and `--no-cwd` is given
 THEN ahpd stops with "--no-cwd serves only what --path or "paths" names, and neither does. Pass --path, or run ahpd configure."
 
-`ahpd configure` asks "Serve <folder>?" for each folder with Yes as the default, and it refuses when every folder is refused.
+WHEN the config file's `paths` is an empty list and no `--path` is given
+THEN ahpd stops with "No folder is served: "paths" in <file> is empty. Pass --path, run ahpd paths add <folder>, or run ahpd configure."
+
+`ahpd configure` asks "Serve <folder>?" for each folder with Yes as the default.
+When every folder is answered No, it writes `"paths": []` and says that `ahpd start` refuses until a folder is named (Softov, 2026-12-13).

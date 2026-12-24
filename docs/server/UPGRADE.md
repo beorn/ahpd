@@ -48,6 +48,16 @@ curl http://127.0.0.1:9187/api/update \
 
 `x-ahpd/update` takes the same three fields: `version`, `check` and `force`.
 
+### A newer version in a client
+
+Any connection may ask `x-ahpd/version` whether npm has a newer ahpd. It reads the file the daemon's background check writes every six hours, so it costs no network call:
+
+```json
+{ "current": "0.16.0", "latest": "0.17.0", "checkedAt": "2026-12-15T09:00:00.000Z", "newer": true, "mayUpdate": true }
+```
+
+`mayUpdate` is true only for the host's own connection, the one that may send `x-ahpd/update`. A client shows a person whose `mayUpdate` is false the command to run on the host, `ahpd update`. With the update check off, the answer has no `latest`, and `newer` is false. ahpw shows the newer version on the host page, with Update for the host's own connection.
+
 ## Windows
 
 Windows locks the native module the daemon runs, so npm cannot replace it while the daemon is up. `ahpd update` answers, stops the daemon 3 seconds later, and a helper outside the install does the rest. The helper waits for the daemon to go, runs npm, moves the plugins and starts the daemon with the recorded flags. Each step goes to `daemon.log`. A failed npm starts the old version again.

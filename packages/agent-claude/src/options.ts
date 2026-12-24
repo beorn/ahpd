@@ -54,6 +54,28 @@ export const sandbox: Declaration = {
 };
 
 /**
+ * The query options of a session held to one folder, whose sandbox is on: that
+ * folder its one writable path beside the working folder, and no command let
+ * out of it, as `allowUnsandboxedCommands: false` keeps every Bash call in. A
+ * session held to no folder, and one whose owner turned the sandbox off, keeps
+ * its options as they are.
+ */
+export const heldSandbox = (options: Bag, folder: string | undefined): Bag => {
+  if (folder === undefined) return options;
+  const settings = bag(options['settings']);
+  const sandbox = bag(settings['sandbox']);
+  // A sandbox its owner turned off stays off: the folder limit on edits still holds.
+  if (sandbox['enabled'] !== true) return options;
+  return {
+    ...options,
+    settings: {
+      ...settings,
+      sandbox: { ...sandbox, allowUnsandboxedCommands: false, filesystem: { ...bag(sandbox['filesystem']), allowWrite: [folder] } },
+    },
+  };
+};
+
+/**
  * Whether a sandboxed Bash command runs without a question.
  *
  * The SDK's own setting, under its own name. A record that does not say sends
@@ -70,20 +92,26 @@ export const autoAllowBashIfSandboxed: Declaration = {
 };
 
 /**
- * The sandbox a session was stored on, over whatever its record says.
+ * The sandbox a session's own picker says, over what its record says.
  *
- * `sandboxEnabled` was a session's own control before the schema stopped
- * declaring it, and a store still holds what that control was left on. An
- * `on` - the word it wrote, or the `true` a client could have sent in its
- * place - is the one value that outlives the control: it turns the sandbox on
- * as the record's `sandbox: 'on'` does, so an upgrade never runs a session
- * less sandboxed than it was. `off`, `default` and `false` are the sandbox
- * being turned off or left alone, and leave the record in charge.
+ * A record that turns the CLI's sandbox on has it on, and the session offers
+ * no picker, because there is nothing to choose. Any other record leaves the
+ * session its `sandboxEnabled` picker: `on` and `off` set the sandbox, and
+ * `default` keeps the record's word - except for a session held to a folder,
+ * a manager's talk, whose sandbox starts on. A picker the session offers is
+ * the person's word, so it wins over the record's `off` (Softov, 2026-12-06).
+ * The `true` a client could send for `on` is taken as `on`, and `false` as
+ * `off`.
  */
-export const storedSandbox = (settings: Record<string, unknown> | undefined): Bag => {
-  const held = settings?.['sandboxEnabled'];
-  return held === 'on' || held === true ? { sandbox: 'on' } : {};
+export const sandboxOf = (preset: Bag, selection: unknown, held: boolean): Bag => {
+  if (preset['sandbox'] === 'on') return {};
+  if (selection === 'on' || selection === true) return { sandbox: 'on' };
+  if (selection === 'off' || selection === false) return { sandbox: 'off' };
+  return held ? { sandbox: 'on' } : {};
 };
+
+/** Whether a record's own sandbox is on, where the session offers no picker of its own. */
+export const ownSandboxOn = (preset: Bag): boolean => preset['sandbox'] === 'on';
 
 /**
  * Extended thinking, which the query is built with.
@@ -331,6 +359,19 @@ export const cliStart: Declaration = {
 };
 
 /**
+ * How often, in minutes, to read account plan usage while a session of this
+ * account is watched. 0 turns the timer off, which is the default.
+ */
+export const usageReadMinutes: Declaration = {
+  schema: {
+    type: 'integer',
+    minimum: 0,
+    description: 'How often, in minutes, to read account plan usage while a session of this account is watched. 0 turns the timer off. 0 by default.',
+  },
+  default: 0,
+};
+
+/**
  * What a stop ends.
  *
  * `turn`, the default, interrupts the turn through the SDK's `interrupt()`
@@ -402,10 +443,16 @@ export const outputStyle: Declaration = {
   toFlags: (value) => typeof value === 'string' && value !== '' ? { outputStyle: value } : {},
 };
 
+/** What the one field of a reference says, so a form can say it. */
+const REFERENCE_SAYS = {
+  fromEnv: "The name of a variable in the daemon's own environment, whose value is used.",
+  $secret: 'The name of a secret in the vault, such as host:NAME.',
+} as const;
+
 /** One name and value a `$secret` or a `fromEnv` reference is written as. */
 const REFERENCE = (keyword: '$secret' | 'fromEnv'): Bag => ({
   type: 'object',
-  properties: { [keyword]: { type: 'string' } },
+  properties: { [keyword]: { type: 'string', description: REFERENCE_SAYS[keyword] } },
   required: [keyword],
   additionalProperties: false,
 });
@@ -497,7 +544,7 @@ export const extraArgs: Declaration = {
 
 /** Every declared option, by the name a record gives it. */
 export const DECLARED: Record<string, Declaration> = {
-  sandbox, thinking, hostTasks, hostTools, enableTasks, cliStart, stopEnds, dontAsk, portFailures, subagentsFrom,
+  sandbox, thinking, hostTasks, hostTools, enableTasks, cliStart, usageReadMinutes, stopEnds, dontAsk, portFailures, subagentsFrom,
   taskOutputFirstWaitMs, taskOutputLongestWaitMs, taskOutputQuietReads, subagentTitleMax, subagentStartTimeoutMs,
   maxShellInitScript, maxTerminalOutputBytes, keepFramed, watchWaitMs, fileMostBytes, ruleDepth, ruleMost,
   outputStyle, env, logins, extraArgs, autoAllowBashIfSandboxed,
@@ -506,7 +553,10 @@ export const DECLARED: Record<string, Declaration> = {
 /** One model a record writes out: an id, and the name the picker draws. */
 const MODEL: Bag = {
   type: 'object',
-  properties: { id: { type: 'string' }, name: { type: 'string' } },
+  properties: {
+    id: { type: 'string', description: 'The model id the CLI runs on when this model is picked.' },
+    name: { type: 'string', description: 'The name the model picker shows; the id when absent.' },
+  },
   required: ['id'],
 };
 
@@ -519,12 +569,13 @@ const MODEL: Bag = {
 const MODEL_SOURCE: Bag = {
   type: 'object',
   properties: {
-    fetch: { type: 'string' },
-    match: { type: 'string' },
+    fetch: { type: 'string', description: 'The URL of an OpenAI-style model list, which answers { data: [{ id, name? }] }.' },
+    match: { type: 'string', description: 'Which ids to keep, where * is any run of characters. Every id when absent.' },
     key: {
       secret: true,
       secretAtUse: true,
-      oneOf: [REFERENCE('fromEnv'), { type: 'string' }],
+      oneOf: [{ type: 'string' }, REFERENCE('fromEnv'), REFERENCE('$secret')],
+      description: 'The bearer token sent with the request, as the token\'s text, which the host keeps in its vault. A host record may instead name a host secret already in the vault, { "$secret": "host:NAME" }, or the daemon\'s variable, { fromEnv: NAME }. Absent, a fetch on the origin of the record\'s env ANTHROPIC_BASE_URL is sent the record\'s ANTHROPIC_AUTH_TOKEN, else its ANTHROPIC_API_KEY.',
     },
   },
   required: ['fetch'],
@@ -546,9 +597,9 @@ const OF_A_VARIANT: Record<string, Bag> = {
   modelSources: {
     type: 'array',
     items: MODEL_SOURCE,
-    description: "Endpoints whose model lists this record offers, each filtered by match. key is the bearer token, written as { fromEnv } or { \"$secret\" }.",
+    description: 'Endpoints to read more models from. Each list is read with fetch, kept to the ids match covers, and offered after models, each id once.',
   },
-  keepCliModels: { type: 'boolean', description: 'With models, add them to the CLI model list rather than replace it.' },
+  keepCliModels: { type: 'boolean', description: "With models or modelSources, add their models to the CLI's list rather than replace it." },
   computerConfigDir: {
     anyOf: [{ type: 'string' }, { const: false }],
     description: "Claude CLI configuration directory inside a computer, over the plugin's. Set to false to keep the computer image's own configuration.",
@@ -587,7 +638,7 @@ const FORM_ORDER: readonly string[] = [
   'hostTools', 'hostTasks', 'enableTasks',
   'env', 'logins', 'extraArgs', 'sandbox', 'autoAllowBashIfSandboxed',
   'computerConfigDir',
-  'cliStart', 'stopEnds', 'dontAsk', 'portFailures', 'subagentsFrom',
+  'cliStart', 'usageReadMinutes', 'stopEnds', 'dontAsk', 'portFailures', 'subagentsFrom',
   'taskOutputFirstWaitMs', 'taskOutputLongestWaitMs', 'taskOutputQuietReads', 'subagentTitleMax', 'subagentStartTimeoutMs',
   'maxShellInitScript', 'maxTerminalOutputBytes', 'keepFramed', 'watchWaitMs', 'fileMostBytes', 'ruleDepth', 'ruleMost',
 ];

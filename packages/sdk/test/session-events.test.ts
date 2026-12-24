@@ -56,6 +56,8 @@ function area(over: { kept?: SessionStore; child?: boolean } = {}) {
     origins,
     kept,
     owners: new Map(),
+    // What a plugin hears is `plugin-events-child.test.ts`'s.
+    fire: async () => {},
     nameOf: (id: string) => `echo:/${id}`,
     leadOf: (held: { chats: Map<string, unknown>; defaultChat: string }) => held.chats.get(held.defaultChat),
     log: () => {},

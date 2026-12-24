@@ -118,7 +118,7 @@ afterEach(async () => {
 });
 
 /** A connected client with one ACP session, whose first turn says `text`. */
-async function asking(text: string) {
+async function asking(text: string, toolCallId = 'call-script') {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-'));
   const host = createHost({
     path,
@@ -153,7 +153,7 @@ async function asking(text: string) {
   const question = (): Bag | undefined => sentFor(p, uri)
     .find((action) => action.type === 'session/inputNeededSet')?.request as Bag | undefined;
   await until(() => question() !== undefined);
-  const chat = sentFor(p, chatUri).filter((action) => action.toolCallId === 'call-script');
+  const chat = sentFor(p, chatUri).filter((action) => action.toolCallId === toolCallId);
   return { question: question() as Bag, chat };
 }
 
@@ -161,15 +161,57 @@ for (const [what, text] of [['announced before it asks', 'scriptgate'], ['asked 
   it(`names a call the agent asks permission for by its first line, for a call ${what}`, async () => {
     const { question, chat } = await asking(text);
     expect(chat.find((one) => one.type === 'chat/toolCallStart')?.displayName).toBe('cd packages/agent-acp');
-    // The running line is the short name, and the question the whole script,
-    // which is what the person allows.
+    // The running line and the question's title are the short name, and the
+    // whole script stays in the input, which is the card's arguments.
     const ready = chat.filter((one) => one.type === 'chat/toolCallReady').at(-1);
     expect(ready?.invocationMessage).toBe('cd packages/agent-acp');
-    expect(ready?.confirmationTitle).toBe(SCRIPT);
+    expect(ready?.confirmationTitle).toBe('cd packages/agent-acp');
     const held = question.toolCall as Bag;
     expect(held.displayName).toBe('cd packages/agent-acp');
     expect(held.invocationMessage).toBe('cd packages/agent-acp');
-    expect(held.confirmationTitle).toBe(SCRIPT);
+    expect(held.confirmationTitle).toBe('cd packages/agent-acp');
     expect(JSON.parse(String(held.toolInput)).command).toBe(SCRIPT);
   });
 }
+
+/*
+ * The title Antigravity gives a `run_command`: a whole shell heredoc, with
+ * comment lines that Markdown draws as headings, braces and URLs in its body.
+ * The card's title is the command's first line alone, the running line too, and
+ * the whole command stays in the arguments a client opens.
+ */
+const HEREDOC = [
+  "ssh -o BatchMode=yes softov@200.11.121.86 'bash -s' <<'EOF'",
+  'set -euo pipefail',
+  'for i in $(seq 1 20); do',
+  '  if curl -sf http://127.0.0.1:9800/health >/dev/null; then break; fi',
+  '  sleep 0.5',
+  'done',
+  '# On-Demand TLS for registered *.hm.ahpn.net tunnel hostnames',
+  'https:// {',
+  '  tls {',
+  '    on_demand',
+  '  }',
+  '}',
+  'EOF',
+].join('\n');
+
+it('titles a permission for a raw multi-line command with its first line, not Markdown', async () => {
+  const { question, chat } = await asking('heredocgate', 'call-heredoc');
+  const first = HEREDOC.split('\n')[0] as string;
+  const ready = chat.filter((one) => one.type === 'chat/toolCallReady').at(-1);
+  const held = question.toolCall as Bag;
+
+  // What a question is drawn by holds no block Markdown: no new line to start
+  // a heading, no heading, and no URL from the command's body.
+  for (const field of [ready?.confirmationTitle, ready?.invocationMessage, held.confirmationTitle, held.invocationMessage]) {
+    expect(typeof field).toBe('string');
+    expect(field).toBe(first);
+    expect(String(field)).not.toContain('\n');
+    expect(String(field)).not.toContain('#');
+    expect(String(field)).not.toContain('http');
+  }
+  // The whole command is still what a client shows as the call's arguments.
+  expect(JSON.parse(String(ready?.toolInput)).CommandLine).toBe(HEREDOC);
+  expect(JSON.parse(String(held.toolInput)).CommandLine).toBe(HEREDOC);
+});

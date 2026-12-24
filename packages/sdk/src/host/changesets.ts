@@ -127,7 +127,7 @@ export interface Changesets {
 }
 
 export function createChangesets(ctx: HostContext): Changesets {
-  const { options, connections, sessions, leadOf, wheres, worktreeOf, kept, githubFacts, getAuthToken, dispatch } = ctx;
+  const { options, connections, sessions, leadOf, wheres, worktreeOf, kept, getAuthToken, dispatch } = ctx;
 
   // A folder with no git keeps what a person accepted on the session's own
   // row, since there is no ref to write it under.
@@ -703,7 +703,6 @@ export function createChangesets(ctx: HostContext): Changesets {
   const operationContext = (uri: string, dir: string): ChangesetOperationContext => {
     const base = baseOf(uri);
     const git = (options.directories?.meta(dir) as { git?: Record<string, unknown> } | undefined)?.git;
-    const facts = githubFacts.get(dir) as { pullRequestUrls?: string[]; pullRequestBranchName?: string } | undefined;
     const owner = git?.githubOwner;
     const repo = git?.githubRepo;
     // The repository resource's token for the scopes its record lists, as VS Code's host asks for one.
@@ -717,10 +716,11 @@ export function createChangesets(ctx: HostContext): Changesets {
     const lead = held && leadOf(held);
     const words = changeWordsOf(uri, dir, held, lead);
     const conversation = conversationOf(lead);
+    const branch = typeof git?.branchName === 'string' ? git.branchName : undefined;
     return {
       ...(base === undefined ? {} : { base }),
       ...(github !== undefined ? { github } : {}),
-      ...(facts?.pullRequestUrls !== undefined && facts.pullRequestBranchName === git?.branchName ? { pullRequest: true } : {}),
+      ...(ctx.hasPullRequestOnBranch(uri, dir, branch) ? { pullRequest: true } : {}),
       ...(lead !== undefined && lead.allTurns().length === 0 ? { unused: true } : {}),
       ...(lead !== undefined ? { subject: lead.title() } : {}),
       ...(words !== undefined ? { changeWords: words } : {}),

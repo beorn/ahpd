@@ -193,10 +193,10 @@ describe('Allow All with no users directory', () => {
     };
   };
 
-  /** A host with a question pending in a session's chat, and who answers it: the plugin with `grants`, or root. */
-  const answering = async (who: Grant[] | 'root') => {
+  /** A host with a question pending in a session's chat, and who answers it: the plugin with `grants`, or root; `ownAgent` makes the asking agent the plugin's. */
+  const answering = async (who: Grant[] | 'root', ownAgent = false) => {
     const answers: [string, boolean, string | undefined][] = [];
-    const made = gateHost({ agents: [asking(answers)] });
+    const made = gateHost({ agents: [asking(answers)], ...(ownAgent ? { agentStarts: { asking: { by: 'pipe' } } } : {}) });
     const owner = watching();
     const rootClient = made.accept(owner, undefined, true);
     await hello(rootClient, 'root');
@@ -229,6 +229,13 @@ describe('Allow All with no users directory', () => {
       expect(got.answers).toEqual([['call-t1', true, 'allow-all-session']]);
       expect(got.autoApproved).toBe(true);
     }
+  });
+
+  it('takes it from a plugin with no grants in a session of an agent it registered, as a bot relays a person\'s answer', async () => {
+    const got = await answering([], true);
+    expect(got.refused).toEqual([]);
+    expect(got.answers).toEqual([['call-t1', true, 'allow-all-session']]);
+    expect(got.autoApproved).toBe(true);
   });
 });
 

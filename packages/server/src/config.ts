@@ -37,6 +37,12 @@ export interface RoutesSetting {
   port?: number;
   /** The address the routes' own listener binds. Absent is the daemon's host. */
   host?: string;
+  /**
+   * Optional allow-list of route path prefixes (such as `['/plugins/whatsapp']`)
+   * or plugin names (such as `['whatsapp']`) served on the dedicated routes listener.
+   * When omitted, every plugin route is served.
+   */
+  allow?: string[];
 }
 
 /**
@@ -270,7 +276,7 @@ export interface Config {
    */
   tokensPerPerson?: number;
   /**
-   * Deprecated, and dropped in 0.18: true sets the option `tools` of the
+   * Deprecated, and dropped in 0.19: true sets the option `tools` of the
    * `@ahpd/computer` plugin, which turns the computer tools on.
    */
   advancedTools?: boolean;
@@ -537,6 +543,14 @@ export interface Config {
    * read against the working directory.
    */
   onPath?: 'runnable' | 'findExecutable';
+  /**
+   * The ripgrep program `@` lists files with: a path, or a name looked up on
+   * PATH.
+   *
+   * Unset is `rg`. Where it is not found, `@` lists the files of a git folder
+   * with `git ls-files` and those of no other folder.
+   */
+  ripgrepPath?: string;
   /**
    * How long a call a client runs may wait before it is failed.
    *

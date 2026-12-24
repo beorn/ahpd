@@ -977,7 +977,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
         return;
       }
       watch.chat = chat;
-      await ctx.refreshPullRequests(watch.folder).catch(() => false);
+      await ctx.refreshPullRequests(watch.folder, watch.session, 'agentmerge').catch(() => false);
       const facts = await targetOf(watch);
       if (watch.state.target === undefined) {
         // Turned on by a window's entry: the branch and page are the folder's now.

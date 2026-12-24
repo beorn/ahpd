@@ -207,7 +207,8 @@ const quoted = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
 /**
  * The runtime's settings for one chat's sandbox, as VS Code's terminal
- * sandbox engine writes them: writes allowed in the working folder and the
+ * sandbox engine writes them: writes allowed in the working folder, unless
+ * `addCurrentWorkingDirectory` is false, and the
  * sandbox's own folder, reads allowed there and in the runtime's own files,
  * the user's home and the settings file denied, the platform's filesystem
  * lists, the network's domains unless the network is allowed whole, and the
@@ -222,7 +223,10 @@ export const sandboxSettingsOf = (sandbox: SandboxConfigValue, place: SandboxPla
     ? path === '~' ? place.home : path.startsWith('~/') ? posix.join(place.home, path.slice(2)) : path
     : path);
   const runtimeReads = place.appRoot === undefined ? [] : [place.appRoot, place.execPath, dirname(place.execPath)];
-  const allowWrite = unique([cwd, place.tempDir, ...(fileSystem.allowWrite ?? []).map(expand)]).filter((one) => one !== configPath);
+  // The command's own folder is writable unless the chat's sandbox says not: a
+  // session held to one folder names that folder alone.
+  const own = sandbox.addCurrentWorkingDirectory === false ? undefined : cwd;
+  const allowWrite = unique([own, place.tempDir, ...(fileSystem.allowWrite ?? []).map(expand)]).filter((one) => one !== configPath);
   const allowRead = unique([...(fileSystem.allowRead ?? []).map(expand), ...runtimeReads, ...allowWrite]);
   const denyRead = unique([...(fileSystem.denyRead ?? []).map(expand), configPath, place.platform === 'win32' ? undefined : place.home]);
   const denyWrite = unique((fileSystem.denyWrite ?? []).map(expand));

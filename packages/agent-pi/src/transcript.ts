@@ -8,7 +8,8 @@
  * did not watch, through the same `mapEvent`.
  */
 
-import { writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Agent, Bag, ImportedConversation } from '@ahpd/sdk';
 import { bag, str } from '@ahpd/sdk';
 import { loadPi } from './pi.js';
@@ -364,6 +365,8 @@ export async function writeImportedHistory(
   const header = manager.getHeader();
   if (header === null) throw new Error('pi made no session header');
   const entries = [header, ...framesFor(turns, { ...(about.model === undefined ? {} : { model: about.model }) })];
+  // pi makes a given `sessionDir` only as it first writes there, since 1.9.
+  mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, entries.map((one) => `${JSON.stringify(one)}\n`).join(''));
   return file;
 }

@@ -1,7 +1,7 @@
 import { multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { ROOT, chatUriFor } from './channels.js';
 import { accountKey } from './root.js';
-import { SESSION_META_EXTERNAL_KEY, Status, idFor, idOf, normalizeTitle, uriFor } from '../sessions/catalog.js';
+import { SESSION_META_EXTERNAL_KEY, Status, givenTitle, idFor, idOf, normalizeTitle, uriFor } from '../sessions/catalog.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isWorkspaceless } from './lifecycle.js';
@@ -585,8 +585,10 @@ export function createCatalogue(ctx: HostContext): Catalogue {
    * session's chats from without subscribing to any of them, and it carries
    * neither of a `ChatSummary`'s `activity` and `modifiedAt`.
    */
+  // A chat a plugin started, such as a bot's Back, is listed with its `tool`
+  // origin, so a person finds it and talks in it.
   const toSessionSummaryChats = (chats: Bag[]): SummaryChat[] => chats
-    .filter((chat) => (chat.origin as Bag | undefined)?.kind !== 'tool')
+    .filter((chat) => (chat.origin as Bag | undefined)?.kind !== 'tool' || ctx.pluginChats.has(String(chat.resource)))
     .map((chat) => ({
       resource: String(chat.resource),
       title: String(chat.title),
@@ -1695,17 +1697,30 @@ export function createCatalogue(ctx: HostContext): Catalogue {
      */
     if (kept.external?.(row.id) ?? kept.provider(row.id) === undefined) externalSessions.add(resource);
     else externalSessions.delete(resource);
+    /*
+     * The title the store was given wins over the one the backend listed.
+     *
+     * What a backend lists is its own summary of the conversation, and a
+     * rename here never reaches it: a client's `session/titleChanged` is kept
+     * in this host's store and handed to the backend as it starts, not written
+     * to the backend's own record. So a listing that answered with the summary
+     * would open a renamed session under the name it had before, while the chat
+     * beside it came back under the name it was given. The store is what
+     * remembers a title across a restart, so a row built from it says that
+     * title, and the default chat carries it as it does on a running row.
+     */
+    const title = givenTitle(kept, row.id) ?? row.title;
     return {
       resource,
       provider,
-      title: row.title,
+      title,
       // Nothing this host started is running yet, so activity is idle and the
       // only bits set are the client's own.
       status: Status.Idle | kept.flags(row.id),
       createdAt: row.createdAt,
       modifiedAt,
       workingDirectories: row.workingDirectories,
-      ...storedChatsOf(row.id, row.title),
+      ...storedChatsOf(row.id, title),
       ...changesOf(resource),
       ...ctx.describes(resource),
     };
@@ -1719,14 +1734,16 @@ export function createCatalogue(ctx: HostContext): Catalogue {
    * each answer, so an archive or a rename shows on the next listing. A chat
    * with no state is idle with its own bits, read where it has none, as a
    * running session's chat with no state reads. The default chat carries the
-   * session's title, as it does on a running row.
+   * title kept as its own where the store holds one, and else the session's,
+   * as it does on a running row: a session renamed once it has peer chats
+   * leaves its default chat's title as it was, so the two differ there.
    */
   const storedChatsOf = (id: string, title: string): { chats?: SummaryChat[]; defaultChat?: string } => {
     const recorded = recordedChats(id);
     const defaultChat = recorded.find((chat) => chat.default === true)?.uri;
     const chats = toSessionSummaryChats(recorded.map((chat) => ({
       resource: chat.uri,
-      title: chat.uri === defaultChat ? title : chat.title ?? kept.chatTitle(id, chat.uri) ?? '',
+      title: chat.uri === defaultChat ? kept.chatTitle(id, chat.uri) ?? title : chat.title ?? kept.chatTitle(id, chat.uri) ?? '',
       ...(chat.origin !== undefined ? { origin: chat.origin } : {}),
       ...(chat.provider !== undefined ? { provider: chat.provider } : {}),
       status: Status.Idle | (kept.chatFlags(id, chat.uri) || Status.IsRead),

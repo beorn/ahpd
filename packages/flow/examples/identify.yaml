@@ -1,0 +1,145 @@
+# Entry flow: find out who is writing.
+#
+# 1. The contact already carries contact.crm.clientId -> confirm it is them.
+# 2. Otherwise look the phone number up in the CRM. A phone match is a guess (numbers are
+#    shared and recycled), so it is confirmed too.
+# 3. Otherwise, or if they say "not me", ask for a CPF/CNPJ and look that up.
+# 4. Found -> flow `clients`. Not found after 3 tries, or "I am not a client" -> flow `visitors`.
+id: identify
+title: Identificar cliente
+description: Reconhece o contato pelo cadastro, pelo telefone ou pelo CPF/CNPJ e encaminha para clientes ou visitantes.
+entry: known
+
+nodes:
+  known:
+    type: router
+    branches:
+      - when: contact.crm.clientId exists
+        next: confirm
+      - else: true
+        next: by_phone
+
+  # --- by phone -------------------------------------------------------------
+  by_phone:
+    type: tool
+    tool: crm_client_find
+    params:
+      phone: "{{contact.phone}}"
+    as: run.lookup
+    timeout: 10s
+    on_error: ask_doc          # CRM down or slow: fall back to the document
+    next: phone_found
+
+  phone_found:
+    type: router
+    branches:
+      - when: run.lookup.found == true
+        next: keep_phone
+      - else: true
+        next: ask_doc
+
+  keep_phone:
+    type: set
+    vars:
+      - { var: contact.crm.clientId, value: "{{run.lookup.client.id}}" }
+      - { var: contact.crm.name, value: "{{run.lookup.client.name}}" }
+      - { var: contact.crm.verified, value: phone }
+    next: confirm
+
+  confirm:
+    type: ask
+    text: "Olá, {{contact.crm.name}}! Encontramos seu cadastro. É você?"
+    menu: buttons
+    options:
+      - key: yes
+        label: Sim, sou eu
+        match: [{ type: contains, values: ["sim", "sou eu", "isso"] }]
+        next: to_clients
+      - key: no
+        label: Não sou eu
+        match: [{ type: contains, values: ["nao", "não"] }]
+        next: forget
+    attempts: 3
+    on_invalid: { text: "Toque em uma das opções ou responda sim ou não." }
+    on_max: { next: ask_doc }
+
+  forget:
+    type: set
+    vars:
+      - { var: contact.crm.clientId, value: "" }
+      - { var: contact.crm.name, value: "" }
+      - { var: contact.crm.verified, value: "" }
+    next: ask_doc
+
+  # --- by document ----------------------------------------------------------
+  ask_doc:
+    type: ask
+    text: |-
+      Para localizar seu cadastro, envie seu CPF ou CNPJ.
+      {{OPTIONS}}
+    menu: none                 # plain text: the visitor option is listed in {{OPTIONS}}, not a button
+    options:
+      - key: doc                                # no label: a silent matcher, not a button
+        match: [{ type: br_document }]
+        var: contact.document                   # kept normalized: digits only
+        next: by_doc
+      - key: visitor
+        label: Ainda não sou cliente
+        match: [{ type: contains, values: ["nao sou", "não sou", "novo", "visitante"] }]
+        next: to_visitors
+    attempts: 3
+    on_invalid: { text: "Esse CPF/CNPJ não parece válido. Confira os números e envie de novo." }
+    on_max: { text: "Não consegui localizar seu cadastro.", next: to_visitors }
+
+  by_doc:
+    type: tool
+    tool: crm_client_find
+    params:
+      document: "{{contact.document}}"
+    as: run.lookup
+    timeout: 10s
+    on_error: crm_down
+    next: doc_found
+
+  doc_found:
+    type: router
+    branches:
+      - when: run.lookup.found == true
+        next: keep_doc
+      - else: true
+        next: not_found
+
+  keep_doc:
+    type: set
+    vars:
+      - { var: contact.crm.clientId, value: "{{run.lookup.client.id}}" }
+      - { var: contact.crm.name, value: "{{run.lookup.client.name}}" }
+      - { var: contact.crm.verified, value: document }
+    next: welcome_back
+
+  welcome_back:
+    type: say
+    text: "Pronto, {{contact.crm.name}}! Cadastro localizado."
+    next: to_clients
+
+  not_found:
+    type: say
+    text: "Não encontramos esse documento no nosso cadastro."
+    next: ask_doc              # back to the ask: its attempts still count, so this ends at on_max
+
+  crm_down:
+    type: handoff
+    team: team:atendimento
+    text: "Nosso sistema está instável agora. Um atendente vai continuar por aqui."
+    note: "CRM indisponível ao identificar {{contact.phone}} / {{contact.document}}: {{run.lastError}}"
+
+  # --- out ------------------------------------------------------------------
+  to_clients:
+    type: flow
+    flow: clients
+    tags: [cliente, -visitante]
+
+  to_visitors:
+    type: flow
+    flow: visitors
+    tags: [visitante]

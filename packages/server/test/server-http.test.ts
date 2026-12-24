@@ -503,8 +503,17 @@ describe('the names the API answers to', () => {
     expect(names.origins).toContain('vscode-file://vscode-app');
     expect(names.origins).toContain('ahpw://localhost');
     expect(names.origins).toContain('http://ahpw.localhost');
+    expect(names.origins).toContain('ahpio://localhost');
+    expect(names.origins).toContain('http://ahpio.localhost');
     expect(names.authorities).not.toContain('vscode-app');
     expect(names.authorities).not.toContain('ahpw.localhost');
+    expect(names.authorities).not.toContain('ahpio.localhost');
+  });
+
+  it('does not admit every Tauri app by its default origin', () => {
+    const names = apiOrigins('0.0.0.0', undefined, 9187);
+    expect(names.origins).not.toContain('tauri://localhost');
+    expect(names.origins).not.toContain('http://tauri.localhost');
   });
 });
 
@@ -514,6 +523,8 @@ describe('the socket\'s origins', () => {
     expect(await fromOrigin(one.port, 'vscode-file://vscode-app', 'root-secret')).toBe('open');
     expect(await fromOrigin(one.port, 'ahpw://localhost', 'root-secret')).toBe('open');
     expect(await fromOrigin(one.port, 'http://ahpw.localhost', 'root-secret')).toBe('open');
+    expect(await fromOrigin(one.port, 'ahpio://localhost', 'root-secret')).toBe('open');
+    expect(await fromOrigin(one.port, 'http://ahpio.localhost', 'root-secret')).toBe('open');
   }, 30000);
 
   it('admits an origin a deployment named, and refuses one it did not', async () => {

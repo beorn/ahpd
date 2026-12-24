@@ -8,16 +8,16 @@ import { createClaudeCustomizationWatcher } from './session/watch.js';
 import { turnsOf, subagentsBySdk, subagentsOf, writeImportedHistory } from './transcript.js';
 import { UUID } from './session/common.js';
 import { catalogue, findSession, forgetSession, transcriptOf } from './catalog.js';
-import { BEFORE_TOKEN, loginsOf } from './logins.js';
+import { BEFORE_TOKEN, loginEnvOf, loginsOf } from './logins.js';
 import type { AgentLogins } from './logins.js';
-import { ownEnvOf } from './options.js';
-import { offeredModels, ownModels, type ModelEntry, type ModelSource, type OfferedModel } from './models.js';
+import { ownEnvOf, ownSandboxOn } from './options.js';
+import { offeredModels, ownModels, type ModelEntry, type ModelSource, type OfferedModel, type OwnKey } from './models.js';
 import { limitOf, onLimitLearned } from './session/parts.js';
 import { realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { fromEnvRef, idOf, machineAsked, refuseComputer } from '@ahpd/sdk';
+import { childEnvironment, fromEnvRef, idOf, machineAsked, refuseComputer, SANDBOX_ENABLED_KEY, SANDBOX_ENABLED_PROPERTY } from '@ahpd/sdk';
 import { spawnInside } from './spawn.js';
 import type { Clis } from './session/clis.js';
 import type { Asked, SpawnedProcess } from './spawn.js';
@@ -60,6 +60,18 @@ const baseUrlOf = (preset: Bag | undefined): string | undefined => {
   const named = fromEnvRef(said);
   const url = named === undefined ? said : process.env[named];
   return typeof url === 'string' && url !== '' ? url : undefined;
+};
+
+/**
+ * The key and endpoint a variant's own `env` names, which a model source with
+ * no key of its own is sent on that endpoint. `ANTHROPIC_AUTH_TOKEN` first,
+ * because it is the one Claude Code sends as a bearer token, as a model list is.
+ */
+const ownKeyOf = (preset: Bag): OwnKey => {
+  const own = ownEnvOf(preset);
+  const token = [own['ANTHROPIC_AUTH_TOKEN'], own['ANTHROPIC_API_KEY']].find((one): one is string => typeof one === 'string' && one !== '');
+  const baseUrl = baseUrlOf(preset);
+  return { ...(baseUrl === undefined ? {} : { baseUrl }), ...(token === undefined ? {} : { token }) };
 };
 
 /**
@@ -260,7 +272,7 @@ export function claude(options: ClaudeOptions): Agent<Session> {
   /** A list the CLI reported, as this harness offers it. */
   const offer = async <T extends OfferedModel>(cli: T[]): Promise<(T | OfferedModel)[]> => {
     if (options.models === undefined && options.modelSources === undefined) return cli;
-    named ??= ownModels(options.models, options.modelSources, options.log);
+    named ??= ownModels(options.models, options.modelSources, options.log, fetch, ownKeyOf(options.presetOf?.() ?? options.preset ?? {}));
     return offeredModels(cli, await named, options.keepCliModels);
   };
 
@@ -376,7 +388,20 @@ export function claude(options: ClaudeOptions): Agent<Session> {
         ].slice(0, offered()),
         default: 'default',
         sessionMutable: true,
+        /*
+         * Each chat may hold its own mode, as VS Code's Claude agent marks it:
+         * every chat runs a CLI of its own, and a chat that sets none runs on
+         * the session's.
+         * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L2306-L2308
+         */
+        chatMutable: true,
       },
+      /*
+       * VS Code's platform sandbox picker, offered where the agent's own
+       * sandbox is not on: a record with `sandbox: "on"` has nothing to choose,
+       * so it offers none (Softov, 2026-12-06). A manager's chat starts on.
+       */
+      ...(ownSandboxOn(options.presetOf?.() ?? options.preset ?? {}) ? {} : { [SANDBOX_ENABLED_KEY]: SANDBOX_ENABLED_PROPERTY }),
       // How hard it thinks, for the session and for each chat that sets its own.
       ...(perModelEffort ? {} : {
         effortLevel: {
@@ -510,6 +535,8 @@ export function claude(options: ClaudeOptions): Agent<Session> {
     // The name VS Code's Claude agent is shown under, for an agent no record named.
     // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L738
     displayName: options.displayName ?? 'Claude',
+    // The CLI sandboxes its own Bash commands, in the sandbox its settings name.
+    commandSandbox: 'own',
     ...(options.variant === true ? { variant: true } : {}),
     // Both, because the SDK resumes at a named prompt: `resumeSessionAt` with
     // `forkSession` continues from a turn under a new id, and a side chat is
@@ -620,10 +647,18 @@ export function claude(options: ClaudeOptions): Agent<Session> {
     // credential is set up: neither the CLI's own account nor one of this
     // variant's. The probe is counted from before its CLI starts to the turn
     // after its CLI's exit, by when every change that CLI made has been told.
+    //
+    // The CLI is signed in to the first open login the record names, the one
+    // a session starts on: a CLI on the host's own account lists that
+    // account's models, and the session's handshake would then publish
+    // another list over this one.
     probe: async () => {
       probing += 1;
+      const values = options.presetOf?.() ?? options.preset ?? {};
+      const [login] = loginsOf(values, options.logins);
+      const env = login === undefined ? undefined : loginEnvOf(childEnvironment(process.env).env, login.token, login.scopes);
       let probed: Awaited<ReturnType<typeof probe>>;
-      try { probed = await probe(dir, options.parseYaml, diskBoundsOf(options.presetOf?.() ?? options.preset ?? {})); }
+      try { probed = await probe(dir, options.parseYaml, diskBoundsOf(values), env); }
       finally { setImmediate(() => { probing -= 1; }); }
       const { setUp, ...offered } = probed;
       const models = setUp || credentialed() ? (await offer(offered.models)).map(withLearned) : [];
@@ -878,6 +913,10 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       ...(start.managedSettings === undefined ? {} : { managedSettings: start.managedSettings }),
       // The host's per-call reading of the operator's rule, under `managedRules: checked`.
       ...(start.alwaysAsks === undefined ? {} : { alwaysAsks: start.alwaysAsks }),
+      // The session's folder limit, which the query's `PreToolUse` hook asks in every mode.
+      ...(start.refusesWrite === undefined ? {} : { refusesWrite: start.refusesWrite }),
+      // And its folder, the one writable path of the CLI's own sandbox.
+      ...(start.writesOnlyIn === undefined ? {} : { writesOnlyIn: start.writesOnlyIn }),
       // Each one checked the way the first is: a directory this host does not
       // serve is not one an agent may be pointed at, however it arrived.
       ...(start.additional && start.additional.length > 0

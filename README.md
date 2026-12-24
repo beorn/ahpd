@@ -257,6 +257,13 @@ ahpd plugin install @ahpd/push
 ahpd plugin install @ahpd/activepieces
 ```
 
+[![@ahpd/messaging](https://img.shields.io/npm/v/%40ahpd%2Fmessaging?label=%40ahpd%2Fmessaging)](https://www.npmjs.com/package/@ahpd/messaging)
+
+**[`@ahpd/messaging`](packages/messaging/)**, **[`@ahpd/whatsapp`](packages/whatsapp/)** and **[`@ahpd/flow`](packages/flow/)**: Answer WhatsApp contacts from one inbox, with flows, bots and people. [docs](https://ahpio.github.io/ahpd/plugins/messaging)
+```bash
+ahpd plugin install @ahpd/messaging @ahpd/whatsapp @ahpd/flow
+```
+
 ---
 
 ## One host. Many clients.

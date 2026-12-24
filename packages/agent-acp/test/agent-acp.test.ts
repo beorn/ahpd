@@ -77,7 +77,7 @@ it('carries an approvals control on the session, with the named model as the def
   const agent = acpAgent({ command: 'node', model: 'gpt-5' });
   const schema = agent.schema();
   const properties = schema.properties as Record<string, Record<string, unknown>>;
-  expect(Object.keys(properties)).toEqual(['permissionMode', 'availableApprovalModes']);
+  expect(Object.keys(properties)).toEqual(['permissionMode', 'availableApprovalModes', 'sandboxEnabled']);
   expect(properties.permissionMode).toMatchObject({ type: 'string', sessionMutable: true });
   // The server's modes are unknown until a session asks it, so there is no
   // enum here; a session that has asked reports them as its own, read-only.

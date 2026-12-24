@@ -114,8 +114,8 @@ export interface ClientCalls {
   };
 }
 
-/** How long a call waits when the deployment said nothing: ten minutes. */
-export const DEFAULT_CLIENT_TOOL_TIMEOUT_MS = 10 * 60 * 1000;
+/** How long a call waits when the deployment said nothing: 0, no limit. */
+export const DEFAULT_CLIENT_TOOL_TIMEOUT_MS = 0;
 
 /** One held call, and everything needed to end it exactly once. */
 interface Held {

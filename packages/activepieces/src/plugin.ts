@@ -406,8 +406,20 @@ const callAction = async (
   throw new Error(answer.type === 'failed' ? answer.message : 'the engine answered a call with a description');
 };
 
+/** What the plugin says on its row while it offers no piece. */
+export const NO_PIECES = 'no pieces yet: add an Activepieces package to the pieces option, such as @activepieces/piece-slack';
+
 export const apply: Plugin['apply'] = async (host, options) => {
   const pieces = asked(options['pieces']).map(wanted);
+  /*
+   * No piece is a plugin that loads and offers no connector kind, not a
+   * refusal: a person adds the plugin first and picks pieces after. It says so
+   * on its row, and starts no engine, since there is nothing to describe.
+   */
+  if (pieces.length === 0) {
+    host.alert({ level: 'info', ref: 'pieces', text: NO_PIECES });
+    return;
+  }
   /*
    * A piece that is not there, or not at the version the options wrote, is
    * installed before the engine is asked what the pieces are. One install at a

@@ -1086,7 +1086,7 @@ A backend reads its chat's resolved sandbox from `Start.computers.sandbox(chat)`
 - a command the person let leave the sandbox runs outside it where `allowUnsandboxedCommands` allows one;
 - a person's terminal and a `!` command are left as they are.
 
-On this host the runtime is this plugin's own dependency, run with the daemon's Node, and its settings and sockets go under `tmp/` in the configuration folder. Inside a machine it is the `srt` on the machine's `PATH`, with its settings written into the machine by the command that starts it. The settings are the ones VS Code's terminal sandbox writes: writes in the working folder and the sandbox's own folder, the user's home denied, the platform's filesystem lists, and the domain lists unless the whole network is allowed.
+On this host the runtime is this plugin's own dependency, run with the daemon's Node, and its settings and sockets go under `tmp/` in the configuration folder. Inside a machine it is the `srt` on the machine's `PATH`, with its settings written into the machine by the command that starts it. The settings are the ones VS Code's terminal sandbox writes: writes in the working folder, unless the chat's `addCurrentWorkingDirectory` is off, as a [manager bot](BOTS.md#a-manager-bot)'s is, and the sandbox's own folder, the user's home denied, the platform's filesystem lists, and the domain lists unless the whole network is allowed.
 
 ### Each computer
 
@@ -1207,7 +1207,7 @@ Every computer tool is behind the plugin option `tools`, which is off by default
 { "plugins": [{ "name": "@ahpd/computer", "options": { "tools": true } }] }
 ```
 
-With it off, the plugin registers no tool, and no session and no MCP client is offered one. The option replaces the daemon key `advancedTools` and the flag `--advanced-tools`. In 0.17 `advancedTools: true` still sets `tools: true` on a computer plugin entry that sets no `tools` of its own, and the start says to move to the plugin option. 0.18 drops the key and the flag.
+With it off, the plugin registers no tool, and no session and no MCP client is offered one. The option replaces the daemon key `advancedTools` and the flag `--advanced-tools`. In 0.17 `advancedTools: true` still sets `tools: true` on a computer plugin entry that sets no `tools` of its own, and the start says to move to the plugin option. 0.19 drops the key and the flag.
 
 `list_computers` lists the computers a caller may use, with each one's name, image, status, owner and team. `get_computer` reads one: what it is doing now, what it was made from, and the sessions running inside it. Both are sessionless, so `/mcp` serves them to a caller with no session, and both ask `computer:get`. No tool reads a machine's log, because the runtime keeps none.
 

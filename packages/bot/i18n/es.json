@@ -24,6 +24,15 @@
     },
     "agentChange": {
       "description": "Qué recibe el siguiente mensaje cuando cambia el agente o el modelo del bot. 'new' (por defecto) abre un chat de trabajo con él; 'keep' sigue en el que ya tenía."
+    },
+    "permissionMode": {
+      "description": "El modo de permisos en que empieza el chat de trabajo de un bot cuando el bot no nombra ninguno, en las palabras de su agente, como acceptEdits o auto. Sin valor por defecto: un chat de trabajo en la conversación de una persona mantiene el modo de su agente, que le pregunta a esa persona. Un modo que el agente no ofrece no se pasa."
+    },
+    "mentionDelay": {
+      "description": "Cuántos segundos espera una mención de un bot en un chat de grupo antes de despertarlo; una nueva mención reinicia la espera. Por defecto 10. Gana el mentionDelay del propio bot."
+    },
+    "wakeMessages": {
+      "description": "Cuántos de los últimos mensajes de un chat de grupo da al bot el despertar de una mención. Por defecto 20. Gana el wakeMessages del propio bot."
     }
   },
   "session": {

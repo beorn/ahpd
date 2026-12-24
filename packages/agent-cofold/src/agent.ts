@@ -17,7 +17,7 @@ import type { ModelAdapter, ModelInfo, ModelProvider, Policy, SessionRecord, Sto
 import { openaiCompat, openaiCompatProvider, splitModel } from '@cofold/model-openai-compat';
 import type { AppIdentity, OpenAICompatOptions, OpenAICompatProviderOptions, ProviderConfig } from '@cofold/model-openai-compat';
 import { createFileStore, resolveHome } from '@cofold/store-file';
-import { getReasoningEffortDescription, getReasoningEffortLabel, ReasoningEffortConfigKey, titleFrom, uriOf } from '@ahpd/sdk';
+import { getReasoningEffortDescription, getReasoningEffortLabel, ReasoningEffortConfigKey, SANDBOX_ENABLED_KEY, SANDBOX_ENABLED_PROPERTY, titleFrom, uriOf } from '@ahpd/sdk';
 import type { Agent, Bag, Listed, MachineNeed, Offered, Session, Start } from '@ahpd/sdk';
 import { harnessConfig, harnessConfigPath } from './config.js';
 import type { HarnessConfig } from './config.js';
@@ -677,6 +677,8 @@ export function cofoldAgent(options: CofoldOptions = {}): CofoldAgent {
             },
           }
         : {}),
+      // VS Code's platform switch, since cofold's shell runs each command in the chat's sandbox while it is on.
+      [SANDBOX_ENABLED_KEY]: SANDBOX_ENABLED_PROPERTY,
       // How hard it thinks, offered where this backend builds the request, since a caller's adapter keeps its own list.
       ...(options.adapter === undefined
         ? {
@@ -932,6 +934,8 @@ export function cofoldAgent(options: CofoldOptions = {}): CofoldAgent {
     provider,
     displayName,
     ...(options.description !== undefined ? { description: options.description } : {}),
+    // cofold's shell starts each command through `Start.computers.sandboxed`.
+    commandSandbox: 'host',
     /*
      * A chat can be forked from one of its turns.
      *

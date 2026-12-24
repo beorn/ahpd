@@ -257,12 +257,14 @@ it('offers every shipped row as a template, with a field per variable its vendor
 });
 
 // A shim on PATH is a POSIX executable, hence the skip where there is no such thing.
-it.skipIf(!posix)('runs cline and omp the way their rows say', async () => {
+it.skipIf(!posix)('runs cline, omp and antigravity the way their rows say', async () => {
   const { kind } = await load();
   const cline = await spawnOf(kind, 'cline');
   const omp = await spawnOf(kind, 'omp');
+  const antigravity = await spawnOf(kind, 'antigravity');
   expect([cline.name, cline.argv]).toEqual(['cline', ['--acp']]);
   expect([omp.name, omp.argv]).toEqual(['omp', ['acp']]);
+  expect([antigravity.name, antigravity.argv]).toEqual(['agy', ['acp', '--process-per-session']]);
 });
 
 it.skipIf(!posix)('stops amp checking for updates, as the row does', async () => {
@@ -348,6 +350,37 @@ it('applies a row\'s sign-in once the record\'s own env has its variable, and no
   expect(own.said.join('\n')).toContain('codex offers api-key, not oauth');
 });
 
+/*
+ * A template names its row's sign-in with the variables the key is read from,
+ * so a record made from it with its key left empty sends no sign-in rather
+ * than asking the server for a key nobody gave. A record written before that,
+ * whose sign-in is the row's own method alone, is read the same way.
+ */
+it('signs a record made from a template in only once its key is set', async () => {
+  delete process.env.CODEX_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  const { kind } = await load();
+  const template = (kind.templates ?? []).find((one) => one.config?.['command'] === knownAgents['codex']?.command);
+  const authenticate = template?.config?.['authenticate'] as Bag | undefined;
+  expect(authenticate).toEqual({ methodId: 'api-key', fromEnv: ['CODEX_API_KEY', 'OPENAI_API_KEY'] });
+
+  const empty = await turnOf(kind, 'codex', { authenticate, env: { CODEX_API_KEY: '' } }, { flags: ['--signin'] });
+  expect(empty.signedIn).toBeUndefined();
+
+  const keyed = await turnOf(kind, 'codex', { authenticate, env: { CODEX_API_KEY: 'sk-record' } }, { flags: ['--signin'] });
+  expect(keyed.signedIn).toMatchObject({ params: { methodId: 'api-key' } });
+
+  // A record made before templates carried fromEnv: the row's method alone.
+  const older = await turnOf(kind, 'codex', { authenticate: { methodId: 'api-key' } }, { flags: ['--signin'] });
+  expect(older.signedIn).toBeUndefined();
+  const olderKeyed = await turnOf(kind, 'codex', { authenticate: { methodId: 'api-key' }, env: { OPENAI_API_KEY: 'sk-record' } }, { flags: ['--signin'] });
+  expect(olderKeyed.signedIn).toMatchObject({ params: { methodId: 'api-key' } });
+
+  // A record's own fromEnv is the one it waits for.
+  const ownFrom = await turnOf(kind, 'codex', { authenticate: { methodId: 'api-key', fromEnv: ['MY_CODEX_KEY'] }, env: { CODEX_API_KEY: 'sk-record' } }, { flags: ['--signin'] });
+  expect(ownFrom.signedIn).toBeUndefined();
+});
+
 it('sends no sign-in for a row that needs none', async () => {
   const { kind } = await load();
   delete process.env.CURSOR_API_KEY;
@@ -370,6 +403,16 @@ it('signs devin in with its one method when its key is set', async () => {
 
   const signed = await turnOf(kind, 'devin', { env: { WINDSURF_API_KEY: 'key-devin' } }, { flags: ['--signin'] });
   expect(signed.said.join('\n')).toContain('devin offers api-key, not devin-browser');
+});
+
+it('signs antigravity in with gemini-api-key only when GEMINI_API_KEY is set', async () => {
+  const { kind } = await load();
+  delete process.env.GEMINI_API_KEY;
+  const without = await turnOf(kind, 'antigravity', {}, { flags: ['--signin'] });
+  expect(without.signedIn).toBeUndefined();
+
+  const signed = await turnOf(kind, 'antigravity', { env: { GEMINI_API_KEY: 'key-gemini' } }, { flags: ['--signin'] });
+  expect(signed.said.join('\n')).toContain('antigravity offers api-key, not gemini-api-key');
 });
 
 it('keeps hostTools plugin-wide and lets a record set its own', async () => {
@@ -407,6 +450,10 @@ it('lists the modes a row found, and keeps a text box where it found none', asyn
   expect(approvalsOf('codex')).toMatchObject({
     enum: ['read-only', 'workspace-write', 'agent', 'agent-full-access'],
     enumLabels: ['Read-only', 'Workspace access', 'Auto review', 'Full access'],
+  });
+  expect(approvalsOf('antigravity')).toMatchObject({
+    enum: ['default', 'accept-edits', 'auto', 'plan'],
+    enumLabels: ['Default', 'Accept edits', 'Auto', 'Plan'],
   });
   // A row for an agent whose modes nobody found keeps the plain string.
   expect(approvalsOf('cline')).not.toHaveProperty('enum');

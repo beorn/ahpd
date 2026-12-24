@@ -94,31 +94,70 @@ const failure = (actions: Bag[]): string | undefined => {
   return error?.part?.error?.message;
 };
 
-it('fails the first turn of a session whose command is missing, and nothing escapes', async () => {
-  const { session, actions } = await start(MISSING);
-  session.sendMessage('t1', 'hi');
-  await until(() => failure(actions) !== undefined);
+/** A start on this host that is trusted and says nothing, with what one case adds. */
+const openingOf = (label: string, settings: Record<string, unknown> = {}): Start => ({
+  uri: `ahp-session:/${label}`,
+  chatUri: `ahp-chat:/${label}`,
+  settings,
+  schema: () => ({ type: 'object', properties: {} }),
+  emit: () => {},
+  clientToolTimeoutMs: DEFAULT_CLIENT_TOOL_TIMEOUT_MS,
+  trusted: () => true,
+});
 
-  expect(failure(actions)).toContain(MISSING);
-  expect(failure(actions)).toContain('not found');
-  // A second turn fails the same way rather than waiting on the first attempt.
-  session.sendMessage('t2', 'hi again');
-  await until(() => actions.filter((action) => action.type === 'chat/error').length > 1);
-  expect(actions.filter((action) => action.type === 'chat/error')).toHaveLength(2);
+/*
+ * A session on a command this host cannot find fails at its start, with the
+ * sentence the agent record's row says, and spawns nothing: the check is the
+ * agent's own, so a second start fails the same way and at once.
+ */
+it('fails the start of a session whose command is missing, with the sentence and its install line', async () => {
+  const agent = acpAgent({ command: MISSING, provider: 'acp-missing', installHint: 'npm i -g some-acp' });
+  await expect(agent.create(openingOf('missing-1'))).rejects.toThrow(`${MISSING} is not installed: npm i -g some-acp`);
+  await expect(agent.create(openingOf('missing-2'))).rejects.toThrow(`${MISSING} is not installed: npm i -g some-acp`);
+
+  const bare = acpAgent({ command: MISSING, provider: 'acp-missing-bare' });
+  await expect(bare.create(openingOf('missing-3')))
+    .rejects.toThrow(`${MISSING} is not installed; install it, or put its directory on the PATH the daemon runs with`);
+  expect(escaped).toEqual([]);
+});
+
+/*
+ * A session whose own `computer` setting places it in a machine runs the
+ * command there, so this host's PATH is not asked. With no computer plugin the
+ * opening fails in its own words, which the first turn says; the start itself
+ * is not refused.
+ */
+it('does not refuse a session placed in a machine for a command this host lacks', async () => {
+  const agent = acpAgent({ command: MISSING, provider: 'acp-missing-placed' });
+  const session = await agent.create(openingOf('placed', { computer: 'computer://box' }));
+  started.push(session);
   expect(escaped).toEqual([]);
 });
 
 /*
  * What the send returns is how a host learns the server never had the
- * session: it rejects after the turn's own error, and a session still being
- * created fails with it rather than reading ready. The sentence names what was
- * run and the PATH it ran with, and the trace the server left.
+ * session: it rejects after the turn's own error. The record here names a
+ * command that is there when the session starts and gone by its first turn,
+ * which spawns again: the sentence names what was run and the PATH it ran
+ * with.
  */
-it('rejects the send of a session whose command is missing, after the turn\'s error, naming the command and its PATH', async () => {
-  const { session, actions } = await start(MISSING);
+it('rejects the send of a session whose command went missing, after the turn\'s error, naming the command and its PATH', async () => {
+  const actions: Bag[] = [];
+  let command = process.execPath;
+  const args = [FIXTURE];
+  const agent = acpAgent({
+    command,
+    args,
+    provider: 'acp-gone',
+    presetOf: () => ({ command, args, provider: 'acp-gone' }),
+  });
+  const session = await agent.create({ ...openingOf('gone'), emit: (_channel, action) => { actions.push(action); } });
+  started.push(session);
+  command = MISSING;
   const sent = session.sendMessage('t1', 'hi') as Promise<void>;
   await expect(sent).rejects.toThrow(MISSING);
 
+  expect(failure(actions)).toContain(`${MISSING} is not installed`);
   expect(failure(actions)).toContain(`${MISSING} was started with PATH ${process.env.PATH}`);
   expect(escaped).toEqual([]);
 });
@@ -151,6 +190,36 @@ it('keeps the PATH and the trace out of the error, where the record leaves the t
   expect(said).not.toContain('was started with PATH');
   expect(said).not.toContain('spawn claude ENOENT');
   expect(escaped).toEqual([]);
+});
+
+/*
+ * A program this host lacks, through the host: the host's own create asks the
+ * backend for the session, so the create itself is refused with the sentence,
+ * and no session is left to read as ready.
+ */
+it('refuses the create of a session on a missing program, through the host, with the sentence', async () => {
+  const told: string[] = [];
+  const agent = acpAgent({ command: MISSING, provider: 'acp-not-installed', installHint: 'npm i -g some-acp', honoursTrust: true });
+  const host = createHost({ path: process.cwd(), agents: [agent] });
+  const client = host.accept({
+    send: () => {},
+    notify: (method, params) => {
+      if (method === 'action') told.push(String((params as { action: Bag }).action.type));
+    },
+    request: async () => ({}),
+    answered: () => {},
+    close: () => {},
+  });
+  try {
+    await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] } });
+    await expect(client.handle({ method: 'createSession', params: { channel: 'ahp-session:/not-installed', provider: 'acp-not-installed' } }))
+      .rejects.toThrow(`${MISSING} is not installed: npm i -g some-acp`);
+    expect(told).not.toContain('session/ready');
+    expect(escaped).toEqual([]);
+  }
+  finally {
+    await host.close();
+  }
 });
 
 /** A server that cannot start, through the host: the session is failed, not ready. */
@@ -202,7 +271,7 @@ it('resolves the send once the server holds the session', async () => {
 
 it('rejects the handshake with a sentence naming a missing command', async () => {
   const connection = connectAcp({ command: MISSING, handlers: { update: () => {} } });
-  await expect(connection.initialize()).rejects.toThrow(`${MISSING} was not found`);
+  await expect(connection.initialize()).rejects.toThrow(`${MISSING} is not installed`);
   connection.close();
   await pause(20);
   expect(escaped).toEqual([]);

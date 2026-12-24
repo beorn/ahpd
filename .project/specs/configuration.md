@@ -86,6 +86,10 @@ The reason, VS Code's: restoring them "could re-grant an approval that was tight
 WHEN `root-config.json` cannot be read, or holds a version the daemon does not know
 THEN the daemon says so on stderr and starts with nothing kept.
 
+WHEN the daemon starts
+THEN it keeps the artifact integration ledger in `artifact-integrations.json` beside `root-config.json`, as VS Code's host does
+AND a ledger it cannot read is never written over: a change is refused, and the daemon logs it.
+
 ### A change applies live or on restart
 
 WHEN a client changes `sessionTools`, `sessionToolsProviders`, `closedChats`, `archiveDirtyWorktree`, `pullRequestLookup`, `wire` or `mcpServers`

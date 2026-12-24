@@ -21,9 +21,13 @@ interface Held {
   id: string;
   config: McpServer;
   state: Row;
+  /** Whether this server has already been connected or explicitly stopped. */
+  tried: boolean;
   connection?: McpConnection | undefined;
   /** The connection being made, which a stop or a close abandons. */
   connecting?: symbol | undefined;
+  /** The active connect attempt, awaited when a start arrives mid-connect. */
+  inFlight?: Promise<void> | undefined;
   /** The targeted token a client lent, for an `http` server. */
   token?: string | undefined;
   /** The tools as listed, with the connection that serves them. */
@@ -38,8 +42,10 @@ export interface PiMcpOptions {
   baseEnv: Readonly<Record<string, string>>;
   /** Where a `stdio` server starts when it names no folder. */
   cwd: string;
-  /** Called when a row or a tool list changed. */
-  changed(): void;
+  /** Called when a row or a tool list changed; `force` re-emits even if unchanged. */
+  changed(force?: boolean): void;
+  /** Called when an alias id (such as a client plugin's child row) moves state. */
+  stateChanged?(id: string, state: Row): void;
   log?(line: string, level?: LogLevel): void;
   /**
    * One record for a server's own log, the host's `Start.mcpServerLog`.
@@ -60,8 +66,10 @@ export interface PiMcp {
   rows(): Bag[];
   /** The tools of the servers that are connected. */
   tools(): BoundTool[];
-  start(name: string): Promise<boolean>;
-  stop(name: string): Promise<boolean>;
+  /** Monotonic version incremented whenever a server connects or disconnects. */
+  version(): number;
+  start(id: string): Promise<boolean>;
+  stop(id: string): Promise<boolean>;
   /** A client's token for the server whose row has this id. */
   authenticated(id: string, token: string): Promise<boolean>;
   /** The token of the server whose row has this id ran out. */
@@ -113,15 +121,27 @@ const configOf = (server: McpServer, cwd: string, tokenOf: () => string | undefi
   };
 };
 
+/**
+ * The server name in a customization id's `#mcp=<name>` fragment, matching
+ * both this backend's own rows (`pi-internal:/mcp/<name>#mcp=<name>`) and a
+ * client plugin's child rows (`<plugin-uri>/.mcp.json#mcp=<name>`).
+ */
+const serverNamed = (id: string): string | undefined => {
+  const at = id.indexOf('#mcp=');
+  if (at === -1) return undefined;
+  try { return decodeURIComponent(id.slice(at + '#mcp='.length)); }
+  catch { return undefined; }
+};
+
 export function createPiMcp(options: PiMcpOptions): PiMcp {
   const connect = options.connect ?? connectMcp;
   const held = new Map<string, Held>();
   for (const [name, config] of Object.entries(options.servers)) {
     const id = mcpServerCustomization(`pi-internal:/mcp/${encodeURIComponent(name)}`, name, {}).id as string;
-    held.set(name, { name, id, config, state: { kind: 'starting' }, tools: [] });
+    held.set(name, { name, id, config, state: { kind: 'starting' }, tried: false, tools: [] });
   }
-  let opened = false;
   let closed = false;
+  let generation = 0;
   /** The protected resource each `http` server named, found once. */
   const resources = new Map<string, Bag>();
 
@@ -182,60 +202,89 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
     };
   });
 
-  const connectOne = async (one: Held): Promise<void> => {
+  const connectOne = (one: Held): Promise<void> => {
     const attempt = Symbol(one.name);
     one.connecting = attempt;
     set(one, { kind: 'starting' });
-    try {
-      const connection = await connect({
-        name: one.name,
-        server: configOf(one.config, options.cwd, () => one.token),
-        clientInfo: { name: 'ahpd-agent-pi', version: '1' },
-        timeoutMs: STARTUP_MS,
-        baseEnv: options.baseEnv as NodeJS.ProcessEnv,
-        ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
-        warn: (line) => { said(one, { level: 'warn', message: line }); options.log?.(`@ahpd/agent-pi: ${line}`, 'warn'); },
-        onRefusal: refused,
-      });
-      if (one.connecting !== attempt || closed) {
-        await connection.close().catch(() => undefined);
-        return;
+    let run: Promise<void> | undefined;
+    run = (async (): Promise<void> => {
+      try {
+        const connection = await connect({
+          name: one.name,
+          server: configOf(one.config, options.cwd, () => one.token),
+          clientInfo: { name: 'ahpd-agent-pi', version: '1' },
+          timeoutMs: STARTUP_MS,
+          baseEnv: options.baseEnv as NodeJS.ProcessEnv,
+          ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
+          warn: (line) => { said(one, { level: 'warn', message: line }); options.log?.(`@ahpd/agent-pi: ${line}`, 'warn'); },
+          onRefusal: refused,
+        });
+        if (one.connecting !== attempt || closed) {
+          await connection.close().catch(() => undefined);
+          return;
+        }
+        one.connection = connection;
+        one.tools = toolsOf(one, connection);
+        one.connecting = undefined;
+        generation += 1;
+        set(one, { kind: 'ready' });
       }
-      one.connection = connection;
-      one.tools = toolsOf(one, connection);
-      one.connecting = undefined;
-      set(one, { kind: 'ready' });
-    }
-    catch (error: unknown) {
-      if (one.connecting !== attempt || closed) return;
-      one.connecting = undefined;
-      one.tools = [];
-      if (error instanceof McpRefusal) {
-        await signIn(one, error.status === 403 && error.scope !== undefined ? 'insufficientScope' : 'required', error);
-        return;
+      catch (error: unknown) {
+        if (one.connecting !== attempt || closed) return;
+        one.connecting = undefined;
+        if (one.tools.length > 0) generation += 1;
+        one.tools = [];
+        if (error instanceof McpRefusal) {
+          await signIn(one, error.status === 403 && error.scope !== undefined ? 'insufficientScope' : 'required', error);
+          return;
+        }
+        options.log?.(`@ahpd/agent-pi: the "${one.name}" MCP server did not start: ${messageOf(error)}`, 'warn');
+        set(one, { kind: 'error', error: { errorType: 'mcpServerFailed', message: messageOf(error) } });
       }
-      options.log?.(`@ahpd/agent-pi: the "${one.name}" MCP server did not start: ${messageOf(error)}`, 'warn');
-      set(one, { kind: 'error', error: { errorType: 'mcpServerFailed', message: messageOf(error) } });
-    }
+      finally {
+        if (one.inFlight === run) one.inFlight = undefined;
+      }
+    })();
+    one.inFlight = run;
+    return run;
   };
 
   const disconnect = async (one: Held): Promise<void> => {
     one.connecting = undefined;
+    one.inFlight = undefined;
     const connection = one.connection;
+    const hadTools = one.tools.length > 0;
     one.connection = undefined;
     one.tools = [];
+    if (connection !== undefined || hadTools) generation += 1;
     await connection?.close().catch(() => undefined);
   };
 
   const byId = (id: string): Held | undefined => [...held.values()].find((one) => one.id === id);
 
+  /** Resolve a server by its customization id, `#mcp=<name>` fragment, or bare name. */
+  const resolve = (idOrName: string): Held | undefined => {
+    const exact = byId(idOrName);
+    if (exact !== undefined) return exact;
+    const direct = held.get(idOrName);
+    if (direct !== undefined) return direct;
+    const named = serverNamed(idOrName);
+    return named === undefined ? undefined : held.get(named);
+  };
+
+  /** Emit the server's state again, and mirror it to a plugin child id when targeted by one. */
+  const report = (id: string, one: Held, force: boolean): void => {
+    options.changed(force);
+    if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
+  };
+
   return {
     any: held.size > 0,
 
     open: async () => {
-      if (opened) return;
-      opened = true;
-      await Promise.all([...held.values()].map((one) => connectOne(one)));
+      const pending = [...held.values()].filter((one) => !one.tried);
+      for (const one of pending) one.tried = true;
+      await Promise.all(pending.map((one) => connectOne(one)));
     },
 
     rows: () => [...held.values()].map((one) => {
@@ -251,39 +300,57 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
 
     tools: () => [...held.values()].flatMap((one) => one.tools),
 
-    start: async (name) => {
-      const one = held.get(name);
+    version: () => generation,
+
+    start: async (id) => {
+      const one = resolve(id);
       if (one === undefined) return false;
-      if (one.connection !== undefined || one.connecting !== undefined) return true;
-      opened = true;
+      one.tried = true;
+      if (one.inFlight !== undefined) {
+        await one.inFlight;
+        report(id, one, true);
+        return true;
+      }
+      if (one.connection !== undefined && one.connection.closed === undefined) {
+        report(id, one, true);
+        return true;
+      }
+      if (one.connection !== undefined) await disconnect(one);
       await connectOne(one);
-      options.changed();
+      report(id, one, true);
       return true;
     },
 
-    stop: async (name) => {
-      const one = held.get(name);
+    stop: async (id) => {
+      const one = resolve(id);
       if (one === undefined) return false;
+      one.tried = true;
       await disconnect(one);
       set(one, { kind: 'stopped' });
+      if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
       return true;
     },
 
     authenticated: async (id, token) => {
-      const one = byId(id);
+      const one = resolve(id);
       if (one === undefined || one.config.type !== 'http') return false;
       one.token = token;
       if (one.state.kind === 'stopped') return true;
-      if (one.connection === undefined) await connectOne(one);
+      if (one.connection === undefined || one.connection.closed !== undefined) {
+        if (one.connection !== undefined) await disconnect(one);
+        await connectOne(one);
+      }
       else if (one.state.kind === 'authRequired') set(one, { kind: 'ready' });
+      if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
       return true;
     },
 
     expired: async (id) => {
-      const one = byId(id);
+      const one = resolve(id);
       if (one === undefined || one.config.type !== 'http' || one.token === undefined) return false;
       one.token = undefined;
       await signIn(one, 'expired');
+      if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
       return true;
     },
 

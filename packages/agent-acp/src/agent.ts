@@ -12,13 +12,19 @@
  * catalogue is `catalog.ts`.
  */
 
-import { onPath } from '@ahpd/sdk';
+import { looksLikeCredentialName, machineAsked, notInstalled, onPath, SANDBOX_ENABLED_KEY, SANDBOX_ENABLED_PROPERTY } from '@ahpd/sdk';
 import type { Agent, Bag, Listed, MachineNeed, Offered, Session, SessionAt, SessionMachine, Start } from '@ahpd/sdk';
 import { isAbsolute } from 'node:path';
 import { catalogueOf, deletes, findListed, forgetSession, forks, loadedSession, machineFor, stateFile } from './catalog.js';
+import { runInstall } from './install.js';
 import { acpSession } from './session.js';
-import type { Choice } from './session/config.js';
 import { turnsOf } from './transcript.js';
+import { effortSchemaOf, modelsOf } from './models.js';
+import type { Choice } from './models.js';
+import { noteSignIn, readAndNote, rowProgramOf, runsOf, signInProgramOf, signInStateOf, verificationSentence, verificationWaits, verifyEnvOf, verifyProgramOf, watchSignIn } from './verification.js';
+import { readAndKeepAbout, readAndKeepUsage } from './facts.js';
+import { signOutOf } from './signout.js';
+import { readAndKeepStats } from './stats.js';
 import type { AcpMachine, AcpOptions } from './types.js';
 
 /**
@@ -52,6 +58,21 @@ const needsOf = (provider: string, machine: AcpMachine): Record<string, MachineN
 });
 
 /**
+ * The command one set of options runs, where the PATH its server is started
+ * with does not have it.
+ *
+ * An absolute command is the file it names. A command with a folder in it that
+ * is not absolute is read against a session's own folder, so nothing is said of
+ * one. A machine block does not hide a missing command: a session runs in a
+ * machine only when its own `computer` setting asks for one.
+ */
+export const missingOf = (options: Pick<AcpOptions, 'command' | 'env'>): string | undefined => {
+  const { command } = options;
+  if (!isAbsolute(command) && /[\\/]/.test(command)) return undefined;
+  return onPath(command, options.env?.PATH ?? process.env.PATH ?? '') === undefined ? command : undefined;
+};
+
+/**
  * One AHP backend over one ACP server command.
  *
  * The provider is per registration rather than per package, so two of these
@@ -60,6 +81,17 @@ const needsOf = (provider: string, machine: AcpMachine): Record<string, MachineN
  */
 export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
   const provider = options.provider ?? 'acp';
+
+  /*
+   * The options the record says now, or the ones this agent was built with
+   * when it has no record or its record cannot be read: a record that no
+   * longer reads is its session's to refuse, in its own words.
+   */
+  const current = (): AcpOptions => {
+    if (options.presetOf === undefined) return options;
+    try { return options.presetOf(); }
+    catch { return options; }
+  };
   const displayName = options.displayName ?? 'ACP';
 
   /**
@@ -77,15 +109,17 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
   let lastModes = (options.modes ?? []).map((one) => ({ ...one }));
 
   /**
-   * The thinking levels each model offers, as this agent's sessions heard them.
+   * The thinking levels each model offers, as this agent's probe or sessions
+   * heard them.
    *
-   * A server names the levels of the model it runs on, so a model's are known
-   * once a session has run on it, and kept here, so every session after it
-   * lists that model with them, as the modes this agent lists are refreshed
-   * from the last session's server. Kept in memory: a session's server names
-   * them again as it opens.
+   * A probe seeds the levels folded off a row's model reader before any
+   * session opens, and a live session replaces them with what the server names
+   * on `thought_level` for the model it runs on (`liveLevels` tracks models
+   * already heard from a server so a later probe never overwrites them). Kept
+   * in memory: a probe or session populates them again after a restart.
    */
   const levels = new Map<string, Choice[]>();
+  const liveLevels = new Set<string>();
 
   /**
    * What a session may be told.
@@ -127,6 +161,8 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
         readOnly: true,
         items: { type: 'string', title: 'Permission Mode' },
       },
+      // VS Code's platform switch: the terminals this agent asks the host for start in the chat's sandbox while it is on.
+      [SANDBOX_ENABLED_KEY]: SANDBOX_ENABLED_PROPERTY,
     },
   });
 
@@ -146,6 +182,8 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
     provider,
     displayName,
     transcriptTurnIds: 'recorded',
+    // Only the terminals it asks the host for start through `Start.computers.sandboxed`; its own commands are its own.
+    commandSandbox: 'hostTerminals',
     ...(options.variant === true ? { variant: true } : {}),
     ...(options.description !== undefined ? { description: options.description } : {}),
     /*
@@ -165,24 +203,160 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
     /**
      * What the server offers before a session exists.
      *
-     * Nothing, and that is the honest answer: ACP advertises models and
-     * commands on `session/new` and in `session/update`, never on
-     * `initialize`, so there is no pre-session catalogue to report. A server's
-     * models are the session's to report, which is what `Session.models()` is
-     * for. The method states that emptiness rather than being omitted, and no
-     * server is spawned to answer it.
+     * ACP advertises models and commands on `session/new` and in
+     * `session/update`, never on `initialize`, so there is no pre-session
+     * catalogue in the protocol. A row whose program lists its models with a
+     * command of its own names it, and those are answered; any other answers
+     * none, and its models are the session's to report through
+     * `Session.models()`. The ACP server is spawned once, for `initialize`
+     * alone, so the agent's view can say what the program is.
      */
-    probe: async (): Promise<Offered> => ({ models: [], customizations: [], commands: [] }),
+    probe: async (): Promise<Offered> => {
+      /*
+       * A row that names a verification has it read here, so the record's
+       * row shows it at a start, at an edit and after a sign-in, before a
+       * turn meets it. The read's link is not kept.
+       */
+      const now = current();
+      /*
+       * And a row that names a model reader has its models read, beside the
+       * verification, so a client shows them before any session. A row with
+       * none answers no models, which the host keeps out: its models come
+       * from a session, as ACP names them on `session/new`.
+       */
+      /*
+       * And a row that names a usage read has its windows read for the
+       * agent's view. The probe runs each command once: `agy usage --json`
+       * is both the verification and the usage, so one run serves both.
+       */
+      /*
+       * And a row that names a stats read has its local counts read for the
+       * agent's view, beside the usage read, with the same limit.
+       */
+      const program = rowProgramOf(now);
+      const runs = program === undefined ? undefined : runsOf(program, verifyEnvOf(now));
+      const [, models] = await Promise.all([
+        now.verify === undefined || runs === undefined ? Promise.resolve(undefined) : readAndNote(now, runs),
+        modelsOf(now, (id, choices) => { if (!liveLevels.has(id)) levels.set(id, choices); }),
+        runs === undefined ? Promise.resolve() : readAndKeepUsage(now, runs),
+        runs === undefined ? Promise.resolve() : readAndKeepStats(now, runs),
+        /*
+         * And the program is asked what it is: spawned once with the row's
+         * own arguments, asked `initialize` alone, and closed. A record that
+         * runs another command than its row's spawns nothing here.
+         */
+        readAndKeepAbout(now),
+      ]);
+      const resolvedModels = models.map((one) => {
+        if (!liveLevels.has(one.id)) return one;
+        const live = levels.get(one.id);
+        if (live === undefined || live.length === 0) return { id: one.id, name: one.name };
+        return { id: one.id, name: one.name, configSchema: effortSchemaOf(one.id, live, displayName) };
+      });
+      return { models: resolvedModels, customizations: [], commands: [] };
+    },
+
+    /*
+     * Each time the sign-in state of this agent's program moves, its
+     * verification among it, from a turn of any record that runs it, a read,
+     * a probe or a sign-in, so the host sends the row again and asks the probe
+     * again.
+     */
+    probeChanged: (onChange) => watchSignIn((program) => {
+      if (signInProgramOf(current()) === program) onChange();
+    }),
+
+    /*
+     * The shipped row's verification, while the command is found: the
+     * sentence while the program last said its account waits, and a read of
+     * the page again. Never anything the record writes.
+     */
+    verifier: () => {
+      const now = current();
+      const program = verifyProgramOf(now);
+      if (program === undefined) return undefined;
+      return {
+        pending: verificationWaits(program) ? verificationSentence(displayName) : undefined,
+        read: () => readAndNote(current()),
+      };
+    },
+
+    /*
+     * Where the sign-in of the shipped row's login stands, while the command
+     * is found: shared by every record that runs the same program, since the
+     * login signs in the daemon user. The host notes what a sign-in found.
+     */
+    signIn: () => {
+      const now = current();
+      if (now.login === undefined) return undefined;
+      const program = rowProgramOf(now);
+      if (program === undefined) return undefined;
+      return {
+        state: signInStateOf(program),
+        note: (state) => { noteSignIn(program, state); },
+      };
+    },
+
+    /*
+     * The sign-out of the daemon user's own sign-in, while the program's kept
+     * `initialize` facts say it takes ACP `logout`. Nothing before a read has
+     * answered, and nothing for a record that runs its own command.
+     */
+    signOut: () => signOutOf(current()),
 
     /*
      * The command, where the PATH a session's server is started with does not
      * have it. A command with a folder in it that is not absolute is read
-     * against a session's own folder, so nothing is said of one here.
+     * against a session's own folder, so nothing is said of one here. Read
+     * from the record as it is now, so an edit is checked without a restart.
      */
-    missingProgram: () => {
-      const { command } = options;
-      if (!isAbsolute(command) && /[\\/]/.test(command)) return undefined;
-      return onPath(command, options.env?.PATH ?? process.env.PATH ?? '') === undefined ? command : undefined;
+    missingProgram: () => missingOf(current()),
+
+    // The line or page the record, else its shipped row, gives for its command.
+    installHint: () => current().installHint,
+
+    /*
+     * The shipped row's own line, while the command is missing: never the
+     * record's `install`, which its owner can edit. Run with the daemon's child
+     * environment, in a host terminal where the host has one and by `run`
+     * where it has none, and with the record's credential values kept out of
+     * what is shown.
+     */
+    installer: () => {
+      const now = current();
+      const line = now.installLine;
+      if (line === undefined || missingOf(now) === undefined) return undefined;
+      const secrets = Object.entries(now.env ?? {}).filter(([name]) => looksLikeCredentialName(name)).map(([, value]) => value);
+      const base = now.childEnv?.();
+      return {
+        line,
+        ...(base === undefined ? {} : { env: base }),
+        secrets,
+        run: () => runInstall({ line, ...(base === undefined ? {} : { base }), secrets }),
+      };
+    },
+
+    /*
+     * The shipped row's own sign-in, while the command is found: the program
+     * as a session would spawn it, by its absolute path, with the row's
+     * arguments and never the record's. Its environment is a session's, the
+     * child allowlist with the record's `env` over it, because the sign-in is
+     * for the program the sessions run, as they run it.
+     */
+    loginer: () => {
+      const now = current();
+      const login = now.login;
+      if (login === undefined) return undefined;
+      const program = onPath(now.command, now.env?.PATH ?? process.env.PATH ?? '');
+      if (program === undefined) return undefined;
+      const secrets = Object.entries(now.env ?? {}).filter(([name]) => looksLikeCredentialName(name)).map(([, value]) => value);
+      const env = { ...(now.childEnv?.() ?? {}), ...now.env };
+      return {
+        ...structuredClone(login),
+        program,
+        ...(Object.keys(env).length === 0 ? {} : { env }),
+        secrets,
+      };
     },
 
     /*
@@ -245,16 +419,15 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
 
     create: (start) => {
       /*
-       * What the host wanted told and this backend cannot tell.
-       *
-       * An ACP server owns its system prompt, so the words a start carries
-       * open the chat's first prompt as text instead, which `turn.ts` writes.
-       * Said where a chat starts rather than where a turn does, so a
-       * conversation of many turns says it once.
+       * A session on this host whose program is missing fails here, with the
+       * sentence its record's row says, rather than at a spawn a first turn
+       * makes. A session whose own `computer` setting places it in a machine
+       * runs the program there, so this host's PATH says nothing of it.
        */
-      const told = start.instructions ?? [];
-      if (told.length > 0) {
-        options.log?.(`${provider}: ${String(told.length)} instruction(s) for the model open the first prompt, because an ACP server keeps its own system prompt`);
+      if (machineAsked(start) === undefined) {
+        const now = current();
+        const program = missingOf(now);
+        if (program !== undefined) return Promise.reject(new Error(notInstalled(program, now.installHint)));
       }
       /*
        * The host's servers this agent starts on its own, left out of what the
@@ -267,7 +440,7 @@ export function acpAgent(options: AcpOptions): Agent<Promise<Session>> {
       const kept = Object.entries(start.mcpServers ?? {}).filter(([name]) => !own.includes(name));
       const { mcpServers: _handed, ...rest } = start;
       const given: Start = own.length === 0 ? start : { ...rest, ...(kept.length === 0 ? {} : { mcpServers: Object.fromEntries(kept) }) };
-      return acpSession(options, given, options.modesFrom === 'preset' ? undefined : (heard) => { lastModes = heard; }, levels);
+      return acpSession(options, given, options.modesFrom === 'preset' ? undefined : (heard) => { lastModes = heard; }, levels, liveLevels);
     },
   };
 }

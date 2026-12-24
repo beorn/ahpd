@@ -200,6 +200,22 @@ it('starts the CLI of an edited record only once the one it replaces has exited'
   expect(sdk.alongside).toEqual([0, 0]);
 });
 
+it('starts the next CLI on the sandbox picker\'s new value, a preset\'s session too', async () => {
+  // A manager's chat, whose sandbox starts on, and whose owner turns it off.
+  const { session } = open(new Map(), { preset: { sandbox: 'off' }, writesOnlyIn: '/bots/boss' });
+  await settle();
+  await turn(session, 't1');
+  expect(sdk.queries[0]?.options).toMatchObject({ settings: { sandbox: { enabled: true, allowUnsandboxedCommands: false, filesystem: { allowWrite: ['/bots/boss'] } } } });
+  expect(await session.setConfig?.('sandboxEnabled', 'off')).toBe(true);
+  const go = sdk.hold();
+  session.sendMessage('t2', 't2');
+  await settle();
+  go();
+  await settle();
+  expect(sdk.queries).toHaveLength(2);
+  expect(sdk.queries[1]?.options).toMatchObject({ settings: { sandbox: { enabled: false } } });
+});
+
 it('closes the CLI of another session on the conversation, and starts only once it has exited', async () => {
   const clis = new Map<string, Set<object>>();
   const first = open(clis);

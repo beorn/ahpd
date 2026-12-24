@@ -647,16 +647,18 @@ const commitConfirmation = (files: readonly ChangesetFile[], subject: string | u
 };
 
 /*
- * `discard` stays beside `discard-changes` while ahpapp asks for the old ids.
- * ahpapp shows its revert button only when the operation list holds `revert`
- * (`useSession.ts:588`, ahpapp `edd4e3a`), so an id that stops being offered
- * takes its button with it.
+ * The whole changeset, and the id ahpapp asks for. It stays beside
+ * `discard-changes` while ahpapp asks for the old id; ahpapp shows its revert
+ * button only when the operation list holds `revert` (`useSession.ts:588`,
+ * ahpapp `edd4e3a`), so an id that stops being offered takes its button with
+ * it. Uncommitted alone offers it, and only on the changeset: a file's Discard
+ * Changes is `discard-changes`.
  */
 const DISCARD: ChangesetOperation = {
   id: 'discard',
   label: 'Discard Changes',
-  description: 'Put this file, or every change, back the way HEAD has it',
-  scopes: ['resource', 'changeset'],
+  description: 'Put every change back the way HEAD has it',
+  scopes: ['changeset'],
   confirmation: 'Discard these changes? This cannot be undone.',
   icon: 'discard',
   writes: true,

@@ -228,6 +228,7 @@ against its contract before it is recorded.
 | `registerVault(vault, when?)` | set | where this host's secrets are kept: `get`, `set`, `delete` and `list`, all four |
 | `registerCommandParser(split, when?)` | set | reads a shell command before the terminal rules match it: `(line, shell)` in, `{ subCommands, writeDests, unanalyzable }` or `undefined` out |
 | `registerRecords(store, when?)` | set | where every plugin's records are kept: `collection(name, options)` |
+| `registerGroups(store, when?)` | set | where the host's group chats are kept: `list`, `read`, `create`, `setParticipants`, `append` and `turns`, all six. The daemon's keeps one file for each group under `<configDir>/groups/`, and a plugin over sqlite or postgresql takes it over - [SESSIONS.md](../sdk/SESSIONS.md#group-chats) |
 | `registerRoute(handler)` | register, open key | one HTTP route served on this host's own listener, under `/plugins/<name>/` |
 | `registerTriggerType(definition)` | register, open key | one event trigger type an automation may be saved with, listed beside the host's own `session` and `watch` |
 | `registerChatPreamble(preamble)` | append | text the host puts before the first turn of each chat a person or a tool opens |
@@ -1241,12 +1242,37 @@ host.on('listening', async () => {
 });
 ```
 
-The connection is served as the principal `plugin:<name>`, and it may do what its configuration entry's `grants` say and nothing else. Declare the grants your connection needs in the manifest's `grants`. `ahpd plugin install` prints them and writes them into the entry only with `--grant` or a yes at a terminal. An entry that names no `grants` holds none, on any host, and the daemon says at load which grants the manifest asks for that the entry does not hold, with the command that writes them: `ahpd plugin install --grant <source>`. An entry is held to its own list on any host. Served, `grant: true` writes only the grants the caller holds: a caller that lacks one is answered 403 naming it, and nothing is granted.
+The connection is served as the principal `plugin:<name>`, and it may do what its configuration entry's `grants` say and nothing else. Declare the grants your connection needs in the manifest's `grants`. `ahpd plugin install` prints them and writes them into the entry only with `--grant` or a yes at a terminal. An entry that names no `grants` holds none, on any host, and the daemon says at load which grants the manifest asks for that the entry does not hold, in its log and as an alert on the plugin's row. The line names each way to give them: *Allow* on the plugin's page in a client, `ahpd plugin install --grant <source>`, or the entry's `grants` in the file. An entry is held to its own list on any host. Served, `grant: true` writes only the grants the caller holds: a caller that lacks one is answered 403 naming it, and nothing is granted.
 
 A client asks a person instead. A plugin's row carries the manifest's `grants`, and `ungranted`, the ones its entry does not hold. `x-ahpd/plugins/install` and `x-ahpd/plugins/reload` write no grants, and answer `ungranted` too, so a client can ask at once. `x-ahpd/plugins/grant` takes `{ id }`, writes the grants the entry lacks, keeps the ones it has, and applies the plugin. It needs `plugin:install`, because a grant widens what the plugin's code may do, and a caller gives only the grants it holds: one it lacks is refused, and nothing is written. It answers `{ id, granted, restart }`.
+
+`x-ahpd/plugins/revoke` takes a grant back. It takes `{ id, grants }`, with each grant as the entry's `grants` writes it, which the row carries as `spec.grants`. It removes them, keeps everything else in the entry and in the file, and applies the plugin. The reload closes every connection the plugin opened, so the plugin loses the grants at once. A plugin that holds a port is not reloaded while the daemon runs: it keeps the grants until a restart, and the answer says `restart: true`. It needs `plugin:install`, as a grant does, and the caller need not hold what it removes. A grant the entry does not write is refused, and nothing is removed. One the entry gives only through a wildcard or a group is refused naming that grant. It answers `{ id, revoked, restart }`, and `ungranted` when the manifest asks for one the entry no longer gives, which the row and the alert say again too. An entry written by hand, by an install or by `--grant` is edited the same way, and one left with no grants loses the key.
 On a host with no user directory nothing is gated, as for any other connection.
 A session of an agent your plugin registered is your plugin's own, so its `session:` and `chat:` grants are not asked there: the bot plugin reads and writes its talks with no grant. A session of any other agent needs the grant, and so does a machine, a file or a terminal.
 What the host says reaches the plugin through `onMessage`, and what the plugin asks for settles a promise, so the connection is used exactly as a client's socket is.
+
+A session the plugin makes with `createSession` is its own, `plugin:<name>`, and acts as the host.
+Name an owner under `ahpd.actsFor` in the request's `_meta`, `ACTS_FOR_META` from `@ahpd/sdk`, and the session acts for that owner instead: `{ "_meta": { "ahpd.actsFor": "user:soft" } }`.
+Each turn the plugin or nobody sends there is checked with that owner's grants, folders, policies and approval rules, a session made from it acts for them too, and a restart keeps it.
+The owner lists the session, reads it, sends in it and answers what it asks, as in a session of their own, and `host.sessionActsFor(uri)` answers them to a plugin, such as push, that tells a session's owner.
+The host asks the owner's `session:create` and use of the agent, not the plugin's own grants, as `startSession` does.
+An owner it cannot answer for, a team, a project, a plugin or a person the users file does not name, refuses the create, and so does a person's connection that names one.
+The bot plugin makes each bot's private session this way - [BOTS.md](BOTS.md#a-bot-s-private-session).
+
+Name a participant of a group chat under `ahpd.participant`, `PARTICIPANT_META` from `@ahpd/sdk`, and the session speaks for it: `{ "_meta": { "ahpd.actsFor": "user:soft", "ahpd.participant": "bot:ello" } }`. Only one of the plugin's own kind, `<plugin>:<id>` with the plugin's name, and only from its own connection: anything else refuses the create. A restart keeps it, and a session made from this one keeps it too. The session's tools read only the groups that participant is in with `reads` on, whatever its owner may open.
+
+A plugin answers for the participants of its own kind in the host's group chats - [SESSIONS.md](../sdk/SESSIONS.md#group-chats):
+
+| Call | What it does |
+| --- | --- |
+| `groupParticipants(uri)` | A group's entries, where one is of the plugin's kind; nothing for any other session |
+| `groupMessages(uri, last?)` | A group's last messages, oldest first, each the protocol's turn with `ahpd.participant` on its message |
+| `groupPost(uri, participant, text, replyTo?)` | Post as a participant of the plugin's kind that the group names, and answer the turn's id |
+| `groupSetParticipant(uri, participant, { reads?, speaks? })` | Change only `reads` and `speaks` of an entry of the plugin's kind |
+| `groupsWith(participant)` | The groups whose participants name one of the plugin's kind; none on a host with no groups |
+| `seatReaches(participant, reach)` | What the sessions that speak for one participant of the plugin's kind may open in the session tools, beyond their own: `owner` for the owner's own sessions, and other participants of the plugin's kind with the same owner. One way. A session that speaks for a participant opens nothing else, whatever its owner may open. The host keeps it in memory, so set it again for each participant when the plugin starts |
+
+Each refuses a group with no participant of the plugin's kind, and a participant of another kind, a person among them. A messaging plugin can own a group for a conversation that has several people on its side, add its contacts as its own participants with their `name`, and post each of their messages as them. The bot plugin uses the calls for its bots - [BOTS.md](BOTS.md#a-bot-in-a-group-chat).
 
 ### Starting a session as an owner
 
@@ -1376,6 +1402,18 @@ if (!(await host.acceptsToken(presented))) return refuse();
 ```
 
 It is not the door's answer. A daemon with no connection token opens its door to any connection, so on a host with no token and no users every token answers `false`. A person whose record requires the issuer is not signed in by a local token, so theirs answers `false` too. The check is made at each call, so a token revoked since the last call answers `false` at the next one.
+
+### What a record's owner may do
+
+`host.ownerGrants(owner)` answers what the owner of one of your records may do, for a plugin that acts for an owner who is not the caller, as the bot plugin acts for a bot's owner:
+
+```ts
+const grants = await host.ownerGrants?.('user:luiz');
+if (grants === undefined) return refuse();
+const may = grants === 'host' || grants.can('bot:put');
+```
+
+The answer is the host's own answer for whom a session's owner acts for. A person is `{ id, roles, memberships, can }`: the person this process met, else the one the users file names, and `can` reads the file at each question. A `root:` or `plugin:` owner is `'host'`, which may do anything, and so is every owner on a host with no users. A person the file does not name, or no longer names, and a `team:` or `project:` owner are `undefined`, and a plugin refuses on that. The answer carries no token, key scope or folder of the person. The method is optional: a host that does not have it, and one built with no reader, answers nothing.
 
 ### A new chat's preamble
 
@@ -1513,6 +1551,9 @@ does not stop the next handler or the action it observed.
 | `resource_write` | `uri` |
 | `users_changed` | nothing |
 | `terminal_open` | `terminal`, `cwd` |
+| `group_message` | `session`, a group chat, `chat`, `turn`, `text`, `participant` (`user:<id>` or `<plugin>:<id>`) where the host knows it, and `replyTo`, the turn it replies to, where its message names one. Raised once the group has kept the message, a person's or a plugin's post |
+| `participants_changed` | `session`, a group chat, and `participants`, its entries now. Raised when a group is made and each time its participants change |
+| `child_finished` | `session`, the session whose turn started a child with `create_session`, `child`, `ended` (`false` while the child is only quiet), and `chat`, the parent's chat that started it, and `title` where the host has them. Raised each time the host says `childFinished` on the parent: each time the child goes quiet, and once more when it ends. A parent asleep in the catalogue is woken first |
 | `listening` | `runtime`, `host`, `port`, `guarded`, and `connectionToken` where one is required, the daemon's endpoint record for the plugins in its own process, as VS Code's local endpoint record carries it |
 | `stopping` | nothing |
 | `log` | `line`, the same string `onEvent` receives |
@@ -2096,7 +2137,7 @@ One row for each agent, keyed by its id. A row is the record - `id`, `engine`,
 | `ready` | The engine opened it and the host serves it |
 | `failed` | The engine could not open it, as when an `env` variable it reads is missing or a `$secret` it names was not in the vault |
 | `invalid` | Its config does not fit the engine's schema |
-| `unavailable` | No loaded plugin registers its engine, so it cannot be opened |
+| `unavailable` | No loaded plugin registers its engine, so it cannot be opened; or its agent names a program this host cannot find, said in a `program` alert |
 | `paused` | Its record says `mode: paused`, so the host starts nothing new on it while it stays open |
 | `disabled` | Its record says `mode: disabled`, so it is not opened, asked or served |
 
@@ -2117,7 +2158,7 @@ whose `config.command` equals the record's when the engine has no `templateOf`.
 A record that matches no template carries no `icons` key, and the client draws a
 blank square. `icon` stays on the row, so a client that reads it is not changed.
 
-A row also carries `alerts` when the agent has a problem: a list of `Alert`, each with a `level`, a `text`, a `ref` and the `at` time it was raised.
+A row also carries `alerts` when the agent has a problem: a list of `Alert`, each with a `level`, a `text`, a `ref` and the `at` time it was raised. An alert a person can act on also names `operation`, the id of the row's operation that acts on it: a client draws it as the alert's button, labelled with that operation's `label`, while the row's `operations` holds it.
 
 | `ref` | `level` | What it says |
 | --- | --- | --- |
@@ -2125,8 +2166,32 @@ A row also carries `alerts` when the agent has a problem: a list of `Alert`, eac
 | `secret:<name>` | `error` | The vault holds no `<name>` |
 | `open` | `error` | The engine failed to open the record for another reason |
 | `probe` | `warning` | The last check was `unreachable`, or the probe threw |
+| `program` | `error` | The agent's program is not installed on this host: `agy is not installed: curl -fsSL https://antigravity.google/cli/install.sh \| bash` |
+| `install` | `error` | The last `install` failed, with its exit code and the last line it wrote |
+| `login` | `error` | The last `login` failed, with its exit code and the last line it wrote |
+| `logout` | `error` | The last `logout` failed, with the host's short reason: `The sign-out failed: timed out` |
+| `verify` | `warning` | The account the agent's program signs in as waits on a verification: `Antigravity cannot answer until the account it signs in as is verified. Open the verification page, then send the message again.` It names `operation: 'verify'` |
 
-An alert is kept by its `ref`, so a second problem of the same kind replaces the first. A check that answers `ok` clears the `probe` alert, and an open that works clears `open` and every `env:` and `secret:` alert. The list is in memory only, so a restart clears it, and the opens and the checks raise the alerts again. A row with no problem carries no `alerts` key.
+An alert is kept by its `ref`, so a second problem of the same kind replaces the first. A check that answers `ok` clears the `probe` alert, an open that works clears `open` and every `env:` and `secret:` alert, a found program clears `program`, an install that exits with 0 clears `install`, and a completed turn or a `verify` that reads the account verified clears `verify`. The list is in memory only, so a restart clears it, and the opens and the checks raise the alerts again. A row with no problem carries no `alerts` key.
+
+A row whose agent's shipped row names a sign-in also carries `signIn`, where that sign-in stands: `required`, `verify` or `ready`. It carries none while nothing is known yet, as before the first check, and none on a row with no sign-in or whose program is missing. A client draws `login` as the agent's main action while `signIn` is `required` or absent, and otherwise as a way to sign in again from the row's menu. `verify` is offered only while `signIn` is `verify`, which is while the `verify` alert stands. `logout` is offered only while `signIn` is `ready` or `verify` and the program's initialize facts say it takes ACP `logout`. The state belongs to the program, since a sign-in signs in the daemon's user, so every record that runs the same program carries the same one. It is in memory only. An `Agent` answers it with `signIn()`, `{ state, note }`, and the host notes a sign-in's end with `note`.
+
+| What happened | `signIn` |
+| --- | --- |
+| A `login` exited 0 | `ready`, then the check it runs reads the account again |
+| A `login` failed | `required`, beside the `login` alert |
+| The verification read found a page at a host its row names | `verify` |
+| The verification read exited 0 | `ready` |
+| The verification read's output holds its row's `signedOut` words | `required` |
+| The verification read exited otherwise, with no page and no `signedOut` words | `ready` |
+| A `logout` answered ok | `required`, then the check it runs reads the account again |
+| A `logout` failed | as it was, beside the `logout` alert |
+| A turn on no `acp-login` connector ended `authRequired`, met a refused `authenticate`, or failed saying "Authentication required" | `required` |
+| A turn on no `acp-login` connector completed | `ready` |
+
+The verification read runs at the agent's probe, which runs at a start, on `check`, after a `login` or an `install`, and at an edit, and on `verify`. A read that could not start or ran out of time moves nothing, and neither does one whose output holds the verification words with no page.
+
+The program is asked of the agent's `missingProgram` each time its row is sent: on each read, on `check`, after an `install`, and every 30 seconds while any record's program is missing, so a program installed later reads `ready` without a restart. The host looks for the command on the PATH the agent runs with, or at the absolute path it names, whatever the record's `machine` block says. A record that is `unavailable` for its program stays in the root agent list, so a session placed in a machine by its own `computer` setting may still run it there. A session on this host is refused at its start with the alert's sentence.
 
 A row also carries `views` when the agent shows one: its views by surface, `{ main: { root, components, dataModel? } }`, in memory only. When one value of a view's data changes, a reader of the row gets `x-ahpd-agents/viewData` `{ id, surface, path, value }`. The row is not sent again - [The view a connector or an agent shows](#the-view-a-connector-or-an-agent-shows).
 
@@ -2137,13 +2202,50 @@ own included, and is refused the subscription. A subscribe also takes
 `?owner=me`, which narrows the listing to the caller's own agents: a `host`
 agent belongs to everyone and to nobody, so it is left out.
 
-The channel lists five operations for `x-ahpd/invokeOperation`, and each row
+The channel lists ten operations for `x-ahpd/invokeOperation`, and each row
 carries `operations`, the ids it offers now: `enable` on a paused or disabled
 record, `pause` on an enabled one, `disable` on a record that is not disabled,
-`check` on an enabled one, and `remove` on every one. Each runs the same code
-as its fixed command below.
+`check` on an enabled one, `install` on an enabled one whose program is missing
+and whose agent ships an install line, `login` on an enabled one whose program
+is found and whose row names a sign-in, on a host with terminals, `loginCode`
+while a sign-in of it reads a code, `verify` on an enabled one while its
+`verify` alert stands, which on a row that carries `signIn` is while it is
+`verify`, `logout` on an enabled one whose program takes ACP `logout` and whose
+`signIn` is `ready` or `verify`, and `remove` on every one. Each runs the
+same code as its fixed command below.
 
-Six commands serve an agent:
+`install` runs a vendor's script from the internet on the host, such as `curl -fsSL https://antigravity.google/cli/install.sh | bash`, so it needs `config:change` and its confirmation says so. The line is the one the agent ships, from the vendor's own docs, never the record's `install` text, which its owner can edit. A record that runs a command of its own offers none. Nothing runs it but a request: it runs once, with the daemon's child environment allowlist and a limit of 10 minutes, after which its process group is ended. It answers `{ ok, exitCode, output, line, progressToken, terminal, row }`, where `output` is the last 8000 characters it wrote with escape sequences removed and every credential value replaced, and `row` is the record checked again. A second install of one record while one runs is refused.
+
+The line runs in a host terminal named `Install <agent name>`, which `terminal` in the answer names. The terminal belongs to the person who asked: only they, the root connection and a holder of `*:*` see it on the root's list, subscribe to it, type into it or dispose it, and anybody else is refused `-32009`. A person watching it may type an answer to a question the script asks. It stays once the line exits, so a failure can be read, until the next install of the same record, the record's removal, a dispose or a restart. A host with no terminal store runs the line with no terminal and no stdin, and the answer has no `terminal`.
+
+While the line runs, the row carries `operation: { id: 'install', status: 'running' }`, as a list's row carries the call running on it, and the caller is sent `root/progress` under a token of the run's own, `x-ahpd-agents/install/<id>/<uuid>`, which the answer names as `progressToken`. The first frame says `Installing <agent name>`, each next one the last line the install wrote with every secret replaced, at most one each 500 ms, and the last one carries `total` equal to its `progress` and says `Installed <agent name>` or `The install of <agent name> failed`, whether the line worked or not, as VS Code closes its download notification. Each frame's `_meta` names the record as `x-ahpd.agent`, the title as `x-ahpd.title` and the terminal as `x-ahpd.terminal`, so a client can open it. The frames go to the same connections that may see the terminal.
+
+`login` signs an agent's program in, such as `agy acp --login`, from a client, with no shell on the host. It needs `config:change` and asks a confirmation, because it signs in the daemon's own user, which every session of that program reads unless it runs on an `acp-login` connector. Only a sign-in the agent's shipped row names is run: the program the agent's sessions run, found on their PATH, with the row's arguments, never anything the record writes. It runs with the record's environment over the daemon's child environment allowlist, a limit of 10 minutes that ends its process group, and the terminal's echo off. A second sign-in of one record while one runs is refused. A row names its sign-in as `{ args, link?: { hosts }, code? }`: `link` says the program prints a sign-in link at one of those hosts, and `code` that it then reads the code the sign-in page shows. A row with neither is a plain terminal sign-in.
+
+The sign-in runs in a host terminal named `Log in to <agent name>`, which belongs to the person who asked as an install's does, and stays once it exits until the next sign-in of the record, its removal, a dispose or a restart. `login` answers once the program prints a link at a host its row names, exits, or 30 seconds pass, and at once for a row that names no link: `{ terminal, progressToken, link?, code, running, row }`, with `ok`, `exitCode` and `output` when it has already ended. `link` is the first `https:` address in the output whose host is one the row names, whole, with no user name, password or port; any other address is never offered. `code` says the client may now send the code. While it runs, the row carries `operation: { id: 'login', status: 'running' }`, and the caller is sent the frames an install sends, under `x-ahpd-agents/login/<id>/<uuid>`: `Signing in to <agent name>`, the latest line, and `Signed in to <agent name>` or `The sign-in to <agent name> failed` with `total`. Each frame's `_meta` names the terminal, and `x-ahpd.link` once the link is read and `x-ahpd.code: true` while the sign-in reads a code.
+
+`loginCode` takes the code as its input, `{ code }`, a field marked `secret` and `writeOnly`, and needs `config:change`. Only the person who started that sign-in may send it, and anybody else, a holder of `*:*` and the root connection included, is refused `-32009`. The code is one line of at most 8192 characters with no control character. The terminal writes `<secret>` wherever its output holds it from then on, in what it keeps and what it sends, and the host types the code and Enter into the program. The code is in no log line, answer, alert or frame, and the `--wire` capture writes it as `<redacted>`. The answer is `{ sent: true }`. A zero exit drops the record's `login` alert and checks the agent again, as `check` does; a failure raises a `login` alert with the last line the program wrote, every secret and the code replaced.
+
+A `login` that exits 0, and an `install` that ends well, also has the host probe the agent it serves again, at once, and send `root/agentsChanged` with what the probe answers: its models, commands, customizations and account. A client's page shows them without a session opening the agent first. ACP names models only on `session/new`. So an ACP agent's probe answers its models only where its shipped row names a command that lists them. `antigravity` names `agy models`, `opencode` names `opencode models` and `kilo` names `kilo models`; any other has its models from a session. A shipped row also names how its program reports local stats, as `stats: { args, parse }`. `opencode stats` and `kilo stats` read a local table of sessions, cost and tokens. Each exits 0 and needs no network or a sign-in. The probe runs that read with the usage read's limit and environment, and keeps its lines per program. An agent's page draws them as label and value lines under a Stats title, only where a row names a reader.
+
+A shipped row may name how its program says the account waits on a verification, as `{ args, link: { hosts }, says, signedOut? }`: a command that only reads, the hosts its page may be at, words its output holds when the page is one, and words it holds when the program is not signed in. The program is the one the sessions run, found on their PATH, with the row's arguments, never anything the record writes, and a read runs at most 8 seconds. The agent reads it at its probe, and when a turn ends with the program's own word that the account waits. While the account waits, the row carries the `verify` alert with no link: the row goes to every reader of the agent, and the link holds a value tied to the account. `verify` reads the page again and answers it to its caller alone. It needs `config:change`, who may run `login` for the same account, and asks no confirmation. It answers `{ verified: false, link, row }` while the account waits, `{ verified: true, row }` once the command exits 0, and `{ verified: false, row }` when its output holds no link at a host the row names. `link` follows the sign-in link's rule. A verified read drops the alert and has the host probe the agent again. The link is in no log line, alert or problem line, and the `--wire` capture writes its query as `<redacted>`.
+
+`logout` signs an agent's program out of the daemon user's account. It needs
+`config:change` and asks a confirmation, because the sign-in is the daemon's
+own, which every session of that program reads unless it runs on an
+`acp-login` connector. It spawns the program the agent's sessions run, found on
+their PATH, with the row's arguments and the record's environment over the
+daemon's child environment allowlist, never anything the record writes. It asks
+`initialize`, sends ACP `logout`, and closes the process with everything it
+started, all within 20 seconds. A sign-out that answers ok drops the `verify`
+alert, notes the sign-in `required` and has the host probe the agent again, as
+`check` does. A failure raises a `logout` alert with the host's short reason,
+`timed out`, `exited with code N`, `could not start` or `refused`, and never
+what the program wrote. A second sign-out of one record while one runs is
+refused. A record offers `logout` only while its program's initialize facts say
+it takes ACP `logout` and its `signIn` is `ready` or `verify`.
+
+Ten commands serve an agent:
 
 | Method | Grant | What it does |
 | --- | --- | --- |
@@ -2153,6 +2255,11 @@ Six commands serve an agent:
 | `x-ahpd/agents/disable` | `agent:put`, and the owner's | Writes `mode: disabled` on `{ id }`, folds the new list and answers the row. The record is not opened, and its sessions are kept: they sleep at once, or finish a running turn and then sleep, as the daemon's `agentOffSessions` says, and a message queued on one waits, and runs when the agent is enabled again. A session whose turn still runs when the agent is enabled again stays awake |
 | `x-ahpd/agents/pause` | `agent:put`, and the owner's | Writes `mode: paused` on `{ id }`, folds the new list and answers the row. The record stays open with its alerts, and its sessions are kept |
 | `x-ahpd/agents/enable` | `agent:put`, and the owner's | Writes `mode: enabled` on `{ id }`, opens the record again, folds the new list and answers the row |
+| `x-ahpd/agents/install` | `config:change` | Runs the install line the agent of `{ id }` ships for its missing program, once, then checks the record again. Refused for a record that is not enabled, whose program is found, or whose agent ships no line |
+| `x-ahpd/agents/login` | `config:change` | Runs the sign-in the shipped row of `{ id }` names, in a terminal the caller owns, and answers the terminal and the sign-in link. Refused for a record that is not enabled, whose program is missing, whose row names no sign-in, on a host with no terminals, or while one runs |
+| `x-ahpd/agents/loginCode` | `config:change` | Types `{ id, code }`'s code and Enter into the sign-in of `{ id }` the caller started, and answers `{ sent: true }`. Refused to anybody else, for a sign-in that reads no code, and for a code that is not one line |
+| `x-ahpd/agents/verify` | `config:change` | Reads the verification the shipped row of `{ id }` names again, and answers `{ verified, link?, row }`. Refused for a record that is not enabled, or whose row names no verification |
+| `x-ahpd/agents/logout` | `config:change` | Asks the program of `{ id }` for ACP `logout`, then checks the record again, and answers `{ ok, reason?, row }`. Refused for a record that is not enabled, a program that is missing or takes no sign-out, a sign-in that is not `ready` or `verify`, or while one runs |
 
 The owner narrows the grant, as it does for a connector. A `host` agent needs
 `agent:put` or `agent:remove` and `agent:host` beside either. A `team:<team>`
@@ -2252,7 +2359,7 @@ The configuration directory is `$XDG_CONFIG_HOME/ahpd` or `~/.config/ahpd`.
 
 `ahpd plugin install` takes every source, and so does `x-ahpd/plugins/install`: a package name such as `@ahpd/agent-pi`, with a version or a tag if the writer wants one; a path to a directory or a tarball; `github:<owner>/<repo>`; a `git+ssh:` URL; and an `https:` URL to a tarball. A source that starts with `-` is refused before npm runs, because npm would read it as an option of its own, and the sources are passed to npm after a `--` so none of them can be one. npm does the install, in the plugin root, and the install path writes into `plugins` the name npm gave the package, which is the dependency npm added to the root's `package.json`. For a package name that is the name without its version or tag. `x-ahpd/plugins/install` answers the row's own `id`, which is the id the daemon lists the new plugin under: the module is loaded before the answer, so a module that exports `name` is answered by that name, not by the package npm installed.
 
-A bare registry name is asked of the registry before npm runs: the newest version whose `@ahpd/sdk` range admits this daemon is installed, and a package whose manifest has no `ahpd` field is refused before anything is installed. The registry cannot answer for a path, a URL or a git spec, so the package that source landed is read after npm installed it: one whose `package.json` is missing, or has no `ahpd` field, is uninstalled again and the command refuses. npm 12 runs no install script in the plugin root, so a git source that needs a build step ships the build or a `.ts` entry.
+A bare registry name is asked of the registry before npm runs: the newest version whose `@ahpd/sdk` range admits this daemon is installed, and a package whose manifest has no `ahpd` field is refused before anything is installed. A name with a version or a tag, such as `@ahpd/agent-pi@0.16.0`, installs that one, from its list or the registry, and one whose `@ahpd/sdk` range does not admit this daemon is refused before npm runs, naming the range, so the version installed before stays and runs. The registry cannot answer for a path, a URL or a git spec, so the package that source landed is read after npm installed it: one whose `package.json` is missing, or has no `ahpd` field, is uninstalled again and the command refuses. npm 12 runs no install script in the plugin root, so a git source that needs a build step ships the build or a `.ts` entry.
 
 `ahpd plugin remove` takes the name `plugins` holds, which for an installed source is the package name npm wrote, and uninstalls it; `--keep` takes the entry out and leaves the package installed. A name that starts with `-` is refused before npm runs, as an install source is.
 
@@ -2270,7 +2377,9 @@ The daemon fetches each list at its start when the list it keeps is older than `
 
 #### Choosing a version
 
-An install or an update takes the newest version whose `@ahpd/sdk` range admits the sdk the daemon ships. A daemon whose sdk is a release takes no prerelease. A daemon whose sdk is a prerelease, such as a release candidate, also takes the prereleases a range admits, so it finds the plugins of its own release. From npm, a release above `dist-tags.latest` is left out. `available` and `details` list only the versions this daemon would take.
+An install or an update takes the newest version whose `@ahpd/sdk` range admits the sdk the daemon ships. A daemon whose sdk is a release takes no prerelease. A daemon whose sdk is a prerelease, such as a release candidate, also takes the prereleases a range admits, so it finds the plugins of its own release. From npm, a release above `dist-tags.latest` is left out. `available` and `details` list only the versions this daemon would take. In `available`, each version also has `fits`, whether its `sdk` range admits the sdk this daemon ships, so a client marks a version it cannot load without reading the range; `fits` is absent when the daemon's sdk version is unknown.
+
+A client changes a plugin's version, up or down, with `x-ahpd/plugins/install` and a `source` of `<package>@<version>`. The plugin's entry in `plugins` is kept as it was, with its options, grants and every other key, and the plugin is loaded again when npm moved its version, as an update loads it. npm saves the version in the plugin root's `package.json` as `^<version>`, and an update asks for the newest version that fits by name, so a version picked this way does not hold back a later update.
 
 An install of a source a list has takes its version from that list: the list `--marketplace` or `marketplace` names, then the one the package was installed from, then the first list that has the source. The version is chosen by the same rule, and a version marked `deprecated` is left out. A `github:` source is installed at its version's commit. After npm runs, the package is checked against the list: its integrity for an npm source, and the commit npm resolved for a `github:` one. A package that differs is uninstalled, and an update that differs puts back the version it moved from. Both are refused with the two values. A source no list has installs from npm, or as written. The list each installed package came from is kept in `plugin-marketplaces/installed.json`. A `github:` plugin is left as installed by an update, as before.
 
@@ -2682,7 +2791,7 @@ and the log says `host tools: computer://box cannot reach the daemon at
 127.0.0.1:8080, so they were left out`.
 
 The shipped rows are `codex`, `gemini`, `copilot`, `opencode`, `kilo`, `goose`,
-`pi`, `dsh`, `devin`, `cursor`, `amp`, `qwen`, `cline` and `omp`, so
+`pi`, `dsh`, `devin`, `cursor`, `amp`, `qwen`, `cline`, `omp` and `antigravity`, so
 `gemini --acp`, `codex-acp` and `@deepseek-ai/dsh-acp` are three records and not
 three packages. Only a record that is written is served, so an ACP agent's
 binary that is not installed costs nothing until somebody makes one. A row that

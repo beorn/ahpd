@@ -242,6 +242,12 @@ export interface StoredChat {
   interactivity?: 'full' | 'read-only' | 'hidden';
   /** The opt-in host tools its maker asked for this chat alone, beside the session's. */
   tools?: string[];
+  /**
+   * The plugin that started it with `startChat`, such as a bot's Back. A chat
+   * a plugin started takes a config change and shows in its session's summary
+   * after a restart as before one. Absent for every other chat.
+   */
+  plugin?: string;
   /** Whether this is the chat a client gets when it names none. */
   default?: boolean;
   /**
@@ -415,6 +421,45 @@ export interface SessionStore {
   trustedFolder?(id: string): string | undefined;
   /** Record it, or forget it with `undefined`. */
   setTrustedFolder?(id: string, value: string | undefined): void;
+  /**
+   * The one folder every chat of this session may write in, where the agent
+   * that placed it said so, and nothing where it writes anywhere.
+   *
+   * Kept beside the trusted folder and for the same reason: the session is
+   * placed once, and a restart and each new chat have no request to read it
+   * from. A write whose real path is outside it is refused in every mode.
+   *
+   * Optional: a store that leaves it out holds no session to a folder.
+   */
+  writesOnlyIn?(id: string): string | undefined;
+  /** Record it, or forget it with `undefined`. */
+  setWritesOnlyIn?(id: string, value: string | undefined): void;
+  /**
+   * The owner a plugin's session acts for, where the plugin's `createSession`
+   * named one, or nothing.
+   *
+   * Kept beside the trusted folder and for the same reason: the request is one
+   * moment and the session outlives it, so a session started again after a
+   * restart acts for the same owner. The session's own owner stays the
+   * plugin's.
+   *
+   * Optional: a store that leaves it out keeps no such owner, and every plugin's
+   * session acts as the host, as it did before.
+   */
+  actsFor?(id: string): Owner | undefined;
+  /** Record it, or forget it with `undefined`. */
+  setActsFor?(id: string, value: Owner | undefined): void;
+  /**
+   * The group participant a plugin's session speaks for, `<plugin>:<id>`,
+   * named by its plugin under `ahpd.participant` when it made the session.
+   * The session opens only the groups it is in with `reads` on.
+   *
+   * Optional: a store that leaves it out keeps none, and every session reads
+   * a group as its owner may.
+   */
+  participant?(id: string): string | undefined;
+  /** Record it, or forget it with `undefined`. */
+  setParticipant?(id: string, value: string | undefined): void;
   /**
    * Whether this session loads the settings of the person who runs the daemon,
    * where its request said `false`, and nothing where it left the default.

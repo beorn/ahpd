@@ -12,7 +12,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { Readable, Writable } from 'node:stream';
-import { childEnvironment, heldBackLog } from '@ahpd/sdk';
+import { childEnvironment, heldBackLog, notInstalled } from '@ahpd/sdk';
 import { PROTOCOL_VERSION, RequestError, client, methods, ndJsonStream } from '@agentclientprotocol/sdk';
 import type {
   AuthenticateRequest,
@@ -29,6 +29,7 @@ import type {
   ListSessionsResponse,
   LoadSessionRequest,
   LoadSessionResponse,
+  LogoutResponse,
   NewSessionRequest,
   NewSessionResponse,
   PromptResponse,
@@ -41,8 +42,16 @@ import type {
   SetSessionModeResponse,
 } from '@agentclientprotocol/sdk';
 import { bag, isRecord, levelIn, sdkVersion, str } from '@ahpd/sdk';
-import type { Account } from '@ahpd/sdk';
-import type { AcpConnection, AcpConnectionOptions } from './types.js';
+import type { Account, QuotaSnapshots } from '@ahpd/sdk';
+import {
+  AUTH_STATUS_METHOD,
+  AUTH_STATUS_UPDATE_METHOD,
+  QUOTA_STATUS_METHOD,
+  QUOTA_STATUS_UPDATE_METHOD,
+  codexAccountOf,
+  codexSnapshotsOf,
+} from './codex.js';
+import type { AcpConnection, AcpConnectionOptions, SteerResponse } from './types.js';
 
 /**
  * What this bridge answers a permission request with when nobody can be asked.
@@ -167,14 +176,20 @@ const AUTH_STATUS = 'authStatus';
 /** The notification a server that advertises `authStatus` reports its sign-in with. */
 const AUTH_STATUS_UPDATE = '_auth/status_update';
 
-/** The sentence for a server that could not be started at all. */
-const unstarted = (command: string, cwd: string | undefined, error: NodeJS.ErrnoException): Error => {
+/** Pre-standard ACP v1 extension method for steering a running turn. */
+const SESSION_STEERING = '_session/steering';
+
+/**
+ * The sentence for a server that could not be started at all.
+ *
+ * A program not found is said as the agents channel says it on the record's
+ * row, with what installs it where the spawn was told.
+ */
+const unstarted = (command: string, cwd: string | undefined, error: NodeJS.ErrnoException, hint: string | undefined): Error => {
   if (error.code === 'ENOENT' && cwd !== undefined && !existsSync(cwd)) {
     return new Error(`${command} could not be started in ${cwd}, which does not exist`);
   }
-  if (error.code === 'ENOENT') {
-    return new Error(`${command} was not found; install it, or put its directory on the PATH the daemon runs with`);
-  }
+  if (error.code === 'ENOENT') return new Error(notInstalled(command, hint));
   return new Error(`${command} could not be started: ${error.message}`);
 };
 
@@ -298,6 +313,8 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
 
   /** Why the server is gone, once it is; undefined while it runs. */
   let death: Error | undefined;
+  /** How the server ended, once it has; undefined while it runs and for one that never started. */
+  let exitState: { code: number | null; signal: NodeJS.Signals | null } | undefined;
   /** Whether the server was told to go. */
   let closing = false;
   let heardDeath: (why: Error) => void = () => {};
@@ -313,9 +330,12 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * listened for either way, because an unheard `error` ends the daemon.
    */
   child.on('error', (error: NodeJS.ErrnoException) => {
-    if (child.pid === undefined) die(unstarted(options.command, options.cwd, error));
+    if (child.pid === undefined) die(unstarted(options.command, options.cwd, error, options.installHint));
   });
-  child.on('exit', (code, signal) => { die(exited(options.command, code, signal)); });
+  child.on('exit', (code, signal) => {
+    exitState = { code, signal };
+    die(exited(options.command, code, signal));
+  });
 
   /*
    * When the server last wrote on stdout. A second listener sees the same
@@ -329,7 +349,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
   const handlers = options.handlers;
   const {
     readTextFile, writeTextFile, createTerminal, terminalOutput,
-    waitForTerminalExit, killTerminal, releaseTerminal, elicitation, elicitationComplete, account,
+    waitForTerminalExit, killTerminal, releaseTerminal, elicitation, elicitationComplete, account, quota,
   } = handlers;
 
   /*
@@ -465,23 +485,73 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
    * and that reply is read after this registration - so a status that arrived
    * first is kept and handed over once the handshake has said the server means
    * it, rather than an account being dropped for the order it arrived in.
+   *
+   * A current Codex also answers `auth/status` and sends `auth/status_update`
+   * when the handshake carries `auth.status`. That report wins: once one has
+   * arrived, a legacy update on the same connection is dropped, as an older
+   * client is the only one it is still sent for.
    */
   let held: Account | undefined;
-  /** Whether the handshake advertised that this server reports its sign-in. */
+  /** The last account the current `auth/status` report gave. */
+  let current: Account | undefined;
+  /** Whether the handshake advertised the legacy `authStatus` report. */
   let announces = false;
+  /** Whether the handshake advertised the current `auth.status` report. */
+  let reports = false;
   const handOver = (): void => {
-    if (announces && held !== undefined) account?.(held);
+    if (reports && current !== undefined) account?.(current);
+    else if (announces && held !== undefined && current === undefined) account?.(held);
+  };
+  /** Take one current report, an answer or an update, and hand it over. */
+  const heardStatus = (status: unknown): void => {
+    const read = codexAccountOf(status, Date.now());
+    if (read === undefined) return;
+    current = read;
+    handOver();
   };
   if (account !== undefined) {
     app.onNotification<{ authStatus?: unknown }>(
       AUTH_STATUS_UPDATE,
       (params) => bag(params) as { authStatus?: unknown },
       (context) => {
+        if (current !== undefined) return;
         const read = accountOf(bag(context.params).authStatus, Date.now());
         if (read === undefined) return;
         held = read;
         handOver();
       },
+    );
+    app.onNotification<Record<string, unknown>>(
+      AUTH_STATUS_UPDATE_METHOD,
+      (params) => bag(params),
+      (context) => { heardStatus(context.params); },
+    );
+  }
+
+  /*
+   * The account's quota windows, which a server that advertises `quota` in its
+   * handshake answers `quota/status` with and sends again as
+   * `quota/status_update`. Held as the account is until the handshake says the
+   * server reports them, and each snapshot replaces the last one whole.
+   */
+  let limits: QuotaSnapshots | undefined;
+  /** Whether the handshake advertised `quota`. */
+  let measures = false;
+  const handOverWindows = (): void => {
+    if (measures && limits !== undefined) quota?.(limits);
+  };
+  /** Take one quota snapshot, an answer or an update, and hand it over. */
+  const heardQuota = (raw: unknown): void => {
+    const read = codexSnapshotsOf(raw);
+    if (read === undefined) return;
+    limits = read;
+    handOverWindows();
+  };
+  if (quota !== undefined) {
+    app.onNotification<Record<string, unknown>>(
+      QUOTA_STATUS_UPDATE_METHOD,
+      (params) => bag(params),
+      (context) => { heardQuota(context.params); },
     );
   }
 
@@ -578,12 +648,32 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
         initializeResponse = reply;
         const says = reply.agentCapabilities?._meta?.[AUTH_STATUS];
         announces = says !== undefined && says !== null;
+        // The SDK keeps capabilities it has no type for, so `auth.status` is
+        // read off the reply as it came.
+        const auth = bag(bag(reply.agentCapabilities).auth);
+        reports = account !== undefined && isRecord(auth.status);
         handOver();
+        // Asked once and not waited on: a Codex whose check is slow answers
+        // `unknown` and sends the result as an update, and a failed read only
+        // leaves the account to the legacy report.
+        if (reports) {
+          heard(() => connection.agent.request(AUTH_STATUS_METHOD, {}) as Promise<unknown>)
+            .then(heardStatus, () => undefined);
+        }
+        measures = quota !== undefined && isRecord(bag(reply.agentCapabilities).quota);
+        handOverWindows();
+        // A failed read is quota this host does not know, and the connection
+        // goes on without it.
+        if (measures) {
+          heard(() => connection.agent.request(QUOTA_STATUS_METHOD, {}) as Promise<unknown>)
+            .then(heardQuota, () => undefined);
+        }
         return reply;
       });
     },
     authenticate: (request: AuthenticateRequest): Promise<AuthenticateResponse> =>
       heard(() => connection.agent.request(methods.agent.authenticate, request)),
+    logout: (): Promise<LogoutResponse> => heard(() => connection.agent.request(methods.agent.logout, {})),
     newSession: (request: NewSessionRequest): Promise<NewSessionResponse> =>
       heard(() => connection.agent.request(methods.agent.session.new, request)),
     loadSession: (request: LoadSessionRequest): Promise<LoadSessionResponse> =>
@@ -619,6 +709,11 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
       sessionId,
       prompt,
     })),
+    steer: (sessionId: string, prompt: ContentBlock[]): Promise<SteerResponse> => heard(() => connection.agent.request(SESSION_STEERING, {
+      sessionId,
+      prompt,
+      _meta: { steering: { idleBehavior: 'promptRequired' } },
+    }) as Promise<SteerResponse>),
     cancel: (sessionId: string): Promise<void> =>
       heard(() => connection.agent.notify(methods.agent.session.cancel, { sessionId })),
     closeSession: (sessionId: string): Promise<void> =>
@@ -626,6 +721,7 @@ export function connectAcp(options: AcpConnectionOptions): AcpConnection {
     deleteSession: (sessionId: string): Promise<void> =>
       heard(() => connection.agent.request(methods.agent.session.delete, { sessionId })).then(() => {}),
     ended,
+    exit: () => exitState,
     close: async (): Promise<void> => {
       // The stdin end is what a well-behaved server reads as a shutdown; the
       // kill is for one that does not, and it goes to the whole group so what

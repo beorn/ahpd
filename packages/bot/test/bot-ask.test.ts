@@ -331,3 +331,30 @@ it('lists nothing for a Back chat of the Front\'s own session where askIn is own
   expect(sent.filter((one) => String(one['type']).startsWith('session/inputNeeded'))).toEqual([]);
   expect(toBack).toEqual([]);
 });
+
+it('replaces an updated approval in place and still removes it cleanly on withdrawal', async () => {
+  const { session, handle } = await sitting();
+  const toBack: Bag[] = [];
+  const entries = new Map<string, Bag>([['toolu_run', approval()]]);
+  const ask = asking(handle, entries, toBack);
+  await ask.asked(MAIN, BACK_CHAT, 'toolu_run');
+
+  // The back session updates the same toolConfirmation entry (e.g. arguments arrived).
+  const updated = approval();
+  (updated['toolCall'] as Bag)['confirmationTitle'] = 'Run updated command';
+  (updated['toolCall'] as Bag)['toolInput'] = '{"cmd":"ls"}';
+  entries.set('toolu_run', updated);
+  await ask.asked(MAIN, BACK_CHAT, 'toolu_run');
+
+  const parts = (session.chatState().activeTurn as Bag)['responseParts'] as Bag[];
+  expect(parts).toHaveLength(1);
+  expect(parts[0]?.['toolCall']).toMatchObject({
+    toolCallId: 'toolu_run',
+    status: 'pending-confirmation',
+    confirmationTitle: 'Run updated command',
+    toolInput: '{"cmd":"ls"}',
+  });
+
+  ask.withdrawn(MAIN, 'toolu_run');
+  expect((session.chatState().activeTurn as Bag)['responseParts']).toEqual([]);
+});

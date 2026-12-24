@@ -515,7 +515,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
        * `browsable()` may have had nothing read them yet. What moved is
        * announced, so the session's row carries what this read found.
        */
-      await readFacts(at.dir);
+      await readFacts(at.dir, at.owner, 'view');
       // Somebody reads this directory's changesets now, so the source watches
       // what only git writes: staging, committing and checking out elsewhere.
       startWatchingDir(at.dir);

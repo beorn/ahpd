@@ -1006,6 +1006,96 @@ describe('tools the host contributes', () => {
     expect(asked).toEqual(['virtual://plugin/notes.md']);
   });
 
+  it('reads a plugin resource provider by scheme, and refuses an unserved scheme', async () => {
+    const seen: { uri: string; reader?: Principal }[] = [];
+    const served = createHost({
+      path: WORK,
+      agents: [claude({ paths: [WORK] })],
+      ...machine(),
+      tools: hostTools(),
+      resourceProviders: {
+        bot: {
+          read: async (uri, _encoding, reader) => {
+            seen.push({ uri, ...(reader === undefined ? {} : { reader }) });
+            return { data: JSON.stringify({ id: 'exo', name: 'Exo' }), encoding: 'utf-8' };
+          },
+        },
+      },
+    });
+    const client = served.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/reads-bot', provider: 'claude' } });
+    const host = builtServer('host') as { tools: {
+      name: string; handler: (input: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }>;
+    }[] } | undefined;
+    const readTool = host?.tools.find((one) => one.name === 'ahp_resource');
+    const said = await readTool?.handler({ uri: 'bot://exo' });
+    expect(said?.isError).toBeUndefined();
+    expect(said?.content[0]?.text).toBe(JSON.stringify({ id: 'exo', name: 'Exo' }));
+    expect(seen).toEqual([{ uri: 'bot://exo' }]);
+
+    const missing = await readTool?.handler({ uri: 'unknown://thing' });
+    expect(missing?.isError).toBe(true);
+    expect(missing?.content[0]?.text).toContain('nothing here serves unknown:');
+  });
+
+  it('checks grants and provider authorization when ahp_resource reads a plugin resource', async () => {
+    const ana: Principal = {
+      id: 'ana',
+      roles: ['member'],
+      can: (grant) => grant !== 'bot:get',
+    };
+    const users = {
+      resource: { resource: 'ahpd://users', resource_name: 'ahpd users', authorization_servers: [], required: false },
+      verify: async () => ana,
+    } as unknown as Users;
+    const seen: { uri: string; reader?: string }[] = [];
+    const served = createHost({
+      path: WORK,
+      agents: [claude({ paths: [WORK] })],
+      ...machine(),
+      tools: hostTools(),
+      users,
+      resourceProviders: {
+        bot: {
+          authorize: async (uri, reader) => reader !== undefined && uri === 'bot://exo' && reader.id === 'ana',
+          read: async (uri, _encoding, reader) => {
+            seen.push({ uri, ...(reader === undefined ? {} : { reader: reader.id }) });
+            return { data: `bot:${uri}`, encoding: 'utf-8' };
+          },
+        },
+      },
+    });
+    const client = served.accept(peer(), ana);
+    await client.handle(hello(['0.9.0']));
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/auth-bot', provider: 'claude' } });
+    const chat = await defaultChatOf(client, 'ahp-session:/auth-bot');
+    await client.handle({ method: 'subscribe', params: { channel: chat } });
+    void client.handle({
+      method: 'dispatchAction',
+      params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } } },
+    });
+    await settle();
+    const host = builtServer('host') as { tools: {
+      name: string; handler: (input: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }>;
+    }[] } | undefined;
+    const readTool = host?.tools.find((one) => one.name === 'ahp_resource');
+
+    // Authorized by provider.authorize (ana's own bot) even without bot:get.
+    const own = await readTool?.handler({ uri: 'bot://exo' });
+    expect(own?.isError).toBeUndefined();
+    expect(own?.content[0]?.text).toBe('bot:bot://exo');
+    expect(seen).toEqual([{ uri: 'bot://exo', reader: 'ana' }]);
+
+    // Another bot ana neither owns nor holds bot:get for is refused.
+    const other = await readTool?.handler({ uri: 'bot://secret' });
+    expect(other?.isError).toBe(true);
+    expect(other?.content[0]?.text).toContain('bot:get');
+    expect(seen).toEqual([{ uri: 'bot://exo', reader: 'ana' }]);
+
+    await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1 });
+  });
+
   it('lists the terminals this host has open', async () => {
     const { client } = await withTools();
     await client.handle({

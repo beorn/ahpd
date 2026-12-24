@@ -599,7 +599,7 @@ const CONFLICT = -32011;
           // Something wrote to the tree, so every changeset of this session
           // is now describing a directory that has moved. The catalogue
           // first, because `refresh` is what makes the next read fresh.
-          refreshFacts(at.dir);
+          refreshFacts(at.dir, at.owner, 'operation');
           await options.changes?.refresh?.(dir).catch(() => false);
           await contentMoved(at.owner);
           /*

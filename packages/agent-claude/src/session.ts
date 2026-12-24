@@ -1,8 +1,8 @@
 import { rmSync } from 'node:fs';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { withheldModesOf, withoutModes } from './managed.js';
-import { optionDefaults, storedSandbox } from './options.js';
-import { titleFrom, uriOf } from '@ahpd/sdk';
+import { optionDefaults, sandboxOf } from './options.js';
+import { SANDBOX_ENABLED_KEY, titleFrom, uriOf } from '@ahpd/sdk';
 import type { Bag, BoundTool, Session } from '@ahpd/sdk';
 import { bag, list, str } from './session/common.js';
 import { createAsking } from './session/asking.js';
@@ -10,6 +10,7 @@ import { createClientTools } from './session/clienttools.js';
 import { forgetCli, stopCli } from './session/clis.js';
 import { createConfig, listsOf } from './session/config.js';
 import type { ClaudeSessionOptions, PendingSdkMessage, SessionContext } from './session/context.js';
+import { registerSession, setSessionWatched, unregisterSession } from './session/limits.js';
 import { createLogins } from './session/logins.js';
 import { createParts } from './session/parts.js';
 import { createQuery } from './session/query.js';
@@ -55,23 +56,30 @@ export function createSession(options: ClaudeSessionOptions): Session {
    * under a running daemon and is read once.
    */
   const live = (): Bag => options.presetOf?.() ?? options.preset ?? {};
-  const valuesOf = (preset: Bag): Bag => ({
-    ...optionDefaults(),
-    ...preset,
-    ...(preset['sandbox'] === 'off' ? {} : storedSandbox(options.settings)),
-  });
 
   // The permission modes the operator's lock takes away; a session holding one runs Ask Before Edits.
   const withheld = withheldModesOf(options.managedSettings);
+  /** The config in force, which `setConfig` moves: the session's own `sandboxEnabled` among it. */
+  const inForce: Record<string, unknown> = {
+    permissionMode: 'default',
+    ...options.settings,
+    ...(withheld.has(String(options.settings?.permissionMode)) ? { permissionMode: 'default' } : {}),
+  };
+  /*
+   * The record's values, with the sandbox the session's own picker says over
+   * them where the record does not turn it on, read from the config in force so
+   * a change the person makes reaches the next CLI.
+   */
+  const valuesOf = (preset: Bag): Bag => ({
+    ...optionDefaults(),
+    ...preset,
+    ...sandboxOf(preset, inForce[SANDBOX_ENABLED_KEY], options.writesOnlyIn !== undefined),
+  });
 
   const ctx = {
     options,
     emit,
-    config: {
-      permissionMode: 'default',
-      ...options.settings,
-      ...(withheld.has(String(options.settings?.permissionMode)) ? { permissionMode: 'default' } : {}),
-    } as Record<string, unknown>,
+    config: inForce,
     allowed: listsOf(options.settings?.permissions) ?? { allow: [], deny: [] },
     chosen: undefined as string | undefined,
     appliedEffort: undefined as string | undefined,
@@ -200,6 +208,7 @@ export function createSession(options: ClaudeSessionOptions): Session {
    */
   ctx.customizations = ctx.provisionalCustomizations();
   ctx.login = ctx.loginFor(ctx.values);
+  registerSession(ctx);
   /*
    * Or the CLI now, where the record's `cliStart` is `open`: the session says
    * its account, its context and its plan limits before any turn. A record
@@ -211,7 +220,7 @@ export function createSession(options: ClaudeSessionOptions): Session {
       const unready = await ctx.rebindForSyncedState();
       if (unready !== undefined || ctx.disposed || ctx.query !== undefined) return;
       await ctx.startQuery(ctx.appliedAgent, true);
-    })().catch(() => {});
+    })().catch(() => {}).finally(() => { ctx.opening = undefined; });
   }
 
   /*
@@ -334,6 +343,8 @@ export function createSession(options: ClaudeSessionOptions): Session {
      * host's job is to make it true rather than to decide whether it may.
      */
 
+    watched: (on) => { setSessionWatched(ctx, on); },
+
     close: (reason) => {
       /*
        * Stopped to be started again, the session ends what its clients hold of
@@ -370,6 +381,7 @@ export function createSession(options: ClaudeSessionOptions): Session {
         }
       }
       ctx.disposed = true;
+      unregisterSession(ctx);
       servers.unwatch();
       ctx.completed.clear();
       ctx.pastLines.clear();

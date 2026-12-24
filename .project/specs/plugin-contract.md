@@ -197,6 +197,19 @@ THEN the call throws.
 
 A host with no users directory gates nothing here, as everywhere else.
 
+### A plugin answers for its participants in a group chat
+
+WHEN a plugin calls `groupParticipants`, `groupMessages`, `groupPost`, `groupSetParticipant` or `groupsWith`
+THEN the host answers only for a group with a participant of the plugin's own kind, `<plugin>:<id>`
+AND refuses a post or a change as a person, as another kind, or as a participant the group does not name.
+`groupSetParticipant` changes only `reads` and `speaks`, and `groupsWith` answers none on a host with no groups.
+A plugin hears `group_message` for each message a group keeps, and `participants_changed` when a group is made or its participants change.
+
+### A plugin replaces the group store
+
+WHEN a plugin calls `registerGroups(store, 'replace')`
+THEN the host keeps its group chats in that store, which answers `list`, `read`, `create`, `setParticipants`, `append` and `turns`.
+
 ### A plugin connects as a client
 
 WHEN a plugin calls `connect()` from `listening` or later

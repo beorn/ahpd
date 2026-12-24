@@ -36,4 +36,4 @@ Each folder in `packages/` is published to npm.
 
 ## .project
 
-`.project/` is the project record of ideas, briefs, plans, tasks, decisions, problems, rules and pending checks, so read it before you change something and keep it current with the `do-spec` skill in `.agents/skills/`.
+`.project/` is the project record of ideas, briefs, plans, tasks, decisions, problems, rules and pending checks. Before changing code, check the relevant specs, decisions, open problems and active plans for the files you are modifying, and update `.project/` using the `do-spec` skill in `.agents/skills/` when your work changes planned behaviour, task status or recorded specs; skip `.project/` edits for read-only questions or small fixes that do not alter them, and never edit `.project/rules/` unless the user explicitly asks.

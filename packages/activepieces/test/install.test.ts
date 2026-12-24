@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { apply } from '../src/plugin.js';
+import { apply, NO_PIECES } from '../src/plugin.js';
 import type { Adapter, Alert, InstallAnswer, PluginHost } from '@ahpd/sdk';
 import { clearFolder } from '../../../tools/holders.ts';
 
@@ -104,6 +104,18 @@ function writePiece(installed: string, packageName: string, version: string): vo
 const adaptersOf = (kept: Kept): string[] => [...kept.adapters.keys()].sort();
 
 describe('the pieces option', () => {
+  it('may be left out, and the plugin then loads, offers no piece and says what to add', async () => {
+    const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { ahpd: { optionsSchema: { required?: string[] } } };
+    expect(manifest.ahpd.optionsSchema.required ?? []).not.toContain('pieces');
+    const kept = await start({ pieces: [] });
+    expect(adaptersOf(kept)).toEqual([]);
+    expect(kept.installs).toEqual([]);
+    expect(kept.problems).toEqual([]);
+    // No engine is started for nothing to describe, so nothing is left to close.
+    expect(kept.closes).toEqual([]);
+    expect(kept.alerts).toEqual([{ level: 'info', ref: 'pieces', text: NO_PIECES }]);
+  });
+
   it('accepts a version after a piece name', () => {
     const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Manifest;
     const pattern = new RegExp(manifest.ahpd.optionsSchema.properties.pieces.items.pattern, 'u');

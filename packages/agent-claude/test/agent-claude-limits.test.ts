@@ -309,18 +309,20 @@ it('says nothing of a login nobody has answered for, or one with no request', as
   expect(fake.noted).toEqual([]);
 });
 
-it('keeps the limits of a session on the CLI\'s own sign-in, and tells no connector', async () => {
+it('shares the limits of sessions on the CLI\'s own sign-in by config folder, and tells no connector', async () => {
   const fake = fakeOf(undefined, {
     usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => usageAnswer(),
   });
   const ctx = ctxOf(fake);
   const other = ctxOf(fakeOf(undefined));
+  const separate = { ...ctxOf(fakeOf(undefined)), values: { env: { CLAUDE_CONFIG_DIR: join(tmpdir(), 'ahpd-other-cfg') } } } as SessionContext;
   await refreshLimits(ctx, 1_000);
   noteLimit(ctx, { rateLimitType: 'five_hour', utilization: 0.7, resetsAt: 1_800_000_000 });
   expect(limitsOf(ctx)?.session?.remainingPercentage).toBe(30);
   expect(limitsOf(ctx)?.weekly?.remainingPercentage).toBe(90);
-  // Each such session keeps its own: there is no login to share them by.
-  expect(limitsOf(other)).toBeUndefined();
+  // Two sessions on the same config folder share one plan; another folder keeps its own.
+  expect(limitsOf(other)).toEqual(limitsOf(ctx));
+  expect(limitsOf(separate)).toBeUndefined();
   expect(fake.noted).toEqual([]);
 });
 

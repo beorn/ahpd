@@ -213,8 +213,7 @@ export interface ToolsServerOptions {
    * How long a host tool may run before its call is failed, in milliseconds.
    *
    * The same bound a client's tool call has, from `clientToolTimeoutMs`, so a
-   * tool that never settles ends the call either way. Unset is ten minutes;
-   * zero is no limit.
+   * tool that never settles ends the call either way. Unset is zero (no limit).
    */
   timeoutMs?: number;
   /**
@@ -776,7 +775,12 @@ const within = async (running: Promise<string> | string, ms: number): Promise<st
 };
 
 /** What one message asked for, answered against these tools. */
-const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): Promise<Record<string, unknown>> => {
+const answered = async (
+  serving: ToolsServing,
+  said: Message,
+  info: ToolsInfo,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> => {
   const params = (said.params ?? {}) as { name?: unknown; arguments?: unknown; _meta?: unknown };
   if (said.method === 'initialize') {
     const tools = serving.toolsChanged === 'notify' ? { listChanged: true } : {};
@@ -820,11 +824,18 @@ const answered = async (serving: ToolsServing, said: Message, info: ToolsInfo): 
     /*
      * Raced against the bound a client's call has, so a host tool that never
      * settles fails the call the same way one a client runs does, rather than
-     * holding the turn that made it.
+     * holding the turn that made it. The caller's abort signal (an HTTP client
+     * that timed out or disconnected) and the timeout both abort the call's
+     * signal, so a waiting question is withdrawn at once.
      */
     const timeoutMs = serving.timeoutMs ?? DEFAULT_CLIENT_TOOL_TIMEOUT_MS;
-    const text = await within(run(input), timeoutMs);
+    const timedOut = timeoutMs > 0 ? new AbortController() : undefined;
+    const callSignal = timedOut === undefined
+      ? signal
+      : signal === undefined ? timedOut.signal : AbortSignal.any([signal, timedOut.signal]);
+    const text = await within(run(input, callSignal === undefined ? undefined : { signal: callSignal }), timeoutMs);
     if (text === RAN_OUT) {
+      timedOut?.abort();
       const why = `${String(params.name)} did not answer in ${Math.round(timeoutMs / 1000)} s`;
       serving.onProblem?.(`${why}, so its call was failed`);
       return result(said.id, { content: [{ type: 'text', text: why }], isError: true });
@@ -875,7 +886,7 @@ export const answerTools = async (request: Request, serving: ToolsServing, info:
     level: 'debug',
     message: `request ${method}${said.params === undefined ? '' : ` ${JSON.stringify(said.params)}`}`,
   });
-  const out = await answered(serving, said, info);
+  const out = await answered(serving, said, info, request.signal);
   const outcome = out.result;
   const wentWrong = 'error' in out || (typeof outcome === 'object' && outcome !== null && (outcome as { isError?: unknown }).isError === true);
   told(serving.traffic, {

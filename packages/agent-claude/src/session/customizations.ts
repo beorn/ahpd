@@ -485,8 +485,13 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
      * not the CLI has noticed yet, until a token signs it in again.
      */
     const published = wanted?.get(name);
+    /*
+     * A server in `wanted` that the CLI reports `failed` failed on its own
+     * OAuth, the refusal of an unsigned request said so (`servers.ts`), and it
+     * needs a sign-in like one the CLI reports `needs-auth`.
+     */
     const expired = published !== undefined && lapsed?.has(name) === true
-      && reported !== 'disabled' && reported !== undefined && reported !== 'failed';
+      && reported !== 'disabled' && reported !== undefined;
     const required: OnWire<McpServerState> | undefined = published === undefined ? undefined : {
       kind: 'authRequired',
       reason: expired ? 'expired' : 'required',
@@ -499,6 +504,7 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
     const state: OnWire<McpServerState> = expired && required !== undefined ? required
       : reported === 'connected' ? { kind: 'ready' }
       : reported === 'disabled' || reported === undefined ? { kind: 'stopped' }
+        : reported === 'failed' && required !== undefined ? required
         : reported === 'failed'
           ? {
             kind: 'error',
@@ -531,7 +537,7 @@ export function customizationsOf(init: Bag, mcp: unknown[], skills: unknown[] = 
        * stop switched off: the CLI's stop is its disabled flag, and a stop
        * leaves the enabled intent where it was.
        */
-      enablement: [{ kind: 'session', enabled: reported === 'disabled' ? stopRequested?.has(name) === true : reported !== 'failed' }],
+      enablement: [{ kind: 'session', enabled: reported === 'disabled' ? stopRequested?.has(name) === true : reported !== 'failed' || published !== undefined }],
     }));
   }
 

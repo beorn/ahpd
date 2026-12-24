@@ -194,6 +194,25 @@ THEN the host refuses with -32009 and writes none.
 
 A plugin's row says what to ask: its manifest's `grants`, and `ungranted`, the ones the entry does not hold.
 The install and the reload answers carry `ungranted` too.
+The load's alert and log line name the plugin's page in a client, the command and the file.
+
+### A client takes a grant back from a plugin
+
+WHEN a client sends `x-ahpd/plugins/revoke` with a plugin's `id` and `grants`
+AND the caller holds `plugin:install`
+AND the plugin's entry writes each of those grants
+THEN the host removes them from the entry, keeps every other key, and applies the plugin
+AND the plugin's connections close, and its new ones are refused what it lost
+AND it answers `{ id, revoked, restart }`, with `ungranted` when the manifest asks for one again.
+
+WHEN the plugin holds a port
+THEN it keeps the grants until the daemon restarts, and the answer says `restart: true`.
+
+WHEN the entry does not write one of the grants
+THEN the host refuses with -32602, naming a grant that covers it, and removes none.
+
+WHEN the caller lacks `plugin:install`
+THEN the host refuses with -32009 and removes none.
 
 ### Shutdown, status and the plugin list
 

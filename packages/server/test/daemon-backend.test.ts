@@ -37,7 +37,7 @@ const run = async (config: Record<string, unknown>, named = true, written = true
   const path = named ? join(home, 'config.json') : join(home, 'ahpd', 'config.json');
   if (!named) mkdirSync(join(home, 'ahpd'));
   if (written) {
-    writeFileSync(path, JSON.stringify({ paths: [], withoutConnectionToken: true, sessions: 'memory', automations: 'memory', ...config }));
+    writeFileSync(path, JSON.stringify({ withoutConnectionToken: true, sessions: 'memory', automations: 'memory', ...config }));
   }
   const child = spawn(
     process.execPath,

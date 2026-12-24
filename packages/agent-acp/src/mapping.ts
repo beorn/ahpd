@@ -595,7 +595,7 @@ export function mapUpdate(
      * through the turn, as it does with the other backends.
      */
     case 'usage_update': {
-      const _meta: Bag = { 'ahpd.context': { used: update.used, size: update.size } };
+      const _meta: Bag = { 'ahpd.context': contextOf(update.used, update.size) };
       const cost = update.cost;
       if (cost !== undefined && cost !== null && typeof cost.amount === 'number') {
         turn.cost = { amount: cost.amount, currency: cost.currency };
@@ -631,6 +631,55 @@ export function mapUpdate(
       return [];
   }
 }
+
+/**
+ * One context-window report in Claude's `ahpd.context` shape: `used`, `size`,
+ * and `free` (the remaining headroom, clamped at zero).
+ */
+export const contextOf = (used: number, size: number): Bag => ({
+  used,
+  size,
+  ...(Number.isFinite(used) && Number.isFinite(size) ? { free: Math.max(0, size - used) } : {}),
+});
+
+/** Total tokens counted on one `_meta.quota.model_usage` entry, under either camelCase or snake_case spelling. */
+const modelUsageTokens = (row: Bag): number => {
+  const counts = bag(row.token_count);
+  const total = counts.totalTokens ?? counts.total_tokens;
+  if (typeof total === 'number' && Number.isFinite(total)) return total;
+  const input = counts.inputTokens ?? counts.input_tokens;
+  const output = counts.outputTokens ?? counts.output_tokens;
+  return (typeof input === 'number' && Number.isFinite(input) ? input : 0)
+    + (typeof output === 'number' && Number.isFinite(output) ? output : 0);
+};
+
+/**
+ * The primary model a `PromptResponse._meta.quota.model_usage` list names, or
+ * nothing when absent.
+ *
+ * `codex-acp`, `gemini-cli` and `qwen-code` all attach `_meta.quota.model_usage`
+ * as `[{ model, token_count }]`. A single named model is returned as-is; when a
+ * routed turn reports multiple models, the one with the largest token count wins.
+ * Placeholder `'unknown'` entries are ignored so the session's active model can
+ * stand in instead.
+ */
+export const quotaModelOf = (meta: unknown): string | undefined => {
+  const rows = bag(bag(meta).quota).model_usage;
+  if (!Array.isArray(rows)) return undefined;
+  let best: string | undefined;
+  let bestTokens = -1;
+  for (const item of rows) {
+    const row = bag(item);
+    const raw = typeof row.model === 'string' ? row.model.trim() : '';
+    if (raw === '' || raw === 'unknown') continue;
+    const tokens = modelUsageTokens(row);
+    if (best === undefined || tokens > bestTokens) {
+      best = raw;
+      bestTokens = tokens;
+    }
+  }
+  return best;
+};
 
 /**
  * A permission request's options, as the choices a call offers a person.

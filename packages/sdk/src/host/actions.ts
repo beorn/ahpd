@@ -10,10 +10,12 @@ import { disableConditionsProblem } from '../automations/automations.js';
 import { localPath } from '../resources/fileuri.js';
 import { reason } from '../utils/values.js';
 import { accessLine, actorOfConnection } from './accesslines.js';
-import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, ownsSession, pushedPermissionsNeed, sessionOthersRefusal, sessionOwnerKind, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
+import { computerNeeds, dispatchNeeds, heldToGrants, ownAgentExcused, pushedPermissionsNeed, sessionOthersRefusal, sessionOwnerKind, ACTION_HOMES, ACTION_NEEDS, HOME_WORDS, ownIn } from './gate.js';
 import { AUTOMATIONS, sessionOfAnnotations, chatUriFor, isAutomationResource, isRootChannel, ownerUriOf, ROOT, schemeOf, spaceOf, toolCallOfSubagentChat, WORKER_ACTIONS } from './channels.js';
 import { chatAction, chatFlag, readAggregate, sessionFlag } from './chatactions.js';
 import { HOSTS_OWN } from './common.js';
+import { checkMembers, MEMBERS_KEY } from '../sessions/members.js';
+import { checkParticipants, PARTICIPANTS_KEY } from '../conversations/participants.js';
 import { AUTO_ARCHIVE_KEY, AUTO_DELETE_KEY } from './sessionlifecycle.js';
 import { accountKey, RESTART_KEY } from './root.js';
 import { claimOf } from './terminals.js';
@@ -202,6 +204,16 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         return;
       }
       /*
+       * A terminal the host opened for one person takes input, a size, a
+       * title, a claim or a clearing from them alone, and from a holder of
+       * `*:*`, whatever the action's own grant admits.
+       */
+      if (!ctx.mayTerminal({ principal: who, root: connection.root }, channel)) {
+        accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: 'terminal:others', method: type, resource: channel, reason: 'not-owner' });
+        no(`${channel} is another person's terminal`);
+        return;
+      }
+      /*
        * An action sent into a session the caller does not own is the owner's
        * business too: reading, changing or ending somebody else's session needs
        * `session:others`, whatever the action's own grant admits. The session
@@ -213,7 +225,8 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
         && !ownAgentExcused(ctx, who, channel, 'session:read')) {
         const session = ownerUriOf(ctx.sessionFor(channel));
         const owner = kept.owner(idOf(session));
-        if (!ownsSession(owner, who) && !who.can('session:others')) {
+        // The owner a plugin's session acts for answers it as its own owner does.
+        if (!ctx.ownsOrActsFor(session, who) && !who.can('session:others')) {
           accessLine(ctx.log, 'deny', actorOfConnection(connection), {
             action: 'session:others', method: type, session, 'owner-kind': sessionOwnerKind(owner), reason: 'not-owner',
           });
@@ -221,6 +234,60 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
           return;
         }
       }
+    }
+    /*
+     * A session's member list, which only a session whose agent declares
+     * members takes, and only its owner, the person it acts for, or a holder
+     * of `*:*` changes: a member sees and writes as the owner does, and adding
+     * a person is the owner's alone. A host with no users has nobody to check.
+     *
+     * A group's participants are changed the same way, and the host writes its
+     * `members` from the people among them, so a client sets a group's
+     * `participants` and never its `members`.
+     */
+    const listed = type === 'session/configChanged' && channelKind(channel) === 'session'
+      && typeof action.config === 'object' && action.config !== null ? action.config as Bag : undefined;
+    if (listed !== undefined && (Object.hasOwn(listed, MEMBERS_KEY) || Object.hasOwn(listed, PARTICIPANTS_KEY))) {
+      const session = ownerUriOf(ctx.sessionFor(channel));
+      const conversation = ctx.conversations?.isConversation(session) === true;
+      const key = Object.hasOwn(listed, PARTICIPANTS_KEY) ? PARTICIPANTS_KEY : MEMBERS_KEY;
+      if (conversation && Object.hasOwn(listed, MEMBERS_KEY)) {
+        no(`A conversation's ${MEMBERS_KEY} follow its ${PARTICIPANTS_KEY}; change those`);
+        return;
+      }
+      if (key === PARTICIPANTS_KEY && !conversation) {
+        no(`${PARTICIPANTS_KEY} is a setting only of a conversation`);
+        return;
+      }
+      if (key === MEMBERS_KEY && !ctx.takesMembers(session)) {
+        no(`${MEMBERS_KEY} is a setting only of a session whose agent takes members`);
+        return;
+      }
+      const who = connection.principal;
+      if (options.users !== undefined && connection.root !== true
+        && !ctx.ownerOrActsFor(session, who) && who?.can('*:*') !== true) {
+        accessLine(ctx.log, 'deny', actorOfConnection(connection), { action: 'session:configure', method: type, session, rule: key, reason: 'not-owner' });
+        no(`Only the session's owner changes its ${key}`);
+        return;
+      }
+      if (key === PARTICIPANTS_KEY) {
+        const participants = checkParticipants(listed[PARTICIPANTS_KEY]);
+        if (typeof participants === 'string') {
+          no(participants);
+          return;
+        }
+        if (Object.keys(listed).length > 1) {
+          no(`${PARTICIPANTS_KEY} changes on its own, in an action of its own`);
+          return;
+        }
+        return ctx.conversations?.setParticipants(session, participants, origin).catch((error: unknown) => { no(reason(error)); });
+      }
+      const checked = checkMembers(listed[MEMBERS_KEY]);
+      if (typeof checked === 'string') {
+        no(checked);
+        return;
+      }
+      listed[MEMBERS_KEY] = checked;
     }
     /*
      * A type the protocol does not let a client send, and a type it does not

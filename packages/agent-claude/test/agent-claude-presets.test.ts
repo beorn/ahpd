@@ -188,6 +188,20 @@ it('offers no preset key on a session, which the record names instead', async ()
   expect(offered({ thinking: 'disabled' })).not.toHaveProperty('preset');
 });
 
+/*
+ * The sandbox picker a session offers: none where the record turns the CLI's
+ * own sandbox on, since there is nothing to choose, and VS Code's
+ * `sandboxEnabled` wherever it does not (Softov, 2026-12-06).
+ */
+it('offers the sandbox picker where the record\'s sandbox is not on, and none where it is', async () => {
+  const engine = await engineOf();
+  const offered = (config: Bag) => engine.open(viewOf('work', () => config)).schema().properties as Bag;
+  expect(offered({ sandbox: 'on' })).not.toHaveProperty('sandboxEnabled');
+  for (const sandbox of [undefined, 'default', 'off']) {
+    expect(offered(sandbox === undefined ? {} : { sandbox })).toHaveProperty('sandboxEnabled', expect.objectContaining({ enum: ['default', 'on', 'off'], chatMutable: true }));
+  }
+});
+
 it('opens a record holding every declared field and the models it names', async () => {
   const engine = await engineOf();
   const agent = engine.open(viewOf('work', () => ({

@@ -49,6 +49,22 @@ it('declares every option a record holds as a property of the engine schema', as
   expect(properties['keepCliModels']).toMatchObject({ type: 'boolean' });
 });
 
+it('says what every field of the form is, at any depth', async () => {
+  const undescribed: string[] = [];
+  const walk = (node: Bag, path: string, named: boolean): void => {
+    if (named && typeof node['description'] !== 'string' && typeof node['title'] !== 'string') undescribed.push(path);
+    for (const [name, one] of Object.entries((node['properties'] ?? {}) as Record<string, Bag>)) walk(one, `${path}.${name}`, true);
+    if (typeof node['items'] === 'object') walk(node['items'] as Bag, `${path}[]`, false);
+    if (typeof node['additionalProperties'] === 'object') walk(node['additionalProperties'] as Bag, `${path}{}`, false);
+    for (const keyword of ['oneOf', 'anyOf']) {
+      const branches = node[keyword];
+      if (Array.isArray(branches)) branches.forEach((one: Bag, at) => { walk(one, `${path}|${String(at)}`, false); });
+    }
+  };
+  walk((await engineOf()).schema as Bag, 'claude', false);
+  expect(undescribed).toEqual([]);
+});
+
 it('names every value of env and every value of a source, with no gap', async () => {
   const properties = ((await engineOf()).schema.properties ?? {}) as Bag;
   expect(properties['env']).toMatchObject({
@@ -91,7 +107,7 @@ it('lists its options and a record\'s fields by purpose', async () => {
     'hostTools', 'hostTasks', 'enableTasks',
     'env', 'logins', 'extraArgs', 'sandbox', 'autoAllowBashIfSandboxed',
     'computerConfigDir',
-    'cliStart', 'stopEnds', 'dontAsk', 'portFailures', 'subagentsFrom',
+    'cliStart', 'usageReadMinutes', 'stopEnds', 'dontAsk', 'portFailures', 'subagentsFrom',
     'taskOutputFirstWaitMs', 'taskOutputLongestWaitMs', 'taskOutputQuietReads', 'subagentTitleMax', 'subagentStartTimeoutMs',
     'maxShellInitScript', 'maxTerminalOutputBytes', 'keepFramed', 'watchWaitMs', 'fileMostBytes', 'ruleDepth', 'ruleMost',
   ]);

@@ -3,6 +3,7 @@ import { createWorktreeRemovalQueue, memoryWorktreeRemovals } from './worktreere
 import type { RemovalOutcome, WorktreeRemoval, WorktreeRemovalQueue } from './worktreeremovals.js';
 import { INTERNAL_ERROR, INVALID_PARAMS, RpcError } from '../rpc.js';
 import { computerId, computersFor } from '../machines/computers.js';
+import { CONVERSATION_PROVIDER } from '../conversations/agent.js';
 import { deleteNested } from '../sessions/nested.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { idOf, uriFor, Status } from '../sessions/catalog.js';
@@ -283,7 +284,7 @@ export interface Lifecycle {
     credentials?: Record<string, string>,
     additional?: string[],
     title?: string,
-    by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean },
+    by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean; actsFor?: { owner: Owner; principal?: Principal }; participant?: string },
     asked?: { instructions?: string[]; tools?: string[]; userSettings?: boolean },
     progress?: (message: string) => void,
   ): Promise<void>;
@@ -451,6 +452,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       ctx.withoutSourceContext.delete(chatUri);
       ctx.chatInteractivity.delete(chatUri);
       ctx.chatTools.delete(chatUri);
+      ctx.pluginChats.delete(chatUri);
       ctx.links.forgetChat(chatUri);
       // The chat is gone with the session, so its canvases are too. Said
       // nothing, because nothing can reach the channel any more.
@@ -2591,7 +2593,10 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
         );
       };
       const options = ctx.turnInstructions(session.uri, session.chatUri);
-      return options instanceof Promise ? options.then(hand) : hand(options);
+      // The sender the host recorded goes with the turn, so a backend never reads it off the client's message.
+      const sender = senders.get(turnId);
+      const withSender = (one: TurnOptions): TurnOptions => (sender === undefined ? one : { ...one, sender });
+      return options instanceof Promise ? options.then((one) => hand(withSender(one))) : hand(withSender(options));
     };
     let modelChanged: void | Promise<void>;
     try { modelChanged = applicable === undefined ? undefined : session.changeModel(applicable); }
@@ -2919,13 +2924,14 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      *
      * A plugin that sends a turn into a session it does not own sends it for
      * that session's owner, such as a bot's message into the Back chat of a
-     * person's talk, so the turn is checked and charged as the owner's.
+     * person's talk, so the turn is checked and charged as the owner's. A
+     * plugin's session that acts for an owner is checked as that owner.
      */
-    const owner = kept.owner(idOf(session.uri));
+    const owner = ctx.actingOwner(session.uri);
     const forOwner = who?.startsWith('plugin:') === true && owner !== undefined && owner !== who;
     const principal = principalFor(forOwner ? owner : who ?? owner);
     const store = options.policies;
-    if (options.policiesCheck !== true || store === undefined || principal === undefined) return turn();
+    if (provider === CONVERSATION_PROVIDER || options.policiesCheck !== true || store === undefined || principal === undefined) return turn();
     const held = sessions.get(session.uri);
     /*
      * The turn is charged, unlike the session, because this is where what a
@@ -3196,7 +3202,7 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     credentials?: Record<string, string>,
     additional?: string[],
     title?: string,
-    by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean },
+    by?: { owner?: Owner; principal?: Principal; sender?: Connection; legacyChatUris?: boolean; actsFor?: { owner: Owner; principal?: Principal }; participant?: string },
     asked?: { instructions?: string[]; tools?: string[]; userSettings?: boolean },
     progress?: (message: string) => void,
   ): Promise<void> => {
@@ -3222,9 +3228,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
      */
     const owned = ownershipOf(ctx.options.agentOwners?.(), provider);
     const checked = { hasDirectory: ctx.options.users !== undefined };
-    const allowed = by?.sender !== undefined
-      ? mayUseAgent(by.principal, owned, { ...checked, root: by.sender.root === true })
-      : mayUseAgentFor(by, owned, checked);
+    const allowed = by?.actsFor !== undefined
+      ? mayUseAgentFor(by.actsFor, owned, checked)
+      : by?.sender !== undefined
+        ? mayUseAgent(by.principal, owned, { ...checked, root: by.sender.root === true })
+        : mayUseAgentFor(by, owned, checked);
     if (!allowed) throw new RpcError(-32002, noProvider(provider));
     /*
      * A binding names a connector, so a start that carries one is checked
@@ -3242,6 +3250,17 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     if (by?.owner !== undefined) {
       kept.setOwner(idOf(uri), by.owner);
       if (by.principal !== undefined) principals.set(by.owner, by.principal);
+    }
+    /*
+     * The owner a plugin's session acts for, written down beside its owner and
+     * before it spawns, so the first turn and a restart are checked as that
+     * owner and never as the plugin.
+     */
+    // The group participant a plugin's session speaks for, kept beside whom it acts for.
+    if (by?.participant !== undefined) kept.setParticipant?.(idOf(uri), by.participant);
+    if (by?.actsFor !== undefined) {
+      kept.setActsFor?.(idOf(uri), by.actsFor.owner);
+      if (by.actsFor.principal !== undefined) principals.set(by.actsFor.owner, by.actsFor.principal);
     }
     /*
      * Where a window sent this session from, and what made it.

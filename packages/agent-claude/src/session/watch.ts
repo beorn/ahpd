@@ -31,6 +31,19 @@ const FOLDERS = ['agents', 'skills', 'commands', 'rules'];
 const PLUGINS = 'plugins';
 
 /**
+ * The folder of the plugins' own store, which the CLI keeps for itself: a
+ * lock, a temporary file and the file of each built-in plugin, written as the
+ * CLI starts and again as it shuts down. They list nothing, and a call for
+ * them is a probe whose CLI writes them again, so the host probed its agent
+ * about every two seconds. The writes of the shutdown come after the probe
+ * answered, so the quiet a probe holds does not reach them.
+ */
+const PLUGIN_STORE = 'store';
+
+/** Whether a change in the plugins folder is the CLI's own store, which lists nothing. */
+const isPluginStore = (name: string): boolean => name.split(/[\\/]/)[0] === PLUGIN_STORE;
+
+/**
  * Whether a change in one of `FOLDERS` is the CLI's own bookkeeping, which
  * lists nothing. The CLI writes the `manifest.json` and dotfiles of each
  * `skills/synced` folder each time it starts, with the same content when
@@ -211,7 +224,9 @@ export function createClaudeCustomizationWatcher(roots: WatchRoots, onChange: ()
       held.get(name)?.();
       const at = join(dir, name);
       const onName = name === PLUGINS
-        ? fire
+        ? (file: string | null): void => {
+          if (file === null || !isPluginStore(file)) fire();
+        }
         : (file: string | null, event: string): void => {
           if (file === null) fire();
           else if (!isBookkeeping(file) && !(event === 'change' && isFolder(join(at, file)))) fire();

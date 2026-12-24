@@ -186,7 +186,7 @@ export function computerTools(runtime: ComputerRuntime, options: ToolOptions, ma
       // It writes to the machine and reaches the network to make it, and it is
       // not destructive: nothing that existed stopped existing.
       effects: { writes: true, network: true },
-      instruction: 'Ask for one when a task needs a machine of its own - something to install into, break, or run work in that should not touch this host. Release it when the work is done.',
+      instruction: 'Use request_disposable_computer only when a task needs an isolated machine of its own (for example, to install software, test destructive changes, or run work that should not affect this host), and not for routine work in the current workspace. When the work is done, remove the machine with release_computer unless the user asks to keep it.',
       run: async (input, at) => queue(runtime, async () => {
         if (!at.may(WRITE)) return at.refusal(WRITE);
         const asked = object(input);

@@ -27,7 +27,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { dirname, join } from 'node:path';
 import { isRecord, readJsonObject, writeJsonAtomic } from '@ahpd/sdk';
 import type { Icon } from '@ahpd/sdk';
-import { isOffered, newestFitting } from './compat.js';
+import { fitsSdk, isOffered, newestFitting } from './compat.js';
 import { loadConfig, pluginFilesPath, pluginMarketplacesPath } from './config.js';
 import { fetchIcons, ICON_BOUNDS } from './icons.js';
 import type { IconBounds, IconProblem } from './icons.js';
@@ -564,7 +564,13 @@ export interface InstalledRow {
 }
 
 /** One listed plugin as `available` answers it. */
-export interface AvailableEntry extends Omit<ListedPlugin, 'icons'> {
+export interface AvailableEntry extends Omit<ListedPlugin, 'icons' | 'versions'> {
+  /**
+   * Every listed version this daemon considers, newest first. `fits` says
+   * whether its `sdk` range admits this daemon's sdk, so a client marks it
+   * without reading semver; absent when the daemon's sdk version is unknown.
+   */
+  versions: (ListedVersion & { fits?: boolean })[];
   marketplace: string;
   icons?: Icon[];
   /** The installed plugin this entry is: its row id, its version, the marketplace it came from, and the deprecation of its version. */
@@ -607,7 +613,10 @@ export async function availablePlugins(options: AvailableOptions): Promise<Avail
     const deprecated = row?.version === undefined ? undefined : plugin.versions.find((version) => version.version === row.version)?.deprecated;
     return {
       ...rest,
-      versions: rest.versions.filter((version) => isOffered(version.version, options.sdk)),
+      versions: rest.versions.filter((version) => isOffered(version.version, options.sdk)).map((version) => {
+        const fits = fitsSdk(version.sdk, options.sdk);
+        return fits === undefined ? version : { ...version, fits };
+      }),
       marketplace: one.url,
       ...(drawn === undefined ? {} : { icons: drawn }),
       ...(row === undefined ? {} : {

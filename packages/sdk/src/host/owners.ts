@@ -4,6 +4,8 @@ import { decide } from '../access/decide.js';
 import { idOf } from '../sessions/catalog.js';
 import { zoneOf } from '../usage/periods.js';
 import { ownerOfPrincipal } from '../utils/values.js';
+import { memberOf, ownsSession } from './gate.js';
+import { membersIn } from '../sessions/members.js';
 import type { Scope, ScopeAnswer } from '../usage/scopes.js';
 import type { Asked } from '../access/decide.js';
 import type { PolicyKind } from '../types/policies.js';
@@ -40,6 +42,12 @@ export interface Owners {
   principals: Map<string, Principal>;
   principalFor(owner: Owner | undefined): Principal | undefined;
   actingFor(owner: Owner | undefined): Promise<Acting | undefined>;
+  actingOwner(uri: string): Owner | undefined;
+  ownsOrActsFor(uri: string, principal: Principal | undefined): boolean;
+  takesMembers(uri: string): boolean;
+  ownerOrActsFor(uri: string, principal: Principal | undefined): boolean;
+  actsForChecked(owner: unknown): Promise<{ owner: Owner; principal?: Principal } | string>;
+  warmActing(uri: string): Promise<void>;
   forWhom(owner: Owner | undefined, principal?: Principal): { owner: Owner; principal?: Principal } | undefined;
   senders: Map<string, Owner>;
   senderOf(turn: string): Owner | undefined;
@@ -113,6 +121,89 @@ export function createOwners(ctx: HostContext): Owners {
     if (owner === undefined || owner.startsWith('root:') || owner.startsWith('plugin:')) return { root: true };
     const known = principalFor(owner) ?? (owner.startsWith('user:') ? await options.users?.principalOf?.(owner.slice('user:'.length)) : undefined);
     return known === undefined ? undefined : { principal: known };
+  };
+
+  /**
+   * Whom work on one session acts for: the owner its plugin named, else its
+   * own owner.
+   *
+   * A plugin's session is the plugin's, and acts as the host, unless the
+   * plugin's `createSession` named an owner for it to act for: a bot's private
+   * session acts for the bot's owner. Every check of whom a session's work
+   * acts for reads this, never the plugin's own name.
+   */
+  const actingOwner = (uri: string): Owner | undefined => {
+    const id = idOf(uri);
+    return kept.actsFor?.(id) ?? kept.owner(id);
+  };
+
+  /**
+   * Whether a principal owns a session, or is the owner it acts for: who
+   * changes its member list, as `ownsOrActsFor` without the members.
+   */
+  const ownerOrActsFor = (uri: string, principal: Principal | undefined): boolean => {
+    const id = idOf(uri);
+    if (ownsSession(kept.owner(id), principal)) return true;
+    const acting = kept.actsFor?.(id);
+    return acting !== undefined && acting === (principal === undefined || principal.plugin !== undefined ? undefined : `user:${principal.id}`);
+  };
+
+  /**
+   * Whether a session's agent declares members (`Agent.members`), read from
+   * the live session, then from the session being made, then from its row,
+   * so a session asleep takes its list as one running does.
+   */
+  const takesMembers = (uri: string): boolean => {
+    const agent = ctx.sessions.get(uri)?.agent ?? ctx.owners.get(uri);
+    if (agent !== undefined) return agent.members === true;
+    const provider = kept.provider(idOf(uri));
+    return provider !== undefined && ctx.agents.get(provider)?.members === true;
+  };
+
+  /**
+   * Whether a principal owns a session, is the owner it acts for, or is a
+   * person its member list names: each sees it, writes to it and answers what
+   * it asks as its owner does. A member list counts only on a session whose
+   * agent declares members.
+   */
+  const ownsOrActsFor = (uri: string, principal: Principal | undefined): boolean => {
+    if (ownerOrActsFor(uri, principal)) return true;
+    return takesMembers(uri) && memberOf(membersIn(kept.config(idOf(uri))), principal);
+  };
+
+  /**
+   * The owner a plugin's `createSession` names for its session to act for,
+   * checked, or the sentence it is refused with.
+   *
+   * A person or the host itself, and only one this host can answer for: a
+   * person the users file names and who still stands. A team, a project, a
+   * plugin and a person the file does not name are refused, because the only
+   * other answer would be the host's own power. On a host with no users
+   * directory every owner is the host, and nothing is kept.
+   */
+  const actsForChecked = async (owner: unknown): Promise<{ owner: Owner; principal?: Principal } | string> => {
+    if (typeof owner !== 'string' || !(owner.startsWith('user:') || owner.startsWith('root:')) || owner.length <= owner.indexOf(':') + 1) {
+      return `a session acts for a user: or root: owner, not ${typeof owner === 'string' ? owner : typeof owner}`;
+    }
+    const named = owner as Owner;
+    if (options.users === undefined) return { owner: named };
+    const acting = await actingFor(named);
+    if (acting === undefined) return `${named} is not in this host's users file, so no session acts for them`;
+    if ('root' in acting) return { owner: named };
+    if (acting.principal.standing?.() === false) return `${named} no longer stands on this host, so no session acts for them`;
+    return { owner: named, principal: acting.principal };
+  };
+
+  /**
+   * The person a session acts for, read from the users file when the session
+   * opens, so a turn after a restart is checked as that person before they
+   * connect again. Nothing for a session that acts for nobody named.
+   */
+  const warmActing = async (uri: string): Promise<void> => {
+    const owner = kept.actsFor?.(idOf(uri));
+    if (owner === undefined || principals.has(owner)) return;
+    const acting = await actingFor(owner);
+    if (acting !== undefined && 'principal' in acting) principals.set(owner, acting.principal);
   };
 
   /**
@@ -353,7 +444,7 @@ export function createOwners(ctx: HostContext): Owners {
   };
 
   return {
-    charged, ownerFor, principals, principalFor, actingFor, forWhom, senders, senderOf, sentBy,
+    charged, ownerFor, principals, principalFor, actingFor, actingOwner, ownsOrActsFor, ownerOrActsFor, takesMembers, actsForChecked, warmActing, forWhom, senders, senderOf, sentBy,
     forgetSender, forgetSendersIn, charge, checked, scoping, resolveCreatedSessionConfig,
     keysOf, keepKeys, forgetKeys,
   };

@@ -3,8 +3,8 @@
  * fix it.
  *
  * Each check reads one part of what a start needs - the runtime, the
- * configuration, the daemon, the service, the plugins, the agents and the
- * update - and gives one result: `ok`, `warn` or `fail`, one line, and the fix
+ * configuration, the daemon, the service, the plugins, the agents, `rg` and
+ * the update - and gives one result: `ok`, `warn` or `fail`, one line, and the fix
  * for a warn or a fail. Every check is a lookup this repository already has:
  * `found.ts` for the runtimes and the agents, `loadConfig` for the files,
  * `running` for the record, `service.ts` for the unit, `describePlugin` for a
@@ -19,7 +19,7 @@
 
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { installLine, reason } from '@ahpd/sdk';
+import { installLine, onPath, reason } from '@ahpd/sdk';
 import type { OnPathLookup, PluginSpec, StoredRecord } from '@ahpd/sdk';
 import { withoutUserinfoIn } from './commands/config.js';
 import { asSpec, configDir, loadConfig } from './config.js';
@@ -30,6 +30,7 @@ import { configuredAgents, findAgents, findRuntimes, nodeRuns } from './found.js
 import { run as runProgram } from './install.js';
 import type { Runner } from './install.js';
 import { describePlugin } from './plugins.js';
+import { pipesFix, pty } from './pty.js';
 import type { PluginRow } from './plugins.js';
 import { pluginFailuresPath, readPluginFailures } from './pluginfailures.js';
 import type { PluginFailures } from './pluginfailures.js';
@@ -42,7 +43,7 @@ import { manifest } from './version.js';
 export const CHECK_TIMEOUT_MS = 5000;
 
 /** The checks, in the order `checks` runs them. */
-const ORDER = ['Runtime', 'Config', 'Daemon', 'Service', 'Plugins', 'Agents', 'Update'] as const;
+const ORDER = ['Runtime', 'Terminals', 'Config', 'Daemon', 'Service', 'Plugins', 'Agents', 'Ripgrep', 'Update'] as const;
 
 /** The name of one check. */
 export type CheckName = (typeof ORDER)[number];
@@ -88,6 +89,8 @@ export interface DoctorFacts {
   pluginFailures?(): PluginFailures | undefined;
   /** This ahpd's name and version. Defaults to `manifest`. */
   self?(): { name: string; version: string };
+  /** What gives a shell its pseudoterminal here, or nothing for pipes. Defaults to what `pty` finds. */
+  pty?(): Promise<'node-pty' | 'bun' | 'script' | undefined>;
 }
 
 /** The part of the WebSocket API the daemon check uses. */
@@ -156,6 +159,27 @@ const until = async (work: Promise<void>, limitMs: number, what: string): Promis
 
 /** The configuration, read the way the daemon reads it. */
 const configOf = (facts: DoctorFacts): LoadedConfig => (facts.config ?? loadConfig)();
+
+/**
+ * Whether a shell the host opens gets a pseudoterminal.
+ *
+ * Without one, terminals run on pipes: the shell prints no prompt and does no
+ * line editing, so a backspace reaches the command as a byte. `node-pty` is an
+ * optional dependency, which npm leaves out without a word when its build
+ * fails, as it does on a Linux with no compiler. On Linux, util-linux `script`
+ * then gives the shell its pseudoterminal, which is enough to work with.
+ */
+export const terminalCheck = async (facts: DoctorFacts): Promise<Check> => {
+  const via = await (facts.pty ?? (async () => (await pty(facts.platform ?? process.platform)).via))();
+  if (via === 'script') return { name: 'Terminals', result: 'ok', line: 'a shell runs under a pseudoterminal from script, because node-pty does not load' };
+  if (via !== undefined) return { name: 'Terminals', result: 'ok', line: 'a shell runs under a pseudoterminal' };
+  return {
+    name: 'Terminals',
+    result: 'warn',
+    line: 'terminals run on pipes, with no prompt and no line editing, because node-pty does not load',
+    fix: pipesFix(facts.platform ?? process.platform, (facts.self ?? manifest)()),
+  };
+};
 
 /** The runtime ahpd runs on, and the other runtimes on PATH. */
 export const runtimeCheck = async (facts: DoctorFacts): Promise<Check> => {
@@ -446,6 +470,37 @@ export const agentCheck = async (facts: DoctorFacts): Promise<Check> => {
   };
 };
 
+/**
+ * The `rg` that `@` lists files with, on PATH or where `ripgrepPath` says.
+ *
+ * Without it `@` still works in a git folder, which is listed through `git`,
+ * so a missing `rg` is a warning and never a failure.
+ */
+export const ripgrepCheck = (facts: DoctorFacts): Check => {
+  let command = 'rg';
+  let lookup: OnPathLookup | undefined;
+  let named = false;
+  try {
+    const values = configOf(facts).values;
+    if (values.ripgrepPath !== undefined && values.ripgrepPath !== '') {
+      command = values.ripgrepPath;
+      named = true;
+    }
+    lookup = values.onPath;
+  }
+  catch {
+    // A configuration that does not load is the Config check's line, and `rg` is looked up on PATH meanwhile.
+  }
+  const found = onPath(command, facts.path, facts.platform ?? process.platform, process.env, lookup);
+  if (found !== undefined) return { name: 'Ripgrep', result: 'ok', line: `@ lists files with ${found}` };
+  return {
+    name: 'Ripgrep',
+    result: 'warn',
+    line: `${named ? `ripgrepPath names ${command}, which is not there` : 'rg is not on PATH'}, so @ lists files only in git folders`,
+    fix: 'sudo apt install ripgrep, brew install ripgrep, or winget install BurntSushi.ripgrep.MSVC; or set ripgrepPath to the rg program',
+  };
+};
+
 /** The newer release the update file records, if there is one. */
 export const updateCheck = (facts: DoctorFacts): Check => {
   const self = (facts.self ?? manifest)();
@@ -491,11 +546,13 @@ const timed = async (name: CheckName, work: Promise<Check | undefined>): Promise
 export const checks = async (facts: DoctorFacts = realFacts()): Promise<Check[]> => {
   const work: readonly (readonly [CheckName, () => Promise<Check | undefined>])[] = [
     ['Runtime', () => runtimeCheck(facts)],
+    ['Terminals', () => terminalCheck(facts)],
     ['Config', () => Promise.resolve(configCheck(facts))],
     ['Daemon', () => daemonCheck(facts)],
     ['Service', () => Promise.resolve(serviceCheck(facts))],
     ['Plugins', () => pluginCheck(facts)],
     ['Agents', () => agentCheck(facts)],
+    ['Ripgrep', () => Promise.resolve(ripgrepCheck(facts))],
     ['Update', () => Promise.resolve(updateCheck(facts))],
   ];
   const said: Check[] = [];

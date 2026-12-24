@@ -150,6 +150,26 @@ describe('the watcher of the Claude folders', () => {
     expect(calls).toBe(1);
   });
 
+  /*
+   * The CLI writes its built-in plugin's store each time it starts, and again
+   * as it shuts down: a lock, a temporary file and the file itself, after the
+   * probe that started it had answered. A call for each is a probe, whose CLI
+   * writes them again, so the host probed its agent about every two seconds.
+   */
+  it('does not call for the plugin store the CLI rewrites, and calls for a plugin change beside it', async () => {
+    const root = fresh();
+    mkdirSync(join(root, 'plugins', 'store'), { recursive: true });
+    const { calls } = await watched({ configDir: root });
+    writeFileSync(join(root, 'plugins', 'store', 'cc-plugin-agents-md_builtin-b049b47b3618.json.lock'), '');
+    writeFileSync(join(root, 'plugins', 'store', 'cc-plugin-agents-md_builtin-b049b47b3618.json.tmp.fe021ef5'), '{}\n');
+    writeFileSync(join(root, 'plugins', 'store', 'cc-plugin-agents-md_builtin-b049b47b3618.json'), '{}\n');
+    await pause(900);
+    expect(calls()).toBe(0);
+    writeFileSync(join(root, 'plugins', 'installed_plugins.json'), '{}\n');
+    await until(calls, 1);
+    expect(calls()).toBe(1);
+  });
+
   it('does not call for the files the CLI rewrites in a synced skills folder, and calls for a skill there', async () => {
     const root = fresh();
     const bucket = join(root, 'skills', 'synced', 'org_user');

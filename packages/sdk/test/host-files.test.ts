@@ -209,7 +209,7 @@ describe('where the agent works', () => {
     };
     const scratch = await told({ workspacelessFolder: 'scratch' });
     expect(scratch.mark).toBe(true);
-    expect(scratch.prompt).toContain('This lightweight chat has a SCRATCH working directory, not a project or repository.');
+    expect(scratch.prompt).toContain('This lightweight chat runs in a scratch working directory rather than a project or repository.');
     expect(scratch.upFront).toBe(true);
 
     const first = await told({});

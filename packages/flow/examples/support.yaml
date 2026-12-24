@@ -1,0 +1,43 @@
+# Open a support ticket, then return to whoever called this flow (`clients`, with return: true).
+id: support
+title: Abrir chamado
+description: Coleta a descrição do problema e abre um chamado no CRM.
+entry: describe
+
+nodes:
+  describe:
+    type: ask
+    text: "Descreva o problema em uma mensagem e eu abro o chamado."
+    options:
+      - key: person
+        label: Falar com um técnico
+        match: [{ type: contains, values: ["técnico", "tecnico", "atendente"] }]
+        next: to_tech
+      - key: text                                 # anything else is the description
+        match: [{ type: any }]
+        var: run.problem
+        next: open
+    attempts: 2
+    on_max: { next: to_tech }
+
+  open:
+    type: tool
+    tool: crm_ticket_open
+    params:
+      clientId: "{{contact.crm.clientId}}"
+      text: "{{run.problem}}"
+    as: run.ticket
+    on_error: to_tech
+    next: opened
+    tags: [chamado-aberto]
+
+  opened:
+    type: say
+    text: "Chamado {{run.ticket.protocol}} aberto! Nossa equipe já foi avisada."
+    # no next: returns to the calling flow's `next`
+
+  to_tech:
+    type: handoff
+    team: team:suporte
+    text: "Vou te transferir para o suporte técnico."
+    note: "Cliente {{contact.crm.clientId}}: {{run.problem}}"

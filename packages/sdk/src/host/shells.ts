@@ -89,6 +89,8 @@ interface Heard {
 interface Entry extends Heard {
   shell: ManagedShell;
   terminal: Terminal;
+  /** Whether the shell was started inside its chat's sandbox, so a chat whose sandbox differs takes another. */
+  sandboxed?: boolean;
   /**
    * How a command still running in the shell will say it ended, when one is.
    *
@@ -238,8 +240,16 @@ export function createShells(ctx: HostContext): HostShells {
      * that took it, as a new one is.
      */
     const acquire = async (claim: ShellClaim): Promise<HeldShell> => {
+      /*
+       * The chat's sandbox, which a shell of this tool starts in while it is
+       * on, as a backend starts its own commands: a shell is one process the
+       * commands run inside, so the shell is what goes inside.
+       */
+      const sandbox = options.computers?.sandboxed === undefined ? undefined : ctx.sandbox.config(session, claim.chat);
+      const inSandbox = sandbox?.enabled === 'on';
       for (const entry of entries.values()) {
         if (!alive(entry)) continue;
+        if ((entry.sandboxed === true) !== inSandbox) continue;
         if (entry.terminal.lifecycle().status === 'exited') {
           entries.delete(entry.shell.id);
           continue;
@@ -291,7 +301,23 @@ export function createShells(ctx: HostContext): HostShells {
         ...(Object.keys(helperEnv).length === 0 ? {} : { env: helperEnv }),
         ...(machine === undefined ? {} : { machine }),
       };
-      if (machine !== undefined) {
+      if (inSandbox && options.computers?.sandboxed !== undefined) {
+        const inside = await options.computers.sandboxed(machine, {
+          command: executable,
+          cwd: whereOf(session, chat),
+          ...(Object.keys(helperEnv).length === 0 ? {} : { env: helperEnv }),
+          chat: claim.chat,
+          ...(sandbox === undefined ? {} : { sandbox }),
+        });
+        asked = {
+          ...asked,
+          cwd: inside.cwd ?? asked.cwd,
+          command: inside.command,
+          args: inside.args,
+          ...(inside.env === undefined ? {} : { env: inside.env }),
+        };
+      }
+      else if (machine !== undefined) {
         const computers = options.computers;
         if (computers === undefined) {
           throw new Error(`This session asked to run in ${machine}, and this host has no computer plugin to run it in`);
@@ -318,7 +344,7 @@ export function createShells(ctx: HostContext): HostShells {
         onAction: (action) => { observe(heard, action); },
       });
       const shell: ManagedShell = { id, terminalUri: terminal.uri, shellType, executable };
-      const entry: Entry = Object.assign(heard, { shell, terminal });
+      const entry: Entry = Object.assign(heard, { shell, terminal, ...(inSandbox ? { sandboxed: true } : {}) });
       entries.set(id, entry);
       busy.add(id);
       /*

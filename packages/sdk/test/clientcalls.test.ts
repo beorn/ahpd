@@ -170,15 +170,15 @@ describe('a client call, held', () => {
     expect(endless.removed()).toEqual([]);
   });
 
-  it('defaults to ten minutes', async () => {
+  it('defaults to zero, with no limit', async () => {
     vi.useFakeTimers();
-    const { calls } = holder();
+    expect(DEFAULT_CLIENT_TOOL_TIMEOUT_MS).toBe(0);
+    const { calls, removed } = holder();
     calls.open({ turnId: 't1', toolCall: running('call-1'), owner: 'a' });
-    const waiting = calls.wait('call-1');
-    vi.advanceTimersByTime(DEFAULT_CLIENT_TOOL_TIMEOUT_MS - 1);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60 * 60 * 1000);
     expect(calls.entries()).toHaveLength(1);
-    vi.advanceTimersByTime(1);
-    expect((await waiting).text).toBe('openFile got no answer from a in 600 s');
+    expect(removed()).toEqual([]);
   });
 
   it('clears the timer when the call ends, so nothing fires later', async () => {

@@ -166,17 +166,22 @@ it('stops and starts one server on request, and its tools leave and come back', 
   const { model, session, ended } = opened({ docs: { type: 'http', url: docs.url } }, [{ text: 'one' }, { text: 'two' }]);
   await vi.waitFor(() => { expect(rowOf(session, 'docs')?.state).toEqual({ kind: 'ready' }); }, { timeout: WAIT_MS });
 
-  expect(await session.stopMcpServer?.('docs')).toBe(true);
+  expect(await session.stopMcpServer?.(ID)).toBe(true);
   expect(rowOf(session, 'docs')?.state).toEqual({ kind: 'stopped' });
   session.sendMessage('t1', 'first');
   await vi.waitFor(() => { expect(ended()).toBe(1); }, { timeout: WAIT_MS });
   expect(JSON.stringify(model.requests.at(-1))).not.toContain('mcp__docs__echo');
 
-  expect(await session.startMcpServer?.('docs')).toBe(true);
+  expect(await session.startMcpServer?.(ID)).toBe(true);
   expect(rowOf(session, 'docs')?.state).toEqual({ kind: 'ready' });
   session.sendMessage('t2', 'second');
   await vi.waitFor(() => { expect(ended()).toBe(2); }, { timeout: WAIT_MS });
   expect(JSON.stringify(model.requests.at(-1))).toContain('mcp__docs__echo');
+  // Plugin child ids (#mcp=<name>) also resolve to the server.
+  expect(await session.stopMcpServer?.('file:///plugin/.mcp.json#mcp=docs')).toBe(true);
+  expect(rowOf(session, 'docs')?.state).toEqual({ kind: 'stopped' });
+  expect(await session.startMcpServer?.('file:///plugin/.mcp.json#mcp=docs')).toBe(true);
+  expect(rowOf(session, 'docs')?.state).toEqual({ kind: 'ready' });
   // A name this session does not hold is not its to start or stop.
   expect(await session.stopMcpServer?.('nowhere')).toBe(false);
   session.close();

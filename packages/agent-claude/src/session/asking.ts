@@ -1,3 +1,4 @@
+import type { HookCallback } from '@anthropic-ai/claude-agent-sdk';
 import type { StringOrMarkdown } from '@microsoft/agent-host-protocol';
 import type { Bag, PendingConfirmation, Session } from '@ahpd/sdk';
 import { CLAUDE_CLIENT_MCP_SERVER_NAME } from './clienttools.js';
@@ -8,6 +9,25 @@ import {
   CLAUDE_QUESTION_CANCELLED_MESSAGE, CLAUDE_USER_DECLINED_MESSAGE, getClaudeConfirmationTitle, getClaudePermissionKind, getClaudeToolPath, toolMetaOf,
 } from '../kinds.js';
 import { HOST_SHELL_TOOL } from '../options.js';
+
+/**
+ * The `PreToolUse` hook that holds a session's writes to its folder.
+ *
+ * The CLI runs a `PreToolUse` hook before its mode, its lists or `canUseTool`
+ * settle a call, and a `deny` from one stops the call in every mode,
+ * `bypassPermissions` included. So this is where the host's folder limit holds:
+ * a write tool's path outside the folder is refused with the host's sentence,
+ * and the turn goes on. A read, and a call with no path, pass.
+ */
+export const folderFirst = (refusesWrite: (path: string) => string | undefined): HookCallback => async (input) => {
+  if (input.hook_event_name !== 'PreToolUse') return {};
+  if (getClaudePermissionKind(input.tool_name) !== 'write') return {};
+  const path = getClaudeToolPath(input.tool_name, input.tool_input);
+  if (path === undefined) return {};
+  const refused = refusesWrite(path);
+  if (refused === undefined) return {};
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: refused } };
+};
 interface PendingInput {
   id: string;
   /** The question as it was raised on the session's `inputNeeded`: the spec's `SessionInputRequest`. */

@@ -26,6 +26,7 @@ import type { ClaudeOptions } from './claude.js';
 import { sharedCatalogue as oneListing } from './catalog.js';
 import { OpenLogins } from './logins.js';
 import { kindSchema } from './options.js';
+import { reconcileTimers } from './session/limits.js';
 import type { LogLevel } from '@ahpd/sdk';
 
 /** The plugin's id, unique among the plugins one daemon loads. */
@@ -119,6 +120,71 @@ const sourcesOf = (value: unknown): ModelSource[] => (Array.isArray(value) ? val
 /** The plugin's own options, as every agent of one load is built with them. */
 type Shared = ReturnType<typeof defaultsOf>['shared'];
 
+/** Every Claude Code model slot, each set to one model on an endpoint that serves no Claude. */
+const slotsOn = (model: string): Record<string, string> => Object.fromEntries([
+  'ANTHROPIC_MODEL', 'ANTHROPIC_SMALL_FAST_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'CLAUDE_CODE_SUBAGENT_MODEL',
+].map((name) => [name, model]));
+
+/**
+ * Claude Code on another provider's Anthropic-compatible endpoint.
+ *
+ * Each sets `ANTHROPIC_BASE_URL` and the model slots, which only a host's
+ * record may set, so they are host agents. The key is a key field left empty,
+ * which a person fills in and the vault keeps, and a model source on the same
+ * origin is sent it, so the key is written once.
+ *
+ * DeepSeek is the configuration this host runs, on its `deepseek-flash`. The
+ * endpoint and `GET /models` are from DeepSeek's own docs, read on 2026-12-18:
+ * https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/
+ * https://api-docs.deepseek.com/api/list-models/
+ *
+ * OpenRouter is its Claude Code guide, read on 2026-12-18: the base URL is
+ * `/api` without `/v1`, the key goes in `ANTHROPIC_AUTH_TOKEN`, and
+ * `ANTHROPIC_API_KEY` is unset, or Claude Code calls Anthropic with it. The
+ * guide only promises Anthropic's own models, so the slots and the models are
+ * its `~anthropic/...-latest` aliases, which follow each new release. The
+ * `[1m]` tells Claude Code the window is a million tokens, and OpenRouter takes
+ * it off before routing.
+ * https://openrouter.ai/docs/guides/guides/claude-code-integration
+ */
+const PROVIDER_TEMPLATES = [{
+  name: 'DeepSeek',
+  description: "Claude Code on DeepSeek's Anthropic-compatible API, as a host agent. Fill in the DeepSeek API key.",
+  icon: { src: 'mark:deepseek' },
+  config: {
+    models: [{ id: 'deepseek-flash' }],
+    env: {
+      ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic',
+      ANTHROPIC_API_KEY: '',
+      ...slotsOn('deepseek-flash'),
+    },
+    modelSources: [{ fetch: 'https://api.deepseek.com/models', match: 'deepseek-*' }],
+  },
+}, {
+  name: 'OpenRouter',
+  description: "Claude Code on Anthropic's models through OpenRouter, as a host agent. Fill in the OpenRouter API key.",
+  icon: { src: 'mark:openrouter' },
+  config: {
+    models: [
+      { id: '~anthropic/claude-fable-latest[1m]', name: 'Claude Fable (latest)' },
+      { id: '~anthropic/claude-opus-latest[1m]', name: 'Claude Opus (latest)' },
+      { id: '~anthropic/claude-sonnet-latest[1m]', name: 'Claude Sonnet (latest)' },
+      { id: '~anthropic/claude-haiku-latest', name: 'Claude Haiku (latest)' },
+    ],
+    env: {
+      ANTHROPIC_BASE_URL: 'https://openrouter.ai/api',
+      ANTHROPIC_AUTH_TOKEN: '',
+      ANTHROPIC_API_KEY: null,
+      ANTHROPIC_DEFAULT_FABLE_MODEL: '~anthropic/claude-fable-latest[1m]',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: '~anthropic/claude-opus-latest[1m]',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: '~anthropic/claude-sonnet-latest[1m]',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: '~anthropic/claude-haiku-latest',
+      CLAUDE_CODE_SUBAGENT_MODEL: '~anthropic/claude-opus-latest[1m]',
+    },
+  },
+}];
+
 const engineOf = (paths: string[], shared: Shared, hostTools: boolean | undefined, model: string | undefined, logins: OpenLogins): Engine => ({
   name: 'claude',
   title: 'Claude Code',
@@ -130,7 +196,7 @@ const engineOf = (paths: string[], shared: Shared, hostTools: boolean | undefine
     name: 'Claude',
     description: 'Claude Code as this host runs it, on the directories the plugin serves.',
     config: {},
-  }],
+  }, ...PROVIDER_TEMPLATES],
   hostOnly: ['extraArgs', 'computerConfigDir'],
   keyVariables: ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'],
   capabilities: [{
@@ -141,6 +207,7 @@ const engineOf = (paths: string[], shared: Shared, hostTools: boolean | undefine
   }],
   open: (record, view) => {
     logins.agentOpened(record, view);
+    reconcileTimers();
     return claude({
       ...shared,
       paths,

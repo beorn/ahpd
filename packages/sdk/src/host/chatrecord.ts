@@ -123,6 +123,7 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
       if (chat.withoutSourceContext === true) ctx.withoutSourceContext.add(chat.uri);
       if (chat.interactivity !== undefined && !ctx.chatInteractivity.has(chat.uri)) ctx.chatInteractivity.set(chat.uri, chat.interactivity);
       if (chat.tools !== undefined && !ctx.chatTools.has(chat.uri)) ctx.chatTools.set(chat.uri, chat.tools);
+      if (chat.plugin !== undefined && !ctx.pluginChats.has(chat.uri)) ctx.pluginChats.set(chat.uri, chat.plugin);
     }
     return list;
   };
@@ -179,6 +180,7 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
     // same place for the same reason.
     const interactivity = ctx.chatInteractivity.get(chatUri) ?? was?.interactivity;
     const tools = ctx.chatTools.get(chatUri) ?? was?.tools;
+    const plugin = ctx.pluginChats.get(chatUri) ?? was?.plugin;
     // The backend of its own this chat runs on, if it is not the session's,
     // and the config it runs on there. A call that names neither is one about
     // a chat that has not changed backend, so the row keeps what it had.
@@ -204,6 +206,7 @@ export function createChatRecord(ctx: HostContext): ChatRecord {
       ...(withoutSourceContext ? { withoutSourceContext: true } : {}),
       ...(interactivity === undefined ? {} : { interactivity }),
       ...(tools === undefined ? {} : { tools }),
+      ...(plugin === undefined ? {} : { plugin }),
       ...(isDefault || was?.default === true ? { default: true } : {}),
       ...(was?.wake === undefined ? {} : { wake: was.wake }),
     };

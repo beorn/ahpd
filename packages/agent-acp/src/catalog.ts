@@ -558,6 +558,7 @@ const server = (options: AcpOptions, handlers: AcpHandlers): AcpConnection => co
   ...(options.env === undefined ? {} : { env: options.env }),
   ...(options.childEnv === undefined ? {} : { base: options.childEnv() }),
   ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+  ...(options.installHint === undefined ? {} : { installHint: options.installHint }),
   handlers,
   ...(options.log === undefined ? {} : { log: options.log }),
   ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),

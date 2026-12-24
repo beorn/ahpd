@@ -1,13 +1,17 @@
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Bag, McpServer } from '../../sdk/src/types/index.js';
+import { createHost } from '../../sdk/src/host.js';
+import { ROOT } from '../../sdk/src/host/channels.js';
+import { fileResources } from '../../sdk/src/resources/resources.js';
+import type { Bag, McpServer, Peer } from '../../sdk/src/types/index.js';
 import { WAIT_MS } from '../../../tools/wait.ts';
+import { piAgent } from '../src/agent.js';
 import { createPiMcp } from '../src/mcp.js';
-import { opened, root } from './fake-pi.js';
+import { fakePi, opened, root } from './fake-pi.js';
 
 // A fake MCP server over Streamable HTTP -----------------------------------
 
@@ -286,4 +290,179 @@ it('names each server\'s log on its row, and writes what the server did there', 
   // A host that keeps no server logs gets rows that name none.
   const quiet = created({ one: { type: 'http', url: 'http://127.0.0.1:1/mcp' } }, { connect });
   expect(((quiet.rows()[0] ?? {})._meta as Bag | undefined)?.['vscode.agentHost/mcpServerLogs']).toBeUndefined();
+});
+
+/** A stdio MCP server that logs process start, stdin EOF, and tool calls to `logFile`. */
+const loggedStdioServer = (logFile: string): McpServer => {
+  const script = join(root, `logged-mcp-stdio-${Math.random().toString(36).slice(2)}.mjs`);
+  writeFileSync(script, `
+import { appendFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const log = (entry) => appendFileSync(${JSON.stringify(logFile)}, entry + '\\n');
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+log('start:' + process.pid);
+const rl = createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  if (message.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'logged', version: '1' } } });
+  } else if (message.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: message.id, result: { tools: [{ name: 'ping', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } }] } });
+  } else {
+    log('call:' + process.pid + ':' + String(message.params?.arguments?.text ?? ''));
+    send({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: 'pong:' + process.pid }] } });
+  }
+});
+rl.on('close', () => {
+  log('eof:' + process.pid);
+  process.exit(0);
+});
+`);
+  return { type: 'stdio', command: process.execPath, args: [script] };
+};
+
+const readLog = (logFile: string): string[] => {
+  try { return readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean); }
+  catch { return []; }
+};
+
+it('stops a stdio MCP server by customization id (terminating its process and removing its tools) and respawns it on start', async () => {
+  const logFile = join(root, `mcp-lifecycle-${Math.random().toString(36).slice(2)}.log`);
+  const { session, pi } = opened({ mcpServers: { local: loggedStdioServer(logFile) } });
+  const id = String(rowsOf(session.customizations()).local?.id);
+  expect(id).toBe('pi-internal:/mcp/local#mcp=local');
+
+  // Turn 1 connects the stdio server and exposes its tool.
+  session.sendMessage('t1', 'one');
+  await vi.waitFor(() => { expect(pi.opens.length).toBe(1); }, { timeout: WAIT_MS });
+  expect((pi.opens[0]?.tools ?? []).map((one) => one.name)).toEqual(['mcp__local__ping']);
+  const firstPid = readLog(logFile).find((line) => line.startsWith('start:'))?.slice('start:'.length);
+  expect(firstPid).toBeTruthy();
+  expect(await call(pi.opens[0]?.tools, 'mcp__local__ping', { text: 'a' })).toBe(`pong:${firstPid}`);
+
+  // Stopping by customization id closes stdin, exits the process, and drops the tool on the next turn.
+  expect(await session.stopMcpServer?.(id)).toBe(true);
+  expect(stateOf(session.customizations(), 'local')).toEqual({ kind: 'stopped' });
+  await vi.waitFor(() => { expect(readLog(logFile)).toContain(`eof:${firstPid}`); }, { timeout: WAIT_MS });
+  session.sendMessage('t2', 'two');
+  await vi.waitFor(() => { expect(pi.opens.length).toBe(2); }, { timeout: WAIT_MS });
+  expect((pi.opens[1]?.tools ?? []).map((one) => one.name)).toEqual([]);
+
+  // Starting by customization id spawns a new process and restores the tool bound to the new process.
+  expect(await session.startMcpServer?.(id)).toBe(true);
+  expect(stateOf(session.customizations(), 'local')).toEqual({ kind: 'ready' });
+  const starts = readLog(logFile).filter((line) => line.startsWith('start:'));
+  expect(starts).toHaveLength(2);
+  const secondPid = starts[1]!.slice('start:'.length);
+  expect(secondPid).not.toBe(firstPid);
+  session.sendMessage('t3', 'three');
+  await vi.waitFor(() => { expect(pi.opens.length).toBe(3); }, { timeout: WAIT_MS });
+  expect((pi.opens[2]?.tools ?? []).map((one) => one.name)).toEqual(['mcp__local__ping']);
+  expect(await call(pi.opens[2]?.tools, 'mcp__local__ping', { text: 'b' })).toBe(`pong:${secondPid}`);
+
+  session.close();
+});
+
+it('resolves plugin-child customization ids (#mcp=<name>) and mirrors state changes to them', async () => {
+  const web = await fake('open');
+  const { session, pi, sent } = opened({ mcpServers: { web: { type: 'http', url: web.url } } });
+  const childId = 'file:///plugin/.mcp.json#mcp=web';
+
+  session.sendMessage('t1', 'one');
+  await vi.waitFor(() => { expect(pi.opens.length).toBe(1); }, { timeout: WAIT_MS });
+
+  expect(await session.stopMcpServer?.(childId)).toBe(true);
+  expect(stateOf(session.customizations(), 'web')).toEqual({ kind: 'stopped' });
+  expect(sent.some((one) => one.action.type === 'session/mcpServerStateChanged' && one.action.id === childId && (one.action.state as Bag).kind === 'stopped')).toBe(true);
+
+  expect(await session.startMcpServer?.(childId)).toBe(true);
+  expect(stateOf(session.customizations(), 'web')).toEqual({ kind: 'ready' });
+  expect(sent.some((one) => one.action.type === 'session/mcpServerStateChanged' && one.action.id === childId && (one.action.state as Bag).kind === 'ready')).toBe(true);
+
+  session.close();
+});
+
+it('tracks initial connect per server so starting or stopping one before turn 1 does not break siblings', async () => {
+  const one = await fake('open');
+  const two = await fake('open');
+  const { session, pi } = opened({
+    mcpServers: {
+      first: { type: 'http', url: one.url },
+      second: { type: 'http', url: two.url },
+    },
+  });
+  const firstId = String(rowsOf(session.customizations()).first?.id);
+  expect(await session.stopMcpServer?.(firstId)).toBe(true);
+  expect(stateOf(session.customizations(), 'first')).toEqual({ kind: 'stopped' });
+
+  session.sendMessage('t1', 'hello');
+  await vi.waitFor(() => { expect(pi.opens.length).toBe(1); }, { timeout: WAIT_MS });
+  expect(stateOf(session.customizations(), 'first')).toEqual({ kind: 'stopped' });
+  expect(stateOf(session.customizations(), 'second')).toEqual({ kind: 'ready' });
+  expect((pi.opens[0]?.tools ?? []).map((tool) => tool.name)).toEqual(['mcp__second__echo']);
+  session.close();
+});
+
+it('re-emits ready when start is requested for an already-connected server, and handles host dispatchAction end-to-end', async () => {
+  const logFile = join(root, `mcp-host-${Math.random().toString(36).slice(2)}.log`);
+  const agent = piAgent({
+    provider: 'pi',
+    open: async () => fakePi().backend,
+  }, [root]);
+  const host = createHost({
+    path: root,
+    agents: [agent],
+    mcpServers: { local: loggedStdioServer(logFile) },
+    resources: fileResources(),
+  });
+  const heard: { channel: string; action: Bag }[] = [];
+  const peer: Peer = {
+    send: () => {}, request: async () => ({}), answered: () => {}, close: () => {},
+    notify: (method, params) => { if (method === 'action') heard.push(params as { channel: string; action: Bag }); },
+  };
+  const client = host.accept(peer);
+  const SESSION = 'ahp-session:/pi-mcp-host';
+  try {
+    await client.handle({ method: 'initialize', params: { clientId: 'window', protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT] } });
+    await client.handle({ method: 'createSession', params: { channel: SESSION, provider: 'pi' } });
+    const sub = await client.handle({ method: 'subscribe', params: { channel: SESSION } }) as { snapshot: { state: { customizations?: Bag[] } } };
+    const id = String((sub.snapshot.state.customizations ?? []).find((one) => one.type === 'mcpServer' && one.name === 'local')?.id);
+    expect(id).toBe('pi-internal:/mcp/local#mcp=local');
+
+    // Start via host dispatchAction spawns the stdio process and settles to ready.
+    await client.handle({ method: 'dispatchAction', params: { channel: SESSION, action: { type: 'session/mcpServerStartRequested', id } } });
+    await vi.waitFor(() => {
+      const latest = heard.filter((one) => one.channel === SESSION && one.action.type === 'session/customizationsChanged').at(-1);
+      const list = (latest?.action.customizations as Bag[] | undefined) ?? [];
+      expect(stateOf(list, 'local')).toEqual({ kind: 'ready' });
+    }, { timeout: WAIT_MS });
+    const firstPid = readLog(logFile).find((line) => line.startsWith('start:'))?.slice('start:'.length);
+    expect(firstPid).toBeTruthy();
+
+    // Requesting start again while already ready still emits ready so the reducer does not stick in starting.
+    const countBefore = heard.filter((one) => one.channel === SESSION && one.action.type === 'session/customizationsChanged').length;
+    await client.handle({ method: 'dispatchAction', params: { channel: SESSION, action: { type: 'session/mcpServerStartRequested', id } } });
+    await vi.waitFor(() => {
+      const updates = heard.filter((one) => one.channel === SESSION && one.action.type === 'session/customizationsChanged');
+      expect(updates.length).toBeGreaterThan(countBefore);
+      expect(stateOf((updates.at(-1)?.action.customizations as Bag[]) ?? [], 'local')).toEqual({ kind: 'ready' });
+    }, { timeout: WAIT_MS });
+
+    // Stop via host dispatchAction terminates the stdio process and flips state to stopped.
+    await client.handle({ method: 'dispatchAction', params: { channel: SESSION, action: { type: 'session/mcpServerStopRequested', id } } });
+    await vi.waitFor(() => { expect(readLog(logFile)).toContain(`eof:${firstPid}`); }, { timeout: WAIT_MS });
+
+    // Start again spawns a new process and settles to ready.
+    await client.handle({ method: 'dispatchAction', params: { channel: SESSION, action: { type: 'session/mcpServerStartRequested', id } } });
+    await vi.waitFor(() => {
+      const starts = readLog(logFile).filter((line) => line.startsWith('start:'));
+      expect(starts).toHaveLength(2);
+      const latest = heard.filter((one) => one.channel === SESSION && one.action.type === 'session/customizationsChanged').at(-1);
+      expect(stateOf((latest?.action.customizations as Bag[]) ?? [], 'local')).toEqual({ kind: 'ready' });
+    }, { timeout: WAIT_MS });
+  }
+  finally {
+    await host.close();
+  }
 });

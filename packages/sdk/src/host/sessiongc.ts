@@ -2,6 +2,7 @@ import { idOf } from '../sessions/catalog.js';
 import { sessionOfAnnotations, chatOfCanvas, ownerUriOf, spaceOf } from './channels.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
+import type { Session } from '../types/session.js';
 import type { HostContext } from './context.js';
 
 /**
@@ -19,10 +20,12 @@ import type { HostContext } from './context.js';
 export interface SessionGc {
   /** A session made, whose create timer starts now. */
   sessionCreated(uri: string): void;
-  /** A connection subscribed to `channel`, which calls off its session's timer. */
+  /** A connection subscribed to `channel`, which calls off its session's timer and tells its backend when watched. */
   sessionWatched(channel: string): void;
-  /** `connection` stopped watching `channel`, which may start its session's timer. */
+  /** `connection` stopped watching `channel`, which may tell its backend and start its session's timer. */
   sessionUnwatched(channel: string, connection: Connection): void;
+  /** A chat session object was spawned for `uri`: tell it `watched(true)` if the session already has watchers. */
+  sessionBorn(uri: string, session: Session): void;
   /** An action on `channel`: a message that reaches a session ends its time as a draft. */
   sessionMessaged(channel: string, action: Bag): void;
   /** A session going by another road, whose timer and record go with it. */
@@ -78,6 +81,22 @@ export function createSessionGc(ctx: HostContext): SessionGc {
    * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentHostStateManager.ts#L53-L65
    */
   const used = new Set<string>();
+  /** The session URIs the host last told as watched. */
+  const told = new Set<string>();
+
+  /** Tell one chat object whether its session is watched, catching any throw. */
+  const tellOne = (uri: string, chat: Session, on: boolean): void => {
+    if (chat.watched === undefined) return;
+    try { chat.watched(on); }
+    catch (error) { log.warn(`${uri}: watched(${String(on)}) threw: ${error instanceof Error ? error.message : String(error)}`); }
+  };
+
+  /** Tell every live chat of a session whether the session is watched. */
+  const tellAll = (uri: string, on: boolean): void => {
+    const held = sessions.get(uri);
+    if (held === undefined) return;
+    for (const chat of held.chats.values()) tellOne(uri, chat, on);
+  };
 
   /**
    * The session a watch on `channel` keeps, where a subscriber to its
@@ -161,22 +180,36 @@ export function createSessionGc(ctx: HostContext): SessionGc {
    */
   const sessionWatched = (channel: string): void => {
     const uri = watchedSession(channel);
-    if (uri !== undefined) cancel(uri);
+    if (uri === undefined) return;
+    cancel(uri);
+    if (hasSessionSubscribers(uri) && !told.has(uri) && sessions.has(uri)) {
+      told.add(uri);
+      tellAll(uri, true);
+    }
   };
 
   /**
-   * A watch that ended starts the session's timer where it was the last one,
-   * as VS Code's `_maybeScheduleSessionGc` does, and only where the connection
-   * that left stands for the session's owner: another person's leaving does
-   * not make the owner's session unused. On a host with no users directory
-   * neither names anybody, and every connection is the owner's.
+   * A watch that ended tells the backend when it was the last one, and starts
+   * the session's timer where it was the last one of an unused draft, as VS
+   * Code's `_maybeScheduleSessionGc` does, and only where the connection that
+   * left stands for the session's owner: another person's leaving does not
+   * make the owner's session unused. On a host with no users directory neither
+   * names anybody, and every connection is the owner's.
    * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/agentService.ts#L12626-L12652
    */
   const sessionUnwatched = (channel: string, connection: Connection): void => {
     const uri = watchedSession(channel);
-    if (uri === undefined || !unusedDraft(uri) || hasSessionSubscribers(uri)) return;
+    if (uri === undefined) return;
+    if (!hasSessionSubscribers(uri) && told.delete(uri)) tellAll(uri, false);
+    if (!unusedDraft(uri) || hasSessionSubscribers(uri)) return;
     if (ctx.ownerFor(connection) !== kept.owner(idOf(uri))) return;
     schedule(uri, SESSION_GC_GRACE_MS, `no message reached it and its owner's last client stopped watching it ${SESSION_GC_GRACE_MS / 1000} s ago`);
+  };
+
+  const sessionBorn = (uri: string, session: Session): void => {
+    if (!hasSessionSubscribers(uri)) return;
+    told.add(uri);
+    tellOne(uri, session, true);
   };
 
   const sessionMessaged = (channel: string, action: Bag): void => {
@@ -193,12 +226,14 @@ export function createSessionGc(ctx: HostContext): SessionGc {
   const cancelSessionGc = (uri: string): void => {
     cancel(uri);
     used.delete(uri);
+    told.delete(uri);
   };
 
   const stopSessionGc = (): void => {
     for (const timer of pendingSessionGc.values()) timer.cancel();
     pendingSessionGc.clear();
+    told.clear();
   };
 
-  return { sessionCreated, sessionWatched, sessionUnwatched, sessionMessaged, cancelSessionGc, stopSessionGc };
+  return { sessionCreated, sessionWatched, sessionUnwatched, sessionBorn, sessionMessaged, cancelSessionGc, stopSessionGc };
 }

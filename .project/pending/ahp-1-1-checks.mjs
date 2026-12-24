@@ -164,7 +164,7 @@ const free = async () => {
   const first = await until(async () => (await row())?.nonce);
   check('the row of a.txt has one', typeof first === 'string', await row());
   writeFileSync(join(DIR, 'a.txt'), 'owt\n');
-  const target = (nonce) => ({ channel: changes, operationId: 'discard', target: { kind: 'resource', resource: uri(join(DIR, 'a.txt')), nonce } });
+  const target = (nonce) => ({ channel: changes, operationId: 'discard-changes', target: { kind: 'resource', resource: uri(join(DIR, 'a.txt')), nonce } });
   const conflict = await at.refused('invokeChangesetOperation', target(first));
   check('a discard with the old nonce is refused and the file is kept', conflict?.code === -32011 && readFileSync(join(DIR, 'a.txt'), 'utf-8') === 'owt\n', conflict);
   const next = await until(async () => { const now = (await row())?.nonce; return now !== first && now; });

@@ -7,7 +7,7 @@ import { AGENTS_FILE, CLAUDE_FILE, fromAgents, makeFolder, partsOf, readAgentsFi
 import { CHAT_PROVIDER, NOT_ITS_OWN_FRONT, namedBy } from './names.js';
 import { talkerOf } from './talks.js';
 import {
-  ALREADY_EXISTS, BOT_BODIES, BOT_COLORS, checkRecord, folderHere, isSlug,
+  ALREADY_EXISTS, BOT_BODIES, BOT_COLORS, BOT_TOOLS, checkRecord, folderHere, isSlug,
 } from './record.js';
 import type { InstructionsIn, Yaml } from './agents.js';
 import type { BotCatalogue } from './catalogue.js';
@@ -296,6 +296,9 @@ const manifest = (hostName: string) => ({
     provider: { type: 'string', description: 'The agent provider a session of it runs on.' },
     model: { type: 'string', description: 'The model it asks for.' },
     preset: { type: 'string', description: 'The session preset it starts from.' },
+    // No `enum`: each agent names its own modes, and the Back's agent is the one that checks it.
+    permissionMode: { type: 'string', description: "The permission mode its Backs start in, in its agent's own words, such as acceptEdits or auto. Absent is the plugin's option, then the agent's default." },
+    folderOnly: { type: 'boolean', description: 'A manager: every chat of its talk writes only in its own folder and runs its commands in the sandbox. A make copies it from the template it names; false clears it.' },
     workspace: { type: 'string', description: 'The folder it works in, under the plugin root. Its own, and never moved.' },
     computer: { type: 'string', description: 'The machine it runs in for its whole life: disposable:<profile> for one of its own, or computer://<id> for one it shares. Needs computer:write.' },
     // Named here because a write takes it, and a schema a client follows says
@@ -306,6 +309,23 @@ const manifest = (hostName: string) => ({
       additionalProperties: { type: 'string', pattern: '^connectors://[^/]+/.+$' },
       description: 'The connectors its sessions may use, by alias: the word a model says, and the connectors://<adapter>/<id> it stands for.',
     },
+    tools: {
+      type: 'array',
+      items: { type: 'string', enum: [...BOT_TOOLS] },
+      uniqueItems: true,
+      description: 'The opt-in tools its Backs may use. Absent is none of bot_create, bot_update and group_create; post_message is offered to every Back.',
+    },
+    readsGroups: { type: 'boolean', description: 'Whether its Backs read groups whose mention did not wake it. Absent is yes.' },
+    reaches: {
+      type: 'array',
+      items: { type: 'string', pattern: '^(owner|bot:[a-z][a-z0-9-]{0,39})$' },
+      uniqueItems: true,
+      description: "What its private session may reach in the host's session tools beyond its own sessions: owner for its owner's own sessions, bot:<slug> for that bot's sessions. One way. Absent is nothing else.",
+    },
+    manager: { type: 'string', pattern: '^[a-z][a-z0-9-]{0,39}$', description: "The bot this one works for, of the same owner. Its manager and each manager above it reach this bot's sessions; this bot reaches none of theirs. Absent is none." },
+    wakesManager: { type: 'boolean', description: 'Whether a turn its manager sent wakes the manager when it ends. Absent is yes.' },
+    mentionDelay: { type: 'number', minimum: 1, description: "How many seconds a mention of it in a group waits before it wakes; a new mention starts the wait again. Absent is the plugin's mentionDelay, 10 by default." },
+    wakeMessages: { type: 'integer', minimum: 1, description: "How many of a group's last messages a mention's wake gives it. Absent is the plugin's wakeMessages, 20 by default." },
     owner: {
       type: 'string',
       anyOf: [{ type: 'string' }, { const: `root:${hostName}`, title: 'This host' }],
@@ -368,7 +388,7 @@ export const mayChat = (bot: BotRecord, reader: Principal | undefined): boolean 
  * there is nobody to check against, the second because a root connection is
  * the host's own key.
  */
-const mayWrite = (bot: BotRecord, writer: Owner | undefined, reader: Principal | undefined): boolean => {
+export const mayWrite = (bot: BotRecord, writer: Owner | undefined, reader: Principal | undefined): boolean => {
   if (writer === undefined || writer.startsWith('root:')) return true;
   if (reader === undefined) return true;
   if (bot.owner === writer) return true;
@@ -581,6 +601,25 @@ export function botProvider(options: BotOptions): BotProvider {
     }
   };
 
+  /**
+   * The manager a write names, or the refusal it is owed: another bot of this
+   * host, of the same owner, and not one that works under this bot, which
+   * would make a loop. A manager reaches every bot below it, so a loop would
+   * make two bots reach each other.
+   */
+  const managerChecked = (slug: string, manager: string | undefined, whose: Owner): void => {
+    if (manager === undefined) return;
+    if (manager === slug) throw new RpcError(-32602, `${slug} cannot be its own manager`);
+    const found = store.get(manager);
+    if (found === undefined) throw new RpcError(-32602, `There is no bot ${manager} to be ${slug}'s manager`);
+    if (found.owner !== whose) throw new RpcError(-32009, `${manager} belongs to ${found.owner}, and a manager has the same owner as its workers`);
+    const seen = new Set<string>();
+    for (let above: BotRecord | undefined = found; above !== undefined && !seen.has(above.id); above = above.manager === undefined ? undefined : store.get(above.manager)) {
+      if (above.id === slug) throw new RpcError(-32602, `${manager} works under ${slug}, so ${slug} cannot work under it`);
+      seen.add(above.id);
+    }
+  };
+
   /** A bot whose record changed outside a write, told as a write is. */
   const kept = async (bot: BotRecord, before: BotRecord): Promise<void> => {
     await store.put(bot);
@@ -776,6 +815,7 @@ export function botProvider(options: BotOptions): BotProvider {
       const said = parsed(uri, content);
       const draft = checkRecord(slug, said, existing);
       const whose = ownerFor(draft.owner, owner, reader, existing);
+      managerChecked(slug, draft.manager, whose);
       /*
        * The agent the record names, checked against the bot's owner rather than
        * the person writing: a bot is the owner's work, and the host would ask
@@ -792,6 +832,16 @@ export function botProvider(options: BotOptions): BotProvider {
       const named = (said as Bag)['template'] === undefined ? undefined : draft.template;
       if (named !== undefined && await options.templates.text(named) === undefined) {
         throw new RpcError(-32602, `The template ${named} does not exist.`);
+      }
+      /*
+       * A make from a template that says `folderOnly: true` makes a manager,
+       * where the body says nothing of its own. Copied once, so a template
+       * edited or removed later leaves the bot as it was made.
+       */
+      let folderOnly = draft.folderOnly;
+      if (existing === undefined && named !== undefined && (said as Bag)['folderOnly'] === undefined) {
+        const front = await options.templates.frontmatter?.(named);
+        if (front?.['folderOnly'] === true) folderOnly = true;
       }
       /*
        * The machine a write names, checked before anything is kept: a make, and
@@ -836,10 +886,19 @@ export function botProvider(options: BotOptions): BotProvider {
         ...(draft.provider === undefined ? {} : { provider: draft.provider }),
         ...(draft.model === undefined ? {} : { model: draft.model }),
         ...(draft.preset === undefined ? {} : { preset: draft.preset }),
+        ...(draft.permissionMode === undefined ? {} : { permissionMode: draft.permissionMode }),
+        ...(folderOnly === undefined ? {} : { folderOnly }),
         workspace: workspaceFor(slug, draft.workspace, existing, !here),
         ...(draft.computer === undefined ? {} : { computer: draft.computer }),
         ...(machineFolder === undefined ? {} : { machineFolder }),
         ...(draft.connectors === undefined ? {} : { connectors: draft.connectors }),
+        ...(draft.tools === undefined ? {} : { tools: draft.tools }),
+        ...(draft.readsGroups === undefined ? {} : { readsGroups: draft.readsGroups }),
+        ...(draft.reaches === undefined ? {} : { reaches: draft.reaches }),
+        ...(draft.manager === undefined ? {} : { manager: draft.manager }),
+        ...(draft.wakesManager === undefined ? {} : { wakesManager: draft.wakesManager }),
+        ...(draft.mentionDelay === undefined ? {} : { mentionDelay: draft.mentionDelay }),
+        ...(draft.wakeMessages === undefined ? {} : { wakeMessages: draft.wakeMessages }),
         owner: whose,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
@@ -931,6 +990,15 @@ export function botProvider(options: BotOptions): BotProvider {
       if (bot === undefined) throw absent(uri);
       if (!mayWrite(bot, owner, reader)) throw notYours(bot);
       await store.remove(held.slug);
+      /*
+       * Its workers move up: each takes the removed bot's own manager, or none
+       * at the top, so the managers above still reach them.
+       */
+      for (const worker of store.all().filter((one) => one.manager === bot.id)) {
+        const { manager: _gone, ...rest } = worker;
+        const moved: BotRecord = bot.manager === undefined ? rest : { ...rest, manager: bot.manager };
+        await kept(moved, worker);
+      }
       /*
        * The folder, which is the whole of what the daemon kept of the bot: the
        * record, its back session rows and its chat logs. The

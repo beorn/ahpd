@@ -1,0 +1,158 @@
+# An identified client (contact.crm.clientId is set).
+id: clients
+title: Clientes
+description: Cliente identificado - fatura, financeiro, suporte, IA ou atendente.
+entry: load
+
+nodes:
+  load:
+    type: tool
+    tool: crm_invoices_open
+    params:
+      clientId: "{{contact.crm.clientId}}"
+    as: run.invoices
+    timeout: 10s
+    on_error: main             # no invoice info: the menu just hides the invoice option
+    next: main
+
+  main:
+    type: ask
+    text: "Como posso te ajudar, {{contact.crm.name}}?"
+    menu: list
+    button: Ver opções
+    options:
+      - key: invoice
+        label: 2ª via da fatura
+        description: "{{run.invoices.count}} em aberto"
+        when: run.invoices.count > 0              # only shown when something is owed
+        match: [{ type: contains, values: ["fatura", "boleto", "2a via", "segunda via", "pix"] }]
+        next: invoice
+      - key: finance
+        label: Financeiro
+        match: [{ type: contains, values: ["financeiro"] }]
+        next: to_finance
+      - key: support
+        label: Suporte técnico
+        description: Abrir um chamado
+        match: [{ type: contains, values: ["suporte", "técnico", "tecnico", "problema", "chamado"] }]
+        next: support
+      - key: ai
+        label: Falar com a IA
+        match: [{ type: contains, values: ["ia", "assistente"] }]
+        next: to_ai
+      - key: person
+        label: Falar com atendente
+        match: [{ type: contains, values: ["atendente", "humano", "pessoa"] }]
+        next: to_person
+      - key: notme
+        label: "Não sou {{contact.crm.name}}"
+        match: [{ type: contains, values: ["não sou", "nao sou"] }]
+        next: not_me
+    attempts: 3
+    on_invalid: { text: "Não entendi. Toque em \"Ver opções\" ou digite o número da opção." }
+    on_max: { text: "Vou te passar para um atendente.", next: to_person }
+
+  # --- invoice --------------------------------------------------------------
+  invoice:
+    type: say
+    text: |-
+      Você tem {{run.invoices.count}} fatura(s) em aberto. A mais antiga:
+
+      Vencimento: {{run.invoices.oldest.due}}
+      Valor: R$ {{run.invoices.oldest.amount}}
+    next: invoice_code
+
+  invoice_code:
+    type: router
+    branches:
+      - when: run.invoices.oldest.pix exists
+        next: invoice_pix
+      - when: run.invoices.oldest.barcode exists
+        next: invoice_barcode
+      - else: true
+        next: invoice_nocode
+
+  invoice_pix:
+    type: say
+    text: "Copie o código PIX abaixo e cole no app do seu banco:"
+    next: invoice_pix_code
+
+  invoice_pix_code:
+    type: say
+    text: "{{run.invoices.oldest.pix}}"     # its own message, so it copies cleanly
+    next: more
+
+  invoice_barcode:
+    type: say
+    text: "Use a linha digitável abaixo no app do seu banco:"
+    next: invoice_barcode_code
+
+  invoice_barcode_code:
+    type: say
+    text: "{{run.invoices.oldest.barcode}}"
+    next: more
+
+  invoice_nocode:
+    type: say
+    text: "Essa fatura ainda não tem código de pagamento. Vou te passar para o financeiro."
+    next: to_finance
+
+  # --- support (a sub-flow that comes back here) ----------------------------
+  support:
+    type: flow
+    flow: support
+    return: true
+    next: more
+
+  # --- after ----------------------------------------------------------------
+  more:
+    type: ask
+    text: "Posso ajudar em algo mais?"
+    options:
+      - key: menu
+        label: Voltar ao menu
+        match: [{ type: contains, values: ["sim", "menu", "voltar"] }]
+        next: main
+      - key: bye
+        label: Não, obrigado
+        match: [{ type: contains, values: ["não", "nao", "obrigado", "encerrar"] }]
+        next: bye
+    attempts: 2
+    on_max: { next: bye }
+
+  bye:
+    type: say
+    text: "Obrigado pelo contato, {{contact.crm.name}}! Quando precisar, é só chamar."
+    # no next: the run ends
+
+  # --- hand over ------------------------------------------------------------
+  to_finance:
+    type: handoff
+    team: team:financeiro
+    text: "Vou te transferir para o financeiro."
+    note: "Cliente {{contact.crm.clientId}} ({{contact.crm.name}}), {{run.invoices.count}} fatura(s) em aberto."
+
+  to_ai:
+    type: handoff
+    bot: bot://exo
+    text: "Conectando você com a nossa IA..."
+    note: "Cliente {{contact.crm.clientId}} ({{contact.crm.name}}), identificado por {{contact.crm.verified}}."
+
+  to_person:
+    type: handoff
+    team: team:atendimento
+    text: "Um atendente vai te atender em instantes."
+
+  not_me:
+    type: set
+    vars:
+      - { var: contact.crm.clientId, value: "" }
+      - { var: contact.crm.name, value: "" }
+      - { var: contact.crm.verified, value: "" }
+    next: identify_again
+    tags: [-cliente]
+
+  identify_again:
+    type: flow
+    flow: identify
+    node: ask_doc

@@ -36,7 +36,6 @@ const REPO = join(import.meta.dirname, '../../..');
 // does. A daemon configured with none runs no session, which is what this
 // relay would then be relaying to.
 const CONFIG = JSON.stringify({
-  paths: [],
   withoutConnectionToken: true,
   sessions: 'memory',
   automations: 'memory',

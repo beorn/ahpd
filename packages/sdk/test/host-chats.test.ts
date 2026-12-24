@@ -944,7 +944,14 @@ describe('more than one chat in a session', () => {
       .toEqual({ fork: true, sideChat: true });
   });
 
-  it('spreads a session-scoped key across every chat', async () => {
+  /*
+   * Claude's mode is a key each chat may hold, as VS Code's Claude agent marks
+   * it, and a chat a client adds starts with the values the default chat runs
+   * on as its own. So a session's change reaches the default chat's CLI, and a
+   * second chat keeps the mode it holds until it is set on that chat.
+   * https://github.com/microsoft/vscode/blob/9f04a0193e28/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L2306-L2308
+   */
+  it('hands a session\'s mode to the chat that holds none, and leaves a chat that holds its own', async () => {
     const { client, uri } = await running();
     await client.handle({ method: 'createChat', params: { channel: uri, chat: second } });
     // The CLI each chat's first send starts.
@@ -955,8 +962,19 @@ describe('more than one chat in a session', () => {
       method: 'dispatchAction',
       params: { channel: uri, action: { type: 'session/configChanged', config: { permissionMode: 'plan' } } },
     });
-    await settle();
-    expect(sdk.modesSet.length - before).toBe(2);
+    // Waited for by the clock, then a moment more, so a second set would have come.
+    const set = async (count: number): Promise<void> => {
+      for (const end = Date.now() + WAIT_MS; Date.now() < end && sdk.modesSet.length - before < count;) await new Promise((r) => { setTimeout(r, 5); });
+      await new Promise((r) => { setTimeout(r, 50); });
+    };
+    await set(1);
+    expect(sdk.modesSet.slice(before)).toEqual(['plan']);
+    await client.handle({
+      method: 'dispatchAction',
+      params: { channel: second, action: { type: 'chat/configChanged', config: { permissionMode: 'plan' } } },
+    });
+    await set(2);
+    expect(sdk.modesSet.slice(before)).toEqual(['plan', 'plan']);
   });
 
   /*

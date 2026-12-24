@@ -316,6 +316,26 @@ it('stops when the hub answers and refuses the token', async () => {
   await new Promise((done) => { refused.close(() => { plain.close(() => { done(undefined); }); }); });
 }, 60_000);
 
+it('keeps backing off when a proxy in front of a down hub answers 502', async () => {
+  // The proxy answers every request, the upgrade included, with the 502 a
+  // reverse proxy gives for a hub that is not up. That is a hub to wait for,
+  // not one that refused the token.
+  const proxy = createServer((_request, response) => { response.writeHead(502); response.end('Bad Gateway'); });
+  await new Promise((done) => { proxy.listen(0, '127.0.0.1', () => { done(undefined); }); });
+  const port = (proxy.address() as AddressInfo).port;
+  const node = joinUp([`ws://127.0.0.1:${String(port)}`, '--token', 'node-token']);
+  try {
+    // Two lines mean it went round again; a conflict would have ended it.
+    await until(() => (node.said().split('is not answering').length > 2 ? true : undefined), 'a second wait', node);
+    expect(node.said()).not.toContain('refused this node');
+    expect(node.child.exitCode).toBeNull();
+  }
+  finally {
+    node.kill();
+    await new Promise((done) => { proxy.close(() => { done(undefined); }); });
+  }
+}, 60_000);
+
 // The hub a case made holds sockets of its own, which outlive the hook that
 // removes the folder.
 afterEach(async () => {

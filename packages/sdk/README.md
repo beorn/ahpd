@@ -105,7 +105,7 @@ const host = createHost({
 | `toolsServers` | none | Where the host serves its own tools as an MCP server. Use `toolServers(...)` and mount its handler on your listener |
 | `sessionConfig` | none | Session settings merged into every session's schema. The fold fills it from the plugins' `registerSessionConfig` |
 | `sessionConfigCompletions` | none | Who answers `sessionConfigCompletions` for a contributed setting, by key |
-| `clientToolTimeoutMs` | `600000` | How long a tool call a client runs may wait before the host calls it failed, in milliseconds. `0` is no limit |
+| `clientToolTimeoutMs` | `0` | How long a tool call a client runs may wait before the host calls it failed, in milliseconds. `0` is no limit |
 | `deltaWindowMs` | `75` | How long a streamed delta waits for the next one before it is sent, in milliseconds. `0` sends every delta as it arrives |
 | `sleepAfterMinutes` | `30` | Minutes a session with nothing in hand stays loaded before its agent is let go. It wakes when something needs it. `0` never lets it go for quiet |
 | `sessionResidencyLimit` | `10` | How many sessions are resident at most, running or with their state held. Over it, the least recently used one that nothing holds is let go first, with its state. `0` sets no limit |

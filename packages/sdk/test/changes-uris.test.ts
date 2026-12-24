@@ -559,12 +559,12 @@ describe('the changesets a session offers, in the order a client sees them', () 
 });
 
 describe('file:, a target an operation names', () => {
-  /** `discard` on one resource of a directory's uncommitted changes. */
+  /** `discard-changes` on one resource of a directory's uncommitted changes. */
   const discard = (dir: string, resource: string) => {
     const source = gitChanges();
     if (source.invoke === undefined) throw new Error('gitChanges() no longer runs operations');
     return source.invoke({
-      dir, session: 'ahp-session:/s', scope: 'uncommitted', operationId: 'discard',
+      dir, session: 'ahp-session:/s', scope: 'uncommitted', operationId: 'discard-changes',
       target: { kind: 'resource', resource },
     });
   };

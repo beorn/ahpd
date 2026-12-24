@@ -16,9 +16,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { ensureWorkspacelessScratchDir, idFor } from '@ahpd/sdk';
+import { ensureWorkspacelessScratchDir, idFor, SANDBOX_ENABLED_KEY, SANDBOX_ENABLED_PROPERTY } from '@ahpd/sdk';
 import type { Agent, Bag, Listed, Offered, Session } from '@ahpd/sdk';
-import { runtimeModels } from './backend.js';
+import { endpointOf, runtimeModels } from './backend.js';
 import type { RuntimeModels } from './backend.js';
 import { catalogue, deleteSession, findSession, stateFile, watchedSession } from './catalog.js';
 import { listed } from './models.js';
@@ -52,6 +52,20 @@ export function piAgent(
   const paths = [...directories];
 
   /**
+   * The record as it stands right now, in a copy of its own.
+   *
+   * Each session receives its own copy so edits read on one session never
+   * overwrite another's options. A read that fails falls back to the opening
+   * snapshot so `create` still opens a session and its first turn reports the
+   * unreadable record cleanly.
+   */
+  const currentOptions = (): PiOptions => {
+    if (options.recordOf === undefined) return { ...options };
+    try { return { ...options, ...options.recordOf(), recordOf: options.recordOf }; }
+    catch { return { ...options }; }
+  };
+
+  /**
    * The sessions a client imported, by the uri it imports them under.
    *
    * The host creates the session straight after the import, and pi starts a
@@ -81,7 +95,7 @@ export function piAgent(
         description: "Whether this project's own pi extensions, skills and prompts are loaded.",
         enum: ['trust', 'deny'],
         enumLabels: ['Load them', 'Leave them'],
-        default: options.projectTrust ?? 'trust',
+        default: currentOptions().projectTrust ?? 'trust',
         // The resources are read when pi opens, so a value taken after that
         // would say something the running session is not doing.
         sessionMutable: false,
@@ -92,11 +106,13 @@ export function piAgent(
        * that writes, reaches the network or destroys.
        */
       permissionMode: permissionModeProperty(),
+      // VS Code's platform switch, since pi's shell runs each command in the chat's sandbox while it is on.
+      [SANDBOX_ENABLED_KEY]: SANDBOX_ENABLED_PROPERTY,
     },
   });
 
   const defaults = (): Record<string, unknown> => ({
-    projectTrust: options.projectTrust ?? 'trust',
+    projectTrust: currentOptions().projectTrust ?? 'trust',
     permissionMode: 'default',
   });
 
@@ -116,6 +132,9 @@ export function piAgent(
      * there.
      */
     multipleDirectories: false,
+
+    // pi's own shell starts each command through `Start.computers.sandboxed`.
+    commandSandbox: 'host',
 
     /*
      * A chat can be forked from one of its turns.
@@ -145,11 +164,11 @@ export function piAgent(
       let found: Offered['models'] = [];
       try {
         const now = options.recordOf?.() ?? options;
-        const endpoint = now.baseUrl === undefined ? undefined : {
+        const endpoint = endpointOf({
           provider: now.provider ?? provider,
-          baseUrl: now.baseUrl,
+          ...(now.baseUrl === undefined ? {} : { baseUrl: now.baseUrl }),
           ...(now.apiKey === undefined ? {} : { apiKey: now.apiKey }),
-        };
+        });
         found = (await models(endpoint)).map(({ model, levels, startsOn }) => listed(model, levels, startsOn));
       }
       catch { found = []; }
@@ -242,11 +261,12 @@ export function piAgent(
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotAgent.ts#L7933-L7939
      */
     create: (start) => {
+      const current = currentOptions();
       const resume = start.resume ?? (start.chatId === undefined ? imported.get(start.uri) : undefined);
-      if (resume === undefined) return piSession(options, start, options.open);
+      if (resume === undefined) return piSession(current, start, options.open);
       return (async (): Promise<Session> => {
-        const earlier = await replayed(options, resume, [start.workingDirectory ?? ensureWorkspacelessScratchDir(start.uri)]);
-        return piSession(options, { ...start, resume }, options.open, async () => earlier);
+        const earlier = await replayed(current, resume, [start.workingDirectory ?? ensureWorkspacelessScratchDir(start.uri)]);
+        return piSession(current, { ...start, resume }, options.open, async () => earlier);
       })();
     },
   };

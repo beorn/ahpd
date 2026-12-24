@@ -140,6 +140,11 @@ export interface ToolCallFacts {
    * so a client watches the output arrive rather than waiting for the end.
    */
   opened?: (terminal: CommandTerminal) => void;
+  /**
+   * Aborted when the caller is no longer waiting for this call - an HTTP MCP
+   * client that timed out or disconnected, or the host's own tool timeout.
+   */
+  signal?: AbortSignal;
 }
 
 /**
@@ -275,6 +280,26 @@ export interface SessionAt {
   workingDirectory?: string;
 }
 
+/** An automation's run, as an agent's `runsIn` is told it. */
+export interface RunAsked {
+  /** The automation, by its URI. */
+  automation: string;
+  /** The message the run sends, already filled with what woke it. */
+  text: string;
+  /** The plain title of the event that woke it, where an event did. */
+  event?: string;
+}
+
+/** The chat an agent's `runsIn` answers for a run, in a session it already has. */
+export interface RunsIn {
+  /** The session the chat is in. */
+  session: string;
+  /** The chat the run's message goes to. */
+  chat: string;
+  /** The message to send in place of the run's own, where the agent words it. */
+  text?: string;
+}
+
 /** Where an agent's `placeSession` puts a session a client creates on it. Each field left out is the client's. */
 export interface SessionPlace {
   /** The session's folder, as a path or a `file://` URI, in place of the one the client sent. */
@@ -292,6 +317,15 @@ export interface SessionPlace {
    * session's own.
    */
   machine?: MachineKeeper;
+  /**
+   * The one folder, as a path or a `file://` URI, that every chat of the
+   * session may write in. Kept with the session, so a restart and each new
+   * chat keep it. A write whose real path is outside it is refused in every
+   * permission mode, a link or a `..` out of it included, and each chat starts
+   * with the sandbox on, with this folder as its one read-write path. A read
+   * goes anywhere. Absent is a session that writes where its mode lets it.
+   */
+  writesOnlyIn?: string;
 }
 
 /**
@@ -447,6 +481,24 @@ export interface Start {
    * nothing here.
    */
   alwaysAsks?(toolName: string, contributor?: unknown): boolean;
+  /**
+   * Why a write to this path is refused, or nothing where it may go: the
+   * folder limit of a session an agent placed with `writesOnlyIn`.
+   *
+   * A backend asks it for each write or edit tool's path before its own mode,
+   * any approval it remembers, or `alwaysAsks` settles the call, and refuses
+   * the call with the sentence in every mode, `bypassPermissions` included. A
+   * relative path is read from the session's folder, and links and `..` are
+   * resolved first. Absent for a session that is not held to a folder.
+   */
+  refusesWrite?(path: string): string | undefined;
+  /**
+   * The folder a session placed with `writesOnlyIn` writes in, beside
+   * `refusesWrite`, for a backend whose runtime sandboxes its commands itself
+   * and names that folder as its one writable path. Absent for a session that
+   * is not held to a folder.
+   */
+  writesOnlyIn?: string;
   /**
    * Whether managed policy forbids elevated auto-approval, the root config's
    * `autoApprovePolicyRestricted` a VS Code window forwards from its policy,
@@ -1032,6 +1084,20 @@ export interface Agent<Started extends Session | Promise<Session> = Session | Pr
   multipleDirectories?: boolean;
 
   /**
+   * Whether a session of this backend takes a member list: the `members`
+   * config key (`MEMBERS_KEY`), which the host offers on this backend's
+   * sessions alone.
+   *
+   * A person the list names as `user:<id>` sees the session and writes in it
+   * as its owner does; deleting it stays the owner's. Only the owner, the
+   * person it acts for, or a holder of `*:*` changes the list. The session's
+   * `setConfig` is asked about each new list before it is kept, so the
+   * backend may refuse an entry of its own kind, and a session with no
+   * `setConfig` takes no change of it.
+   */
+  members?: true;
+
+  /**
    * OAuth protected resources this backend can be given a token for.
    *
    * RFC 9728 metadata, served on `AgentInfo.protectedResources`, and the only
@@ -1142,6 +1208,32 @@ export interface Agent<Started extends Session | Promise<Session> = Session | Pr
    * otherwise. A `computer` answer is checked as a client's `computer` is.
    */
   placeSession?(settings: Readonly<Record<string, unknown>>, reader?: Principal): SessionPlace | undefined | Promise<SessionPlace | undefined>;
+  /**
+   * Where this agent's commands run in a sandbox, which the host reads to warn
+   * a chat held to a folder whose commands nothing holds:
+   *
+   * - `host`: each command starts through `Start.computers.sandboxed`;
+   * - `own`: the agent's runtime sandboxes its commands itself;
+   * - `hostTerminals`: only the terminals it asks the host for start through
+   *   `Start.computers.sandboxed`, and commands it runs itself are not reached.
+   *
+   * Absent is an agent that runs no commands, or says nothing of them.
+   */
+  commandSandbox?: 'host' | 'own' | 'hostTerminals';
+
+  /**
+   * The session and chat this agent already has for an automation's run, or
+   * nothing for a run that makes a session as any run does.
+   *
+   * Asked only for a run whose target is a new session and whose session
+   * template names this agent, with the template's config and what the run
+   * is. Where it answers, the run goes into that chat as a `chat` target's run
+   * goes, and makes no session; `text` is the message the run sends there in
+   * place of its own. The host still asks what it asks of a `chat` target: the
+   * automation's owner owns that session, or is the owner it acts for, and may
+   * use this agent. A bot's private session is the one user.
+   */
+  runsIn?(settings: Readonly<Record<string, unknown>>, run: RunAsked): Promise<RunsIn | undefined>;
 
   /**
    * Whether a session in a machine runs in a host started inside it.
@@ -1190,8 +1282,80 @@ export interface Agent<Started extends Session | Promise<Session> = Session | Pr
    * an agent that answers a program is passed over. Absent, or nothing, is a
    * backend with no program to miss, or one it finds. It answers for this host
    * alone and says nothing about a sign-in.
+   *
+   * Also asked by the agents channel each time it sends an agent record's row,
+   * which reads `unavailable` with a `program` alert while this names one.
    */
   missingProgram?(): string | undefined;
+
+  /**
+   * What a person is told installs the program `missingProgram` names: an
+   * install line, or the vendor's page.
+   *
+   * Only shown, never run, so it may come from a record its owner can edit.
+   * Absent, or nothing, is a sentence that says to install the program or put
+   * its folder on the daemon's PATH.
+   */
+  installHint?(): string | undefined;
+
+  /**
+   * The vendor's own line that installs the missing program on this host, and
+   * a way to run it once, while `missingProgram` names one.
+   *
+   * Only a line the backend ships may be answered here, never one its record
+   * holds, because a record's text is its owner's to edit and running it would
+   * run any command an owner wrote. The agents channel offers it as the
+   * `install` operation, for `config:change` alone, and checks the record again
+   * after a run. Absent, or nothing, offers no install.
+   */
+  installer?(): AgentInstaller | undefined;
+
+  /**
+   * The sign-in the program's shipped row names, while the program is found:
+   * the program, the row's arguments, and what the sign-in prints and reads.
+   *
+   * Only a login a backend ships may be answered here, never one its record
+   * holds, for the reason `installer` gives. The agents channel offers it as
+   * the `login` operation, for `config:change` alone, runs it in a terminal
+   * the caller owns, and offers `loginCode` while it reads a code. Absent, or
+   * nothing, offers no login.
+   */
+  loginer?(): AgentLogin | undefined;
+
+  /**
+   * The verification the program's account waits on, from the shipped row,
+   * while the program is found.
+   *
+   * The agents channel shows a `verify` alert while `pending` names one, and
+   * offers the `verify` operation, for `config:change` alone, which reads the
+   * page again and answers it. A backend whose verification moves calls its
+   * `probeChanged` listeners, which also send the row again. Absent, or
+   * nothing, shows no verification.
+   */
+  verifier?(): AgentVerifier | undefined;
+
+  /**
+   * Whether the account the program's shipped login signs in is signed in,
+   * while the row names a login and the program is found.
+   *
+   * The agents channel writes it on the row as `signIn` and offers `verify`
+   * only while it is `verify`. It notes a sign-in's end through `note`. A
+   * backend whose state moves calls its `probeChanged` listeners, which also
+   * send the row again. Absent, or nothing, carries no `signIn`.
+   */
+  signIn?(): AgentSignIn | undefined;
+
+  /**
+   * A sign-out of the daemon user's own sign-in, while the program's kept
+   * `initialize` answer says it takes ACP `logout`.
+   *
+   * The agents channel offers it as the `logout` operation, for
+   * `config:change` alone, only while `signIn` is `ready` or `verify`, and
+   * checks the agent again after a run. It signs out the daemon user's own
+   * sign-in, never a connector's profile. Absent, or nothing, offers no
+   * sign-out.
+   */
+  signOut?(): AgentSignOut | undefined;
 
   /**
    * Call `onChange` when what `probe` answers may have changed, such as a file
@@ -1417,4 +1581,142 @@ export interface Endpoint {
   expectedStatus?: number;
   /** Text the body is expected to carry, when it is read at all. */
   expectedContent?: string;
+}
+
+/**
+ * How one run of an agent's install ended: whether the line exited with 0, its
+ * exit code where it had one, and the end of what it wrote, with every
+ * credential value replaced.
+ */
+export interface AgentInstall {
+  ok: boolean;
+  exitCode: number | null;
+  output: string;
+}
+
+/**
+ * How one program signs in, as a shipped row names it.
+ *
+ * Nothing in it is guessed from a program's output: a row names it only after
+ * its program's own sign-in was read. `link` says the program prints a sign-in
+ * link, and which hosts that link may be at; a URL at any other host is never
+ * offered. `code` says the program then reads one line, a code the sign-in
+ * page shows. A row with neither is a plain terminal sign-in.
+ */
+export interface AgentLoginShape {
+  /** The arguments that run the program's sign-in and nothing else, such as `['acp', '--login']`. */
+  args: string[];
+  /** The program prints an `https:` sign-in link at one of these hosts, each a whole host name. */
+  link?: { hosts: string[] };
+  /** The program reads one line on its input, the code the sign-in page shows. */
+  code?: boolean;
+}
+
+/** One agent's sign-in, which nothing runs but a person's request. */
+export interface AgentLogin extends AgentLoginShape {
+  /** The program, absolute, as it was found on the PATH the agent's sessions run with. */
+  program: string;
+  /** The variables it runs with, over the host's child environment allowlist. Their credential values are replaced wherever its output is shown. */
+  env?: Readonly<Record<string, string>>;
+  /** Values replaced wherever its output is shown, beside the credentials of `env`, such as a record's keys. */
+  secrets?: readonly string[];
+}
+
+/**
+ * How a program says the account it signs in as waits on a verification, as a
+ * shipped row names it: the arguments of a short command that prints the
+ * verification page when it is needed and exits 0 when it is not, the hosts
+ * that page may be at, and words its output holds when the page is one.
+ */
+export interface AgentVerificationShape {
+  /** The arguments of a command that only reads, such as `['usage', '--json']`. */
+  args: string[];
+  /** The verification page is an `https:` link at one of these hosts, each a whole host name. */
+  link: { hosts: string[] };
+  /** Words the output holds, case folded, when the link in it is a verification page and not some other page. */
+  says: string;
+  /**
+   * Words the output holds, case folded, when the program is not signed in,
+   * such as agy's "Please sign in to view account usage". Absent, a read never
+   * says the program is signed out.
+   */
+  signedOut?: string;
+}
+
+/**
+ * Where an agent's sign-in stands: `required` once a check, a turn or a
+ * sign-in failed because it is not signed in, `verify` while its account waits
+ * on a verification, and `ready` once a sign-in, a check or a turn found
+ * neither.
+ */
+export type AgentSignInState = 'required' | 'verify' | 'ready';
+
+/**
+ * An agent's sign-in state, and a way to note what a sign-in found.
+ *
+ * Asked by the agents channel each time it sends the agent's row. `state` is
+ * nothing while nothing is known yet, as before the first check.
+ */
+export interface AgentSignIn {
+  /** The last word on the sign-in, or nothing before the first. */
+  state: AgentSignInState | undefined;
+  /** Note what a sign-in run by the host found: `ready` when it exited 0, `required` when it failed. */
+  note(state: 'required' | 'ready'): void;
+}
+
+/** A sign-out of the daemon user's own sign-in, which nothing runs but a person's request. */
+export interface AgentSignOut {
+  /**
+   * Sign the program out once, and answer whether it did.
+   *
+   * Never rejects, and answers no program text: a failure is `{ ok: false }`
+   * with a reason of this host's, `timed out`, `exited with code N`,
+   * `could not start` or `refused`.
+   */
+  run(): Promise<AgentSignOutRead>;
+}
+
+/** What one sign-out answered: done, or why it did not, in this host's words. */
+export type AgentSignOutRead = { ok: true } | { ok: false; reason: string };
+
+/** What one read of a verification found. */
+export interface AgentVerifyRead {
+  /** The page to verify the account on, at a host the row names, while the account still waits. */
+  link?: string;
+  /** Whether the command exited 0, which says the account waits on nothing. */
+  verified: boolean;
+}
+
+/**
+ * The verification an agent's program asked for, and a way to ask it again.
+ *
+ * Asked by the agents channel each time it sends the agent's row, which shows
+ * a `verify` alert while `pending` names a sentence. The link is never kept
+ * here and never on the row: `read` asks the program again, and only the
+ * `verify` operation answers what it finds.
+ */
+export interface AgentVerifier {
+  /** The sentence the alert says, while the program last said its account waits on a verification. */
+  pending: string | undefined;
+  /** Run the row's command once more. Never rejects: what could not be read is `{ verified: false }` with no link. */
+  read(): Promise<AgentVerifyRead>;
+}
+
+/** The line an agent's install runs, and the run itself, which nothing calls but a person's request. */
+export interface AgentInstaller {
+  /** The vendor's line, as the operation's answer and a client show it. */
+  line: string;
+  /**
+   * The variables the line runs with, over the host's child environment
+   * allowlist, when the host runs it in a terminal of its own. Their
+   * credential values are replaced wherever the output is shown.
+   */
+  env?: Readonly<Record<string, string>>;
+  /** Values replaced wherever the output is shown, beside the credentials of `env`, such as a record's keys. */
+  secrets?: readonly string[];
+  /**
+   * Run the line once on this host, for a host with no terminal to run it in.
+   * Never rejects: a failure is an answer with `ok: false`.
+   */
+  run(): Promise<AgentInstall>;
 }

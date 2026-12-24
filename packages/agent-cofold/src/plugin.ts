@@ -102,15 +102,22 @@ const NOT_A_RECORD = new Set(['provider', 'displayName', 'description', 'model',
 const TOOLS_OF_RECORD = {
   type: 'object',
   additionalProperties: false,
+  description: 'Which of the four capabilities a session runs: files, shell, web and memory. Each is on when absent, and false turns it off. They run on the machine the daemon runs on.',
   properties: {
     files: {
+      description: 'Reading, searching and writing files in the workspace. true or false, or an object with its options.',
       anyOf: [
         { type: 'boolean' },
-        { type: 'object', properties: { requireRead: { type: 'boolean' } }, additionalProperties: false },
+        {
+          type: 'object',
+          properties: { requireRead: { type: 'boolean', description: 'Whether a file must be read in this session, and not changed since, before it is written over. On when absent.' } },
+          additionalProperties: false,
+        },
       ],
     },
-    shell: { type: 'boolean' },
+    shell: { type: 'boolean', description: 'Running shell commands.' },
     web: {
+      description: 'Fetching web pages with web_fetch. true or false, or an object whose search adds web_search.',
       anyOf: [
         { type: 'boolean' },
         {
@@ -120,13 +127,14 @@ const TOOLS_OF_RECORD = {
             search: {
               type: 'object',
               additionalProperties: false,
-              properties: { duckduckgo: { type: 'boolean' } },
+              description: 'The providers web_search runs on.',
+              properties: { duckduckgo: { type: 'boolean', description: "Search with DuckDuckGo's results page, which needs no key." } },
             },
           },
         },
       ],
     },
-    memory: { type: 'boolean' },
+    memory: { type: 'boolean', description: 'Memory files the agent keeps between sessions, whose MEMORY.md is carried in its instructions.' },
   },
 };
 

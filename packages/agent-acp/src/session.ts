@@ -24,14 +24,29 @@
  */
 
 import { resolve, sep } from 'node:path';
-import { ensureWorkspacelessScratchDir, statusOf, uriOf } from '@ahpd/sdk';
+import { childEnvironment, ensureWorkspacelessScratchDir, machineAsked, statusOf, uriOf } from '@ahpd/sdk';
 import type { Bag, Chosen, Session, Start } from '@ahpd/sdk';
+import { NO_ANTIGRAVITY } from './antigravity.js';
+import {
+  accountKeyOf,
+  moveWatchedPlanSession,
+  noteLoginMeasured,
+  noteUsage,
+  planAccountOf,
+  planSnapshotsOf,
+  readPlan,
+  setWatchedPlanSession,
+  type WatchedPlanSession,
+} from './facts.js';
+import { presets as shipped } from './presets.js';
+import { rowProgramOf, verifyEnvOf } from './verification.js';
 import { bag, UNTITLED } from './session/common.js';
 import { createClientCalls } from './session/clientcalls.js';
 import { createConfig } from './session/config.js';
 import type { Choice } from './session/config.js';
 import type { SessionContext } from './session/context.js';
 import { createHandlers } from './session/handlers.js';
+import { createLogins } from './session/logins.js';
 import { createOpening, publishServers, serverNames, signInNeeded } from './session/opening.js';
 import { createTurn } from './session/turn.js';
 import type { AcpOptions, AcpTurn, ConfirmationOption, PermissionAnswer, WatchedSession, WatchedTurn } from './types.js';
@@ -62,6 +77,7 @@ export function acpSession(
   start: Start,
   heardModes?: (modes: { id: string; name: string }[]) => void,
   levels: Map<string, Choice[]> = new Map(),
+  liveLevels: Set<string> = new Set(),
 ): Promise<Session> {
   const provider = options.provider ?? 'acp';
   const emit = start.emit;
@@ -116,6 +132,7 @@ export function acpSession(
     start,
     heardModes,
     levels,
+    liveLevels,
     provider,
     emit,
     cwd,
@@ -152,6 +169,8 @@ export function acpSession(
     answering: 0,
     keptCount: 0,
     cumulative: undefined,
+    context: undefined,
+    reportedModel: undefined,
     live: undefined,
     acpSessionId: undefined,
     openedMeta: undefined,
@@ -161,9 +180,13 @@ export function acpSession(
     loads: false,
     resumes: false,
     forks: false,
+    steers: undefined,
     promptCapabilities: undefined,
+    antigravity: { ...NO_ANTIGRAVITY },
+    heldExecutorChunks: [],
     replay: [],
     loading: false,
+    switchingLogin: false,
     opening: undefined,
     failedOpen: undefined,
     startedWith: '',
@@ -184,9 +207,121 @@ export function acpSession(
 
   Object.assign(ctx, createConfig(ctx));
   Object.assign(ctx, createHandlers(ctx));
+  Object.assign(ctx, createLogins(ctx));
   Object.assign(ctx, createOpening(ctx));
   Object.assign(ctx, createTurn(ctx));
   Object.assign(ctx, createClientCalls(ctx));
+
+  /** Current options from a live record, or the ones this session opened with. */
+  const liveOptions = (): AcpOptions => {
+    try { return ctx.options.presetOf?.() ?? ctx.options; }
+    catch { return ctx.options; }
+  };
+
+  /**
+   * Account key for this session's shared plan: its active login, or its
+   * resolved program on the host. A non-login session inside a container has
+   * no host program key so it never polls the host's own sign-in.
+   */
+  const currentPlanKey = (): string | undefined => {
+    if (ctx.login === undefined && machineAsked(start) !== undefined) return undefined;
+    return accountKeyOf(liveOptions(), ctx.login);
+  };
+
+  /** The last plan/account `_meta` text sent by this session, so unchanged plans say nothing. */
+  let usageSaid: string | undefined;
+  /** Whether `create()` has finished its initial open and returned the session to callers. */
+  let ready = false;
+  /** The account key this session last registered as watched under. */
+  let heldPlanKey: string | undefined;
+
+  const activeModel = (): string | undefined =>
+    (typeof values.model === 'string' && values.model !== '' ? values.model : ctx.reportedModel);
+
+  const usageMeta = (): Bag => {
+    const key = currentPlanKey();
+    const plans = planSnapshotsOf(key);
+    const account = planAccountOf(key);
+    const model = activeModel();
+    return {
+      ...(model === undefined ? {} : { 'ahpd.model': model }),
+      ...(ctx.context === undefined ? {} : { 'ahpd.context': ctx.context }),
+      ...(plans === undefined ? {} : { quotaSnapshots: plans }),
+      ...(account === undefined ? {} : { 'ahpd.account': account }),
+    };
+  };
+
+  const sayMeta = (): void => {
+    if (ctx.disposed) return;
+    const text = JSON.stringify(usageMeta());
+    if (!ready) {
+      usageSaid = text;
+      return;
+    }
+    if (text === (usageSaid ?? '{}')) return;
+    usageSaid = text;
+    const meta = bag(session.sessionState())._meta;
+    emit('session', { type: 'session/metaChanged', ...(meta === undefined ? {} : { _meta: meta }) });
+  };
+
+  const planWatcher: WatchedPlanSession = {
+    sayMeta,
+    isDisposed: () => ctx.disposed,
+    readMinutes: () => {
+      const value = liveOptions().usageReadMinutes;
+      return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 0;
+    },
+    readSpec: () => {
+      const now = liveOptions();
+      const login = ctx.login;
+      if (login !== undefined) {
+        const preset = login.preset === undefined ? undefined : shipped[login.preset];
+        const shape = now.usage ?? preset?.usage;
+        if (shape === undefined) return undefined;
+        const program = rowProgramOf(now) ?? (preset === undefined ? undefined : rowProgramOf({ command: preset.command, ...(now.env === undefined ? {} : { env: now.env }) }));
+        if (program === undefined) return undefined;
+        const baseEnv = now.childEnv?.() ?? childEnvironment(process.env).env;
+        const env: Record<string, string> = { ...baseEnv, ...(preset?.env ?? {}), ...(now.env ?? {}), ...login.env };
+        return {
+          program,
+          shape,
+          env,
+          ...(now.readUsage === undefined ? {} : { readUsage: now.readUsage }),
+          onSnapshots: (snapshots) => {
+            if (now.agentLogins !== undefined) now.agentLogins.open.measured(login.id, login.fingerprint, snapshots);
+            else noteLoginMeasured(login.id, login.fingerprint, snapshots);
+          },
+        };
+      }
+      if (machineAsked(start) !== undefined) return undefined;
+      if (now.usage === undefined) return undefined;
+      const program = rowProgramOf(now);
+      if (program === undefined) return undefined;
+      return {
+        program,
+        shape: now.usage,
+        env: verifyEnvOf(now),
+        ...(now.readUsage === undefined ? {} : { readUsage: now.readUsage }),
+        onSnapshots: (snapshots) => { noteUsage(program, snapshots, Date.now()); },
+      };
+    },
+  };
+
+  ctx.noteContext = (context) => {
+    ctx.context = context;
+    sayMeta();
+  };
+  ctx.activeModel = activeModel;
+  ctx.planSnapshots = () => planSnapshotsOf(currentPlanKey());
+  ctx.planAccount = () => planAccountOf(currentPlanKey());
+  ctx.sayMeta = sayMeta;
+  ctx.syncPlanKey = () => {
+    const next = currentPlanKey();
+    const prev = heldPlanKey;
+    heldPlanKey = next;
+    moveWatchedPlanSession(prev, next, planWatcher);
+  };
+  ctx.readAccountPlan = () => readPlan(currentPlanKey(), planWatcher);
 
   /** The model a client picked, taken by the next send: the server keeps a model it took. */
   let chosen: Chosen | undefined;
@@ -292,6 +427,7 @@ export function acpSession(
         ...ctx.openedMeta,
         ...(ctx.hostTools === undefined ? {} : { 'ahpd.hostTools': ctx.hostTools }),
         ...(ctx.droppedUpdates > 0 ? { 'ahpd.droppedUpdates': ctx.droppedUpdates } : {}),
+        ...usageMeta(),
       };
       return {
         // No `resource`: it is declared on `SessionSummary` and not on
@@ -338,6 +474,8 @@ export function acpSession(
     // An ACP server is asked as the agent it is, so an agent picked is kept by
     // nothing.
     changeAgent: () => {},
+
+    sendSteeringMessage: ctx.sendSteeringMessage,
 
     /**
      * Stop the running turn, and drop the turns handed behind it, as the
@@ -454,8 +592,17 @@ export function acpSession(
 
     settings: () => ({ ...values }),
 
+    watched: (on) => {
+      if (ctx.disposed) return;
+      const key = currentPlanKey();
+      heldPlanKey = key;
+      setWatchedPlanSession(key, planWatcher, on);
+    },
+
     close: async (): Promise<void> => {
       ctx.disposed = true;
+      setWatchedPlanSession(heldPlanKey, planWatcher, false);
+      heldPlanKey = undefined;
       /*
        * Everything anybody is still waiting on is let go first.
        *
@@ -517,6 +664,16 @@ export function acpSession(
    * failure it meets.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostStateManager.ts#L2476-L2493
    */
-  if (ctx.refreshOptions() !== undefined) return Promise.resolve(session);
-  return ctx.open().then(() => session, () => session);
+  const finish = (): Session => {
+    ready = true;
+    usageSaid = JSON.stringify(usageMeta());
+    return session;
+  };
+  if (ctx.refreshOptions() !== undefined) return Promise.resolve(finish());
+  if (ctx.usesLogins()) {
+    const initial = ctx.loginFor();
+    if (initial === undefined) return Promise.resolve(finish());
+    ctx.login = initial;
+  }
+  return ctx.open().then(finish, finish);
 }

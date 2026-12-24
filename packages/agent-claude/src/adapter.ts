@@ -11,6 +11,7 @@ import { probe, PROBE_TIMEOUT_MS } from '@ahpd/sdk';
 import type { Adapter, Connector } from '@ahpd/sdk';
 import type { SDKUsageReport } from '@anthropic-ai/claude-agent-sdk';
 import { LOGIN_ADAPTER, PROFILE_SCOPES, type LoginProfile, type OpenLogins } from './logins.js';
+import { noteMeasured } from './session/limits.js';
 import { snapshotsOf, usageOf } from './usage.js';
 
 /*
@@ -147,7 +148,7 @@ export function loginAdapter(logins: OpenLogins, options: LoginAdapterOptions = 
     if (scopes === undefined || logins.held(id)?.token !== token) return;
     const report = await readUsage(token, scopes).catch(() => undefined);
     const snapshots = report === undefined ? undefined : snapshotsOf(report);
-    if (snapshots !== undefined) logins.measured(id, token, snapshots);
+    if (snapshots !== undefined) noteMeasured(logins, id, token, snapshots);
   };
   return {
     name: LOGIN_ADAPTER,

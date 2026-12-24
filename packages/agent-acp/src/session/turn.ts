@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { ContentBlock, StopReason, Usage } from '@agentclientprotocol/sdk';
-import type { Bag, Chosen, MessageAttachment, MessageFrom, TurnOptions } from '@ahpd/sdk';
+import type { Bag, Chosen, MessageAttachment, MessageFrom, SteeringMessage, TurnOptions } from '@ahpd/sdk';
 import { endedParts, partsOf, titleFrom } from '@ahpd/sdk';
-import type { AcpConnection, AcpTurn } from '../types.js';
-import { bag, messageOf, UNTITLED } from './common.js';
+import type { AcpConnection, AcpOptions, AcpTurn } from '../types.js';
+import type { HeldFailure } from '../antigravity.js';
+import { quotaModelOf } from '../mapping.js';
+import { noteSignIn, noteVerification, readAndNote, signInProgramOf, verificationSentence, verifyProgramOf } from '../verification.js';
+import { bag, messageOf, SignInRefused, UNTITLED } from './common.js';
 import type { SessionContext } from './context.js';
 import { OPENING_QUIET_MS, OWN_TURN_QUIET_MS, PROMPT_QUIET_MS, seconds, STOP_GRACE_MS, StopGraceEnded, TOOL_QUIET_MS, silence, watched } from './quiet.js';
 import type { Bound, Look } from './quiet.js';
@@ -47,9 +50,82 @@ export interface Turn {
   openOwnTurn(): AcpTurn;
   /** End the turn of the agent's own that runs, if one does, and say whether one did. */
   endOwnTurn(ending: 'complete' | 'cancelled'): boolean;
+  /**
+   * Steer the running turn through `_session/steering` when the server
+   * advertised steering support, or move the message into the chat's queue
+   * when it did not.
+   */
+  sendSteeringMessage(message: SteeringMessage): boolean | Promise<boolean>;
 }
 
+/**
+ * A turn's failure as `chat/error` carries it: `_meta` holds what a client may
+ * draw beside the message. `verification` marks agy's verification, and
+ * `signedOut` a sign-in the server refused; neither is sent.
+ */
+type Failure = { errorType: string; message: string; _meta?: Record<string, unknown>; verification?: true; signedOut?: true };
+
+/** Words a failure says when its server wants a sign-in, as ACP's own `auth_required` message says it. */
+const AUTHENTICATION_REQUIRED = /authentication required/iu;
+
+/**
+ * Whether a turn's failure says its program is not signed in: ACP's
+ * `auth_required` and agy's credential refusal, which end `authRequired`, a
+ * refused `authenticate`, or a failure that says "Authentication required".
+ * A verification is a sign-in that worked, and is not one.
+ */
+const signedOut = (failure: Failure): boolean => failure.verification !== true
+  && (failure.signedOut === true || failure.errorType === 'authRequired' || AUTHENTICATION_REQUIRED.test(failure.message));
+
 export function createTurn(ctx: SessionContext): Turn {
+  /** The record's options as they are now, or the ones the session was built with. */
+  const live = (): AcpOptions => {
+    try { return ctx.options.presetOf?.() ?? ctx.options; }
+    catch { return ctx.options; }
+  };
+
+  /** The failure a held chunk ends the turn with, its verification sentence in place of agy's two words. */
+  const plainFailure = (held: HeldFailure): Failure => (held.verification === true
+    ? { errorType: held.errorType, message: verificationSentence(ctx.options.displayName ?? 'ACP'), verification: true }
+    : { errorType: held.errorType, message: held.message });
+
+  /**
+   * The failure a verification ends the turn with: the sentence, and the page
+   * the row's command reads now in `_meta["x-ahpd.link"]`, where a client
+   * draws it as a link. Never in the message, which the host may log. The
+   * read notes that the program's account waits, which the agent's row shows.
+   */
+  const verificationFailure = async (held: HeldFailure): Promise<Failure> => {
+    const failure = plainFailure(held);
+    const now = live();
+    if (now.verify === undefined) return failure;
+    const read = await readAndNote(now);
+    return read.link === undefined ? failure : { ...failure, _meta: { 'x-ahpd.link': read.link } };
+  };
+
+  /**
+   * A turn the server answered says the account waits on nothing now, and,
+   * on the daemon user's own sign-in, that it is ready. A turn on an
+   * `acp-login` connector runs on the connector's profile, which says nothing
+   * of the daemon user's sign-in beyond the verification it always cleared.
+   */
+  const answered = (): void => {
+    if (ctx.login === undefined) {
+      const program = signInProgramOf(live());
+      if (program !== undefined) noteSignIn(program, 'ready');
+      return;
+    }
+    const program = verifyProgramOf(live());
+    if (program !== undefined) noteVerification(program, false);
+  };
+
+  /** A turn on the daemon user's own sign-in that failed because it is not signed in says so. */
+  const refusedSignIn = (failure: Failure): void => {
+    if (ctx.login !== undefined || !signedOut(failure)) return;
+    const program = signInProgramOf(live());
+    if (program !== undefined) noteSignIn(program, 'required');
+  };
+
   const { emit, start, inside, turns } = ctx;
 
   /**
@@ -150,8 +226,15 @@ export function createTurn(ctx: SessionContext): Turn {
    * as VS Code reads a message back with its attachments.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/mapSessionEvents.ts#L858-L859
    */
-  const startTurn = (turnId: string, text: string, from: MessageFrom | undefined, attachments: MessageAttachment[] | undefined): void => {
+  const startTurn = (
+    turnId: string,
+    text: string,
+    from: MessageFrom | undefined,
+    attachments: MessageAttachment[] | undefined,
+    model?: Chosen,
+  ): void => {
     const attached = attachments !== undefined && attachments.length > 0 ? { attachments } : {};
+    const selected = model === undefined ? {} : { model };
     ctx.active = {
       id: turnId,
       startedAt: new Date().toISOString(),
@@ -160,6 +243,7 @@ export function createTurn(ctx: SessionContext): Turn {
         ...(from?.origin !== undefined ? { origin: from.origin } : {}),
         ...(from?._meta !== undefined ? { _meta: from._meta } : {}),
         ...attached,
+        ...selected,
       },
       responseParts: [],
     };
@@ -171,6 +255,7 @@ export function createTurn(ctx: SessionContext): Turn {
         text,
         ...(from?.origin !== undefined ? { origin: from.origin } : {}),
         ...attached,
+        ...selected,
       },
       state: 'complete',
       updates: [],
@@ -283,7 +368,7 @@ export function createTurn(ctx: SessionContext): Turn {
     ctx.cancelRequested = false;
     ctx.error = undefined;
     titled(next.text);
-    startTurn(next.turnId, next.text, next.from, next.attachments);
+    startTurn(next.turnId, next.text, next.from, next.attachments, next.model);
     // What the host has to say on this turn, asked now that the turn exists.
     const instructions = (next.options?.instructions?.() ?? []).filter((one) => one.trim() !== '');
     void send(next.turnId, next.text, next.model, next.attachments, instructions, next.handed);
@@ -339,7 +424,7 @@ export function createTurn(ctx: SessionContext): Turn {
   const endTurn = (
     turnId: string,
     ending: 'complete' | 'cancelled' | 'error',
-    failure: { errorType: string; message: string } = {
+    failure: Failure = {
       errorType: 'sendFailed',
       message: 'The ACP server did not answer',
     },
@@ -385,22 +470,29 @@ export function createTurn(ctx: SessionContext): Turn {
     ctx.active = undefined;
     if (ctx.mapping?.cost !== undefined) ctx.cumulative = ctx.mapping.cost.amount;
     ctx.mapping = undefined;
+    ctx.heldExecutorChunks.length = 0;
     ctx.cancelRequested = false;
-    if (ending === 'complete') emit('chat', { type: 'chat/turnComplete', turnId, duration });
+    if (ending === 'complete') {
+      answered();
+      emit('chat', { type: 'chat/turnComplete', turnId, duration });
+    }
     else if (ending === 'cancelled') emit('chat', { type: 'chat/turnCancelled', turnId, duration });
     else {
+      refusedSignIn(failure);
       const message = failure.message === '' ? 'The ACP server did not answer' : failure.message;
       if (!gone) ctx.error = message;
       emit('chat', {
         type: 'chat/error',
         turnId,
         duration,
-        part: { kind: 'error', error: { errorType: failure.errorType, message } },
+        part: { kind: 'error', error: { errorType: failure.errorType, message, ...(failure._meta === undefined ? {} : { _meta: failure._meta }) } },
       });
     }
     // A turn's end moves the stamp to its start plus its duration, as the
     // reducer's does; a turn a later one took the place of ends in no state.
     if (!gone) ctx.setModifiedAt(new Date(Date.parse(String(turn.startedAt)) + duration).toISOString());
+    // Refresh the account plan asynchronously after turn end, at most once a minute per account.
+    if (!ctx.disposed) void ctx.readAccountPlan().catch(() => {});
     // The turn handed behind this one runs whatever the ending: each send is its own.
     sendNext();
   };
@@ -422,6 +514,14 @@ export function createTurn(ctx: SessionContext): Turn {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeMapSessionEvents.ts#L568-L576
    */
   const stopReasonFor = (turnId: string, reason: StopReason): void => {
+    if (reason === 'end_turn') {
+      const executorFailure = ctx.takeHeldExecutorError();
+      if (executorFailure !== undefined) {
+        endTurn(turnId, 'error', plainFailure(executorFailure));
+        return;
+      }
+    }
+    ctx.flushHeldExecutorError();
     if (reason === 'cancelled') {
       endTurn(turnId, 'cancelled');
       return;
@@ -446,10 +546,15 @@ export function createTurn(ctx: SessionContext): Turn {
    * own, and one that reported neither says nothing, because what the updates
    * already sent stands.
    */
-  const saidUsage = (usage: Usage | null | undefined): void => {
+  const saidUsage = (usage: Usage | null | undefined, meta?: Record<string, unknown> | null): void => {
     const turn = ctx.active;
     const held = ctx.mapping;
     if (turn === undefined || held === undefined) return;
+    const reportedModel = quotaModelOf(meta);
+    if (reportedModel !== undefined && reportedModel !== ctx.reportedModel) {
+      ctx.reportedModel = reportedModel;
+      ctx.sayMeta();
+    }
     const num = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
     const wrote = num(usage?.cachedWriteTokens);
     const thought = num(usage?.thoughtTokens);
@@ -457,27 +562,39 @@ export function createTurn(ctx: SessionContext): Turn {
       ? undefined
       : { amount: held.cost.amount - (held.costAtStart ?? 0), currency: held.cost.currency };
     const filled = bag(bag(held.usage)._meta)['ahpd.context'];
+    const plans = ctx.planSnapshots();
+    const login = ctx.login?.id;
+    const model = reportedModel ?? ctx.activeModel();
+    const hasUsage = num(usage?.inputTokens) !== undefined
+      || num(usage?.outputTokens) !== undefined
+      || num(usage?.cachedReadTokens) !== undefined
+      || wrote !== undefined
+      || thought !== undefined
+      || price !== undefined
+      || filled !== undefined;
+    if (!hasUsage) return;
+    const metaBag: Bag = {
+      ...(wrote !== undefined ? { 'ahpd.cacheWriteTokens': wrote } : {}),
+      ...(thought !== undefined ? { 'ahpd.reasoningTokens': thought } : {}),
+      ...(price !== undefined ? { 'ahpd.cost': price } : {}),
+      ...(filled === undefined ? {} : { 'ahpd.context': filled }),
+      ...(plans === undefined ? {} : { quotaSnapshots: structuredClone(plans) }),
+      ...(login === undefined ? {} : { 'ahpd.connectors': [login] }),
+    };
     const said: Bag = {
       ...(num(usage?.inputTokens) !== undefined ? { inputTokens: num(usage?.inputTokens) } : {}),
       ...(num(usage?.outputTokens) !== undefined ? { outputTokens: num(usage?.outputTokens) } : {}),
       ...(num(usage?.cachedReadTokens) !== undefined ? { cacheReadTokens: num(usage?.cachedReadTokens) } : {}),
+      ...(model === undefined ? {} : { model }),
       /*
-       * Cache writes, thinking and the context window ride `_meta`, which is
-       * where the protocol carries a measurement it names no field for, and
-       * where the other backends already put them. The context is the one the
-       * updates already reported and this response knows nothing about, so it
-       * is kept rather than dropped at the turn's last word.
+       * Cache writes, thinking, the context window, the login connector and the
+       * account's plan windows ride `_meta`, which is where the protocol carries
+       * measurements it names no field for, and where the other backends already
+       * put them. The context is the one the updates already reported and this
+       * response knows nothing about, so it is kept rather than dropped at the
+       * turn's last word.
        */
-      ...(wrote !== undefined || thought !== undefined || price !== undefined || filled !== undefined
-        ? {
-            _meta: {
-              ...(wrote !== undefined ? { 'ahpd.cacheWriteTokens': wrote } : {}),
-              ...(thought !== undefined ? { 'ahpd.reasoningTokens': thought } : {}),
-              ...(price !== undefined ? { 'ahpd.cost': price } : {}),
-              ...(filled === undefined ? {} : { 'ahpd.context': filled }),
-            },
-          }
-        : {}),
+      ...(Object.keys(metaBag).length > 0 ? { _meta: metaBag } : {}),
     };
     if (Object.keys(said).length === 0) return;
     turn.usage = said;
@@ -495,6 +612,8 @@ export function createTurn(ctx: SessionContext): Turn {
    * nothing, so it leaves the flag down and the next turn opens with them.
    */
   let told = false;
+  /** Whether the fallback-to-first-prompt log line has already been written for this session. */
+  let loggedInstructions = false;
 
   /**
    * Instructions as the block that carries them: wrapped in a tag, and ended
@@ -529,10 +648,16 @@ export function createTurn(ctx: SessionContext): Turn {
    * `embeddedContext` does. A file the helper could not inline is named by its
    * path in the text, which the agent opens with its own tools if it has them.
    */
-  const blocksFor = async (
+  /** The last turn whose `_session/steering` returned `promptRequired`, so we do not loop while it finishes closing. */
+  let unsteerableTurnId: string | undefined;
+
+  /**
+   * Convert a message's text and attachments into ACP content blocks, obeying
+   * what `initialize` said the server accepts.
+   */
+  const contentBlocksFor = async (
     text: string,
     attachments: MessageAttachment[] | undefined,
-    instructions: string[],
   ): Promise<ContentBlock[]> => {
     const parts = await partsOf(text, attachments, {
       images: ctx.promptCapabilities?.image === true,
@@ -546,10 +671,6 @@ export function createTurn(ctx: SessionContext): Turn {
       },
     });
     const blocks: ContentBlock[] = [];
-    if (!told && start.instructions !== undefined && start.instructions.length > 0) {
-      blocks.push({ type: 'text', text: wrapped(start.instructions) });
-    }
-    if (instructions.length > 0) blocks.push({ type: 'text', text: wrapped(instructions) });
     for (const part of parts) {
       /*
        * An image goes as its bytes and its type, the two fields ACP requires of
@@ -579,6 +700,102 @@ export function createTurn(ctx: SessionContext): Turn {
     return blocks;
   };
 
+  const blocksFor = async (
+    text: string,
+    attachments: MessageAttachment[] | undefined,
+    instructions: string[],
+  ): Promise<ContentBlock[]> => {
+    const blocks: ContentBlock[] = [];
+    if (!told && !ctx.antigravity.systemPromptAppend && start.instructions !== undefined && start.instructions.length > 0) {
+      if (!loggedInstructions) {
+        loggedInstructions = true;
+        ctx.options.log?.(`${ctx.provider}: ${String(start.instructions.length)} instruction(s) for the model open the first prompt, because an ACP server keeps its own system prompt`);
+      }
+      blocks.push({ type: 'text', text: wrapped(start.instructions) });
+    }
+    if (instructions.length > 0) blocks.push({ type: 'text', text: wrapped(instructions) });
+    blocks.push(...await contentBlocksFor(text, attachments));
+    return blocks;
+  };
+
+  /**
+   * Move a pending steering message into the chat's queue when the server does
+   * not support `_session/steering` or rejects a steer attempt.
+   */
+  const queueSteer = (
+    id: string,
+    text: string,
+    from: MessageFrom | undefined,
+    attachments: MessageAttachment[] | undefined,
+  ): void => {
+    const message: Bag = {
+      text,
+      origin: from?.origin ?? { kind: 'user' },
+      ...(from?._meta === undefined ? {} : { _meta: from._meta }),
+      ...(from?.agent === undefined ? {} : { agent: from.agent }),
+      ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+    };
+    emit('chat', { type: 'chat/pendingMessageRemoved', kind: 'steering', id });
+    emit('chat', { type: 'chat/pendingMessageSet', kind: 'queued', id, message });
+  };
+
+  /**
+   * Hand a steering message to the running ACP turn through the pre-standard
+   * `_session/steering` extension when the server advertised support, or move
+   * it to the chat's queue when the server does not support steering.
+   */
+  const sendSteeringMessage: Turn['sendSteeringMessage'] = ({ id, text, attachments, from }) => {
+    if (ctx.disposed) return false;
+    // Wait until `initialize` has reported whether this server supports `_session/steering`.
+    if (ctx.steers === undefined) return false;
+    if (!ctx.steers) {
+      if (ctx.active === undefined) return false;
+      queueSteer(id, text, from, attachments);
+      return true;
+    }
+    const turn = ctx.active;
+    const connection = ctx.live;
+    const sessionId = ctx.acpSessionId;
+    if (turn === undefined || ctx.cancelRequested || connection === undefined || sessionId === undefined || ctx.mapping?.prompted !== true) {
+      return false;
+    }
+    const turnId = String(turn.id);
+    if (unsteerableTurnId === turnId) return false;
+    return (async (): Promise<boolean> => {
+      const blocks = await contentBlocksFor(text, attachments);
+      if (ctx.disposed || turn.state === 'cancelled' || ctx.cancelRequested) return true;
+      if (ctx.live !== connection || ctx.acpSessionId !== sessionId || ctx.active !== turn || ctx.mapping?.prompted !== true) {
+        return false;
+      }
+      try {
+        const reply = await connection.steer(sessionId, blocks);
+        const outcome = bag(reply).outcome;
+        if (outcome === 'injected' || outcome === 'startedNewTurn') {
+          if (!ctx.disposed && turn.state !== 'cancelled') {
+            emit('chat', { type: 'chat/pendingMessageRemoved', kind: 'steering', id });
+          }
+          return true;
+        }
+        if (outcome === 'promptRequired') {
+          unsteerableTurnId = turnId;
+          return false;
+        }
+        ctx.options.log?.(`${ctx.provider}: _session/steering for ${id} returned ${JSON.stringify(outcome ?? null)}; queuing instead`, 'warn');
+        if (!ctx.disposed && turn.state !== 'cancelled' && !ctx.cancelRequested) {
+          queueSteer(id, text, from, attachments);
+        }
+        return true;
+      }
+      catch (why: unknown) {
+        ctx.options.log?.(`${ctx.provider}: _session/steering failed for ${id}: ${messageOf(why)}; queuing instead`, 'warn');
+        if (!ctx.disposed && turn.state !== 'cancelled' && !ctx.cancelRequested) {
+          queueSteer(id, text, from, attachments);
+        }
+        return true;
+      }
+    })();
+  };
+
   /**
    * One turn: the prompt is sent, and what comes back ends it.
    *
@@ -603,7 +820,7 @@ export function createTurn(ctx: SessionContext): Turn {
      * error first, which fails a session still being created, then as what
      * `sendMessage` returned.
      */
-    const failed = (failure: { errorType: string; message: string }): void => {
+    const failed = (failure: Failure): void => {
       endTurn(turnId, 'error', failure);
       handed?.reject(new Error(failure.message));
     };
@@ -615,102 +832,184 @@ export function createTurn(ctx: SessionContext): Turn {
         failed({ errorType: 'sendFailed', message: refused });
         return;
       }
-      const held = await watched(ctx.open(), stoppable(beforePrompt));
-      connection = held.connection;
-      handed?.resolve();
-      const turn = ctx.active;
-      if (ctx.disposed || turn === undefined || String(turn.id) !== turnId) return;
-      if (ctx.cancelRequested) {
-        endTurn(turnId, 'cancelled');
+      // If the record names logins, verify at least one is ready and switch
+      // away from any login that closed, rotated, or began resting.
+      const notReady = ctx.unready();
+      if (notReady !== undefined) {
+        failed({ errorType: 'sendFailed', message: notReady });
         return;
       }
-      /*
-       * The turn's mapping, opened only now that the server has answered.
-       *
-       * Set after the open rather than before it, because everything the
-       * server sends while it is opening is the load's replay and belongs to no
-       * turn this bridge began. The cost baseline is read here too, so a turn
-       * counts from what the session had spent once the replay was counted in
-       * and not from what it had spent before.
-       */
-      ctx.mapping = mappingFor(turnId, turn.responseParts as Bag[]);
-      /*
-       * A model the server would not take ends the turn as a failed model
-       * selection, the stage VS Code's host names for it, and leaves the
-       * server running for the next turn.
-       * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L2232-L2235
-       */
-      try { await watched(ctx.changeModel(held, chosen), stoppable(beforePrompt)); }
-      catch (why: unknown) {
-        if (why instanceof StopGraceEnded) throw why;
-        endTurn(turnId, 'error', { errorType: 'modelSelectionFailed', message: messageOf(why) });
-        return;
+      if (ctx.usesLogins()) {
+        const desired = ctx.loginFor();
+        if (desired === undefined) {
+          failed({ errorType: 'sendFailed', message: ctx.unready() ?? 'No login this agent names is ready' });
+          return;
+        }
+        if (ctx.live !== undefined && (ctx.login?.id !== desired.id || ctx.login?.fingerprint !== desired.fingerprint)) {
+          const was = ctx.live;
+          ctx.live = undefined;
+          ctx.opening = undefined;
+          ctx.switchingLogin = true;
+          void was.close().catch(() => {});
+        }
+        ctx.login = desired;
+        ctx.syncPlanKey();
       }
-      const blocks = await blocksFor(text, attachments, instructions);
-      if (ctx.active !== turn) return;
-      if (ctx.cancelRequested) {
-        endTurn(turnId, 'cancelled');
-        return;
+      else if (ctx.login !== undefined) {
+        const was = ctx.live;
+        ctx.live = undefined;
+        ctx.opening = undefined;
+        ctx.login = undefined;
+        ctx.syncPlanKey();
+        void was?.close().catch(() => {});
       }
-      ctx.mapping.prompted = true;
-      const response = await watched(held.connection.prompt(held.sessionId, blocks), stoppable(promptLook(held.connection, performance.now())));
-      // The parts the host was still keeping are the turn's, said before it ends.
-      await ctx.keeping;
-      told = true;
-      saidUsage(response.usage);
-      stopReasonFor(turnId, response.stopReason);
-    }
-    catch (why: unknown) {
-      // The opening is cleared so the next turn spawns a server again rather
-      // than awaiting a promise that will never resolve, and the connection is
-      // closed so the failed attempt does not leave a subprocess behind. An
-      // opening a stop gave up on has its server on `live` alone.
-      const left = connection ?? ctx.live;
-      ctx.opening = undefined;
-      ctx.live = undefined;
-      void left?.close();
-      // A stop the server never answered ends the turn as the stop asked.
-      if (why instanceof StopGraceEnded) {
-        ctx.options.log?.(`${ctx.provider}: turn ${turnId} ended as cancelled: the server did not answer the stop within ${ctx.options.stopGraceMs ?? STOP_GRACE_MS} ms`, 'warn');
-        endTurn(turnId, 'cancelled');
-        return;
+
+      for (;;) {
+        connection = undefined;
+        const previousSessionId = ctx.acpSessionId;
+        try {
+          const held = await watched(ctx.open(), stoppable(beforePrompt));
+          connection = held.connection;
+          handed?.resolve();
+          if (previousSessionId !== undefined && held.sessionId !== previousSessionId) {
+            // Switched to a fresh conversation on another login's isolated store.
+            told = false;
+          }
+          const turn = ctx.active;
+          if (ctx.disposed || turn === undefined || String(turn.id) !== turnId) return;
+          if (ctx.cancelRequested) {
+            endTurn(turnId, 'cancelled');
+            return;
+          }
+          /*
+           * The turn's mapping, opened only now that the server has answered.
+           *
+           * Set after the open rather than before it, because everything the
+           * server sends while it is opening is the load's replay and belongs to no
+           * turn this bridge began. The cost baseline is read here too, so a turn
+           * counts from what the session had spent once the replay was counted in
+           * and not from what it had spent before.
+           */
+          ctx.mapping = mappingFor(turnId, turn.responseParts as Bag[]);
+          /*
+           * A model the server would not take ends the turn as a failed model
+           * selection, the stage VS Code's host names for it, and leaves the
+           * server running for the next turn.
+           * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L2232-L2235
+           */
+          try { await watched(ctx.changeModel(held, chosen), stoppable(beforePrompt)); }
+          catch (why: unknown) {
+            if (why instanceof StopGraceEnded) throw why;
+            endTurn(turnId, 'error', { errorType: 'modelSelectionFailed', message: messageOf(why) });
+            return;
+          }
+          const blocks = await blocksFor(text, attachments, instructions);
+          if (ctx.active !== turn) return;
+          if (ctx.cancelRequested) {
+            endTurn(turnId, 'cancelled');
+            return;
+          }
+          ctx.mapping.prompted = true;
+          const response = await watched(held.connection.prompt(held.sessionId, blocks), stoppable(promptLook(held.connection, performance.now())));
+          // The parts the host was still keeping are the turn's, said before it ends.
+          await ctx.keeping;
+          if (response.stopReason === 'end_turn') {
+            const executorFailure = ctx.takeHeldExecutorError();
+            if (executorFailure !== undefined) {
+              if (ctx.login !== undefined) throw new Error(executorFailure.message);
+              endTurn(turnId, 'error', executorFailure.verification === true ? await verificationFailure(executorFailure) : plainFailure(executorFailure));
+              return;
+            }
+          }
+          const used = ctx.login;
+          told = true;
+          saidUsage(response.usage, response._meta);
+          stopReasonFor(turnId, response.stopReason);
+          if (turn.state === 'complete') ctx.answeredLogin(used);
+          return;
+        }
+        catch (why: unknown) {
+          const turn = ctx.active;
+          const hasVisibleOutput = (Array.isArray(turn?.responseParts) && (turn.responseParts as Bag[]).length > 0)
+            || (ctx.mapping?.calls.size ?? 0) > 0;
+          // The opening is cleared so the next turn spawns a server again rather
+          // than awaiting a promise that will never resolve, and the connection is
+          // closed so the failed attempt does not leave a subprocess behind. An
+          // opening a stop gave up on has its server on `live` alone.
+          const left = connection ?? ctx.live;
+          ctx.opening = undefined;
+          ctx.live = undefined;
+          void left?.close();
+          // A stop the server never answered ends the turn as the stop asked.
+          if (why instanceof StopGraceEnded) {
+            ctx.options.log?.(`${ctx.provider}: turn ${turnId} ended as cancelled: the server did not answer the stop within ${ctx.options.stopGraceMs ?? STOP_GRACE_MS} ms`, 'warn');
+            endTurn(turnId, 'cancelled');
+            return;
+          }
+          // If this turn ran on an `acp-login`, evaluate failover or refusal.
+          const decision = ctx.handleLoginFailure(turnId, why, hasVisibleOutput);
+          if (decision?.action === 'failover') {
+            ctx.mapping = undefined;
+            ctx.login = decision.next;
+            ctx.syncPlanKey();
+            ctx.switchingLogin = true;
+            if (ctx.disposed || ctx.cancelRequested) {
+              endTurn(turnId, 'cancelled');
+              return;
+            }
+            continue;
+          }
+          if (decision?.action === 'refused') {
+            failed({ errorType: 'authRequired', message: decision.message });
+            return;
+          }
+          if (decision?.action === 'exhausted') {
+            failed({ errorType: 'sendFailed', message: decision.message });
+            return;
+          }
+          /*
+           * A server that wants to be signed in says so with its own error, and
+           * the turn ends as that rather than as a failure nobody can act on: the
+           * sentence names the `authMethods` the server's `initialize` answer
+           * offered, because a client is not sent back to the server for them and
+           * `authenticate` takes an id out of that list.
+           */
+          const authentication = ctx.authenticationFailure(why);
+          if (authentication !== undefined) {
+            failed(authentication);
+            return;
+          }
+          /*
+           * The failure's own words, typed as the failed send VS Code's host names,
+           * and whatever the server said on stderr rides on it, because an exit
+           * code is rarely why and the trace under it is, and a person on a client
+           * cannot read the daemon's log. Read from the connection this turn
+           * prompted: a server that died is already off `live`, which is exactly
+           * the case a person most wants the trace for. A record whose
+           * `stderrTail` is `log` leaves the trace to the log alone, as VS Code's
+           * agents log a runtime's stderr.
+           * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L2564-L2574
+           */
+          const said = messageOf(why);
+          /*
+           * A server that never answered the open was let go of before this turn
+           * heard why, so its trace is read from the server that open spawned.
+           */
+          const opened = connection === undefined ? ctx.failedOpen : undefined;
+          ctx.failedOpen = undefined;
+          const traced = connection ?? opened?.connection;
+          const tail = traced === undefined || ctx.options.stderrTail === 'log' ? '' : await traced.stderrTail();
+          // A server on this host that never opened the session is named by what it
+          // ran, and not where the record keeps the trace from clients.
+          const ran = opened?.path === undefined || ctx.options.stderrTail === 'log' ? '' : `\n${opened.command} was started with PATH ${opened.path}`;
+          failed({
+            errorType: 'sendFailed',
+            message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}`,
+            ...(why instanceof SignInRefused ? { signedOut: true as const } : {}),
+          });
+          return;
+        }
       }
-      /*
-       * A server that wants to be signed in says so with its own error, and
-       * the turn ends as that rather than as a failure nobody can act on: the
-       * sentence names the `authMethods` the server's `initialize` answer
-       * offered, because a client is not sent back to the server for them and
-       * `authenticate` takes an id out of that list.
-       */
-      const authentication = ctx.authenticationFailure(why);
-      if (authentication !== undefined) {
-        failed(authentication);
-        return;
-      }
-      /*
-       * The failure's own words, typed as the failed send VS Code's host names,
-       * and whatever the server said on stderr rides on it, because an exit
-       * code is rarely why and the trace under it is, and a person on a client
-       * cannot read the daemon's log. Read from the connection this turn
-       * prompted: a server that died is already off `live`, which is exactly
-       * the case a person most wants the trace for. A record whose
-       * `stderrTail` is `log` leaves the trace to the log alone, as VS Code's
-       * agents log a runtime's stderr.
-       * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L2564-L2574
-       */
-      const said = messageOf(why);
-      /*
-       * A server that never answered the open was let go of before this turn
-       * heard why, so its trace is read from the server that open spawned.
-       */
-      const opened = connection === undefined ? ctx.failedOpen : undefined;
-      ctx.failedOpen = undefined;
-      const traced = connection ?? opened?.connection;
-      const tail = traced === undefined || ctx.options.stderrTail === 'log' ? '' : await traced.stderrTail();
-      // A server on this host that never opened the session is named by what it
-      // ran, and not where the record keeps the trace from clients.
-      const ran = opened?.path === undefined || ctx.options.stderrTail === 'log' ? '' : `\n${opened.command} was started with PATH ${opened.path}`;
-      failed({ errorType: 'sendFailed', message: `${said}${ran}${tail === '' ? '' : `\n${tail}`}` });
     }
     finally {
       // A turn that ended any other way leaves its server holding the session.
@@ -718,5 +1017,5 @@ export function createTurn(ctx: SessionContext): Turn {
     }
   };
 
-  return { sendMessage, endTurn, openOwnTurn, endOwnTurn };
+  return { sendMessage, endTurn, openOwnTurn, endOwnTurn, sendSteeringMessage };
 }

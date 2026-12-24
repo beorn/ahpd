@@ -244,6 +244,8 @@ export const createTurns = (ctx: SessionContext): Turns => {
    * would escape every handler and take the daemon and every other session
    * with it; answered, it is one failed turn with the reason on it.
    */
+  /** The turn the chat's sandbox was last prepared for. */
+  let sandboxFor: string | undefined;
   const runTurn = (
     turnId: string,
     input: string | ((agent: CofoldAgent) => Promise<(TextPart | ImagePart)[]>),
@@ -256,6 +258,16 @@ export const createTurns = (ctx: SessionContext): Turns => {
     // is let go first: this message took the place of resuming its turn.
     if (ctx.paused !== undefined) {
       void ctx.dropPaused().then(() => { runTurn(turnId, input, values, reference, mapping, instructions); });
+      return;
+    }
+    // The chat's sandbox prepared first, once per turn, so its shell runs inside it.
+    const preparing = sandboxFor === turnId ? undefined : ctx.prepareSandbox();
+    sandboxFor = turnId;
+    if (preparing !== undefined) {
+      void preparing.then(
+        () => { runTurn(turnId, input, values, reference, mapping, instructions); },
+        (error: unknown) => { void ctx.apply(mapping, turnId, turnFailure(turnId, 'sendFailed', error)); },
+      );
       return;
     }
     let agent: CofoldAgent;

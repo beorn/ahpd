@@ -16,6 +16,8 @@ decisions:
   - decisions/agent-package-only-when-it-brings-a-runtime.md
   - decisions/an-acp-agents-terminal-in-a-machine-runs-in-the-machine.md
 refs:
+  - "[code://packages/sdk/src/agents/channel.ts](../../packages/sdk/src/agents/channel.ts) - the agents channel asks `missingProgram`, raises the `program` alert, and offers `install`, `login`, `loginCode`, `verify` and `logout`"
+  - "[code://packages/agent-acp/src/install.ts](../../packages/agent-acp/src/install.ts) - one run of a shipped install line"
   - "[code://packages/agent-claude/src/options.ts#L27-L36](../../packages/agent-claude/src/options.ts#L27-L36) - `Declaration`, one Claude option with its schema and its place"
   - "[code://packages/agent-claude/src/options.ts#L156](../../packages/agent-claude/src/options.ts#L156) - `DECLARED`, the options a session and a preset share"
   - "[code://packages/agent-claude/src/options.ts#L216-L232](../../packages/agent-claude/src/options.ts#L216-L232) - `presetSchema`, a preset held to the same declarations"
@@ -129,7 +131,7 @@ WHEN the record names no login, or a client pushed a key
 THEN the session runs on the agent's own credential, or on that key.
 WHEN the record names logins and none of them is open
 THEN the turn is refused, and the refusal names each one.
-WHEN a request fails with `rate_limit`, `server_error` or `overloaded` before the turn showed anything
+WHEN a request fails with `rate_limit`, `server_error`, `overloaded` or `billing_error` before the turn showed anything
 THEN the turn runs again on the next login it has not tried, with its prompt sent once more
 AND a new CLI resumes the conversation at the end of the turn before it
 AND with no turn before it, the conversation starts over under its id.
@@ -141,10 +143,12 @@ WHEN a request fails with `authentication_failed`, `oauth_org_not_allowed` or `v
 THEN the turn ends with `Claude refused login <id> (<kind>)`, and no other login is tried.
 WHEN a `rejected` `rate_limit_event` names a reset before the failure
 THEN the login rests for every session until then, and a put of the login ends the rest.
+WHEN a `billing_error` names no reset
+THEN the login rests for 15 minutes, since its credit will not come back within one turn.
 WHEN no login is left to try
 THEN the turn ends with the last failure and the first login back, with when
 AND a turn that starts with every open login resting ends at once the same way.
-WHEN a request fails with any other error, `billing_error` and `account_on_hold` among them
+WHEN a request fails with any other error, `account_on_hold` among them
 THEN the turn ends as it did before.
 WHEN a login fails
 THEN the plugin logs the CLI's words and asks the host to check that connector.
@@ -306,6 +310,17 @@ THEN it says it can read files, write files or open terminals only when it has a
 AND the file and terminal handlers use `Start.resources` and `Start.terminals`.
 The reason: a capability without a handler is a request that nobody answers.
 
+### ACP steering uses `_session/steering` or queues
+
+WHEN an ACP server's `initialize` response sets `_meta.steering.supported` to `true`
+AND a steering message reaches a running turn
+THEN the backend sends `_session/steering` with `idleBehavior: 'promptRequired'`
+AND removes the pending steering message when the server answers `injected` or `startedNewTurn`
+AND hands the message back to run as the next turn when the server answers `promptRequired`.
+WHEN the server did not advertise steering support, or `_session/steering` fails
+THEN the backend moves the steering message into the chat's queue so it runs after the active turn.
+The reason: ACP v1 exposes steering only through the pre-standard `_session/steering` extension, and servers without it still accept queued follow-ups.
+
 ### An ACP server's options
 
 WHEN an ACP server names its session config options
@@ -316,10 +331,173 @@ AND a value that the server moves is said with `session/configChanged`.
 WHEN the server names a `thought_level` option for the model that it runs on
 THEN that model's row has a `configSchema` with those levels as its `thinkingLevel`, in VS Code's property
 AND the agent keeps those levels for its later sessions
-AND a turn whose model selection names one of those levels runs at it
+AND a turn whose model selection names one of those levels runs at it and keeps that selection on its turn record
 AND any other turn runs at the session's value of the control.
+WHEN a session starts with `model` and another option, or with `thinkingLevel` or `effortLevel`
+THEN `model` is sent before other options
+AND `thinkingLevel` or `effortLevel` sets the server's `thought_level` option when the explicit `<provider>.<id>` key is absent.
 The reason: no action changes a schema that a client was served.
 VS Code's Codex agent takes the effort of a turn from its model selection, and then from the setting of its session.
+
+### An ACP agent's program is missing
+
+WHEN the host cannot find an ACP record's command on the PATH the agent runs with, or at the absolute path it names
+THEN the record's row reads `unavailable`, with an `error` alert whose `ref` is `program`
+AND the alert says `<program> is not installed: <line>`, with the record's own install line, then its page, then its shipped row's
+AND the record stays in the root agent list
+AND a session on this host is refused at its start with the same sentence.
+WHEN a session's own `computer` setting places it in a machine
+THEN the host's PATH is not asked, whatever the record's `machine` block says.
+WHEN a row is sent, a check runs, an install ends, or 30 seconds pass while a program is missing
+THEN the host asks again, and a program found reads `ready` without a restart.
+The reason: a record that cannot start must say what it lacks, as plan [a missing command is not ready](../plans/acp/20261206-0346-a-missing-command-is-not-ready/plan.md) asks.
+
+### An ACP agent installs its program on request
+
+WHEN a record runs its shipped row's own command and that command is missing
+THEN the row offers `install`, which needs `config:change`
+AND the operation runs the row's line from `knownAgents` for this system once, never the record's `install` text
+AND the run has the daemon's child environment allowlist and a limit of 10 minutes, which ends its process group
+AND the line runs in a host terminal the caller owns
+AND only the owner, the root connection and a holder of `*:*` may list, open, type into or dispose it
+AND the terminal stays once the line exits, until the next install of the record, its removal, a dispose or a restart
+AND the row carries `operation: { id: 'install', status: 'running' }` while the line runs
+AND the caller is sent `root/progress` under a token of the run's own, the title first
+AND each next frame says the last line written, with each secret replaced
+AND a last frame with `total` closes the token on success and on failure
+AND each frame names the terminal in `_meta`
+AND the answer carries the exit code, the last 8000 characters of output with each credential value replaced, the terminal and the token
+AND the record is checked again.
+WHEN the host has no terminal store
+THEN the line runs once with no terminal and no stdin, and the first and the last frame are still sent.
+WHEN a record runs a command of its own
+THEN it offers no install.
+The reason: the line is a vendor's script from the internet, and a record's text is its owner's to edit.
+The terminal shows what the script writes, as plan [an install shows its progress and its terminal](../plans/acp/20261207-0752-an-install-shows-its-progress-and-terminal/plan.md) asks.
+
+### An ACP agent signs in from a client
+
+WHEN a record is on, runs its shipped row's own command, finds it, and the row names a sign-in
+AND the host has a terminal store
+THEN the row offers `login`, which needs `config:change` and asks a confirmation
+AND the operation runs the program with the row's arguments, never the record's text
+AND the run has the record's environment over the child environment allowlist, and a limit of 10 minutes that ends its process group
+AND the program runs in a host terminal the caller owns, with the echo off on POSIX
+AND the answer comes once a link is read, the program exits, or 30 seconds pass
+AND it names the terminal, the token, and the first `https:` link whose host the row names, with no user name, password or port
+AND the frames are an install's, with the link and `x-ahpd.code` in `_meta`
+AND the row carries `operation: { id: 'login', status: 'running' }` while it runs
+AND a second sign-in of the record while one runs is refused.
+WHEN the row says the sign-in reads a code
+THEN the row offers `loginCode` while it runs, with a `code` input marked `secret` and `writeOnly`
+AND only the caller who started the sign-in may send it, and anybody else is refused `-32009`
+AND a code that is not one line of at most 8192 characters is refused
+AND the terminal writes `<secret>` for the code in what it keeps and sends, before the code and Enter are typed
+AND the code is in no log line, answer, alert, frame or `--wire` capture.
+WHEN the program exits 0
+THEN the `login` alert is dropped and the agent is checked again.
+WHEN it fails or runs past its limit
+THEN a `login` alert says the last line, every secret and the code replaced.
+The reason: a person signs an agent in with no shell on the host, as plan [an agent signs in with a link](../plans/acp/20261207-1713-an-agent-signs-in-with-a-link/plan.md) asks.
+
+### A login reads the agent again
+
+WHEN a `login` exits 0, or an `install` ends well
+THEN the host probes the agent it serves for the record again
+AND sends `root/agentsChanged` with what the probe answers.
+The reason: the check a login runs builds a backend of its own, and a client's page would show the old models and account until a session opened the agent, as plan [a login reads the agent again](../plans/acp/20261208-0015-a-login-refreshes-and-verification-links/plan.md) asks.
+
+### An ACP agent's account waits on a verification
+
+WHEN a record runs its shipped row's own command, finds it, and the row names a verification
+AND a turn's only answer is the program's word that the account waits, or a probe reads it
+THEN the row's command is run once, for at most 8 seconds, and a link is read from its output only when the output holds the row's words
+AND the link is the first `https:` link whose host the row names, with no user name, password or port
+AND the row carries a `verify` alert with `operation: 'verify'` and no link, while a link was read
+AND the row offers `verify`, which needs `config:change`, reads the command again and answers the link to its caller alone
+AND the turn ends `authRequired`, with a sentence and the link in the error's `_meta["x-ahpd.link"]`, never in the message
+AND the link is in no log line, alert or problem line, and the `--wire` capture writes its query as `<redacted>`.
+WHEN a turn completes, or the command exits 0
+THEN the `verify` alert is dropped
+AND a `verify` that reads it verified has the host probe the agent again.
+WHEN the turn runs on an `acp-login` connector
+THEN it fails over as an executor error does, and reads no verification.
+The reason: a person reads "⚠ Verification Required" in a chat and nothing else, as plan [a login reads the agent again](../plans/acp/20261208-0015-a-login-refreshes-and-verification-links/plan.md) asks.
+
+### An agent's row says its sign-in state
+
+WHEN a record's shipped row names a sign-in and its program is found
+THEN its row carries `signIn`, `required`, `verify` or `ready`, once anything is known, and none before
+AND every record that runs the same program carries the same state
+AND `login` stays in its `operations` as it was offered before
+AND `verify` is in its `operations` only while `signIn` is `verify`
+AND `logout` is in its `operations` only while `signIn` is `ready` or `verify` and the initialize facts say the program takes ACP `logout`.
+WHEN a `login` exits 0, the verification read exits 0 or finds neither a failure nor a page, or a turn on no `acp-login` connector completes
+THEN `signIn` is `ready`.
+WHEN a `login` fails, the verification read holds the row's `signedOut` words, or a turn on no `acp-login` connector ends `authRequired`, meets a refused `authenticate` or fails saying "Authentication required"
+THEN `signIn` is `required`.
+WHEN the verification read finds a page
+THEN `signIn` is `verify`.
+WHEN a `logout` answers ok
+THEN `signIn` is `required`, and the check it runs reads the account again.
+The reason: a client offers one main action by the agent's sign-in state, and a person signs in again from the row's menu, as plan [an agent says its sign-in state](../plans/acp/20261208-0321-an-agent-says-its-sign-in-state/plan.md) asks.
+
+### An ACP agent signs its program out
+
+WHEN a record is on, runs its shipped row's own command, finds it, and its initialize facts say the program takes ACP `logout`
+AND its `signIn` is `ready` or `verify`
+THEN the row offers `logout`, labelled Sign out, which needs `config:change` and asks a confirmation
+AND the operation runs the program with the row's arguments and environment, never the record's text
+AND it asks `initialize`, sends ACP `logout`, and closes the process with everything it started, within 20 seconds
+AND it signs out the daemon user's own account, never an `acp-login` connector's profile
+AND a second sign-out of the record while one runs is refused.
+WHEN the sign-out answers ok
+THEN the `verify` and `logout` alerts are dropped, `signIn` is `required`, and the host probes the agent again.
+WHEN it fails or runs past its limit
+THEN a `logout` alert says the host's short reason, `timed out`, `exited with code N`, `could not start` or `refused`, and never what the program wrote
+AND `signIn` stays as it was.
+The reason: a person signs its program out from the row, and the sign-in is the daemon's, as plan [a start reads two agents at once, and a row signs out](../plans/acp/20261208-0929-a-start-reads-two-and-a-row-signs-out/plan.md) asks.
+
+### An ACP agent's row reads its models
+
+WHEN a record runs its shipped row's own command, finds it, and the row names a model reader
+THEN the agent's probe runs the reader's command once, for at most 8 seconds, and answers the models it lists
+AND each level the row names is folded off an id and a name, so the ids are the ones a session's `model` option lists
+AND folded levels are kept as that model's `thinkingLevel` `configSchema` and seed the agent until a live session reports that model's own levels
+AND a line with no name is its own name, so `opencode models` and `kilo models` answer the session's ids unchanged
+AND an exit other than 0 answers no models, and the host keeps what it had.
+WHEN the row names no model reader
+THEN the probe answers no models, and the models come from a session.
+The reason: ACP names models only on `session/new`, and a page showed "Models 0" after a sign-in until a session opened the agent.
+
+### An ACP agent's row reads its local stats
+
+WHEN a record runs its shipped row's own command, finds it, and the row names a stats reader
+THEN the agent's probe runs the reader's command once, with the usage read's limit and environment, and keeps its lines per program
+AND each line is a label and a value
+AND an exit other than 0, output with no line, or a parse that throws keeps the lines read before.
+WHEN the row names no stats reader
+THEN the probe runs no stats command, and the view draws no Stats line.
+WHEN the agent's page draws a program with lines
+THEN it draws them as a list of label and value lines under a Stats title, and no gauge.
+The reason: `opencode stats` and `kilo stats` report local counts, cost and tokens, not a plan's windows, so a Progress gauge has no maximum to draw.
+
+### An ACP agent's view says what its program is
+
+WHEN a record runs its shipped row's own command, finds it, and its probe runs
+THEN the probe spawns the program once with the row's own arguments, asks `initialize` and nothing else, and closes it within 20 seconds
+AND the verification, model and usage reads keep their 8 seconds
+AND at most two initialize reads run at once, at a start and at any other probe
+AND a read that misses writes one log line naming the agent and the reason, `timed out`, `exited with code N` or `could not start`, and never what the program wrote
+AND it keeps the agent's name, title and version, the protocol version, the capabilities and each sign-in method's id, name, type and description, and no `_meta`, no terminal method's arguments or environment
+AND records that run the same program share one read and its answer.
+WHEN the row names a usage read
+THEN the probe runs its command once, shared with the verification read when both name the same arguments, and keeps the windows of an exit 0.
+WHEN the record runs another command than its row's
+THEN the probe spawns nothing for these reads, and the view shows no line of a row.
+WHEN a client opens the agent's page
+THEN the view shows the last facts read, and nothing is read.
+The reason: a person sees what an ACP agent is, its sign-in and its usage before any session, as plan [an agent shows what initialize says](../plans/acp/20261208-0526-an-agent-shows-what-initialize-says/plan.md) asks.
 
 ### Start carries the host's files, shells and tools
 
@@ -332,13 +510,14 @@ AND `Start.toolsServer` opens an MCP endpoint for the host tools, when the host 
 AND `Start.terminalOutputs` keeps an output under a key of the backend, when the session store keeps a folder for the session.
 The reason: a session that asked for a machine must not run the agent's commands on the host. A machine path is not a folder the host has - decision [an-acp-agents-terminal-in-a-machine-runs-in-the-machine](../decisions/an-acp-agents-terminal-in-a-machine-runs-in-the-machine.md).
 
-### `ask_user` reaches every backend but Claude
+### `ask_user` reaches every backend without a native question tool
 
 WHEN the host contributes its `ask_user` tool
-THEN a pi or ACP session is offered it, and a call puts the questions on the chat and waits for the person's answer
+THEN a pi or non-Antigravity ACP session is offered it, and a call puts the questions on the chat and waits for the person's answer
 AND a cofold session is offered the host's `ask_user` in place of cofold's own tool of that name
-AND a Claude session is not offered it, because this backend keeps its own question tool for now
-The reason: a request the host holds is settled by the host, and only it can send `chat/inputRequested` for the chat the session runs in. Leaving Claude its own tool is a deferred change, in the plan `host/20261103-1620-an-agent-asks-the-person`.
+AND a Claude or Antigravity session is not offered it, because each keeps its own native question tool.
+The reason: a request the host holds is settled by the host, and only it can send `chat/inputRequested` for the chat the session runs in.
+Antigravity runs `ask_question` over ACP `elicitation/create` with no timeout, while its MCP client aborts blocking `tools/call` requests at three minutes.
 ### A backend takes the host's shell, or keeps its own
 
 WHEN the root config sets `enableCustomTerminalTool`, the host is not Windows, and the host has a terminal store

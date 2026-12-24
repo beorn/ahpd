@@ -582,6 +582,17 @@ export const moveSecrets = async (options: MoveSecretsOptions): Promise<Record<s
       if (mine) await forget(vault, was, id, problem);
       continue;
     }
+    /*
+     * A null the schema took, as an agent's `env` takes one to unset a
+     * variable, is kept as written: it holds no value to keep in the vault,
+     * and a secret the field held before goes, as for a field left out. A
+     * field whose schema refuses null never gets here: the check before the
+     * move refused it.
+     */
+    if (value === null) {
+      if (mine) await forget(vault, was, id, problem);
+      continue;
+    }
     const named = secretRef(value);
     if (named !== undefined) {
       /*

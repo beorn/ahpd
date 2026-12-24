@@ -902,9 +902,10 @@ describe('what a session tool asks of the turn it runs in', () => {
     expect(said(await call('create_session', { relationship: 'currentSession', title: 'Grandchild', prompt: 'go' }, child)))
       .toMatch(/^Chat created in the current session/);
     // And not a thing more: a session the member does not own is not theirs to
-    // delete, and the child is refused it exactly as the member is.
+    // name at all, and the child is refused it exactly as the member is, in the
+    // host's own words for the grant it lacks.
     expect(said(await call('delete_session', { session: theirs.held }, child)))
-      .toBe("Only the session's owner can delete it.");
+      .toBe('member may not session:others here');
   });
 
   it('gives a chat of the current session a folder of its own, which the session lists', async () => {
@@ -1087,7 +1088,7 @@ describe('what a session tool asks of the turn it runs in', () => {
     // made, and one the member may not is refused as the member is refused it.
     expect(said(await call('rename_chat', { title: 'Woken' }, woken))).toBe('Renamed chat to "Woken".');
     expect(said(await call('delete_session', { session: theirs.held }, woken)))
-      .toBe("Only the session's owner can delete it.");
+      .toBe('member may not session:others here');
   });
 
   it('asks nobody where there is no users directory, and the tools act as they did', async () => {
@@ -2190,6 +2191,32 @@ describe('a tool a person calls with no session', () => {
     if (rename === undefined) throw new Error('no rename_chat');
     const answered = await rename.handler({ title: 'Woken by a person' });
     expect(answered.isError).toBeFalsy();
+  });
+
+  it('reaches another person\'s session only with session:others, as a client does', async () => {
+    const users = directory({ member: MEMBER, other: MEMBER, guest: GUEST, admin: ['*:*'] });
+    const { host } = hosting([], undefined, undefined, { users });
+    // One session of the member's, opened the ordinary way.
+    const client = host.accept(peer());
+    await hello(client, 'member');
+    await signIn(client, 'member');
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/inbox', provider: 'claude' } });
+    await settle(8);
+    await answeredFirst(client, 'ahp-session:/inbox');
+    // Another member's agent and a guest's are refused it in the host's words:
+    // no read and no message.
+    const other = await principal(users, 'other');
+    await expect(run(host, { principal: other }, 'get_session_context', { session: 'ahp-session:/inbox' }))
+      .rejects.toThrow('other may not session:others here');
+    await expect(run(host, { principal: other }, 'send_message', { session: 'ahp-session:/inbox', message: 'let me in' }))
+      .rejects.toThrow('other may not session:others here');
+    await expect(run(host, { principal: await principal(users, 'guest') }, 'get_session_context', { session: 'ahp-session:/inbox' }))
+      .rejects.toThrow('guest may not session:others here');
+    // The owner reads it, and so does a person who holds session:others.
+    await expect(run(host, { principal: await principal(users, 'member') }, 'get_session_context', { session: 'ahp-session:/inbox' }))
+      .resolves.toContain('inbox');
+    await expect(run(host, { principal: await principal(users, 'admin') }, 'get_session_context', { session: 'ahp-session:/inbox' }))
+      .resolves.toContain('inbox');
   });
 
   it('says who made the call, and that no session did', async () => {

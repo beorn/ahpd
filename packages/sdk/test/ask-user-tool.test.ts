@@ -174,4 +174,29 @@ describe('ask_user', () => {
     await expect(refused()).rejects.toThrow('multiSelect needs options');
     expect(requests()).toEqual([]);
   });
+
+  it('cancels and withdraws a waiting question when the caller signal aborts', async () => {
+    const { tool, begin, requests, p } = await serving();
+    await begin();
+    const controller = new AbortController();
+    const pending = tool().run?.({
+      questions: [{ id: 'scope', question: 'What should I work on?' }],
+    }, { signal: controller.signal });
+    await settle();
+    const asked = requests();
+    expect(asked).toHaveLength(1);
+    const requestId = String(asked[0]?.id ?? '');
+
+    controller.abort();
+    expect(await pending).toBe('The person cancelled the question.');
+    await settle();
+    const completed = actions(p)
+      .filter((one) => one.action.type === 'chat/inputCompleted')
+      .map((one) => one.action);
+    expect(completed).toContainEqual({
+      type: 'chat/inputCompleted',
+      requestId,
+      response: 'cancel',
+    });
+  });
 });

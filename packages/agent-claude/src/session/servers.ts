@@ -3,7 +3,7 @@ import type { Bag } from '@ahpd/sdk';
 import { bag, list, str } from './common.js';
 import type { SessionContext } from './context.js';
 import { isClaudeAccountSetUp } from '../logins.js';
-import { protectedResource, urlOf } from '../mcp.js';
+import { protectedResource, unsignedRefusal, urlOf } from '../mcp.js';
 import { flagSettingsOf } from '../options.js';
 import { SDK_DEFAULT_MODEL_VALUE, thinkingFor } from './config.js';
 import { isHostInjectedMcpServerName } from './clienttools.js';
@@ -270,27 +270,58 @@ export function createServers(ctx: SessionContext): Servers {
   };
 
   /**
+   * The failure each remote server was last asked about unsigned, by name, so
+   * a status read again with the same failure asks the server nothing more.
+   */
+  const probed = new Map<string, string>();
+
+  /**
    * Ask each server that needs signing in where to sign in.
    *
    * Only the remote ones: a stdio server has no URL, so there is no protected
    * resource to describe and it stays an error. Cached by name, because the
    * status is re-read on every refresh and the metadata does not move: a
    * signed-in server that asks again waits under what it published before.
+   *
+   * A server the CLI reports `needs-auth` needs one. So does a remote server
+   * it reports `failed` that refuses a request with no token: the CLI runs its
+   * own OAuth on a 401, and an authorization server with no dynamic client
+   * registration, GitHub's among them, fails it there, or a discovery that
+   * outlasts the CLI's connect bound times it out. A sign-in from the client
+   * puts an `Authorization` header on the server, and with one set the CLI
+   * runs no OAuth of its own, so the header is what reaches the server.
    */
   const discover = async (servers: unknown[]): Promise<void> => {
     await Promise.all(servers.map(async (raw) => {
       const server = bag(raw);
       const name = str(server.name);
-      if (name === undefined || str(server.status) !== 'needs-auth' || wanted.has(name)) return;
+      const status = str(server.status);
+      if (name === undefined || wanted.has(name)) return;
+      if (status !== 'needs-auth' && status !== 'failed') {
+        probed.delete(name);
+        return;
+      }
+      const config = ctx.mcpServers[name] ?? server.config;
+      const url = urlOf(config);
+      let metadataUrl: string | undefined;
+      if (status === 'failed') {
+        if (url === undefined) return;
+        const failure = str(server.error) ?? '';
+        if (probed.get(name) === failure) return;
+        probed.set(name, failure);
+        const headers = bag(bag(config).headers);
+        const refusal = await unsignedRefusal(url, headers);
+        if (refusal === undefined) return;
+        metadataUrl = refusal.metadataUrl;
+      }
       const before = signedIn.get(name);
       if (before !== undefined) {
         signedIn.delete(name);
         wanted.set(name, before);
         return;
       }
-      const url = urlOf(ctx.mcpServers[name] ?? server.config);
       if (url === undefined) return;
-      wanted.set(name, await protectedResource(url, name).catch(() => ({ resource: url, resource_name: name })) as Published);
+      wanted.set(name, await protectedResource(url, name, 15_000, metadataUrl).catch(() => ({ resource: url, resource_name: name })) as Published);
     }));
   };
 

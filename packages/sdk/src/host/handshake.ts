@@ -524,11 +524,13 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // A stateless channel is watched, with no snapshot in the answer.
           if (snapshot === undefined) {
             connection.activeSubscriptions.add(asked);
+            ctx.sessionWatched(asked);
             continue;
           }
           const meant = projectSnapshot(connection, channel, snapshot);
           snapshots.push(snapshot);
           connection.activeSubscriptions.add(meant);
+          ctx.sessionWatched(meant);
           ctx.clearBaselineDebt(connection.clientId, meant);
           openedBy(meant, connection.clientId, ownerFor(connection));
           // Recent in the residency, as a subscribe makes it.
@@ -1015,6 +1017,7 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
        */
       for (const meant of resumed.keys()) {
         connection.activeSubscriptions.add(meant);
+        ctx.sessionWatched(meant);
         openedBy(meant, connection.clientId, ownerFor(connection));
         // Recent in the residency, as a subscribe makes it.
         // https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentService.ts#L11633-L11634

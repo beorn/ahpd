@@ -239,12 +239,18 @@ export interface OperationChannel {
    * directory. Absent, a channel takes every operation it lists on any target.
    */
   offers?(target: string, operationId: string, reader?: Principal): boolean | Promise<boolean>;
-  /** Do what the operation says, and answer the caller with the record or `{}`. */
+  /**
+   * Do what the operation says, and answer the caller with the record or `{}`.
+   *
+   * `client` is the id the caller's connection gave, for work that opens
+   * something the caller holds, such as a terminal.
+   */
   run(
     operation: ChannelOperation,
     target: string | undefined,
     input: Record<string, unknown> | undefined,
     reader: Principal | undefined,
+    client?: string,
   ): Promise<unknown>;
 }
 
@@ -368,7 +374,7 @@ export const invokeOperation = (options: InvokeOperationOptions): PluginMethod =
     title: 'Invoke an operation',
     description: 'Runs one operation a channel offers now, with the input it asks for.',
   }),
-  handle: async (params, reader) => {
+  handle: async (params, reader, client) => {
     const uri = typeof params.channel === 'string' ? params.channel : '';
     const channel = options.channels()[uri];
     if (channel === undefined) throw new RpcError(-32001, `No channel with operations at ${uri}`);
@@ -388,7 +394,7 @@ export const invokeOperation = (options: InvokeOperationOptions): PluginMethod =
     const input = inputOf(operation, params.input, options.check);
     channel.begin(operationId, target);
     try {
-      const answer = await channel.run(operation, target, input, reader);
+      const answer = await channel.run(operation, target, input, reader, client);
       channel.settle(operationId, target);
       return answer;
     } catch (error) {
@@ -453,7 +459,7 @@ export const pluginOperationChannels = (
       begin: (operationId, target) => { tell('begin', () => side.begin?.(operationId, target)); },
       settle: (operationId, target, error) => { tell('settle', () => side.settle?.(operationId, target, error)); },
       ...(side.offers === undefined ? {} : { offers: (target: string, operationId: string, reader?: Principal) => side.offers!(target, operationId, reader) }),
-      run: (operation, target, input, reader) => side.run(operation, target, input, reader),
+      run: (operation, target, input, reader, client) => side.run(operation, target, input, reader, client),
     };
   }
   return served;

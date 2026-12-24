@@ -16,9 +16,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
-import { fileUsage } from '../src/usage/usage.js';
+import { fileUsage, meteredUsage } from '../src/usage/usage.js';
 import { createMinuteMeter } from '../src/usage/minute.js';
-import type { ComputerTime, ModelCall, ModelUse, UsageEntry } from '../src/types/usage.js';
+import type { ComputerTime, ModelCall, ModelUse, Usage, UsageEntry } from '../src/types/usage.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 let root: string;
@@ -547,6 +547,23 @@ it('feeds a minute meter the key of each person, as the key of a row', async () 
 
   expect(meter.sum('policy:a/tokens/user:alice', noon)).toBe(120);
   expect(meter.sum('policy:a/calls/user:alice', noon)).toBe(0);
+});
+
+it('feeds a minute meter from a store a plugin supplies, once wrapped, so a minute limit counts it', async () => {
+  const meter = createMinuteMeter();
+  const kept: UsageEntry[] = [];
+  // A plugin's store knows nothing of the meter: it only keeps what it is given.
+  const plugin: Usage = {
+    ...fileUsage({ folder }),
+    record: async (entry) => { kept.push(entry); },
+  };
+  const noon = new Date('2026-10-04T10:00:30.000Z');
+  const wrapped = meteredUsage(plugin, meter);
+  await wrapped.record(modelUse('2026-10-04T10:00:05.000Z', ['policy:a/tokens', 'policy:a/calls'], { input: 100, output: 20 }));
+
+  expect(kept).toHaveLength(1);
+  expect(meter.sum('policy:a/tokens', noon)).toBe(120);
+  expect(meter.sum('policy:a/calls', noon)).toBe(0);
 });
 
 it('cuts its days in the system\'s own zone when it is given none', async () => {

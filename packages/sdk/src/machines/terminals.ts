@@ -231,6 +231,17 @@ const argvLine = (kind: ShellKind, argv: string[], windowsPowerShell = false): s
 };
 
 /**
+ * A program and its arguments as one line for `shell`, quoted word by word as
+ * the store quotes a terminal given `command` and `args`, so a caller can put
+ * the line inside one of its own.
+ */
+export const commandLine = (shell: string, argv: string[]): string =>
+  argvLine(kindOf(shell).kind, argv, isWindowsPowerShell(shell));
+
+/** What a terminal writes in place of a value its `hide` was given. */
+export const HIDDEN_TEXT = '<secret>';
+
+/**
  * What a shell says about itself, in the escape sequences it says it with.
  *
  * OSC 133 is the command-boundary convention a shell's own prompt writes -
@@ -369,8 +380,52 @@ export function createTerminal(
     emit('terminal', action);
   };
 
+  /**
+   * The values `hide` was given, the longest first, and the end of the output
+   * held back while it may be the start of one.
+   *
+   * A value is replaced in each piece before the piece is kept or sent, so no
+   * client and no later subscriber reads it. A piece that ends with the start
+   * of one is held until the next piece or the exit says whether it was, so a
+   * value split across two reads is still replaced whole.
+   */
+  let hidden: string[] = [];
+  let hiddenTail = '';
+  const withoutHidden = (text: string): string => {
+    let shown = text;
+    for (const secret of hidden) shown = shown.split(secret).join(HIDDEN_TEXT);
+    return shown;
+  };
+  /** How many characters at the end of `text` may be the start of a hidden value. */
+  const mayStartHidden = (text: string): number => {
+    let most = 0;
+    for (const secret of hidden) {
+      for (let length = Math.min(secret.length - 1, text.length); length > most; length--) {
+        if (text.endsWith(secret.slice(0, length))) {
+          most = length;
+          break;
+        }
+      }
+    }
+    return most;
+  };
   const said = (data: string): void => {
-    tell({ type: 'terminal/data', data });
+    if (hidden.length === 0) {
+      tell({ type: 'terminal/data', data });
+      return;
+    }
+    const text = withoutHidden(hiddenTail + data);
+    const keep = mayStartHidden(text);
+    hiddenTail = text.slice(text.length - keep);
+    const shown = text.slice(0, text.length - keep);
+    if (shown !== '') tell({ type: 'terminal/data', data: shown });
+  };
+  /** Say what was held back, once nothing can follow it. */
+  const sayHeldBack = (): void => {
+    if (hiddenTail === '') return;
+    const rest = hiddenTail;
+    hiddenTail = '';
+    tell({ type: 'terminal/data', data: rest });
   };
 
   /*
@@ -535,7 +590,7 @@ export function createTerminal(
   /** A command's output begins, as a `C` says, with the line it ran. */
   const executed = (line: string): void => {
     commands += 1;
-    command = { id: `c${String(Date.now())}-${String(commands)}`, line, at: Date.now() };
+    command = { id: `c${String(Date.now())}-${String(commands)}`, line: withoutHidden(line), at: Date.now() };
     tell({
       type: 'terminal/commandExecuted',
       commandId: command.id,
@@ -764,6 +819,7 @@ export function createTerminal(
     // The program has gone, so nothing is left to draw. Let the screen go with
     // it rather than once the terminal is dropped, which may be much later.
     screen?.dispose();
+    sayHeldBack();
     tell({ type: 'terminal/exited', exitCode });
     // The same moment, for a caller waiting rather than watching: the code is
     // set before this runs, so what resolves here is what the event carried.
@@ -856,6 +912,12 @@ export function createTerminal(
         : { status: 'exited', exitCode },
       ...(exitCode !== undefined ? { exitCode } : {}),
     }),
+
+    hide: (secret) => {
+      if (secret === '' || hidden.includes(secret)) return;
+      hidden = [...hidden, secret].sort((a, b) => b.length - a.length);
+      // What was held back is read again against the new list with the next piece.
+    },
 
     write: (data) => {
       // Nothing reaches a process that has exited: its code is set at `exit`,
@@ -961,6 +1023,38 @@ export function createTerminal(
       if (windows) { endTree(group); return; }
       try { process.kill(-group, 'SIGKILL'); }
       catch { child?.kill(); }
+    },
+
+    /*
+     * The whole group, under a pseudoterminal as on pipes. A pseudoterminal's
+     * process leads its own session, so its pid names its group, and a
+     * `SIGKILL` there reaches what the shell started, which a hang-up sent to
+     * the shell alone may not. With no pid to name, a pseudoterminal is killed
+     * as `close` kills it, and pipes are ended as `close` ends them.
+     */
+    end: () => {
+      const group = terminal?.pid;
+      if (terminal === undefined || group === undefined || group <= 0) {
+        if (terminal !== undefined) {
+          try { terminal.kill(windows ? undefined : 'SIGKILL'); }
+          catch { /* gone */ }
+          return;
+        }
+        // On pipes, `close` already ends the group, or the tree on Windows.
+        child?.stdin.end();
+        const piped = child?.pid;
+        if (piped === undefined) return;
+        if (windows) { endTree(piped); return; }
+        try { process.kill(-piped, 'SIGKILL'); }
+        catch { child?.kill('SIGKILL'); }
+        return;
+      }
+      if (windows) { endTree(group); return; }
+      try { process.kill(-group, 'SIGKILL'); }
+      catch {
+        try { terminal.kill('SIGKILL'); }
+        catch { /* gone */ }
+      }
     },
   };
 }

@@ -16,12 +16,14 @@
  */
 
 import { isRecordSlug } from '../resources/records.js';
+import { teamsOf } from '../usage/scopes.js';
 import { isRecord, reason } from '../utils/values.js';
 import { bindingTarget } from './bindings.js';
 import type { ConnectorsChannel } from './channel.js';
 import type { ToolDefinition, ToolResultContent } from '@microsoft/agent-host-protocol';
-import type { ActionCall, Capability, ServedAdapter } from '../types/connectors.js';
-import type { HostTool } from '../types/host.js';
+import type { ActionCall, Capability, ConnectorRef, ServedAdapter } from '../types/connectors.js';
+import type { HostTool, ToolCaller } from '../types/host.js';
+import type { BoundTool } from '../types/agent.js';
 import type { OnWire } from '../types/wire.js';
 import type { Principal } from '../types/users.js';
 
@@ -211,6 +213,86 @@ export const actionTools = (
       }
       named.add(name);
       tools.push(actionTool(adapter, capability, name, run, host));
+    }
+  }
+  return tools;
+};
+
+/** Whether a `/mcp` caller can read a stored connector ref. */
+const callerCanReadRef = (ref: ConnectorRef, caller: ToolCaller): boolean => {
+  if (caller.root === true) return true;
+  const principal = caller.principal;
+  if (principal === undefined) return true;
+  if (ref.owner === undefined || ref.owner === 'host') return true;
+  if (ref.owner === `user:${principal.id}`) return true;
+  if (ref.owner.startsWith('team:') && teamsOf(principal).includes(ref.owner.slice(5))) return true;
+  return principal.can('connector:read') === true;
+};
+
+/**
+ * Connector `action` tools served on `/mcp` (sessionless) for the connectors
+ * the caller can read. When the caller has exactly one connector of an adapter,
+ * `connector` is optional and filled automatically; when more than one, it is a
+ * required enum of those connector IDs.
+ */
+export const sessionlessActionTools = (
+  adapters: Record<string, ServedAdapter>,
+  connectors: Pick<ConnectorsChannel, 'refs' | 'run'>,
+  caller: ToolCaller,
+  onProblem: (message: string) => void,
+): BoundTool[] => {
+  const refs = connectors.refs().filter((one) => callerCanReadRef(one, caller));
+  if (refs.length === 0) return [];
+  const byAdapter = new Map<string, ConnectorRef[]>();
+  for (const ref of refs) {
+    const list = byAdapter.get(ref.adapter);
+    if (list === undefined) byAdapter.set(ref.adapter, [ref]);
+    else list.push(ref);
+  }
+  const tools: BoundTool[] = [];
+  const named = new Set<string>();
+  for (const adapter of Object.values(adapters).sort((one, two) => one.name.localeCompare(two.name))) {
+    if (typeof adapter.run !== 'function') continue;
+    const owned = byAdapter.get(adapter.name);
+    if (owned === undefined || owned.length === 0) continue;
+    const ids = owned.map((one) => one.id);
+    for (const capability of adapter.capabilities) {
+      if (capability.type !== 'action') continue;
+      const name = actionToolName(adapter.name, capability.name);
+      if (named.has(name)) {
+        onProblem(`${adapter.name}'s ${capability.name} is offered as ${name}, and another action already is - the first is kept`);
+        continue;
+      }
+      named.add(name);
+      const action = capability.name;
+      const schema = formOf(capability, ids);
+      tools.push({
+        definition: {
+          name,
+          title: capability.title,
+          description: capability.description,
+          inputSchema: schema,
+          annotations: { title: capability.title, readOnlyHint: false, openWorldHint: true },
+        },
+        run: async (input: Record<string, unknown>): Promise<string> => {
+          const asked = typeof input['connector'] === 'string' ? input['connector'] : undefined;
+          const liveIds = connectors.refs()
+            .filter((one) => one.adapter === adapter.name && callerCanReadRef(one, caller))
+            .map((one) => one.id);
+          if (asked === undefined && liveIds.length !== 1) {
+            throw new Error(liveIds.length === 0
+              ? `No ${adapter.name} connector is available, so ${name} cannot run.`
+              : `${name} needs connector, one of ${liveIds.join(', ')}.`);
+          }
+          const id = asked ?? liveIds[0] as string;
+          if (!liveIds.includes(id)) {
+            throw new Error(`${id} is not an accessible ${adapter.name} connector.`);
+          }
+          const { connector: _asked, ...rest } = input;
+          const answer = await connectors.run(id, caller.principal, action, rest);
+          return typeof answer === 'string' ? answer : JSON.stringify(answer) ?? 'Done.';
+        },
+      });
     }
   }
   return tools;

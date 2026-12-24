@@ -114,3 +114,54 @@ export const urlOf = (config: unknown): string | undefined => {
 
 /** Moved to `@ahpd/sdk`, the one place it is found; re-exported so this module's callers are unchanged. */
 export { protectedResource } from '@ahpd/sdk';
+
+/** What a server said when it was asked with no token: a refusal and where its challenge points. */
+export interface UnsignedRefusal {
+  status: 401 | 403;
+  /** The `resource_metadata` its `WWW-Authenticate` named, when it named one (RFC 9728 §5.1). */
+  metadataUrl?: string;
+}
+
+/**
+ * Whether a remote server refuses a request that carries no token.
+ *
+ * The CLI runs its own OAuth when a server answers 401, and a server whose
+ * authorization server offers no dynamic client registration, as GitHub's
+ * MCP server's does not, is reported `failed`, "Incompatible auth server: does
+ * not support dynamic client registration", rather than `needs-auth`. So a
+ * failed server is asked here as the CLI would ask it unsigned: an
+ * `initialize` with its configured headers less any `Authorization`. A 401 or
+ * a 403 says it needs a sign-in. Anything else, a network failure or a time
+ * out included, is nothing.
+ */
+export async function unsignedRefusal(
+  url: string,
+  headers: Record<string, unknown> | undefined,
+  ms = 15_000,
+  fetcher: typeof fetch = fetch,
+): Promise<UnsignedRefusal | undefined> {
+  const sent: Record<string, string> = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    if (typeof value === 'string' && name.toLowerCase() !== 'authorization') sent[name] = value;
+  }
+  const answer = await fetcher(url, {
+    method: 'POST',
+    headers: sent,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(ms),
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'ahpd-agent-claude', version: '1' } },
+    }),
+  }).catch(() => undefined);
+  if (answer === undefined) return undefined;
+  void answer.body?.cancel().catch(() => {});
+  if (answer.status !== 401 && answer.status !== 403) return undefined;
+  const metadataUrl = /\bresource_metadata="([^"]*)"/u.exec(answer.headers.get('www-authenticate') ?? '')?.[1];
+  return { status: answer.status, ...(metadataUrl === undefined ? {} : { metadataUrl }) };
+}

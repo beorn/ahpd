@@ -6,8 +6,9 @@ import { memoryRecords } from '../../sdk/src/resources/records.js';
 import { backSessions, currentBacks, frontSessions, frontsOf, sessionsOf } from '../src/names.js';
 import { botStore } from '../src/store.js';
 import { botWake } from '../src/wake.js';
+import { checkRecord } from '../src/record.js';
 import type { ChatMessage, TurnHandle } from '../src/chat.js';
-import type { AgentChange, BotSessions } from '../src/wake.js';
+import type { AgentChange, BotSessions, WakeSeams } from '../src/wake.js';
 import type { BotRecord } from '../src/record.js';
 import type { Bag } from '../../sdk/src/types/common.js';
 import type { ChatRequest } from '../../sdk/src/types/plugin.js';
@@ -145,6 +146,10 @@ async function sitting(
   mayUse?: (owner: Owner, provider: string | undefined) => boolean,
   seeded: { fronts?: string[]; backs?: string[]; users?: boolean } = {},
   agentChange: AgentChange = 'new',
+  /** The plugin's option, the sessions nobody watches, and the refusal of a start that names a mode its agent does not offer. */
+  modes: { option?: string; unwatched?: string[]; refuseConfig?: string } = {},
+  /** Seams a case adds, given the chats of each session. */
+  more: (chats: Map<string, Listed[]>) => Partial<WakeSeams> = () => ({}),
 ) {
   const records = memoryRecords();
   const store = botStore(
@@ -198,6 +203,8 @@ async function sitting(
       .find((one) => one.origin?.['kind'] === 'tool' && one.origin['chat'] === front && (named === undefined || one.resource === named))?.resource,
     startChat: async (session, wanted) => {
       if (startRefusal !== undefined) throw new Error(startRefusal);
+      // The host's refusal of a mode the agent the Back runs on does not offer.
+      if (modes.refuseConfig !== undefined && wanted.config !== undefined) throw new Error(modes.refuseConfig);
       starts.push({ session, wanted });
       // Asked the way the host asks it at the first tool list, with the start
       // still running.
@@ -218,8 +225,10 @@ async function sitting(
       return sendRefusal;
     },
     ...(mayUse === undefined ? {} : { mayUse }),
+    ...(modes.unwatched === undefined ? {} : { watched: (session: string) => !modes.unwatched?.includes(session) }),
     problem: (line) => { problems.push(line); },
-  }, 'post', 'text', agentChange);
+    ...more(chats),
+  }, 'post', 'text', agentChange, modes.option);
 
   return {
     wake, current: currentBacks(() => currentRows), backs, fronts, starts, sent, problems, running, store, during, chats, owners,
@@ -254,7 +263,7 @@ it('starts a Back chat in the Front\'s session on the bot\'s provider and model,
     model: 'claude-sonnet-5',
     title: '@main/backer/ana',
     // `post_message` is opt-in, so a chat that does not name it is never
-    // offered it.
+    // offered it; the bot tools are the bot's to name, and it names none.
     tools: ['post_message', 'send_message'],
     origin: { kind: 'tool', chat: MAIN },
   });
@@ -734,7 +743,7 @@ it('takes a Back from before its row was kept as one the bot names now', async (
   one.chats.set(CHAT, [...one.chats.get(CHAT) ?? [], { resource: 'ahp-chat:/older', origin: { kind: 'tool', chat: MAIN, toolCallId: 'c' } }]);
   await answered(one, 't1', 'ahp-chat:/older');
   expect(one.starts).toEqual([]);
-  expect(await one.current.get('backer', MAIN)).toEqual({ chat: 'ahp-chat:/older', agent: 'claude', model: '' });
+  expect(await one.current.get('backer', MAIN)).toEqual({ chat: 'ahp-chat:/older', agent: 'claude', model: '', mode: '' });
   await one.store.put(bot({ provider: 'pi' }));
   await answered(one, 't2', BACK);
   expect(sentTo(one)).toEqual(['ahp-chat:/older', BACK]);
@@ -753,6 +762,207 @@ it('starts a new Back where the one its row names is gone, and not an older one 
 it('reads the current Back off its row in another daemon', async () => {
   const records = memoryRecords();
   const rows = await records.collection('backs');
-  await currentBacks(() => rows).put('backer', MAIN, { chat: SECOND, agent: 'pi', model: '' });
-  expect(await currentBacks(() => rows).get('backer', MAIN)).toEqual({ chat: SECOND, agent: 'pi', model: '' });
+  await currentBacks(() => rows).put('backer', MAIN, { chat: SECOND, agent: 'pi', model: '', mode: 'auto' });
+  expect(await currentBacks(() => rows).get('backer', MAIN)).toEqual({ chat: SECOND, agent: 'pi', model: '', mode: 'auto' });
 });
+
+/*
+ * The permission mode a Back starts in: the bot's, else the plugin option's.
+ * A Back with none named keeps its agent's own, which asks: a person in their
+ * talk, and the bot's owner in its private session. A mode the agent
+ * does not offer is not passed, and a mode edit reaches a running Back at its
+ * next message, where a person's own change stays until the bot's changes.
+ */
+/** The config each Back was started with, in order. */
+const startedWith = (one: Awaited<ReturnType<typeof sitting>>): unknown[] => one.starts.map((each) => each.wanted.config);
+/** The modes the wake set on running Backs, as `<chat> <mode>`. */
+const modesSet = (one: Awaited<ReturnType<typeof sitting>>): string[] => one.sent
+  .filter((each) => each.action['type'] === 'chat/configChanged')
+  .map((each) => `${each.channel} ${String((each.action['config'] as Bag)['permissionMode'])}`);
+
+it('starts a Back in the bot\'s mode, which wins over the plugin option', async () => {
+  const one = await sitting(bot({ permissionMode: 'plan' }), undefined, {}, 'new', { option: 'acceptEdits' });
+  await answered(one, 't1', BACK);
+  expect(startedWith(one)).toEqual([{ permissionMode: 'plan' }]);
+});
+
+it('starts a Back in the plugin option where the bot names none', async () => {
+  const one = await sitting(bot(), undefined, {}, 'new', { option: 'acceptEdits' });
+  await answered(one, 't1', BACK);
+  expect(startedWith(one)).toEqual([{ permissionMode: 'acceptEdits' }]);
+});
+
+it('starts a Back nobody watches with no mode where neither names one, and in auto where the bot names it', async () => {
+  const watched = await sitting(bot(), undefined, {}, 'new', {});
+  await answered(watched, 't1', BACK);
+  expect(startedWith(watched)).toEqual([undefined]);
+
+  // A private session's Back asks the bot's owner, as any session asks.
+  const unwatched = await sitting(bot(), undefined, {}, 'new', { unwatched: [CHAT] });
+  await answered(unwatched, 't1', BACK);
+  expect(startedWith(unwatched)).toEqual([undefined]);
+  expect(unwatched.starts[0]?.wanted.title).toBe('@main/backer/private');
+
+  // A bot whose mode is auto runs alone.
+  const alone = await sitting(bot({ permissionMode: 'auto' }), undefined, {}, 'new', { unwatched: [CHAT] });
+  await answered(alone, 't1', BACK);
+  expect(startedWith(alone)).toEqual([{ permissionMode: 'auto' }]);
+});
+
+it('starts the Back on its agent\'s own mode where the host refuses a mode the agent does not offer, and says so', async () => {
+  const one = await sitting(bot({ permissionMode: 'bypassPermissions' }), undefined, {}, 'new', { refuseConfig: 'permissionMode "bypassPermissions" is not a value base takes' });
+  await answered(one, 't1', BACK);
+  expect(startedWith(one)).toEqual([undefined]);
+  expect(one.problems).toEqual(['backer\'s Back did not start in bypassPermissions, so it starts on its agent\'s own mode: permissionMode "bypassPermissions" is not a value base takes']);
+});
+
+it('sets a mode edit on the running Back at its next message, and leaves a person\'s own change while the bot\'s stays', async () => {
+  const one = await sitting(bot({ permissionMode: 'plan' }), undefined, {}, 'new', {});
+  await answered(one, 't1', BACK);
+  // The bot names the same mode, so whatever the person set on the Back stays.
+  await answered(one, 't2', BACK);
+  expect(modesSet(one)).toEqual([]);
+
+  await one.store.put(bot({ permissionMode: 'acceptEdits' }));
+  await answered(one, 't3', BACK);
+  expect(modesSet(one)).toEqual([`${BACK} acceptEdits`]);
+  expect(one.starts).toHaveLength(1);
+  // Set once: the next message finds the row says it.
+  await answered(one, 't4', BACK);
+  expect(modesSet(one)).toEqual([`${BACK} acceptEdits`]);
+  expect(await one.current.get('backer', MAIN)).toMatchObject({ chat: BACK, mode: 'acceptEdits' });
+
+  // A mode the bot no longer names leaves the Back's as it is.
+  await one.store.put(bot());
+  await answered(one, 't5', BACK);
+  expect(modesSet(one)).toEqual([`${BACK} acceptEdits`]);
+});
+
+it('says a mode the host refused on a running Back, and goes on with the message', async () => {
+  const one = await sitting(bot({ permissionMode: 'plan' }), undefined, {}, 'new', {});
+  await answered(one, 't1', BACK);
+  await one.store.put(bot({ permissionMode: 'auto' }));
+  one.refuseSend('A subagent chat inherits its config from the chat that spawned it.');
+  await one.wake.woken(message('t2', 'hello'), turn().handle);
+  expect(one.problems).toContain(`${BACK} kept its permission mode: A subagent chat inherits its config from the chat that spawned it.`);
+});
+
+/*
+ * A session a Back started wakes that Back when it goes quiet or ends: the
+ * host's `child_finished` names the parent and the chat that started the
+ * child, and the Back is told with the filled `wake-finished.md`.
+ */
+
+/** The seams a finished child is found through: the `tool` origins, the Front of each session, and the template. */
+const finishing = (chats: Map<string, Listed[]>): Partial<WakeSeams> => ({
+  parentOf: async (session, chat) => {
+    const origin = (chats.get(session) ?? []).find((one) => one.resource === chat)?.origin;
+    return origin?.['kind'] === 'tool' && typeof origin['chat'] === 'string' ? origin['chat'] : undefined;
+  },
+  front: async (session, chat) => (session === CHAT && chat === MAIN ? turn().handle : undefined),
+  frontOf: async (session) => (session === CHAT ? MAIN : undefined),
+  wakeText: (name, words) => `${name}: ${words['session']} ${words['title']} ${words['status']}`,
+});
+
+/** The finished wakes sent, as `<chat> <text>`. */
+const finishedSent = (one: Awaited<ReturnType<typeof sitting>>): string[] => one.sent
+  .filter((each) => String((each.action['message'] as Bag | undefined)?.['text'] ?? '').startsWith('wake-finished.md'))
+  .map((each) => `${each.channel} ${String((each.action['message'] as Bag)['text'])}`);
+
+const CHILD = 'ahp-session:/child';
+
+it('wakes the Back of a talk that started a session, when that session goes quiet', async () => {
+  const one = await sitting(bot(), undefined, {}, 'new', {}, finishing);
+  await answered(one, 't1', BACK);
+
+  await one.wake.childFinished({ session: CHAT, child: CHILD, chat: BACK, title: 'Port', ended: false });
+
+  expect(finishedSent(one)).toEqual([`${BACK} wake-finished.md: ${CHILD} Port idle`]);
+  const action = one.sent.at(-1)?.action;
+  expect(action).toMatchObject({ type: 'chat/pendingMessageSet', kind: 'queued', message: { origin: { kind: 'agent' } } });
+});
+
+it('wakes the Back above a worker that started the session, and the Front\'s Back where no chat is named', async () => {
+  const one = await sitting(bot(), undefined, {}, 'new', {}, finishing);
+  await answered(one, 't1', BACK);
+  one.chats.set(CHAT, [...one.chats.get(CHAT) ?? [], { resource: 'ahp-chat:/worker', origin: { kind: 'tool', chat: BACK } }]);
+
+  await one.wake.childFinished({ session: CHAT, child: CHILD, chat: 'ahp-chat:/worker', ended: true });
+  await one.wake.childFinished({ session: CHAT, child: CHILD, ended: true });
+
+  expect(finishedSent(one)).toEqual([
+    `${BACK} wake-finished.md: ${CHILD} ${CHILD} ended`,
+    `${BACK} wake-finished.md: ${CHILD} ${CHILD} ended`,
+  ]);
+});
+
+it('wakes the Back of a bot\'s private session, which no person watches', async () => {
+  const one = await sitting(bot(), undefined, {}, 'new', { unwatched: [CHAT] }, finishing);
+  await answered(one, 't1', BACK);
+
+  await one.wake.childFinished({ session: CHAT, child: CHILD, chat: BACK, ended: false });
+
+  expect(finishedSent(one)).toEqual([`${BACK} wake-finished.md: ${CHILD} ${CHILD} idle`]);
+});
+
+it('wakes nothing for a child of a session that is no bot\'s', async () => {
+  const one = await sitting(bot(), undefined, {}, 'new', {}, finishing);
+  await answered(one, 't1', BACK);
+  const before = one.sent.length;
+
+  await one.wake.childFinished({ session: 'ahp-session:/other', child: CHILD, chat: 'ahp-chat:/other', ended: false });
+
+  expect(one.sent).toHaveLength(before);
+  expect(one.problems).toEqual([]);
+});
+
+it('queues two messages for two finishes together', async () => {
+  const one = await sitting(bot(), undefined, {}, 'new', {}, finishing);
+  await answered(one, 't1', BACK);
+
+  await Promise.all([
+    one.wake.childFinished({ session: CHAT, child: CHILD, chat: BACK, ended: false }),
+    one.wake.childFinished({ session: CHAT, child: 'ahp-session:/second', chat: BACK, ended: false }),
+  ]);
+
+  expect(finishedSent(one)).toHaveLength(2);
+  const ids = one.sent.slice(-2).map((each) => each.action['id']);
+  expect(new Set(ids).size).toBe(2);
+});
+
+/*
+ * The opt-in tools a bot names: `bot_create`, `bot_update`, `group_create` and
+ * `post_message`, off by default. `post_message` is offered to every Back as
+ * before, until the plan's open question on it is answered.
+ */
+
+it('offers a bot that names no tools none of bot_create, bot_update and group_create', async () => {
+  const one = await sitting(bot());
+  await one.wake.woken(message('t1', 'hello'), turn().handle);
+  expect(one.starts[0]?.wanted.tools).toEqual(['post_message', 'send_message']);
+});
+
+it('offers a bot the tools it names', async () => {
+  const one = await sitting(bot({ tools: ['bot_create', 'post_message'] }));
+  await one.wake.woken(message('t1', 'hello'), turn().handle);
+  expect(one.starts[0]?.wanted.tools).toEqual(['post_message', 'send_message', 'bot_create']);
+});
+
+it('offers group_create to a bot whose tools name it, and only to that bot', async () => {
+  const named = await sitting(bot({ tools: ['group_create'] }));
+  await named.wake.woken(message('t1', 'hello'), turn().handle);
+  expect(named.starts[0]?.wanted.tools).toEqual(['post_message', 'send_message', 'group_create']);
+  const other = await sitting(bot({ tools: ['bot_update'] }));
+  await other.wake.woken(message('t1', 'hello'), turn().handle);
+  expect(other.starts[0]?.wanted.tools).not.toContain('group_create');
+});
+
+it('refuses a write that names a tool outside the four, and keeps the four in their own order', () => {
+  expect(() => checkRecord('backer', { name: 'Backer', tools: ['bot_create', 'rm_rf'] })).toThrow('rm_rf is not a tool a bot may name');
+  expect(() => checkRecord('backer', { name: 'Backer', tools: 'bot_create' })).toThrow(/tools is a list/);
+  expect(checkRecord('backer', { name: 'Backer', tools: ['group_create', 'bot_create', 'bot_create'] }).tools).toEqual(['bot_create', 'group_create']);
+  // An empty list clears it, and an edit that leaves it out keeps it.
+  expect(checkRecord('backer', { name: 'Backer', tools: [] }).tools).toBeUndefined();
+  expect(checkRecord('backer', { name: 'Backer' }, bot({ tools: ['bot_update'] })).tools).toEqual(['bot_update']);
+});
+

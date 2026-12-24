@@ -22,8 +22,11 @@
  * Only an agent that ships an ACP server is here. Crush has none.
  */
 
-import { GITHUB_MCP_SERVER_NAME, knownAgents, type AgentTemplate, type Seed } from '@ahpd/sdk';
-import type { AcpMachine } from './types.js';
+import { GITHUB_MCP_SERVER_NAME, knownAgents, type AgentLoginShape, type AgentTemplate, type AgentVerificationShape, type Seed } from '@ahpd/sdk';
+import { antigravityUsageIn } from './antigravity.js';
+import type { AcpLoginFailure } from './logins.js';
+import { statsTableIn } from './stats.js';
+import type { AcpMachine, AcpModelsShape, AcpStatsShape, AcpUsageShape } from './types.js';
 
 /** One shipped agent: the fields `AcpOptions` takes, less the id and the sign-in. */
 export interface AcpPreset {
@@ -50,6 +53,35 @@ export interface AcpPreset {
    * with the sentence naming the methods its handshake offered.
    */
   authenticate?: { methodId: string; fromEnv: string[] };
+  /**
+   * The program's own sign-in, which a person runs from a client with the
+   * `login` operation: the arguments that run it, the hosts its sign-in link
+   * may be at, and whether it then reads a code.
+   *
+   * Set only for a row whose program's sign-in output was read, and the row
+   * says when. It signs in the daemon's own user, which every record of the
+   * row that runs on no `acp-login` connector reads.
+   */
+  login?: AgentLoginShape;
+  /**
+   * How the program says the account it signs in as waits on a verification:
+   * a command that only reads, the hosts its page may be at, and the words
+   * its output holds when the page is one.
+   *
+   * Set only for a row whose program's output was read, and the row says
+   * when. The host shows a `verify` alert on the record while the program
+   * says its account waits, and reads the page again for `verify`.
+   */
+  verify?: AgentVerificationShape;
+  /**
+   * How the program lists its models with no session: a command that only
+   * lists them, and the levels it puts in an id. Read like `usage`, by the
+   * agent's probe, at a start, after a sign-in or an install and at an edit.
+   *
+   * Set only for a row whose program's output was read, and the row says
+   * when. A row with none has its models from a session.
+   */
+  models?: AcpModelsShape;
   /**
    * Whether this agent asks before it loads a project's own configuration.
    *
@@ -82,6 +114,31 @@ export interface AcpPreset {
    * person fills its variable in their own record's `machine.env`.
    */
   machine?: AcpMachine;
+  /**
+   * How the program reads its usage windows with no session: a command that
+   * only reads them, and how its stdout is read. The agent's probe runs it as
+   * the daemon user, sharing the run with `verify` when both name the same
+   * arguments, and an `acp-login` connector that names this row runs it with
+   * the connector's environment.
+   *
+   * Set only for a row whose program's output was read, and the row says
+   * when. A row with none reads no usage.
+   */
+  usage?: AcpUsageShape;
+  /**
+   * How the program reads its local stats with no session: a command that
+   * only reads them, and how its stdout is read. The agent's probe runs it as
+   * the daemon user, with the usage read's limit and environment.
+   *
+   * Set only for a row whose program's output was read, and the row says
+   * when. A row with none reads no stats.
+   */
+  stats?: AcpStatsShape;
+  /**
+   * Optional vendor-specific failure classifier for login failover, consulted
+   * before the generic ACP/HTTP failure matcher.
+   */
+  classifyFailure?: (why: unknown) => AcpLoginFailure | undefined;
 }
 
 /**
@@ -183,6 +240,13 @@ export const presets: Record<string, AcpPreset> = {
     ...rowOf('opencode'),
     args: ['acp'],
     env: { OPENCODE_DISABLE_AUTOUPDATE: '1' },
+    // `opencode models` lists one `<provider>/<model>` per line, such as
+    // `opencode/big-pickle`, and a session's `model` option lists the same
+    // ids. Read from a run on 2026-12-08.
+    models: { args: ['models'] },
+    // `opencode stats` reads the local store and writes a box table of
+    // sessions, cost and tokens, exiting 0. Read from a run on 2026-12-08.
+    stats: { args: ['stats'], parse: statsTableIn },
     machine: xdgOf('opencode', ['opencode.json', 'agent', 'command']),
   },
   kilo: {
@@ -190,6 +254,13 @@ export const presets: Record<string, AcpPreset> = {
     args: ['acp'],
     // Kilo is an OpenCode fork and reads its own copy of the switch.
     env: { OPENCODE_DISABLE_AUTOUPDATE: '1' },
+    // `kilo models` lists one `<provider>/<model>` per line, such as
+    // `kilo/~anthropic/claude-opus-latest`, `~` and `:tee` ids included, and
+    // a session's `model` option lists the same ids. Read on 2026-12-08.
+    models: { args: ['models'] },
+    // `kilo stats` writes the same local table as its fork, exiting 0. Read
+    // from a run on 2026-12-08.
+    stats: { args: ['stats'], parse: statsTableIn },
     machine: xdgOf('kilo', ['kilo.json', 'agent', 'command']),
   },
   goose: {
@@ -289,6 +360,55 @@ export const presets: Record<string, AcpPreset> = {
     ...rowOf('omp'),
     args: ['acp'],
   },
+  antigravity: {
+    ...rowOf('antigravity'),
+    // `--process-per-session` runs each session in an isolated worker process
+    // and advertises `mcpCapabilities.http: true`, which the host's tools and
+    // HTTP MCP servers require.
+    args: ['acp', '--process-per-session'],
+    // The modes `agy acp` advertises on `session/new`.
+    modes: [
+      { id: 'default', name: 'Default' },
+      { id: 'accept-edits', name: 'Accept edits' },
+      { id: 'auto', name: 'Auto' },
+      { id: 'plan', name: 'Plan' },
+    ],
+    authenticate: { methodId: 'gemini-api-key', fromEnv: ['GEMINI_API_KEY'] },
+    /*
+     * `agy acp --login` prints "Open this link in a browser to log in with
+     * Google:", an `https://accounts.google.com/o/oauth2/auth?...` link whose
+     * redirect is antigravity.google, so it opens in any browser, then reads
+     * "the authorization code, or the full URL of the page you land on", and
+     * exits. Read from a run on 2026-12-07.
+     * https://antigravity.google/docs/ide/extensions/acp/
+     */
+    login: { args: ['acp', '--login'], link: { hosts: ['accounts.google.com'] }, code: true },
+    /*
+     * A signed-in account Google has not verified answers every ACP turn with
+     * only "⚠ Verification Required". `agy usage --json` then exits 1 and
+     * writes "Please verify your account in your browser to continue:" and an
+     * `https://accounts.google.com/v3/signin/continue?plt=...` link on stderr,
+     * and exits 0 once the account is verified. Read from a run on 2026-12-08.
+     * Signed out, it exits 1 and writes "Error: Please sign in to view account
+     * usage. Launch the CLI without arguments to sign in." on stderr, read on
+     * 2026-12-08 with an empty HOME.
+     */
+    verify: { args: ['usage', '--json'], link: { hosts: ['accounts.google.com'] }, says: 'verify your account', signedOut: 'please sign in' },
+    /*
+     * `agy models` lists one `<id>\t<name>` per line, such as
+     * `gemini-4-neon-high\tGemini 4 Neon (High)`, and exits 0. A session's
+     * `model` option lists the same ids with the level taken off, and its
+     * `thought_level` option these four levels. Read from a run on 2026-12-08.
+     */
+    models: { args: ['models'], levels: ['low', 'medium', 'high', 'xhigh'] },
+    /*
+     * `agy usage --json` writes `{ status: "SUCCESS", command: { name:
+     * "usage", data: { groups: [{ name, buckets: [{ id, window,
+     * remaining_fraction, reset_time }] }] } } }` on stdout and exits 0, read
+     * on 2026-12-03. It is the command `verify` runs, so one run serves both.
+     */
+    usage: { args: ['usage', '--json'], parse: antigravityUsageIn },
+  },
 };
 
 /**
@@ -313,8 +433,9 @@ export const KEY_VARIABLES: string[] = [...new Set(Object.keys(presets).flatMap(
 /**
  * The host mark each row shows, by the key a preset names.
  *
- * The mark is the vendor's, taken from Simple Icons, and the host resolves it
- * when the plugin loads. A row with no mark here shows the engine's own icon
+ * The mark is the vendor's, taken from Simple Icons, or from LobeHub Icons
+ * (MIT) where Simple Icons has none, as for Antigravity, and the host resolves
+ * it when the plugin loads. A row with no mark here shows the engine's own icon
  * instead, because no clear source and licence was found for one.
  */
 const MARKS: Record<string, string> = {
@@ -325,6 +446,7 @@ const MARKS: Record<string, string> = {
   cursor: 'cursor',
   qwen: 'qwen',
   cline: 'cline',
+  antigravity: 'antigravity',
 };
 
 /**
@@ -339,8 +461,9 @@ const MARKS: Record<string, string> = {
  * The row's key variables are fields set empty, so a person sees which ones
  * their vendor wants. An empty secret is dropped when the record is written,
  * and one filled in is kept in the vault rather than in the record. A sign-in
- * is named where the row has one, so a record whose key is filled in signs in
- * without the person naming the method as well.
+ * is named where the row has one, with the variables it reads its key from,
+ * so a record whose key is filled in signs in without the person naming the
+ * method, and one whose key is empty sends no sign-in.
  *
  * `base`, `command`, `args`, `cwd`, `machine` and `install` are host-only: a
  * person's or a team's record cannot set them, and a client creating one from a
@@ -359,7 +482,7 @@ export const templates = (): AgentTemplate[] => Object.entries(presets).map(([id
       command: row.command,
       ...(row.args === undefined ? {} : { args: [...row.args] }),
       ...(Object.keys(env).length === 0 ? {} : { env }),
-      ...(row.authenticate === undefined ? {} : { authenticate: { methodId: row.authenticate.methodId } }),
+      ...(row.authenticate === undefined ? {} : { authenticate: { methodId: row.authenticate.methodId, fromEnv: [...row.authenticate.fromEnv] } }),
       ...(row.honoursTrust === undefined ? {} : { honoursTrust: row.honoursTrust }),
       ...(row.machine === undefined ? {} : { machine: structuredClone(row.machine) }),
       ...(known?.install === undefined ? {} : { install: structuredClone(known.install) }),

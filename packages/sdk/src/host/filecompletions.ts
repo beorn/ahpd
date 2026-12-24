@@ -94,6 +94,9 @@ const deepestOwner = (path: string, roots: readonly string[]): string | undefine
   return deepestMatch;
 };
 
+/** The failures already logged for each listing, so one folder's failure is logged once and not at every keystroke. */
+const logged = new WeakMap<WorkspaceFiles, Set<string>>();
+
 /**
  * Every root's files, and a root's nested working directories listed on their
  * own where its listing stopped short or failed.
@@ -115,7 +118,13 @@ const enumerateRootFiles = async (
         return { root, files: result.files, needsFallback: result.isTruncated };
       }
       catch (err) {
-        log(`Failed to enumerate ${root}: ${err instanceof Error ? err.message : String(err)}`, 'error');
+        const line = `Failed to enumerate ${root}: ${err instanceof Error ? err.message : String(err)}`;
+        const said = logged.get(workspaceFiles) ?? new Set<string>();
+        logged.set(workspaceFiles, said);
+        if (!said.has(line)) {
+          said.add(line);
+          log(line, 'error');
+        }
         return { root, files: [], needsFallback: true };
       }
     }));

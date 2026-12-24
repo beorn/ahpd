@@ -27,6 +27,7 @@ import type { Facts } from './facts.js';
 import type { McpLogs } from './mcplogs.js';
 import type { Telemetry } from './telemetry.js';
 import type { Auth } from './auth.js';
+import type { Conversations } from './conversations.js';
 import type { Owners } from './owners.js';
 import type { Machines } from './machines.js';
 import type { SessionConfig } from './sessionconfig.js';
@@ -118,6 +119,17 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   claims: Map<string, Claimed>;
   /** The backends this host serves, by the id clients name. */
   agents: Map<string, Agent>;
+  /** The host's conversations, where it was given a conversation store. */
+  conversations?: Conversations;
+  /**
+   * What each participant, `<plugin>:<id>`, may reach in the session tools
+   * beyond its own sessions, as its plugin set it with
+   * `PluginHost.seatReaches`: `owner` for its owner's own sessions, and the
+   * participants whose sessions it opens. One way: what it reaches does not
+   * reach it back. Absent is nothing, so a seat its plugin has not set yet,
+   * after a restart among them, reaches only its own sessions.
+   */
+  seatReach: Map<string, ReadonlySet<string>>;
   /** The backend a client gets when it names none, which is the ordinary case; none on a host with no agent. */
   first: Agent | undefined;
   /** Every connection the host is serving right now. */
@@ -325,6 +337,12 @@ export interface HostContext extends ChatRecord, Routing, Relay, Changesets, Fac
   chatInteractivity: Map<string, 'full' | 'read-only' | 'hidden'>;
   /** The opt-in host tools each chat was asked to be offered beside its session's, by URI. */
   chatTools: Map<string, string[]>;
+  /**
+   * The chats a plugin started with `startChat`, by URI, naming the plugin.
+   * Such a chat takes a config change and shows in its session's summary,
+   * where a harness's own `tool`-origin chat does not.
+   */
+  pluginChats: Map<string, string>;
   /**
    * The chats a client is giving a workspace to, by URI, while the move runs.
    *

@@ -1,0 +1,10 @@
+{
+  "name": "plugin-owner-grants",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "ahpd": {
+    "entry": "./index.ts",
+    "title": "Owner grants"
+  }
+}

@@ -218,7 +218,9 @@ export function schemaOf(entries: AuthDescription[]): Record<string, unknown> | 
   return {
     type: 'object',
     properties: {
-      [KIND]: { type: 'string', title: 'Connection', enum: entries.map((entry) => entry.type), enumLabels: entries.map((entry) => entry.displayName) },
+      // The first kind is the default: a form shows it as picked, so a config
+      // saved with no kind means it, and `authOf` reads it so.
+      [KIND]: { type: 'string', title: 'Connection', enum: entries.map((entry) => entry.type), enumLabels: entries.map((entry) => entry.displayName), default: only.type },
       ...Object.assign({}, ...forms.map(({ form }) => form.properties)) as Record<string, unknown>,
     },
     required: [KIND],
@@ -238,12 +240,14 @@ export function schemaOf(entries: AuthDescription[]): Record<string, unknown> | 
  * piece reads `auth.secret_text`, a basic-auth piece `auth.username` and
  * `auth.password`, and a custom-auth piece each field under `auth.props`, by
  * the name the piece declared. The kind is the one the connector picked, or
- * the piece's one.
+ * the piece's one, or the first of the piece's kinds when it picked none.
  */
 export function authOf(entries: AuthDescription[], connector: Connector): Record<string, unknown> {
   const config = connector.config;
-  const auth = entries.length === 1 ? entries[0] : entries.find((entry) => entry.type === config[KIND]);
-  if (auth === undefined) return { type: config[KIND] };
+  // A config with no kind is the first kind, the default its form shows as picked.
+  const kind = config[KIND] ?? entries[0]?.type;
+  const auth = entries.length === 1 ? entries[0] : entries.find((entry) => entry.type === kind);
+  if (auth === undefined) return { type: kind };
   if (auth.type === 'SECRET_TEXT') return { type: 'SECRET_TEXT', secret_text: config['secret_text'] };
   if (auth.type === 'BASIC_AUTH') return { type: 'BASIC_AUTH', username: config['username'], password: config['password'] };
   const props: Record<string, unknown> = {};

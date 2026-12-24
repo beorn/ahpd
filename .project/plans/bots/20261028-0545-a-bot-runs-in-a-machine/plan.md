@@ -1,7 +1,7 @@
 ---
 title: A bot runs in a machine
 domain: bots
-status: active
+status: built
 priority: high
 created: 2026-10-13
 revalidated: 2026-12-04
@@ -140,7 +140,8 @@ resourceWrite bot://<slug> -> botProvider.write -> host.placeMachine -> Computer
 ## Resume state
 
 - **Done so far:** moved from plugin/47 on 2026-10-28, when Softov made the `bots` domain. The plan and its answers were written 2026-10-13. The refs were checked against main `078619c9f` on 2026-12-04, and the task files 01 to 03 were written then. Tasks 01 to 04 were done on 2026-12-04, with the docs, the release notes and the spec. After the review on PR #676, task 02 also releases a bot's own machine when an edit changes its agent.
-- **Next action:** a review of the branch, then `implemented.md` and the close of the plan.
+- **Built:** `implemented.md` was written when Softov accepted the plan as built on 2026-12-11.
+- **Next action:** none; the plan is `built`.
 - **Open questions:** none.
 - **Watch out for:** `placeSession` must keep `workingDirectory` as the bot's folder, also in a machine. The bot plugin never imports `@ahpd/computer`. A bot whose folder is inside a machine keeps its parts in its record, as a bot on a computer does today.
 

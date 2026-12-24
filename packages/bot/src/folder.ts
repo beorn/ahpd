@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readAgents, writeAgents } from './agents.js';
-import { AGENTS_TEMPLATE_FOLDER, agentsTemplatePath, DEFAULT_AGENTS_TEMPLATE } from './template.js';
+import { AGENTS_TEMPLATE_FOLDER, agentsTemplatePath, DEFAULT_AGENTS_TEMPLATE, WAKE_TEMPLATES, wakeTemplatePath } from './template.js';
 import type { AgentsParts, InstructionsIn, Yaml } from './agents.js';
 import { folderHere } from './record.js';
 import type { BotRecord, KeptBot } from './record.js';
@@ -50,8 +50,8 @@ const written = (path: string, text: string): void => {
 };
 
 /**
- * Write the default `AGENTS.md` template under the configuration folder, where
- * it is not there.
+ * Write the default `AGENTS.md` template and the wake templates under the
+ * configuration folder, each where it is not there.
  *
  * Called by the plugin at load, so a person has a file to edit before any bot
  * is woken, and so a bot made on a daemon that has one gets the person's text
@@ -60,6 +60,8 @@ const written = (path: string, text: string): void => {
 export function prepareAgentsTemplate(configDir: string): void {
   mkdirSync(join(configDir, AGENTS_TEMPLATE_FOLDER), { recursive: true });
   written(agentsTemplatePath(configDir), DEFAULT_AGENTS_TEMPLATE);
+  // And each wake template, on the same terms: a file somebody edited stays.
+  for (const [name, text] of Object.entries(WAKE_TEMPLATES)) written(wakeTemplatePath(configDir, name), text);
 }
 
 /**

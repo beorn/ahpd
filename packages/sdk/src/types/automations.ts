@@ -223,6 +223,12 @@ export interface StartSession {
    */
   origin?: { kind: `${SessionOriginKind}`; automation: string; run: string; purpose?: 'scheduledChat' };
   /**
+   * The plain title of the event that woke the run, where an event did: what
+   * an agent's `runsIn` is told it was woken by. Absent for a run a clock or a
+   * person started.
+   */
+  event?: string;
+  /**
    * Moves the run to `running`, called by the host as the run's turn starts.
    *
    * A run whose message waits in a chat's queue stays `pending` until the

@@ -52,6 +52,22 @@ export type BotBody = string;
 export type BotColor = (typeof BOT_COLORS)[number] | `#${string}`;
 
 /**
+ * The opt-in tools a bot's Backs may be offered, as its record names them.
+ *
+ * Off by default: a bot that names none gets none of `bot_create`,
+ * `bot_update` and `group_create`. `post_message` is offered to every Back as
+ * before, whatever the list says, until the plan's open question on it is
+ * answered.
+ */
+export const BOT_TOOLS = ['bot_create', 'bot_update', 'group_create', 'post_message'] as const;
+
+/** One of the opt-in tools a bot may name. */
+export type BotTool = (typeof BOT_TOOLS)[number];
+
+/** Whether a value is one of the opt-in tools a bot may name. */
+export const isBotTool = (said: unknown): said is BotTool => (BOT_TOOLS as readonly unknown[]).includes(said);
+
+/**
  * What the `bots` collection keeps of one bot: everything the host writes down.
  *
  * The persona is not here. `name`, `description` and `instructions` are the
@@ -81,6 +97,19 @@ export interface BotKept {
   model?: string;
   /** The session preset it starts from. */
   preset?: string;
+  /**
+   * The permission mode its Backs start in, in the words its agent names its
+   * own `permissionMode` with: `acceptEdits` or `auto` on Claude, for one.
+   * Absent is the plugin's option, then the agent's own default.
+   */
+  permissionMode?: string;
+  /**
+   * Whether it is a manager: every chat of its talk may write only in its own
+   * folder, and runs its commands in the chat sandbox. A make copies it from
+   * the template it names, where the body says nothing. Absent is a bot that
+   * is not limited.
+   */
+  folderOnly?: true;
   /** The folder it works in, which is its own and never moves. */
   workspace: string;
   /** The machine it runs in, where it names one. */
@@ -110,6 +139,36 @@ export interface BotKept {
    * chat may use one is asked at each call.
    */
   connectors?: Record<string, string>;
+  /**
+   * The opt-in tools its Backs may use, of `BOT_TOOLS`. Absent is none, and a
+   * person's write is what sets it: `bot_update` does not take it, so a bot
+   * cannot widen its own list.
+   */
+  tools?: BotTool[];
+  /**
+   * Whether its Backs read groups whose mention did not wake it. Absent is
+   * yes; `false` keeps it to the group that woke it.
+   */
+  readsGroups?: boolean;
+  /**
+   * What its private session may reach in the host's session tools beyond its
+   * own sessions: `owner` for its owner's own sessions, and `bot:<slug>` for
+   * that bot's sessions. One way: what it reaches does not reach it back.
+   * Absent is nothing else.
+   */
+  reaches?: string[];
+  /**
+   * The bot this one works for, by slug, of the same owner. Its manager, and
+   * each manager above it, reaches this bot's sessions; this bot reaches none
+   * of theirs. Absent is none.
+   */
+  manager?: string;
+  /** Whether a turn its manager sent wakes the manager when it ends. Absent is yes. */
+  wakesManager?: boolean;
+  /** How many seconds a mention of it waits before it wakes. Absent is the plugin's `mentionDelay`. */
+  mentionDelay?: number;
+  /** How many of a group's last messages a mention's wake gives it. Absent is the plugin's `wakeMessages`. */
+  wakeMessages?: number;
   /** Whose it is. */
   owner: Owner;
   /** When it was made. */
@@ -194,14 +253,33 @@ export interface BotDraft {
   provider?: string | undefined;
   model?: string | undefined;
   preset?: string | undefined;
+  /** The permission mode its Backs start in; a blank clears it. */
+  permissionMode?: string | undefined;
+  /** Whether it is a manager, held to its own folder; a blank or `false` clears it. */
+  folderOnly?: true | undefined;
   computer?: string | undefined;
   connectors?: Record<string, string> | undefined;
+  /** The opt-in tools its Backs may use; an empty list clears it. */
+  tools?: BotTool[] | undefined;
+  /** Whether it reads groups whose mention did not wake it; a blank clears it. */
+  readsGroups?: boolean | undefined;
+  /** What its private session reaches beyond its own sessions; an empty list clears it. */
+  reaches?: string[] | undefined;
+  /** The bot this one works for; a blank clears it. */
+  manager?: string | undefined;
+  /** Whether a turn its manager sent wakes the manager when it ends; a blank clears it. */
+  wakesManager?: boolean | undefined;
+  /** The seconds a mention waits; a blank clears it. */
+  mentionDelay?: number | undefined;
+  /** The messages a mention's wake gives; a blank clears it. */
+  wakeMessages?: number | undefined;
 }
 
 /** The keys a body may carry: a bot's own fields, and nothing else. */
 const FIELDS = [
   'id', 'name', 'labels', 'description', 'body', 'color', 'instructions', 'template',
-  'provider', 'model', 'preset', 'workspace', 'computer', 'connectors', 'owner',
+  'provider', 'model', 'preset', 'permissionMode', 'folderOnly', 'workspace', 'computer', 'connectors', 'tools', 'owner',
+  'readsGroups', 'reaches', 'manager', 'wakesManager', 'mentionDelay', 'wakeMessages',
   // The two times are here rather than refused, because a client that read a
   // bot and wrote the whole record back is writing what it was given. Neither
   // is read: what they hold is the host's.
@@ -251,6 +329,17 @@ const line = (key: string, said: unknown): string | undefined => {
  */
 const edited = (body: Bag, key: string, held: string | undefined): string | undefined =>
   (body[key] === undefined ? held : line(key, body[key]));
+
+/**
+ * A switch that is on or absent: `true` sets it, and a blank or `false` clears
+ * it. Absent from the body keeps what the bot had.
+ */
+const onOrCleared = (key: string, said: unknown, held: true | undefined): true | undefined => {
+  if (said === undefined) return held;
+  if (said === true) return true;
+  if (said === false || said === null || (typeof said === 'string' && said.trim() === '')) return undefined;
+  throw new RpcError(INVALID_PARAMS, `${key} is true, or a blank or false to clear it`);
+};
 
 /** The words a body listed, with a key of its own. */
 const words = (said: unknown, fallback: string[]): string[] => {
@@ -321,6 +410,74 @@ const aliased = (said: unknown): Record<string, string> => {
 };
 
 /**
+ * The opt-in tools a body named, each once, in the order of `BOT_TOOLS`, or
+ * the refusal a name outside them is owed. An empty list is none.
+ */
+const toolsNamed = (said: unknown): BotTool[] | undefined => {
+  if (!Array.isArray(said) || said.some((one) => typeof one !== 'string')) {
+    throw new RpcError(INVALID_PARAMS, `tools is a list of the tools a bot may use: ${BOT_TOOLS.join(', ')}`);
+  }
+  const wrong = (said as string[]).find((one) => !isBotTool(one));
+  if (wrong !== undefined) throw new RpcError(INVALID_PARAMS, `${wrong} is not a tool a bot may name; name ${BOT_TOOLS.join(', ')}`);
+  const named = BOT_TOOLS.filter((one) => (said as string[]).includes(one));
+  return named.length === 0 ? undefined : named;
+};
+
+/** Whether one entry of `reaches` is one a bot may name: `owner`, or `bot:<slug>`. */
+export const isReach = (one: string): boolean => one === 'owner' || (one.startsWith('bot:') && isSlug(one.slice('bot:'.length)));
+
+/**
+ * What a body says a bot reaches, each once, in the order given, or the
+ * refusal a wrong entry is owed. An empty list is none.
+ */
+const reachesNamed = (said: unknown): string[] | undefined => {
+  if (!Array.isArray(said) || said.some((one) => typeof one !== 'string')) {
+    throw new RpcError(INVALID_PARAMS, 'reaches is a list of owner and bot:<slug>');
+  }
+  const wrong = (said as string[]).find((one) => !isReach(one));
+  if (wrong !== undefined) throw new RpcError(INVALID_PARAMS, `${wrong} is not something a bot reaches; name owner or bot:<slug>`);
+  const named = [...new Set(said as string[])];
+  return named.length === 0 ? undefined : named;
+};
+
+/** The manager an edit names: a slug, nothing for a blank, and the bot's own where the body leaves it out. */
+const managerNamed = (body: Bag, held: string | undefined): string | undefined => {
+  const said = body['manager'];
+  if (said === undefined) return held;
+  if (blank(said)) return undefined;
+  if (typeof said !== 'string' || !isSlug(said.trim())) throw new RpcError(INVALID_PARAMS, 'manager is the slug of the bot this one works for');
+  return said.trim();
+};
+
+/** Whether a body's value is a blank, which clears a field: an empty line or a null. */
+const blank = (said: unknown): boolean => said === null || (typeof said === 'string' && said.trim() === '');
+
+/** A yes or no of an edit: the body's, nothing for a blank, and the bot's own where the body leaves it out. */
+const yesNo = (body: Bag, key: string, held: boolean | undefined): boolean | undefined => {
+  const said = body[key];
+  if (said === undefined) return held;
+  if (blank(said)) return undefined;
+  if (typeof said !== 'boolean') throw new RpcError(INVALID_PARAMS, `${key} is true or false`);
+  return said;
+};
+
+/**
+ * A count of an edit, at least 1: the body's, nothing for a blank, and the
+ * bot's own where the body leaves it out. A number written as text is read as
+ * one, as a form sends it. `whole` refuses a fraction.
+ */
+const counted = (body: Bag, key: string, held: number | undefined, whole: boolean): number | undefined => {
+  const said = body[key];
+  if (said === undefined) return held;
+  if (blank(said)) return undefined;
+  const value = typeof said === 'string' ? Number(said.trim()) : said;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 1 || (whole && !Number.isInteger(value))) {
+    throw new RpcError(INVALID_PARAMS, `${key} is ${whole ? 'a whole number' : 'a number'} of at least 1`);
+  }
+  return value;
+};
+
+/**
  * The draft one write's body makes, or the refusal it is owed.
  *
  * `existing` is the bot a write edits, where there is one, and it is what makes
@@ -377,10 +534,19 @@ export function checkRecord(slug: string, said: unknown, existing?: BotRecord): 
     provider: edited(body, 'provider', existing?.provider),
     model: edited(body, 'model', existing?.model),
     preset: edited(body, 'preset', existing?.preset),
+    permissionMode: edited(body, 'permissionMode', existing?.permissionMode),
+    folderOnly: onOrCleared('folderOnly', body['folderOnly'], existing?.folderOnly),
     computer: edited(body, 'computer', existing?.computer),
     // Absent rather than empty where the body named none: a bot with no
     // connectors and one whose map nobody has read are the same bot, and the
     // reader answers nothing for both.
     connectors: body['connectors'] === undefined ? existing?.connectors : aliased(body['connectors']),
+    tools: body['tools'] === undefined ? existing?.tools : toolsNamed(body['tools']),
+    readsGroups: yesNo(body, 'readsGroups', existing?.readsGroups),
+    reaches: body['reaches'] === undefined ? existing?.reaches : reachesNamed(body['reaches']),
+    manager: managerNamed(body, existing?.manager),
+    wakesManager: yesNo(body, 'wakesManager', existing?.wakesManager),
+    mentionDelay: counted(body, 'mentionDelay', existing?.mentionDelay, false),
+    wakeMessages: counted(body, 'wakeMessages', existing?.wakeMessages, true),
   };
 }

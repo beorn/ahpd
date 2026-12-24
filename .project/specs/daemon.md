@@ -179,10 +179,19 @@ THEN it reads only the file and adds `update: <name> <latest> is on npm, this is
 The comparison is written by hand, because one comparison does not earn a dependency.
 A prerelease is older than its own release, and a version that does not parse is never behind.
 
+### A client sees a newer version
+
+WHEN any connection sends `x-ahpd/version`
+THEN the daemon answers its running version, and the `latest` and `checkedAt` that `update.json` holds for this package
+AND `newer` says whether `latest` is ahead, and `mayUpdate` whether this connection may send `x-ahpd/update`.
+It reads only the file, so a client may ask each time it shows a host.
+Only the host's own connection may update, so a client tells a person to run `ahpd update` on the host instead.
+
 ### The update check is off
 
+
 WHEN a person passes `--no-update-check`, writes `"updateCheck": false`, or sets `NO_UPDATE_NOTIFIER` or `CI`
-THEN the daemon does not ask npm and prints no update line.
+THEN the daemon does not ask npm, prints no update line, and `x-ahpd/version` names no `latest`.
 
 ### The traffic log
 
@@ -220,6 +229,10 @@ THEN the agent CLI or runtime comes from `packages/computer/images/versions.json
 AND the image tag carries the version and a hash of the Dockerfile.
 A part can name environment variables in `updates`, which turn off the CLI's own self-update.
 A weekly workflow proposes a pull request when a part has a newer release.
+WHEN the weekly workflow finds a newer ahpd release on npm
+THEN it proposes the ahpd part in a pull request of its own
+AND the other parts that moved go in a second pull request.
+A pull request held back for the agent parts does not hold back the ahpd part.
 
 ### A terminal is a pseudoterminal where the runtime has one
 

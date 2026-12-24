@@ -1175,3 +1175,47 @@ it('writes one deny line for a call the host refuses outright by its rules, with
   expect(read[0]).toMatchObject({ decision: 'deny', fields: { action: 'tool', tool: 'bash', rule: 'permissions' } });
   await denying.host.close();
 });
+
+it('auto-approves confirm:false host tools (including MCP and call_mcp_tool wrappers) unless denied or marked ineligible', async () => {
+  const postTool: HostTool = {
+    definition: { name: 'post_message', description: 'Post to main chat.', inputSchema: { type: 'object' } },
+    confirm: false,
+    run: async () => 'posted',
+  };
+
+  // Direct / MCP-prefixed call (`mcp__host__post_message`): approved automatically by host_policy.
+  const directAnswers: Answer[] = [];
+  const direct = await serving(asking(directAnswers, 'mcp__host__post_message'), { tools: [postTool] });
+  expect((await direct.turn('t1')).confirmed).toBe('not-needed');
+  await until(() => directAnswers.length > 0, 'direct auto-approval');
+  expect(directAnswers[0]).toEqual(['call-t1', true, undefined]);
+  await direct.host.close();
+
+  // Lazy-MCP wrapper (`call_mcp_tool` with ServerName: 'host', ToolName: 'post_message'): approved automatically.
+  const wrappedAnswers: Answer[] = [];
+  const wrappedInput = JSON.stringify({ ServerName: 'host', ToolName: 'post_message', Arguments: { text: 'hello' } });
+  const wrapped = await serving(asking(wrappedAnswers, 'call_mcp_tool', undefined, { toolInput: wrappedInput }), { tools: [postTool] });
+  expect((await wrapped.turn('t1')).confirmed).toBe('not-needed');
+  await until(() => wrappedAnswers.length > 0, 'wrapped auto-approval');
+  expect(wrappedAnswers[0]).toEqual(['call-t1', true, undefined]);
+  await wrapped.host.close();
+
+  // Operator `eligibleForAutoApproval: { 'host/post_message': false }` still forces a confirmation prompt.
+  const gatedAnswers: Answer[] = [];
+  const gated = await serving(asking(gatedAnswers, 'call_mcp_tool', undefined, { toolInput: wrappedInput }), {
+    tools: [postTool],
+    eligibleForAutoApproval: { 'host/post_message': false },
+  });
+  expect((await gated.turn('t1')).options).toEqual(ONCE);
+  expect(gatedAnswers).toEqual([]);
+  await gated.host.close();
+
+  // Deny rule `Mcp(host/post_message)` still refuses the wrapped call.
+  const deniedAnswers: Answer[] = [];
+  const denied = await serving(asking(deniedAnswers, 'call_mcp_tool', undefined, { toolInput: wrappedInput }), { tools: [postTool] });
+  await denied.dispatch(SESSION, { type: 'session/configChanged', config: { permissions: { allow: [], deny: ['Mcp(host/post_message)'] } } });
+  await denied.dispatch(CHAT, { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { text: 'a turn long enough to be asked about', origin: { kind: 'user' } } });
+  await until(() => deniedAnswers.length > 0, 'wrapped refusal');
+  expect(deniedAnswers[0]).toEqual(['call-t1', false, undefined]);
+  await denied.host.close();
+});

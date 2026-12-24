@@ -1,8 +1,12 @@
 import { mkdtempSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { IncomingHttpHeaders, Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeEach, expect, it, vi } from 'vitest';
 import type { Bag, BoundTool, Session } from '@ahpd/sdk';
+import { WAIT_MS } from '../../../tools/wait.ts';
 
 /*
  * An MCP server's sign-in, as a client's token moves it.
@@ -79,8 +83,8 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
 
 vi.mock('../src/mcp.js', async (original) => ({
   ...await original<typeof import('../src/mcp.js')>(),
-  // GitHub's MCP server, moved to a closed port here, answers with the metadata GitHub publishes for it.
-  protectedResource: async (url: string) => (url === 'http://127.0.0.1:9/mcp/'
+  // GitHub's MCP server, moved to a fake on loopback here, answers with the metadata GitHub publishes for it.
+  protectedResource: async (url: string) => (url.includes('/github-mcp/')
     ? { resource: 'https://api.githubcopilot.com/mcp/', authorization_servers: ['https://github.com/login/oauth'], resource_name: 'GitHub MCP Server' }
     : { resource: RESOURCE, authorization_servers: ['https://login.example.com'] }),
 }));
@@ -323,16 +327,34 @@ it('reads the server status again after a call of its tool fails, and draws the 
   await session.close();
 });
 
-/*
- * GitHub's MCP server, as the host hands it: the CLI reports it `needs-auth`,
- * the session draws GitHub's own resource, and a token aimed at it is its
- * `Authorization` header beside VS Code's two headers, and in no log line.
+/**
+ * A fake of GitHub's MCP server on loopback: a request with no bearer is 401
+ * with the `WWW-Authenticate` GitHub sends, and the headers of each request
+ * are kept. `answer` replaces the 401, for a server that refuses nothing.
  */
-it('signs GitHub\'s MCP server in with a targeted token, and logs no token', async () => {
-  // At a closed port, so the session's own reads of the server reach nothing.
-  const github = githubMcpServerOf({ githubMcpServerUrl: 'http://127.0.0.1:9/mcp/' }, () => true);
-  const GITHUB = 'claude-internal:/mcp/github-mcp-server#mcp=github-mcp-server';
-  sdk.mcp = [{ name: 'github-mcp-server', status: 'needs-auth' }];
+const fakeGitHub = async (answer?: number): Promise<{ url: string; seen: IncomingHttpHeaders[]; close(): Promise<void> }> => {
+  const seen: IncomingHttpHeaders[] = [];
+  const server: Server = createServer((request, response) => {
+    seen.push(request.headers);
+    request.resume();
+    request.on('end', () => {
+      if (answer !== undefined) { response.writeHead(answer).end(); return; }
+      response.writeHead(401, {
+        'www-authenticate': 'Bearer error="invalid_request", error_description="No access token was provided in this request", resource_metadata="https://api.githubcopilot.com/.well-known/oauth-protected-resource/mcp/"',
+      }).end();
+    });
+  });
+  await new Promise<void>((done) => { server.listen(0, '127.0.0.1', done); });
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/github-mcp/`,
+    seen,
+    close: () => new Promise((done) => { server.closeAllConnections(); server.close(() => { done(); }); }),
+  };
+};
+
+/** A Claude session handed the host's GitHub entry at `url`, its CLI started by a first send. */
+const githubSession = async (url: string) => {
+  const github = githubMcpServerOf({ githubMcpServerUrl: url }, () => true);
   const sent: Bag[] = [];
   const logged: string[] = [];
   const session = createSession({
@@ -346,10 +368,39 @@ it('signs GitHub\'s MCP server in with a targeted token, and logs no token', asy
   await settle();
   session.sendMessage('t1', 'go');
   await settle();
+  return { session, sent, logged };
+};
 
-  expect(session.awaiting?.()).toEqual(['https://api.githubcopilot.com/mcp/']);
-  const row = ((session.sessionState().customizations ?? []) as Bag[]).find((one) => one.id === GITHUB);
-  expect(row?.state).toMatchObject({ kind: 'authRequired', resource: { resource: 'https://api.githubcopilot.com/mcp/' } });
+const GITHUB = 'claude-internal:/mcp/github-mcp-server#mcp=github-mcp-server';
+
+/** The GitHub server's row, as the session draws it now. */
+const githubRow = (session: Session): Bag | undefined =>
+  ((session.sessionState().customizations ?? []) as Bag[]).find((one) => one.id === GITHUB);
+
+/*
+ * GitHub's MCP server, as the host hands it and as the Claude CLI 2.1.325
+ * reports it unsigned. The CLI runs its own OAuth on GitHub's 401, finds no
+ * dynamic client registration, and says `failed`; or its connect outlasts the
+ * CLI's 30 s bound. Either way the session asks the server once with no token,
+ * reads its 401, and draws GitHub's own resource for a sign-in. A token aimed
+ * at it is its `Authorization` header beside VS Code's two headers, which
+ * turns the CLI's own OAuth off, and is in no log line.
+ */
+it.each([
+  'Incompatible auth server: does not support dynamic client registration',
+  'MCP server github-mcp-server connection timed out after 30000ms',
+])('draws GitHub\'s MCP server as needing a sign-in when the CLI says "%s", and its token signs it in', async (error) => {
+  const fake = await fakeGitHub();
+  sdk.mcp = [{ name: 'github-mcp-server', status: 'failed', error }];
+  const { session, sent, logged } = await githubSession(fake.url);
+
+  await vi.waitFor(() => { expect(session.awaiting?.()).toEqual(['https://api.githubcopilot.com/mcp/']); }, { timeout: WAIT_MS });
+  expect(githubRow(session)?.state).toMatchObject({ kind: 'authRequired', reason: 'required', resource: { resource: 'https://api.githubcopilot.com/mcp/' } });
+  expect(githubRow(session)?.enablement).toEqual([{ kind: 'session', enabled: true }]);
+  // The server was asked as the CLI asks it unsigned: VS Code's headers and no token.
+  expect(fake.seen).toHaveLength(1);
+  expect(fake.seen[0]?.authorization).toBeUndefined();
+  expect(fake.seen[0]?.['x-mcp-tools']).toBe('get_file_contents,search_code,get_copilot_space,list_copilot_spaces,web_search,search_users');
   // The CLI was handed the server with no token of anybody's.
   const first = sdk.built.at(-1)?.mcpServers as Record<string, Bag> | undefined;
   expect(first?.['github-mcp-server']?.headers).toEqual({
@@ -365,7 +416,38 @@ it('signs GitHub\'s MCP server in with a targeted token, and logs no token', asy
   });
   expect(sdk.reconnected).toEqual(['github-mcp-server']);
   expect(session.awaiting?.()).toEqual([]);
+  expect(githubRow(session)?.state).toEqual({ kind: 'ready' });
   expect(logged.filter((line) => line.includes('gho_claude_secret'))).toEqual([]);
   expect(JSON.stringify(sent)).not.toContain('gho_claude_secret');
   await session.close();
+  await fake.close();
+});
+
+it('draws an expired GitHub token as expired while the CLI reports the server failed again', async () => {
+  const fake = await fakeGitHub();
+  sdk.mcp = [{ name: 'github-mcp-server', status: 'failed', error: 'Incompatible auth server: does not support dynamic client registration' }];
+  const { session } = await githubSession(fake.url);
+  await vi.waitFor(() => { expect(session.awaiting?.()).toHaveLength(1); }, { timeout: WAIT_MS });
+  await session.authenticated?.('https://api.githubcopilot.com/mcp/', 'gho_short', GITHUB);
+
+  await expect(session.expired?.('https://api.githubcopilot.com/mcp/', GITHUB)).resolves.toBe(true);
+  expect(githubRow(session)?.state).toMatchObject({ kind: 'authRequired', reason: 'expired' });
+  await session.close();
+  await fake.close();
+});
+
+it('leaves a failed server that refuses nothing unsigned as an error, and asks it once', async () => {
+  const fake = await fakeGitHub(500);
+  sdk.mcp = [{ name: 'github-mcp-server', status: 'failed', error: 'spawn failed' }];
+  const { session } = await githubSession(fake.url);
+  await vi.waitFor(() => { expect(fake.seen).toHaveLength(1); }, { timeout: WAIT_MS });
+  await settle();
+  expect(session.awaiting?.()).toEqual([]);
+  expect(githubRow(session)?.state).toEqual({ kind: 'error', error: { errorType: 'mcpServerFailed', message: 'spawn failed' } });
+  // A status read again with the same failure asks the server nothing more.
+  await session.startMcpServer?.(GITHUB);
+  await settle();
+  expect(fake.seen).toHaveLength(1);
+  await session.close();
+  await fake.close();
 });

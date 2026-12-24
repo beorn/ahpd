@@ -73,6 +73,29 @@
         "label": "Verificar",
         "description": "Verifica se o agente pode rodar neste host."
       },
+      "install": {
+        "label": "Instalar",
+        "description": "Executa neste host a linha de instalação do fornecedor para o programa que falta ao agente, e depois verifica o agente de novo.",
+        "confirmation": "Instalar o programa deste agente neste host? Isto baixa da internet o script de instalação do fornecedor e o executa como o usuário do daemon."
+      },
+      "login": {
+        "label": "Entrar",
+        "description": "Executa neste host o login do próprio agente, num terminal que só você pode abrir, e responde a página onde entrar.",
+        "confirmation": "Fazer o login do programa deste agente neste host? O login é do usuário do daemon, então toda sessão deste agente que não roda num conector de login o usa."
+      },
+      "loginCode": {
+        "label": "Enviar código",
+        "description": "Digita no login que você iniciou o código que a página de login mostra."
+      },
+      "verify": {
+        "label": "Abrir página de verificação",
+        "description": "Responde a página onde se verifica a conta com que o programa deste agente entra, enquanto ela espera uma verificação."
+      },
+      "logout": {
+        "label": "Sair",
+        "description": "Pede ao programa do agente que desconecte o usuário do daemon, e depois verifica o agente de novo.",
+        "confirmation": "Desconectar o programa deste agente neste host? Isto desconecta o login do usuário do daemon, então toda sessão deste agente que não roda num conector de login deixa de estar conectada."
+      },
       "remove": {
         "label": "Remover",
         "description": "Encerra as sessões do agente e o exclui.",

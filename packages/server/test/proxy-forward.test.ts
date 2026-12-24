@@ -525,6 +525,109 @@ describe('a call ends when either side does, and on a timeout', () => {
     expect(served.notes.map((one) => one.id)).toEqual(['p0']);
   });
 
+  /*
+   * OpenRouter's refusal of a key whose own credit limit is spent: a 403 whose
+   * error names the limit it hit, as https://openrouter.ai/docs/api-reference/limits
+   * documents it, with the key in the message to show it is redacted.
+   */
+  const keyLimit = (resetsAt: string) => ({
+    error: {
+      code: 403,
+      message: `Key limit exceeded for ${MARKER}`,
+      metadata: { limit_source: 'openrouter_key_limit', scope: 'key_limit', limit_usd: 1, spend_usd: 1, resets_at: resetsAt },
+    },
+  });
+
+  it('falls back on a key whose credit limit is spent, and on a 402, as on a 429', async () => {
+    const capped = await fake(answerJson(403, keyLimit('2099-01-01T00:00:00.000Z')));
+    const broke = await fake(answerJson(402, { error: { code: 402, message: 'Insufficient credits', metadata: { limit_source: 'openrouter_credits' } } }));
+    const up = await fake(answerJson(200, { from: 'up' }));
+    const served = await proxy({ ...table('openai-chat', capped.endpoint, broke.endpoint, up.endpoint) });
+    const got = await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+
+    expect(got.status).toBe(200);
+    expect(got.json).toEqual({ from: 'up' });
+    const line = served.log.join('\n');
+    expect(line).toMatch(/p0 403 spent until 2099-01-01T00:00:00\.000Z Key limit exceeded for \[redacted\], p1 402 spent until [^,;]+; p2 answered 200/u);
+    expect(line).not.toContain(MARKER);
+    expect(served.notes).toEqual([
+      { id: 'p0', outcome: { ok: false, status: 403, error: 'spent its credit; back at 2099-01-01T00:00:00.000Z' } },
+      { id: 'p1', outcome: { ok: false, status: 402, error: expect.stringMatching(/^spent its credit; back at /u) } },
+      { id: 'p2', outcome: { ok: true, status: 200 } },
+    ]);
+  });
+
+  it('tries a spent connector after the others until it is back, then first again', async () => {
+    let clock = Date.parse('2026-12-13T12:00:00.000Z');
+    const capped = await fake(answerJson(403, keyLimit('2026-12-13T13:00:00.000Z')));
+    const up = await fake(answerJson(200, { from: 'up' }));
+    const served = await proxy({ ...table('openai-chat', capped.endpoint, up.endpoint), now: () => clock });
+
+    await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+    expect(capped.received).toHaveLength(1);
+
+    // Resting: the next calls go to p1 first and never reach p0.
+    for (let i = 0; i < 3; i++) {
+      const got = await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+      expect(got.json).toEqual({ from: 'up' });
+    }
+    expect(capped.received).toHaveLength(1);
+    expect(up.received).toHaveLength(4);
+
+    // Back at resets_at: p0 is first again.
+    clock = Date.parse('2026-12-13T13:00:01.000Z');
+    await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+    expect(capped.received).toHaveLength(2);
+  });
+
+  it('rests a spent connector for the retry-after, else for SPENT_REST_MS, when no reset is named', async () => {
+    let clock = Date.parse('2026-12-13T12:00:00.000Z');
+    const busy = await fake(answerJson(402, { error: { code: 402, message: 'in flight', metadata: { limit_source: 'openrouter_in_flight_budget' } } }, { 'retry-after': '30' }));
+    const broke = await fake(answerJson(402, { type: 'error', error: { type: 'billing_error', message: 'credit balance too low' } }));
+    const up = await fake(answerJson(200, { from: 'up' }));
+    const served = await proxy({ ...table('openai-chat', busy.endpoint, broke.endpoint, up.endpoint), now: () => clock });
+    await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+    expect(served.notes[0]?.outcome.error).toBe('spent its credit; back at 2026-12-13T12:00:30.000Z');
+    expect(served.notes[1]?.outcome.error).toBe('spent its credit; back at 2026-12-13T12:15:00.000Z');
+
+    clock = Date.parse('2026-12-13T12:00:31.000Z');
+    await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+    expect(busy.received).toHaveLength(2);
+    expect(broke.received).toHaveLength(1);
+  });
+
+  it('still sends a refused key nowhere else: a 403 that names no limit is the host\'s 502', async () => {
+    const refused = await fake(answerJson(403, { error: { code: 403, message: 'Key disabled' } }));
+    const up = await fake(answerJson(200, { from: 'up' }));
+    const served = await proxy({ ...table('openai-chat', refused.endpoint, up.endpoint) });
+    const got = await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+    expect(got.status).toBe(502);
+    expect(got.json).toMatchObject({ error: { message: 'model m/x on p0 refused this host\'s key' } });
+    expect(up.received).toHaveLength(0);
+  });
+
+  it('answers 402 billing_error with a retry-after when every connector has spent its credit', async () => {
+    const clock = Date.parse('2026-12-13T12:00:00.000Z');
+    const capped = await fake(answerJson(403, keyLimit('2026-12-13T12:10:00.000Z')));
+    const served = await proxy({ ...table('anthropic-messages', capped.endpoint), now: () => clock });
+    const got = await send(served.port, MESSAGES, { headers: { 'x-api-key': ROOT_TOKEN }, body: { model: 'm/x' } });
+    expect(got.status).toBe(402);
+    expect(isAnthropicError(got.json)).toBe(true);
+    expect(got.json).toMatchObject({ error: { type: 'billing_error', message: 'model m/x on p0 has spent its credit' } });
+    expect(got.headers['retry-after']).toBe('600');
+    expect(got.text).not.toContain(MARKER);
+  });
+
+  it('passes the last spent refusal through as it came under keyRefusal passthrough', async () => {
+    const body = keyLimit('2099-01-01T00:00:00.000Z');
+    const capped = await fake(answerJson(403, body));
+    const base = table('openai-chat', capped.endpoint);
+    const served = await proxy({ ...base, proxy: { ...base.proxy, keyRefusal: 'passthrough' } });
+    const got = await send(served.port, CHAT, { headers: asRoot, body: { model: 'm/x' } });
+    expect(got.status).toBe(403);
+    expect(got.json).toEqual(body);
+  });
+
   it('answers the last failure when every entry fails', async () => {
     const one = await fake(answerJson(503, { error: { message: 'first' } }));
     const two = await fake(answerJson(502, { error: { message: 'second' } }));

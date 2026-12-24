@@ -111,6 +111,8 @@ export interface ProxyOptions {
   idleTimeoutMs?: number;
   /** Overrides `MAX_BODY_BYTES`. */
   maxBodyBytes?: number;
+  /** The clock a spent connector's rest is read against, in epoch milliseconds. `Date.now` when absent. */
+  now?(): number;
 }
 
 /** A `Host` naming a loopback address, at any port: where a `-R` forward lands. */
@@ -451,8 +453,11 @@ const redact = (text: string, keys: readonly string[]): string => {
  * is the body itself, on one line. What comes out is redacted against `keys`,
  * the values this call was made with.
  */
-const refusalWords = async (response: Response, keys: readonly string[]): Promise<string> => {
-  const held = await bodyBound(response, REFUSAL_HELD);
+const refusalWords = async (response: Response, keys: readonly string[]): Promise<string> =>
+  wordsOf(await bodyBound(response, REFUSAL_HELD), keys);
+
+/** The words of a refusal body already read: its `error.message`, or the body on one line, redacted against `keys`. */
+const wordsOf = (held: string, keys: readonly string[]): string => {
   try {
     const parsed = JSON.parse(held) as { error?: unknown; message?: unknown };
     const error = parsed?.error;
@@ -464,6 +469,57 @@ const refusalWords = async (response: Response, keys: readonly string[]): Promis
   }
   catch { /* not JSON: the body's own words are what there is */ }
   return redact(oneLine(held), keys);
+};
+
+/**
+ * How long a connector whose key spent its credit rests when the provider
+ * names no time it is back: the next call tries it again after this, and
+ * finds it refused or served.
+ */
+export const SPENT_REST_MS = 15 * 60 * 1000;
+
+/**
+ * When a refusal says the key spent its credit, the time it is back, else
+ * nothing.
+ *
+ * A key that spent its credit is refused by its provider while every other
+ * key of the pool may still serve, so the call goes to the next entry, as on
+ * a 429, and not to the caller as a bad key. Two answers say so:
+ *
+ * - A 402, Payment Required, from any provider: Anthropic's `billing_error`
+ *   and OpenRouter's out of credits. It never means a refused credential.
+ *   https://docs.claude.com/en/api/errors
+ * - A 401 or 403 whose body names the limit it hit: OpenRouter's
+ *   `error.metadata.limit_source`, such as `openrouter_key_limit` on the 403
+ *   of a key whose own limit is spent. Its docs say to branch on it. A 401 or
+ *   403 with no such field is a refused key, which goes nowhere else.
+ *   https://openrouter.ai/docs/api-reference/limits
+ *
+ * The time is the body's `error.metadata.resets_at`, then the answer's
+ * `retry-after`, then `SPENT_REST_MS` from now.
+ */
+export const spentUntil = (status: number, held: string, headers: Headers, now: number): number | undefined => {
+  let metadata: Record<string, unknown> | undefined;
+  try {
+    const parsed = JSON.parse(held) as { error?: { metadata?: unknown } };
+    const found = parsed?.error?.metadata;
+    if (isRecord(found)) metadata = found;
+  }
+  catch { /* not JSON: only the status can say */ }
+  const named = typeof metadata?.['limit_source'] === 'string' && metadata['limit_source'] !== '';
+  if (status !== 402 && !((status === 401 || status === 403) && named)) return undefined;
+  const resets = metadata?.['resets_at'];
+  const at = typeof resets === 'string' ? Date.parse(resets)
+    : typeof resets === 'number' ? (resets < 1e12 ? resets * 1000 : resets)
+      : Number.NaN;
+  if (Number.isFinite(at) && at > now) return at;
+  const retry = headers.get('retry-after');
+  if (retry !== null) {
+    const seconds = Number(retry);
+    const later = Number.isFinite(seconds) ? now + seconds * 1000 : Date.parse(retry);
+    if (Number.isFinite(later) && later > now) return later;
+  }
+  return now + SPENT_REST_MS;
 };
 
 /** One call's caller, as what a policy checks and a record carries. */
@@ -750,6 +806,25 @@ export function proxyHandler(options: ProxyOptions): RequestHandler {
     return { provider: connector.adapter, id: fetched.id, ...(price === undefined ? {} : { price }) };
   };
 
+  /*
+   * The connectors whose key spent its credit, and until when, by connector
+   * id. A resting connector is tried after every other candidate of a call,
+   * not skipped, so a pool whose every key is spent still answers with the
+   * provider's refusal rather than one of this host's own. In memory: a
+   * restart that forgets a rest costs one refused call, which names it again.
+   */
+  const now = options.now ?? Date.now;
+  const spent = new Map<string, number>();
+  const restingUntil = (id: string): number | undefined => {
+    const until = spent.get(id);
+    if (until === undefined) return undefined;
+    if (until <= now()) {
+      spent.delete(id);
+      return undefined;
+    }
+    return until;
+  };
+
   /** A call: the caller, the body, the route, then each candidate until one answers. */
   const call = async (request: Request, dialect: Dialect, callerPath: string): Promise<Response> => {
     const refuse = (refusal: Refusal, headers?: Record<string, string>): Response => refusalBody(dialect, refusal, headers);
@@ -854,8 +929,13 @@ export function proxyHandler(options: ProxyOptions): RequestHandler {
      * nothing.
      */
     let counted = false;
-    for (const [index, candidate] of routed.candidates.entries()) {
-      const last = index === routed.candidates.length - 1;
+    // The connectors that spent their credit go last, in the order they came.
+    const candidates = [
+      ...routed.candidates.filter((one) => restingUntil(one.connector) === undefined),
+      ...routed.candidates.filter((one) => restingUntil(one.connector) !== undefined),
+    ];
+    for (const [index, candidate] of candidates.entries()) {
+      const last = index === candidates.length - 1;
       if (!counted) {
         counted = true;
         if (check !== undefined) countCall(check.keysOf(candidate.entry) ?? [], options.meter);
@@ -872,8 +952,7 @@ export function proxyHandler(options: ProxyOptions): RequestHandler {
           : `model ${name} on ${candidate.connector} could not be reached`;
         return refuse({ status: tried.status, message });
       }
-      const { response, controller } = tried;
-      noted(candidate.connector, { ok: response.ok, status: response.status });
+      let { response } = tried;
       /*
        * A provider's 401 or 403 is about the key this host called it with and
        * not the credential the caller arrived with, so it is not streamed back
@@ -885,7 +964,8 @@ export function proxyHandler(options: ProxyOptions): RequestHandler {
        * Not tried elsewhere either: a key refusal is this host's own
        * configuration, and the caller is told so with this host's error, not
        * sent to another provider to be refused again - the loop retries only
-       * a connection that never arrived, a 429 and a 5xx.
+       * a connection that never arrived, a 429, a 5xx and a key that spent its
+       * credit.
        *
        * That is `modelGateway.keyRefusal` at `hostError`, the default. At
        * `passthrough` the provider's status and error reach the caller as they
@@ -893,15 +973,56 @@ export function proxyHandler(options: ProxyOptions): RequestHandler {
        * (src/vs/platform/agentHost/node/claude/anthropicErrors.ts L16-L18,
        * L48-L61 at 6b68d3fe).
        */
-      if ((response.status === 401 || response.status === 403) && proxy.keyRefusal === 'hostError') {
-        const words = await refusalWords(response, candidate.key === undefined ? [] : [candidate.key]);
-        left.push({
-          connector: candidate.connector,
-          why: words === '' ? String(response.status) : `${String(response.status)} ${words}`,
-        });
-        said('answered 502');
-        return refuse({ status: 502, message: `model ${name} on ${candidate.connector} refused this host's key` });
+      const { controller } = tried;
+      const keyRefused = response.status === 401 || response.status === 403;
+      /*
+       * A key that spent its credit goes to the next entry, as a 429 does, and
+       * rests until the time it is back: see `spentUntil`. Its body is read to
+       * tell it from a refused key, which a 401 or 403 needs read anyway under
+       * `hostError`, and on a last candidate under `passthrough` it is not read
+       * unless the answer is a 402, so a refused key still streams as it came.
+       */
+      if (response.status === 402 || (keyRefused && (proxy.keyRefusal === 'hostError' || !last))) {
+        const held = await bodyBound(response, REFUSAL_HELD);
+        const keys = candidate.key === undefined ? [] : [candidate.key];
+        const words = wordsOf(held, keys);
+        const until = spentUntil(response.status, held, response.headers, now());
+        if (until !== undefined) {
+          spent.set(candidate.connector, Math.max(until, spent.get(candidate.connector) ?? 0));
+          const back = new Date(until).toISOString();
+          noted(candidate.connector, { ok: false, status: response.status, error: `spent its credit; back at ${back}` });
+          left.push({
+            connector: candidate.connector,
+            why: `${String(response.status)} spent until ${back}${words === '' ? '' : ` ${words}`}`,
+          });
+          if (!last) continue;
+          if (proxy.keyRefusal === 'hostError') {
+            said('answered 402');
+            const seconds = Math.max(1, Math.ceil((until - now()) / 1000));
+            return refuse(
+              { status: 402, message: `model ${name} on ${candidate.connector} has spent its credit` },
+              { 'retry-after': String(seconds) },
+            );
+          }
+        }
+        else {
+          noted(candidate.connector, { ok: false, status: response.status });
+        }
+        // What was read is the answer still, for whatever below sends it on.
+        response = new Response(held, { status: response.status, statusText: response.statusText, headers: response.headers });
+        if (until === undefined && keyRefused && proxy.keyRefusal === 'hostError') {
+          left.push({
+            connector: candidate.connector,
+            why: words === '' ? String(response.status) : `${String(response.status)} ${words}`,
+          });
+          said('answered 502');
+          return refuse({ status: 502, message: `model ${name} on ${candidate.connector} refused this host's key` });
+        }
       }
+      else {
+        noted(candidate.connector, { ok: response.ok, status: response.status });
+      }
+      if (response.ok) spent.delete(candidate.connector);
       if (!last && (response.status === 429 || response.status >= 500)) {
         await response.body?.cancel().catch(() => undefined);
         left.push({ connector: candidate.connector, why: String(response.status) });

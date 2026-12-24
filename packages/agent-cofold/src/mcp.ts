@@ -25,8 +25,10 @@ export interface CofoldMcpOptions {
   baseEnv: Readonly<Record<string, string>>;
   /** Where a `stdio` server starts when it names no folder. */
   cwd: string;
-  /** Called when a row changed. */
-  changed(): void;
+  /** Called when a row changed; `force` re-emits even if unchanged. */
+  changed(force?: boolean): void;
+  /** Called when an alias id (such as a client plugin's child row) moves state. */
+  stateChanged?(id: string, state: Bag): void;
   log?(line: string, level?: LogLevel): void;
   /** For a test: how the requests go. */
   fetch?: typeof fetch;
@@ -41,8 +43,8 @@ export interface CofoldMcp {
   capability(): Capability;
   /** The rows, one customization per server. */
   rows(): Bag[];
-  start(name: string): Promise<boolean>;
-  stop(name: string): Promise<boolean>;
+  start(id: string): Promise<boolean>;
+  stop(id: string): Promise<boolean>;
   /** A client's token for the server whose row has this id. */
   authenticated(id: string, token: string): Promise<boolean>;
   /** The token of the server whose row has this id ran out. */
@@ -82,9 +84,26 @@ const configOf = (server: McpServer, cwd: string, tokenOf: () => string | undefi
   };
 };
 
+/** The server name in a customization id's `#mcp=<name>` fragment, if present. */
+const serverNamed = (id: string): string | undefined => {
+  const at = id.indexOf('#mcp=');
+  if (at === -1) return undefined;
+  try { return decodeURIComponent(id.slice(at + '#mcp='.length)); }
+  catch { return undefined; }
+};
+
 export function createCofoldMcp(options: CofoldMcpOptions): CofoldMcp {
   const names = Object.keys(options.servers);
+  const nameSet = new Set(names);
   const ids = new Map(names.map((name) => [mcpServerCustomization(uriOf(name), name, {}).id as string, name]));
+  const idOfName = new Map(names.map((name) => [name, mcpServerCustomization(uriOf(name), name, {}).id as string]));
+  const resolve = (idOrName: string): string | undefined => {
+    const exact = ids.get(idOrName);
+    if (exact !== undefined) return exact;
+    if (nameSet.has(idOrName)) return idOrName;
+    const named = serverNamed(idOrName);
+    return named !== undefined && nameSet.has(named) ? named : undefined;
+  };
   /** The targeted token a client lent each `http` server. */
   const tokens = new Map<string, string>();
   /** The servers a client stopped, whose tools leave the next turn. */
@@ -172,36 +191,54 @@ export function createCofoldMcp(options: CofoldMcpOptions): CofoldMcp {
       ));
     },
 
-    start: async (name) => {
-      if (!names.includes(name)) return false;
+    start: async (id) => {
+      const name = resolve(id);
+      if (name === undefined) return false;
       stopped.delete(name);
       await connect(name);
+      if (!closed) {
+        options.changed(true);
+        if (id !== idOfName.get(name) && id.includes('#mcp=')) {
+          const said = clients.status().find((one) => one.name === name);
+          options.stateChanged?.(id, stateOf(name, said));
+        }
+      }
       return true;
     },
 
-    stop: async (name) => {
-      if (!names.includes(name)) return false;
+    stop: async (id) => {
+      const name = resolve(id);
+      if (name === undefined) return false;
       stopped.add(name);
       options.changed();
+      if (id !== idOfName.get(name) && id.includes('#mcp=')) options.stateChanged?.(id, { kind: 'stopped' });
       return true;
     },
 
     authenticated: async (id, token) => {
-      const name = ids.get(id);
+      const name = resolve(id);
       if (name === undefined || options.servers[name]?.type !== 'http') return false;
       tokens.set(name, token);
       lapsed.delete(name);
       if (stopped.has(name)) return true;
       // Connected again, so a server that refused forgets the refusal and lists its tools.
       await connect(name);
+      if (!closed && id !== idOfName.get(name) && id.includes('#mcp=')) {
+        const said = clients.status().find((one) => one.name === name);
+        options.stateChanged?.(id, stateOf(name, said));
+      }
       return true;
     },
 
     expired: async (id) => {
-      const name = ids.get(id);
+      const name = resolve(id);
       if (name === undefined || !tokens.delete(name)) return false;
       lapsed.add(name);
       await find(name);
+      if (!closed && id !== idOfName.get(name) && id.includes('#mcp=')) {
+        const said = clients.status().find((one) => one.name === name);
+        options.stateChanged?.(id, stateOf(name, said));
+      }
       return true;
     },
 

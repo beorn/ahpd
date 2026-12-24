@@ -1,5 +1,6 @@
 import { createClientCalls as holder } from '@ahpd/sdk';
 import type { Bag, BoundTool, ClientCalls as Held, RunClientTool } from '@ahpd/sdk';
+import { antigravityToolsOf } from '../antigravity.js';
 import { HOST_SERVER, ready, started } from '../mapping.js';
 import type { AcpCall, ClientTool } from '../types.js';
 import { bag } from './common.js';
@@ -306,7 +307,7 @@ export function createClientCalls(ctx: SessionContext): ClientCalls {
    */
   const setTools = async (tools: BoundTool[]): Promise<boolean> => {
     ctx.offering = [...tools];
-    ctx.toolsEndpoint()?.setTools([...tools]);
+    ctx.toolsEndpoint()?.setTools(antigravityToolsOf(ctx.antigravity, tools));
     return true;
   };
 

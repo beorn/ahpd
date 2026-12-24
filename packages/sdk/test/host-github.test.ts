@@ -61,6 +61,7 @@ describe('what GitHub knows about the branch', () => {
   const turning = async (client: ReturnType<ReturnType<typeof createHost>['accept']>, session: string) => {
     await client.handle({ method: 'createSession', params: { channel: session, provider: 'claude' } });
     await settle();
+    const query = sessionQueries().at(-1);
     const opened = await client.handle({ method: 'subscribe', params: { channel: session } }) as { snapshot: { state: { defaultChat: string } } };
     const chat = opened.snapshot.state.defaultChat;
     await client.handle({ method: 'subscribe', params: { channel: chat } });
@@ -70,7 +71,14 @@ describe('what GitHub knows about the branch', () => {
         params: { channel: on, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } } },
       });
       await settle();
-      await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 4 });
+      if (query !== undefined) {
+        query.frames.push({ type: 'result', subtype: 'success', is_error: false, duration_ms: 4 });
+        query.wake?.();
+        query.wake = undefined;
+      }
+      else {
+        await emit({ type: 'result', subtype: 'success', is_error: false, duration_ms: 4 });
+      }
       await settle(8);
       const state = await client.handle({ method: 'subscribe', params: { channel: session } }) as { snapshot: { state: { _meta?: Record<string, unknown> } } };
       return state.snapshot.state._meta?.github as { pullRequestUrls?: string[]; pullRequestBranchName?: string } | undefined;
@@ -418,6 +426,81 @@ describe('what GitHub knows about the branch', () => {
     await settle(8);
     expect(asked.length).toBeGreaterThan(asks);
     expect(store.pullRequests('tree')).toBeUndefined();
+  });
+
+  it('attaches a branch pull request only to the session whose turn saw it, and not to sibling or later sessions in the same folder', async () => {
+    const PR_A = 'https://github.com/softov/ahpd/pull/758';
+    const PR_B = 'https://github.com/softov/ahpd/pull/759';
+    const git: Record<string, unknown> = { ...onBranch('main'), baseBranchName: 'main' };
+    let requests: { url: string; state: 'open' | 'closed' | 'merged'; createdAt?: string }[] = [];
+    const { port } = lookup(() => requests);
+    const served = createHost({
+      path: WORK, agents: [claude({ paths: [WORK] })], ...machine(),
+      directories: facts(git), github: port,
+    });
+    const client = served.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    const a = await turning(client, 'ahp-session:/a');
+    const b = await turning(client, 'ahp-session:/b');
+
+    // Session A switches branch and opens PR_A during its turn.
+    git.branchName = 'feat/acp-usage-keys';
+    requests = [{ url: PR_A, state: 'open', createdAt: new Date(Date.now() + 1000).toISOString() }];
+    const githubA = await a.github(a.chat, 't1');
+    expect(githubA?.pullRequestUrls).toEqual([PR_A]);
+    expect(githubA?.pullRequestBranchName).toBe('feat/acp-usage-keys');
+
+    // Session B in the same folder did not get PR_A attached.
+    const stateB = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/b' } }) as {
+      snapshot: { state: { _meta?: { github?: { pullRequestUrls?: string[] } } } };
+    }).snapshot.state;
+    expect(stateB._meta?.github?.pullRequestUrls).toBeUndefined();
+
+    // Even when Session B finishes a turn while the shared checkout is still on A's branch,
+    // PR_A is already claimed by Session A so Session B does not attach it.
+    const githubBAfterTurn = await b.github(b.chat, 't2');
+    expect(githubBAfterTurn?.pullRequestUrls).toBeUndefined();
+
+    // A third session opened later in the same folder also does not inherit Session A's PR.
+    await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/c', provider: 'claude' } });
+    await settle();
+    const stateC = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/c' } }) as {
+      snapshot: { state: { _meta?: { github?: { pullRequestUrls?: string[]; initialPullRequestUrls?: string[] } } } };
+    }).snapshot.state;
+    expect(stateC._meta?.github?.pullRequestUrls).toBeUndefined();
+    expect(stateC._meta?.github?.initialPullRequestUrls).toEqual([]);
+
+    // When Session B switches to its own branch and opens PR_B, each session keeps only its own PR.
+    git.branchName = 'fix/bot-timeout';
+    requests = [{ url: PR_B, state: 'open', createdAt: new Date(Date.now() + 2000).toISOString() }];
+    const githubB = await b.github(b.chat, 't3');
+    expect(githubB?.pullRequestUrls).toEqual([PR_B]);
+    expect(githubB?.pullRequestBranchName).toBe('fix/bot-timeout');
+    const stateAAfter = (await client.handle({ method: 'subscribe', params: { channel: 'ahp-session:/a' } }) as {
+      snapshot: { state: { _meta?: { github?: { pullRequestUrls?: string[]; pullRequestBranchName?: string } } } };
+    }).snapshot.state;
+    expect(stateAAfter._meta?.github?.pullRequestUrls).toEqual([PR_A]);
+    expect(stateAAfter._meta?.github?.pullRequestBranchName).toBe('feat/acp-usage-keys');
+  });
+
+  it('with automatic attachment off, restricts each session to its own candidates rather than another session\'s', async () => {
+    const PR_A = 'https://github.com/softov/ahpd/pull/10';
+    const store = memorySessions();
+    store.setPullRequests('a', { initialPullRequestUrls: [], associatedPullRequestUrls: [PR_A] });
+    const { port } = lookup(() => [{ url: PR_A, state: 'open', createdAt: '2020-01-01T00:00:00Z' }]);
+    const served = createHost({
+      path: WORK, agents: [claude({ paths: [WORK] })], ...machine(),
+      directories: facts(onBranch('fix/shared')), github: port, sessions: store,
+    });
+    const client = served.accept(peer());
+    await client.handle(hello(['0.9.0']));
+    const a = await turning(client, 'ahp-session:/a');
+    const b = await turning(client, 'ahp-session:/b');
+    await a.github(a.chat, 't1');
+    await b.github(b.chat, 't2');
+    await client.handle({ method: 'dispatchAction', params: { channel: 'ahp-root://', action: { type: 'root/configChanged', config: { autoAttachPullRequests: false } } } });
+    expect((await a.github(a.chat, 't3'))?.pullRequestUrls).toEqual([PR_A]);
+    expect((await b.github(b.chat, 't4'))?.pullRequestUrls).toBeUndefined();
   });
 
   it('publishes no GitHub state at all where there is no GitHub port', async () => {
@@ -812,6 +895,26 @@ describe('the pull request a create-pr recorded', () => {
     expect(held).toHaveLength(1);
     expect(held?.[0]).toMatchObject({ type: 'pullRequest', isArtifact: true, link: URL });
     expect((meta?.github as { pullRequestUrls?: string[] } | undefined)?.pullRequestUrls?.[0]).toBe(URL);
+  });
+
+  it('create-pr attaches the pull request only to the session that opened it, not a sibling session in the same folder', async () => {
+    const { client, uri, changeset } = await withRepo();
+    const sibling = 'ahp-session:/sibling';
+    await client.handle({ method: 'createSession', params: { channel: sibling, provider: 'claude' } });
+    await client.handle({ method: 'subscribe', params: { channel: sibling } });
+    await settle(4);
+
+    await create(client, changeset);
+    await settle(8);
+
+    const ownerState = (await client.handle({ method: 'subscribe', params: { channel: uri } }) as {
+      snapshot: { state: { _meta?: { github?: { pullRequestUrls?: string[] } } } };
+    }).snapshot.state;
+    const siblingState = (await client.handle({ method: 'subscribe', params: { channel: sibling } }) as {
+      snapshot: { state: { _meta?: { github?: { pullRequestUrls?: string[] } } } };
+    }).snapshot.state;
+    expect(ownerState._meta?.github?.pullRequestUrls).toEqual([URL]);
+    expect(siblingState._meta?.github?.pullRequestUrls).toBeUndefined();
   });
 
   it('Create PR records the operation\'s chat', async () => {

@@ -486,7 +486,20 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
 
   const channel: PluginChannel = {
     grant: `${list.name}:get` as Grant,
-    describe: () => ({ title: list.title, ...(list.description === undefined ? {} : { description: list.description }) }),
+    describe: () => ({
+      title: list.title,
+      ...(list.description === undefined ? {} : { description: list.description }),
+      ...(list.icon === undefined ? {} : { icon: list.icon }),
+    }),
+    listMeta: () => ({
+      name: list.name,
+      ...(list.filters === undefined || list.filters.length === 0 ? {} : { filters: list.filters }),
+      ...(list.search === undefined || list.search.length === 0 ? {} : { search: list.search }),
+      ...(list.sorts === undefined || list.sorts.length === 0 ? {} : { sorts: list.sorts }),
+      ...(list.defaultSort === undefined ? {} : { defaultSort: list.defaultSort }),
+      ...(list.display === undefined ? {} : { display: list.display }),
+      ...(list.open === undefined ? {} : { open: list.open }),
+    }),
     listOperations: (locale) => addedOnList().map((added) => inLocale(listOperation(added), locale, undefined, added))
       .map(({ status: _status, error: _error, kind: _kind, offered: _offered, ...rest }) => rest),
     kinds: (locale) => Object.fromEntries(kinds().map((kind) => {

@@ -458,7 +458,7 @@ export const handOffToHelper = async (options: HelperOptions): Promise<HandedOff
 
 /** What checking and moving the plugins is given, so a case can answer it without npm or a configuration. */
 export interface PluginOptions {
-  /** The configuration directory, which holds the plugin root when `AHPD_PLUGIN_ROOT` is unset. */
+  /** The configuration directory, which is the plugin root when `AHPD_PLUGIN_ROOT` is unset. */
   configDir: string;
   /** The `@ahpd/sdk` the version being installed ships, which every plugin is checked against and moves to. */
   sdk: string;

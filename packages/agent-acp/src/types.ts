@@ -24,6 +24,7 @@ import type {
   ListSessionsResponse,
   LoadSessionRequest,
   LoadSessionResponse,
+  LogoutResponse,
   NewSessionRequest,
   NewSessionResponse,
   PromptResponse,
@@ -47,8 +48,9 @@ import type {
   WriteTextFileRequest,
   WriteTextFileResponse,
 } from '@agentclientprotocol/sdk';
-import type { Account, Bag, MessageAttachment, MessageFrom, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
+import type { Account, AgentLoginShape, AgentVerificationShape, Bag, Chosen, MessageAttachment, MessageFrom, QuotaSnapshots, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
 import type { LogLevel } from '@ahpd/sdk';
+import type { AcpLoginFailure, AgentLogins } from './logins.js';
 
 /**
  * What a machine needs for one agent to run in it, as the agent declares it.
@@ -74,6 +76,60 @@ export interface AcpMachine {
 }
 
 /** What an embedder, or a plugin's options, may set. */
+/**
+ * How a shipped row reads its program's models with no session: a command
+ * that only lists them, one `<id>\t<name>` per line on stdout, and the
+ * thinking levels the program puts in an id, which are folded off so each id
+ * is one a session lists.
+ */
+export interface AcpModelsShape {
+  /** The arguments of the command, such as `['models']`. */
+  args: string[];
+  /** The levels an id may end with as `-<level>`, and a name as ` (<level>)`. */
+  levels?: string[];
+}
+
+/**
+ * How a shipped row reads its program's usage windows: a command that only
+ * reads them, and the function that turns what it writes on stdout into the
+ * windows, or nothing for output it cannot read.
+ *
+ * The command runs as the daemon user for an agent's view, and with a
+ * connector's environment for an `acp-login` connector that names the row.
+ * `parse` never throws.
+ */
+export interface AcpUsageShape {
+  /** The arguments of the command, such as `['usage', '--json']`. */
+  args: string[];
+  /** The windows the command's stdout names, or nothing. */
+  parse: (stdout: string) => QuotaSnapshots | undefined;
+}
+
+/** One line of a program's own stats: a label, and the value it reported. */
+export interface AcpStatLine {
+  /** The label the program printed, such as `Total Cost`. */
+  label: string;
+  /** The value the program printed beside it, such as `$0.00`. */
+  value: string;
+}
+
+/**
+ * How a shipped row reads its program's local stats: a command that only
+ * reads them, and the function that turns what it writes on stdout into the
+ * lines, or nothing for output it cannot read.
+ *
+ * These are local counts, a cost and token totals, not a quota: a row's usage
+ * read answers a plan's windows instead. The command runs as the daemon user
+ * for an agent's view, with the same limit and environment as the usage read,
+ * and `parse` never throws.
+ */
+export interface AcpStatsShape {
+  /** The arguments of the command, such as `['stats']`. */
+  args: string[];
+  /** The lines the command's stdout names, or nothing. */
+  parse: (stdout: string) => AcpStatLine[] | undefined;
+}
+
 export interface AcpOptions {
   /** The program to spawn as the ACP server. */
   command: string;
@@ -338,6 +394,81 @@ export interface AcpOptions {
    * it was registered with are what it keeps.
    */
   presetOf?: () => AcpOptions;
+  /**
+   * Connector ids of `acp-login` logins this agent tries in order.
+   *
+   * Absent or empty, the agent runs on its own environment and sign-in.
+   */
+  logins?: string[];
+  /** Shared open logins registry and owner callback supplied by the plugin engine. */
+  agentLogins?: AgentLogins;
+  /**
+   * What a person is told installs `command` when this host cannot find it: an
+   * install line or a page. Only shown, in the sentence a missing program is
+   * said with; a record's own `install` is text its owner can edit, so nothing
+   * here is ever run.
+   */
+  installHint?: string;
+  /**
+   * The vendor's own line that installs `command` on this system, from the
+   * shipped row in `knownAgents`, set only when the record runs that row's own
+   * command. The one line this agent's `installer` runs; a record's own
+   * `install` is never put here.
+   */
+  installLine?: string;
+  /**
+   * The sign-in the shipped row names, set only when the record runs that
+   * row's own command, as `installLine` is. The one login this agent's
+   * `loginer` answers; a record's own text never reaches it.
+   */
+  login?: AgentLoginShape;
+  /**
+   * How the shipped row reads a verification the account waits on, set only
+   * when the record runs that row's own command, as `login` is. A record's
+   * own text never reaches it.
+   */
+  verify?: AgentVerificationShape;
+  /**
+   * How the shipped row reads its program's models with no session, set only
+   * when the record runs that row's own command, as `login` is. Absent, the
+   * models come from a session.
+   */
+  models?: AcpModelsShape;
+  /**
+   * How the shipped row reads its program's usage windows, set only when the
+   * record runs that row's own command, as `login` is. Absent, no usage is
+   * read.
+   */
+  usage?: AcpUsageShape;
+  /**
+   * How often, in minutes, to read account plan usage while a session of this
+   * account is watched. 0 turns the timer off, which is the default.
+   */
+  usageReadMinutes?: number;
+  /** Override for running the row's usage command, for tests. */
+  readUsage?: (
+    program: string,
+    shape: AcpUsageShape,
+    env: Readonly<Record<string, string>>,
+    limitMs?: number,
+  ) => Promise<import('@ahpd/sdk').QuotaSnapshots | undefined>;
+  /**
+   * How the shipped row reads its program's local stats, set only when the
+   * record runs that row's own command, as `login` is. Absent, no stats are
+   * read.
+   */
+  stats?: AcpStatsShape;
+  /**
+   * The shipped row's own arguments, set only when the record runs that
+   * row's own command, as `login` is. The probe's `initialize` read runs the
+   * program with these, never with the record's `args`. Absent, the probe
+   * spawns no ACP server.
+   */
+  rowArgs?: string[];
+  /** Shipped row's env-driven authenticate rule, consulted when an active login supplies that variable. */
+  presetAuthenticate?: { methodId: string; fromEnv: string[] };
+  /** Optional vendor-specific login failure classifier from the shipped row. */
+  classifyLoginFailure?: (why: unknown) => AcpLoginFailure | undefined;
 }
 
 /**
@@ -429,6 +560,15 @@ export interface AcpHandlers {
    * update is read and dropped, because there is nowhere for an account to go.
    */
   account?(account: Account): void;
+  /**
+   * The account's quota windows the server reports.
+   *
+   * A server that advertises `quota` in its handshake answers `quota/status`
+   * and sends `quota/status_update` when a window moves, each with the whole
+   * snapshot - which is how Codex says what is left of its rate limits.
+   * Absent, neither is asked for.
+   */
+  quota?(snapshots: QuotaSnapshots): void;
 }
 
 /** How a connection spawns a server and where its updates go. */
@@ -439,6 +579,12 @@ export interface AcpConnectionOptions {
   /** What the child's environment starts from, under `env`; the default list of names when absent. */
   base?: Readonly<Record<string, string>>;
   cwd?: string;
+  /**
+   * What installs `command`, said in the sentence for a command this host
+   * cannot find. Given only to a spawn on this host: in a machine the command
+   * is the machine's runtime, which this line does not install.
+   */
+  installHint?: string;
   handlers: AcpHandlers;
   /** Where each line the server writes on stderr goes. */
   log?: (line: string, level?: LogLevel) => void;
@@ -450,6 +596,18 @@ export interface AcpConnectionOptions {
   toolRequestBoundMs?: number;
   /** Per-method bounds for the requests the server sends this client, each overriding `toolRequestBoundMs` for that method alone. */
   toolRequestBounds?: Record<string, number>;
+}
+
+/**
+ * Result of the ACP v1 pre-standard `_session/steering` extension.
+ *
+ * `injected` joined the running turn, `startedNewTurn` started a new turn on
+ * the server when the previous one had already ended, `promptRequired` means
+ * the server is idle and expects a normal `session/prompt`, and `failed`
+ * means the server could not apply the steer.
+ */
+export interface SteerResponse {
+  outcome?: 'injected' | 'startedNewTurn' | 'promptRequired' | 'failed' | (string & {});
 }
 
 /** One open ACP connection over a server's stdio. */
@@ -485,6 +643,15 @@ export interface AcpConnection {
    * it.
    */
   authenticate(request: AuthenticateRequest): Promise<AuthenticateResponse>;
+  /**
+   * Sign the daemon user out of the server's own sign-in.
+   *
+   * Asked after `initialize` on a connection of its own, because the sign-in
+   * is the daemon user's rather than any session's. Only a server whose
+   * handshake advertised `agentCapabilities.auth.logout` takes it, which is
+   * what the agent's kept facts say.
+   */
+  logout(): Promise<LogoutResponse>;
   /** Open one session on the server, which names it. */
   newSession(request: NewSessionRequest): Promise<NewSessionResponse>;
   /** Reopen a session the server already has, which replays its history. */
@@ -529,6 +696,16 @@ export interface AcpConnection {
    * handshake's business rather than this connection's.
    */
   prompt(sessionId: string, prompt: ContentBlock[]): Promise<PromptResponse>;
+  /**
+   * Steer a running turn through the ACP v1 pre-standard `_session/steering`
+   * extension.
+   *
+   * Sent only to a server whose `initialize` handshake advertised
+   * `_meta.steering.supported === true`. Passes `idleBehavior: 'promptRequired'`
+   * so servers that honor it hand back `promptRequired` instead of starting an
+   * untracked turn if the active turn ended first.
+   */
+  steer(sessionId: string, prompt: ContentBlock[]): Promise<SteerResponse>;
   /** The ACP cancel notification, which asks the server to stop a running prompt. */
   cancel(sessionId: string): Promise<void>;
   /**
@@ -554,6 +731,12 @@ export interface AcpConnection {
    * reason.
    */
   readonly ended: Promise<Error>;
+  /**
+   * How the server process ended, once it has: its code, or the signal that
+   * ended it. Nothing while it runs, and nothing for a program that never
+   * started.
+   */
+  exit(): { code: number | null; signal: NodeJS.Signals | null } | undefined;
   /** End the subprocess; settles once it has gone, and never rejects. */
   close(): Promise<void>;
 }
@@ -733,8 +916,8 @@ export interface WatchedTurn {
   turnId: string;
   /** ISO 8601 timestamp, taken from the action the turn began with. */
   startedAt: string;
-  /** What began the turn, as the transcript reports it, with what was attached to it. */
-  message: { text: string; origin?: MessageFrom['origin']; attachments?: MessageAttachment[] };
+  /** What began the turn, as the transcript reports it, with what was attached to it and its model selection. */
+  message: { text: string; origin?: MessageFrom['origin']; attachments?: MessageAttachment[]; model?: Chosen };
   /** How it ended, once it has. */
   state: 'complete' | 'cancelled' | 'error';
   /**

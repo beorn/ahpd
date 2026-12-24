@@ -1,0 +1,100 @@
+{
+  "name": "@ahpd/messaging",
+  "version": "0.18.0",
+  "type": "module",
+  "description": "Messaging hub for ahpd: contacts, bridged conversations, takeover, inbox channel, linked host persons, approvals, and platform-agnostic tools across WhatsApp, Telegram, Instagram, Messenger, and webchat.",
+  "keywords": [
+    "ahp",
+    "ahpd",
+    "agent-host-protocol",
+    "ahpio",
+    "plugin",
+    "messaging",
+    "conversations",
+    "inbox",
+    "whatsapp"
+  ],
+  "author": "Luiz Fernando Softov <lfs@softov.dev>",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/ahpio/ahpd/tree/main/packages/messaging#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ahpio/ahpd.git",
+    "directory": "packages/messaging"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "typings": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "prepack": "tsc -p .",
+    "test": "cd ../.. && node tools/test-run.mjs packages/messaging/test"
+  },
+  "peerDependencies": {
+    "@ahpd/sdk": ">=0.18.0 <0.19.0-0",
+    "@microsoft/agent-host-protocol": "^1.1.0"
+  },
+  "devDependencies": {
+    "@ahpd/sdk": "workspace:*",
+    "@microsoft/agent-host-protocol": "^1.1.0"
+  },
+  "ahpd": {
+    "entry": "./dist/index.js",
+    "title": "Messaging",
+    "description": "Contacts, bridged conversations, takeover, inbox, linked persons, and approvals across messaging platforms.",
+    "categories": ["connector"],
+    "links": [{ "title": "Repository", "url": "https://github.com/ahpio/ahpd" }],
+    "grants": ["session:create", "session:read", "session:write", "session:state", "chat:create", "chat:turns", "chat:send"],
+    "callerGrants": ["messaging:view", "messaging:manage"],
+    "contracts": {
+      "grants": ["messaging"],
+      "lists": ["contact", "conversation"],
+      "kinds": ["contact", "bridged"],
+      "channels": ["x-ahpd-messages"],
+      "resourceProviders": ["messaging-media"],
+      "methods": [
+        "x-ahpd/messaging/send",
+        "x-ahpd/messaging/take",
+        "x-ahpd/messaging/release",
+        "x-ahpd/messaging/contactSet",
+        "x-ahpd/messaging/assign",
+        "x-ahpd/messaging/close",
+        "x-ahpd/messaging/read",
+        "x-ahpd/messaging/messageAction",
+        "x-ahpd/messaging/media",
+        "x-ahpd/messaging/sendMedia",
+        "x-ahpd/messaging/link",
+        "x-ahpd/messaging/send-template",
+        "x-ahpd/messaging/conversations"
+      ],
+      "tools": [
+        "message_reply",
+        "message_template",
+        "message_react",
+        "conversation_handoff",
+        "conversation_messages",
+        "contact_set"
+      ],
+      "triggerTypes": ["messaging"],
+      "closers": ["messaging hub platform drivers and peer connection"]
+    }
+  }
+}

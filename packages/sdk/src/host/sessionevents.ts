@@ -187,14 +187,30 @@ export function createSessionEvents(ctx: HostContext): SessionEvents {
    * A child's `childFinished`, said on its parent: at once for a live parent,
    * and after a wake for one asleep in the catalogue.
    */
-  const toParent = (at: string, child: string): void => {
-    if (sessions.has(at)) {
+  const toParent = (at: string, child: string, gone = false): void => {
+    /*
+     * And to each plugin that listens, once for each `childFinished` said,
+     * with the chat that started the child and its title, which a plugin
+     * cannot read off a session that is not its own.
+     */
+    const said = (): void => {
       read('childFinished', at, { child, ...stateOf(at) });
+      const made = kept.createdBy?.(idOf(child));
+      const chat = made !== undefined && idOf(made.session) === idOf(at) ? made.chat : undefined;
+      const title = kept.customTitle?.(idOf(child));
+      void ctx.fire({
+        type: 'child_finished', session: at, child, ended: gone,
+        ...(chat === undefined ? {} : { chat }),
+        ...(title === undefined || title === '' ? {} : { title }),
+      });
+    };
+    if (sessions.has(at)) {
+      said();
       return;
     }
     if (!ctx.owners.has(at)) return;
     void ctx.wake(at).then(
-      () => { read('childFinished', at, { child, ...stateOf(at) }); },
+      () => { said(); },
       (error: unknown) => { log.warn(`childFinished for ${at} was dropped: ${error instanceof Error ? error.message : String(error)}`); },
     );
   };
@@ -386,7 +402,7 @@ export function createSessionEvents(ctx: HostContext): SessionEvents {
     ended(uri) {
       const parent = kept.parent?.(idOf(uri));
       if (parent === undefined) return;
-      toParent(nameOf(parent), uri);
+      toParent(nameOf(parent), uri, true);
     },
     /*
      * A chat this stream was following is gone.

@@ -17,11 +17,18 @@
  * nobody has heard of at once.
  */
 
-import type { Engine, AgentView, Plugin, PluginHost, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
-import { bag, fromEnvRef, isRecord, secretRef } from '@ahpd/sdk';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '@microsoft/agent-host-protocol';
+import type { Engine, AgentView, Plugin, PluginHost, PluginPeer, SecretRef, Seed, ToolsChanged } from '@ahpd/sdk';
+import { bag, fromEnvRef, installLine, isRecord, knownAgents, reason, secretRef } from '@ahpd/sdk';
+import { loginAdapter } from './adapter.js';
 import { acpAgent } from './agent.js';
+import { factsOf, reconcilePlanTimers, watchFacts } from './facts.js';
+import { LOGIN_ADAPTER, OpenLogins } from './logins.js';
 import { KEY_VARIABLES, presets as shipped, templates } from './presets.js';
+import { statsOf, watchStats } from './stats.js';
 import type { AcpMachine, AcpOptions } from './types.js';
+import { rowProgramOf, signInProgramOf, signInStateOf, watchSignIn } from './verification.js';
+import type { ProgramInput } from './views.js';
 import type { LogLevel } from '@ahpd/sdk';
 
 /** The plugin's id, unique among the plugins one daemon loads. */
@@ -39,10 +46,16 @@ export const title = 'Agent ACP';
 /** One option's value in a record's `env`: a variable, or the name of a secret it is. */
 const envValue = { type: 'string', secret: true, secretAtUse: true };
 
+/** What the one field of a reference says, so a form can say it. */
+const REFERENCE_SAYS = {
+  fromEnv: "The name of a variable in the daemon's own environment, whose value is used.",
+  $secret: 'The name of a secret in the vault, such as host:NAME.',
+} as const;
+
 /** One name a `$secret` or a `fromEnv` reference is written as. */
 const referenceOf = (keyword: '$secret' | 'fromEnv'): Record<string, unknown> => ({
   type: 'object',
-  properties: { [keyword]: { type: 'string' } },
+  properties: { [keyword]: { type: 'string', description: REFERENCE_SAYS[keyword] } },
   required: [keyword],
   additionalProperties: false,
 });
@@ -118,9 +131,22 @@ const RECORD_FIELDS: Record<string, Record<string, unknown>> = {
   cwd: { type: 'string', description: "The directory the server runs in; the session's working directory when absent." },
   authenticate: {
     type: 'object',
-    properties: { methodId: { type: 'string' } },
+    properties: {
+      methodId: { type: 'string', description: 'The id of a sign-in method the server lists in authMethods.' },
+      fromEnv: { type: 'array', items: { type: 'string' }, description: 'The variables this sign-in reads its key from: it is sent only once env, or a machine\'s env, sets one of them. Absent, it is always sent.' },
+    },
     required: ['methodId'],
     description: 'The sign-in to send after the handshake, as the methodId of a method the server lists in authMethods. A value naming one it does not offer fails the turn that opened.',
+  },
+  logins: {
+    type: 'array',
+    items: { type: 'string', minLength: 1, 'x-ahpd-connector': { adapter: LOGIN_ADAPTER } },
+    description: 'The acp-login connectors this agent runs on, by connector id, in the order a turn tries them. Absent, the agent runs on its own environment and sign-in.',
+  },
+  usageReadMinutes: {
+    type: 'integer',
+    minimum: 0,
+    description: 'How often, in minutes, to read account plan usage while a session of this account is watched. 0 turns the timer off. 0 by default.',
   },
   honoursTrust: { type: 'boolean', description: "Whether this agent asks before it loads a project's own settings and hooks. Absent, a session of it in a folder the host did not vouch for is refused rather than started, because ACP carries no trust field." },
   // Read by `machineOf` as well as described here, so a wrongly written block
@@ -397,6 +423,30 @@ const machineUnder = (row: AcpMachine | undefined, own: AcpMachine | undefined):
   return { ...row, ...own, ...(Object.keys(env).length === 0 ? {} : { env }) };
 };
 
+/** A record's `install` lines, each a string, or nothing. */
+const linesOf = (said: unknown): Record<string, string> | undefined => {
+  if (!isRecord(said)) return undefined;
+  const lines = Object.fromEntries(Object.entries(said).filter((one): one is [string, string] => typeof one[1] === 'string' && one[1] !== ''));
+  return Object.keys(lines).length === 0 ? undefined : lines;
+};
+
+/**
+ * What a person is told installs a record's program: its own `install` line
+ * for this system, then its own `page`, then its shipped row's line or page.
+ *
+ * The row is named only when the record runs the row's own command, because
+ * its line installs that command and no other. Only ever shown: the record's
+ * lines are its owner's text.
+ */
+const hintOf = (config: Record<string, unknown>, rowId: string | undefined): string | undefined => {
+  const lines = linesOf(config['install']);
+  const own = lines === undefined ? undefined : installLine({ install: lines }, process.platform);
+  if (own !== undefined) return own;
+  if (typeof config['page'] === 'string' && config['page'] !== '') return config['page'];
+  const known = rowId === undefined ? undefined : knownAgents[rowId];
+  return known === undefined ? undefined : installLine(known, process.platform) ?? known.page;
+};
+
 /**
  * One record's options, out of the values its engine's schema held it to and the
  * plugin's own.
@@ -442,17 +492,32 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     ? config['args'].filter((one): one is string => typeof one === 'string')
     : row?.args;
   const own = config['authenticate'] === undefined ? undefined : bag(config['authenticate']);
-  const authenticate = own !== undefined && typeof own['methodId'] === 'string' && own['methodId'] !== ''
-    ? { methodId: own['methodId'] as string }
-    : undefined;
-  /*
-   * A row's sign-in is decided after its `env` is settled, because a variable
-   * written as a `$secret` is only a variable once it has been read.
-   */
+  const ownMethod = own !== undefined && typeof own['methodId'] === 'string' && own['methodId'] !== '' ? own['methodId'] : undefined;
+  const ownFrom = Array.isArray(own?.['fromEnv'])
+    ? (own['fromEnv'] as unknown[]).filter((one): one is string => typeof one === 'string' && one !== '')
+    : [];
   const wanted = row?.authenticate;
-  const signedIn = authenticate ?? (wanted !== undefined && wanted.fromEnv.some((one) => env[one] !== undefined)
-    ? { methodId: wanted.methodId }
-    : undefined);
+  /*
+   * The sign-in, and the variables it waits for. The record's own wins over
+   * the row's. Its `fromEnv` is the record's, else the row's when it names the
+   * row's method, as a record made from a template before templates carried
+   * `fromEnv` does: that sign-in reads a key the template left empty, and sent
+   * without one it asks the server for a key nobody gave. A method with no
+   * variables to wait for is always sent.
+   */
+  const chosen: { methodId: string; fromEnv?: string[] } | undefined = ownMethod === undefined
+    ? wanted
+    : {
+        methodId: ownMethod,
+        ...(ownFrom.length > 0 ? { fromEnv: ownFrom } : wanted?.methodId === ownMethod ? { fromEnv: wanted.fromEnv } : {}),
+      };
+  /*
+   * Decided after `env` is settled, because a variable written as a `$secret`
+   * is only a variable once it has been read.
+   */
+  const signedIn = chosen !== undefined && (chosen.fromEnv === undefined || chosen.fromEnv.some((one) => env[one] !== undefined))
+    ? { methodId: chosen.methodId }
+    : undefined;
   const cwd = typeof config['cwd'] === 'string' && config['cwd'] !== '' ? config['cwd'] : undefined;
   const hostTools = typeof config['hostTools'] === 'boolean' ? config['hostTools'] : shared.hostTools;
   const toolsChanged = changedOf(config['toolsChanged']) ?? shared.toolsChanged;
@@ -467,22 +532,30 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
   const unreportedClientCalls = unreported === 'row' || unreported === 'error' ? unreported : undefined;
   // The record's bounds, each a whole number at or above its field's minimum.
   const bounds: Partial<Record<'findFreshMs' | 'listingIdleMs' | 'sessionListMaxPages' | 'exitGraceMs' | 'stderrBytes' | 'killGraceMs' | 'closeGraceMs' | 'openingQuietMs' | 'promptQuietMs' | 'turnLimitMs' | 'toolQuietMs' | 'stopGraceMs' | 'ownTurnQuietMs' | 'toolRequestBoundMs', number>> =
-    Object.fromEntries((['findFreshMs', 'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'killGraceMs', 'closeGraceMs', 'openingQuietMs', 'promptQuietMs', 'turnLimitMs', 'toolQuietMs', 'stopGraceMs', 'ownTurnQuietMs', 'toolRequestBoundMs'] as const)
+    Object.fromEntries((['usageReadMinutes', 'findFreshMs', 'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'killGraceMs', 'closeGraceMs', 'openingQuietMs', 'promptQuietMs', 'turnLimitMs', 'toolQuietMs', 'stopGraceMs', 'ownTurnQuietMs', 'toolRequestBoundMs'] as const)
       .flatMap((key) => {
         const value = config[key];
         return typeof value === 'number' && Number.isInteger(value) && value >= Number(RECORD_FIELDS[key]?.['minimum'] ?? 0) ? [[key, value]] : [];
       }));
+  const logins = Array.isArray(config['logins'])
+    ? config['logins'].filter((one): one is string => typeof one === 'string' && one !== '')
+    : undefined;
   // The record's per-method bounds, each a whole number at or above zero.
   const perMethod = isRecord(config['toolRequestBounds'])
     ? Object.fromEntries(Object.entries(config['toolRequestBounds'])
       .filter((one): one is [string, number] => typeof one[1] === 'number' && Number.isInteger(one[1]) && one[1] >= 0))
     : undefined;
+  // The shipped row whose command the record runs, which alone may name a line to run.
+  const rowId = row === undefined || command !== row.command ? undefined : (shipped[record.id] === undefined ? base : record.id);
+  const installHint = hintOf(config, rowId);
+  const known = rowId === undefined ? undefined : knownAgents[rowId];
+  const shippedLine = known === undefined ? undefined : installLine(known, process.platform);
   const machine = machineUnder(row?.machine, config['machine'] === undefined ? undefined : machineOf(config['machine'], record.id));
   // A machine also has the block's variables, so a row's variable written
   // there signs a session in that machine in. Only the name is looked for.
-  const inMachine = own === undefined && signedIn === undefined && wanted !== undefined
-    && wanted.fromEnv.some((one) => machine?.env?.[one] !== undefined)
-    ? { methodId: wanted.methodId }
+  const inMachine = signedIn === undefined && chosen?.fromEnv !== undefined
+    && chosen.fromEnv.some((one) => machine?.env?.[one] !== undefined)
+    ? { methodId: chosen.methodId }
     : undefined;
   return {
     command,
@@ -507,6 +580,23 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
     ...(unreportedClientCalls === undefined ? {} : { unreportedClientCalls }),
     ...bounds,
     ...(perMethod === undefined ? {} : { toolRequestBounds: perMethod }),
+    ...(logins === undefined || logins.length === 0 ? {} : { logins }),
+    ...(installHint === undefined ? {} : { installHint }),
+    ...(shippedLine === undefined ? {} : { installLine: shippedLine }),
+    // The row's sign-in, under the same rule as its line: only for the row's own command.
+    ...(rowId === undefined || row?.login === undefined ? {} : { login: structuredClone(row.login) }),
+    // And its verification, under the same rule.
+    ...(rowId === undefined || row?.verify === undefined ? {} : { verify: structuredClone(row.verify) }),
+    // And its model reader, under the same rule.
+    ...(rowId === undefined || row?.models === undefined ? {} : { models: structuredClone(row.models) }),
+    // And its usage read, under the same rule; its `parse` is the row's own function.
+    ...(rowId === undefined || row?.usage === undefined ? {} : { usage: { args: [...row.usage.args], parse: row.usage.parse } }),
+    // And its stats read, under the same rule.
+    ...(rowId === undefined || row?.stats === undefined ? {} : { stats: { args: [...row.stats.args], parse: row.stats.parse } }),
+    // And its own arguments, under the same rule, which alone the initialize read runs with.
+    ...(rowId === undefined ? {} : { rowArgs: [...(row?.args ?? [])] }),
+    ...(row?.authenticate === undefined ? {} : { presetAuthenticate: row.authenticate }),
+    ...(row?.classifyFailure === undefined ? {} : { classifyLoginFailure: row.classifyFailure }),
     // The row's known modes, copied so each agent holds a list of its own.
     ...(row?.modes === undefined ? {} : { modes: row.modes.map((one) => ({ ...one })) }),
     ...(machine === undefined ? {} : { machine }),
@@ -530,8 +620,64 @@ const optionsOfRecord = (shared: Shared, record: AgentView): AcpOptions => {
  * reads the record again, so a session spawned after an edit is built from
  * what the record says then.
  */
-const engineOf = (host: PluginHost, values: Record<string, unknown>): Engine => {
+/** The client name this plugin's own connection to its host gives. */
+const CLIENT = 'agent-acp';
+
+/**
+ * Log each failure of a login, and report each call outcome through
+ * `x-ahpd/connectors/note`, matching `packages/agent-claude/src/plugin.ts`.
+ */
+const throughHost = (host: PluginHost): Pick<OpenLogins, 'onFailure' | 'onCall'> => {
+  let opened: Promise<PluginPeer> | undefined;
+  const connection = (): Promise<PluginPeer> => {
+    opened ??= (async () => {
+      const conn = host.connect();
+      await conn.request('initialize', { clientId: CLIENT, protocolVersions: [...SUPPORTED_PROTOCOL_VERSIONS] });
+      return conn;
+    })();
+    const failed = (): void => { opened = undefined; };
+    opened.catch(failed);
+    return opened;
+  };
+  return {
+    onFailure: (id, why) => {
+      host.log.error(`${name}: login ${id} failed: ${why}`);
+    },
+    onCall: (id, outcome) => {
+      void connection()
+        .then((conn) => conn.request('x-ahpd/connectors/note', { id, ...outcome }))
+        .catch((error: unknown) => { host.log.warn(`${name}: the host did not note a call of login ${id}: ${reason(error)}`); });
+    },
+  };
+};
+
+/**
+ * What one record's program is, for its agent's view: the facts the probe
+ * read, its sign-in state, and how its row reads usage and models. Only for a
+ * record that runs its row's own command, so a record's own text is never
+ * named as a read. Reads nothing: it asks what is kept.
+ */
+const programInputOf = (shared: Shared, record: AgentView): ProgramInput | undefined => {
+  const options = optionsOfRecord(shared, record);
+  if (options.rowArgs === undefined) return undefined;
+  const program = rowProgramOf(options);
+  const signInProgram = signInProgramOf(options);
+  const facts = program === undefined ? undefined : factsOf(program);
+  const signIn = signInProgram === undefined ? undefined : signInStateOf(signInProgram);
+  const stats = program === undefined ? undefined : statsOf(program);
+  return {
+    ...(facts === undefined ? {} : { facts }),
+    ...(signIn === undefined ? {} : { signIn }),
+    ...(options.usage === undefined ? {} : { usage: [options.command, ...options.usage.args].join(' ') }),
+    ...(options.models === undefined ? {} : { models: [options.command, ...options.models.args].join(' ') }),
+    ...(options.stats === undefined ? {} : { stats: [options.command, ...options.stats.args].join(' ') }),
+    ...(stats === undefined ? {} : { statsLines: stats }),
+  };
+};
+
+const engineOf = (host: PluginHost, values: Record<string, unknown>, logins: OpenLogins): Engine => {
   const shared = defaultsOf(host, values);
+  logins.programOf = (record) => programInputOf(shared, record);
   return {
     name: 'acp',
     title: 'Agent Client Protocol',
@@ -545,19 +691,41 @@ const engineOf = (host: PluginHost, values: Record<string, unknown>): Engine => 
     },
     hostOnly: ['base', 'command', 'args', 'cwd', 'machine', 'install'],
     keyVariables: KEY_VARIABLES,
-    open: (record) => acpAgent({
-      ...optionsOfRecord(shared, record),
-      presetOf: () => optionsOfRecord(shared, record),
-    }),
+    capabilities: [{
+      type: 'view',
+      name: 'main',
+      title: 'Agent',
+      description: 'What the agent\'s program is and can do, its sign-in, its account and usage, and the plan of each login this agent names.',
+    }],
+    open: (record, view) => {
+      logins.agentOpened(record, view);
+      reconcilePlanTimers();
+      return acpAgent({
+        ...optionsOfRecord(shared, record),
+        presetOf: () => optionsOfRecord(shared, record),
+        agentLogins: { open: logins, owner: () => record.owner },
+      });
+    },
   };
 };
 
 /**
- * Register the `acp` engine.
+ * Register the `acp` engine and the `acp-login` adapter.
  *
- * The agents are records of it: one load serves every ACP server, and each
- * record says which one it runs.
+ * The agents are records of `acp`: one load serves every ACP server, and each
+ * record says which one it runs. The logins are connectors of `acp-login`,
+ * kept open for the load by one shared `OpenLogins`.
  */
 export const apply: Plugin['apply'] = (host, options) => {
-  host.registerEngine(engineOf(host, options));
+  const logins = new OpenLogins();
+  Object.assign(logins, throughHost(host));
+  // The agent views draw again when a program's facts or its sign-in move; nothing here reads.
+  logins.watchPrograms = (onChange) => {
+    const facts = watchFacts(onChange);
+    const signIn = watchSignIn(onChange);
+    const stats = watchStats(onChange);
+    return () => { facts(); signIn(); stats(); };
+  };
+  host.registerAdapter(loginAdapter(logins, host.childEnv === undefined ? {} : { childEnv: host.childEnv }));
+  host.registerEngine(engineOf(host, options, logins));
 };

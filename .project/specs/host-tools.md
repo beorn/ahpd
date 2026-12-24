@@ -51,7 +51,7 @@ WHEN the computer plugin's option `tools` is not true
 THEN the plugin registers no tool, so none is in a session, in `serverTools` or in a bound list.
 WHEN `tools` is true
 THEN the plugin registers them, and the sessionless ones are served to a caller with no session.
-In 0.17 the daemon's `advancedTools: true` sets `tools` for a computer plugin entry that sets none, and 0.18 drops the key.
+In 0.17 the daemon's `advancedTools: true` sets `tools` for a computer plugin entry that sets none, and 0.19 drops the key.
 WHEN root config `artifactTools` is not `true`
 THEN no session is offered the three artifact tools.
 `artifactTools` is false by default, as in VS Code's host, and is read when a chat's tools are bound.
@@ -117,6 +117,15 @@ AND the host records a `pullRequest` artifact with the title as its label and th
 AND it promotes the URL in the session's pull request facts in the same write.
 See [Git and changes](git-and-changes.md).
 
+### An agent reads an artifact's status
+
+WHEN root config `artifactIntegrations` is on
+THEN each session is offered `get_artifact_status`, with VS Code's name, description and schema, read-only and asking no approval
+AND with no `artifact` it lists the recorded artifacts with their summaries.
+WHEN an agent records an entry with the add tool, or Create PR records one
+THEN the entry keeps the chat that recorded it in `origin`, and a promoted entry keeps the origin it had.
+See [Git and changes](git-and-changes.md) for what a pull request shows.
+
 ### A tool call carries its times
 
 WHEN a backend reports a tool call
@@ -164,3 +173,9 @@ THEN the session gives the host tools to the server as the MCP server `ahp`.
 The Claude, cofold and pi backends call the tools in their own process.
 The Claude backend gives them to the CLI as an in-process `ahp` server.
 See [Agent backends](agent-backends.md).
+
+### A host tool that needs no confirmation
+
+WHEN a bound host tool sets `confirm: false`
+THEN `toolReady` in [`code://packages/sdk/src/host/spawn.ts`](../../packages/sdk/src/host/spawn.ts) approves the call automatically across every backend, including MCP-prefixed names and `call_mcp_tool` wrappers for `ServerName: "host"`
+AND an explicit deny rule, managed ask rule, or `eligibleForAutoApproval: false` still refuses or asks as usual.

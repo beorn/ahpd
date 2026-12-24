@@ -86,6 +86,18 @@ describe('registerList', () => {
     host.registerList(todoList());
     expect(() => host.registerList(todoList())).toThrow(/registerList.*todo.*no other list/);
   });
+
+  it('accepts primary, secondary and manage display placements, and refuses unknown values', () => {
+    const { host, contribution } = pluginHost('alpha', context());
+    host.registerList(todoList({ name: 'todo-p', channel: 'x-ahpd-todos-p', display: { placement: 'primary' } }));
+    host.registerList(todoList({ name: 'todo-s', channel: 'x-ahpd-todos-s', display: { placement: 'secondary' } }));
+    host.registerList(todoList({ name: 'todo-m', channel: 'x-ahpd-todos-m', display: { placement: 'manage' } }));
+    expect(contribution.lists?.['todo-p']?.display?.placement).toBe('primary');
+    expect(contribution.lists?.['todo-s']?.display?.placement).toBe('secondary');
+    expect(contribution.lists?.['todo-m']?.display?.placement).toBe('manage');
+    expect(() => host.registerList(todoList({ name: 'todo-bad', channel: 'x-ahpd-todos-bad', display: { placement: 'sidebar' as never } })))
+      .toThrow(/display\.placement/);
+  });
 });
 
 describe('registerKind', () => {

@@ -324,8 +324,11 @@ it('offers in the make form every field a write takes', async () => {
   const properties = ((entry?.['manifest'] as Bag)?.['properties'] ?? {}) as Bag;
   expect(Object.keys(properties)).toEqual(expect.arrayContaining([
     'name', 'labels', 'description', 'body', 'color', 'instructions', 'template', 'provider', 'model', 'preset',
-    'workspace', 'computer', 'connectors', 'owner',
+    'permissionMode', 'workspace', 'computer', 'connectors', 'owner',
   ]));
+  // Each agent names its own modes, so the form offers a word and no list.
+  expect(properties['permissionMode']).toMatchObject({ type: 'string' });
+  expect(properties['permissionMode']).not.toHaveProperty('enum');
   // AHP's word for the agent a session runs on, and no other.
   expect(Object.keys(properties)).not.toContain('harness');
   // The connectors a write takes, by alias, which the form's
@@ -419,6 +422,21 @@ it('edits a bot, keeping the slug it was made with', async () => {
   expect(await write(soft, 'bot://motion', { name: 'Stale' }, { ifMatch: 'not-this-one' }))
     .toMatchObject({ code: -32011 });
   expect((await record(soft, 'bot://motion'))['name']).toBe('Moved');
+
+  // The permission mode its Backs start in: a read answers what an edit set,
+  // and a blank clears it.
+  expect(await write(soft, 'bot://motion', { permissionMode: 'acceptEdits' })).toEqual({ result: {} });
+  expect(await record(soft, 'bot://motion')).toMatchObject({ permissionMode: 'acceptEdits' });
+  expect(await write(soft, 'bot://motion', { permissionMode: '' })).toEqual({ result: {} });
+  expect(await record(soft, 'bot://motion')).not.toHaveProperty('permissionMode');
+
+  // The three group settings, kept by a write and cleared by a blank.
+  expect(await write(soft, 'bot://motion', { readsGroups: false, mentionDelay: 3, wakeMessages: 5 })).toEqual({ result: {} });
+  expect(await record(soft, 'bot://motion')).toMatchObject({ readsGroups: false, mentionDelay: 3, wakeMessages: 5 });
+  expect(await write(soft, 'bot://motion', { mentionDelay: 0 })).toMatchObject({ code: -32602 });
+  expect(await write(soft, 'bot://motion', { readsGroups: '', mentionDelay: '', wakeMessages: '' })).toEqual({ result: {} });
+  const cleared = await record(soft, 'bot://motion');
+  for (const key of ['readsGroups', 'mentionDelay', 'wakeMessages']) expect(cleared).not.toHaveProperty(key);
 
   // And an edit may not name another bot, or another owner: both are the slug
   // and the maker, which a write is not a way to change.
@@ -1202,6 +1220,40 @@ it('edits a bot whose template was removed, and refuses an edit that names a mis
   got(await write(soft, 'bot://motion', { name: 'Calm' }));
   expect(await write(soft, 'bot://motion', { name: 'Calm', template: 'short' }))
     .toMatchObject({ code: -32602, message: 'The template short does not exist.' });
+});
+
+it('makes a manager from a folderOnly template, and an edit clears it', async () => {
+  const { host, records } = made({ soft: ['bot:*', 'session:*'] });
+  const soft = await as(host, 'soft');
+  const templates = await records.collection('templates', { body: 'text' });
+  await templates.put({ id: 'manager', title: 'Manager', folderOnly: true, text: '{{name}} plans and delegates.' });
+  await templates.put({ id: 'plain', title: 'Plain', text: '{{name}}' });
+
+  got(await write(soft, 'bot://boss', { name: 'Boss', template: 'manager' }, { createOnly: true }));
+  got(await write(soft, 'bot://helper', { name: 'Helper', template: 'plain' }, { createOnly: true }));
+  got(await write(soft, 'bot://none', { name: 'None' }, { createOnly: true }));
+  expect((await record(soft, 'bot://boss'))['folderOnly']).toBe(true);
+  expect(await record(soft, 'bot://helper')).not.toHaveProperty('folderOnly');
+  expect(await record(soft, 'bot://none')).not.toHaveProperty('folderOnly');
+
+  // The template is copied once: removing it later leaves the bot a manager.
+  await templates.remove('manager');
+  got(await write(soft, 'bot://boss', { name: 'Boss', description: 'Still a manager.' }));
+  expect((await record(soft, 'bot://boss'))['folderOnly']).toBe(true);
+
+  // An edit clears it as any field clears, with false or a blank.
+  got(await write(soft, 'bot://boss', { name: 'Boss', folderOnly: false }));
+  expect(await record(soft, 'bot://boss')).not.toHaveProperty('folderOnly');
+  got(await write(soft, 'bot://boss', { name: 'Boss', folderOnly: true }));
+  got(await write(soft, 'bot://boss', { name: 'Boss', folderOnly: '' }));
+  expect(await record(soft, 'bot://boss')).not.toHaveProperty('folderOnly');
+
+  // A body's own word wins over the template's, and a word that is not a switch is refused.
+  await templates.put({ id: 'manager', title: 'Manager', folderOnly: true, text: '{{name}}' });
+  got(await write(soft, 'bot://free', { name: 'Free', template: 'manager', folderOnly: false }, { createOnly: true }));
+  expect(await record(soft, 'bot://free')).not.toHaveProperty('folderOnly');
+  expect(await write(soft, 'bot://odd', { name: 'Odd', folderOnly: 'yes' }, { createOnly: true }))
+    .toMatchObject({ code: -32602 });
 });
 
 it('refuses a make that names a template that does not exist', async () => {

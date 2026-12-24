@@ -111,7 +111,7 @@ async function turn(mode: string | undefined, path = 'a.txt') {
 
 it('advertises an approvals mode in the window own names, and an effort each chat may set for itself', () => {
   const props = properties(cofoldAgent({}));
-  expect(Object.keys(props)).toEqual(['instructions', 'cofold.reasoning', 'permissionMode', 'effortLevel']);
+  expect(Object.keys(props)).toEqual(['instructions', 'cofold.reasoning', 'permissionMode', 'sandboxEnabled', 'effortLevel']);
   // Each chat keeps its own mode, as VS Code's Claude marks its mode.
   expect(props.permissionMode).toMatchObject({ sessionMutable: true, chatMutable: true, default: 'auto' });
   expect(props.permissionMode?.enum).toEqual([...PERMISSION_MODES]);

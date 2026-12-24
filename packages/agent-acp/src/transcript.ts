@@ -92,6 +92,7 @@ export function turnsOf(session: WatchedSession): TranscriptTurn[] {
         text: watched.message.text,
         origin: watched.message.origin ?? { kind: 'user' },
         ...(watched.message.attachments === undefined ? {} : { attachments: watched.message.attachments }),
+        ...(watched.message.model === undefined ? {} : { model: watched.message.model }),
       },
       responseParts: replay.parts,
       // What the turn last said it had spent, which is what the live turn holds

@@ -8,7 +8,7 @@ import {
   chatOfCanvas, chatUriFor, nonPtyShellTerminalOf, toolCallOfSubagentChat, shapedSession,
 } from './channels.js';
 import type { ChannelKind, Space } from './channels.js';
-import { ownsSession, type Home } from './gate.js';
+import { type Home } from './gate.js';
 import type { NameKind } from './state.js';
 import type { HostContext } from './context.js';
 
@@ -252,7 +252,8 @@ export function createRouting(ctx: HostContext): Routing {
     if (ctx.options.users !== undefined
       && connection.root !== true
       && connection.principal?.can('session:others') !== true) {
-      if (!ownsSession(ctx.kept.owner(idOf(session)), connection.principal)) return false;
+      // The owner a plugin's session acts for sees it as its own owner does.
+      if (!ctx.ownsOrActsFor(session, connection.principal)) return false;
       ownerShown(connection).add(session);
     }
     if (connection.legacySessionUris === true && schemeOf(session) === 'ahp-session') return false;

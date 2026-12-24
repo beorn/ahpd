@@ -177,14 +177,16 @@ const tokenOf = (globals: Readonly<Record<string, unknown>>, url: string): strin
  * socket, and only one of them is worth waiting out. The plain request asks the
  * port the question the upgrade asked, and any answer at all - a 401 included -
  * means something is there and has turned this node away, so a joiner with a
- * token nobody minted stops with a sentence rather than waiting on it.
+ * token nobody minted stops with a sentence rather than waiting on it. A 5xx
+ * is the exception: a reverse proxy in front of a hub that is down answers 502
+ * or 503 for it, so that is a hub not up, and is waited out like a closed port.
  */
 const answering = async (url: URL): Promise<boolean> => {
   const at = new URL(url.href);
   at.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
   try {
-    await fetch(at, { method: 'GET', signal: AbortSignal.timeout(ANSWER_WAIT_MS) });
-    return true;
+    const reply = await fetch(at, { method: 'GET', signal: AbortSignal.timeout(ANSWER_WAIT_MS) });
+    return reply.status < 500;
   }
   catch { return false; }
 };

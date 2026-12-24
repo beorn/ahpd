@@ -1,0 +1,158 @@
+{
+  "name": "@ahpd/flow",
+  "version": "0.18.0",
+  "type": "module",
+  "description": "Deterministic flow engine for ahpd: a model-less agent provider for interactive chatbots (menus, captures, handoffs) and n8n-style workflows over any host, connector, or Activepieces tool.",
+  "keywords": [
+    "ahp",
+    "ahpd",
+    "agent-host-protocol",
+    "ahpio",
+    "plugin",
+    "flow",
+    "chatbot",
+    "workflow",
+    "automation"
+  ],
+  "author": "Luiz Fernando Softov <lfs@softov.dev>",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/ahpio/ahpd/tree/main/packages/flow#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ahpio/ahpd.git",
+    "directory": "packages/flow"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "typings": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "i18n",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "prepack": "tsc -p .",
+    "test": "cd ../.. && node tools/test-run.mjs packages/flow/test"
+  },
+  "peerDependencies": {
+    "@ahpd/sdk": ">=0.18.0 <0.19.0-0",
+    "@microsoft/agent-host-protocol": "^1.1.0"
+  },
+  "devDependencies": {
+    "@ahpd/sdk": "workspace:*",
+    "@microsoft/agent-host-protocol": "^1.1.0"
+  },
+  "ahpd": {
+    "entry": "./dist/index.js",
+    "i18n": "i18n",
+    "title": "Flow",
+    "description": "Deterministic chatbot menus and workflows that call any host, connector, or Activepieces tool.",
+    "categories": [
+      "agent"
+    ],
+    "links": [
+      {
+        "title": "Repository",
+        "url": "https://github.com/ahpio/ahpd"
+      }
+    ],
+    "grants": [
+      "session:create",
+      "session:read",
+      "session:write",
+      "chat:send"
+    ],
+    "contracts": {
+      "agents": [
+        "flow"
+      ],
+      "lists": [
+        "flow"
+      ],
+      "kinds": [
+        "flow"
+      ],
+      "tools": [
+        "flow_run"
+      ],
+      "closers": [
+        "flow wait timers and peer connection"
+      ]
+    },
+    "optionsSchema": {
+      "type": "object",
+      "properties": {
+        "onEnd": {
+          "type": "string",
+          "enum": [
+            "close",
+            "waiting",
+            "stay"
+          ],
+          "default": "close",
+          "enumDescriptions": {
+            "close": "Close the conversation. The contact's next message starts it again.",
+            "waiting": "Put the conversation in the waiting queue, for a person to pick up.",
+            "stay": "Leave the conversation with the flow. The contact's next message starts the flow again."
+          },
+          "description": "Where a messaging conversation goes when its flow ends with no handoff."
+        },
+        "onError": {
+          "type": "object",
+          "properties": {
+            "to": {
+              "type": "string",
+              "enum": [
+                "waiting",
+                "close",
+                "stay"
+              ],
+              "default": "waiting",
+              "description": "Where the conversation goes: waiting, close or stay."
+            },
+            "team": {
+              "type": "string",
+              "description": "The team queue, such as team:support, when to is waiting. The general queue when empty."
+            },
+            "text": {
+              "type": "string",
+              "description": "The message the contact gets. Replaces the default message in every language. Empty sends no message."
+            }
+          },
+          "description": "What happens when a flow fails in a messaging conversation, such as a tool that fails with no on_error. The contact gets a message, the run starts over, and the conversation goes to the waiting queue."
+        },
+        "locale": {
+          "type": "string",
+          "description": "The language of the default messages, such as pt-BR, for a flow that sets no locale. English when empty."
+        },
+        "maxSteps": {
+          "type": "number",
+          "minimum": 1,
+          "default": 32,
+          "description": "The most nodes a run walks for one message before it fails."
+        },
+        "defaultCallTimeoutMs": {
+          "type": "number",
+          "minimum": 1,
+          "default": 30000,
+          "description": "Milliseconds a tool node waits for its tool when the node sets no timeout."
+        }
+      }
+    }
+  }
+}

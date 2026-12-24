@@ -31,6 +31,25 @@ export const satisfies = (version: string, range: string): boolean => {
   return satisfiedBy(version, range, { includePrerelease: true });
 };
 
+/**
+ * Whether a version that declares `range` loads on a daemon whose sdk is `sdk`.
+ *
+ * No range is a plugin that declares nothing to check, which the loader loads.
+ * A range npm cannot read is one the loader refuses, so it does not fit.
+ * `undefined` when the sdk's own version cannot be read, such as `unknown`:
+ * nothing can be compared against it.
+ */
+export const fitsSdk = (range: string | undefined, sdk: string): boolean | undefined => {
+  if (valid(sdk) === null) return undefined;
+  if (range === undefined) return true;
+  try {
+    return satisfies(sdk, range);
+  }
+  catch {
+    return false;
+  }
+};
+
 /** One version a package offers, with the `@ahpd/sdk` range it declares, or none. */
 export interface Offered {
   version: string;

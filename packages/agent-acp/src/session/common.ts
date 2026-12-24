@@ -7,3 +7,9 @@ const UNTITLED = 'ACP session';
 const messageOf = reason;
 
 export { bag, UNTITLED, messageOf };
+
+/**
+ * A sign-in the server answered and refused, as `authenticate` meets it. A
+ * turn that ends on it says the program is not signed in.
+ */
+export class SignInRefused extends Error {}

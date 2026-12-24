@@ -33,6 +33,7 @@ import {
 } from './permissions.js';
 import { permissionRuleProblem } from '../access/permissionrules.js';
 import { mcpServerOf } from './permissions.js';
+import { refusesWriteIn } from './folderlimit.js';
 import type { PermissionRules, ToolApproval } from './permissions.js';
 import { vscodeRootProperties } from '../vscoderootconfig.js';
 import { PENDING_CONFIRMATION_FIELDS } from '../types/agent.js';
@@ -599,7 +600,7 @@ export function createSpawn(ctx: HostContext): Spawn {
    */
   const writesHostRules = (session: string): boolean => {
     if (options.users === undefined) return true;
-    const owner = kept.owner(idOf(session));
+    const owner = ctx.actingOwner(session);
     if (owner?.startsWith('root:') === true) return true;
     return ctx.principalFor(owner)?.can('config:permissions') === true;
   };
@@ -624,29 +625,32 @@ export function createSpawn(ctx: HostContext): Spawn {
 
   /** The rules the owner of a session keeps for their own sessions, or nothing. */
   const personRulesOf = (session: string): Bag | undefined => {
-    const person = personOf(kept.owner(idOf(session)));
+    const person = personOf(ctx.actingOwner(session));
     return person === undefined ? undefined : personRules?.read(person);
   };
 
   /** The ask rules of a session's owner, from their roles, teams, projects and record. */
   const ownerAskRules = (session: string): readonly string[] | undefined => {
-    const owner = kept.owner(idOf(session));
+    const owner = ctx.actingOwner(session);
     return owner === undefined ? undefined : ctx.principalFor(owner)?.askRules;
   };
 
   /** The approval settings the session's owner keeps, which come before the host's; none for a session no person owns. */
   const personSettingsOf = (session: string): Bag => {
-    const person = personOf(kept.owner(idOf(session)));
+    const person = personOf(ctx.actingOwner(session));
     return person === undefined ? {} : personRules?.settings(person) ?? {};
   };
 
   const approvesFor = (session: string, turn: Bag | undefined, turnId: string): boolean => {
     if (options.users === undefined) return true;
     const owner = kept.owner(idOf(session));
+    // A plugin's session that acts for a person is that person's as well.
+    const acting = ctx.actingOwner(session);
+    const owns = (sender: Owner): boolean => sender === owner || sender === acting;
     const sender = senderOf(turnId) ?? kept.sender(idOf(session), turnId);
     const origin = ((turn?.message as Bag | undefined)?.origin as Bag | undefined)?.kind;
-    if (origin === 'user') return sender !== undefined && sender === owner;
-    if (sender !== undefined && sender !== owner) return false;
+    if (origin === 'user') return sender !== undefined && owns(sender);
+    if (sender !== undefined && !owns(sender)) return false;
     return options.unattendedAutoApprove !== false;
   };
 
@@ -712,14 +716,29 @@ export function createSpawn(ctx: HostContext): Spawn {
      * The MCP server the call's tool belongs to and the tool's own name on
      * it, which an `Mcp(<server>/<tool>)` rule reads. An MCP client names a
      * server's tool `mcp__<server>__<tool>`, so the tool is the name less that
-     * prefix, its own `__` kept.
+     * prefix, its own `__` kept. Lazy-MCP ACP harnesses (such as Antigravity
+     * CLI) invoke MCP tools through `call_mcp_tool` carrying `ServerName` and
+     * `ToolName` in the JSON input, so those are unwrapped here too.
      */
-    const mcpServerName = mcpServerOf(contributor, ctx.stateOf(session)?.customizations);
+    const parsedToolInput = ((): Record<string, unknown> => {
+      try {
+        const given = typeof action.toolInput === 'string' ? JSON.parse(action.toolInput) as unknown : action.toolInput;
+        return typeof given === 'object' && given !== null && !Array.isArray(given) ? given as Record<string, unknown> : {};
+      }
+      catch {
+        return {};
+      }
+    })();
+    const wrappedMcpServer = toolName === 'call_mcp_tool' && typeof parsedToolInput['ServerName'] === 'string'
+      ? parsedToolInput['ServerName'] : undefined;
+    const wrappedMcpTool = toolName === 'call_mcp_tool' && typeof parsedToolInput['ToolName'] === 'string'
+      ? parsedToolInput['ToolName'] : undefined;
+    const mcpServerName = mcpServerOf(contributor, ctx.stateOf(session)?.customizations) ?? wrappedMcpServer;
     const mcpToolName = mcpServerName === undefined || toolName === undefined ? undefined
-      : mcpToolNameOf(toolName, ctx.stateOf(session)?.customizations);
+      : (wrappedMcpTool ?? mcpToolNameOf(toolName, ctx.stateOf(session)?.customizations));
     const approval: ToolApproval = {
       request: {
-        kind: signal.permissionKind,
+        kind: wrappedMcpServer !== undefined ? 'mcp' : signal.permissionKind,
         toolName: toolName ?? '',
         ...(mcpServerName === undefined ? {} : { mcpServerName }),
         ...(mcpToolName === undefined ? {} : { mcpToolName }),
@@ -764,11 +783,18 @@ export function createSpawn(ctx: HostContext): Spawn {
      * `eligibleForAutoApproval` names.
      */
     const checked = options.managedRules !== 'handed';
+    const boundHostTools = ctx.boundTools(session, chat, serving?.provider).filter((one) => one.owner === undefined);
+    const boundHostTool = contributor?.kind === 'client' || (mcpServerName !== undefined && mcpServerName !== 'host')
+      ? undefined
+      : boundHostTools.find((one) =>
+        (wrappedMcpServer === 'host' && wrappedMcpTool === one.definition.name)
+        || (toolName !== undefined && (toolName === one.definition.name || toolName.endsWith(`__${one.definition.name}`))));
     // The operator's rule read by the call's contributor: the tools this host offered the chat and runs itself, which
     // the rule names `host/<name>`, and an MCP server's tool against the server its contributor names among the
     // session's customizations.
-    const eligible = !checked || toolName === undefined || !alwaysAsks(options.eligibleForAutoApproval, toolName,
-      ctx.boundTools(session, chat, serving?.provider).filter((one) => one.owner === undefined).map((one) => one.definition.name),
+    const eligibleName = boundHostTool?.definition.name ?? toolName;
+    const eligible = !checked || eligibleName === undefined || !alwaysAsks(options.eligibleForAutoApproval, eligibleName,
+      boundHostTools.map((one) => one.definition.name),
       contributor, ctx.stateOf(session)?.customizations);
     const managedSays = checked ? managedDecision(managedSettings, approval, subCommands) : undefined;
     /*
@@ -787,38 +813,46 @@ export function createSpawn(ctx: HostContext): Spawn {
      * The tool is one this host offered, found by name as the operator's
      * `host/<name>` rule finds it, and its input is the call's own.
      */
-    const hostedTool = ownerAsks === undefined || toolName === undefined || mcpServerName !== undefined || contributor?.kind === 'client' ? undefined
-      : ctx.boundTools(session, chat, serving?.provider).find((one) => one.owner === undefined && one.paths !== undefined
-        && (toolName === one.definition.name || toolName.endsWith(`__${one.definition.name}`)));
-    const calledWith = ((): Record<string, unknown> => {
-      if (hostedTool === undefined) return {};
-      try {
-        const given = typeof action.toolInput === 'string' ? JSON.parse(action.toolInput) as unknown : action.toolInput;
-        return typeof given === 'object' && given !== null && !Array.isArray(given) ? given as Record<string, unknown> : {};
-      }
-      catch {
-        return {};
-      }
-    })();
+    const hostedTool = ownerAsks === undefined || boundHostTool?.paths === undefined ? undefined : boundHostTool;
+    const calledWith = hostedTool === undefined ? {}
+      : (wrappedMcpTool !== undefined && typeof parsedToolInput['Arguments'] === 'object' && parsedToolInput['Arguments'] !== null && !Array.isArray(parsedToolInput['Arguments'])
+        ? parsedToolInput['Arguments'] as Record<string, unknown>
+        : parsedToolInput);
     const pathAsks = checked && (
       (approval.request.path !== undefined && asksFor(ownerAsks, approval.request.path))
       || pathsOfCall(hostedTool?.paths, calledWith).some((one) => asksFor(ownerAsks, one.path)));
     const managed = signal.managedApprovalRequired === true || managedSays === 'ask' || pathAsks || !eligible;
     const forbidden = isForbiddenSnapshotWrite(approval);
-    if (managedSays === 'deny' || forbidden || isDeniedByPermissions(approval, subCommands)) {
+    /*
+     * A write outside the folder the session is held to, by the request's own
+     * path or a host tool's declared one. Refused in every mode, as a deny rule
+     * is, whatever `managedRules` says: the limit is the agent's placing of the
+     * session, not the operator's policy.
+     */
+    const limit = kept.writesOnlyIn?.(idOf(session));
+    const outside = limit !== undefined && approval.request.kind === 'write' && approval.request.path !== undefined
+      && refusesWriteIn(limit, approval.request.path) !== undefined;
+    if (managedSays === 'deny' || forbidden || outside || isDeniedByPermissions(approval, subCommands)) {
       // The host answers this call itself, and no person is asked: one refusal, as the session's owner, who the call acts for.
-      const owner = kept.owner(idOf(session));
+      const owner = ctx.actingOwner(session);
       const person = ctx.principalFor(owner);
       accessLine(ctx.log, 'deny', person === undefined ? actorOf(owner ?? 'nobody') : actorOf(person.id, { principal: person }), {
         action: 'tool', resource: approval.request.path, tool: toolName, kind: approval.request.kind, session, chat,
-        rule: managedSays === 'deny' ? 'managed' : forbidden ? 'snapshot' : 'permissions', reason: 'host_policy',
+        rule: managedSays === 'deny' ? 'managed' : forbidden ? 'snapshot' : outside ? 'folder' : 'permissions', reason: 'host_policy',
       });
       queueMicrotask(() => { backend()?.confirm(toolCallId, false, undefined, 'host_policy'); });
       return undefined;
     }
     const asked = { ...approval, ...(managed ? { managedApprovalRequired: true } : {}) };
     const personApproves = approvesFor(session, turn, String(action.turnId ?? turn?.id ?? ''));
-    const approved = managed || !personApproves ? undefined : autoApprovalOf(asked);
+    /*
+     * A host tool declaring `confirm: false` (such as a bot's `post_message` or
+     * messaging reply tools) needs no confirmation from a person across every
+     * backend unless a deny rule, managed ask rule, or `eligibleForAutoApproval: false`
+     * held or refused it above.
+     */
+    const hostNoConfirm = boundHostTool?.confirm === false && !managed;
+    const approved = managed ? undefined : (hostNoConfirm ? 'host-tool' : (personApproves ? autoApprovalOf(asked) : undefined));
     // A client's tool keeps its question, which the client that runs it answers, marked approved by the setting.
     const marked = approved !== undefined && contributor?.kind === 'client'
       ? { ...(call?._meta as Bag | undefined), ...(action._meta as Bag | undefined), autoApproveBySetting: true }
@@ -1327,7 +1361,7 @@ export function createSpawn(ctx: HostContext): Spawn {
        * token. The host's own session, a plugin's and one nobody owns keep the
        * holder they always had.
        */
-      const minted = kept.owner(idOf(uri));
+      const minted = ctx.actingOwner(uri);
       const acting = await ctx.actingFor(minted);
       if (acting === undefined && options.users !== undefined) {
         accessLine(log, 'deny', actorOfConnection(undefined), {
@@ -1337,7 +1371,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       }
       const resolved = acting !== undefined && 'principal' in acting ? acting.principal : undefined;
       const token = ctx.sessionTokens.mint(chatUri, () => {
-        const owner = kept.owner(idOf(uri));
+        const owner = ctx.actingOwner(uri);
         const principal = (owner === undefined ? undefined : ctx.principalFor(owner)) ?? (owner === minted ? resolved : undefined);
         const scope = charged.get(uri)?.scope;
         return {
@@ -1388,6 +1422,9 @@ export function createSpawn(ctx: HostContext): Spawn {
      * the port's to know and every road to a running backend goes through this
      * one place.
      */
+    // The person a plugin's session acts for, read now, so its first turn
+    // after a restart is checked as them before they connect again.
+    await ctx.warmActing(uri);
     const plugin = options.agentPlugins?.[agent.provider];
     const handedAgent = plugin === undefined ? options.handedAgent?.bind(options) : undefined;
     const machine = computerId(config.computer);
@@ -1452,7 +1489,7 @@ export function createSpawn(ctx: HostContext): Spawn {
      * narrowed: a client chose those. A header's secret is read for this
      * session's work, its owner and the team it is charged to.
      */
-    const whose = kept.owner(idOf(uri));
+    const whose = ctx.actingOwner(uri);
     const team = charged.get(uri)?.scope?.team;
     /*
      * GitHub's MCP server, one of the host's own while root config's
@@ -1516,7 +1553,7 @@ export function createSpawn(ctx: HostContext): Spawn {
           ...connectors.map((id) => options.usageTags?.connector(id)),
         ),
       }),
-      owner: () => kept.owner(idOf(uri)),
+      owner: () => ctx.actingOwner(uri),
       scope: () => charged.get(uri)?.scope,
     });
     /*
@@ -1702,8 +1739,8 @@ export function createSpawn(ctx: HostContext): Spawn {
      * host holds the session: its models are then learned once it is held.
      */
     let reported = false;
-    // Whose work the session is, as the store keeps it.
-    const ownerOfSession = kept.owner(idOf(uri));
+    // Whose work the session is, as the store keeps it, or whom it acts for.
+    const ownerOfSession = ctx.actingOwner(uri);
     /*
      * The operator's policy as it stands at the start: managed settings, and
      * the auto-approval restriction a window forwarded, the owner's own where
@@ -1719,10 +1756,13 @@ export function createSpawn(ctx: HostContext): Spawn {
       const permissions = managed.permissions ?? {};
       return { ...policy, managedSettings: { ...managed, permissions: { ...permissions, ask: [...(permissions.ask ?? []), ...own] } } };
     })();
+    // The folder every chat of the session writes in, where its agent placed it in one.
+    const writesOnlyIn = kept.writesOnlyIn?.(idOf(uri));
     const wired: Start = {
       uri,
       chatUri,
       trusted: trustedBy,
+      ...(writesOnlyIn === undefined ? {} : { writesOnlyIn, refusesWrite: (path: string) => refusesWriteIn(writesOnlyIn, path) }),
       // The operator's `eligibleForAutoApproval`, read for the backend at each call by the same reading as a question's.
       ...(options.managedRules === 'handed' ? {} : {
         alwaysAsks: (toolName: string, contributor?: unknown) => alwaysAsks(options.eligibleForAutoApproval, toolName,
@@ -1732,7 +1772,9 @@ export function createSpawn(ctx: HostContext): Spawn {
       ...startPolicy,
       ...(userSettings === undefined ? {} : { userSettings }),
       ...(sender?.principal === undefined ? {} : { reader: sender.principal }),
-      ...(ownerOfSession === undefined ? {} : { owner: ownerOfSession }),
+      // The session's own owner, never whom it acts for: an agent tells a
+      // plugin's own session from a person's by it.
+      ...(kept.owner(idOf(uri)) === undefined ? {} : { owner: kept.owner(idOf(uri))! }),
       /*
        * The tools bound to this session: this host's own, and whatever the
        * clients already in it provide.
@@ -1777,7 +1819,7 @@ export function createSpawn(ctx: HostContext): Spawn {
       // store keeps the session a folder to hold them in.
       ...(terminalOutputs === undefined ? {} : { terminalOutputs }),
       ...(options.computers !== undefined ? {
-        computers: computersFor(options.computers, agent.provider, uri, kept.owner(idOf(uri)), (chat) => ctx.sandbox.config(uri, chat ?? chatUri)),
+        computers: computersFor(options.computers, agent.provider, uri, ctx.actingOwner(uri), (chat) => ctx.sandbox.config(uri, chat ?? chatUri)),
       } : {}),
       /*
        * The MCP servers, when there are any.
@@ -2235,8 +2277,8 @@ export function createSpawn(ctx: HostContext): Spawn {
             void (action.type === 'chat/turnCancelled' ? Promise.resolve() : checkpointOf(dir, uri, turn))
               .then(() => refreshSessionChangesSummary(uri))
               .then(() => {
-                if (enteredIn.get(uri) === undefined) refreshFacts(dir);
-                else void bringBackOf(uri).then(() => { refreshFacts(dir); });
+                if (enteredIn.get(uri) === undefined) refreshFacts(dir, uri, 'turn');
+                else void bringBackOf(uri).then(() => { refreshFacts(dir, uri, 'turn'); });
               });
           }
         }
@@ -2455,6 +2497,7 @@ export function createSpawn(ctx: HostContext): Spawn {
     births.set(uri, held.createdAt);
     held.chats.set(chatUri, session);
     sessions.set(uri, held);
+    ctx.sessionBorn(uri, session);
     /*
      * Started, or brought back, which is recent in the residency; one more
      * resident may put another past the limit, which is read once the start is
@@ -2540,7 +2583,7 @@ export function createSpawn(ctx: HostContext): Spawn {
        * brought back from a machine first: the session has not worked yet.
        */
       const folder = held.workingDirectory;
-      void written.then(() => { refreshFacts(folder); });
+      void written.then(() => { refreshFacts(folder, uri, 'start'); });
     }
     /*
      * The name it had before, when it is being created again.

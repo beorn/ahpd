@@ -31,10 +31,11 @@ describe('choosing a model', () => {
     expect(cfg.schema.type).toBe('object');
     // `schema.properties`, not `properties`. One level up draws no controls
     // at all. These are VS Code's Claude's keys, the platform's shell init
-    // script beside them, and the session's effort while no model has one.
+    // script beside them, the session's effort while no model has one, and
+    // the sandbox picker, since no preset turns the sandbox on.
     // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L2273-L2309
     const keys = Object.keys(cfg.schema.properties);
-    expect(keys.sort()).toEqual(['effortLevel', 'permissionMode', 'permissions', 'sensitiveEditLocations', 'shellInitScripts']);
+    expect(keys.sort()).toEqual(['effortLevel', 'permissionMode', 'permissions', 'sandboxEnabled', 'sensitiveEditLocations', 'shellInitScripts']);
     // VS Code's five modes and the SDK's `dontAsk`, which a record's `dontAsk` offers by default.
     expect(cfg.schema.properties.permissionMode?.enum).toEqual(['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions', 'dontAsk']);
     expect(cfg.values.permissionMode).toBe('default');
@@ -609,7 +610,8 @@ describe('a session\'s config across a restart', () => {
     await written();
     expect(sdk.effortsSet).toEqual(['low']);
     expect(stored('peers')).toEqual({ permissionMode: 'plan' });
-    expect(storedChat('peers', 'ahp-chat:/peer')?.configValues).toEqual({ effortLevel: 'low' });
+    // A new chat starts with the per-chat values the default chat runs on, the mode among them, as VS Code starts one.
+    expect(storedChat('peers', 'ahp-chat:/peer')?.configValues).toEqual({ permissionMode: 'plan', effortLevel: 'low' });
   });
 
   it('reads a default chat back after a restart with the value it set for itself, and the session with its own', async () => {
@@ -785,22 +787,37 @@ describe('a session\'s config across a restart', () => {
     expect(options?.settings).toEqual({ sandbox: { enabled: true } });
   });
 
-  it('lets a preset that says off turn off a stored sandbox on, in both spellings it was written in', async () => {
-    // `'on'` is what the control the schema dropped actually wrote; `true` is
-    // the same value in the shape a client could have sent it. A preset saying
-    // off is somebody asking for no sandbox, so it wins over that stored value.
+  it('lets a stored sandbox on win over a preset that says off', async () => {
+    // A preset whose sandbox is not on offers the session the picker, so the
+    // session's word wins (Softov, 2026-12-06).
     expect((await resumedQuery({ sandboxEnabled: 'on' }, { sandbox: 'off' }))?.settings)
-      .toEqual({ sandbox: { enabled: false } });
+      .toEqual({ sandbox: { enabled: true } });
+    // `true` is `on` in the shape a client could once send, read as `on`.
     expect((await resumedQuery({ sandboxEnabled: true }, { sandbox: 'off' }))?.settings)
-      .toEqual({ sandbox: { enabled: false } });
+      .toEqual({ sandbox: { enabled: true } });
   });
 
-  it('lets a stored sandbox that is off, default or false leave the preset in charge', async () => {
+  it('keeps a preset\'s own sandbox on whatever the store holds, and lets a stored off turn it off elsewhere', async () => {
     for (const held of ['off', 'default', false]) {
+      // A preset with the sandbox on offers no picker, so nothing stored turns it off.
       expect((await resumedQuery({ sandboxEnabled: held }, { sandbox: 'on' }))?.settings, String(held))
         .toEqual({ sandbox: { enabled: true } });
-      expect((await resumedQuery({ sandboxEnabled: held }))?.settings, String(held)).toBeUndefined();
     }
+    expect((await resumedQuery({ sandboxEnabled: 'off' }))?.settings).toEqual({ sandbox: { enabled: false } });
+    // `default` leaves the preset in charge, and this one says nothing.
+    expect((await resumedQuery({ sandboxEnabled: 'default' }))?.settings).toBeUndefined();
+  });
+
+  /*
+   * A session stored while a client could send the switch as a boolean keeps
+   * what it meant after a restart: `true` is `on` and `false` is `off`, read
+   * before the value is checked against the picker's three words, so an
+   * upgrade never runs a session less sandboxed than it was.
+   */
+  it('reads a stored true as on and a stored false as off, and a preset that turns the sandbox on still wins', async () => {
+    expect((await resumedQuery({ sandboxEnabled: true }))?.settings).toEqual({ sandbox: { enabled: true } });
+    expect((await resumedQuery({ sandboxEnabled: false }))?.settings).toEqual({ sandbox: { enabled: false } });
+    expect((await resumedQuery({ sandboxEnabled: false }, { sandbox: 'on' }))?.settings).toEqual({ sandbox: { enabled: true } });
   });
 });
 
@@ -819,7 +836,9 @@ describe('a chat\'s own config', () => {
       snapshot: { state: { config: { schema: { properties: Record<string, { chatMutable?: boolean }> } } } };
     }).snapshot.state;
     expect(state.config.schema.properties.effortLevel?.chatMutable).toBe(true);
-    expect(state.config.schema.properties.permissionMode?.chatMutable).toBeUndefined();
+    // As VS Code's Claude agent marks it: each chat may hold its own mode.
+    expect(state.config.schema.properties.permissionMode?.chatMutable).toBe(true);
+    expect(state.config.schema.properties.permissions?.chatMutable).toBeUndefined();
   });
 
   it('sets a value for one chat, on its state and its backend, and leaves the session\'s', async () => {
@@ -847,7 +866,7 @@ describe('a chat\'s own config', () => {
       await settle();
       return (p.notes.filter((note) => note.method === 'action').at(-1)?.params as { rejectionReason?: string }).rejectionReason;
     };
-    expect(await set({ permissionMode: 'plan' })).toBe('Session configuration \'permissionMode\' cannot be set for a chat.');
+    expect(await set({ permissions: { allow: [], deny: [] } })).toBe('Session configuration \'permissions\' cannot be set for a chat.');
     expect(await set({ effortLevel: 'enormous' })).toBe('Session configuration \'effortLevel\' does not offer \'enormous\'.');
     expect(sdk.effortsSet).toEqual([]);
   });

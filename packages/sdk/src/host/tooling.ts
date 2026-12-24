@@ -7,8 +7,11 @@ import { accepts } from '../utils/configvalues.js';
 import { readJsonObject } from '../utils/jsonfile.js';
 import { partsOf, rulesOf } from '../plugins/pluginparts.js';
 import { bodyText } from '../resources/records.js';
+import { notServed } from '../resources/resources.js';
+import { TOOL_RESULT_RESOURCE_SCHEME } from '../resources/toolresults.js';
+import { RpcError } from '../rpc.js';
 import { BINDINGS_KEY } from '../connectors/bindings.js';
-import { actionTools } from '../connectors/actions.js';
+import { actionTools, sessionlessActionTools } from '../connectors/actions.js';
 import { CREATED_BY_META, SEND_REMOTE_MESSAGE } from '../sessions/remotesession.js';
 import { SESSION_TOOL_NAMES } from '../tools/session.js';
 import { ENABLE_CUSTOM_TERMINAL_TOOL, SHELL_TOOL_NAMES } from '../tools/shell.js';
@@ -28,17 +31,17 @@ import { withCustomizationSourceUri } from '../vscode/customizationsourceuri.js'
 import { filterChatConfigValues } from './chatconfig.js';
 import type { ConfigSchema } from './chatconfig.js';
 import { AGENT_CLIENT_SCHEME } from './clienturi.js';
-import { agentRefusal, mapAtMost, need, noProvider, pathKey } from './common.js';
+import { agentRefusal, mapAtMost, need, noProvider, pathKey, served as servedResource } from './common.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { asksForTool } from './permissions.js';
 import { holdCallToFolders, pathsOfCall } from './toolpaths.js';
-import { accessLine, actorOfConnection } from './accesslines.js';
+import { accessLine, actorOf, actorOfConnection } from './accesslines.js';
 import { bounded } from './reach.js';
 import { HOST_ASK } from './asking.js';
 import { unattended } from './shellauth.js';
 import { preambleOf } from './preamble.js';
 import { chatFlag, readAggregate, sessionFlag, startsRead } from './chatactions.js';
-import { heldToGrants, ownsSession, refusalReason } from './gate.js';
+import { heldToGrants, ownAgentExcused, refusalReason, sessionOwnerKind } from './gate.js';
 import { tokensForConnection } from './auth.js';
 import { createChatMover } from './sessionmethods.js';
 import type { Bag } from '../types/common.js';
@@ -143,17 +146,17 @@ const KEEPS_NONE = 'this host keeps no client plugins';
 /**
  * What an agent working a session another window delegated here is told.
  *
- * The window's own text, word for word, from its `remoteSessionOrigin`
- * contribution: every delegated task's result, blocker or question goes back
- * to the chat the work came from, through the tool that same contribution
- * names. The tool's name is the one spelling this file changes, so the text
- * and the rule below cannot come apart.
+ * Adapted from the window's `remoteSessionOrigin` contribution with upfront
+ * constraints, explicit scope boundaries on retries and acknowledgments, and
+ * uniform natural prose: every delegated task's result, blocker or question
+ * goes back to the chat the work came from, through the tool that same
+ * contribution names. The tool's name is the one spelling this file changes, so
+ * the text and the rule below cannot come apart.
  */
 const REMOTE_SESSION_ORIGIN_INSTRUCTION = `<remote_session_origin>
-For each delegated task from the origin, including follow-ups, send results, blockers, or questions to the exact originating chat using ${SEND_REMOTE_MESSAGE} with session "origin" before ending your turn, unless explicitly told not to report back. Final answers are not forwarded.
-Load ${SEND_REMOTE_MESSAGE} with tool search if needed.
-Only claim delivery after "sent" or "queued"; report failures here. Do not retry uncertain delivery.
-Do not acknowledge messages with no new task or question. Continue independent work or end your turn; do not sleep or poll for replies.
+Final answers in this chat are not forwarded to the originating chat. For each delegated task or follow-up from the origin, send results, blockers, or questions to the exact originating chat using ${SEND_REMOTE_MESSAGE} with session "origin" before ending your turn, unless you are explicitly told not to report back. Load ${SEND_REMOTE_MESSAGE} with tool search if it is not already loaded.
+Claim delivery only after the tool returns "sent" or "queued". If delivery fails or its outcome is uncertain, report that status in this chat and do not retry an uncertain delivery unless explicitly asked to resend.
+If an incoming message carries no new task or question, do not send an acknowledgment; instead continue independent work or end your turn without sleeping or polling for replies.
 </remote_session_origin>`;
 
 /**
@@ -691,7 +694,7 @@ export function createTooling(ctx: HostContext): Tooling {
       // reads a file from and writes one to.
       attachmentsDir: (uri) => kept.attachmentsDir?.(idOf(uri)),
       principalOf: (uri) => {
-        const owner = kept.owner(idOf(uri));
+        const owner = ctx.actingOwner(uri);
         const person = principalFor(owner);
         // A person not met since the start has no grants to read, and a call
         // that ran as the daemon would pass every connector's check.
@@ -2123,6 +2126,47 @@ export function createTooling(ctx: HostContext): Tooling {
   const actingFor = (owner: Owner | undefined): Promise<Pick<Connection, 'root' | 'principal'> | undefined> => ctx.actingFor(owner);
 
   /**
+   * Whether a call from session `from`, which speaks for the participant
+   * `speaks`, is shut out of `target`, whatever its owner may open.
+   *
+   * A session that speaks for a participant, such as a bot's private session
+   * and the sessions it starts, opens its own participant's sessions, and
+   * beyond them only what its plugin set in `HostContext.seatReach`: another
+   * participant's sessions of the same owner, and its owner's own sessions
+   * under `owner`. Two seats of one owner are one person to every other
+   * check, so this is what keeps them apart. A session that speaks for
+   * nobody, such as the owner's own, is not held here, and a conversation is
+   * held by its `reads` entries instead.
+   */
+  const seatShut = (from: string, speaks: string | undefined, target: string, person: Principal | 'nobody' | undefined): boolean => {
+    if (speaks === undefined) return false;
+    if (ctx.conversations?.isConversation(target) === true) return false;
+    const theirs = kept.participant?.(idOf(target));
+    if (theirs === speaks) return false;
+    const reach = ctx.seatReach.get(speaks);
+    if (theirs !== undefined) return reach?.has(theirs) !== true || kept.actsFor?.(idOf(target)) !== kept.actsFor?.(idOf(from));
+    if (reach?.has('owner') !== true) return true;
+    // The owner's own: what the owner owns or is a member of, and nobody else's, whatever the owner may open.
+    if (person === undefined) return false;
+    return person === 'nobody' || !ctx.ownsOrActsFor(target, person);
+  };
+
+  /**
+   * The owner a session made from `uri` acts for: the one `uri` acts for, so a
+   * child of a plugin's session that acts for a person acts for them too, and
+   * never as the host.
+   */
+  const actsForOf = (uri: string): { actsFor?: { owner: Owner; principal?: Principal }; participant?: string } => {
+    // The group participant it speaks for goes with it, so a child reads no group its parent may not.
+    const participant = kept.participant?.(idOf(uri));
+    const speaks = participant === undefined ? {} : { participant };
+    const owner = kept.actsFor?.(idOf(uri));
+    if (owner === undefined) return speaks;
+    const principal = principalFor(owner);
+    return { actsFor: { owner, ...(principal === undefined ? {} : { principal }) }, ...speaks };
+  };
+
+  /**
    * A path a tool resolved itself, held to the folders of whom its call acts
    * for, as a declared path input is: the session's owner, or a sessionless
    * caller. An owner the users file does not name reaches no folder.
@@ -2192,13 +2236,49 @@ export function createTooling(ctx: HostContext): Tooling {
    */
   const personOf = (chatUri: string): Principal | 'nobody' | undefined => {
     if (options.users === undefined) return undefined;
+    /*
+     * A plugin's session that acts for an owner is that owner's: a turn the
+     * plugin sent, or nobody, is checked as them, and never as the plugin.
+     * A turn a person sent there is that person's, as anywhere.
+     */
+    const session = byChat.get(chatUri)?.uri;
+    const acting = session === undefined ? undefined : kept.actsFor?.(idOf(session));
     const turn = activeTurnOf(chatUri);
+    const sent = turn === undefined ? undefined : senderOf(turn);
+    if (session !== undefined && acting !== undefined && (sent === undefined || sent === kept.owner(idOf(session)))) {
+      if (acting.startsWith('root:')) return undefined;
+      return principalFor(acting) ?? 'nobody';
+    }
     if (turn === undefined) return 'nobody';
-    const owner = senderOf(turn);
+    const owner = sent;
     if (owner === undefined) return 'nobody';
     // A wake a root turn set keeps the owner and not the connection, so the
     // name is what says the host asked for this.
     if (owner.startsWith('root:') || sentBy.get(turn)?.root === true) return undefined;
+    return principalFor(owner) ?? 'nobody';
+  };
+
+  /**
+   * Who a read of a plugin's scheme in one chat is checked as.
+   *
+   * The turn's person, as `personOf` answers, except for a turn a plugin sent
+   * into a session it does not own, such as a bot's message into the Back
+   * chat of a person's talk. That read is checked as the session's owner, as
+   * the turn itself is checked and charged (`beginOrRun`), so the bot opens
+   * the audio its owner may open and the plugin's own grants do not decide.
+   *
+   * Only reads ask this. Every other check in such a turn still asks
+   * `personOf`, so the plugin opens, writes and starts nothing more than it
+   * did; see `.project/problems/a-plugin-turn-in-a-persons-session-acts-as-the-plugin.md`.
+   */
+  const readerOf = (chatUri: string): Principal | 'nobody' | undefined => {
+    const person = personOf(chatUri);
+    if (person === undefined || person === 'nobody' || person.plugin === undefined) return person;
+    const session = byChat.get(chatUri)?.uri;
+    if (session === undefined) return person;
+    const owner = ctx.actingOwner(session);
+    if (owner === undefined || owner === `plugin:${person.plugin}`) return person;
+    if (owner.startsWith('root:')) return undefined;
     return principalFor(owner) ?? 'nobody';
   };
 
@@ -2245,6 +2325,10 @@ export function createTooling(ctx: HostContext): Tooling {
   const personOfCall = (uri: string, chatUri: string): string => {
     const turn = activeTurnOf(chatUri);
     const sender = turn === undefined ? undefined : senderOf(turn);
+    const acting = kept.actsFor?.(idOf(uri));
+    if (acting !== undefined && (sender === undefined || sender === kept.owner(idOf(uri)))) {
+      return acting.startsWith('root:') ? 'host' : principalFor(acting)?.id ?? acting;
+    }
     if (sender !== undefined) {
       return sender.startsWith('root:') ? 'host' : principalFor(sender)?.id ?? sender;
     }
@@ -2399,7 +2483,7 @@ export function createTooling(ctx: HostContext): Tooling {
      */
     const ownFront = asked.provider === undefined && asked.by !== undefined
       && options.agentStarts?.[held.agent.provider]?.by === asked.by;
-    const owner = kept.owner(idOf(at));
+    const owner = ctx.actingOwner(at);
     const standard = ownFront ? defaultAgentFor(ctx, {
       may: owner === undefined ? () => true : ownerMay(ctx, { owner, ...person(owner) }),
       by: asked.by,
@@ -2462,6 +2546,9 @@ export function createTooling(ctx: HostContext): Tooling {
     if (asked.origin !== undefined && asked.origin.kind !== 'user') ctx.madeFrom.set(chatUri, asked.origin);
     if (asked.interactivity !== undefined && asked.interactivity !== 'full') ctx.chatInteractivity.set(chatUri, asked.interactivity);
     if (asked.tools !== undefined && asked.tools.length > 0) ctx.chatTools.set(chatUri, [...asked.tools]);
+    // A chat a plugin started, such as a bot's Back, which the person and the
+    // plugin may set the config of: kept with the chat, so a restart knows.
+    if (calling === undefined && asked.by !== undefined) ctx.pluginChats.set(chatUri, asked.by);
     const roomed: Room = budget === undefined || calling === undefined ? {} : await room(budget, 'chats', calling.chatUri);
     try {
       let chat: Session;
@@ -2472,6 +2559,7 @@ export function createTooling(ctx: HostContext): Tooling {
         ctx.madeFrom.delete(chatUri);
         ctx.chatInteractivity.delete(chatUri);
         ctx.chatTools.delete(chatUri);
+        ctx.pluginChats.delete(chatUri);
         throw error;
       }
       log(`opened ${chatUri} in ${at}`);
@@ -2522,6 +2610,7 @@ export function createTooling(ctx: HostContext): Tooling {
           ctx.madeFrom.delete(chatUri);
           ctx.chatInteractivity.delete(chatUri);
           ctx.chatTools.delete(chatUri);
+          ctx.pluginChats.delete(chatUri);
           kept.setChatTitle(idOf(at), chatUri, '');
           ctx.dropChat(at, chatUri);
           ctx.forgetChatOutputs(at, chatUri);
@@ -2619,7 +2708,7 @@ export function createTooling(ctx: HostContext): Tooling {
    * own agents alone.
    */
   const agentNamesOf = (uri: string): { provider: string; name: string }[] => {
-    const owner = kept.owner(idOf(uri));
+    const owner = ctx.actingOwner(uri);
     if (owner === undefined || owner.startsWith('root:')) return agentNames(undefined, true);
     return agentNames(principalFor(owner) ?? 'nobody', false);
   };
@@ -2751,7 +2840,7 @@ export function createTooling(ctx: HostContext): Tooling {
     ...(call?.opened === undefined ? {} : { opened: call.opened }),
     turn: () => activeTurnOf(chatUri),
     reach: async (path) => {
-      const owner = kept.owner(idOf(uri));
+      const owner = ctx.actingOwner(uri);
       await reachFor(await actingFor(owner), owner, path);
     },
     person: () => personOfCall(uri, chatUri),
@@ -2776,10 +2865,30 @@ export function createTooling(ctx: HostContext): Tooling {
       return mayDo(chatUri, 'session:read') ? summaries : [];
     },
     mayOpen: (session) => {
+      /*
+       * A group shut to the participant this session speaks for, whatever the
+       * person behind the call may open: it reads only the groups it is in
+       * with `reads` on, and none through its owner.
+       */
+      const participant = kept.participant?.(idOf(uri));
+      if (participant !== undefined && ctx.conversations?.shutTo(session, participant) === true) return false;
       const person = personOf(chatUri);
+      if (seatShut(uri, participant, session, person)) return false;
       if (person === undefined || person === 'nobody') return true;
       if (person.can('session:others')) return true;
-      return ownsSession(kept.owner(idOf(session)), person);
+      // A plugin opens the sessions of an agent it registered, as it does on the wire.
+      if (ownAgentExcused(ctx, person, session, 'session:read')) return true;
+      return ctx.ownsOrActsFor(session, person);
+    },
+    refused: (session, tool) => {
+      const person = personOf(chatUri);
+      const participant = kept.participant?.(idOf(uri));
+      const actor = person !== undefined && person !== 'nobody' ? actorOf(person.id, { principal: person }) : actorOf(person === undefined ? 'root' : 'nobody');
+      const byReach = seatShut(uri, participant, session, person);
+      accessLine(ctx.log, 'deny', actor, {
+        action: 'session:others', tool, session, from: uri, seat: participant,
+        'owner-kind': sessionOwnerKind(kept.owner(idOf(session))), reason: byReach ? 'outside-reaches' : 'not-owner',
+      });
     },
     chats: chatsOf,
     multipleDirectories: () =>
@@ -2854,7 +2963,7 @@ export function createTooling(ctx: HostContext): Tooling {
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/shared/sessionServerTools.ts#L1208-L1233
        */
       const defaults = creationDefaults({ uri, chatUri });
-      const owner = kept.owner(idOf(uri));
+      const owner = ctx.actingOwner(uri);
       const provider = asked.provider ?? defaults.agent?.provider ?? defaultAgentFor(ctx, {
         may: owner === undefined ? () => true : ownerMay(ctx, { owner, ...person(owner) }),
         onComputer: asked.config?.computer !== undefined,
@@ -2912,7 +3021,7 @@ export function createTooling(ctx: HostContext): Tooling {
         // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L10100-L10116
         const legacyChatUris = turn !== undefined && sentBy.get(turn)?.legacyChatUris === true;
         await createProviderSession(made, provider, { ...config, _meta: { [CREATED_BY_META]: madeFrom } }, where, undefined, undefined, undefined,
-          asked.title, { ...forWhom(kept.owner(idOf(uri))), legacyChatUris });
+          asked.title, { ...forWhom(kept.owner(idOf(uri))), legacyChatUris, ...actsForOf(uri) });
         /*
          * The session this one was made inside, kept with its record.
          *
@@ -2963,7 +3072,9 @@ export function createTooling(ctx: HostContext): Tooling {
        */
       const turn = activeTurnOf(chatUri);
       const asking = turn === undefined ? undefined : senderOf(turn);
-      const by = asking === undefined ? forWhom(kept.owner(idOf(uri))) : forWhom(asking);
+      const by = asking === undefined || (kept.actsFor?.(idOf(uri)) !== undefined && asking === kept.owner(idOf(uri)))
+        ? forWhom(ctx.actingOwner(uri))
+        : forWhom(asking);
       await removeSession(session, by?.principal ?? by?.owner);
     },
     archive: async (session, chat) => archiveOf(session, chat),
@@ -3030,7 +3141,8 @@ export function createTooling(ctx: HostContext): Tooling {
       mark: (resource, action) => { ctx.resourceAnnotations.write(resource, action, { by: `session:${uri}`, name: 'agent' }); },
       under: (folders) => ctx.resourceAnnotations.under(folders),
     },
-    terminals: () => [...terminals.values()].map((held) => ({
+    // The terminals the session's owner may see: one another person owns is left out.
+    terminals: () => [...terminals.values()].filter((held) => ctx.mayTerminal({ acting: ctx.actingOwner(uri) ?? '' }, held.uri)).map((held) => ({
       uri: held.uri,
       title: held.title(),
       cwd: String((held.state() as Record<string, unknown>).cwd ?? ''),
@@ -3068,22 +3180,76 @@ export function createTooling(ctx: HostContext): Tooling {
       };
     },
     read: async (asked) => {
-      // A client's resource from the client the client scheme names, about
-      // the URI as it knows it, as VS Code's host reads one through its client
-      // filesystem, and this host's own store otherwise.
+      // A client's resource from the client the client scheme names, a tool
+      // result from the host's own provider, a plugin's scheme from
+      // `resourceProviders` under the caller's grants, and `file:` from this
+      // host's file store, mirroring `resourceRead`.
       // https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13851-L13867
-      const answer = schemeOf(asked) === AGENT_CLIENT_SCHEME
-        ? await clientResources.read(asked)
-        : await need(options.resources, 'resourceRead').read(asked);
+      const scheme = schemeOf(asked);
+      let answer: unknown;
+      if (scheme === AGENT_CLIENT_SCHEME) {
+        answer = await clientResources.read(asked);
+      }
+      else if (scheme === '' || scheme === 'file') {
+        answer = await need(options.resources, 'resourceRead').read(asked);
+      }
+      else if (scheme === TOOL_RESULT_RESOURCE_SCHEME) {
+        answer = await ctx.toolResults.provider.read(asked);
+      }
+      else {
+        const provider = options.resourceProviders?.[scheme];
+        if (provider === undefined) throw notServed(asked);
+        const grant = `${scheme}:get` as Grant;
+        const who = readerOf(chatUri);
+        let reader: Principal | undefined;
+        if (who === 'nobody') {
+          throw new RpcError(-32009, refusalOf(chatUri, grant));
+        }
+        else if (who !== undefined) {
+          reader = who;
+          const ownUser = (): boolean => {
+            if (scheme !== 'user') return false;
+            const at = /^user:\/\/([^/]+)$/.exec(asked);
+            if (at === null) return false;
+            try { return decodeURIComponent(at[1] as string) === who.id; }
+            catch { return false; }
+          };
+          const allowed = who.can(grant)
+            || ownUser()
+            || (provider.authorize !== undefined && await provider.authorize(asked, who) === true);
+          if (!allowed) throw new RpcError(-32009, refusalReason(who.id, grant));
+        }
+        answer = await servedResource(need(provider, 'resourceRead').read, 'read', asked)(asked, undefined, reader);
+      }
       const held = (typeof answer === 'object' && answer !== null ? answer : {}) as {
-        data?: unknown; encoding?: unknown;
+        data?: unknown; encoding?: unknown; contentType?: unknown;
       };
       const data = String(held.data ?? '');
-      return bodyText({ data, encoding: held.encoding === 'base64' ? 'base64' : 'utf-8' });
+      if (held.encoding !== 'base64') return bodyText({ data, encoding: 'utf-8' });
+      /*
+       * Bytes that are text are said as text. Bytes that are not - an audio,
+       * an image - are said as the base64 they came in, under one line that
+       * says so: decoded as UTF-8 they become replacement characters, and the
+       * file an agent saves from them is no longer the file.
+       */
+      const bytes = Buffer.from(data, 'base64');
+      try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      }
+      catch {
+        const type = typeof held.contentType === 'string' && held.contentType !== '' ? held.contentType : 'application/octet-stream';
+        return `${asked} is binary (${type}, ${bytes.byteLength} bytes). Its bytes follow as base64; decode them with \`base64 -d\` to get the file.\n\n${data}`;
+      }
     },
     // The person is asked in the chat the call came from, and in the turn it
-    // is running in, so the end of that turn is what ends the wait.
-    ask: (questions) => ctx.asks.ask(chatUri, activeTurnOf(chatUri), questions),
+    // is running in, so the end of that turn - or the caller giving up on the
+    // call - is what ends the wait.
+    ask: (questions) => ctx.asks.ask(
+      chatUri,
+      activeTurnOf(chatUri),
+      questions,
+      call?.signal === undefined ? undefined : { signal: call.signal },
+    ),
     // Agent Merge's four tools, bound to the chat and to the person the turn
     // making the call was sent by, which is who a write is attributed to.
     artifactStatus: () => ({
@@ -3164,7 +3330,13 @@ export function createTooling(ctx: HostContext): Tooling {
       mayOpen: (session) => {
         if (caller.principal === undefined) return true;
         if (caller.principal.can('session:others')) return true;
-        return ownsSession(kept.owner(idOf(session)), caller.principal);
+        if (ownAgentExcused(ctx, caller.principal, session, 'session:read')) return true;
+        return ctx.ownsOrActsFor(session, caller.principal);
+      },
+      refused: (session, tool) => {
+        accessLine(ctx.log, 'deny', actorOfConnection(caller), {
+          action: 'session:others', tool, session, 'owner-kind': sessionOwnerKind(kept.owner(idOf(session))), reason: 'not-owner',
+        });
       },
       chats: chatsOf,
       // A call with no session has no chat to keep a folder of its own.
@@ -3276,8 +3448,8 @@ export function createTooling(ctx: HostContext): Tooling {
    * and not kept, because the principal is both what it is cut by and the
    * person each bound tool answers to.
    */
-  const sessionlessTools = (caller: ToolCaller): BoundTool[] =>
-    ctx.contributing.flatMap((one): BoundTool[] => {
+  const sessionlessTools = (caller: ToolCaller): BoundTool[] => {
+    const base = ctx.contributing.flatMap((one): BoundTool[] => {
       if (one.sessionless !== true || one.optIn === true) return [];
       if (one.grant !== undefined && !callerMay(caller, one.grant)) return [];
       // No session means no strategy of its own: the deferred one this host
@@ -3346,6 +3518,12 @@ export function createTooling(ctx: HostContext): Tooling {
         ...(one.deferLoading !== undefined ? { deferLoading: one.deferLoading } : {}),
       }];
     });
+    if (options.connectors === undefined || options.adapters === undefined) return base;
+    const seen = new Set(base.map((one) => one.definition.name));
+    const extras = sessionlessActionTools(options.adapters, options.connectors, caller, (message) => { ctx.log.warn(message); })
+      .filter((one) => !seen.has(one.definition.name));
+    return [...base, ...extras];
+  };
 
   /**
    * The MCP servers one plugin copy declares, by name.
@@ -3511,7 +3689,7 @@ export function createTooling(ctx: HostContext): Tooling {
              * the host itself or a plugin, is not bounded.
              */
             if (one.paths !== undefined) {
-              const owner = kept.owner(idOf(uri));
+              const owner = ctx.actingOwner(uri);
               const who = await actingFor(owner);
               if (who !== undefined) await holdCallToFolders(options, who, definition.name, one.paths, input, ctx.log, one.namesFolders);
               else if (bounded(options, {}) && pathsOfCall(one.paths, input).length > 0) {

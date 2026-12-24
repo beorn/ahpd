@@ -10,7 +10,10 @@ import { memorySessions } from '../../sdk/src/sessions/sessions.js';
 import { sdkVersion } from '../../sdk/src/version.js';
 import { AGENTS_FILE, CLAUDE_FILE, prepareAgentsTemplate, prepareFolder } from '../src/folder.js';
 import { apply } from '../src/plugin.js';
-import { agentsFilled, agentsTemplatePath, agentsTextOf, DEFAULT_AGENTS_TEMPLATE } from '../src/template.js';
+import {
+  agentsFilled, agentsTemplatePath, agentsTextOf, DEFAULT_AGENTS_TEMPLATE, DEFAULT_WAKE_AUTOMATION, DEFAULT_WAKE_FINISHED, WAKE_AUTOMATION,
+  WAKE_FINISHED, wakeFilled, wakeTemplate, wakeTemplatePath,
+} from '../src/template.js';
 import type { BotRecord } from '../src/record.js';
 import type { LoaderContext } from '../../sdk/src/types/plugin.js';
 import { CONTRACTS } from './manifest.js';
@@ -173,3 +176,51 @@ it('keeps the default template out of the templates collection', async () => {
   expect(await collection.get('bots')).toBeUndefined();
   expect(problems).toEqual([]);
 });
+
+/*
+ * The wake templates: `wake-automation.md` and `wake-finished.md`, shipped as
+ * the default `AGENTS.md` is, written at load where absent and read at each
+ * wake.
+ */
+
+it('writes both wake templates at load where they are absent, and keeps one somebody edited', () => {
+  const config = configDir();
+  loaded(config);
+  expect(readFileSync(wakeTemplatePath(config, WAKE_AUTOMATION), 'utf8')).toBe(DEFAULT_WAKE_AUTOMATION);
+  expect(readFileSync(wakeTemplatePath(config, WAKE_FINISHED), 'utf8')).toBe(DEFAULT_WAKE_FINISHED);
+
+  writeFileSync(wakeTemplatePath(config, WAKE_FINISHED), '---\ntitle: Ours\n---\nDone: {{session}}.\n');
+  loaded(config);
+  expect(readFileSync(wakeTemplatePath(config, WAKE_FINISHED), 'utf8')).toBe('---\ntitle: Ours\n---\nDone: {{session}}.\n');
+  expect(readFileSync(wakeTemplatePath(config, WAKE_AUTOMATION), 'utf8')).toBe(DEFAULT_WAKE_AUTOMATION);
+});
+
+it('reads an edited wake template at the next wake, and fills it without its frontmatter', () => {
+  const config = configDir();
+  prepareAgentsTemplate(config);
+  const filled = wakeFilled(config, WAKE_FINISHED, { session: 'ahp-session:/one', title: 'Port', status: 'idle', time: 'now' });
+  expect(filled.startsWith('<context>\nsession: ahp-session:/one\ntitle: Port\nstatus: idle\ntime: now\n</context>')).toBe(true);
+  expect(filled).toContain('The session ahp-session:/one that you started, Port, stopped working. Its status is idle');
+  expect(filled).not.toContain('{{');
+
+  writeFileSync(wakeTemplatePath(config, WAKE_FINISHED), '---\ntitle: Ours\n---\nDone: {{session}}, {{other}}.\n');
+
+  // The edit is what the next wake says, and a word it does not fill stays.
+  expect(wakeFilled(config, WAKE_FINISHED, { session: 'ahp-session:/two' })).toBe('Done: ahp-session:/two, {{other}}.');
+});
+
+it('answers the shipped text where a wake template cannot be read', () => {
+  const config = configDir();
+
+  // Never written, and a folder where the file should be: both are the text ahpd ships.
+  expect(wakeTemplate(config, WAKE_AUTOMATION)).toBe(DEFAULT_WAKE_AUTOMATION);
+  mkdirSync(wakeTemplatePath(config, WAKE_FINISHED), { recursive: true });
+  expect(wakeTemplate(config, WAKE_FINISHED)).toBe(DEFAULT_WAKE_FINISHED);
+});
+
+it('ships an automation template with the four words and no post into another chat', () => {
+  for (const word of ['{{automation}}', '{{event}}', '{{time}}', '{{instructions}}']) expect(DEFAULT_WAKE_AUTOMATION).toContain(word);
+  expect(DEFAULT_WAKE_AUTOMATION).not.toMatch(/post_message with `chat`/);
+  for (const word of ['{{session}}', '{{title}}', '{{status}}', '{{time}}']) expect(DEFAULT_WAKE_FINISHED).toContain(word);
+});
+

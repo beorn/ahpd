@@ -161,7 +161,7 @@ it('registers the acp engine, its templates, host-only fields and key variables'
   // spells.
   const fields = Object.keys((engine?.schema.properties ?? {}) as Bag).sort();
   expect(fields).toEqual([
-    'args', 'authenticate', 'base', 'closeGraceMs', 'command', 'cutTurns', 'cwd', 'env', 'exitGraceMs', 'findFreshMs', 'honoursTrust', 'hostTools', 'install', 'killGraceMs', 'listingIdleMs', 'machine', 'modes', 'openingQuietMs', 'ownTurnQuietMs', 'page', 'portFailures', 'promptQuietMs', 'sessionListMaxPages', 'stderrBytes', 'stderrTail', 'stopGraceMs', 'toolQuietMs', 'toolRequestBoundMs', 'toolRequestBounds', 'toolsChanged', 'turnLimitMs', 'unreportedClientCalls',
+    'args', 'authenticate', 'base', 'closeGraceMs', 'command', 'cutTurns', 'cwd', 'env', 'exitGraceMs', 'findFreshMs', 'honoursTrust', 'hostTools', 'install', 'killGraceMs', 'listingIdleMs', 'logins', 'machine', 'modes', 'openingQuietMs', 'ownTurnQuietMs', 'page', 'portFailures', 'promptQuietMs', 'sessionListMaxPages', 'stderrBytes', 'stderrTail', 'stopGraceMs', 'toolQuietMs', 'toolRequestBoundMs', 'toolRequestBounds', 'toolsChanged', 'turnLimitMs', 'unreportedClientCalls', 'usageReadMinutes',
   ]);
   for (const owned of ['name', 'description', 'icon', 'model', 'provider']) expect(fields).not.toContain(owned);
 
@@ -169,7 +169,7 @@ it('registers the acp engine, its templates, host-only fields and key variables'
   // made from it runs the agent the row describes, and its vendor's key
   // variables as fields set empty.
   const templates = engine?.templates ?? [];
-  expect(templates).toHaveLength(15);
+  expect(templates).toHaveLength(16);
   expect(templates.slice(0, 3).map((one) => one.name)).toEqual(['Codex', 'Gemini', 'Copilot']);
   const codex = templates[0]?.config ?? {};
   expect(codex).toMatchObject({

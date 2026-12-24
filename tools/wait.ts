@@ -29,3 +29,13 @@ export const PROCESS_CASE_MS = 20_000;
  * more than 20 s in a busy one, so Windows has 60 s and the rest 20 s.
  */
 export const IMPORT_CASE_MS = process.platform === 'win32' ? 60_000 : 20_000;
+
+/*
+ * The budget of a case that runs a line in the system's shell, set by its
+ * file with `vi.setConfig`.
+ *
+ * On Windows the shell is PowerShell, whose first start on a runner passed
+ * 20 s in a CI run while the same line ran at once on Linux, so Windows has
+ * 60 s and the rest 20 s.
+ */
+export const SHELL_CASE_MS = process.platform === 'win32' ? 60_000 : 20_000;

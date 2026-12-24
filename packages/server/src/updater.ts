@@ -19,7 +19,7 @@
 
 import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /**
@@ -59,7 +59,7 @@ export interface HelperManifest {
   npm: HelperNpm;
   /** The `main.js` of the package npm installs. */
   entry: string;
-  /** The configuration folder, which the plugin root sits under. */
+  /** The configuration folder, which is the plugin root when `AHPD_PLUGIN_ROOT` is unset. */
   configDir: string;
   /** The version npm installs, which is the `@ahpd/sdk` the plugins move to. */
   version: string;
@@ -137,10 +137,15 @@ const reasonOf = (done: HelperRan): string => firstLine(done.stderr)
  * daemon read its plugins from. So the root the daemon would have moved is
  * passed explicitly - unless the daemon had one of its own, which is the same
  * root here and is inherited rather than restated.
+ *
+ * The root is the folder whose `package.json` lists the plugins, as `pluginRoot`
+ * answers it: the configuration folder itself, not its `node_modules`. Given
+ * `node_modules`, the move found no `package.json` and said no plugin was
+ * installed, which left every plugin on the old sdk after an update.
  */
 const pluginEnv = (manifest: HelperManifest, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv => (
   env.AHPD_PLUGIN_ROOT === undefined
-    ? { ...env, AHPD_PLUGIN_ROOT: join(manifest.configDir, 'node_modules') }
+    ? { ...env, AHPD_PLUGIN_ROOT: manifest.configDir }
     : env
 );
 

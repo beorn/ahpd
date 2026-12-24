@@ -13,6 +13,7 @@ import { wakeMessage } from '../automations/wakemessage.js';
 import { bag, ownerOfPrincipal, str, strings } from '../utils/values.js';
 import { AUTOMATIONS, isAutomationResource } from './channels.js';
 import { CLOSING, need, noProvider } from './common.js';
+import { mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import { defaultAgentFor, ownerMay } from './defaultagent.js';
 import { refusalReason } from './gate.js';
 import type { Bag } from '../types/common.js';
@@ -665,7 +666,7 @@ export function createAutomations(ctx: HostContext): Automations {
     try {
       const run = await options.automations?.run(automation, origin, facts === undefined
         ? startForAutomation
-        : (wanted) => startForAutomation({ ...wanted, text: wakeMessage(wanted.text, facts) }));
+        : (wanted) => startForAutomation({ ...wanted, text: wakeMessage(wanted.text, facts), event: facts.event }));
       log(run
         ? `${said} and started ${run.resource}`
         : `${said} and is switched off or gone`);
@@ -1110,7 +1111,8 @@ export function createAutomations(ctx: HostContext): Automations {
     if (ctx.sessionFor(chat) !== session || !(sessions.has(session) || ctx.owners.has(session)))
       throw new RpcError(-32009, `This automation's chat no longer exists: ${chat}`);
     const owner = wanted.owner;
-    if (owner !== undefined && kept.owner(idOf(session)) !== owner)
+    // The owner a plugin's session acts for, such as a bot's private session's, owns its chats here too.
+    if (owner !== undefined && kept.owner(idOf(session)) !== owner && kept.actsFor?.(idOf(session)) !== owner)
       throw refusedRun(owner, 'automation:run', 'This automation is set to run in a chat that belongs to somebody else', { resource: chat });
     const startedBy = { kind: 'automation' as const, automation, run: String(bag(wanted.origin)['run'] ?? ''),
       ...(bag(wanted.origin)['purpose'] === 'scheduledChat' ? { purpose: 'scheduledChat' as const } : {}),
@@ -1155,6 +1157,26 @@ export function createAutomations(ctx: HostContext): Automations {
     // A chat target sends each run to its one chat, and never makes a session.
     const target = automation === undefined ? undefined : targetOf(options.automations?.get(automation)?.definition);
     if (automation !== undefined && target?.kind === 'chat') return await beginInChat(automation, target.session, target.chat, wanted);
+    /*
+     * An agent that already has the session a run of its goes to, such as a
+     * bot's private session: the run goes into that chat as a `chat` target's
+     * run goes, and makes no session. The owner may use the agent, as a run
+     * that makes a session on it is asked.
+     */
+    const agent = automation === undefined || target?.kind !== 'newSession' || wanted.provider === undefined
+      ? undefined
+      : ctx.agents.get(wanted.provider);
+    if (automation !== undefined && agent?.runsIn !== undefined && wanted.provider !== undefined) {
+      const into = await agent.runsIn({ ...wanted.config }, { automation, text: wanted.text, ...(wanted.event === undefined ? {} : { event: wanted.event }) });
+      if (into !== undefined) {
+        const owner = wanted.owner;
+        const acting = owner === undefined ? undefined : { owner, ...(principalFor(owner) === undefined ? {} : { principal: principalFor(owner)! }) };
+        if (!mayUseAgentFor(acting, ownershipOf(options.agentOwners?.(), wanted.provider), { hasDirectory: options.users !== undefined })) {
+          throw refusedRun(owner, 'automation:run', noProvider(wanted.provider), { resource: into.chat });
+        }
+        return await beginInChat(automation, into.session, into.chat, into.text === undefined ? wanted : { ...wanted, text: into.text });
+      }
+    }
     const pin = wake?.session === 'pinned' ? wake.pinnedSession : undefined;
     // Live, or asleep in the catalogue: a sleeping one is woken in place once
     // every check below has let the run through.
@@ -1952,6 +1974,13 @@ export function createAutomations(ctx: HostContext): Automations {
       one.start = (wanted, named) => startForPlugin(wanted, one, named);
       one.startChat = (session, wanted) => startForPluginChat(session, wanted, one.by);
       one.opens = (uri) => opensSession(uri);
+      if (ctx.conversations !== undefined) one.conversations = ctx.conversations.calls;
+      one.seats = {
+        setReach: (participant, reach) => {
+          if (reach.length === 0) ctx.seatReach.delete(participant);
+          else ctx.seatReach.set(participant, new Set(reach));
+        },
+      };
     }
   };
   wirePluginStarts();

@@ -17,17 +17,22 @@
 /** What a context block is written from: fields, in the order they are written. */
 export type ContextFields = readonly (readonly [name: string, value: string])[];
 
+/** Escape closing or opening `<context>` tags and collapse line breaks so no field value can break out of the block. */
+const safeContextValue = (value: string): string =>
+  value.replace(/<(\/?)context\s*>/gi, '&lt;$1context&gt;').replace(/\r?\n/g, ' ');
+
 /**
  * One context block, as it is put in front of a woken message.
  *
  * A field with an empty value is left out rather than written as a bare name:
  * the block is what is known about the message, and a line with nothing after
  * it says nothing. With no fields at all, the block is the two tags and no
- * lines between them.
+ * lines between them. Field values are sanitized so no value can inject lines
+ * or close the `<context>` block early.
  */
 export const contextBlock = (fields: ContextFields): string => [
   '<context>',
-  ...fields.filter(([, value]) => value !== '').map(([name, value]) => `${name}: ${value}`),
+  ...fields.filter(([, value]) => value !== '').map(([name, value]) => `${name}: ${safeContextValue(value)}`),
   '</context>',
 ].join('\n');
 

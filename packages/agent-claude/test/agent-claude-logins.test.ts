@@ -483,6 +483,26 @@ describe('a failed login', () => {
     expect(tokenOf()).toBe('token-work');
   });
 
+  it('moves a turn a billing_error failed to the next login, and rests the spent one for SPENT_REST_MS', async () => {
+    const { session, chat } = await answeredOnce(twoLogins());
+    session.sendMessage('t2', 'two');
+    await settle();
+    sdk.push(...failure('billing_error', 'Your credit balance is too low to access the Anthropic API.'));
+    await settle();
+
+    expect(sdk.queries).toHaveLength(2);
+    expect(tokenOf()).toBe('token-personal');
+    expect(sdk.said.at(-1)).toMatchObject({ content: 'two', query: 1 });
+    expect(ofTurn(chat, 'chat/error', 't2')).toEqual([]);
+    sdk.push(...answered('t2'));
+    await settle();
+
+    // The spent login rests, so the next turn starts on the other one.
+    session.sendMessage('t3', 'three');
+    await settle();
+    expect(tokenOf()).toBe('token-personal');
+  });
+
   it('moves a turn the same way for a 5xx and a 529 the API answered', async () => {
     for (const [error, said, status] of [
       ['server_error', 'API Error: 500 Internal server error. This is a server-side issue, usually temporary.', 500],
@@ -937,7 +957,7 @@ describe('a failed login', () => {
   });
 
   // One case per error: seven turns in one case took most of a Windows case's budget.
-  it.each(['billing_error', 'account_on_hold', 'invalid_request', 'model_not_found', 'unknown', 'max_output_tokens', 'cloud_credential_error'])(
+  it.each(['account_on_hold', 'invalid_request', 'model_not_found', 'unknown', 'max_output_tokens', 'cloud_credential_error'])(
     'ends the turn as it does today for every other error (%s)',
     async (error) => {
       sdk.reset();
