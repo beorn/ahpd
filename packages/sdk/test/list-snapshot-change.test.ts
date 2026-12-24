@@ -90,6 +90,19 @@ function served(options: { instances?: boolean } = {}) {
   };
 }
 
+/** What a reader holds: the rows its snapshot answered, then each action taken by id, as the host replays them. */
+const holds = (records: { id: string; instance?: string }[], sent: { action: Record<string, unknown> }[]): string[] => {
+  const name = (instance: unknown, id: unknown): string => `${instance === undefined ? '' : `${String(instance)}/`}${String(id)}`;
+  const have = new Set(records.map((one) => name(one.instance, one.id)));
+  for (const one of sent) {
+    const type = String(one.action['type']);
+    if (type.endsWith('/instances')) continue;
+    if (type.endsWith('/removed')) have.delete(name(one.action['instance'], one.action['id']));
+    else have.add(name(one.action['instance'], one.action['id']));
+  }
+  return [...have];
+};
+
 /** The rows the actions name, such as `added t-2` or `removed prod/t-1`, in the order they went out. */
 const told = (sent: { action: Record<string, unknown> }[]): string[] =>
   sent.map((one) => {
@@ -123,8 +136,9 @@ it('publishes a row changed while the snapshot is being read, not only one that 
   t.answer();
   await pending;
   await t.settle();
-  expect(told(t.sent)).toEqual(['added t-1']);
-  expect(t.sent[0]!.action).toMatchObject({ type: 'x-ahpd-todos/added', record: { title: 'Buy oat milk' } });
+  // The row was in the answer as it stood before the change, so the reader is told it changed rather than added.
+  expect(told(t.sent)).toEqual(['changed t-1']);
+  expect(t.sent[0]!.action).toMatchObject({ type: 'x-ahpd-todos/changed', record: { title: 'Buy oat milk' } });
 });
 
 it('publishes a row removed while the snapshot is being read, which the snapshot still carries', async () => {
@@ -180,7 +194,7 @@ it('keeps a change made during the second of two reads of one URI, after the fir
   expect(told(t.sent)).toEqual(['added t-2', 'removed t-2']);
 });
 
-it('publishes the rows of an instance that went away while the snapshot was being read', async () => {
+it('answers without the rows of an instance that went while they were read', async () => {
   const t = served({ instances: true });
   const pending = t.snapshot();
   await t.settle();
@@ -189,11 +203,14 @@ it('publishes the rows of an instance that went away while the snapshot was bein
   t.answer();
   const state = await pending;
   await t.settle();
-  expect(state.records.map((one) => `${one.instance}/${one.id}`)).toEqual(['prod/t-1']);
-  expect(told(t.sent)).toEqual(['removed prod/t-1']);
+  // A source that came or went is read again before the answer, so the answer is the list as it stands: the instance
+  // is gone, and its row is in neither the snapshot nor a message the reader would then have to undo.
+  expect(state.records).toEqual([]);
+  expect(told(t.sent)).toEqual([]);
+  expect(holds(state.records, t.sent)).toEqual([]);
 });
 
-it('publishes the rows of an instance that came while the snapshot was being read', async () => {
+it('answers with the rows of an instance that came while they were read, once', async () => {
   const t = served({ instances: true });
   const pending = t.snapshot();
   await t.settle();
@@ -205,11 +222,13 @@ it('publishes the rows of an instance that came while the snapshot was being rea
   t.answer();
   const state = await pending;
   await t.settle();
-  expect(state.records.map((one) => one.id)).toEqual(['t-1']);
-  expect(told(t.sent)).toEqual(['added qa/t-2']);
+  // The rows are read again, so the instance's row is in the answer itself: the reader holds it once, not twice.
+  expect(state.records.map((one) => one.id)).toEqual(['t-1', 't-2']);
+  expect(told(t.sent)).toEqual([]);
+  expect(holds(state.records, t.sent)).toEqual(['prod/t-1', 'qa/t-2']);
 });
 
-it('leaves the rows an instance lists now when it went and came back while the snapshot was being read', async () => {
+it('answers with the rows an instance lists now when it went and came back while they were read', async () => {
   const t = served({ instances: true });
   const pending = t.snapshot();
   await t.settle();
@@ -224,10 +243,11 @@ it('leaves the rows an instance lists now when it went and came back while the s
   t.answer();
   const state = await pending;
   await t.settle();
-  // It came back with another row: the read took the row it lost before it went, so the reader is told that one is
-  // gone, and the row it lists now is the reader's — not dropped as a row of an instance that went away.
-  expect(state.records.map((one) => one.id)).toEqual(['t-1']);
-  expect(told(t.sent)).toEqual(['added prod/t-2', 'removed prod/t-1']);
+  // It came back with another row, and the rows are read again before the answer: the reader is answered the row it
+  // lists now and is told nothing about the row it lost, which that answer never carried.
+  expect(state.records.map((one) => one.id)).toEqual(['t-2']);
+  expect(told(t.sent)).toEqual([]);
+  expect(holds(state.records, t.sent)).toEqual(['prod/t-2']);
 });
 
 it('says gone the row an open reader still held of an instance that went and came back without it', async () => {
@@ -249,9 +269,11 @@ it('says gone the row an open reader still held of an instance that went and cam
   t.answer();
   const state = await pending;
   await t.settle();
-  // An open reader is also sent the list of instances; the rows are what this reads.
+  // An open reader is also sent the list of instances; the rows are what this reads. The instance was watched by the
+  // time it went, so that reader is told both ways; the second snapshot is answered the rows the list holds now.
   const rows = (): string[] => told(t.sent).filter((one) => !one.startsWith('instances '));
-  expect(state.records.map((one) => one.id)).toEqual(['t-1']);
+  expect(state.records.map((one) => one.id)).toEqual(['t-2']);
+  expect(holds(state.records, t.sent)).toEqual(['prod/t-2']);
   expect(rows()).toContain('removed prod/t-1');
   expect(rows()).toContain('added prod/t-2');
   // What the list holds is the row the instance lists now: a change to it is a change, and the row it lost is one

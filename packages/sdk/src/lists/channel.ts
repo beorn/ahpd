@@ -330,36 +330,21 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   };
 
   /**
-   * One read of a list running now, and what a change named while it ran (#42497 step 7).
+   * One read of a list running now, and what moved while it ran (#42497 step 7).
    *
    * A subscriber is not on the watch list until its snapshot is answered, so `shown` cannot hold it yet: a change
-   * that lands between the query and the answer was published to nobody and was in the snapshot only if it landed
-   * before the kind's own read. Such a change is published here, for this URI alone, and the host reads its
-   * sequence number before it asks for the snapshot (`host/snapshots.ts`), so what is published while the read
-   * runs is replayed to that subscriber after it, where a key named twice is taken by id.
+   * that lands between the query and the answer is published to nobody and is in the snapshot only if it landed
+   * before the kind's own read. So the read is not told the change while it runs; it notes the key, and says what
+   * the key means once its own rows are known, which is the only time it can say it about the rows it answers.
    *
-   * One entry per read, not per URI: two readers of one URI read at two moments, and the second read's keys are
-   * not the first's. Each key and instance a read was told about is kept, so what it answers is the rows it
-   * listed, plus the rows that arrived after its own read, less the rows that went while it ran.
-   *
-   * A reader who already had the list open hears a changing key twice, once from the answer it already holds and
-   * once from this read, and may be told `removed` for a row its own filter never matched. Both are taken by id on
-   * the host, so a repeated key and a row the reader does not hold change nothing.
+   * One entry per read, not per URI: two readers of one URI read at two moments, and each says its own.
    */
   interface RunningRead {
     uri: string;
-    /** The keys published as added or changed for this read. */
-    added: Set<string>;
-    /** The keys published as removed for this read. */
-    removed: Set<string>;
-    /** The instances that went away while this read ran. */
-    gone: Set<string>;
-    /**
-     * The rows each instance listed when it came back while this read ran, by instance: the rows it lists now. A
-     * key of that instance the read holds and this set does not went while the instance was away, unless it was
-     * published as added since, which is a row that arrived after the return.
-     */
-    returned: Map<string, Set<string>>;
+    /** The keys that moved while this read ran, told against its answer once the rows are known. */
+    keys: Set<string>;
+    /** An instance came or went while this read ran: its rows are read again before they are answered. */
+    sources: boolean;
   }
   const reading = new Set<RunningRead>();
 
@@ -372,52 +357,35 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
   };
 
   /**
-   * Read one row again and tell each watched URI what it means there: `added`
-   * where it now belongs and was not sent, `changed` where it was, `removed`
-   * where it was sent and no longer belongs or is gone.
+   * Tell one URI what one key means there: `added` where it now belongs and was not sent, `changed` where it was,
+   * `removed` where it was sent and no longer belongs or is gone. A key named twice is taken by id on the host.
    */
-  const changed = async (key: string): Promise<void> => {
-    const found = await find(key, undefined);
+  const tell = (uri: string, ids: Set<string>, key: string, found: Awaited<ReturnType<typeof find>>): void => {
     const { instance, id } = partsOf(key);
     const held = instance === undefined ? undefined : found?.kind.instances?.get(instance);
-    /*
-     * A read running now is told about a key whether or not it has seen it, and in both directions: a row that
-     * went while the read ran may still be in the rows that read took, and a row that arrived after them is only
-     * in the reader's list because it is published here (see `reading`).
-     */
-    for (const run of reading) {
-      let query: ListQuery;
-      try { query = queryOf(list, run.uri); }
-      catch { continue; }
-      const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
-      if (belongs) {
-        const type = run.added.has(key) ? 'changed' : 'added';
-        run.added.add(key);
-        run.removed.delete(key);
-        send(run.uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
-        continue;
-      }
-      if (run.removed.has(key)) continue;
-      run.added.delete(key);
-      run.removed.add(key);
-      send(run.uri, { type: `${scheme}/removed`, id, ...(instance === undefined ? {} : { instance }) }, held);
+    let query: ListQuery;
+    try { query = queryOf(list, uri); }
+    catch { return; }
+    const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
+    if (belongs) {
+      const type = ids.has(key) ? 'changed' : 'added';
+      ids.add(key);
+      send(uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
     }
-    for (const uri of watched()) {
-      const ids = shown.get(uri)!;
-      let query: ListQuery;
-      try { query = queryOf(list, uri); }
-      catch { continue; }
-      const belongs = found !== undefined && takesPart(list, found.kind, query) && matches(list, found.row, query);
-      if (belongs) {
-        const type = ids.has(key) ? 'changed' : 'added';
-        ids.add(key);
-        send(uri, { type: `${scheme}/${type}`, ...served(found.kind, found.row) }, held);
-      }
-      else if (ids.has(key)) {
-        ids.delete(key);
-        send(uri, { type: `${scheme}/removed`, id, ...(instance === undefined ? {} : { instance }) }, held);
-      }
+    else if (ids.has(key)) {
+      ids.delete(key);
+      send(uri, { type: `${scheme}/removed`, id, ...(instance === undefined ? {} : { instance }) }, held);
     }
+  };
+
+  /**
+   * Read one row again and tell each watched URI what it means there. A read of this list running now is told only
+   * that the key moved: it says what that means for its reader after its own rows are known (see `reading`).
+   */
+  const changed = async (key: string): Promise<void> => {
+    for (const run of reading) run.keys.add(key);
+    const found = await find(key, undefined);
+    for (const uri of watched()) tell(uri, shown.get(uri)!, key, found);
   };
 
   /** The instances a reader may read, of every kind, as a snapshot lists them. */
@@ -431,48 +399,8 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
    */
   const instanceMoved = async (kind: ServedListKind, id: string, present: boolean): Promise<void> => {
     const instance = kind.instances?.get(id);
-    /*
-     * A read running now is told the same way: an instance that went while it ran may still be in the rows it
-     * took, and one that came is in its list only through the rows published here.
-     */
-    for (const run of reading) {
-      let query: ListQuery;
-      try { query = queryOf(list, run.uri); }
-      catch { continue; }
-      if (!present) {
-        run.gone.add(id);
-        for (const key of [...run.added]) {
-          if (!key.startsWith(`${id}/`)) continue;
-          run.added.delete(key);
-          run.removed.add(key);
-          send(run.uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
-        }
-        // A reader who holds rows of it from an earlier answer is told they are gone by the loop below; that is
-        // recorded here, so this read's snapshot does not say it a second time.
-        for (const key of shown.get(run.uri) ?? []) {
-          if (key.startsWith(`${id}/`)) run.removed.add(key);
-        }
-        continue;
-      }
-      if (instance === undefined || !takesPart(list, kind, query)) continue;
-      if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) continue;
-      let rows: ListRow[];
-      try { rows = await kind.rows.list(query, id, undefined); }
-      catch (error) {
-        warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
-        continue;
-      }
-      // The instance is here again, so it is no longer one of the gone ones, and the rows it lists now are what
-      // the read's snapshot is reconciled against: a row it still holds of this instance is said gone, not kept.
-      run.gone.delete(id);
-      run.returned.set(id, new Set(rows.map((row) => `${id}/${row.id}`)));
-      for (const row of rows) {
-        const key = `${id}/${row.id}`;
-        run.added.add(key);
-        run.removed.delete(key);
-        send(run.uri, { type: `${scheme}/added`, ...served(kind, { ...row, instance: id }) }, instance);
-      }
-    }
+    // A read running now answers rows it read before this, so it reads them again rather than being told each row.
+    for (const run of reading) run.sources = true;
     for (const uri of watched()) {
       const ids = shown.get(uri)!;
       // Each subscriber is told the instances they may read.
@@ -601,49 +529,47 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     })),
     snapshot: async (uri, reader) => {
       const query = queryOf(list, uri);
-      // #42497 step 7: this URI is read for from the first byte of the snapshot, though it is not on the watch
-      // list until the answer is sent, so a row that moves while the rows are read is published and replayed
-      // after the snapshot rather than dropped until it moves again.
-      const run: RunningRead = { uri, added: new Set(), removed: new Set(), gone: new Set(), returned: new Map() };
+      /*
+       * #42497 step 7: this URI is read for from the first byte of the snapshot, though it is not on the watch list
+       * until the answer is sent, so what moves while the rows are read is said after them rather than dropped.
+       */
+      const run: RunningRead = { uri, keys: new Set(), sources: false };
       reading.add(run);
       let records: ServedRow[];
       try {
         records = await rowsOf(query, reader);
+        // An instance that came or went may have moved rows with it, and those are in no row this read took: the
+        // rows are read again, which is cheaper and truer than being told each row of it. Sources move rarely.
+        for (let again = 0; run.sources; again += 1) {
+          if (again === 3) {
+            onProblem(`list ${list.name}: instances kept coming and going while ${uri} was read, so its rows may be older than the moment it answers`);
+            break;
+          }
+          run.sources = false;
+          records = await rowsOf(query, reader);
+        }
+        // What this reader holds is the rows it answers, and what moved while it ran is said onto that below.
+        const keys = new Set<string>();
+        for (const one of records) keys.add(keyOf(one));
+        shown.set(uri, keys);
+        /*
+         * The keys that moved while this ran are said against that set now, one by one. The host reads its sequence
+         * number before it asks for the snapshot (`host/snapshots.ts`), so each is replayed to this subscriber after
+         * the answer it asked for, where a key named twice is taken by id.
+         */
+        for (let round = 0; run.keys.size > 0; round += 1) {
+          if (round === 3) {
+            onProblem(`list ${list.name}: rows kept moving while ${uri} was read, so some of what moved is not in its answer`);
+            break;
+          }
+          const pending = [...run.keys];
+          run.keys.clear();
+          for (const key of pending) tell(uri, keys, key, await find(key, undefined));
+        }
       }
       finally {
         reading.delete(run);
       }
-      /*
-       * The keys this reader holds once the snapshot and everything published while it ran are both taken: the
-       * rows it listed, plus what arrived after them, less what went while it ran, less every row of an instance
-       * that went away. A second read of this URI is still on the list, and its keys are this list's too.
-       */
-      const subscribers = servedChannel.subscribers?.(uri) ?? [];
-      const before = subscribers.length > 0 ? shown.get(uri) : undefined;
-      const keys = new Set<string>(before ?? []);
-      for (const one of records) keys.add(keyOf(one));
-      for (const key of run.added) keys.add(key);
-      for (const key of run.removed) keys.delete(key);
-      for (const key of [...keys]) {
-        const parts = partsOf(key);
-        if (parts.instance === undefined || parts.instance === '' || !run.gone.has(parts.instance)) continue;
-        keys.delete(key);
-        send(uri, { type: `${scheme}/removed`, id: parts.id, instance: parts.instance });
-      }
-      /*
-       * An instance that went and came back while this ran is not one of the gone ones, so the rows it did not list
-       * again are the ones it lost while it was away. They are said here rather than at its return because the
-       * read's own rows are only known now; a key published as added since the return arrived after it and stays.
-       */
-      for (const [instance, listed] of run.returned) {
-        for (const key of [...keys]) {
-          const parts = partsOf(key);
-          if (parts.instance !== instance || listed.has(key) || run.added.has(key)) continue;
-          keys.delete(key);
-          send(uri, { type: `${scheme}/removed`, id: parts.id, instance });
-        }
-      }
-      shown.set(uri, keys);
       return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
     },
     operations: {

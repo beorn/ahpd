@@ -271,12 +271,13 @@ Upstream status is one of:
   the kind is asked; the kind's own declared operations are still listed and still run. (No kind can be given one
   of the three to half-list: `checkKindOperations` already refuses those ids for every kind and for every operation
   added onto one.) And a list's first read is made under that URI's watch from its first byte, one entry per
-  running read rather than per URI: a row that appears, moves or goes while the read runs is published for that
-  subscriber - `removed` included, for a row its own read may have taken - and the host replays it after the
-  snapshot it asked for; what the URI holds afterwards is the rows the read listed, plus what arrived, less what
-  went, so a row that came and went inside the read is not left behind as a ghost. Instances that come or go
-  during the read are published the same way, and one that goes and comes back leaves the rows it lists now, with
-  the rows it lost while it was away said gone · #42497 steps 6 and 7 (step 7 first and step 6 with it,
+  running read rather than per URI: while it runs the read only writes down which keys moved, and says what each
+  one means once its own rows are known - `removed` included, for a row its own read may have taken - and the host
+  replays it after the snapshot it asked for; what the URI holds afterwards is the rows the read listed, plus what
+  arrived, less what went, so a row that came and went inside the read is not left behind as a ghost. An instance
+  that comes or goes while the read runs makes it read the rows again before it answers, at most three times and
+  then a warning, so the answer is the list as it stands and no row is said gone because another kind lost the
+  instance it shared (@fixer/hab 252f81b6) · #42497 steps 6 and 7 (step 7 first and step 6 with it,
   @cpo/hightea 2026-12-23 16:51 PST; both in our own fork, never a wrapper; @cto 422e1a52 answered 2026-12-24
   06:08 PST: normal PASS is enough for the one optional field, name right, one line on the SDK's `ListKind` doc and
   the ledger row kept) · upstream ask not written
