@@ -535,41 +535,57 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
        */
       const run: RunningRead = { uri, keys: new Set(), sources: false };
       reading.add(run);
+      /*
+       * Nothing is decided while the rows are being read: what moves is written down, and a row is read again only
+       * once the rows are in hand, because a source that goes while one of them is read again changes the answer
+       * itself (see the two loops below).
+       */
+      const found = new Map<string, Awaited<ReturnType<typeof find>>>();
       let records: ServedRow[];
       try {
-        records = await rowsOf(query, reader);
-        // An instance that came or went may have moved rows with it, and those are in no row this read took: the
-        // rows are read again, which is cheaper and truer than being told each row of it. Sources move rarely.
-        for (let again = 0; run.sources; again += 1) {
-          if (again === 3) {
-            onProblem(`list ${list.name}: instances kept coming and going while ${uri} was read, so its rows may be older than the moment it answers`);
-            break;
-          }
+        let again = 0;
+        do {
+          // What moved before this read is in its rows, so only what moves from here on is said.
           run.sources = false;
-          records = await rowsOf(query, reader);
-        }
-        // What this reader holds is the rows it answers, and what moved while it ran is said onto that below.
-        const keys = new Set<string>();
-        for (const one of records) keys.add(keyOf(one));
-        shown.set(uri, keys);
-        /*
-         * The keys that moved while this ran are said against that set now, one by one. The host reads its sequence
-         * number before it asks for the snapshot (`host/snapshots.ts`), so each is replayed to this subscriber after
-         * the answer it asked for, where a key named twice is taken by id.
-         */
-        for (let round = 0; run.keys.size > 0; round += 1) {
-          if (round === 3) {
-            onProblem(`list ${list.name}: rows kept moving while ${uri} was read, so some of what moved is not in its answer`);
-            break;
-          }
-          const pending = [...run.keys];
           run.keys.clear();
-          for (const key of pending) tell(uri, keys, key, await find(key, undefined));
+          found.clear();
+          records = await rowsOf(query, reader);
+          // An instance that came or went may have moved rows with it, and those are in no row this read took: the
+          // rows are read again, which is cheaper and truer than being told each row of it. Sources move rarely.
+          // Every round here waits, so a source may still go: the next read takes that into account, and this one
+          // says nothing about a key it can no longer answer.
+          for (let round = 0; run.keys.size > 0 && !run.sources; round += 1) {
+            if (round === 3) {
+              onProblem(`list ${list.name}: rows kept moving while ${uri} was read, so some of what moved is not in its answer`);
+              break;
+            }
+            const pending = [...run.keys];
+            run.keys.clear();
+            for (const key of pending) found.set(key, await find(key, undefined));
+          }
+        } while (run.sources && ++again <= 3);
+        if (run.sources) {
+          onProblem(`list ${list.name}: instances kept coming and going while ${uri} was read, so its rows may be older than the moment it answers`);
         }
       }
       finally {
         reading.delete(run);
       }
+      /*
+       * From here on nothing waits, so no change can land between the answer and what this subscriber is known to
+       * hold. What this reader holds is the rows it answers, and what moved while it ran is said onto that now, one
+       * by one. The host reads its sequence number before it asks for the snapshot (`host/snapshots.ts`), so each is
+       * replayed to this subscriber after the answer it asked for, where a key named twice is taken by id.
+       */
+      const keys = new Set<string>();
+      for (const one of records) keys.add(keyOf(one));
+      for (const [key, row] of found) tell(uri, keys, key, row);
+      /*
+       * A URI read again while another subscriber holds it keeps the rows that subscriber was sent: it is not sent
+       * this answer, so a row only it may see still has to be said gone when it goes (#42497).
+       */
+      const before = (servedChannel.subscribers?.(uri) ?? []).length > 0 ? shown.get(uri) : undefined;
+      shown.set(uri, new Set([...(before ?? []), ...keys]));
       return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
     },
     operations: {

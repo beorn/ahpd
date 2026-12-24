@@ -4,6 +4,7 @@ import { foldHostOptions, pluginHost } from '../src/plugins/plugins.js';
 import { sdkVersion } from '../src/version.js';
 import type { ListKindHandle, ListRow } from '../src/types/lists.js';
 import type { LoaderContext, ServedChannel } from '../src/types/plugin.js';
+import type { Principal } from '../src/types/users.js';
 
 /*
  * #42497 step 7: a change made while a snapshot is being read reaches the new subscriber.
@@ -18,6 +19,7 @@ import type { LoaderContext, ServedChannel } from '../src/types/plugin.js';
  */
 
 const root = '/nonexistent-snapshot-change';
+const URI = 'x-ahpd-todos://';
 const context = (): LoaderContext => ({ path: root, paths: [root], version: sdkVersion(), hostName: 'test', configDir: root, log: loggerOf(() => {}), say: () => {} });
 
 /** One list whose read takes its rows, then waits on the test, so a change can be made between the two. */
@@ -34,7 +36,10 @@ function served(options: { instances?: boolean } = {}) {
   let handle: ListKindHandle | undefined;
   /** One per read: held until the test lets that read answer. */
   const gates: (() => void)[] = [];
+  /** One per single-row read, held on its own: a change made while a row is read again must not hold the rows. */
+  const rowGates: (() => void)[] = [];
   let hold = true;
+  let holdRow = false;
   const { host, contribution } = pluginHost('todos', context());
   host.registerList({ name: 'todo', channel: 'x-ahpd-todos', title: 'Todos', sorts: ['title'], defaultSort: 'title', ...(options.instances === true ? { instances: true } : {}) });
   handle = host.registerKind({
@@ -43,13 +48,17 @@ function served(options: { instances?: boolean } = {}) {
     title: 'Todo',
     schema: { type: 'object', properties: { title: { type: 'string' } } },
     rows: {
-      list: async (_query, instance) => {
-        // The rows are read first: what changed after this line is in no snapshot this read answers.
-        const taken = [...of(instance ?? '').values()];
+      list: async (_query, instance, reader) => {
+        // The rows are read first: what changed after this line is in no snapshot this read answers. A row marked
+        // `secret` is one only reader `a` may see, so a second reader of the same URI answers fewer rows.
+        const taken = [...of(instance ?? '').values()].filter((one) => one.record['secret'] !== true || reader?.id === 'a');
         if (hold) await new Promise<void>((resolve) => { gates.push(resolve); });
         return taken;
       },
-      read: (id, instance) => of(instance ?? '').get(id),
+      read: async (id, instance) => {
+        if (holdRow) await new Promise<void>((resolve) => { rowGates.push(resolve); });
+        return of(instance ?? '').get(id);
+      },
     },
     invoke: () => undefined,
   });
@@ -58,11 +67,12 @@ function served(options: { instances?: boolean } = {}) {
   expect(folded.problems).toEqual([]);
   const channel = folded.options.channels!['x-ahpd-todos'] as ServedChannel;
   const sent: { uri: string; action: Record<string, unknown> }[] = [];
-  let watching = false;
+  let watching: { client: string; reader: Principal | undefined }[] = [];
   channel.publish = (uri, action) => { sent.push({ uri, action }); };
-  channel.subscribers = (uri) => (watching ? [{ client: 'c1', reader: undefined }] : []);
+  channel.subscribers = (uri) => watching;
   const settle = async (): Promise<void> => { for (let n = 0; n < 40; n += 1) await Promise.resolve(); };
-  const snapshot = (uri = 'x-ahpd-todos://') => channel.channel.snapshot(uri, undefined, 'c1') as Promise<{ records: { id: string; instance?: string }[] }>;
+  const snapshot = (uri = 'x-ahpd-todos://', reader: Principal | undefined = undefined, client = 'c1') =>
+    channel.channel.snapshot(uri, reader, client) as Promise<{ records: { id: string; instance?: string }[] }>;
   const say = (id: string, instance = home) => handle!.changed(options.instances === true && instance !== '' ? instance : undefined, id);
   return {
     channel,
@@ -71,9 +81,11 @@ function served(options: { instances?: boolean } = {}) {
     handle: handle!,
     snapshot,
     /** A row the test makes, without saying it, so it is there before an instance that holds it comes. */
-    put: (id: string, title: string, instance = home) => { of(instance).set(id, { id, record: { title } }); },
+    put: (id: string, title: string, instance = home, extra: Record<string, unknown> = {}) => { of(instance).set(id, { id, record: { title, ...extra } }); },
     /** The reader is on the list now, as the host adds it once the snapshot is answered. */
-    subscribe: () => { watching = true; },
+    subscribe: (...seats: { client: string; reader: Principal | undefined }[]) => {
+      watching = seats.length > 0 ? seats : [{ client: 'c1', reader: undefined }];
+    },
     /** A row that is made, and said, while the snapshot is being read. */
     add: (id: string, title: string, instance = home) => { of(instance).set(id, { id, record: { title } }); say(id, instance); },
     /** A row that changes, and is said, while the snapshot is being read. */
@@ -87,6 +99,10 @@ function served(options: { instances?: boolean } = {}) {
     /** Let the read that is waiting answer, oldest first. */
     answer: (which = 0) => { gates[which]!(); },
     letReadsPass: () => { hold = false; },
+    /** Hold the single-row reads asked for from now on, so a change can be made while one of them waits. */
+    holdRowReads: () => { holdRow = true; },
+    /** Let every single-row read that waits answer, and the ones asked for from now on pass. */
+    openRowReads: () => { holdRow = false; for (const gate of rowGates.splice(0)) gate(); },
   };
 }
 
@@ -292,4 +308,88 @@ it('takes a change made before the snapshot is asked for once, as the snapshot\'
   await t.settle();
   expect(state.records.map((one) => one.id)).toEqual(['t-1']);
   expect(t.sent).toEqual([]);
+});
+
+it('keeps the rows another reader of one URI was sent when a second reader sees fewer', async () => {
+  const t = served({ instances: true });
+  // One row only reader `a` may see, as a row of another team's desk would be.
+  t.put('x-1', 'Secret', 'prod', { secret: true });
+  const a: Principal = { id: 'a', roles: [] };
+  const b: Principal = { id: 'b', roles: [] };
+  t.letReadsPass();
+  const first = await t.snapshot(URI, a, 'c1');
+  await t.settle();
+  t.subscribe({ client: 'c1', reader: a });
+  const second = await t.snapshot(URI, b, 'c2');
+  await t.settle();
+  t.subscribe({ client: 'c1', reader: a }, { client: 'c2', reader: b });
+  t.remove('x-1', 'prod');
+  await t.settle();
+  expect(first.records.map((one) => `${one.instance}/${one.id}`)).toEqual(['prod/t-1', 'prod/x-1']);
+  expect(second.records.map((one) => `${one.instance}/${one.id}`)).toEqual(['prod/t-1']);
+  // The URI is read for both readers at once, and the rows a reader was sent stay its own: the second answer is not
+  // all the URI holds, so the row only the first may see is still said gone when it goes.
+  expect(told(t.sent)).toEqual(['removed prod/x-1']);
+  expect(holds(first.records, t.sent)).toEqual(['prod/t-1']);
+  expect(holds(second.records, t.sent)).toEqual(['prod/t-1']);
+});
+
+it('answers without the rows of a source that went while a row was being read again', async () => {
+  const t = served({ instances: true });
+  t.letReadsPass();
+  t.handle.addInstance({ id: 'test', title: 'Test', owner: 'host' });
+  t.put('s-1', 'Other', 'test');
+  t.holdReads();
+  const pending = t.snapshot();
+  await t.settle();
+  // A row moves while the rows are read, and is read again after them.
+  t.change('t-1', 'Buy milk again');
+  await t.settle();
+  t.holdRowReads();
+  t.letReadsPass();
+  // One read per instance: both answer the rows they took before the source went.
+  t.answer(0);
+  t.answer(1);
+  await t.settle();
+  // While that row is read again, the other source goes: a row taken before it went is no longer the list.
+  t.handle.removeInstance('test');
+  await t.settle();
+  t.openRowReads();
+  const state = await pending;
+  await t.settle();
+  t.subscribe();
+  // The rows are read again, so the answer is the list as it stands, and the row it never carried is not said gone.
+  expect(state.records.map((one) => `${one.instance}/${one.id}`)).toEqual(['prod/t-1']);
+  expect(told(t.sent)).toEqual([]);
+  expect(holds(state.records, t.sent)).toEqual(['prod/t-1']);
+});
+
+it('keeps watching a URI when another row moves while one row is read again', async () => {
+  const t = served({ instances: true });
+  t.put('t-2', 'Water plants', 'prod');
+  t.holdReads();
+  const pending = t.snapshot();
+  await t.settle();
+  t.change('t-1', 'Buy milk again');
+  await t.settle();
+  t.holdRowReads();
+  t.letReadsPass();
+  t.answer(0);
+  await t.settle();
+  // While `t-1` is read again another row moves, and its own read waits behind that one.
+  t.change('t-2', 'Water plants more');
+  await t.settle();
+  t.openRowReads();
+  const state = await pending;
+  await t.settle();
+  t.subscribe();
+  const before = told(t.sent).length;
+  // Reading a row again while another moves is no reason to forget the URI: what moves after the answer is said,
+  // both a row that comes and one that goes.
+  t.add('n-1', 'New');
+  await t.settle();
+  t.remove('t-1', 'prod');
+  await t.settle();
+  expect(told(t.sent).slice(before)).toEqual(['added prod/n-1', 'removed prod/t-1']);
+  expect(holds(state.records, t.sent)).toEqual(['prod/t-2', 'prod/n-1']);
 });
