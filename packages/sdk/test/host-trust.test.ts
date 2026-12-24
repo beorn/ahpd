@@ -814,7 +814,7 @@ it('does not take the refused places from a client push', async () => {
  * inside a place the launcher refused, so this is the case @dev/15 found: the
  * list gates the owner's settings, and a window's push still trusts the folder.
  */
-it('still trusts a scratch folder inside a refused place, pushed by a window', async () => {
+it('a window\'s push still reaches a scratch folder inside a refused place (the known gap, #48276)', async () => {
   const scratch = join(A, 'state', 'ahpd', 'ahpd-claude-stone', 'home', '.copilot', 'chats', 'c1');
   mkdirSync(scratch, { recursive: true });
   const host = serving({ folders: [scratch, A], rootConfigStore: { read: () => ({ trustedFolders: [A], refusedPlaces: [A] }), write: () => {} } });
@@ -833,7 +833,7 @@ it('still trusts a scratch folder inside a refused place, pushed by a window', a
  * launcher's list is not asked of it: a session a plugin had trusted in a
  * folder that is a refused place starts trusted, as it did before this change.
  */
-it('still trusts a folder a session\'s kept trust names when it is a refused place', async () => {
+it('a grant a session kept still reaches a refused place (the known gap, #48276)', async () => {
   const store = memorySessions();
   const first = serving({ store });
   const bo = await first.signedIn('bo');
