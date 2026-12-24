@@ -82,7 +82,10 @@ type ListChange = (uri: string, query: ListQuery, ids: Set<string>, window: Page
 interface OpeningList {
   readonly uri: string;
   readonly changes: Map<string, ListChange>;
+  /** The instances that came or went while these rows were read, by kind and id. */
+  readonly moves: Map<string, { kind: ServedListKind; id: string; present: boolean }>;
   deliver?: (change: ListChange) => void;
+  deliverMove?: (move: { kind: ServedListKind; id: string; present: boolean }) => void;
 }
 
 /** A query a list URI asks, and the page it asks for: none when the list sends every row. */
@@ -723,54 +726,69 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     list.instances !== true ? [] : kinds().flatMap((kind) => instancesOf(kind, reader).map((one) => ({ ...one!, kind: kind.name })));
 
   /**
-   * An instance came or went: each watched URI is told the instances, and is
-   * sent `added` for each row of an instance that came and belongs there, or
+   * Tell one URI what an instance that came or went means there, inside that
+   * URI's page window: `added` for each of its rows that belongs there,
    * `removed` for each row it was sent of an instance that went.
    */
-  const instanceMoved = async (kind: ServedListKind, id: string, present: boolean): Promise<void> => {
+  const tellInstanceMove = async (kind: ServedListKind, id: string, present: boolean, uri: string, ids: Set<string>, query: ListQuery, window: PageWindow, client?: string): Promise<void> => {
     const instance = kind.instances?.get(id);
-    for (const uri of watched()) {
+    if (!present) {
+      for (const key of [...ids]) {
+        if (!key.startsWith(`${id}/`)) continue;
+        ids.delete(key);
+        send(uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id }, undefined, client);
+      }
+      return;
+    }
+    if (instance === undefined || !takesPart(list, kind, query)) return;
+    if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) return;
+    let rows: readonly ListRow[];
+    try {
+      const answer = await kind.rows.list(query, id, undefined);
+      rows = Array.isArray(answer) ? answer : answer.rows;
+    }
+    catch (error) {
+      warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
+      return;
+    }
+    const sort = query.sort ?? list.defaultSort;
+    for (const row of rows) {
+      const held = { ...row, instance: id };
+      const placed = { kind, row: served(kind, held) };
+      const position = positionOf(placed, sort);
+      const inPage = (window.after === undefined || positionCompare(position, window.after, sort) > 0)
+        && (window.through === undefined || positionCompare(position, window.through, sort) <= 0);
+      if (!inPage || !matches(list, held, query)) continue;
+      ids.add(`${id}/${row.id}`);
+      send(uri, { type: `${scheme}/added`, ...placed.row }, instance, client);
+    }
+  };
+
+  /**
+   * An instance came or went: each watched URI is told the instances and the
+   * rows that means there, and a URI whose rows are still being read keeps the
+   * move for its own answer, told against that page.
+   */
+  const instanceMoved = async (kind: ServedListKind, id: string, present: boolean): Promise<void> => {
+    const active = new Set(watched());
+    // Reads still to answer, taken before the first await: one that ends during
+    // the tells below must still keep this move for its own answer.
+    const reading = [...opening].filter(({ uri }) => !active.has(uri));
+    for (const uri of active) {
       const ids = shown.get(uri)!;
       // Each subscriber is told the instances they may read.
       for (const one of servedChannel.subscribers?.(uri) ?? []) {
         servedChannel.publish?.(uri, { type: `${scheme}/instances`, instances: instancesFor(one.reader) }, { to: one.client, visible: (reader) => reader?.id === one.reader?.id });
       }
-      if (!present) {
-        for (const key of [...ids]) {
-          if (!key.startsWith(`${id}/`)) continue;
-          ids.delete(key);
-          send(uri, { type: `${scheme}/removed`, id: key.slice(id.length + 1), instance: id });
-        }
-        continue;
-      }
       let asked: Asked;
       try { asked = askedAt(uri); }
       catch { continue; }
-      const query = asked.query;
-      if (instance === undefined || !takesPart(list, kind, query)) continue;
-      if (query.instances !== undefined && query.instances.length > 0 && !query.instances.includes(id)) continue;
-      let rows: readonly ListRow[];
-      try {
-        const answer = await kind.rows.list(query, id, undefined);
-        rows = Array.isArray(answer) ? answer : answer.rows;
-      }
-      catch (error) {
-        warn(kind, `kind ${kind.name} could not list its rows of ${list.name} in ${id}: ${reason(error)}`);
-        continue;
-      }
-      const sort = query.sort ?? list.defaultSort;
-      const window = pageWindow.get(uri) ?? {};
-      for (const row of rows) {
-        const held = { ...row, instance: id };
-        const placed = { kind, row: served(kind, held) };
-        const position = positionOf(placed, sort);
-        const inPage = (window.after === undefined || positionCompare(position, window.after, sort) > 0)
-          && (window.through === undefined || positionCompare(position, window.through, sort) <= 0);
-        if (!inPage || !matches(list, held, query)) continue;
-        const key = `${id}/${row.id}`;
-        ids.add(key);
-        send(uri, { type: `${scheme}/added`, ...placed.row }, instance);
-      }
+      await tellInstanceMove(kind, id, present, uri, ids, asked.query, pageWindow.get(uri) ?? {});
+    }
+    const move = { kind, id, present };
+    for (const read of reading) {
+      if (read.deliverMove === undefined) read.moves.set(`${kind.name}/${id}`, move);
+      else read.deliverMove(move);
     }
   };
 
@@ -872,7 +890,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       const asked = askedAt(uri);
       const size = asked.size;
       if (asked.query.projectedSearch !== undefined && size !== undefined) return projectedPage(asked.query, size, reader);
-      const read: OpeningList = { uri, changes: new Map() };
+      const read: OpeningList = { uri, changes: new Map(), moves: new Map() };
       opening.add(read);
       try {
         const fetched = await rowsOf(asked.query, reader, size === undefined ? undefined : { size, positions: asked.positions });
@@ -899,6 +917,9 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         // Replay to this reader after the snapshot's mark, including reads of a changed row still in flight.
         read.deliver = (change) => change(uri, asked.query, ids, window, client);
         for (const change of read.changes.values()) read.deliver(change);
+        read.deliverMove = (move) => void tellInstanceMove(move.kind, move.id, move.present, uri, ids, asked.query, window, client)
+          .catch((error: unknown) => { onProblem(`list ${list.name} could not send instance ${move.id}: ${reason(error)}`); });
+        for (const move of read.moves.values()) read.deliverMove(move);
         return {
           records: page.map(({ kind, row }) => served(kind, row)),
           ...(more ? { nextCursor: mintCursor(cursorKey, list, asked.query, size, through, nextPositions(fetched.sources, page, asked.positions, sort)) } : {}),
@@ -909,6 +930,7 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
       finally {
         opening.delete(read);
         read.changes.clear();
+        read.moves.clear();
       }
     },
     operations: {
