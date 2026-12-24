@@ -77,12 +77,6 @@ const LIVE_KEYS = [
 const spawnOf = (one: AcpOptions): string =>
   JSON.stringify(SPAWN_KEYS.map((key) => [key, (one as unknown as Record<string, unknown>)[key]]));
 
-/** The `_meta` a server answered opening a conversation with, when it gave one as an object (#37272). */
-const openedMetaOf = (answer: { _meta?: unknown } | null | undefined): Record<string, unknown> | undefined => {
-  const meta = answer?._meta;
-  return typeof meta === 'object' && meta !== null && !Array.isArray(meta) ? (meta as Record<string, unknown>) : undefined;
-};
-
 /**
  * Whether the handshake advertised something ACP writes as an empty object.
  *
@@ -493,25 +487,10 @@ const serversFor = async (
       }))),
     });
   }
-  /*
-   * A session that declared tools and is handed none of them is said as well
-   * as answered. The answer reaches the client that opened the session, and
-   * nobody reading this host's log: a turn that ran with no tools then looks
-   * like an agent that thought better of it. So the host log names the reason,
-   * once per session that actually lost something - a session that declared
-   * nothing has lost nothing.
-   */
-  const declared = start.tools?.length ?? 0;
-  const sayLeftOut = (why: string): void => {
-    say(`${HOST_TOOLS}: ${why}, so this session's ${String(declared)} declared tool${declared === 1 ? ' was' : 's were'} left out`);
-  };
-  // A host that offers its sessions no tools has nothing to answer about them.
-  if (start.toolsServer === undefined) {
-    if (declared > 0) sayLeftOut('this host serves no tools endpoint');
-    return taken;
-  }
+  // A host with no tools server has no host tools to offer, so there is no
+  // answer to say either way.
+  if (start.toolsServer === undefined) return taken;
   if (!hostTools) {
-    if (declared > 0) sayLeftOut('this agent runs with hostTools off');
     toolsAnswer({ available: false, reason: HOST_TOOLS_OFF });
     return taken;
   }
@@ -524,7 +503,6 @@ const serversFor = async (
   }
   const endpoint = own();
   if (endpoint === undefined) {
-    if (declared > 0) sayLeftOut('the host opened no tools endpoint for this session');
     toolsAnswer({ available: false, reason: HOST_TOOLS_NO_ENDPOINT });
     return taken;
   }
@@ -623,6 +601,18 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
     if (ctx.record !== undefined) ctx.emit('session', { type: 'session/metaChanged' });
   };
 
+  /** Keep an opening answer's `_meta`, report any advertised tier, and say so when `_meta` moved. */
+  const keptMeta = (meta: Record<string, unknown> | null | undefined): void => {
+    const account = antigravityAccountOf(ctx.antigravity, meta);
+    if (account !== undefined) {
+      start.onAccount?.(account);
+      ctx.noteLoginAccount(account);
+    }
+    const next = meta ?? undefined;
+    if (JSON.stringify(ctx.openedMeta) === JSON.stringify(next)) return;
+    ctx.openedMeta = next;
+    saidMeta();
+  };
 
   /**
    * The host's own tools, as the one HTTP server this session hands its agent.
@@ -1111,6 +1101,15 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           if (before !== undefined && before.available === answer.available
             && (before.available || (!answer.available && before.reason === answer.reason))) return;
           ctx.hostTools = answer;
+          /*
+           * A session whose tools were left out is said once, and the line
+           * names how many: the deployment that turned the tools off has no
+           * other way to see what its clients lost.
+           */
+          const tools = start.tools?.length ?? 0;
+          if (answer.available === false && tools > 0) {
+            options.log?.(`${provider}: host tools were left out: ${answer.reason} (${tools} tool${tools === 1 ? '' : 's'})`);
+          }
           saidMeta();
         },
         (name) => {
@@ -1121,6 +1120,17 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         },
         options.secret,
       );
+      /*
+       * A host that serves no tools endpoint loses the tools a client declared,
+       * and says so like every other reason. There is no answer to put on the
+       * state, so this is the only place the loss is named.
+       */
+      if (start.toolsServer === undefined && ctx.acpSessionId === undefined) {
+        const declared = start.tools?.length ?? 0;
+        if (declared > 0) {
+          options.log?.(`${provider}: host tools were left out: this host serves no tools endpoint (${declared} tool${declared === 1 ? '' : 's'})`);
+        }
+      }
       /*
        * The configured servers as customizations, so a targeted token can name
        * one (the host looks a target up among them). `starting` until the
@@ -1165,7 +1175,6 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        * turns on screen, because they are this bridge's record and the new
        * conversation is what the turns from here on are said into.
        */
-      let openingMeta: Record<string, unknown> | undefined;
       const startConversation = async (): Promise<void> => {
         const created = await connection.newSession({
           cwd: told,
@@ -1175,7 +1184,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = created.sessionId;
-        openingMeta = openedMetaOf(created);
+        keptMeta(created._meta);
         ctx.learnModes(created.modes);
         ctx.learnConfigOptions(created.configOptions);
         ctx.learnModels(created);
@@ -1216,7 +1225,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = copied.sessionId;
-        openingMeta = openedMetaOf(copied);
+        keptMeta(copied._meta);
         ctx.learnModes(copied.modes);
         ctx.learnConfigOptions(copied.configOptions);
         ctx.learnModels(copied);
@@ -1290,7 +1299,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         }
         else {
           ctx.acpSessionId = reopen;
-          openingMeta = openedMetaOf(taken);
+          keptMeta(taken._meta);
           ctx.learnModes(taken.modes);
           ctx.learnConfigOptions(taken.configOptions);
           ctx.learnModels(taken);
@@ -1329,15 +1338,6 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       await ctx.keeping;
       assertCurrent();
-      const account = antigravityAccountOf(ctx.antigravity, openingMeta);
-      if (account !== undefined) {
-        start.onAccount?.(account);
-        ctx.noteLoginAccount(account);
-      }
-      if (JSON.stringify(ctx.openedMeta) !== JSON.stringify(openingMeta)) {
-        ctx.openedMeta = openingMeta;
-        saidMeta();
-      }
       ctx.record = watchSession({
         provider,
         id: nativeId,
