@@ -487,25 +487,10 @@ const serversFor = async (
       }))),
     });
   }
-  /*
-   * A session that declared tools and is handed none of them is said as well
-   * as answered. The answer reaches the client that opened the session, and
-   * nobody reading this host's log: a turn that ran with no tools then looks
-   * like an agent that thought better of it. So the host log names the reason,
-   * once per session that actually lost something - a session that declared
-   * nothing has lost nothing.
-   */
-  const declared = start.tools?.length ?? 0;
-  const sayLeftOut = (why: string): void => {
-    say(`${HOST_TOOLS}: ${why}, so this session's ${String(declared)} declared tool${declared === 1 ? ' was' : 's were'} left out`);
-  };
-  // A host that offers its sessions no tools has nothing to answer about them.
-  if (start.toolsServer === undefined) {
-    if (declared > 0) sayLeftOut('this host serves no tools endpoint');
-    return taken;
-  }
+  // A host with no tools server has no host tools to offer, so there is no
+  // answer to say either way.
+  if (start.toolsServer === undefined) return taken;
   if (!hostTools) {
-    if (declared > 0) sayLeftOut('this agent runs with hostTools off');
     toolsAnswer({ available: false, reason: HOST_TOOLS_OFF });
     return taken;
   }
@@ -518,7 +503,6 @@ const serversFor = async (
   }
   const endpoint = own();
   if (endpoint === undefined) {
-    if (declared > 0) sayLeftOut('the host opened no tools endpoint for this session');
     toolsAnswer({ available: false, reason: HOST_TOOLS_NO_ENDPOINT });
     return taken;
   }
@@ -1117,6 +1101,15 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           if (before !== undefined && before.available === answer.available
             && (before.available || (!answer.available && before.reason === answer.reason))) return;
           ctx.hostTools = answer;
+          /*
+           * A session whose tools were left out is said once, and the line
+           * names how many: the deployment that turned the tools off has no
+           * other way to see what its clients lost.
+           */
+          const tools = start.tools?.length ?? 0;
+          if (answer.available === false && tools > 0) {
+            options.log?.(`${provider}: host tools were left out: ${answer.reason} (${tools} tool${tools === 1 ? '' : 's'})`);
+          }
           saidMeta();
         },
         (name) => {
@@ -1127,6 +1120,17 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         },
         options.secret,
       );
+      /*
+       * A host that serves no tools endpoint loses the tools a client declared,
+       * and says so like every other reason. There is no answer to put on the
+       * state, so this is the only place the loss is named.
+       */
+      if (start.toolsServer === undefined && ctx.acpSessionId === undefined) {
+        const declared = start.tools?.length ?? 0;
+        if (declared > 0) {
+          options.log?.(`${provider}: host tools were left out: this host serves no tools endpoint (${declared} tool${declared === 1 ? '' : 's'})`);
+        }
+      }
       /*
        * The configured servers as customizations, so a targeted token can name
        * one (the host looks a target up among them). `starting` until the

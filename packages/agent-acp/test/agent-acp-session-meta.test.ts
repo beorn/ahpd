@@ -184,8 +184,7 @@ it('says the host tools are off for this agent, and names the tools that were lo
   expect(metaOf(session)?.['ahpd.hostTools'])
     .toEqual({ available: false, reason: 'Host tools are turned off for this agent.' });
   // One line, naming the reason and the two tools the session lost.
-  expect(said).toContain('host: this agent runs with hostTools off, so this session\'s 2 declared tools were left out');
-  expect(said.filter((line) => line.includes('left out'))).toHaveLength(1);
+  expect(said).toEqual(['acp-meta-tools-off: host tools were left out: Host tools are turned off for this agent. (2 tools)']);
 });
 
 it('says a server that takes no HTTP server left the host tools out', async () => {
@@ -215,8 +214,7 @@ it('names the declared tools a host with no tools endpoint could not serve', asy
   const { agent, said } = backend([], 'acp-meta-tools-noendpoint');
   await start(agent, 'tools-noendpoint', { tools: declaredTools(['one']) });
 
-  expect(said).toContain('host: this host serves no tools endpoint, so this session\'s 1 declared tool was left out');
-  expect(said.filter((line) => line.includes('left out'))).toHaveLength(1);
+  expect(said).toEqual(['acp-meta-tools-noendpoint: host tools were left out: this host serves no tools endpoint (1 tool)']);
 });
 
 it('counts an update for another ACP session id, and says the session moved', async () => {
