@@ -94,3 +94,27 @@ it('keeps a held key the file already held when a push leaves it as it was', () 
   store.write({ clientForwarding: true, defaultShell: 'zsh' });
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { clientForwarding: true, defaultShell: 'zsh' } });
 });
+
+/*
+ * The owner's folders are written by their terminal, into this file, while a
+ * daemon runs. The daemon holds what it read at its start, so a client push
+ * after that change must not write its older copy of the key back over it.
+ */
+it('keeps the owner\'s folders the file holds, over what a running daemon held', () => {
+  const store = open();
+  store.write({ trustedFolders: [], defaultShell: '/bin/sh' });
+  // `ahpd config set trustedFolders /srv/work`, which writes the file and not
+  // this process.
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: ['/srv/work'], defaultShell: '/bin/sh' } }));
+  store.write({ trustedFolders: [], defaultShell: '/bin/sh' });
+  expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({ trustedFolders: ['/srv/work'], defaultShell: '/bin/sh' });
+});
+
+/** And taking it back is the file losing the key, so the write drops it too. */
+it('drops the owner\'s folders when the file no longer holds the key', () => {
+  const store = open();
+  store.write({ trustedFolders: ['/srv/work'] });
+  writeFileSync(file, JSON.stringify({ version: 1, values: {} }));
+  store.write({ trustedFolders: ['/srv/work'] });
+  expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({});
+});

@@ -35,6 +35,17 @@ interface StateFile {
   values: Record<string, unknown>;
 }
 
+/*
+ * The root config keys this host's owner writes, and no client does.
+ *
+ * `trustedFolders` is @cto's #41592 setting: the folders the person who runs
+ * this computer allows an agent to work in, written by their own terminal. The
+ * store keeps the file's copy of such a key at every write, because a daemon
+ * holds what it read at its start and would otherwise write that back over a
+ * change the CLI made since.
+ */
+const OWNER_KEYS: readonly string[] = ['trustedFolders'];
+
 export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootConfigStore {
   const told = (message: string): void => { options.onProblem?.(message); };
 
@@ -66,7 +77,20 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
     read: () => shown,
     write: (values) => {
       shown = values;
+      /*
+       * The host owner's keys are the file's, not this process's: read again
+       * here, so a change their terminal made while this daemon ran (the CLI
+       * writes the file) is not written back over at the next client push. The
+       * running host still holds what it read at its start, which is what the
+       * CLI's restart notice says.
+       */
+      const disk = readJson(options.file);
+      const owners = disk.ok ? bag((bag(disk.value) as Partial<StateFile>).values) : {};
       const written: Record<string, unknown> = { ...values };
+      for (const key of OWNER_KEYS) {
+        if (Object.hasOwn(owners, key)) written[key] = owners[key];
+        else delete written[key];
+      }
       for (const key of Object.keys(held)) {
         // A value the file already held stays in it: the flag holds a key on
         // for this run, and does not take away what a push saved before.
