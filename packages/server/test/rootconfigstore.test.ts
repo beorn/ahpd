@@ -58,6 +58,27 @@ it('leaves a file of a version it does not know until the next write, with a wor
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 7, values: { defaultShell: '/bin/zsh' } });
 });
 
+/*
+ * A folder written by hand as something other than its real path is not
+ * trusted, because settling it at each start would follow a link the person
+ * never wrote - and the start says so rather than dropping it in silence.
+ */
+it('says so when a hand-written trusted folder is not a real path here, and keeps the line', () => {
+  const real = join(dir, 'work');
+  const link = join(dir, 'through-a-link');
+  mkdirSync(real);
+  symlinkSync(real, link);
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: [`${real}/`, link] } }));
+
+  expect(open().read()).toEqual({ trustedFolders: [`${real}/`, link] });
+  expect(problems).toHaveLength(2);
+  expect(problems[0]).toContain(`${real}/`);
+  expect(problems[0]).toContain('not the real path');
+  expect(problems[1]).toContain(link);
+  // The file keeps what the person wrote: the start says what it cannot honour, it does not edit their file.
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { trustedFolders: [`${real}/`, link] } });
+});
+
 it('says nothing about a file that is not there, which is a first start', () => {
   expect(open().read()).toEqual({});
   expect(problems).toEqual([]);

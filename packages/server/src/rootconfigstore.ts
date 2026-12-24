@@ -79,6 +79,21 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
     else told(`${options.file} is not a root config this version can read, and was left alone`);
   }
 
+  /*
+   * A folder a hand-edited file names as something other than its own real path
+   * is not honoured, because settling it again at each start would follow a link
+   * the person never wrote - so it is said here rather than dropped in silence.
+   * `ahpd config set trustedFolders` stores the real path, so only a file edited
+   * by hand meets this.
+   */
+  const named = kept.trustedFolders;
+  if (Array.isArray(named)) {
+    for (const one of named) {
+      if (typeof one === 'string' && settled(one) !== one)
+        told(`trustedFolders names ${one}, which is not the real path of a folder here: it is not trusted. \`ahpd config set trustedFolders <folder>\` writes the real path.`);
+    }
+  }
+
   // What is held is read over the file's, until a push changes it.
   const held: Record<string, unknown> = { ...options.held };
   let shown: Record<string, unknown> = { ...kept, ...held };
