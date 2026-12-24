@@ -120,6 +120,8 @@ export interface KindShape {
   schema: Record<string, unknown>;
   /** The kind's own verbs. */
   operations?: readonly KindOperation[];
+  /** A kind whose rows are read and not changed: no create, update or remove is listed, and no row offers one. */
+  readOnly?: true;
 }
 
 /** How a channel's operations of one kind are built: its grants, its scope and its words. */
@@ -145,38 +147,43 @@ export interface KindOperationsOptions {
 export const kindOperations = (kind: KindShape, options: KindOperationsOptions): Operation[] => {
   const named = (name: string): string => `${kind.name}/${name}`;
   const put = `${options.subject}:put`;
-  const out: Operation[] = [{
-    id: named('create'),
-    kind: kind.name,
-    label: kind.title,
-    ...(kind.description === undefined ? {} : { description: kind.description }),
-    input: kind.schema,
-    scopes: ['list'],
-    grant: put,
-    ...options.status(named('create')),
-  }];
-  if (options.update) {
+  const out: Operation[] = [];
+  // A read-only kind (#42497 step 6) lists none of the three the host lists for every kind: a create, an update
+  // and a remove offered on rows the kind cannot change is exactly the wrong offer this step removes.
+  if (kind.readOnly !== true) {
     out.push({
-      id: named('update'),
+      id: named('create'),
       kind: kind.name,
-      label: 'Edit',
-      ...(options.words.update === undefined ? {} : { description: options.words.update }),
+      label: kind.title,
+      ...(kind.description === undefined ? {} : { description: kind.description }),
       input: kind.schema,
-      scopes: [options.scope],
+      scopes: ['list'],
       grant: put,
-      ...options.status(named('update')),
+      ...options.status(named('create')),
+    });
+    if (options.update) {
+      out.push({
+        id: named('update'),
+        kind: kind.name,
+        label: 'Edit',
+        ...(options.words.update === undefined ? {} : { description: options.words.update }),
+        input: kind.schema,
+        scopes: [options.scope],
+        grant: put,
+        ...options.status(named('update')),
+      });
+    }
+    out.push({
+      id: named('remove'),
+      kind: kind.name,
+      label: 'Remove',
+      ...(options.words.remove === undefined ? {} : { description: options.words.remove }),
+      confirmation: options.words.confirmation,
+      scopes: [options.scope],
+      grant: `${options.subject}:delete`,
+      ...options.status(named('remove')),
     });
   }
-  out.push({
-    id: named('remove'),
-    kind: kind.name,
-    label: 'Remove',
-    ...(options.words.remove === undefined ? {} : { description: options.words.remove }),
-    confirmation: options.words.confirmation,
-    scopes: [options.scope],
-    grant: `${options.subject}:delete`,
-    ...options.status(named('remove')),
-  });
   for (const operation of kind.operations ?? []) {
     out.push({
       id: named(operation.id),
@@ -203,8 +210,11 @@ export const kindOperations = (kind: KindShape, options: KindOperationsOptions):
 export const kindOffers = (kind: KindShape, row: Record<string, unknown>, update: boolean): string[] => {
   const named = (name: string): string => `${kind.name}/${name}`;
   const ids: string[] = [];
-  if (update) ids.push(named('update'));
-  ids.push(named('remove'));
+  // A read-only kind offers none of the three, so what a row lists is only what the kind itself declares.
+  if (kind.readOnly !== true) {
+    if (update) ids.push(named('update'));
+    ids.push(named('remove'));
+  }
   for (const operation of kind.operations ?? []) {
     if (operation.offered === undefined || operation.offered(row)) ids.push(named(operation.id));
   }

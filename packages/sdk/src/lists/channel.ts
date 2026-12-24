@@ -329,6 +329,17 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     servedChannel.publish?.(uri, action, instance === undefined ? {} : { visible: (reader) => mayRead(instance, reader) });
   };
 
+  /**
+   * The URIs whose first read is running now, with the keys a change named while it ran (#42497 step 7).
+   *
+   * A subscriber is not on the watch list until its snapshot is answered, so `shown` cannot hold it yet: a change
+   * that lands between the query and the answer was published to nobody and was in the snapshot only if it landed
+   * before the kind's own read. Such a change is published here, for this URI alone, and the host reads its
+   * sequence number before it asks for the snapshot (`host/snapshots.ts`), so what is published while the read
+   * runs is replayed to that subscriber after it, where a key named twice is taken by id.
+   */
+  const reading = new Map<string, Set<string>>();
+
   /** The URIs a subscriber is on now; one nobody watches any more is forgotten. */
   const watched = (): string[] => {
     for (const uri of [...shown.keys()]) {
@@ -346,8 +357,10 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     const found = await find(key, undefined);
     const { instance, id } = partsOf(key);
     const held = instance === undefined ? undefined : found?.kind.instances?.get(instance);
-    for (const uri of watched()) {
-      const ids = shown.get(uri)!;
+    // A URI being read now is told too, into the keys this read has seen so far (see `reading`).
+    const targets: { uri: string; ids: Set<string> }[] = watched().map((uri) => ({ uri, ids: shown.get(uri)! }));
+    for (const [uri, ids] of reading) if (!shown.has(uri)) targets.push({ uri, ids });
+    for (const { uri, ids } of targets) {
       let query: ListQuery;
       try { query = queryOf(list, uri); }
       catch { continue; }
@@ -503,7 +516,17 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
     })),
     snapshot: async (uri, reader) => {
       const query = queryOf(list, uri);
-      const records = await rowsOf(query, reader);
+      // #42497 step 7: this URI is read for from the first byte of the snapshot, though it is not on the watch
+      // list until the answer is sent, so a row that moves while the rows are read is published and replayed
+      // after the snapshot rather than dropped until it moves again.
+      reading.set(uri, new Set());
+      let records: ServedRow[];
+      try {
+        records = await rowsOf(query, reader);
+      }
+      finally {
+        reading.delete(uri);
+      }
       shown.set(uri, new Set(records.map((one) => keyOf(one))));
       return { records, ...(list.instances === true ? { instances: instancesFor(reader) } : {}), operations: operations().filter((one) => one.scopes.includes('list')).map(({ id, status, error }) => ({ id, status, ...(error === undefined ? {} : { error }) })) };
     },

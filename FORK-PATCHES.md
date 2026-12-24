@@ -264,6 +264,17 @@ Upstream status is one of:
 ### Rebase repairs and test-only fixups
 - `dae7f13d4` (PR #24; hh/integration `173a6ff76`, `c24cccacf`) · `@bearly/durable-file` from the registry, and each plugin-route daemon with its own `XDG_CONFIG_HOME` so the store's one-writer fence does not refuse the other three · #38185 · upstream ask not written (test-only; the durable-file change is a rebase repair named under Rebase below)
 
+### Lists: a read-only kind, and a change made while the first list read runs
+- (this branch) · `registerKind` takes `readOnly: true`: a kind that declares it lists none of `<kind>/create`,
+  `<kind>/update` and `<kind>/remove`, neither on the kind nor on a row, so a reader is never offered a change the
+  kind cannot make, and `x-ahpd/invokeOperation` refuses all three before the kind is asked; the kind's own declared
+  operations are still listed and still run. And a list's first read is made under that URI's watch from its first
+  byte: a row that appears or moves while the read runs is published for the subscriber, into the keys that read has
+  seen so far, and the host replays it after the snapshot it asked for, where before it was published to nobody and
+  was in no snapshot, so the reader saw the old list until the row moved again · #42497 steps 6 and 7 (step 7 first
+  and step 6 with it, @cpo/hightea 2026-12-23 16:51 PST; both in our own fork, never a wrapper, @cto's ruling in
+  that note) · upstream ask not written
+
 ### Superseded
 - `d17130bbf` · remove per-turn git checkpoint capture, keeping `removeCheckpoints` · #35139 (@cto ruling C 1e5710d0) · superseded by `535303cf5` (#38158, PR pending card: an unreferenced in-memory baseline tree; no baseline reads unknown, never 0); on `main` through `bdfc82e75` (hh/integration `535303cf5`). Upstream's test "shows a file a shell command wrote in the session's own changeset" (packages/sdk/test/changes-refresh.test.ts) needs these checkpoints and is skipped on `main` with this reason (#463 sync, `0f92e1c41`), so the next sync shows it again
 

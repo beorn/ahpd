@@ -140,6 +140,15 @@ export interface ListKind {
   schema: Record<string, unknown>;
   /** The kind's own verbs, beside the create, update and remove the host lists for every kind. */
   operations?: KindOperation[];
+  /**
+   * A kind whose rows a person reads and not changes (#42497 step 6).
+   *
+   * No create, update or remove is listed for it, on the kind or on any row,
+   * so a reader is never offered a change the kind cannot make, and the one
+   * command has none to run. The kind's own operations are still listed where
+   * it declares them, for what a reader may do without changing a row.
+   */
+  readOnly?: true;
   /** Which fields hold the URI of a row of another list. Kept, and served by a later step. */
   relations?: Record<string, ListRelation>;
   /** Where the kind's rows are. */
