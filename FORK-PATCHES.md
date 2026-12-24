@@ -299,9 +299,6 @@ is outside the fork commit count.
 ### Plugins: service identity
 - `88f113085`, `379acf190` · delegate plugin service identity to exact source bindings, and prove record refs cannot recover the startup credential · #35090 · not upstreamable: reads `HAB_ID_TOKEN_FILE`/`AHPD_SERVICE_TOKEN_FILE`, the token files hab writes; `serviceIdentityEnvironment` does not exist upstream
 
-### Host: agent terminals
-- `3816350c8` · #38983 · [upstream PR #578](https://github.com/ahpio/ahpd/pull/578) sets `VSCODE_AGENT_ZSH_FIXUPS=1` on zsh session terminals. The fork also accepts terminals without a session claim.
-
 ### Test infrastructure
 - `0535e7929`, `bb37b23c8` · detect checkout Git mutations during ahpd tests, and isolate ahpd workspaces from ancestor Git discovery · #37182 · upstream ask not written (tests only; `AHPD_TEST_REPOSITORY` absent upstream)
 
