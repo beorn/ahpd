@@ -9,7 +9,7 @@
  * and every step are the same ones a person runs.
  */
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -609,6 +609,40 @@ describe.skipIf(!posix)('install.sh', () => {
     expect(result.code).toBe(0);
     expect(exportsIn(box)).toEqual([line]);
     expect(exportsOf(box, '.profile')).toEqual([line]);
+  });
+
+  it('prints the PATH line for this terminal when ahpd went into a folder it does not have', async () => {
+    const box = makeBox();
+
+    const result = await run(box, ['--no-onboard']);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain('This terminal does not find ahpd yet.');
+    expect(result.stdout).toContain(`  export PATH="${box.prefix}/bin:$PATH"`);
+    expect(result.stdout.indexOf('This terminal')).toBeLessThan(result.stdout.indexOf('Next: ahpd service install'));
+  });
+
+  it('prints no line for this terminal when it already has the bin folder and node', async () => {
+    const box = makeBox();
+
+    const result = await run(box, ['--no-onboard'], { PATH: withPrefix(box) });
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).not.toContain('This terminal');
+  });
+
+  it('puts the folder of a node from nvm on the line for this terminal too', async () => {
+    const box = makeBox({ node: '20.0.0' });
+    const nvmBin = join(box.home, '.nvm', 'versions', 'node', 'v22.18.0', 'bin');
+    mkdirSync(nvmBin, { recursive: true });
+    writeFileSync(join(nvmBin, 'node'), "#!/bin/sh\nprintf 'v22.18.0\\n'\n", { mode: 0o755 });
+    copyFileSync(join(box.bin, 'npm'), join(nvmBin, 'npm'));
+    chmodSync(join(nvmBin, 'npm'), 0o755);
+
+    const result = await run(box, ['--no-onboard']);
+
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain(`  export PATH="${box.prefix}/bin:${nvmBin}:$PATH"`);
   });
 
   it('writes no PATH line when the bin folder is on the PATH and no file has its marker', async () => {

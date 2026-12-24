@@ -10,7 +10,7 @@ import { approvalSetting, filePersonRules, personOf } from '../access/personrule
 import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
 import { readAgentPermissionResponseMeta } from '../vscode/agentpermissionresponsemeta.js';
 import { filterChatConfigValues, validateChatConfigWrite } from './chatconfig.js';
-import { heldToGrants } from './gate.js';
+import { heldToGrants, ownAgentExcused } from './gate.js';
 import { mustReach } from './reach.js';
 import { isNestedHub, pendingId } from '../queued-standing.js';
 import type { QueuedSource } from '../queued-standing.js';
@@ -598,10 +598,14 @@ export function chatAction(
   const worker = ctx.workerOf(channel) !== undefined;
   /*
    * A worker's chat runs on the config of the chat that spawned it, so a
-   * value set on one is refused, in VS Code's words.
+   * value set on one is refused, in VS Code's words, and so is one set on a
+   * harness's own `tool`-origin chat. A chat a plugin started, such as a
+   * bot's Back, is the exception: it runs on a config of its own, which its
+   * session's owner and the plugin change as they change any chat's.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13337-L13339
    */
-  if (type === 'chat/configChanged' && (worker || ctx.getChatOrigin(channel).kind === 'tool')) {
+  if (type === 'chat/configChanged'
+    && (worker || (ctx.getChatOrigin(channel).kind === 'tool' && !ctx.pluginChats.has(channel)))) {
     refuse(connection.peer, channel, action, origin, 'A subagent chat inherits its config from the chat that spawned it.');
     return;
   }
@@ -2126,7 +2130,7 @@ export function chatAction(
         no('Cannot resume while a turn is active.');
         break;
       }
-      if ((kept.flags(idOf(session.uri)) & Status.IsArchived) !== 0 || chatHeld.interactivity === 'readOnly') {
+      if ((kept.flags(idOf(session.uri)) & Status.IsArchived) !== 0 || chatHeld.interactivity === 'read-only') {
         no('Cannot resume a read-only or archived chat.');
         break;
       }
@@ -2574,7 +2578,10 @@ export function chatAction(
        * "Allow All Commands in this Session" turns on the session's
        * `autoApprove`, a change of the session's config: refused where the
        * operator took Allow All away, and from a person who may not change the
-       * session's config, and the call keeps asking.
+       * session's config, and the call keeps asking. A plugin's own connection
+       * is excused it on a session of an agent it registered, as the action
+       * gate excuses its `session/configChanged` there (`ownAgentExcused`): a
+       * bot's plugin sends on the person's Allow All from the talk.
        */
       const allowsAll = action.approved === true && action.selectedOptionId === ALLOW_ALL_SESSION_OPTION_ID;
       if (allowsAll && (approvalSetting(ctx.options, rootConfig, kept.owner(idOf(session.uri)), 'autoApprovePolicyRestricted') === true
@@ -2582,7 +2589,8 @@ export function chatAction(
         no('Allow All is turned off on this host');
         break;
       }
-      if (allowsAll && heldToGrants(connection, ctx.options.users !== undefined) && connection.principal?.can('session:configure') !== true) {
+      if (allowsAll && heldToGrants(connection, ctx.options.users !== undefined) && connection.principal?.can('session:configure') !== true
+        && !ownAgentExcused(ctx, connection.principal, channel, 'session:configure')) {
         no(`${connection.principal?.id ?? 'This connection'} may not session:configure here`);
         break;
       }
@@ -2751,10 +2759,9 @@ export function chatAction(
        * the helper without an answer.
        */
       if (ctx.shellAuth.completed(requestId)) break;
-      if (ctx.asks.settle(requestId, kind ?? (accepted ? 'accept' : 'decline'), {
-        ...(request?.answers ?? {}) as Bag, ...sent,
-      })) break;
-      session.answer(requestId, accepted, sent, kind);
+      const merged = { ...(request?.answers ?? {}) as Bag, ...sent };
+      if (ctx.asks.settle(requestId, kind ?? (accepted ? 'accept' : 'decline'), merged)) break;
+      session.answer(requestId, accepted, merged, kind);
       break;
     }
     /*

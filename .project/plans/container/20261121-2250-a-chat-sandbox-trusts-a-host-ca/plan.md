@@ -8,7 +8,9 @@ revalidated: 2026-11-22
 requires:
   - plans/container/20261121-2250-the-sandbox-runtime-is-ahpios-fork/plan.md
 refs:
-  - git://32915e099 - main when the plan was revised
+  - git://66cf98ac5 - main when the plan was revised
+  - git://container/20261121-2250-a-chat-sandbox-trusts-a-host-ca - the branch that holds the build of tasks 01 to 03
+  - git://ad3f342e362c2fc5ae0b0505365baa6c28b4fd2f - the one commit of that branch, made on main at fed8e2565
   - "[briefs/vscode-methods-ahpd-does-not-serve.md](../../../briefs/vscode-methods-ahpd-does-not-serve.md) - group *Sandbox certificates*"
   - "[code://packages/computer/src/sandbox.ts#L210-L222](../../../../packages/computer/src/sandbox.ts#L210-L222) - the settings a chat's sandbox runs with, and `advanced.runtime` merged in"
   - "[code://packages/sdk/src/sandbox.ts#L286](../../../../packages/sdk/src/sandbox.ts#L286) - `withChatSandboxState`, the shape a chat's sandbox `_meta` takes"
@@ -94,10 +96,16 @@ vscode/refreshSandboxCertificate -> the status read again -> session _meta['vsco
 
 ## Resume state
 
-- **Done so far:** nothing.
-- **Next action:** none until a feature turns termination on: no ahpd setting does today, so every chat would say `notRequired`. [briefs/a-machine-never-holds-the-git-token.md](../../../briefs/a-machine-never-holds-the-git-token.md) is the likely one. Then [task-01-a-chat-terminates-tls.md](task-01-a-chat-terminates-tls.md). Parked on Softov's word, 2026-11-22.
-- **Open questions:** none.
-- **Watch out for:** srt's termination needs Node; it throws on Bun older than 1.4.
+- **Done so far:** tasks 01 to 03 were built on 2026-12-03, by mistake while the plan was parked. They are on the branch `container/20261121-2250-a-chat-sandbox-trusts-a-host-ca`, with no PR, on Softov's word ("Keep it on a branch, parked"). Main has none of that code, so the *Tasks* table here stays `todo`. The branch's copy of this plan and of each task says what was built.
+- **Not built:** a feature that turns termination on. No ahpd setting does today, so every chat says `notRequired`, and the methods have nothing to manage. [briefs/a-machine-never-holds-the-git-token.md](../../../briefs/a-machine-never-holds-the-git-token.md) is the likely feature.
+- **Next action:** none until that feature is planned. Then rebase the branch on main, settle the open question below, and open its PR. Parked on Softov's word, 2026-11-22, and again on 2026-12-13.
+- **Open questions:**
+  1. Install, rotate and remove change what the host's OS trust store trusts. The build gates them on `session:configure`, which a member holds. Proposed: `config:change` for those three, and `session:configure` for refresh.
+- **Watch out for:**
+  - srt's termination needs Node; it throws on Bun older than 1.4.
+  - The macOS and Windows trust commands ran only against fakes.
+  - The two `copilotSandboxCertificate.ts` line refs in the branch's `sandboxca.ts` were not checked against VS Code.
+  - On 2026-12-13 the branch was 283 commits behind main, and main had changed 12 of the files it touches. Among them are `packages/computer/src/plugin.ts`, `packages/sdk/src/host/vscodemethods.ts`, `handshake.ts`, `gate.ts` and `types/computers.ts`, so the rebase meets conflicts.
 
 ## Final verification checklist
 

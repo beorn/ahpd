@@ -52,10 +52,9 @@ const NAMED = 'ahp-session:/sent';
  * would pass whatever either of them said.
  */
 const REPORT_BACK = `<remote_session_origin>
-For each delegated task from the origin, including follow-ups, send results, blockers, or questions to the exact originating chat using send_remote_message with session "origin" before ending your turn, unless explicitly told not to report back. Final answers are not forwarded.
-Load send_remote_message with tool search if needed.
-Only claim delivery after "sent" or "queued"; report failures here. Do not retry uncertain delivery.
-Do not acknowledge messages with no new task or question. Continue independent work or end your turn; do not sleep or poll for replies.
+Final answers in this chat are not forwarded to the originating chat. For each delegated task or follow-up from the origin, send results, blockers, or questions to the exact originating chat using send_remote_message with session "origin" before ending your turn, unless you are explicitly told not to report back. Load send_remote_message with tool search if it is not already loaded.
+Claim delivery only after the tool returns "sent" or "queued". If delivery fails or its outcome is uncertain, report that status in this chat and do not retry an uncertain delivery unless explicitly asked to resend.
+If an incoming message carries no new task or question, do not send an acknowledgment; instead continue independent work or end your turn without sleeping or polling for replies.
 </remote_session_origin>`;
 /** The tool that text tells the agent to call, which is what a client has to offer. */
 const REPORTS_BACK = { name: 'send_remote_message' };

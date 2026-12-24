@@ -19,7 +19,7 @@ env:
   # The packages the ahpd part is made of, packed once, by the parts job, since
   # the part's lock holds the hash of each.
   PART_PACKAGES: sdk server agent-cofold agent-pi
-  PUBLISHED: sdk activepieces agent-claude agent-cofold agent-acp agent-pi bot tasks computer push webhook tunnel-devtunnel server
+  PUBLISHED: sdk activepieces agent-claude agent-cofold agent-acp agent-pi bot tasks computer push webhook tunnel-devtunnel messaging whatsapp flow server
 
 jobs:
   release:

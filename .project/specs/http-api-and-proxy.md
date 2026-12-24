@@ -142,7 +142,13 @@ The list holds only names, never a provider, a price or a variable.
 
 ### A provider refuses the key
 
-WHEN a provider answers 401 or 403 to a call
+WHEN a provider answers 402, or 401 or 403 with an `error.metadata.limit_source`, as OpenRouter does when a key's own limit is spent
+THEN the model gateway tries the next candidate, and the spent connector rests until the provider's `resets_at`, its `retry-after`, or 15 minutes
+AND a resting connector is tried after every other one, and an answer from it ends its rest
+AND when no candidate is left it answers 402 `billing_error` with a `retry-after`, or the provider's own answer under `passthrough`.
+The reason: a key that spent its credit is not a wrong key, and another connector can serve the call.
+
+WHEN a provider answers any other 401 or 403 to a call
 THEN the model gateway answers 502 with `model <name> on <provider> refused this host's key`
 AND it logs the provider's words with key-shaped text removed, and tries no other provider.
 The reason: the key is this host's configuration, so another provider cannot fix it.

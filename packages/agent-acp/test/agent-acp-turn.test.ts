@@ -96,7 +96,7 @@ const text = async (source: ChangesetSource, uri: string): Promise<string | unde
   (await source.read?.(uri))?.data;
 
 /** A connected client with one ACP session, watching both its channels. */
-async function talking(options: { args?: string[]; changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
+async function talking(options: { args?: string[]; changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; logFile?: string; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-'));
   /*
    * #38705: a server that answers the first handshake and never a second.
@@ -128,6 +128,8 @@ async function talking(options: { args?: string[]; changes?: ChangesetSource; to
         ? { command: '/bin/sh', args: [wrapper, ...fixtureArgs.slice(1)] }
         : { command: process.execPath, args: fixtureArgs }),
       provider: 'acp',
+      ...(options.logFile === undefined ? {} : { env: { ACP_LOG: options.logFile } }),
+      ...(options.log === undefined ? {} : { log: options.log }),
       ...(options.cutTurns === undefined ? {} : { cutTurns: options.cutTurns }),
       ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
       ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
@@ -872,44 +874,150 @@ it('ends a stopped turn here when the server never answers the prompt it stopped
   }
 }, 15_000);
 
-const steer = (client: Awaited<ReturnType<typeof talking>>['client'], chatUri: string) => client.handle({
-  method: 'dispatchAction',
-  params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'now', origin: { kind: 'user' } } } },
-});
-const startsOf = (p: ReturnType<typeof peer>, chatUri: string) => actions(p, chatUri)
-  .filter((e) => e.action.type === 'chat/turnStarted').map((e) => (e.action.message as Bag).text);
-
-it('puts a steering message into the running turn', async () => {
-  const { client, peer: p, chatUri } = await talking({ args: ['--steers=injected'] });
+/*
+ * Steering through the ACP v1 pre-standard `_session/steering` extension:
+ * servers that advertise `_meta.steering.supported` receive `_session/steering`
+ * into the running turn, and servers without steering support move the
+ * steering message into the chat's queue so it runs after the active turn.
+ */
+it('steers a running turn via _session/steering when initialize advertises _meta.steering.supported', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-steer-'));
+  const logFile = join(dir, 'requests.jsonl');
+  const { client, peer: p, chatUri } = await talking({ args: ['--steering'], logFile });
   begin(client, chatUri, 't1', 'please wait');
   await until(() => types(p, chatUri).includes('chat/delta'));
-  await steer(client, chatUri);
-  await until(() => finished(p, chatUri, 1));
 
-  expect(prose(p, chatUri)).toContain('steered now');
-  expect(actions(p, chatUri).filter((e) => e.action.type === 'chat/pendingMessageRemoved').map((e) => e.action.id)).toEqual(['s1']);
-  expect(startsOf(p, chatUri)).toEqual(['please wait']);
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'change course and finish', origin: { kind: 'user' } } } },
+  });
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't1'));
+
+  expect(prose(p, chatUri)).toContain('|steered=change course and finish');
+  expect(actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageRemoved' && e.action.kind === 'steering' && e.action.id === 's1')).toBe(true);
+  const sent = readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as { method?: string; params?: Record<string, unknown> })
+    .filter((one) => one.method === '_session/steering');
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.params).toMatchObject({
+    prompt: [{ type: 'text', text: 'change course and finish' }],
+    _meta: { steering: { idleBehavior: 'promptRequired' } },
+  });
 });
 
-it('runs a steering message as a turn when none is running', async () => {
-  const { client, peer: p, chatUri } = await talking({ args: ['--steers=injected'] });
-  await steer(client, chatUri);
-  await until(() => finished(p, chatUri, 1));
-  expect(startsOf(p, chatUri)).toEqual(['now']);
-  expect(prose(p, chatUri)).not.toContain('steered');
-});
-
-it('runs a steering message the server did not take as the next turn, and logs why', async () => {
-  const lines: string[] = [];
-  const { client, peer: p, chatUri } = await talking({ args: ['--steers=failed'], log: (line) => { lines.push(line); } });
+it('detects steering advertised under agentCapabilities._meta.steering.supported', async () => {
+  const { client, peer: p, chatUri } = await talking({ args: ['--steering-cap-meta'] });
   begin(client, chatUri, 't1', 'please wait');
   await until(() => types(p, chatUri).includes('chat/delta'));
-  await steer(client, chatUri);
-  await until(() => lines.some((line) => line.includes('steering s1')));
+
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'cap meta finish', origin: { kind: 'user' } } } },
+  });
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't1'));
+
+  expect(prose(p, chatUri)).toContain('|steered=cap meta finish');
+});
+
+it('runs a steering message as the next turn when _session/steering returns promptRequired', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-steer-pr-'));
+  const logFile = join(dir, 'requests.jsonl');
+  const { client, peer: p, chatUri } = await talking({ args: ['--steering', '--steering-outcome=promptRequired'], logFile });
+  begin(client, chatUri, 't1', 'please wait');
+  await until(() => types(p, chatUri).includes('chat/delta'));
+
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'follow up', origin: { kind: 'user' } } } },
+  });
   await until(() => finished(p, chatUri, 2));
 
-  expect(startsOf(p, chatUri)).toEqual(['please wait', 'now']);
-  expect(lines.filter((line) => line.includes('steering s1'))).toEqual(['acp: steering s1 was not taken by turn t1, so it runs as the next turn: failed']);
+  const starts = actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted');
+  expect(starts).toHaveLength(2);
+  expect((starts[1]?.action.message as { text?: string } | undefined)?.text).toBe('follow up');
+  const steerCalls = readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as { method?: string })
+    .filter((one) => one.method === '_session/steering');
+  expect(steerCalls).toHaveLength(1);
+});
+
+it('falls back to the queue when _session/steering fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-steer-fail-'));
+  const logFile = join(dir, 'requests.jsonl');
+  const warnings: string[] = [];
+  const { client, peer: p, chatUri } = await talking({
+    args: ['--steering', '--steering-fails'],
+    logFile,
+    log: (line) => { warnings.push(line); },
+  });
+  begin(client, chatUri, 't1', 'pausego');
+  await until(() => types(p, chatUri).includes('chat/delta'));
+
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'queued after error', origin: { kind: 'user' } } } },
+  });
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.kind === 'queued' && e.action.id === 's1'));
+  expect(warnings.some((line) => line.includes('_session/steering failed'))).toBe(true);
+
+  writeFileSync(`${logFile}.go`, '');
+  await until(() => finished(p, chatUri, 2));
+  const starts = actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted');
+  expect(starts).toHaveLength(2);
+  expect((starts[1]?.action.message as { text?: string } | undefined)?.text).toBe('queued after error');
+});
+
+it('queues steering messages in order when the server does not advertise steering support', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-steer-queue-'));
+  const logFile = join(dir, 'requests.jsonl');
+  const { client, peer: p, chatUri } = await talking({ logFile });
+  begin(client, chatUri, 't1', 'pausego');
+  await until(() => types(p, chatUri).includes('chat/delta'));
+
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'first follow up', origin: { kind: 'user' } } } },
+  });
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 9, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's2', message: { text: 'second follow up', origin: { kind: 'user' } } } },
+  });
+  await until(() => actions(p, chatUri).some((e) => e.action.type === 'chat/pendingMessageSet' && e.action.kind === 'queued' && e.action.id === 's2'));
+
+  // Never sent `_session/steering`, and both messages sit cleanly in the queue.
+  const snap = (await client.handle({ method: 'subscribe', params: { channel: chatUri } })) as {
+    snapshot: { state: { steeringMessage?: unknown; queuedMessages?: { id: string }[] } };
+  };
+  expect(snap.snapshot.state.steeringMessage).toBeUndefined();
+  expect(snap.snapshot.state.queuedMessages?.map((one) => one.id)).toEqual(['s1', 's2']);
+
+  writeFileSync(`${logFile}.go`, '');
+  await until(() => finished(p, chatUri, 3));
+  const starts = actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted');
+  expect(starts.map((e) => (e.action.message as { text?: string } | undefined)?.text)).toEqual(['pausego', 'first follow up', 'second follow up']);
+  const steerCalls = readFileSync(logFile, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as { method?: string })
+    .filter((one) => one.method === '_session/steering');
+  expect(steerCalls).toHaveLength(0);
+});
+
+it('runs a steering message immediately as a turn when nothing is running', async () => {
+  const { client, peer: p, chatUri } = await talking();
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1', message: { text: 'now', origin: { kind: 'user' } } } },
+  });
+  await until(() => ended(p, chatUri));
+
+  const starts = actions(p, chatUri).filter((e) => e.action.type === 'chat/turnStarted');
+  expect(starts).toHaveLength(1);
+  expect((starts[0]?.action.message as { text?: string } | undefined)?.text).toBe('now');
 });
 
 it('stops nothing on a cancel that names no turn', async () => {

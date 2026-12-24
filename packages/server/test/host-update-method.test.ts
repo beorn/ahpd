@@ -19,8 +19,8 @@ import type { Running } from '../src/daemon.js';
 import type { Ran, Runner } from '../src/install.js';
 import type { Options } from '../src/commands/options.js';
 import type { ServedFacts } from '../src/commands/served.js';
-import { updateMethod } from '../src/commands/update.js';
-import type { UpdateFacts } from '../src/commands/update.js';
+import { updateMethod, versionMethod } from '../src/commands/update.js';
+import type { UpdateFacts, VersionFacts } from '../src/commands/update.js';
 import type { PlaceFacts } from '../src/selfupdate.js';
 import { IN_IMAGE } from '../src/selfupdate.js';
 import type { Fetch } from '../src/update.js';
@@ -260,6 +260,64 @@ describe('x-ahpd/update', () => {
       message: `npm could not install @ahpd/server@${LATEST}: EACCES: permission denied`,
     });
     expect(restarted).toEqual([]);
+    await host.close();
+  });
+});
+
+/** A host serving only `x-ahpd/version`, over a users file whose one person holds no config grant. */
+const versioned = (facts: VersionFacts): { host: Host; users: ReturnType<typeof fileUsers> } => {
+  const usersFile = join(home, 'users.json');
+  writeFileSync(usersFile, JSON.stringify({
+    roles: { reader: ['session:read'] },
+    users: [{ id: 'bo', roles: ['reader'] }],
+  }));
+  const users = fileUsers({ path: usersFile });
+  const host = createHost({
+    path: home,
+    agents: [{ ...echo({ path: home, pace: 0 }), provider: 'base' }],
+    users,
+    methods: { 'x-ahpd/version': { by: 'ahpd', name: 'x-ahpd/version', method: versionMethod(facts) } },
+  });
+  return { host, users };
+};
+
+const SELF = { name: '@ahpd/server', version: '0.17.0-rc.2' };
+const CHECKED = '2026-12-15T09:00:00.000Z';
+
+describe('x-ahpd/version', () => {
+  it('tells a person with no config grant that a newer version is out, and that they may not update', async () => {
+    const { host, users } = versioned({ self: () => SELF, update: () => ({ name: SELF.name, latest: '0.17.0', checkedAt: CHECKED }) });
+    const client = await person(host, users, 'bo');
+    const result = await client.handle({ method: 'x-ahpd/version', params: {} });
+    expect(result).toEqual({ current: '0.17.0-rc.2', latest: '0.17.0', checkedAt: CHECKED, newer: true, mayUpdate: false });
+    await host.close();
+  });
+
+  it('tells the root connection it may update', async () => {
+    const { host } = versioned({ self: () => SELF, update: () => ({ name: SELF.name, latest: '0.17.0', checkedAt: CHECKED }) });
+    const client = await root(host);
+    expect(await client.handle({ method: 'x-ahpd/version', params: {} })).toMatchObject({ newer: true, mayUpdate: true });
+    await host.close();
+  });
+
+  it('says nothing newer when npm\'s latest is not ahead, or names another package', async () => {
+    const behind = versioned({ self: () => SELF, update: () => ({ name: SELF.name, latest: '0.16.0', checkedAt: CHECKED }) });
+    expect(await (await root(behind.host)).handle({ method: 'x-ahpd/version', params: {} })).toEqual({
+      current: '0.17.0-rc.2', latest: '0.16.0', checkedAt: CHECKED, newer: false, mayUpdate: true,
+    });
+    await behind.host.close();
+    const other = versioned({ self: () => SELF, update: () => ({ name: '@ahpd/other', latest: '9.0.0', checkedAt: CHECKED }) });
+    expect(await (await root(other.host)).handle({ method: 'x-ahpd/version', params: {} })).toEqual({
+      current: '0.17.0-rc.2', newer: false, mayUpdate: true,
+    });
+    await other.host.close();
+  });
+
+  it('names no latest when the update check is off', async () => {
+    const { host } = versioned({ self: () => SELF, update: () => ({ name: SELF.name, latest: '0.17.0', checkedAt: CHECKED }), checking: false });
+    expect(await (await root(host)).handle({ method: 'x-ahpd/version', params: {} })).toEqual({
+      current: '0.17.0-rc.2', newer: false, mayUpdate: true,
+    });
     await host.close();
   });
 });

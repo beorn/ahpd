@@ -775,7 +775,7 @@ describe('a command typed into the conversation', () => {
       snapshot: { state: { defaultChat: string } };
     }).snapshot.state.defaultChat;
     await client.handle({ method: 'subscribe', params: { channel: chatUri } });
-    return { client, peer: p, chatUri };
+    return { host, client, peer: p, chatUri };
   };
 
   /*
@@ -787,15 +787,19 @@ describe('a command typed into the conversation', () => {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/localCommand/localCommandContribution.ts#L28-L40
    */
   it('runs a queued one on an idle chat once the drain starts its turn, after the set', async () => {
-    const { client, peer: p, chatUri } = await echoing();
-    queue(client, chatUri, 'q1', '!echo drained');
-    const said = await ended(p, chatUri, 'q1');
-    const told = ['chat/pendingMessageSet', 'chat/turnStarted', 'chat/toolCallStart'];
-    expect(said.map((one) => String(one.type)).filter((type) => told.includes(type))).toEqual(told);
-    expect(said.find((one) => one.type === 'chat/turnStarted')).toMatchObject({ queuedMessageId: 'q1', message: { text: '!echo drained' } });
-    expect(said.find((one) => one.type === 'chat/toolCallStart')).toMatchObject({ toolName: 'terminal', intention: 'echo drained' });
-    // Never said back: the agent was not handed it.
-    expect(said.some((one) => one.type === 'chat/responsePart')).toBe(false);
+    const { host, client, peer: p, chatUri } = await echoing();
+    try {
+      queue(client, chatUri, 'q1', '!echo drained');
+      const said = await ended(p, chatUri, 'q1');
+      const told = ['chat/pendingMessageSet', 'chat/turnStarted', 'chat/toolCallStart'];
+      expect(said.map((one) => String(one.type)).filter((type) => told.includes(type))).toEqual(told);
+      expect(said.find((one) => one.type === 'chat/turnStarted')).toMatchObject({ queuedMessageId: 'q1', message: { text: '!echo drained' } });
+      expect(said.find((one) => one.type === 'chat/toolCallStart')).toMatchObject({ toolName: 'terminal', intention: 'echo drained' });
+      // Never said back: the agent was not handed it.
+      expect(said.some((one) => one.type === 'chat/responsePart')).toBe(false);
+    } finally {
+      await host.close();
+    }
   });
 
   /*
@@ -805,22 +809,28 @@ describe('a command typed into the conversation', () => {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/chatContributions/localCommand/localCommandContribution.ts#L14-L41
    */
   it('runs one sent while another turn runs at once, its terminal open before that turn ends', async () => {
-    const { client, peer: p, chatUri } = await echoing(150);
-    client.handle({
-      method: 'dispatchAction',
-      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'one two three four five six seven eight nine ten eleven twelve' } } },
-    });
-    await settle();
-    client.handle({
-      method: 'dispatchAction',
-      params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: '!echo at-once' } } },
-    });
-    const said = await ended(p, chatUri, 't2');
-    // Named, run and over, while the echo in front of it is still saying its words.
-    expect(said.some((one) => one.type === 'chat/toolCallContentChanged' && one.turnId === 't2')).toBe(true);
-    expect(said.find((one) => one.type === 'chat/toolCallComplete' && one.turnId === 't2')?.result).toMatchObject({ success: true, pastTenseMessage: 'Ran command' });
-    expect(said.some((one) => one.type === 'chat/turnComplete' && one.turnId === 't1')).toBe(false);
-    expect(said.some((one) => one.type === 'chat/delta' && String(one.content).includes('at-once'))).toBe(false);
+    // 12 words at 2 s each outlast `WAIT_MS`, so `t1` cannot finish while a
+    // slow runner's shell is still starting `t2`.
+    const { host, client, peer: p, chatUri } = await echoing(2_000);
+    try {
+      client.handle({
+        method: 'dispatchAction',
+        params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'one two three four five six seven eight nine ten eleven twelve' } } },
+      });
+      await settle();
+      client.handle({
+        method: 'dispatchAction',
+        params: { channel: chatUri, action: { type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: '!echo at-once' } } },
+      });
+      const said = await ended(p, chatUri, 't2');
+      // Named, run and over, while the echo in front of it is still saying its words.
+      expect(said.some((one) => one.type === 'chat/toolCallContentChanged' && one.turnId === 't2')).toBe(true);
+      expect(said.find((one) => one.type === 'chat/toolCallComplete' && one.turnId === 't2')?.result).toMatchObject({ success: true, pastTenseMessage: 'Ran command' });
+      expect(said.some((one) => one.type === 'chat/turnComplete' && one.turnId === 't1')).toBe(false);
+      expect(said.some((one) => one.type === 'chat/delta' && String(one.content).includes('at-once'))).toBe(false);
+    } finally {
+      await host.close();
+    }
   });
 });
 

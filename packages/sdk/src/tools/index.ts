@@ -42,7 +42,9 @@ export const hostTools = (): HostTool[] => [
       title: 'Read a resource this host serves',
       description: 'Read a resource by URI, including one a connected client serves and this machine has no copy of '
         + '- a plugin\u2019s virtual files, an editor\u2019s unsaved buffers. Addressed as '
-        + 'vscode-agent-client://<client>/<scheme>/<authority>/<path>, with - for an empty authority.',
+        + 'vscode-agent-client://<client>/<scheme>/<authority>/<path>, with - for an empty authority. '
+        + 'A binary resource, such as an audio or an image, comes back as base64 after one line naming its type; '
+        + 'decode it with `base64 -d` to save the file.',
       inputSchema: { type: 'object', properties: { uri: { type: 'string' } }, required: ['uri'] },
       annotations: { title: 'Read a resource this host serves', readOnlyHint: true },
     },

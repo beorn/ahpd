@@ -56,11 +56,17 @@ const accountOf = (value: unknown, at: number): Account | undefined => {
  * is, which `claude()` decides beside the credentials of its own. `bounds` are
  * the record's on the disk read.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L1002-L1021
+ *
+ * `env` is what the CLI signs in with where it is not the CLI's own account: a
+ * login's token, so the models and the account are the ones a session on that
+ * login is told, and not those of whoever the host's CLI is signed in as.
+ * Absent, the CLI gets the SDK's default, the daemon's environment.
  */
 export async function probe(
   cwd: string,
   parseYaml?: ParseYaml,
   bounds: Pick<DiskRoots, 'fileMostBytes' | 'ruleDepth' | 'ruleMost'> = {},
+  env?: Readonly<Record<string, string>>,
 ): Promise<Offered & { setUp: boolean }> {
   // A prompt that never yields. The query needs one to exist; it does not need
   // one to answer what it can do.
@@ -70,7 +76,7 @@ export async function probe(
     return;
   }
 
-  const handle = query({ prompt: silence(), options: { cwd, permissionMode: 'default' } } as Parameters<typeof query>[0]);
+  const handle = query({ prompt: silence(), options: { cwd, permissionMode: 'default', ...(env === undefined ? {} : { env: { ...env } }) } } as Parameters<typeof query>[0]);
   const at = Date.now();
   try {
     const [init, mcp, skills, plugins] = await Promise.all([

@@ -52,8 +52,20 @@ At the least, the person is told what is missing and how to fix it.
 | 3. ahpd brings its own | As VS Code, a dependency on `@vscode/ripgrep`, which fetches `rg` at install. Or as pi, a download at first use into ahpd's data folder. | `@` works at once. A new dependency, or a download from GitHub on a machine that may be offline. |
 | 4. ahpd lists without `rg` | `git ls-files --cached --others --exclude-standard` in a git folder, which honours `.gitignore` as `rg` does, and `complete` elsewhere. | No new program. A folder that is not a git repository lists one directory at a time. |
 
+## Decided and built
+
+Softov chose way 4, the `ripgrepPath` setting and the doctor check. Way 3 is not built.
+
+- `ripgrepFiles(command)` falls back to `git ls-files -z --cached --others --exclude-standard` when the spawn of `rg` fails with `ENOENT`. The paths, the 50 000 limit, the truncation flag, the 30 s cache and the limiter are the same.
+- A folder that is not a git work tree, with no `rg`, still fails. The error names the fix: install ripgrep or set `ripgrepPath`. No directory walk was added, and `complete` is not used for `@`.
+- The host logs a failed listing once for each folder and message, not at each keystroke.
+- `ripgrepPath` is a key of the configuration file with no flag. The daemon passes it to `ripgrepFiles`. [`code://packages/server/src/commands/options.ts`](../../packages/server/src/commands/options.ts)
+- `ahpd doctor` has a Ripgrep check. A missing `rg` is a warning, and it names the install command for each system. [`code://packages/server/src/doctor.ts`](../../packages/server/src/doctor.ts)
+
+A tracked file that was deleted from the disk and not yet staged is still listed by git.
+
 ## Open points
 
-- Which way, or which ways in order, such as 2, then 3 or 4. Way 3 adds a dependency or a download, which is Softov's call.
-- The install command for each system in the doctor's fix is not checked yet.
+- Way 3, a bundled or downloaded `rg`, waits until a folder that is not a git repository needs `@`. It adds a dependency or a download, which is Softov's call.
 - Whether a client can be told why `@` found nothing. The completion answer carries items only; a notice there is not checked against the protocol.
+- The install commands in the doctor's fix are the ones Softov named, and are not checked on each system.

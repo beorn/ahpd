@@ -225,11 +225,15 @@ export function cofoldSession(
     // the daemon's whole environment.
     baseEnv: start.childEnv ?? childEnvironment(process.env).env,
     cwd: where,
-    changed: () => {
+    changed: (force) => {
       const listing = customizations();
-      if (JSON.stringify(listing) === saidCustomizations) return;
-      saidCustomizations = JSON.stringify(listing);
+      const next = JSON.stringify(listing);
+      if (!force && next === saidCustomizations) return;
+      saidCustomizations = next;
       start.emit('session', { type: 'session/customizationsChanged', customizations: listing });
+    },
+    stateChanged: (id, state) => {
+      start.emit('session', { type: 'session/mcpServerStateChanged', id, state });
     },
   });
   saidCustomizations = JSON.stringify(customizations());
@@ -540,8 +544,8 @@ export function cofoldSession(
      * The host's MCP servers this session connects. A name it does not hold
      * is not its to start or stop.
      */
-    startMcpServer: (name) => mcp.start(name),
-    stopMcpServer: (name) => mcp.stop(name),
+    startMcpServer: (id) => mcp.start(id),
+    stopMcpServer: (id) => mcp.stop(id),
     /*
      * A client's token for one of these servers, which its next request
      * carries, and the end of that token. Only a token aimed at a server:

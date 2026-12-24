@@ -99,7 +99,8 @@ it('sends the change in the session cost as each update lands', async () => {
     // The context window is not what the turn spent, so it is reported beside
     // the cost in `_meta` and as nothing a token count could be read out of.
     expect(usage).toEqual({
-      _meta: { 'ahpd.context': { used: 4200, size: 200000 }, 'ahpd.cost': { amount: expect.any(Number), currency: 'USD' } },
+      model: 'fast',
+      _meta: { 'ahpd.context': { used: 4200, size: 200000, free: 195800 }, 'ahpd.cost': { amount: expect.any(Number), currency: 'USD' } },
     });
   }
   // Before the turn ends, as every other backend's running total goes out.
@@ -118,8 +119,8 @@ it('sends the context on its own when the server reported no cost', async () => 
 // update already reported: the protocol replaces the turn's usage rather than
 // adding to it, so the last word has to carry what the turn knows.
 expect(reports(actions)).toEqual([
-  { _meta: { 'ahpd.context': { used: 4200, size: 200000 } } },
-  { _meta: { 'ahpd.context': { used: 4200, size: 200000 } } },
+  { model: 'fast', _meta: { 'ahpd.context': { used: 4200, size: 200000, free: 195800 } } },
+  { model: 'fast', _meta: { 'ahpd.context': { used: 4200, size: 200000, free: 195800 } } },
 ]);
 });
 
@@ -155,11 +156,12 @@ it('sends the tokens the prompt response counted, with the cost it did not', asy
     inputTokens: 1000,
     outputTokens: 400,
     cacheReadTokens: 40,
+    model: 'fast',
     _meta: {
       'ahpd.cacheWriteTokens': 10,
       'ahpd.reasoningTokens': 80,
       'ahpd.cost': { amount: 1.75, currency: 'USD' },
-      'ahpd.context': { used: 4200, size: 200000 },
+      'ahpd.context': { used: 4200, size: 200000, free: 195800 },
     },
   });
   // And it lands before the ending action, which is what moves the turn into
@@ -181,7 +183,8 @@ it('sends the cost alone when the response counted nothing', async () => {
   // unstable and optional, and what the updates already reported is the whole
   // of what this turn knows.
   expect(reports(actions).at(-1)).toEqual({
-    _meta: { 'ahpd.cost': { amount: 1.75, currency: 'USD' }, 'ahpd.context': { used: 4200, size: 200000 } },
+    model: 'fast',
+    _meta: { 'ahpd.cost': { amount: 1.75, currency: 'USD' }, 'ahpd.context': { used: 4200, size: 200000, free: 195800 } },
   });
 });
 

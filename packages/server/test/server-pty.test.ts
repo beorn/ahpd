@@ -7,6 +7,7 @@
  * loader takes its Bun road under the stub.
  */
 
+import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { shellTerminals } from '@ahpd/sdk';
 import type { SpawnPty } from '@ahpd/sdk';
@@ -15,6 +16,10 @@ import { pty } from '../src/pty.js';
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+/** Whether util-linux `script` runs here, as the loader asks before it falls back to it. */
+const scriptRuns = process.platform === 'linux'
+  && spawnSync('script', ['-qec', 'true', '/dev/null'], { stdio: 'ignore', env: { ...process.env, SHELL: '/bin/sh' } }).status === 0;
 
 /** What Bun's `terminal` option is handed. */
 interface Given {
@@ -60,6 +65,7 @@ function fakeBun(options: { terminal?: boolean; terminalRefused?: boolean; refus
       return {
         terminal,
         exited: new Promise<number>((resolve) => { exited = resolve; }),
+        pid: 4242,
         // Bun throws for a signal it does not know, running or exited, as 1.3.13 and 1.4.4 did by hand.
         kill: (signal?: number | string) => {
           if (options.refuseSignal !== undefined) throw options.refuseSignal;
@@ -117,6 +123,12 @@ describe('a terminal under Bun', () => {
     });
     // No `exit` callback: up to Bun 1.3.13 one turns a start Bun refuses into a crash.
     expect(Object.keys(bun.spawned[0]?.options.terminal as object)).toEqual(['cols', 'rows', 'data']);
+  });
+
+  it("says the subprocess's pid, which a caller ends the group by", async () => {
+    const bun = fakeBun();
+    const { terminal } = started(await bunBinding(bun));
+    expect(terminal.pid).toBe(4242);
   });
 
   it('is a pseudoterminal to the store, which reads its output, its marks and its exit code', async () => {
@@ -249,12 +261,17 @@ describe('a terminal under Bun', () => {
 describe('the binding on Bun', () => {
   it("is Bun's own where Bun makes a terminal", async () => {
     vi.stubGlobal('Bun', fakeBun().Bun);
-    expect((await pty('linux')).pty).toBeTypeOf('function');
+    expect(await pty('linux')).toMatchObject({ via: 'bun' });
   });
 
-  it('is pipes on a Bun without Bun.Terminal', async () => {
+  it('is pipes on a Bun without Bun.Terminal, outside Linux', async () => {
     vi.stubGlobal('Bun', fakeBun({ terminal: false }).Bun);
-    expect(await pty('linux')).toEqual({});
+    expect(await pty('darwin')).toEqual({});
+  });
+
+  it.runIf(scriptRuns)('is script on a Linux Bun without Bun.Terminal', async () => {
+    vi.stubGlobal('Bun', fakeBun({ terminal: false }).Bun);
+    expect((await pty('linux')).via).toBe('script');
   });
 
   it("is Bun's own on Windows, where Bun 1.3.14 makes a ConPTY", async () => {
@@ -265,5 +282,97 @@ describe('the binding on Bun', () => {
   it('is pipes where Bun cannot make a terminal, as Bun 1.3.13 cannot on Windows', async () => {
     vi.stubGlobal('Bun', fakeBun({ terminalRefused: true }).Bun);
     expect(await pty('win32')).toEqual({});
+  });
+});
+
+/*
+ * The fallback, run for real: a Bun with no terminal of its own takes the
+ * loader to `script` on Linux, which is the road a Node without `node-pty`
+ * takes too.
+ */
+describe.runIf(scriptRuns)('a terminal under script', () => {
+  /** The binding, with everything a terminal said and the exits it reported. */
+  const open = async (args: string[], options: { cols?: number; rows?: number; env?: Record<string, string> } = {}) => {
+    vi.stubGlobal('Bun', fakeBun({ terminal: false }).Bun);
+    const { pty: spawn, via } = await pty('linux');
+    vi.unstubAllGlobals();
+    expect(via).toBe('script');
+    if (spawn === undefined) throw new Error('no binding');
+    const said: string[] = [];
+    const exits: number[] = [];
+    const terminal = spawn('/bin/sh', args, {
+      cwd: '/tmp',
+      cols: options.cols ?? 80,
+      rows: options.rows ?? 24,
+      env: { PATH: process.env.PATH ?? '/usr/bin:/bin', TERM: 'xterm-256color', ...options.env },
+    });
+    terminal.onData((data) => { said.push(data); });
+    const exited = new Promise<number>((resolve) => { terminal.onExit(({ exitCode }) => { exits.push(exitCode); resolve(exitCode); }); });
+    /** Waits until the output holds `text`. */
+    const until = async (text: string): Promise<void> => {
+      for (let tries = 0; tries < 200 && !said.join('').includes(text); tries++) await new Promise((resolve) => { setTimeout(resolve, 25); });
+      expect(said.join('')).toContain(text);
+    };
+    return { terminal, said, exits, exited, until, output: () => said.join('') };
+  };
+
+  it('runs the shell under a pseudoterminal of the size asked, and says its exit code', async () => {
+    const run = await open(['-c', 'test -t 0 && echo tty; stty size; exit 7'], { cols: 91, rows: 33 });
+    expect(await run.exited).toBe(7);
+    expect(run.output()).toContain('tty');
+    expect(run.output()).toContain('33 91');
+    expect(run.exits).toEqual([7]);
+  });
+
+  it('gives the shell its own SHELL back, and the environment it was handed', async () => {
+    const run = await open(['-c', 'echo "[$SHELL] [$GREETING]"'], { env: { SHELL: '/bin/zsh', GREETING: "it's here" } });
+    await run.exited;
+    expect(run.output()).toContain("[/bin/zsh] [it's here]");
+  });
+
+  it('edits the line, so a backspace removes a character rather than reaching the command', async () => {
+    const run = await open(['-i'], { env: { PS1: 'ready$ ' } });
+    await run.until('ready$ ');
+    run.terminal.write('echo abX\u007fc\r');
+    await run.until('abc\r\n');
+    // The echo shows the X typed and rubbed out; the command ran with abc.
+    expect(run.output()).toContain('\r\nabc\r\n');
+    run.terminal.write('exit 0\r');
+    expect(await run.exited).toBe(0);
+  });
+
+  it("says the shell's pid, and resizes its pseudoterminal", async () => {
+    const run = await open(['-i'], { env: { PS1: 'ready$ ' } });
+    await run.until('ready$ ');
+    expect(run.terminal.pid).toBeTypeOf('number');
+    run.terminal.resize(57, 21);
+    // `stty` runs on its own, so the size is asked until it has arrived.
+    for (let tries = 0; tries < 40 && !run.output().includes('21 57'); tries++) {
+      run.terminal.write('stty size\r');
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+    }
+    expect(run.output()).toContain('21 57');
+    run.terminal.kill();
+    await run.exited;
+  });
+
+  it('ends the shell with SIGHUP when no signal is named', async () => {
+    const run = await open(['-i'], { env: { PS1: 'ready$ ' } });
+    await run.until('ready$ ');
+    run.terminal.kill();
+    await run.exited;
+    expect(run.exits).toHaveLength(1);
+  });
+
+  it('says a directory that is not there in its output, with 127', async () => {
+    vi.stubGlobal('Bun', fakeBun({ terminal: false }).Bun);
+    const { pty: spawn } = await pty('linux');
+    vi.unstubAllGlobals();
+    const said: string[] = [];
+    const terminal = spawn!('/bin/sh', [], { cwd: '/no/such/place', cols: 80, rows: 24, env: { PATH: '/usr/bin:/bin' } });
+    terminal.onData((data) => { said.push(data); });
+    const code = await new Promise<number>((resolve) => { terminal.onExit(({ exitCode }) => { resolve(exitCode); }); });
+    expect(code).toBe(127);
+    expect(said.join('')).toContain('ENOENT');
   });
 });

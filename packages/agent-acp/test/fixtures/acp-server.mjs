@@ -30,6 +30,18 @@
  *   turn, until the client cancels it;
  * - text containing `ask` asks for permission on a destructive call and reports
  *   which option came back, the call failing where the answer allowed nothing;
+ * - text containing `owed` asks for permission on a call and waits for the
+ *   answer for as long as the client takes, then reports the call failed or
+ *   completed and says `owed=<option|cancelled|error message>`, so a request
+ *   the client answered with an error is read back as the server got it;
+ *   `owedwithdraw` takes the request back with `$/cancel_request` once the
+ *   test writes `<ACP_LOG>.go`, and waits for its answer the same way;
+ * - text containing `scriptgate` asks for permission on a command titled with
+ *   the whole shell script, as codex-acp titles `exec_command`, after
+ *   announcing the call; `bare` asks without announcing it first;
+ * - text containing `heredocgate` asks for permission on a raw multi-line
+ *   command whose title holds comment lines, braces and URLs, as an agent
+ *   titles a shell heredoc, and reports which option came back;
  * - text containing `elicitform` asks the client for a form on a call it is
  *   making, with one field of each shape the protocol names, and says what the
  *   answer carried back as `elicit=<action>|branch=…|force=…|retries=…|mode=…|tags=…`;
@@ -215,6 +227,19 @@
  * `--auth-silent` server sends the same update and advertises nothing, which is
  * a server that reports a sign-in it never said it would.
  *
+ * `--codex-auth=<state>` makes it a server that reports its sign-in the way a
+ * current `@agentclientprotocol/codex-acp` does: the handshake carries
+ * `agentCapabilities.auth.status`, and `auth/status` answers the snapshot of
+ * that state. `--codex-auth-update=<state>` sends `auth/status_update` with a
+ * second snapshot once the answer is out, and `--codex-auth-fails` answers
+ * `auth/status` with an error.
+ *
+ * `--codex-quota=<name>` makes it a server that reports its account's quota the
+ * way a current Codex does: the handshake carries `agentCapabilities.quota`,
+ * and `quota/status` answers that snapshot. `--codex-quota-update=<name>`
+ * sends `quota/status_update` with a second one once the answer is out, and
+ * `--codex-quota-fails` answers `quota/status` with an error.
+ *
  * `--grandchild=<file>` starts a process of this server's own at startup and
  * writes its pid into that file, which is how a test reads what a close left
  * running.
@@ -296,6 +321,61 @@ const authStatus = process.argv.find((one) => one.startsWith('--auth-status='));
 const announcesAuth = authStatus !== undefined && !process.argv.includes('--auth-silent');
 // 34599: a child that ignores TERM and outlives its stdin, so only the host's configured kill grace ends it.
 if (process.argv.includes('--ignore-term')) { process.on('SIGTERM', () => {}); setInterval(() => {}, 1 << 30); }
+
+/**
+ * What a current Codex answers `auth/status` with, by the state it was started with.
+ * https://github.com/agentclientprotocol/codex-acp/blob/v2.16.1/docs/auth-status.md
+ */
+const CODEX_AUTH = {
+  authenticated: { state: 'authenticated', accounts: [{ label: 'ChatGPT Plus', active: true, email: 'ana@example.test', organization: 'Personal' }] },
+  team: { state: 'authenticated', accounts: [{ label: 'ChatGPT Plus', active: false, email: 'ana@example.test' }, { label: 'ChatGPT Team', active: true, email: 'ana@work.test' }] },
+  key: { state: 'authenticated', accounts: [{ label: 'OpenAI API key', active: true }] },
+  unauthenticated: { state: 'unauthenticated', accounts: [] },
+  not_required: { state: 'not_required', accounts: [] },
+  unknown: { state: 'unknown', accounts: [] },
+};
+
+/** The state a current Codex was started to report, or nothing when it reports none. */
+const codexAuth = process.argv.find((one) => one.startsWith('--codex-auth='))?.slice('--codex-auth='.length);
+
+/** The state of the update sent after `auth/status` is answered, when there is one. */
+const codexAuthUpdate = process.argv.find((one) => one.startsWith('--codex-auth-update='))?.slice('--codex-auth-update='.length);
+
+/**
+ * What a current Codex answers `quota/status` with, by name.
+ * https://github.com/agentclientprotocol/codex-acp/blob/v2.16.1/src/AccountQuota.ts
+ */
+const CODEX_QUOTA = {
+  plus: {
+    pools: [
+      {
+        poolId: 'codex',
+        meters: [
+          { meterId: 'primary', label: '5h limit', usedPercent: 42, window: 'PT5H', resetsAt: '2026-12-18T18:00:00Z' },
+          { meterId: 'secondary', label: 'Weekly limit', usedPercent: 10.4, window: 'P7D', resetsAt: '2026-12-24T00:00:00Z' },
+        ],
+      },
+      { poolId: 'codex_bengalfox', label: 'GPT-5.3-Codex-Spark', meters: [{ meterId: 'primary', usedPercent: 105, window: 'P7D' }] },
+      {
+        poolId: 'credits',
+        label: 'Credits',
+        state: 'available',
+        meters: [
+          { meterId: 'balance', unit: 'credits', remaining: 120 },
+          { meterId: 'spend_cap', label: 'Monthly spend limit', window: 'P1M', unit: 'USD', used: 12.5, limit: 50, resetsAt: '2027-01-01T00:00:00Z' },
+        ],
+      },
+    ],
+  },
+  later: { pools: [{ poolId: 'codex', meters: [{ meterId: 'primary', usedPercent: 80, window: 'PT5H' }] }] },
+  empty: { pools: [] },
+};
+
+/** The snapshot a current Codex was started to report, or nothing when it reports none. */
+const codexQuota = process.argv.find((one) => one.startsWith('--codex-quota='))?.slice('--codex-quota='.length);
+
+/** The snapshot of the update sent after `quota/status` is answered, when there is one. */
+const codexQuotaUpdate = process.argv.find((one) => one.startsWith('--codex-quota-update='))?.slice('--codex-quota-update='.length);
 
 /** The session id this server names; one process serves one conversation. */
 let session = 'acp-session-1';
@@ -457,8 +537,20 @@ const cursors = process.argv.find((one) => one.startsWith('--cursors='))?.slice(
 const openingMeta = process.argv.find((one) => one.startsWith('--opening-meta='))?.slice('--opening-meta='.length);
 const OPENED_META = openingMeta === undefined ? undefined : JSON.parse(openingMeta);
 
+/** Whether this server advertises Antigravity's `_meta.antigravity` capabilities. */
+const ANTIGRAVITY = process.argv.includes('--antigravity');
+const ANTIGRAVITY_TIER = process.argv.find((one) => one.startsWith('--antigravity-tier='))?.slice('--antigravity-tier='.length) ?? 'Google AI Ultra';
+
 /** An opening answer with the `_meta` a test named, if it named one. */
-const opened = (answer, method) => ({ ...answer, ...(OPENED_META === undefined ? said(method) : { _meta: OPENED_META }) });
+const opened = (answer, method) => {
+  const antigravityMeta = ANTIGRAVITY && !process.argv.includes('--antigravity-no-tier')
+    ? { antigravity: { tier: { name: ANTIGRAVITY_TIER, id: 'g1-ultra-lite-tier' } } }
+    : undefined;
+  const meta = OPENED_META === undefined && antigravityMeta === undefined
+    ? undefined
+    : { ...(antigravityMeta ?? {}), ...(OPENED_META ?? {}) };
+  return meta === undefined ? { ...answer, ...said(method) } : { ...answer, _meta: meta };
+};
 
 /** How many cursors this server has handed back. */
 let handed = 0;
@@ -547,7 +639,6 @@ let burst = null;
 /** #40908: how many `initialize` requests this process has taken. */
 let initializeCount = 0;
 /** The outcome a server that takes `_session/steering` answers it with, after which it ends the turn it held. */
-const steers = process.argv.find((one) => one.startsWith('--steers='));
 const write = (message) => {
   if (burst !== null) burst.push(`${JSON.stringify(message)}\n`);
   else process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -675,18 +766,48 @@ const charge = (amount) => {
  * Marked unstable in the protocol and optional in practice, so a test has to be
  * able to have a response without them as well as one with.
  */
-const countedFor = (text) => (text.includes('tokens')
-  ? {
-      usage: {
-        totalTokens: 1530,
-        inputTokens: 1000,
-        outputTokens: 400,
-        thoughtTokens: 80,
-        cachedReadTokens: 40,
-        cachedWriteTokens: 10,
+const countedFor = (text) => {
+  const usage = text.includes('tokens')
+    ? {
+        usage: {
+          totalTokens: 1530,
+          inputTokens: 1000,
+          outputTokens: 400,
+          thoughtTokens: 80,
+          cachedReadTokens: 40,
+          cachedWriteTokens: 10,
+        },
+      }
+    : {};
+  if (text.includes('multi-model')) {
+    return {
+      ...usage,
+      _meta: {
+        quota: {
+          token_count: { input_tokens: 5100, output_tokens: 420 },
+          model_usage: [
+            { model: 'gemini-2.5-flash', token_count: { input_tokens: 100, output_tokens: 20 } },
+            { model: 'gemini-2.5-pro', token_count: { input_tokens: 5000, output_tokens: 400 } },
+          ],
+        },
       },
-    }
-  : {});
+    };
+  }
+  if (text.includes('quota-model')) {
+    return {
+      ...usage,
+      _meta: {
+        quota: {
+          token_count: { input_tokens: 1000, output_tokens: 400 },
+          model_usage: [
+            { model: 'gemini-2.5-pro', token_count: { input_tokens: 1000, output_tokens: 400 } },
+          ],
+        },
+      },
+    };
+  }
+  return usage;
+};
 
 /**
  * The stop reason a prompt asks this server to end it with.
@@ -833,6 +954,36 @@ const scriptFor = (text) => {
     updates.push(charge(0.25), charge(0.5));
   }
 
+  if (text.includes('agyverify')) {
+    // What `agy acp` answered on 2026-12-08 for an account Google has not verified.
+    updates.push({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\n⚠ Verification Required\n' } });
+    return updates;
+  }
+
+  if (text.includes('agyautherr')) {
+    updates.push({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '\n⚠ agent executor error: generating and executing: Error 400, Message: API key not valid. Please pass a valid API key., Reason: API_KEY_INVALID' },
+    });
+    return updates;
+  }
+
+  if (text.includes('agyerr')) {
+    updates.push({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: '\n⚠ agent executor error: generating and executing: Error 503, Message: service unavailable' },
+    });
+    return updates;
+  }
+
+  if (text.includes('agyquoted')) {
+    updates.push({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'The log contained:\n⚠ agent executor error: quoted example' },
+    });
+    return updates;
+  }
+
   if (text.includes('window')) {
     // A usage update with no cost, which the protocol allows: all a server can
     // say here is how full its context is.
@@ -904,6 +1055,27 @@ const promptScript = async (id, params) => {
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'deaf' } });
     return;
   }
+  if (process.env.ACP_TEST_FAIL_PROMPT !== undefined && process.env.ACP_TEST_FAIL_PROMPT !== '') {
+    const raw = process.env.ACP_TEST_FAIL_PROMPT;
+    if (raw.startsWith('stream:')) {
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial ' } });
+      write({ jsonrpc: '2.0', id, error: { code: -32603, message: raw.slice('stream:'.length) } });
+      return;
+    }
+    if (raw.startsWith('inline:')) {
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${raw.slice('inline:'.length)}` } });
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+    write({ jsonrpc: '2.0', id, error: { code: -32603, message: raw } });
+    return;
+  }
+  if (process.env.ACP_TEST_ECHO_ENV !== undefined && process.env.ACP_TEST_ECHO_ENV !== '') {
+    const name = process.env.ACP_TEST_ECHO_ENV;
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `env=${process.env[name] ?? ''}` } });
+    respond(id, { stopReason: 'end_turn' });
+    return;
+  }
   if (!commandsSent) {
     commandsSent = true;
     notify({
@@ -940,6 +1112,20 @@ const promptScript = async (id, params) => {
       'the model backend refused the request\n    at Backend.send (backend.js:41)\n',
       () => { process.exit(4); },
     );
+    return;
+  }
+  if (text.includes('pausego')) {
+    // Emits a chunk and holds the prompt until the test writes `<ACP_LOG>.go`,
+    // then completes normally with `end_turn`.
+    pending = id;
+    const ready = setInterval(() => {
+      if (LOG === undefined || !existsSync(`${LOG}.go`)) return;
+      clearInterval(ready);
+      if (pending === id) {
+        pending = undefined;
+        respond(id, { stopReason: 'end_turn' });
+      }
+    }, 5);
     return;
   }
   if (text.includes('wait') && !text.includes('plan')) {
@@ -1233,6 +1419,38 @@ const promptScript = async (id, params) => {
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'wrote it' } });
   }
 
+  // A write out of the session's folder, through the client's file port, and
+  // what the client answered: a session held to its folder is refused.
+  if (text.includes('writeout')) {
+    let said = 'done';
+    try {
+      await ask('fs/write_text_file', { sessionId: session, path: `${cwd}/../outside.txt`, content: 'out of the folder' });
+    } catch (error) {
+      said = `refused ${String(error?.message ?? error)}`;
+    }
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\nwriteout=${said}\n` } });
+  }
+
+  // A permission for an edit of a file out of the session's folder, named in
+  // the call's locations as an agent names the file it edits.
+  if (text.includes('permedit')) {
+    const target = text.includes('permeditin') ? `${cwd}/inside.txt` : `${cwd}/../outside.txt`;
+    const toolCall = {
+      toolCallId: 'call-edit',
+      title: 'Edit a file',
+      name: 'edit_file',
+      kind: 'edit',
+      status: 'pending',
+      locations: [{ path: target }],
+      rawInput: { path: target },
+    };
+    notify({ sessionUpdate: 'tool_call', ...toolCall });
+    const answer = await ask('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
+    const chosen = answer?.outcome?.outcome === 'selected' ? String(answer.outcome.optionId) : 'cancelled';
+    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-edit', status: chosen.startsWith('yes-') ? 'completed' : 'failed' });
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\npermedit=${chosen}\n` } });
+  }
+
   if (text.includes('sleepy')) {
     /*
      * A shell that runs longer than the tool's silence bound, so a host that
@@ -1285,6 +1503,21 @@ const promptScript = async (id, params) => {
     await ask('terminal/release', { sessionId: session, terminalId });
   }
 
+  // A terminal that writes a file in its folder and one beside it, and what it said.
+  if (text.includes('boxedrun')) {
+    const created = await ask('terminal/create', {
+      sessionId: session, command: 'sh', args: ['-c', 'touch ./inside.txt; touch ../outside.txt; echo finished'], cwd,
+    });
+    const terminalId = String(created?.terminalId ?? '');
+    const exited = await ask('terminal/wait_for_exit', { sessionId: session, terminalId });
+    const output = await ask('terminal/output', { sessionId: session, terminalId });
+    notify({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: `\nboxed=${JSON.stringify(String(output?.output ?? ''))}|exit=${String(exited?.exitCode)}\n` },
+    });
+    await ask('terminal/release', { sessionId: session, terminalId });
+  }
+
   if (text.includes('ask')) {
     const toolCall = {
       toolCallId: 'call-perm',
@@ -1310,6 +1543,102 @@ const promptScript = async (id, params) => {
       content: [{ type: 'content', content: { type: 'text', text: `answer=${chosen}` } }],
     });
     notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `perm=${chosen}` } });
+  }
+
+  if (text.includes('owed')) {
+    /*
+     * A permission this server waits on, and what came back for it.
+     *
+     * An error is an answer here, not a failed prompt: the agent goes on from
+     * it, which is what a request the client gave up on is for.
+     */
+    const toolCall = {
+      toolCallId: 'call-owed',
+      title: 'Remove a file',
+      name: 'remove_file',
+      kind: 'delete',
+      status: 'in_progress',
+      rawInput: { path: `${cwd}/gone.txt` },
+    };
+    notify({ sessionUpdate: 'tool_call', ...toolCall });
+    const question = askNamed('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
+    if (text.includes('withdraw')) {
+      const drawn = setInterval(() => {
+        if (LOG === undefined || !existsSync(`${LOG}.go`)) return;
+        clearInterval(drawn);
+        withdraw(question.id);
+      }, 5);
+    }
+    let chosen;
+    try {
+      const answer = await question.answered;
+      chosen = answer?.outcome?.outcome === 'selected' ? String(answer.outcome.optionId) : 'cancelled';
+    }
+    catch (why) {
+      chosen = why instanceof Error ? why.message : String(why);
+    }
+    notify({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'call-owed',
+      status: chosen.startsWith('yes-') ? 'completed' : 'failed',
+    });
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `owed=${chosen}` } });
+  }
+
+  if (text.includes('scriptgate')) {
+    /*
+     * A command titled with its whole script, the way codex-acp titles an
+     * `exec_command`, and the script again in its raw input.
+     */
+    const script = 'cd packages/agent-acp\npnpm -s typecheck\nnode --test';
+    const toolCall = {
+      toolCallId: 'call-script',
+      title: script,
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: script, cwd },
+    };
+    if (!text.includes('bare')) notify({ sessionUpdate: 'tool_call', ...toolCall });
+    const answer = await ask('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
+    const chosen = answer?.outcome?.outcome === 'selected' ? String(answer.outcome.optionId) : 'cancelled';
+    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-script', status: 'completed' });
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `script=${chosen}` } });
+  }
+
+  if (text.includes('heredocgate')) {
+    /*
+     * A raw command in the title, as Antigravity (`agy acp`) titles a
+     * `run_command`: a shell heredoc whose lines are comments, braces and
+     * URLs, the shape a person was shown as Markdown. The whole command is in
+     * the raw input too, which is where the card's arguments read it.
+     */
+    const command = [
+      "ssh -o BatchMode=yes softov@200.11.121.86 'bash -s' <<'EOF'",
+      'set -euo pipefail',
+      'for i in $(seq 1 20); do',
+      '  if curl -sf http://127.0.0.1:9800/health >/dev/null; then break; fi',
+      '  sleep 0.5',
+      'done',
+      '# On-Demand TLS for registered *.hm.ahpn.net tunnel hostnames',
+      'https:// {',
+      '  tls {',
+      '    on_demand',
+      '  }',
+      '}',
+      'EOF',
+    ].join('\n');
+    const toolCall = {
+      toolCallId: 'call-heredoc',
+      name: 'run_command',
+      title: command,
+      kind: 'execute',
+      status: 'pending',
+      rawInput: { BypassSandbox: true, CommandLine: command },
+    };
+    const answer = await ask('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
+    const chosen = answer?.outcome?.outcome === 'selected' ? String(answer.outcome.optionId) : 'cancelled';
+    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-heredoc', status: 'completed' });
+    notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `heredoc=${chosen}` } });
   }
 
   if (text.includes('execrun')) {
@@ -1593,26 +1922,6 @@ const promptScript = async (id, params) => {
     });
     respond(id, { stopReason: 'cancelled' });
     return;
-  }
-
-  if (text.includes('owedwithdraw')) {
-    const toolCall = {
-      toolCallId: 'call-owed', title: 'Remove a file', name: 'remove_file',
-      kind: 'delete', status: 'in_progress', rawInput: { path: `${cwd}/gone.txt` },
-    };
-    notify({ sessionUpdate: 'tool_call', ...toolCall });
-    const question = askNamed('session/request_permission', { sessionId: session, toolCall, options: PERMISSION });
-    const drawn = setInterval(() => {
-      if (LOG === undefined || !existsSync(`${LOG}.go`)) return;
-      clearInterval(drawn);
-      withdraw(question.id);
-    }, 5);
-    const answer = await question.answered;
-    notify({ sessionUpdate: 'tool_call_update', toolCallId: 'call-owed', status: 'failed' });
-    notify({
-      sessionUpdate: 'agent_message_chunk',
-      content: { type: 'text', text: `owed=${answer?.outcome?.outcome}` },
-    });
   }
 
   if (text.includes('elicitcancel')) {
@@ -2239,13 +2548,23 @@ const onLine = (line) => {
         write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'Internal error' } });
         return;
       }
+      const capMeta = {
+        ...(announcesAuth ? { authStatus: {} } : {}),
+        ...(ANTIGRAVITY ? { antigravity: { tier: !process.argv.includes('--antigravity-no-tier-cap'), systemPrompt: { append: !process.argv.includes('--antigravity-no-prompt-cap') } } } : {}),
+        ...(process.argv.includes('--steering-cap-meta') ? { steering: { supported: true } } : {}),
+      };
+      const topMeta = {
+        ...(process.argv.includes('--steering') ? { steering: { supported: true } } : {}),
+      };
       respond(message.id, {
         protocolVersion: 1,
-        ...(steers === undefined ? {} : { _meta: { steering: { supported: true } } }),
+        ...(Object.keys(topMeta).length > 0 ? { _meta: topMeta } : {}),
         agentCapabilities: {
           // Presence alone is what a server promises with: the key is there and
           // what it holds is nothing.
-          ...(announcesAuth ? { _meta: { authStatus: {} } } : {}),
+          ...(Object.keys(capMeta).length > 0 ? { _meta: capMeta } : {}),
+          ...(codexAuth === undefined ? {} : { auth: { status: {} } }),
+          ...(codexQuota === undefined ? {} : { quota: {} }),
           ...(process.argv.includes('--no-load') ? {} : { loadSession: true }),
           mcpCapabilities: { http: !process.argv.includes('--no-http-mcp') },
           ...(process.argv.includes('--prompt-caps')
@@ -2273,6 +2592,24 @@ const onLine = (line) => {
       }
       return;
     }
+
+    case 'auth/status':
+      if (process.argv.includes('--codex-auth-fails')) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'auth status failed' } });
+        return;
+      }
+      respond(message.id, CODEX_AUTH[codexAuth] ?? CODEX_AUTH.unknown);
+      if (codexAuthUpdate !== undefined) write({ jsonrpc: '2.0', method: 'auth/status_update', params: CODEX_AUTH[codexAuthUpdate] });
+      return;
+
+    case 'quota/status':
+      if (process.argv.includes('--codex-quota-fails')) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'quota read failed' } });
+        return;
+      }
+      respond(message.id, CODEX_QUOTA[codexQuota] ?? CODEX_QUOTA.empty);
+      if (codexQuotaUpdate !== undefined) write({ jsonrpc: '2.0', method: 'quota/status_update', params: CODEX_QUOTA[codexQuotaUpdate] });
+      return;
 
     case 'authenticate':
       // The protocol's own `auth_required`, by the code the SDK's
@@ -2380,9 +2717,9 @@ const onLine = (line) => {
      * conversation.
      */
     case 'session/resume': {
-      // `--resume-missing`: the server holds no such conversation, ACP's
-      // resource not found.
-      if (process.argv.includes('--resume-missing')) {
+      // `--resume-missing` or `ACP_TEST_RESUME_MISSING=1`: the server holds no
+      // such conversation, ACP's resource not found.
+      if (process.argv.includes('--resume-missing') || process.env.ACP_TEST_RESUME_MISSING === '1') {
         write({ jsonrpc: '2.0', id: message.id, error: { code: -32002, message: 'Resource not found' } });
         return;
       }
@@ -2467,12 +2804,33 @@ const onLine = (line) => {
       return;
 
     case '_session/steering': {
-      const outcome = steers.slice('--steers='.length);
-      if (outcome === 'injected') notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `steered ${message.params.prompt[0].text}` } });
-      respond(message.id, { outcome });
-      const held = pending;
-      pending = undefined;
-      respond(held, { stopReason: 'end_turn' });
+      if (process.argv.includes('--steering-fails')) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: 'steering rejected' } });
+        return;
+      }
+      const forced = process.argv.find((one) => one.startsWith('--steering-outcome='))?.slice('--steering-outcome='.length);
+      if (forced !== undefined) {
+        respond(message.id, { outcome: forced });
+        if (forced === 'promptRequired' && pending !== undefined) {
+          const id = pending;
+          pending = undefined;
+          respond(id, { stopReason: 'end_turn' });
+        }
+        return;
+      }
+      if (pending === undefined) {
+        respond(message.id, { outcome: 'promptRequired' });
+        return;
+      }
+      const blocks = Array.isArray(message.params?.prompt) ? message.params.prompt : [];
+      const steered = blocks.map((one) => String(one?.text ?? '')).join('');
+      notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `|steered=${steered}` } });
+      respond(message.id, { outcome: 'injected' });
+      if (steered.includes('finish')) {
+        const id = pending;
+        pending = undefined;
+        respond(id, { stopReason: 'end_turn' });
+      }
       return;
     }
 

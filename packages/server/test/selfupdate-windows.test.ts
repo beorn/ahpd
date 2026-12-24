@@ -163,10 +163,10 @@ describe('the helper', () => {
     expect(calls[0]?.options.cwd).toBe(CONFIG);
 
     // The plugins move with the binary npm just installed, and the plugin root
-    // is the daemon's own folder rather than whatever this environment names.
+    // is the daemon's own folder, the one whose package.json lists the plugins.
     expect(calls[1]?.program).toBe(process.execPath);
     expect(calls[1]?.args).toEqual([ENTRY, 'plugin', 'update', 'all']);
-    expect(calls[1]?.options.env?.AHPD_PLUGIN_ROOT).toContain('node_modules');
+    expect(calls[1]?.options.env?.AHPD_PLUGIN_ROOT).toBe(CONFIG);
 
     expect(calls[2]?.program).toBe(process.execPath);
     expect(calls[2]?.args).toEqual([ENTRY, 'start', ...LINE]);

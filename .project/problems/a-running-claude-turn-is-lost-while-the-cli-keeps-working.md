@@ -18,3 +18,4 @@ Cause unknown; the 20:26 compaction is a guess. Softov could not reproduce it.
 
 Softov chose on 2026-11-18 that this waits for 0.16, and does not block 0.15.0.
 Softov, 2026-11-23: "Wait again, open". The file stays open for the next sighting, and does not block 0.16.0.
+Softov, 2026-12-11: it stays open and does not block 0.17.0. No sighting since 2026-10-07.

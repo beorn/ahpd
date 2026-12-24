@@ -1,4 +1,5 @@
 import { normalize } from 'node:path';
+import { RequestError } from '@agentclientprotocol/sdk';
 import { pathToFileURL } from 'node:url';
 import type {
   AvailableCommand,
@@ -26,7 +27,8 @@ import type {
 } from '@agentclientprotocol/sdk';
 import { hostPathOf, str, withSkillArgumentHintMeta } from '@ahpd/sdk';
 import type { Bag, BackgroundTask, OpenTerminal, PendingConfirmation, PermissionKind, Session } from '@ahpd/sdk';
-import { callPartOf, confirmationOptions, contentOf, glossOf, mapUpdate, questionsFor, typedOf } from '../mapping.js';
+import { antigravityExecutorErrorText, isAntigravityExecutorPrefix, type HeldFailure } from '../antigravity.js';
+import { callPartOf, confirmationOptions, contentOf, contextOf, glossOf, mapUpdate, questionsFor, typedOf } from '../mapping.js';
 import type { AcpTurn, PermissionAnswer } from '../types.js';
 import { messageIdOf } from '../transcript.js';
 import { bag } from './common.js';
@@ -59,6 +61,10 @@ export interface Handlers {
    */
   settleTerminals(): void;
   settlePermissions(): void;
+  /** Flush any held Antigravity inline error chunks as normal updates. */
+  flushHeldExecutorError(): void;
+  /** Consume held Antigravity inline error chunks as a structured error, or flush them if unmatched. */
+  takeHeldExecutorError(): HeldFailure | undefined;
   confirm: Session['confirm'];
 }
 
@@ -288,6 +294,7 @@ export function createHandlers(ctx: SessionContext): Handlers {
         ctx.cumulative = update.cost.amount;
         if (current !== undefined) current.costAtStart = ctx.cumulative;
       }
+      ctx.noteContext(contextOf(update.used, update.size));
       return;
     }
     /*
@@ -378,6 +385,68 @@ export function createHandlers(ctx: SessionContext): Handlers {
    * into the turn that was running when it arrived, and nowhere once that
    * turn has gone.
    */
+  const deliver = (update: SessionUpdate, at: number, current: AcpTurn): void => {
+    const messageId = messageIdOf(update);
+    if (current.prompted === true && current.recordedMessageId === undefined && messageId !== undefined) {
+      current.recordedMessageId = messageId;
+      start.onTurnRecorded?.(current.turnId, messageId);
+    }
+    // Kept before it is mapped, so a transcript rebuilt later sees the same
+    // notifications the live client did, in the same order.
+    ctx.watchedTurn?.updates.push({ update, at });
+    /*
+     * A usage is the turn's own total, held on the turn as well as sent, so a
+     * client reading the snapshot mid-turn reads the same number the stream
+     * last carried.
+     */
+    for (const action of mapUpdate(current, update, at, start.planUpdate)) {
+      if (action.type === 'chat/usage') {
+        const usage = bag(action.usage);
+        const model = ctx.activeModel();
+        const login = ctx.login?.id;
+        const enriched: Bag = {
+          ...usage,
+          ...(model === undefined ? {} : { model }),
+          ...(login === undefined ? {} : { _meta: { ...bag(usage._meta), 'ahpd.connectors': [login] } }),
+        };
+        current.usage = enriched;
+        if (ctx.active !== undefined) ctx.active.usage = enriched;
+        if (update.sessionUpdate === 'usage_update') ctx.noteContext(contextOf(update.used, update.size));
+        emit('chat', { ...action, usage: enriched });
+        continue;
+      }
+      // Before it goes out: a call that ends with a terminal still running is
+      // the moment the host is told the shell is background work.
+      noteCall(bag(action));
+      emit('chat', action);
+    }
+  };
+
+  const flushHeldExecutorError = (): void => {
+    if (ctx.heldExecutorChunks.length === 0) return;
+    const held = ctx.heldExecutorChunks.splice(0);
+    const current = ctx.mapping;
+    if (current === undefined) return;
+    for (const one of held) deliver(one.update, one.at, current);
+  };
+
+  const takeHeldExecutorError = (): HeldFailure | undefined => {
+    if (ctx.heldExecutorChunks.length === 0) return undefined;
+    const current = ctx.mapping;
+    if (current === undefined || current.parts.length > 0 || current.calls.size > 0) {
+      flushHeldExecutorError();
+      return undefined;
+    }
+    const combined = ctx.heldExecutorChunks.map((one) => one.text).join('');
+    const parsed = antigravityExecutorErrorText(ctx.antigravity, combined);
+    if (parsed === undefined) {
+      flushHeldExecutorError();
+      return undefined;
+    }
+    ctx.heldExecutorChunks.length = 0;
+    return parsed;
+  };
+
   const heard = (update: SessionUpdate, at: number, current: AcpTurn | undefined): void => {
     /*
      * While the session is opening, everything the server sends is the load's
@@ -403,26 +472,28 @@ export function createHandlers(ctx: SessionContext): Handlers {
       notShown(ctx, `an update outside every turn, ${update.sessionUpdate},`);
       return;
     }
-    const messageId = messageIdOf(update);
-    if (current.prompted === true && current.recordedMessageId === undefined && messageId !== undefined) {
-      current.recordedMessageId = messageId;
-      start.onTurnRecorded?.(current.turnId, messageId);
-    }
-    // Kept before it is mapped, so a transcript rebuilt later sees the same
-    // notifications the live client did, in the same order.
-    ctx.watchedTurn?.updates.push({ update, at });
     /*
-     * A usage is the turn's own total, held on the turn as well as sent, so a
-     * client reading the snapshot mid-turn reads the same number the stream
-     * last carried.
+     * Antigravity (`agy acp`) reports executor and API errors as a single
+     * plain-text `agent_message_chunk` starting with `⚠ agent executor error:`
+     * followed by `stopReason: "end_turn"`. Hold matching leading chunks until
+     * the turn settles (flushing immediately if any non-matching update or tool
+     * call follows) so live clients and snapshots agree with zero duplicate
+     * assistant prose.
      */
-    for (const action of mapUpdate(current, update, at, start.planUpdate)) {
-      if (action.type === 'chat/usage' && ctx.active !== undefined) ctx.active.usage = bag(action.usage);
-      // Before it goes out: a call that ends with a terminal still running is
-      // the moment the host is told the shell is background work.
-      noteCall(bag(action));
-      emit('chat', action);
+    if (
+      ctx.antigravity.advertised
+      && current.prompted === true
+      && current.parts.length === 0
+      && current.calls.size === 0
+      && update.sessionUpdate === 'agent_message_chunk'
+      && update.content.type === 'text'
+      && (ctx.heldExecutorChunks.length > 0 || isAntigravityExecutorPrefix(update.content.text))
+    ) {
+      ctx.heldExecutorChunks.push({ update, at, text: update.content.text });
+      return;
     }
+    flushHeldExecutorError();
+    deliver(update, at, current);
   };
 
   /**
@@ -470,6 +541,11 @@ export function createHandlers(ctx: SessionContext): Handlers {
     // is two rows. A path an agent in a machine names is its machine path, and
     // the host's is the one it names.
     const path = normalize(hostPathOf(request.path));
+    // A session held to its folder writes nowhere else, whatever its mode: the
+    // write is refused before anything is read or changed, in the host's words.
+    // A `RequestError`, since a plain Error reaches the server as "Internal error".
+    const refused = start.refusesWrite?.(path);
+    if (refused !== undefined) throw new RequestError(-32602, refused, { path: request.path });
     if (turnId !== undefined) await start.onFileEdit?.(turnId, path, 'before');
     await store.write(uriOf(path), { data: request.content, encoding: 'utf-8', mode: 'truncate' });
     if (turnId !== undefined) await start.onFileEdit?.(turnId, path, 'after');
@@ -506,7 +582,27 @@ export function createHandlers(ctx: SessionContext): Handlers {
     const env = environmentOf(request);
     const id = machineIdOf(start);
     let run: OpenTerminal;
-    if (id === undefined) {
+    /*
+     * A chat whose sandbox is on starts the terminal inside it, on this host or
+     * in its machine: the port answers the runtime's descriptor, as it answers
+     * any command a backend runs for its agent.
+     */
+    const sandboxed = start.computers?.sandboxed;
+    if (sandboxed !== undefined && start.computers?.sandbox?.()?.enabled === 'on') {
+      const inside = await sandboxed(id, {
+        command: request.command,
+        ...(request.args !== undefined && request.args.length > 0 ? { args: request.args } : {}),
+        ...(env === undefined ? {} : { env }),
+        cwd: request.cwd === undefined || request.cwd === null ? cwd : hostPathOf(request.cwd),
+      });
+      run = {
+        cwd: inside.cwd ?? cwd,
+        command: inside.command,
+        args: inside.args,
+        ...(inside.env === undefined ? {} : { env: inside.env }),
+      };
+    }
+    else if (id === undefined) {
       run = {
         cwd: request.cwd ?? cwd,
         command: request.command,
@@ -656,7 +752,13 @@ export function createHandlers(ctx: SessionContext): Handlers {
     const requestId = `${toolCallId}:permission`;
     const raw = bag(request.toolCall.rawInput);
     const permissionKind = PERMISSION_KINDS[request.toolCall.kind ?? 'other'] ?? (called.startsWith('mcp__') ? 'mcp' : 'custom-tool');
-    const path = request.toolCall.locations?.[0]?.path;
+    /*
+     * The path the question names: the first location, or for a write the
+     * first one outside the session's folder, so the host refuses an edit
+     * that touches any file out of it, as its folder limit refuses one.
+     */
+    const locations = (request.toolCall.locations ?? []).map((one) => one.path);
+    const path = (permissionKind === 'write' ? locations.find((one) => start.refusesWrite?.(one) !== undefined) : undefined) ?? locations[0];
     const url = str(raw.url);
     const line = str(raw.command);
     /*
@@ -724,8 +826,17 @@ export function createHandlers(ctx: SessionContext): Handlers {
      */
     if (shellAsked) call._meta = { ...bag(call._meta), ...shellMeta };
     call.status = 'pending-confirmation';
-    call.invocationMessage = `Running ${glossOf(request.toolCall.title ?? String(call.toolName))}`;
-    call.confirmationTitle = request.toolCall.title ?? call.displayName;
+    /*
+     * The running line is the call's short name, as the mapping draws it, and so
+     * is the question's title: AHP asks for a short title, drawn as Markdown,
+     * and an agent may title a call with a whole shell heredoc, whose `#` lines
+     * and URLs would render as headings and links. The first line is the title
+     * a person is asked about, and the whole command stays in the input the
+     * card shows as its arguments.
+     */
+    const title = request.toolCall.title ?? undefined;
+    call.invocationMessage = `Running ${glossOf(title ?? String(call.toolName))}`;
+    call.confirmationTitle = title === undefined ? call.displayName : glossOf(title);
     if (offered.length > 0) call.options = offered;
     delete call.confirmed;
     if (existing === undefined && ctx.mapping !== undefined) {
@@ -1109,6 +1220,8 @@ export function createHandlers(ctx: SessionContext): Handlers {
     settlePermissions,
     settleElicitations,
     settleHolds,
+    flushHeldExecutorError,
+    takeHeldExecutorError,
     confirm,
   };
 }

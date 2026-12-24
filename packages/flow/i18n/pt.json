@@ -1,0 +1,33 @@
+{
+  "meta": {
+    "title": "Flow",
+    "description": "Menus de chatbot e fluxos de trabalho determinísticos que chamam qualquer ferramenta do host, de conector ou do Activepieces."
+  },
+  "options": {
+    "onEnd": {
+      "description": "Para onde vai uma conversa de mensagens quando o fluxo termina sem transferência.",
+      "enumDescriptions": {
+        "close": "Fecha a conversa. A próxima mensagem do contato a abre de novo.",
+        "waiting": "Coloca a conversa na fila de espera, para uma pessoa atender.",
+        "stay": "Deixa a conversa com o fluxo. A próxima mensagem do contato inicia o fluxo de novo."
+      }
+    },
+    "onError": {
+      "description": "O que acontece quando um fluxo falha em uma conversa de mensagens, como uma ferramenta que falha sem on_error. O contato recebe uma mensagem, a execução recomeça e a conversa vai para a fila de espera."
+    },
+    "locale": {
+      "description": "O idioma das mensagens padrão, como pt-BR, para um fluxo que não define locale. Inglês quando vazio."
+    },
+    "maxSteps": {
+      "description": "O máximo de nós que uma execução percorre para uma mensagem antes de falhar."
+    },
+    "defaultCallTimeoutMs": {
+      "description": "Milissegundos que um nó de ferramenta espera pela ferramenta quando o nó não define timeout."
+    }
+  },
+  "messages": {
+    "flowErrorWaiting": "Desculpe, algo deu errado. Uma pessoa vai responder você em breve.",
+    "flowErrorClose": "Desculpe, algo deu errado. Envie uma mensagem de novo mais tarde.",
+    "flowErrorStay": "Desculpe, algo deu errado. Envie sua mensagem de novo."
+  }
+}

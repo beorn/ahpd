@@ -671,14 +671,19 @@ which are the right answers.
 
 `sandboxEnabled` and `shellInitScripts` are the reference host's platform
 config keys. The Claude backend here declares `shellInitScripts` under the same
-name so the window's control works against it. It does not declare
-`sandboxEnabled`: the sandbox is a field of a Claude preset (`sandbox`:
-`default`, `on` or `off`), set by whoever configured the backend, so the window
-draws no sandbox control for a Claude session. A session stored while that
-control existed still holds an `on`, and an `on` sets the sandbox as a preset's
-`sandbox: "on"` does, so an upgrade never runs a session less sandboxed than it
-was. A preset that says `off` is somebody asking for no sandbox, and it wins
-over that stored value. A sandbox asked for on a machine
+name so the window's control works against it. It declares `sandboxEnabled`
+only where its own sandbox is not on: the sandbox is a field of a Claude preset
+(`sandbox`: `default`, `on` or `off`), set by whoever configured the backend,
+and a preset with `sandbox: "on"` has nothing for a session to choose, so the
+window draws no sandbox control for it. Any other preset offers the control,
+and the session's `on` or `off` sets the CLI's sandbox over the preset's word,
+its `off` included; `default` keeps the preset's. A chat held to a folder, a
+manager bot's, starts with the sandbox on, its folder the one writable path.
+pi, cofold and ACP have no sandbox field of their own, so they always offer the
+control. A session stored while a client could send the switch as a boolean
+keeps what it meant: the host reads a stored `true` as `on` and `false` as
+`off` before it checks the value against the control's three words, on every
+agent, so an upgrade never runs a session less sandboxed than it was. A sandbox asked for on a machine
 that cannot make one is the CLI's refusal to report, not a command run outside
 one. `shellInitScripts` is the list of
 `{ shell, script }` the window generates for the folder's shell profile and
@@ -1016,7 +1021,8 @@ file on disk.
 Operations are server-advertised per scope, `disabled` while a turn is running,
 and destructive ones carry the `confirmation` a client MUST show. `commit` takes
 one file, or on the whole changeset the index when it holds anything and the whole
-working tree when it holds nothing, `discard` puts a file or the whole changeset back to HEAD, `revert` puts a file
+working tree when it holds nothing, `discard` puts the whole changeset back to HEAD, and
+`discard-changes` puts one file on Uncommitted back, `revert` puts a file
 back to the state the agent found it in and tells the session's agent so with its next turn, in [VS Code's words](https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostFileEditCoordinator.ts#L40-L56) (an operation's result names the files under `discarded`), and `stage` and `unstage` move a file, a
 folder or the whole changeset in or out of the index. A call with no `target` is
 the whole changeset: every change under the session's folder, untracked files

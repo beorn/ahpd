@@ -268,7 +268,7 @@ it('grants a plugin nothing its entry does not name, on a host with no users, an
   expect(lines).not.toContain(`${BY} opened ${SESSION}`);
   // One line names what the manifest asks and the command that grants it.
   expect(problems).toEqual([
-    `plugin ${BY}: its manifest asks for ${ASKED.join(', ')}, which its entry does not grant; run ahpd plugin install --grant ${SPEC}, or add them to its entry's grants`,
+    `plugin ${BY}: its manifest asks for ${ASKED.join(', ')}, which its entry does not grant; allow them on the plugin's page in a client, run ahpd plugin install --grant ${SPEC}, or add them to its entry's grants`,
   ]);
 });
 

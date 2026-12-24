@@ -88,7 +88,7 @@ describe('a changed submodule', () => {
       dir,
       session: 'ahp-session:/s',
       scope: 'uncommitted',
-      operationId: 'discard',
+      operationId: 'discard-changes',
       target: { kind: 'resource', resource },
     });
 

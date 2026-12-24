@@ -75,10 +75,10 @@ describe('the daemon keys root config carries', () => {
     expect(optionsFrom({ configFile: config, queueAfterOwnCancel: 'wait' }).queueAfterOwnCancel).toBe('wait');
   });
 
-  it('are the thirty of them, and none of the others', () => {
+  it('are the thirty-one of them, and none of the others', () => {
     const { schema } = port();
     const properties = (schema() as { properties: Record<string, unknown> }).properties;
-    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'turnWrites', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'wire', 'mcpServers']);
+    expect(Object.keys(properties)).toEqual(['paths', 'port', 'host', 'httpApi', 'modelApi', 'routes', 'modelGateway', 'updateCheck', 'advancedTools', 'sessionTools', 'sessionToolsProviders', 'closedChats', 'unofferedModel', 'workspacelessFolder', 'rootOwner', 'turnSenders', 'steerReadBack', 'backendBackgroundWork', 'agentOrchestrationLimitsScope', 'archiveDirtyWorktree', 'turnWrites', 'branchChangesBase', 'pullRequestLookup', 'silentClients', 'agentOffSessions', 'sideChatSelection', 'orphanSessions', 'queueAfterOwnCancel', 'clientToolTimeoutMs', 'wire', 'mcpServers']);
     for (const key of ['stdio', 'configFile', 'connectionToken', 'connectionTokenFile', 'requireIssuer', 'issuer', 'resource', 'users', 'automations', 'sessions']) {
       expect(Object.keys(properties)).not.toContain(key);
     }
@@ -123,6 +123,8 @@ describe('the schema a client reads', () => {
     expect(written['sideChatSelection']).toMatchObject({ type: 'string', enum: ['send', 'omit'] });
     expect(written['orphanSessions']).toMatchObject({ type: 'string', enum: ['refuse', 'dispose'] });
     expect(written['queueAfterOwnCancel']).toMatchObject({ type: 'string', enum: ['wait', 'start'] });
+    expect(written['clientToolTimeoutMs']).toMatchObject({ type: 'number', title: 'Client tool timeout' });
+    expect(written['clientToolTimeoutMs']).not.toHaveProperty('default');
     expect(written['wire']).toMatchObject({ type: 'string', title: 'Wire capture' });
     expect(written['mcpServers']).toMatchObject({ type: 'object', title: 'MCP servers' });
   });

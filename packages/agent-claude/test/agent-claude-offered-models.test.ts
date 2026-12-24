@@ -16,10 +16,10 @@ import { clearFolder } from '../../../tools/holders.ts';
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L1002-L1021
  */
 
-const sdk = vi.hoisted(() => ({ account: {} as Record<string, unknown> }));
+const sdk = vi.hoisted(() => ({ account: {} as Record<string, unknown>, env: [] as (Record<string, string> | undefined)[] }));
 
 vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/test/support/warmed.js')).warmed({
-  query: () => ({
+  query: (params: { options?: { env?: Record<string, string> } }) => (sdk.env.push(params.options?.env), {
     initializationResult: async () => ({ account: sdk.account, models: [{ value: 'sonnet', displayName: 'Sonnet' }] }),
     mcpServerStatus: async () => [],
     reloadSkills: async () => ({ skills: [] }),
@@ -92,4 +92,52 @@ it('offers a record\'s models while a login it names is open, and asks for a pro
     expect(await offered(NOBODY, values, logins)).toEqual([]);
   }
   finally { stop?.(); }
+});
+
+it('probes on the first open login the record names, so the models are the ones its sessions are told', async () => {
+  const logins = new OpenLogins();
+  const values = { logins: ['gone', 'work', 'personal'] };
+  logins.opened({ id: 'work', adapter: 'claude-login', owner: 'host', config: { token: 'token-work' } });
+  logins.opened({ id: 'personal', adapter: 'claude-login', owner: 'host', config: { token: 'token-personal' } });
+  const key = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = 'sk-daemon';
+  try {
+    sdk.env = [];
+    await offered(NOBODY, values, logins);
+    expect(sdk.env[0]?.CLAUDE_CODE_OAUTH_TOKEN).toBe('token-work');
+    // A key the CLI would sign in with before the token is not handed over.
+    expect(sdk.env[0]?.ANTHROPIC_API_KEY).toBeUndefined();
+    // A record that names no login probes the CLI's own account, as before.
+    sdk.env = [];
+    await offered(NOBODY);
+    expect(sdk.env[0]).toBeUndefined();
+  }
+  finally {
+    if (key === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = key;
+  }
+});
+
+it('reads a model source with the record\'s own key on its endpoint, the token before the API key', async () => {
+  const seen: (string | undefined)[] = [];
+  vi.stubGlobal('fetch', async (_url: string, init?: { headers?: Record<string, string> }) => {
+    seen.push(init?.headers?.authorization);
+    return new Response(JSON.stringify({ data: [{ id: 'deepseek-flash' }] }));
+  });
+  sdk.account = NOBODY;
+  const listed = async (env: Bag): Promise<string[]> => ((await claude({
+    paths: [home],
+    modelSources: [{ fetch: 'https://api.deepseek.com/models' }],
+    presetOf: () => ({ env }),
+  }).probe?.())?.models ?? []).map((one) => one.id);
+  try {
+    expect(await listed({ ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic', ANTHROPIC_API_KEY: 'sk-api' })).toEqual(['deepseek-flash']);
+    await listed({ ANTHROPIC_BASE_URL: 'https://api.deepseek.com/anthropic', ANTHROPIC_API_KEY: 'sk-api', ANTHROPIC_AUTH_TOKEN: 'sk-token' });
+    // A record on another endpoint keeps its key there.
+    await listed({ ANTHROPIC_BASE_URL: 'https://openrouter.ai/api', ANTHROPIC_AUTH_TOKEN: 'sk-token' });
+  }
+  finally {
+    vi.unstubAllGlobals();
+  }
+  expect(seen).toEqual(['Bearer sk-api', 'Bearer sk-token', undefined]);
 });

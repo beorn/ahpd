@@ -207,7 +207,7 @@ it('offers no models before a session, because ACP has no pre-session catalogue'
 it('carries an approvals control on the session, with no enum before a server is asked', () => {
   const agent = acpAgent({ command: 'node', model: 'gpt-5' });
   const properties = agent.schema().properties as Record<string, Record<string, unknown>>;
-  expect(Object.keys(properties)).toEqual(['permissionMode', 'availableApprovalModes']);
+  expect(Object.keys(properties)).toEqual(['permissionMode', 'availableApprovalModes', 'sandboxEnabled']);
   // Each chat keeps its own mode, as VS Code's Claude marks its mode.
   expect(properties.permissionMode).toMatchObject({ type: 'string', sessionMutable: true, chatMutable: true });
   expect(properties.permissionMode?.enum).toBeUndefined();
@@ -253,16 +253,18 @@ it('passes the _meta the server answered opening the conversation through on the
   expect(opened.session.sessionState()._meta).toEqual({
     fixture: { answered: 'session/new' },
     'ahpd/unshownUpdateCount': 0,
+    'ahpd.model': 'fast',
   });
 
   const loaded = await start(agent, 'meta-load', { resume: 'kept-conversation' });
   expect(loaded.session.sessionState()._meta).toEqual({
     fixture: { answered: 'session/load' },
     'ahpd/unshownUpdateCount': 0,
+    'ahpd.model': 'fast',
   });
 
   const { agent: silent } = backend();
-  expect((await start(silent, 'meta-none')).session.sessionState()._meta).toEqual({ 'ahpd/unshownUpdateCount': 0 });
+  expect((await start(silent, 'meta-none')).session.sessionState()._meta).toEqual({ 'ahpd/unshownUpdateCount': 0, 'ahpd.model': 'fast' });
 });
 
 // #38499: whether the session was offered the host's tools sits beside the server's own word, which stays untouched.
@@ -275,6 +277,7 @@ it('puts the host-tools answer beside the server\'s own opening _meta, never int
     'ahpd.hostTools': { available: true },
     'ahpd/hostTools': { available: true },
     'ahpd/unshownUpdateCount': 0,
+    'ahpd.model': 'fast',
   });
 });
 
@@ -1048,6 +1051,38 @@ it('runs a turn at the level its model selection names, and one that names none 
     permissionMode: 'ask', availableApprovalModes: ['ask', 'code'], model: 'fast', 'acp.thinking': 'off', 'acp.telemetry': false,
   }]);
   expect(session.settings()['acp.thinking']).toBe('off');
+  // The turn and its watched transcript keep the model selection (including effort).
+  expect((session.allTurns()[0]?.message as Bag | undefined)?.model).toEqual({ id: 'fast', config: { thinkingLevel: 'deep' } });
+  const rebuilt = await agent.transcript?.(session.agentId() as string);
+  expect(rebuilt?.[0]?.message.model).toEqual({ id: 'fast', config: { thinkingLevel: 'deep' } });
+});
+
+it('applies model before thought_level and maps thinkingLevel/effortLevel at session creation', async () => {
+  // Raw `<provider>.<id>` passed BEFORE `model`: `model` goes first so `thorough`'s wider levels (`max`) are offered.
+  const first = backend(['--model-levels']);
+  const opened = await start(first.agent, 'ordered-create', { settings: { 'acp.thinking': 'max', model: 'thorough' } });
+  expect(requests(first.log).filter((one) => one.method === 'session/set_config_option').map((one) => [one.params?.configId, one.params?.value]))
+    .toEqual([['model', 'thorough'], ['thinking', 'max']]);
+  expect(opened.session.settings()['acp.thinking']).toBe('max');
+
+  // Generic `thinkingLevel` at session creation maps onto the server's `thought_level` option after switching model.
+  const second = backend(['--model-levels']);
+  const withThinking = await start(second.agent, 'thinking-create', { settings: { thinkingLevel: 'max', model: 'thorough' } });
+  expect(requests(second.log).filter((one) => one.method === 'session/set_config_option').map((one) => [one.params?.configId, one.params?.value]))
+    .toEqual([['model', 'thorough'], ['thinking', 'max']]);
+  expect(withThinking.session.settings()['acp.thinking']).toBe('max');
+  expect(changed(withThinking.watch)).toEqual([{
+    permissionMode: 'ask', availableApprovalModes: ['ask', 'code'], 'acp.thinking': 'max', 'acp.telemetry': false,
+  }]);
+
+  // Generic `effortLevel` also maps onto `thought_level` at creation and via `setConfig`,
+  // and `setConfig` notifies clients of the server control's new value.
+  const third = backend();
+  const withEffort = await start(third.agent, 'effort-create', { settings: { effortLevel: 'deep' } });
+  expect(withEffort.session.settings()['acp.thinking']).toBe('deep');
+  expect(await withEffort.session.setConfig?.('thinkingLevel', 'off')).toBe(true);
+  expect(withEffort.session.settings()['acp.thinking']).toBe('off');
+  expect(changed(withEffort.watch).at(-1)).toEqual({ 'acp.thinking': 'off' });
 });
 
 it('sends the mode again when the server is opened after a death', async () => {
@@ -1765,18 +1800,20 @@ it('reads back each turn with the usage it last reported', async () => {
     inputTokens: 1000,
     outputTokens: 400,
     cacheReadTokens: 40,
+    model: 'fast',
     _meta: {
       'ahpd.cacheWriteTokens': 10,
       'ahpd.reasoningTokens': 80,
       'ahpd.cost': { amount: 1.75, currency: 'USD' },
-      'ahpd.context': { used: 4200, size: 200000 },
+      'ahpd.context': { used: 4200, size: 200000, free: 195800 },
     },
   });
   // And the second turn holds what it spent rather than the session's books
   // again, which is a number the replay cannot arrive at from the session's
   // first update: nothing of the first turn's cost is charged to it.
   expect(turns?.[1]?.usage).toEqual({
-    _meta: { 'ahpd.cost': { amount: 0.75, currency: 'USD' }, 'ahpd.context': { used: 4200, size: 200000 } },
+    model: 'fast',
+    _meta: { 'ahpd.cost': { amount: 0.75, currency: 'USD' }, 'ahpd.context': { used: 4200, size: 200000, free: 195800 } },
   });
 
   // The same usage the chat was sent, turn for turn.
@@ -1982,7 +2019,7 @@ it('answers nothing for a session the server does not hold, and raises a server 
   const { agent } = backend(['--load-missing'], 'acp-load-missing');
   expect(await agent.transcript?.('a-session-it-does-not-hold')).toBeUndefined();
   const missing = acpAgent({ command: join(scratch(), 'no-such-command'), provider: 'acp-load-unstarted' });
-  await expect(missing.transcript?.('a-session')).rejects.toThrow('was not found');
+  await expect(missing.transcript?.('a-session')).rejects.toThrow('is not installed');
 });
 
 it('loads a session at the folder the server listed it under', async () => {

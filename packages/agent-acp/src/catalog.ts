@@ -634,6 +634,7 @@ const server = (options: AcpOptions, handlers: AcpHandlers, cwd?: string): AcpCo
     ...catalogueEnvironment(options.env, options.sessionIdEnv),
     ...(options.childEnv === undefined ? {} : { base: options.childEnv() }),
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options.installHint === undefined ? {} : { installHint: options.installHint }),
     handlers,
     ...(options.log === undefined ? {} : { log: options.log }),
     ...(options.exitGraceMs === undefined ? {} : { exitGraceMs: options.exitGraceMs }),

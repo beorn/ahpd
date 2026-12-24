@@ -1,10 +1,14 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { SessionConfigOption, SessionModeState } from '@agentclientprotocol/sdk';
-import { getReasoningEffortDescription, getReasoningEffortLabel, ReasoningEffortConfigKey, resolveDefaultReasoningEffort } from '@ahpd/sdk';
+import { ReasoningEffortConfigKey } from '@ahpd/sdk';
 import type { Bag, Chosen, Session } from '@ahpd/sdk';
+import { effortSchemaOf } from '../models.js';
+import type { Choice } from '../models.js';
 import type { AcpConnection } from '../types.js';
 import { bag, messageOf } from './common.js';
 import type { SessionContext } from './context.js';
+
+export type { Choice };
 
 /** The server's modes, its config options and its models, and what is drawn from them. */
 export interface Config {
@@ -21,8 +25,8 @@ export interface Config {
   setConfig: NonNullable<Session['setConfig']>;
 }
 
-/** One value a picker draws: the id the server takes, its name, and what the server says of it. */
-export type Choice = { value: string; name: string; description: string | null | undefined };
+/** Generic session config keys that map onto ACP's `thought_level` option. */
+const isEffortKey = (key: string): boolean => key === ReasoningEffortConfigKey || key === 'effortLevel';
 
 export function createConfig(ctx: SessionContext): Config {
   const { emit, provider, values, start } = ctx;
@@ -164,6 +168,7 @@ export function createConfig(ctx: SessionContext): Config {
   const heardLevels = (): void => {
     const model = modelOption()?.currentValue ?? (listedModels === undefined ? undefined : values.model);
     if (typeof model !== 'string') return;
+    ctx.liveLevels.add(model);
     const thought = thoughtOption();
     if (thought === undefined) ctx.levels.delete(model);
     else ctx.levels.set(model, choicesOf(thought));
@@ -204,7 +209,10 @@ export function createConfig(ctx: SessionContext): Config {
   const configChanged = (key: string, value: unknown): void => {
     if (isDeepStrictEqual(values[key], value)) return;
     values[key] = value;
-    if (!ctx.loading) emit('session', { type: 'session/configChanged', config: { [key]: value } });
+    if (!ctx.loading) {
+      emit('session', { type: 'session/configChanged', config: { [key]: value } });
+      if (key === 'model') ctx.sayMeta();
+    }
   };
 
   /**
@@ -260,6 +268,7 @@ export function createConfig(ctx: SessionContext): Config {
     const moved = Object.fromEntries(Object.entries(values)
       .filter(([key, value]) => !isDeepStrictEqual(held[key], value) && !setting.includes(key)));
     if (Object.keys(moved).length > 0) emit('session', { type: 'session/configChanged', config: moved });
+    if ('model' in moved) ctx.sayMeta();
   };
 
   /**
@@ -444,24 +453,7 @@ export function createConfig(ctx: SessionContext): Config {
     return named.map((one) => {
       const levels = ctx.levels.get(one.id) ?? [];
       if (levels.length === 0) return one;
-      const efforts = levels.map((level) => level.value);
-      return {
-        ...one,
-        configSchema: {
-          type: 'object',
-          properties: {
-            [ReasoningEffortConfigKey]: {
-              type: 'string',
-              title: 'Effort Level',
-              description: `Controls how much reasoning effort ${displayName} uses.`,
-              default: resolveDefaultReasoningEffort(efforts, undefined, one.id),
-              enum: efforts,
-              enumLabels: efforts.map(getReasoningEffortLabel),
-              enumDescriptions: levels.map((level) => level.description || getReasoningEffortDescription(level.value) || ''),
-            },
-          },
-        },
-      };
+      return { ...one, configSchema: effortSchemaOf(one.id, levels, displayName) };
     });
   };
 
@@ -481,7 +473,7 @@ export function createConfig(ctx: SessionContext): Config {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13593
    */
   const refusalOf = (key: string, value: unknown): string | undefined => {
-    if (key === 'permissionMode' || key === 'model') {
+    if (key === 'permissionMode' || key === 'model' || isEffortKey(key)) {
       return typeof value === 'string' ? undefined : `${provider}: ${key} takes a string`;
     }
     if (key.startsWith(prefix)) {
@@ -517,17 +509,19 @@ export function createConfig(ctx: SessionContext): Config {
   ): Promise<true | string> => {
     const refused = refusalOf(key, value);
     if (refused !== undefined) return refused;
+    const alias = isEffortKey(key);
     const option = key === 'permissionMode' ? modeOption()
       : key === 'model' ? modelOption()
-        : controlOptions().find((one) => keyOf(one) === key);
-    if (key.startsWith(prefix) && option === undefined) return `Session configuration '${key}' is not writable.`;
+        : alias ? thoughtOption()
+          : controlOptions().find((one) => keyOf(one) === key);
+    if ((key.startsWith(prefix) || alias) && option === undefined) return `Session configuration '${key}' is not writable.`;
     if (option?.type === 'boolean' && typeof value !== 'boolean') return `${provider}: ${key} takes true or false`;
     if (option?.type === 'select' && typeof value !== 'string') return `${provider}: ${key} takes a string`;
     if (key === 'model' && option === undefined && !(listedModels ?? []).some((one) => one.id === value)) {
       return `Session configuration '${key}' does not offer '${String(value)}'.`;
     }
     const before = values[key];
-    values[key] = value;
+    if (!alias) values[key] = value;
     try {
       if (option !== undefined) {
         // Built for the option's own kind, which the guards above have said:
@@ -536,6 +530,7 @@ export function createConfig(ctx: SessionContext): Config {
           ? await held.connection.setSessionConfigOption({ sessionId: held.sessionId, configId: option.id, type: 'boolean', value: value === true })
           : await held.connection.setSessionConfigOption({ sessionId: held.sessionId, configId: option.id, value: String(value) });
         configOptionsChanged(answer.configOptions);
+        if (alias) values[key] = value;
       }
       else if (key === 'model') {
         await held.connection.setModel({ sessionId: held.sessionId, modelId: String(value) });
@@ -544,10 +539,11 @@ export function createConfig(ctx: SessionContext): Config {
         await held.connection.setSessionMode({ sessionId: held.sessionId, modeId: String(value) });
         if (ctx.modes !== undefined) ctx.modes = { ...ctx.modes, currentModeId: String(value) };
       }
+      if (key === 'model') ctx.sayMeta();
       return true;
     }
     catch (why: unknown) {
-      values[key] = before;
+      if (!alias) values[key] = before;
       return `${provider}: ${key} was not set: ${messageOf(why)}`;
     }
   };
@@ -567,6 +563,7 @@ export function createConfig(ctx: SessionContext): Config {
       const refused = refusalOf(key, value);
       if (refused !== undefined) return refused;
       values[key] = value;
+      if (key === 'model') ctx.sayMeta();
       return true;
     }
     setting.push(key);
@@ -649,21 +646,48 @@ export function createConfig(ctx: SessionContext): Config {
     }
     recordWas = pinned;
     const notOurs: string[] = [];
-    for (const [key, value] of Object.entries(now)) {
+    const sendOne = async (key: string, value: unknown, label: string = key): Promise<void> => {
       const offered = offeredFor(key);
       if (pinned.has(key) && pinned.get(key) === value) holdRecord(key, value, offered);
       if (offered === undefined) {
         // A key namespaced to another agent's options is config written for the wrong agent; a bare key (`computer`,
         // `autoApprove`) is the host's own setting and no server's, so naming it on every open would be noise.
         if (key.includes('.')) notOurs.push(key);
-        continue;
+        return;
       }
-      if (value === values[key]) continue;
+      if (value === values[key]) return;
       const taken = offered.includes(value)
         ? await applyConfig(held, key, value)
-        : `${provider}: the server does not offer ${key} ${JSON.stringify(value)}`;
+        : `${provider}: the server does not offer ${label} ${JSON.stringify(value)}`;
       if (taken !== true) ctx.options.log?.(`${taken}, so the session runs with the server's own`, 'warn');
+    };
+    /*
+     * The model goes first: changing it can change which `thought_level` and
+     * other options the server offers and reset their current values to the
+     * new model's defaults.
+     */
+    if (Object.hasOwn(now, 'model')) await sendOne('model', now.model);
+    for (const [key, value] of Object.entries(now)) {
+      if (key === 'model' || isEffortKey(key)) continue;
+      await sendOne(key, value);
     }
+    /*
+     * Generic effort keys (`thinkingLevel`, `effortLevel`) map onto the
+     * server's `thought_level` option once the model is in place, unless the
+     * caller already named the server's own `<provider>.<id>` key explicitly.
+     */
+    const sendEffort = async (): Promise<void> => {
+      const thought = thoughtOption();
+      if (thought === undefined) return;
+      const targetKey = keyOf(thought);
+      if (Object.hasOwn(now, targetKey)) return;
+      const effortKey = now[ReasoningEffortConfigKey] !== undefined
+        ? ReasoningEffortConfigKey
+        : now.effortLevel !== undefined ? 'effortLevel' : undefined;
+      if (effortKey === undefined) return;
+      await sendOne(targetKey, now[effortKey], effortKey);
+    };
+    await sendEffort();
     if (notOurs.length > 0) {
       ctx.options.log?.(
         `${provider}: ${notOurs.length} start value(s) name another agent's options, so none is sent: ${notOurs.join(', ')}`,

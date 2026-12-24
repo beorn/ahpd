@@ -178,6 +178,35 @@ describe('a capture line that carries a credential', () => {
     expect(readFileSync(at, 'utf8')).not.toContain('sesame');
   });
 
+  it('writes a sign-in code as redacted, sent by its command or as an operation\'s input, and another operation\'s input as it came', () => {
+    const write = writerFor(at);
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'x-ahpd/agents/loginCode', params: { id: 'mine', code: '4/0Ab-sesame' } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'x-ahpd/invokeOperation', params: { channel: 'x-ahpd-agents://', operationId: 'loginCode', target: { id: 'mine' }, input: { code: '4/0Ab-sesame' } } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'x-ahpd/invokeOperation', params: { channel: 'x-ahpd-agents://', operationId: 'check', target: { id: 'mine' }, input: { note: 'kept' } } })));
+    const [command, operation, other] = lines(at);
+    expect(command?.params).toEqual({ id: 'mine', code: '<redacted>' });
+    expect(operation?.params).toEqual({ channel: 'x-ahpd-agents://', operationId: 'loginCode', target: { id: 'mine' }, input: '<redacted>' });
+    expect(other?.params).toMatchObject({ input: { note: 'kept' } });
+    expect(readFileSync(at, 'utf8')).not.toContain('sesame');
+  });
+
+  it('writes the query of a verification or sign-in link as redacted, in an answer, a turn\'s error and a frame', () => {
+    const write = writerFor(at);
+    const link = 'https://accounts.google.com/v3/signin/continue?plt=FAKEplt-sesame&continue=https%3A%2F%2Fdevelopers.google.com%2F&authuser=0';
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 11, result: { verified: false, link, row: { id: 'mine' } } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', method: 'action', params: { action: { type: 'chat/error', turnId: 't1', part: { kind: 'error', error: { errorType: 'authRequired', message: 'Mine cannot answer.', _meta: { 'x-ahpd.link': link } } } } } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', method: 'root/progress', params: { progressToken: 'p', progress: 2, _meta: { 'x-ahpd.link': link } } })));
+    write(said(JSON.stringify({ jsonrpc: '2.0', id: 12, result: { link: 'not an address', other: link } })));
+    const [answer, error, frame, plain] = lines(at);
+    const kept = 'https://accounts.google.com/v3/signin/continue?<redacted>';
+    expect((answer?.result as Record<string, unknown>)['link']).toBe(kept);
+    expect(JSON.stringify(error)).toContain(`"x-ahpd.link":"${kept}"`);
+    expect(JSON.stringify(frame)).toContain(`"x-ahpd.link":"${kept}"`);
+    // A value that is not an address is left as it is; the rule is the key's.
+    expect((plain?.result as Record<string, unknown>)['link']).toBe('not an address');
+    expect(readFileSync(at, 'utf8').split('\n').slice(0, 3).join('\n')).not.toContain('sesame');
+  });
+
   it('writes an authorization, a channel payload and a list of certificates as VS Code redacts them', () => {
     const write = writerFor(at);
     write(said(JSON.stringify({ jsonrpc: '2.0', id: 3, result: { authorization: 'Negotiate sesame' } })));

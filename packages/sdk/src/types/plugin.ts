@@ -12,10 +12,11 @@
  * composes several contributions into one option object.
  */
 
+import type { ConversationBridge, ConversationCalls, ConversationPostOptions, Participant } from './conversations.js';
 import type { AutomationTriggerDefinition, CanvasState, ChatOrigin, ChatSummary, Icon } from '@microsoft/agent-host-protocol';
 import type { Logger } from '../log.js';
 
-import type { Agent } from './agent.js';
+import type { Agent, BoundTool } from './agent.js';
 import type { OperationChannel } from '../kinds/operations.js';
 import type { Engine, AgentOwner, ServedEngine } from './agents.js';
 import type { StartSession } from './automations.js';
@@ -287,6 +288,22 @@ export interface PluginStarts {
    */
   opens?: (uri: string) => Promise<boolean>;
   /**
+   * The host's conversations, set by the host where it serves them, and absent
+   * where it does not. `PluginHost`'s conversation methods end here.
+   */
+  conversations?: ConversationCalls;
+  /**
+   * Cross-plugin contributions folded by slot name, set by the fold so every
+   * plugin can read contributions from other plugins after `apply` finishes.
+   */
+  slots?: Readonly<Record<string, readonly unknown[]>>;
+  /**
+   * Where a plugin sets what a participant of its own kind reaches, set by
+   * the host once it exists. Absent until then, so a plugin that asks too
+   * early is told.
+   */
+  seats?: { setReach(participant: string, reach: readonly string[]): void };
+  /**
    * The folders this plugin said are its own, with `registerFolder`.
    *
    * A session of this plugin placed or started in one of them, or under it,
@@ -368,7 +385,12 @@ export interface PluginChannel {
   /** A client stopped watching every URI on the scheme: it unsubscribed or disconnected. */
   left?(client: string): void;
   /** What a client shows for the channel, read when the host advertises it. */
-  describe?(): { title: string; description?: string };
+  describe?(): { title: string; description?: string; icon?: string };
+  /**
+   * Optional list presentation metadata (filters, search, sorts, display hints,
+   * open behaviour) advertised on `ahpd.channels` for list channels.
+   */
+  listMeta?(): Record<string, unknown>;
   /**
    * The kinds the channel holds, by name, read when the host advertises it:
    * each kind's title, description, schema and every operation in full. A
@@ -683,7 +705,8 @@ export type PortKey =
   | 'vault'
   | 'records'
   | 'commandParser'
-  | 'queuedMessageWithdrawal';
+  | 'queuedMessageWithdrawal'
+  | 'conversations';
 
 /**
  * What one port key holds.
@@ -896,6 +919,13 @@ export interface Alert {
   /** What it is about, as `<kind>:<id>`, which two alerts share to replace one another. */
   ref?: string;
   /**
+   * The id of the record's operation that acts on it, which a client draws as
+   * the alert's button, labelled with that operation's `label`. Shown only
+   * while the record's `operations` offers it, and run like any operation, so
+   * its grant is asked when it runs and nothing the button opens is on the row.
+   */
+  operation?: string;
+  /**
    * When it was raised, as an ISO time.
    *
    * The host sets it when an alert arrives without one, so a person can see
@@ -1010,6 +1040,24 @@ export interface ViewHandle {
  * line of npm's own error, without a newline.
  */
 export type InstallAnswer = { version: string } | { error: string };
+
+/**
+ * What a person who owns a plugin's record may do, as `ownerGrants` answers it.
+ *
+ * The four things a check of a write reads, and nothing more: no token, no
+ * key scope, no folders. A plugin asks `can` the questions it would ask of
+ * the caller, and the host answers from the file, as it answers the person.
+ */
+export interface OwnerGrants {
+  /** The id on their record. */
+  readonly id: string;
+  /** The roles they hold, as the host holds them now. */
+  readonly roles: readonly string[];
+  /** The teams and projects they belong to, as written. */
+  readonly memberships: readonly string[];
+  /** Whether they may do that. */
+  can(grant: Grant): boolean;
+}
 
 /**
  * What a plugin registers a subject's grants as.
@@ -1222,6 +1270,40 @@ export interface PluginHost extends PluginContext {
    */
   agentOwners(): ReadonlyMap<string, AgentOwner | undefined>;
   /**
+   * What the owner of one of this plugin's records may do, read when called.
+   *
+   * The question a plugin asks before it acts for a record's owner who is not
+   * the caller, such as a bot whose talk is somebody else's: the host answers
+   * the owner as it answers whom a session acts for. A person is their id,
+   * roles, memberships and grants - the person this process met, else the one
+   * the users file names. A `root:` or `plugin:` owner is `'host'`, which may
+   * do anything here, and so is every owner on a host with no users directory.
+   *
+   * Nothing for an owner the host cannot answer for: a person the users file
+   * does not name, and a `team:` or `project:` owner, whose grants are not one
+   * person's. A plugin refuses on nothing, as every caller of the host does.
+   *
+   * The answer carries no token and nothing else of the principal: a plugin is
+   * told what an owner may do, never how to sign in as them.
+   *
+   * Optional, so a host built before it is still a host: a plugin that finds it
+   * absent refuses as it would refuse nothing.
+   */
+  ownerGrants?(owner: Owner): Promise<OwnerGrants | 'host' | undefined>;
+  /**
+   * The tools work with no session behind it may run, acting for an owner.
+   *
+   * The list `/mcp` offers that owner: every tool that says `sessionless:
+   * true` and every connector action, less what the owner's grants refuse. A
+   * plugin runs a step for someone outside any session, such as a flow
+   * answering a WhatsApp conversation, and the tools act for that someone.
+   *
+   * Built for one owner and one piece of work, never kept, so a grant taken
+   * away stops the next call. Empty for an owner the host cannot answer for,
+   * as `ownerGrants` answers nothing for one, and on a host built before it.
+   */
+  toolsFor?(owner: Owner): Promise<BoundTool[]>;
+  /**
    * The hosts that joined this one, and the socket a session in one runs on.
    *
    * The daemon's own registry, read-only: which nodes exist is `ahpd node`'s
@@ -1326,6 +1408,59 @@ export interface PluginHost extends PluginContext {
    */
   sessionOwner(uri: string): Promise<Owner | undefined>;
   /**
+   * The participants of one of the host's conversations, where it has one of
+   * this plugin's participant kinds or this plugin owns its bridge.
+   */
+  conversationParticipants(uri: string): Promise<Participant[] | undefined>;
+  /**
+   * The last messages of a conversation this plugin participates in or bridges,
+   * oldest first, each the protocol's turn with `ahpd.participant` on its message.
+   */
+  conversationMessages(uri: string, last?: number): Promise<Record<string, unknown>[]>;
+  /**
+   * Post into a conversation as a participant of this plugin's kind (or any
+   * participant of a conversation this plugin bridges), and answer the turn's id.
+   */
+  conversationPost(uri: string, participant: string, text: string, options?: ConversationPostOptions): Promise<string>;
+  /**
+   * Change what one of a conversation's participants says of its speaking and
+   * reading. Allowed for participants of this plugin's kind, or any participant
+   * in a conversation this plugin bridges.
+   */
+  conversationSetParticipant(uri: string, participant: string, fields: Pick<Participant, 'reads' | 'speaks'>): Promise<void>;
+  /**
+   * Replace the full participant list of a conversation whose bridge this plugin owns.
+   */
+  conversationSetParticipants(uri: string, participants: readonly Participant[]): Promise<void>;
+  /**
+   * Attach a transport bridge to a conversation, returning a disposer that detaches it.
+   */
+  conversationAttachBridge(uri: string, bridge: ConversationBridge): () => void;
+  /** The conversations, by session URI, whose participants name this one of this plugin's kinds. */
+  conversationsWith(participant: string): Promise<string[]>;
+  /**
+   * Read all cross-plugin contributions folded into a named slot (such as
+   * `'messaging.platform'`). Returns an empty array if nothing was contributed.
+   */
+  contributions<T = unknown>(slot: string): readonly T[];
+  /**
+   * What the sessions that speak for one participant of this plugin's own
+   * kind may reach in the host's session tools, beyond their own sessions.
+   * Each entry is `owner`, for the owner's own sessions, or a participant of
+   * this plugin's kind of the same owner, for that participant's sessions.
+   * One way: what it reaches does not reach it back. An empty list, the
+   * default, reaches nothing else. Held in memory: set it again for each
+   * participant when the plugin starts.
+   */
+  seatReaches(participant: string, reach: readonly string[]): Promise<void>;
+  /**
+   * The owner a plugin's session acts for, as its plugin named it under
+   * `ahpd.actsFor`, or nothing: a session that names none, and one this host
+   * cannot open, as `sessionOwner` answers. A plugin that tells a session's
+   * owner, such as push, tells this owner as well.
+   */
+  sessionActsFor?(uri: string): Promise<Owner | undefined>;
+  /**
    * Whether this host can open the session at a URI, under that name: it runs
    * now, or its catalogue restores it.
    *
@@ -1411,6 +1546,14 @@ export interface PluginHost extends PluginContext {
    *
    * One connection per call, and it is the plugin's to close. Every one still
    * open when the daemon raises `stopping` is closed for it.
+   *
+   * A session the plugin makes on it with `createSession` is the plugin's, as
+   * `plugin:<name>`, and acts as the host. Name a `user:` or `root:` owner
+   * under `ACTS_FOR_META` (`ahpd.actsFor`) in the request's `_meta`, and the
+   * session acts for that owner instead: each turn the plugin or nobody sent
+   * there is checked with that owner's grants, folders and policies, a session
+   * made from it acts for them too, and a restart keeps it. An owner the host
+   * cannot answer for, a team or a project among them, refuses the create.
    *
    * Available from `listening` on, which is once a host has been built over
    * this plugin. A plugin that asks while `apply` runs is told rather than
@@ -1658,6 +1801,26 @@ export interface PluginHost extends PluginContext {
    * database several daemons share moves every plugin's records with one call.
    */
   registerRecords(store: PortOf<'records'>, when?: 'replace'): void;
+  /**
+   * Set `HostOptions.conversations`, or take the daemon's over with `'replace'`.
+   *
+   * The store a conversation's participants and messages are kept in, so a
+   * plugin over sqlite or a database several daemons share moves every
+   * conversation with one call.
+   */
+  registerConversations(store: PortOf<'conversations'>, when?: 'replace'): void;
+  /**
+   * Declare an additional participant kind prefix (such as `'contact'`) that
+   * this plugin answers for in conversations, besides its own plugin name.
+   * Cannot claim `'user'` or `'team'`.
+   */
+  registerParticipantKind(kind: string): void;
+  /**
+   * Contribute a typed value into a named cross-plugin slot (such as
+   * `'messaging.platform'`). Other plugins read all folded contributions for
+   * that slot via `contributions(slot)` after `apply` completes.
+   */
+  contribute<T = unknown>(slot: string, value: T): void;
   /**
    * Set `HostOptions.commandParser`, or take the daemon's over with `'replace'`.
    *
@@ -2204,6 +2367,8 @@ export interface Contribution {
    * on every tool list and every call.
    */
   bindings?: ServedBindings;
+  /** Cross-plugin values contributed via `contribute(slot, value)`, grouped by slot name. */
+  slots?: Record<string, unknown[]>;
 }
 
 /** One plugin that was resolved and imported, before or after it was applied. */

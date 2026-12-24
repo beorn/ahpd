@@ -27,7 +27,7 @@ it('answers provider cofold with the settings a session may carry', () => {
   // session reasoning is a session control under the agent's provider, with
   // the effort a chat may set for itself after the mode. The cases for them
   // are `agent-cofold-modes.test.ts`.
-  expect(Object.keys(properties(agent))).toEqual(['instructions', 'cofold.reasoning', 'permissionMode', 'effortLevel']);
+  expect(Object.keys(properties(agent))).toEqual(['instructions', 'cofold.reasoning', 'permissionMode', 'sandboxEnabled', 'effortLevel']);
   expect(properties(agent)).not.toHaveProperty('model');
 });
 

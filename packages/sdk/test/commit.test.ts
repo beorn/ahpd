@@ -381,9 +381,9 @@ describe('what a resource target may name', () => {
     const { repo, dir } = nested();
     symlinkSync(join(repo, 'top.txt'), join(dir, 'link.txt'));
     const refused = 'That file is not in this directory.';
-    await expect(operate(dir, 'discard', `file://${repo}/sub/../top.txt`)).rejects.toThrow(refused);
-    await expect(operate(dir, 'discard', `file://${repo}/sub/%2E%2E/top.txt`)).rejects.toThrow(refused);
-    await expect(operate(dir, 'discard', `file://${dir}/link.txt`)).rejects.toThrow(refused);
+    await expect(operate(dir, 'discard-changes', `file://${repo}/sub/../top.txt`)).rejects.toThrow(refused);
+    await expect(operate(dir, 'discard-changes', `file://${repo}/sub/%2E%2E/top.txt`)).rejects.toThrow(refused);
+    await expect(operate(dir, 'discard-changes', `file://${dir}/link.txt`)).rejects.toThrow(refused);
     expect(porcelain(repo)).toContain(' M top.txt');
     expect(porcelain(repo)).toContain(' M sub/inside.txt');
   });
@@ -399,10 +399,10 @@ describe('what a resource target may name', () => {
 
   it('discards a file inside the folder and refuses the folder itself', async () => {
     const { repo, dir } = nested();
-    const said = await operate(dir, 'discard', `file://${dir}/inside.txt`);
+    const said = await operate(dir, 'discard-changes', `file://${dir}/inside.txt`);
     expect(said?.message).toContain('inside.txt');
     expect(porcelain(repo)).toBe(' M top.txt');
-    await expect(operate(dir, 'discard', `file://${dir}`)).rejects.toThrow();
+    await expect(operate(dir, 'discard-changes', `file://${dir}`)).rejects.toThrow();
   });
 });
 
@@ -502,14 +502,16 @@ describe('the whole changeset as a target', () => {
     return { repo, dir: join(repo, 'sub') };
   };
 
-  it('offers stage, unstage and discard on one file and on the whole changeset', async () => {
+  it('offers stage and unstage on one file and on the whole changeset, and one discard for each', async () => {
     const { dir } = nested();
     const source = gitChanges();
     await source.refresh?.(dir);
     const offered = source.operations?.(dir, 'ahp-session:/s', 'uncommitted', {}) ?? [];
-    for (const id of ['stage', 'unstage', 'discard']) {
+    for (const id of ['stage', 'unstage']) {
       expect(offered.find((one) => one.id === id)?.scopes).toEqual(['resource', 'changeset']);
     }
+    expect(offered.find((one) => one.id === 'discard')?.scopes).toEqual(['changeset']);
+    expect(offered.find((one) => one.id === 'discard-changes')?.scopes).toEqual(['resource']);
     expect(offered.find((one) => one.id === 'discard')?.confirmation).toBe('Discard these changes? This cannot be undone.');
   });
 
@@ -558,9 +560,9 @@ describe('the whole changeset as a target', () => {
     expect(existsSync(join(dir, 'second.txt'))).toBe(true);
   });
 
-  it('still refuses a folder named as a resource for discard', async () => {
+  it('still refuses a folder named as a resource for discard-changes', async () => {
     const { dir } = nested();
-    await expect(operate(dir, 'discard', `file://${dir}`)).rejects.toThrow('That operation takes one file, not a folder.');
+    await expect(operate(dir, 'discard-changes', `file://${dir}`)).rejects.toThrow('That operation takes one file, not a folder.');
   });
 });
 

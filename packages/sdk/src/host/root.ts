@@ -722,7 +722,7 @@ export function createRoot(ctx: HostContext): Root {
    * The title is the scheme where the channel does not describe itself.
    * Absent when no plugin serves one, as `ahpd.resourceProviders` is.
    */
-  const advertisedChannels = (locale?: string): { scheme: string; title: string; description?: string; grant: string; kinds?: Record<string, unknown>; operations?: unknown[]; filters?: { field: string; type: string; channel?: string }[] }[] | undefined => {
+  const advertisedChannels = (locale?: string): (Record<string, unknown> & { scheme: string; title: string; description?: string; icon?: string; grant: string; kinds?: Record<string, unknown>; operations?: unknown[]; filters?: { field: string; type: string; channel?: string }[] })[] | undefined => {
     const served = Object.values(options.channels ?? {});
     if (served.length === 0) return undefined;
     return served.map(({ scheme, channel }) => {
@@ -730,10 +730,13 @@ export function createRoot(ctx: HostContext): Root {
       const kinds = typeof channel.kinds === 'function' ? channel.kinds(locale) : undefined;
       const operations = typeof channel.listOperations === 'function' ? channel.listOperations(locale) : undefined;
       const filters = typeof channel.filters === 'function' ? channel.filters() : undefined;
+      const listMeta = typeof channel.listMeta === 'function' ? channel.listMeta() : undefined;
       return {
+        ...(listMeta ?? {}),
         scheme,
         title: said?.title ?? scheme,
         ...(said?.description === undefined ? {} : { description: said.description }),
+        ...(said?.icon === undefined ? {} : { icon: said.icon }),
         grant: channel.grant,
         ...(kinds === undefined ? {} : { kinds }),
         ...(operations === undefined || operations.length === 0 ? {} : { operations }),
@@ -918,6 +921,8 @@ export function createRoot(ctx: HostContext): Root {
       // The host's list for the one connection asking: an agent it may not
       // use is listed with no models.
       agents: connection === undefined ? held.agents : ctx.agentsFor(connection, held.agents),
+      // And the terminals it may see: one another person owns is left off.
+      ...(connection === undefined || held.terminals === undefined ? {} : { terminals: ctx.terminalsFor(connection, held.terminals) }),
       config: {
         schema: { ...config.schema, properties: reads ? offered : Object.fromEntries(Object.entries(offered).filter(([key]) => !daemonHeld(key))) },
         values,

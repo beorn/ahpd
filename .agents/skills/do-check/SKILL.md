@@ -10,6 +10,7 @@ The reference is VS Code, at `/github/externals/vscode`, read but never imported
 ## Two repositories
 
 `ahpd` checks what a change asks of the host, `ahpc` what it asks of the client; they are separate because they share no package. A protocol change usually bears on both and is checked twice: once for what the host must serve, once for what the client must read. This skill is the same file in both, so a change to it is copied across before the pass ends.
+
 ## Where the reference is
 
 `REFERENCE.md` is the entry to both outside things: the clone, which it says how to make, and the protocol repository behind the vendored snapshot, the authority on what an action means.
@@ -36,7 +37,7 @@ Every item carries both files: the one that settles it and the one it would chan
 
 ## What a pass writes down
 
-The order is the order of work, so the next pass reads a decision rather than re-derives it.
+The order is the order of work, so the next pass reads a decision rather than re-derives it. Assign every reviewed change to exactly one bucket below; if you cannot verify both its upstream reference and its local destination, place it in **Left open**.
 
 - **Taken**: what this repository will now do.
 - **Read and not taken**: what was read and is not being done, each with its reason and reference - the list that keeps the next pass cheap.
@@ -69,4 +70,4 @@ The pass is written under `.project/review/` with the file references above; acc
 | the revisions last read against | `REFERENCE.md` at the repository root, updated at the end of a pass |
 | a decision, or a plan | `.project/decisions/` and `.project/plans/`, by the `do-spec` skill |
 
-One review file means one pass, dated the day it was made, never edited to hide what it said. A pass takes its number from `UPSTREAM.md`: read the last one there and use the next.
+One review file means one pass, dated the day it was made. Never edit an existing review file to erase or revise past findings; record later updates in a new pass or follow-up note instead. A pass takes its number from `UPSTREAM.md`: read the last one there and use the next.

@@ -39,7 +39,7 @@ interface Node {
   methods: Map<string, PluginMethod>;
 }
 
-const node = (configDir: string, owners: Map<string, Owner>, hasUsers: boolean): Node => {
+const node = (configDir: string, owners: Map<string, Owner>, hasUsers: boolean, actsFor = new Map<string, Owner>()): Node => {
   const handlers = new Map<EventName, EventHandler[]>();
   const methods = new Map<string, PluginMethod>();
   let heard: ((message: Record<string, unknown>) => void) | undefined;
@@ -64,6 +64,7 @@ const node = (configDir: string, owners: Map<string, Owner>, hasUsers: boolean):
     registerMethod: (name: string, method: PluginMethod) => { methods.set(name, method); },
     registerClose: () => {},
     sessionOwner: async (uri: string) => owners.get(uri),
+    sessionActsFor: async (uri: string) => actsFor.get(uri),
     connect: () => ({
       send: () => {},
       notify: () => {},
@@ -113,12 +114,13 @@ const up = async (
   owners: Map<string, Owner>,
   hasUsers: boolean,
   options: Record<string, unknown> = {},
+  actsFor = new Map<string, Owner>(),
 ): Promise<Node & { sent: { to: string }[]; pushed: string[] }> => {
   const dir = (loose ??= mkdtempSync(join(tmpdir(), 'ahpd-push-audience-')));
   writeFileSync(join(dir, 'push-devices.json'), JSON.stringify(said, null, 2));
   const { sent, pushed, request } = service();
   vi.stubGlobal('fetch', request);
-  const made = node(dir, owners, hasUsers);
+  const made = node(dir, owners, hasUsers, actsFor);
   apply(made.host, options);
   await made.fire({ type: 'listening', runtime: 'node', host: '127.0.0.1', port: 9187, guarded: false });
   await settle();
@@ -148,6 +150,13 @@ it('on a host with people, tells the devices of the session\'s owner and nobody 
   expect(world.sent.map((one) => one.to)).toEqual(['ExponentPushToken[ana]']);
   await waiting(world, 'echo:/two');
   expect(world.sent.map((one) => one.to)).toEqual(['ExponentPushToken[ana]', 'ExponentPushToken[bo]']);
+});
+
+it('on a host with people, tells the devices of the owner a plugin\'s session acts for, such as a bot\'s private session', async () => {
+  // The bot plugin's session, which acts for Bo, the bot's owner: Bo is asked.
+  const world = await up(PHONES, new Map([['bot-chat:/private', 'plugin:bot']]), true, {}, new Map([['bot-chat:/private', 'user:bo']]));
+  await waiting(world, 'bot-chat:/private');
+  expect(world.sent.map((one) => one.to)).toEqual(['ExponentPushToken[bo]']);
 });
 
 it('on a host with people, tells nobody of a session the host names no owner for', async () => {

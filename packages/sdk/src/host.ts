@@ -84,6 +84,9 @@ import { createChangesets } from './host/changesets.js';
 import { createFacts } from './host/facts.js';
 import { createArtifactIntegrations } from './host/artifactintegrations.js';
 import { createClientArtifactRegistry } from './host/clientartifactintegrations.js';
+import { createConversations } from './host/conversations.js';
+import { conversationAgent, CONVERSATION_PROVIDER } from './conversations/agent.js';
+import type { ConversationLive } from './conversations/agent.js';
 import { createOwners } from './host/owners.js';
 import { createMachines } from './host/machines.js';
 import { createSessionConfig } from './host/sessionconfig.js';
@@ -214,7 +217,7 @@ function heldPrincipal(who: Principal): Principal {
 const PORTS = [
   'resources', 'terminals', 'changes', 'directories', 'worktrees',
   'github', 'automations', 'sessions', 'diagnostics', 'computers', 'containers', 'usage', 'policies', 'vault', 'records',
-  'commandParser',
+  'commandParser', 'conversations',
 ] as const satisfies readonly (keyof HostOptions)[];
 
 export function createHost(options: HostOptions): Host {
@@ -263,6 +266,24 @@ export function createHost(options: HostOptions): Host {
   const problem = agentsProblem(options.agents);
   if (problem !== undefined) throw new Error(problem);
   for (const agent of options.agents) agents.set(agent.provider, agent);
+  /*
+   * The host's own group agent, served where the host was given a group
+   * store: a session with no model whose participants are people, bots and
+   * a plugin's contacts. Its id is the host's, so an agent that takes it is
+   * refused rather than shadowed.
+   */
+  const openConversations = new Map<string, ConversationLive>();
+  const conversationsServed = options.conversations === undefined ? undefined : conversationAgent(options.conversations, {
+    live: openConversations,
+    bridgeOf: (uri) => ctx.conversations?.bridgeOf(uri),
+    problem: (line) => { ctx.log.warn(line); },
+    heard: (message) => { void ctx.fire({ type: 'conversation_message', ...message }); },
+    made: (session, participants) => { void ctx.fire({ type: 'participants_changed', session, participants }); },
+  });
+  if (conversationsServed !== undefined) {
+    if (agents.has(CONVERSATION_PROVIDER)) throw new Error(`${CONVERSATION_PROVIDER} is the host's conversation agent, and an agent of the same id cannot be served beside it.`);
+    agents.set(CONVERSATION_PROVIDER, conversationsServed);
+  }
   /**
    * Every directory any backend catalogues, plus the host's own.
    *
@@ -377,6 +398,8 @@ export function createHost(options: HostOptions): Host {
   /** How a person may use each chat whose maker said, and the tools it alone is offered. */
   const chatInteractivity = new Map<string, 'full' | 'read-only' | 'hidden'>();
   const chatTools = new Map<string, string[]>();
+  /** The chats a plugin started, and which plugin. */
+  const pluginChats = new Map<string, string>();
   /** The chats a client is giving a workspace to, while each move runs. */
   const chatWorkspaceMoves = new Set<string>();
   /** The title each chat's backend said last, so a move of it is noticed. */
@@ -847,6 +870,10 @@ export function createHost(options: HostOptions): Host {
     }
     if (action.type === 'root/agentsChanged') {
       return { ...envelope, action: { ...action, agents: agentsFor(connection, action.agents) } };
+    }
+    // A terminal one person owns is on their list, and on nobody else's.
+    if (action.type === 'root/terminalsChanged') {
+      return { ...envelope, action: { ...action, terminals: ctx.terminalsFor(connection, action.terminals) } };
     }
     if (action.type !== 'root/configChanged') return envelope;
     const config = (typeof action.config === 'object' && action.config !== null ? action.config : {}) as Record<string, unknown>;
@@ -1923,7 +1950,7 @@ export function createHost(options: HostOptions): Host {
     ],
     replayable, releaseActiveClientForSession, attachWatch, projectActionForClient, claims, agents, first: options.agents[0], connections, clientsChanged, relays: new Map(), windows: new Map(), tcpOpen: { total: 0, people: new Map() }, diskUsage: { scans: new Map(), slot: slotted(2), kept: new Map(), queues: new Map() }, holders, sessions, byChat, subagents, owners, names,
     leadOf, wheres, worktrees, worktreeOf, githubFacts, kept, offered, decided, about, terminals,
-    madeFrom, withoutSourceContext, chatInteractivity, chatTools, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
+    madeFrom, withoutSourceContext, chatInteractivity, chatTools, pluginChats, chatWorkspaceMoves, origins, births, moves, listedMeta, browsable, broadcast, presence, beside, marks, lives, lifeOf, restarting, relaunches: new Map(), chatRelaunches: new Map(), baselineCheckpoints: new Map(), resumedTurns: new Map(), ownTurns: new Map(), cancelledTurns: new Map(), learned, starting,
     logs, detached, refuse,
     serverSeq: 0,
     closed: false, shutdown: () => host.close(), refusing: undefined, bareSessions: new Set<string>(), sessionTokens: sessionTokens(), startedWorkspaceless: new Set<string>(), commandTurns: new Set<string>(), described, links,
@@ -1959,6 +1986,7 @@ export function createHost(options: HostOptions): Host {
     heldStates: states as ReadonlyMap<string, HeldState>,
     asks,
     letStateGo,
+    seatReach: new Map<string, ReadonlySet<string>>(),
   } as HostContext;
   // What becomes of a client silent after a ping, from the host's own option:
   // set here because `accept` is where it is read.
@@ -1975,6 +2003,8 @@ export function createHost(options: HostOptions): Host {
   // Before any area is built, because everything a person or a backend does
   // goes out through `emit`, which folds into this stream on the way.
   ctx.sessionEvents = createSessionEvents(ctx);
+  // Before the areas, which hand a plugin its conversation calls as they start.
+  if (options.conversations !== undefined) ctx.conversations = createConversations(ctx, options.conversations, openConversations);
   Object.assign(ctx, createTelemetry(ctx));
   // Each MCP server's log, which is a channel of its own rather than a second
   // destination for the host's.
@@ -2465,6 +2495,8 @@ export function createHost(options: HostOptions): Host {
 
   const host: Host = {
     clients,
+    ownedTerminal: (asked) => ctx.ownedTerminal(asked),
+    progress: (owner, frame) => { ctx.progressTo(owner, frame); },
     /*
      * In arrival order, which is the order the set iterates in.
      *
@@ -2507,6 +2539,8 @@ export function createHost(options: HostOptions): Host {
      */
     sessionlessTools: (caller) => ctx.sessionlessTools(caller),
     whose: (token) => ctx.sessionTokens.whose(token),
+    // The one answer the host gives for an owner, asked again at each call.
+    actingFor: (owner) => ctx.actingFor(owner),
     replace: (folded) => {
       /*
        * A port or a scheme the host was built over is not swapable while
@@ -2532,6 +2566,8 @@ export function createHost(options: HostOptions): Host {
        */
       const next = new Map<string, Agent>();
       for (const agent of folded.agents) next.set(agent.provider, agent);
+      // The host's own conversation agent stays, as the store it serves stays.
+      if (conversationsServed !== undefined) next.set(CONVERSATION_PROVIDER, conversationsServed);
       for (const [provider, agent] of agents) {
         if (!next.has(provider) && runningOn(provider)) next.set(provider, agent);
       }
@@ -2622,6 +2658,10 @@ export function createHost(options: HostOptions): Host {
       // And the messages queued on them while it was off run now, a sleeping
       // session woken for them.
       await ctx.runQueues(provider);
+    },
+    probeAgain: (provider) => {
+      const agent = agents.get(provider);
+      if (agent !== undefined && !ctx.closed) probeAgent(agent);
     },
     connections: () => connections.size,
     localeOf: ctx.localeOf,

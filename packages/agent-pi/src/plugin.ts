@@ -98,10 +98,16 @@ const serverNamesOf = (record: string, value: unknown): string[] => {
   return value as string[];
 };
 
+/** What the one field of a reference says, so a form can say it. */
+const REFERENCE_SAYS = {
+  fromEnv: "The name of a variable in the daemon's own environment, whose value is used.",
+  $secret: 'The name of a secret in the vault, such as host:NAME.',
+} as const;
+
 /** A value read from somewhere else: `{ "$secret": "<name>" }` or `{ "fromEnv": "<VAR>" }`, as a Claude record's `env` takes one. */
 const REFERENCE = (keyword: '$secret' | 'fromEnv'): Record<string, unknown> => ({
   type: 'object',
-  properties: { [keyword]: { type: 'string' } },
+  properties: { [keyword]: { type: 'string', description: REFERENCE_SAYS[keyword] } },
   required: [keyword],
   additionalProperties: false,
 });

@@ -1,5 +1,6 @@
 /** The protocol server: channels, subscriptions and requests. */
 
+import type { ConversationStore } from './conversations.js';
 import type { ServedList } from './lists.js';
 import type { AnnotationsAction, AnnotationsState, ProjectInfo, ToolDefinition, ToolResultContent } from '@microsoft/agent-host-protocol';
 import type { LogLevel } from '../log.js';
@@ -31,7 +32,7 @@ import type { SessionTokenHolder } from '../session-tokens.js';
 import type { ComputerPort, HandedAgent, NestedStart, NestedStarted } from './computers.js';
 import type { ContainerPort } from './containers.js';
 import type { ClientPlugins } from './clientplugins.js';
-import type { Usage } from './usage.js';
+import type { Owner, Usage } from './usage.js';
 import type { MinuteMeter } from '../usage/minute.js';
 import type { Policies } from './policies.js';
 import type { PayOrder } from '../usage/charge.js';
@@ -730,6 +731,16 @@ export interface HostOptions {
    */
   usage?: Usage;
   /**
+   * Where the host's conversations are kept: each conversation's head, its
+   * participants and its messages.
+   *
+   * The host serves its `conversation` agent only where this is set.
+   * `memoryConversations()` ships with this package; the daemon hands it a
+   * file store, and a plugin that keeps conversations in a database takes it
+   * over with `registerConversations`.
+   */
+  conversations?: ConversationStore;
+  /**
    * What each key used in this minute, which a `minute` limit reads.
    *
    * The same meter the usage store is given, made by the daemon, so the figures
@@ -1123,12 +1134,10 @@ export interface HostOptions {
   /**
    * How long a call a client runs may wait before the host calls it failed.
    *
-   * A client's tool call blocks the turn that made it, and a client that has
-   * gone quiet without going away would block it for ever, so there is a limit
-   * and this is where a deployment sets it. Unset is ten minutes; zero is no
-   * limit at all, for a deployment that would rather wait than cut a slow
-   * client off. Handed to each backend on `Start`, because the backend is what
-   * holds the call.
+   * A client's tool call blocks the turn that made it; a deployment that wants
+   * a limit sets it here in milliseconds. Unset is zero (no limit at all).
+   * Handed to each backend on `Start`, because the backend is what holds the
+   * call.
    */
   clientToolTimeoutMs?: number;
   /**
@@ -2066,6 +2075,13 @@ export interface ToolCall {
    * host with no users directory, where there is nobody to ask.
    */
   mayOpen(session: string): boolean;
+  /**
+   * Tell the host that `tool` was refused `session`, a session the call named
+   * and `mayOpen` shut, so the host writes one `access deny` line for it.
+   * Optional, so a host built by hand need not log. A session a listing only
+   * leaves out is not told, so a listing writes no line for each row.
+   */
+  refused?(session: string, tool: string): void;
   /** The chats of a running session, the default first. Empty for one that is not running. */
   chats(session: string): { resource: string; title: string }[];
   /**
@@ -2750,6 +2766,17 @@ export interface Host {
    */
   whose(token: string): SessionTokenHolder | undefined;
   /**
+   * Whom work for an owner acts for: the host itself, a person, or nothing.
+   *
+   * The answer a host tool call and a model gateway token get for a session's
+   * owner, handed to the daemon so a plugin can ask it about the owner of one
+   * of its records. A `root:` or `plugin:` owner, and no owner at all, is the
+   * host. A `user:` owner is the person this process met, else the one the
+   * users file names. Anybody else - a person the file does not name, a team,
+   * a project - is nothing, which every caller refuses on.
+   */
+  actingFor(owner: Owner | undefined): Promise<{ root: true } | { principal: Principal } | undefined>;
+  /**
    * Take a new fold of the options, keeping every open session.
    *
    * The options a host is built over are what a daemon folds its plugins into,
@@ -2802,6 +2829,14 @@ export interface Host {
    */
   agentTurnedOn(agent: Agent | string): Promise<void>;
   /**
+   * Ask one served agent what it offers again, now, and publish the answer:
+   * its models, its commands, its customizations and its account, as at a
+   * start. For an agent whose sign-in or install just ended well, so a
+   * client's page shows what it offers without a session opening it first.
+   * A provider this host does not serve is nothing to ask.
+   */
+  probeAgain(provider: string): void;
+  /**
    * Say that a restart is what puts the configuration in force.
    *
    * The root's config carries the read-only value `ahpd.restartNeeded: true`
@@ -2836,4 +2871,71 @@ export interface Host {
    * the stores are closed.
    */
   close(): Promise<void>;
+
+  /**
+   * Open a terminal of the host's own for one person, running one shell line.
+   *
+   * The terminal is on the root's list and its channel can be subscribed to,
+   * typed into and disposed, but only by its owner, the root connection and a
+   * holder of `*:*`; on a host with no users directory, by anybody, as every
+   * terminal is. It stays once its line exits, so what it wrote can be read,
+   * until `dispose`. Nothing on a host with no terminal store, or one that is
+   * closing.
+   */
+  ownedTerminal(asked: OwnedTerminalOptions): OwnedTerminal | undefined;
+
+  /**
+   * Send one `root/progress` frame to the connections that may see the
+   * terminals `owner` owns: theirs, the root connection's, and those of a
+   * holder of `*:*`; on a host with no users directory, every connection.
+   */
+  progress(owner: Principal | undefined, frame: ProgressFrame): void;
+}
+
+/** What `Host.ownedTerminal` opens a terminal with. */
+export interface OwnedTerminalOptions {
+  /** The terminal's title. */
+  name: string;
+  /** The shell line it runs, once, and exits. */
+  command: string;
+  /** The shell the line runs in, absolute. The store's own choice when absent. */
+  shell?: string;
+  /** Variables over the store's own allowlist. */
+  env?: Readonly<Record<string, string>>;
+  /** Whose it is. Nobody is the root connection's, or anybody's on a host with no users directory. */
+  owner: Principal | undefined;
+  /** The client that asked, which holds the terminal's claim. */
+  client: string;
+}
+
+/** A terminal `Host.ownedTerminal` opened. */
+export interface OwnedTerminal {
+  /** Its channel, which the root's list names. */
+  uri: string;
+  /** Hear each piece of what it writes, escape sequences and all. */
+  onData(listen: (data: string) => void): void;
+  /** Its exit code once its process goes, or `undefined` when it gave none. */
+  exited: Promise<number | undefined>;
+  /** End its process and every process in its group at once. */
+  end(): void;
+  /**
+   * Type one secret line and Enter into it: `\r` under a pseudoterminal, `\n`
+   * on pipes. From then on the terminal writes `<secret>` wherever its output
+   * holds the text, in what it keeps and what it sends, before the text is
+   * typed. Throws, and types nothing, where the terminal cannot hide a value
+   * or has exited. Nothing is said of the text: no log line, no action.
+   */
+  typeHidden(text: string): void;
+  /** Take it off the host: its process, its channel, its place on the list and its owner. */
+  dispose(): void;
+}
+
+/** One `root/progress` frame, less the channel, which is the root's. */
+export interface ProgressFrame {
+  progressToken: string;
+  progress: number;
+  /** Present on the last frame, equal to `progress`. */
+  total?: number;
+  message?: string;
+  _meta?: Record<string, unknown>;
 }

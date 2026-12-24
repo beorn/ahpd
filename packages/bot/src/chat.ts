@@ -123,6 +123,8 @@ export interface ChatMessage {
   turnId: string;
   /** What was said. */
   text: string;
+  /** Any attachments sent with the message, forwarded to the back session. */
+  attachments?: MessageAttachment[];
   /**
    * The id of the client's steering message this is, where it is one. Whoever
    * answers says with `steeringSent` that it is sending the message on, and
@@ -571,6 +573,10 @@ const talkFor = (start: Start): { owner: Owner | undefined } | undefined => {
  * resumed one alike, and `cancelled` as its `onCancel`. `fronts` holds every
  * chat's handle by its chat URI while the chat is open, so a Back reaches its
  * Front with no message of the person's waiting.
+ *
+ * `self` is the bot plugin's own name: its own connection makes each bot's
+ * private session, and reads every bot as the plugin that keeps them.
+ * `runsIn` answers an automation's run on a bot with its private session.
  */
 export function botChatAgent(
   configDir: string,
@@ -580,6 +586,8 @@ export function botChatAgent(
   talks?: Talks,
   fronts?: Map<string, TurnHandle>,
   tools?: ReturnType<typeof frontTools>,
+  self?: string,
+  runsIn?: Agent['runsIn'],
 ): Agent<Promise<Session>> {
   /**
    * One chat: the turns it holds and the bot it is a chat with.
@@ -750,7 +758,12 @@ export function botChatAgent(
           held.responseParts.push(part);
           held.asked.push({ id, part });
         }
-        else known.part = part;
+        else {
+          const at = held.responseParts.indexOf(known.part);
+          if (at >= 0) held.responseParts[at] = part;
+          else held.responseParts.push(part);
+          known.part = part;
+        }
         start.emit('chat', { type: 'chat/inputRequested', request: copy });
         return;
       }
@@ -790,7 +803,12 @@ export function botChatAgent(
           displayName,
         });
       }
-      else known.part = part;
+      else {
+        const at = held.responseParts.indexOf(known.part);
+        if (at >= 0) held.responseParts[at] = part;
+        else held.responseParts.push(part);
+        known.part = part;
+      }
       start.emit('chat', {
         type: 'chat/toolCallReady',
         turnId: held.id,
@@ -1185,7 +1203,14 @@ export function botChatAgent(
         finish(held, 'error', [{ kind: 'error', error: { errorType: 'noAgent', message: 'No agent found for session' } }]);
         return;
       }
-      handle.onMessage({ session: start.uri, chat: start.chatUri, bot: bot.id, turnId, text });
+      handle.onMessage({
+        session: start.uri,
+        chat: start.chatUri,
+        bot: bot.id,
+        turnId,
+        text,
+        ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+      });
     };
 
     /** The next turn sent while another was open, handed on once none is. */
@@ -1316,7 +1341,15 @@ export function botChatAgent(
         // https://github.com/microsoft/agent-host-protocol/blob/v1.0.0/types/channels-chat/reducer.ts#L369-L373
         return new Promise<boolean>((answer) => {
           steers.set(pendingId, { turn: held.id, message, answer });
-          handle.onMessage?.({ session: start.uri, chat: start.chatUri, bot: bot.id, turnId: held.id, text, steering: pendingId });
+          handle.onMessage?.({
+            session: start.uri,
+            chat: start.chatUri,
+            bot: bot.id,
+            turnId: held.id,
+            text,
+            ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+            steering: pendingId,
+          });
         });
       },
 
@@ -1433,6 +1466,7 @@ export function botChatAgent(
 
   return {
     provider: CHAT_PROVIDER,
+    ...(runsIn === undefined ? {} : { runsIn }),
     displayName: 'Bot chat',
     description: 'A chat with a bot. What you say is kept here; the bot answers through the work it is doing.',
 
@@ -1468,6 +1502,8 @@ export function botChatAgent(
         workingDirectory: bot.workspace,
         trusted: true,
         userSettings: false,
+        // A manager: every chat of the talk writes only in the bot's folder.
+        ...(bot.folderOnly === true ? { writesOnlyIn: bot.workspace } : {}),
         ...(bot.computer === undefined ? {} : { computer: bot.computer }),
         // A source is the bot's own machine, which every talk with it runs in
         // and its owner pays for; a named machine is shared, and kept for none.
@@ -1562,7 +1598,8 @@ export function botChatAgent(
        * one they may read but not talk to is the same answer: a talk is
        * `bot:chat`, apart from the read.
        */
-      const reader = start.reader;
+      // The bot plugin itself, making a bot's private session, reads every bot.
+      const reader = self !== undefined && start.reader?.plugin === self ? undefined : start.reader;
       // A plugin's own connection, such as the webhook's, is no person: it
       // talks for its callers, so it holds no talk of its own.
       const person = reader !== undefined && reader.plugin === undefined ? reader : undefined;

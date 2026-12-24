@@ -347,11 +347,20 @@ it('refuses a port that is not one, before anything is written', async () => {
   expect(existsSync(configFile)).toBe(false);
 });
 
-it('says why when every folder is answered No, and asks the folders again', async () => {
+it('writes an empty paths when every folder is answered No, and says a start refuses', async () => {
   put({ paths: ['/tmp/one'] });
-  const { said, answered } = await asked({ 'Serve /tmp/one?': ['n', 'y'] });
-  expect(said).toContain('Every folder was refused');
-  expect(answered.paths).toEqual(['/tmp/one']);
+  const { said, answered } = await asked({ 'Serve /tmp/one?': 'n' });
+  expect(said).toContain('No folder is served. ahpd start refuses until one is named');
+  expect(answered.paths).toEqual([]);
+  expect(read().paths).toEqual([]);
+});
+
+it('asks once about the start folder when none is named, and No writes an empty paths', async () => {
+  const { said, answered } = await asked({ [`Serve ${process.cwd()}?`]: 'n' });
+  // Asked once: a question is drawn as ◆ while it waits, and as ◇ once answered.
+  expect(said.split(`◆  Serve ${process.cwd()}?`)).toHaveLength(2);
+  expect(answered.paths).toEqual([]);
+  expect(read().paths).toEqual([]);
 });
 
 describe('what is on PATH', () => {

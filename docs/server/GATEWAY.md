@@ -190,7 +190,9 @@ The provider's key is the host's account, so nothing that picks or describes tha
 
 ## When a provider fails
 
-If the provider refuses the connection, or answers 429 or 5xx, and nothing has reached you yet, the call goes to the next entry. A provider that sends no status within 120 s is answered 504 and not retried, since it may still be doing the work. Once a byte has reached you, it is never retried. If you hang up between two entries, the next one is not called.
+If the provider refuses the connection, answers 429 or 5xx, or says its key has spent its credit, and nothing has reached you yet, the call goes to the next entry.
+
+A key has spent its credit when the provider answers 402, or a 401 or 403 that names the limit it hit, as OpenRouter's `error.metadata.limit_source` does when a key's own limit is reached. The connector then rests until the provider's `resets_at`, its `retry-after`, or for 15 minutes when it named neither. A resting connector is tried after every other one, so its calls go elsewhere first, and its first answer ends the rest. The log says `spent until <time>`, and the connector's last call says so too. When every connector has spent its credit, you get 402 `billing_error` with a `retry-after`. A provider that sends no status within 120 s is answered 504 and not retried, since it may still be doing the work. Once a byte has reached you, it is never retried. If you hang up between two entries, the next one is not called.
 
 A stream that goes 300 s without a chunk is ended. A provider that fails mid-answer cuts your connection, so your client sees a transport error rather than a short answer that looks whole. Hanging up cancels the provider's call.
 
@@ -202,6 +204,7 @@ Every refusal is the dialect's own error body, so the tool shows the message: An
 | --- | --- | --- |
 | 400 | `invalid_request_error` | The body is not JSON or has no `model`; two different credentials |
 | 401 | `authentication_error` | No credential, or one this host does not know; its `WWW-Authenticate` is `Bearer realm="ahpd"`, with `error="invalid_token"` beside it when a credential came |
+| 402 | `billing_error` | Every connector that serves the model has spent its credit, with a `retry-after` in seconds |
 | 403 | `permission_error` | No `gateway:call`; a scope you are not in; a policy refuses every entry; a policy limit or the key's own limit has no room; a foreign `Host` or `Origin` |
 | 404 | `not_found_error` | `model <name> is not served here`, or it is served only in the other dialect, and the message names the path to call |
 | 405 | `invalid_request_error` | A method other than `POST` (or `GET` on `/v1/models`) |
@@ -264,7 +267,7 @@ A session whose harness calls the model gateway is recorded twice: once by the s
 
 ## Key refusals
 
-A provider's 401 or 403 is about the key this host called it with, not the caller's. By default the caller gets this host's 502, `model <name> on <provider> refused this host's key`, and the provider's status and words go to the log: a client that read a 401 would ask its person to sign in again, and the provider's body can name the host's account. `passthrough` sends the provider's status and error to the caller as they came, as VS Code's Claude proxy re-emits an upstream error:
+A provider's 401 or 403 that names no spent limit is about the key this host called it with, not the caller's. By default the caller gets this host's 502, `model <name> on <provider> refused this host's key`, and the provider's status and words go to the log: a client that read a 401 would ask its person to sign in again, and the provider's body can name the host's account. `passthrough` sends the provider's status and error to the caller as they came, as VS Code's Claude proxy re-emits an upstream error:
 
 ```json
 { "modelGateway": { "keyRefusal": "passthrough" } }

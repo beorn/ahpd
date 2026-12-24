@@ -13,8 +13,10 @@
  * thing kept between turns.
  */
 
+import { resolve } from 'node:path';
 import type { AgentView, Bag, CallOutcome, Connector, ConnectorAccount, ConnectorOwner, QuotaSnapshots, ViewHandle } from '@ahpd/sdk';
 import { isRecord, sameOwnerOrHost, str } from '@ahpd/sdk';
+import { configDirOf } from './session/disk.js';
 import { maskedEmail } from './session/limits.js';
 import { AGENT_VIEW, agentDataOf, LOGIN_VIEW, loginDataOf } from './views.js';
 
@@ -79,6 +81,24 @@ export const BEFORE_TOKEN = [
 ] as const;
 
 /**
+ * The environment a CLI signs in to one login with: `base`, the login's token
+ * as `CLAUDE_CODE_OAUTH_TOKEN`, its scopes where they are known, and none of
+ * the credentials the CLI would take before the token.
+ * https://code.claude.com/docs/en/authentication#authentication-precedence
+ */
+export const loginEnvOf = (
+  base: Readonly<Record<string, string>>,
+  token: string,
+  scopes?: string,
+): Record<string, string> => {
+  const env: Record<string, string> = { ...base, CLAUDE_CODE_OAUTH_TOKEN: token };
+  for (const name of BEFORE_TOKEN) delete env[name];
+  delete env['CLAUDE_CODE_OAUTH_SCOPES'];
+  if (scopes !== undefined) env['CLAUDE_CODE_OAUTH_SCOPES'] = scopes;
+  return env;
+};
+
+/**
  * Whether a CLI's own account is set up, VS Code's test of the account the
  * SDK reports: a provider other than Anthropic's, whose auth is external, or
  * a token or a key the CLI found: a credential configured, which no request
@@ -113,7 +133,16 @@ export const isClaudeAccountSetUp = (account: unknown): boolean => {
  * with no answer may have run at the provider and moves to no other login.
  * https://docs.claude.com/en/api/errors
  */
-export const FAILOVER: ReadonlySet<string> = new Set(['rate_limit', 'server_error', 'overloaded']);
+export const FAILOVER: ReadonlySet<string> = new Set(['rate_limit', 'server_error', 'overloaded', 'billing_error']);
+
+/**
+ * How long a login whose account has no credit left rests, since a
+ * `billing_error` names no time it is back: the model gateway's
+ * `SPENT_REST_MS`, in `packages/server/src/proxy/listener.ts`, for a key that
+ * spent its credit. A `billing_error` is a 402, which the gateway sends to the
+ * next entry, so a turn moves to the next login on it as on a 429.
+ */
+export const SPENT_REST_MS = 15 * 60 * 1000;
 
 /**
  * The SDK's kinds of a refused credential: a 401 or a 403, which the proxy
@@ -125,8 +154,8 @@ export const FAILOVER: ReadonlySet<string> = new Set(['rate_limit', 'server_erro
  * `authentication_failed`, as the SDK's retry frames name a 401 or a 403 too.
  * A 401 or 403 saying the organization may not use OAuth is
  * `oauth_org_not_allowed`, and a 403 asking for verification is
- * `verification_required`. A `billing_error` is a 402, and an
- * `account_on_hold` can come from a 400 of the token endpoint, or from no
+ * `verification_required`. A `billing_error` is a 402, which `FAILOVER`
+ * moves on, and an `account_on_hold` can come from a 400 of the token endpoint, or from no
  * answer at all, so each ends a turn as any other error does.
  * https://docs.claude.com/en/api/errors
  */
@@ -199,6 +228,9 @@ export class OpenLogins {
 
   /** The last plan answer of each login, by connector id, with the token it was for, as its view and its agents show it. */
   private readonly saids = new Map<string, { token: string; said: PlanNote }>();
+
+  /** The last plan answer of each CLI config folder's own sign-in, by resolved path, for agents that name no logins. */
+  private readonly ownSaids = new Map<string, PlanNote>();
 
   /**
    * What each login's profile said, masked, by connector id, with the token it
@@ -273,7 +305,8 @@ export class OpenLogins {
   agentOpened(record: AgentView, view: ViewHandle | undefined): void {
     if (view === undefined) return;
     this.agents.set(record.id, { view, record });
-    view.showView({ ...AGENT_VIEW, dataModel: agentDataOf(this.agentLogins(record)) });
+    const own = this.ownNoteFor(record);
+    view.showView({ ...AGENT_VIEW, dataModel: agentDataOf(this.agentLogins(record), this.rests.now(), own) });
   }
 
   /** Set one open agent's logins to what its record names now. */
@@ -281,6 +314,31 @@ export class OpenLogins {
     const agent = this.agents.get(id);
     if (agent === undefined) return;
     agent.view.setViewData('/logins', agentDataOf(this.agentLogins(agent.record)).logins);
+  }
+
+  /** Whether a record names any `claude-login` connector. */
+  private hasConfiguredLogins(record: AgentView): boolean {
+    const values = record.config['logins'];
+    return Array.isArray(values) && values.some((one) => typeof one === 'string' && one !== '');
+  }
+
+  /** The resolved CLI config folder one record runs on when it uses the CLI's own sign-in. */
+  private ownConfigDirOf(record: AgentView): string {
+    const raw = record.config['env'];
+    const env = isRecord(raw) ? raw : undefined;
+    const val = env?.['CLAUDE_CONFIG_DIR'];
+    const dir = typeof val === 'string'
+      ? val
+      : isRecord(val) && typeof val['fromEnv'] === 'string'
+        ? process.env[val['fromEnv']]
+        : undefined;
+    return resolve(configDirOf(dir === undefined ? undefined : { CLAUDE_CONFIG_DIR: dir }));
+  }
+
+  /** The CLI own-sign-in plan note for an agent that names no logins. */
+  private ownNoteFor(record: AgentView): PlanNote | undefined {
+    if (this.hasConfiguredLogins(record)) return undefined;
+    return this.ownSaids.get(this.ownConfigDirOf(record));
   }
 
   /** The logins one agent record names now, each with what its account last said. */
@@ -353,6 +411,21 @@ export class OpenLogins {
     if (this.open.get(id)?.token !== token) return;
     this.saids.set(id, { token, said });
     this.shown(id);
+  }
+
+  /**
+   * Say what the CLI's own sign-in at `configDir` reported of its plan, which
+   * updates the view of each open agent using that config folder with no logins.
+   */
+  notedOwn(configDir: string, said: PlanNote): void {
+    const key = resolve(configDir);
+    this.ownSaids.set(key, said);
+    const now = this.rests.now();
+    for (const agent of this.agents.values()) {
+      if (this.hasConfiguredLogins(agent.record)) continue;
+      if (this.ownConfigDirOf(agent.record) !== key) continue;
+      agent.view.setViewData('/', agentDataOf([], now, said));
+    }
   }
 
   /**

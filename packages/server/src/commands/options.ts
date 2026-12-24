@@ -166,6 +166,8 @@ export interface Options {
   mcpStreamMaxMs?: number;
   /** How long a gone client keeps its place and its calls, absent when the deployment said nothing. */
   clientToolCallDisconnectTimeoutMs?: number;
+  /** The `rg` program `@` lists files with, absent when `rg` on the PATH is the one. */
+  ripgrepPath?: string;
   /** The environment every shell this host starts is given, absent when the deployment named none. */
   shellEnv?: ShellEnv;
   /** What is added to and removed from the names an agent program inherits, absent when the deployment named none. */
@@ -782,7 +784,7 @@ export const serverFields = {
   advancedTools: {
     type: 'boolean',
     title: 'Advanced tools',
-    description: "Deprecated, dropped in 0.18: turns on the computer plugin's tools. Set the option tools of @ahpd/computer instead.",
+    description: "Deprecated, dropped in 0.19: turns on the computer plugin's tools. Set the option tools of @ahpd/computer instead.",
   },
   sessionTools: {
     type: 'boolean',
@@ -946,10 +948,16 @@ export const serverFields = {
     enum: ['runnable', 'findExecutable'],
     description: 'How ahpd configure and ahpd doctor find a command on PATH: runnable, the default, takes a regular file with an execute bit and skips an empty entry; findExecutable is VS Code\'s lookup, any file that is not a folder, with an entry that is not absolute read against the working directory. Set in the configuration file only.',
   },
+  ripgrepPath: {
+    type: 'string',
+    minLength: 1,
+    description: 'The ripgrep program that @ lists files with: a path, or a name looked up on PATH. Default rg. Without rg, @ lists files in a git folder through git and in no other. Set in the configuration file only.',
+  },
   clientToolTimeoutMs: {
     type: 'integer',
     minimum: 0,
-    description: 'How long a call a client runs may wait. Default ten minutes; 0 waits for ever.',
+    title: 'Client tool timeout',
+    description: 'How long a call a client runs may wait, in milliseconds. Default 0, disabled (no limit).',
     cli: { value: 'MS' },
   },
   mcpStreamMaxMs: {
@@ -1195,7 +1203,7 @@ export const serverFields = {
 } satisfies Record<string, Field>;
 
 /** The fields only the configuration file sets, which have no flag. */
-const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'childEnvPass', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs'] as const;
+const FILE_ONLY = ['httpApi', 'modelApi', 'mcpTools', 'routes', 'usage', 'modelGateway', 'policies', 'service', 'mcpServers', 'shellEnv', 'childEnvPass', 'commandParser', 'tunnelHosts', 'onPath', 'daemonRecord', 'stopWaitMs', 'ripgrepPath'] as const;
 
 /** The flags that mean something only when typed, which the file does not set. */
 const TYPED_ONLY = ['stdio', 'configFile', 'noPlugins', 'noCwd', 'clientForwarding', 'pluginOptions'] as const;
@@ -1642,6 +1650,15 @@ const noCwd = input['noCwd'] === true;
     if (noCwd) {
       stop('--no-cwd serves only what --path or "paths" names, and neither does. Pass --path, or run ahpd configure.');
     }
+    /*
+     * A file whose `paths` is an empty list was told to serve no folder, as
+     * `ahpd configure` writes it when every folder is answered No. Refused for
+     * the same reason: the start folder is often the home folder a service
+     * starts in, which nobody chose. A file with no `paths` serves it as before.
+     */
+    if (input['paths'] === undefined && Array.isArray(file.paths)) {
+      stop(`No folder is served: "paths" in ${source('paths')} is empty. Pass --path, run ahpd paths add <folder>, or run ahpd configure.`);
+    }
     startFolder = process.cwd();
     paths.push(startFolder);
   }
@@ -1670,6 +1687,7 @@ const noCwd = input['noCwd'] === true;
   const clientToolTimeoutMs = given('clientToolTimeoutMs');
   const mcpStreamMaxMs = given('mcpStreamMaxMs');
   const clientToolCallDisconnectTimeoutMs = given('clientToolCallDisconnectTimeoutMs');
+  const ripgrepPath = given('ripgrepPath');
   const shellEnv = given('shellEnv');
   const childEnvPass = given('childEnvPass');
   const queueAfterOwnCancel = given('queueAfterOwnCancel');
@@ -1757,6 +1775,7 @@ const noCwd = input['noCwd'] === true;
     ...(clientToolTimeoutMs === undefined ? {} : { clientToolTimeoutMs }),
     ...(mcpStreamMaxMs === undefined ? {} : { mcpStreamMaxMs }),
     ...(clientToolCallDisconnectTimeoutMs === undefined ? {} : { clientToolCallDisconnectTimeoutMs }),
+    ...(ripgrepPath === undefined ? {} : { ripgrepPath }),
     ...(shellEnv === undefined ? {} : { shellEnv }),
     ...(childEnvPass === undefined ? {} : { childEnvPass }),
     terminalAutoApproveDefaults: given('terminalAutoApproveDefaults') ?? 'vscode',

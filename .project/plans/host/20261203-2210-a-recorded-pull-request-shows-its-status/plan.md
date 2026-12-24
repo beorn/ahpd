@@ -1,7 +1,7 @@
 ---
 title: A recorded pull request shows its live status
 domain: host
-status: active
+status: built
 priority: high
 created: 2026-12-03
 revalidated: 2026-12-03
@@ -163,8 +163,8 @@ agent -> get_artifact_status -> the same artifact model -> JSON status with its 
 
 ## Resume state
 
-- **Done so far:** tasks 01, 02, 03, 04, 05, 06, 07, 08.
-- **Next action:** Run the sdk and server suites, then report.
+- **Done so far:** tasks 01 to 08, merged as #673. `implemented.md` was written when Softov accepted the plan as built on 2026-12-11.
+- **Next action:** none; the plan is `built`.
 - **Open questions:** none; Softov answered the token and the review rule on 2026-12-03 (*Answers*).
 - **Watch out for:** VS Code's pull request code is split over `platform/github/` and `agentHost/node/artifactIntegrations/`, and each task links the lines to copy.
   The VS Code checkout at `/github/externals/vscode` has no working tree for these files: read them with `git show 9f04a0193e28:<path>`.

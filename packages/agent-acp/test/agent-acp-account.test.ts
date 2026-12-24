@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import type { Account, Bag, Session, Start } from '@ahpd/sdk';
@@ -116,4 +119,77 @@ it('ignores a sign-in reported by a server that never said it would', async () =
 
   expect(actions.some((action) => action.type === 'chat/turnComplete')).toBe(true);
   expect(accounts).toEqual([]);
+});
+
+/*
+ * The current report, which a Codex that advertises `auth.status` answers
+ * `auth/status` with and sends again as `auth/status_update` when it changes.
+ * The states are Codex's own; an account is an active entry with an email.
+ * https://github.com/agentclientprotocol/codex-acp/blob/v2.16.1/docs/auth-status.md
+ */
+const CURRENT: [state: string, account: Partial<Account>][] = [
+  ['authenticated', { status: 'signedIn', email: 'ana@example.test', planType: 'ChatGPT Plus' }],
+  ['team', { status: 'signedIn', email: 'ana@work.test', planType: 'ChatGPT Team' }],
+  ['key', { status: 'unavailable' }],
+  ['unauthenticated', { status: 'signedOut' }],
+  ['not_required', { status: 'unavailable' }],
+];
+
+for (const [state, account] of CURRENT) {
+  it(`reads an auth/status of ${state} as ${account.status}`, async () => {
+    const { session, actions, accounts } = await talking([`--codex-auth=${state}`]);
+    await turn(session, actions);
+    await until(() => accounts.length > 0);
+
+    expect(accounts).toHaveLength(1);
+    expect(accounts[0]).toMatchObject(account);
+    if (account.email === undefined) expect(accounts[0]).not.toHaveProperty('email');
+    expect(typeof accounts[0]?.observedAt).toBe('number');
+  });
+}
+
+it('says nothing for an unknown auth/status, and takes the update that follows', async () => {
+  const { session, actions, accounts } = await talking(['--codex-auth=unknown', '--codex-auth-update=authenticated']);
+  await turn(session, actions);
+  await until(() => accounts.length > 0);
+
+  expect(accounts).toHaveLength(1);
+  expect(accounts[0]).toMatchObject({ status: 'signedIn', email: 'ana@example.test' });
+});
+
+it('takes an auth/status_update over the answer before it', async () => {
+  const { session, actions, accounts } = await talking(['--codex-auth=authenticated', '--codex-auth-update=unauthenticated']);
+  await turn(session, actions);
+  await until(() => accounts.length > 1);
+
+  expect(accounts.map((one) => one.status)).toEqual(['signedIn', 'signedOut']);
+});
+
+it('prefers the current report over the legacy one', async () => {
+  const { session, actions, accounts } = await talking(['--auth-status=account', '--codex-auth=authenticated']);
+  await turn(session, actions);
+  await until(() => accounts.some((one) => one.planType === 'ChatGPT Plus'));
+
+  // The legacy update comes first, as the handshake answer is out before
+  // `auth/status` is asked; whatever it said, the current report is the last.
+  expect(accounts.at(-1)).toMatchObject({ status: 'signedIn', planType: 'ChatGPT Plus' });
+});
+
+it('keeps the legacy report when auth/status fails', async () => {
+  const { session, actions, accounts } = await talking(['--auth-status=account', '--codex-auth=authenticated', '--codex-auth-fails']);
+  await turn(session, actions);
+
+  expect(actions.some((action) => action.type === 'chat/turnComplete')).toBe(true);
+  expect(accounts).toHaveLength(1);
+  expect(accounts[0]).toMatchObject({ status: 'signedIn', planType: 'max' });
+});
+
+it('never asks auth/status of a server that does not advertise it', async () => {
+  const log = join(mkdtempSync(join(tmpdir(), 'acp-auth-')), 'log');
+  const { session, actions, accounts } = await talking(['--auth-status=account'], { env: { ACP_LOG: log } });
+  await turn(session, actions);
+
+  const asked = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as Bag);
+  expect(asked.some((one) => one.method === 'auth/status')).toBe(false);
+  expect(accounts).toHaveLength(1);
 });

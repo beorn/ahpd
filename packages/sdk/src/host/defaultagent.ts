@@ -1,3 +1,4 @@
+import { CONVERSATION_PROVIDER } from '../conversations/agent.js';
 import { mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import type { Acting } from '../agents/usable.js';
 import type { Agent } from '../types/agent.js';
@@ -36,7 +37,8 @@ export const defaultAgentFor = (ctx: HostContext, asked: DefaultAsked): string |
   const chosen = ctx.rootConfig[DEFAULT_AGENT];
   if (typeof chosen === 'string' && chosen !== '' && !own(chosen)) return chosen;
   const missing = (agent: Agent): boolean => asked.onComputer !== true && agent.missingProgram?.() !== undefined;
-  const others = [...ctx.agents.values()].filter((agent) => !own(agent.provider));
+  // The host's conversation agent runs no model, so a session that names no agent is never a conversation.
+  const others = [...ctx.agents.values()].filter((agent) => !own(agent.provider) && agent.provider !== CONVERSATION_PROVIDER);
   const usable = others.filter((agent) =>
     agentRefusal(options.disabledAgents?.(), options.pausedAgents?.(), agent.provider) === undefined && asked.may(agent.provider));
   return (usable.find((agent) => !missing(agent)) ?? usable[0] ?? others[0])?.provider;

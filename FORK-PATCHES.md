@@ -124,7 +124,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 ### ACP: stored reads, listings and deletes follow a rewritten record
 
 - (the commit that adds this row) · the host keeps the agent it opened when its record is rewritten, and only a session's turn read the record again (`presetOf`). The server of a stored read, a listing, a find or a delete on this host is now spawned from the record as it reads then (`recordNow` in `catalog.ts`), one in a machine is not; what the catalogue remembers stays with the options of the opening, which sessions share, and a read that is out during the rewrite ends on the server it began on. An hh account move rewrites the record of a stopped seat: without this the host read the conversation on the old account, where codex also appends to the copy left behind, and a delete removed that copy and left the live conversation. A record that cannot be used refuses the read, with one line that says why. · hh #43443 (@cto 66c3fc32) · upstream ask not written: small enough to offer, but an outside post is not made now.
-- (the commit that adds this row) · a record's fault is named in the log again when it returns after a repair; before, once per reason for as long as the host ran. A `session/delete` without an answer ends after the record's `startAnswerMs` (60 s where it says nothing) with an error that names the session, and the server started for it goes; before, it waited for ever, after an account move also on the old account. · hh #47836 · upstream ask not written: the first belongs to our own row above, the second gap is in upstream's 0.18.0 too
+- `290e13d06` · a record's fault is named in the log again when it returns after a repair; before, once per reason for as long as the host ran. A `session/delete` without an answer ends after the record's `startAnswerMs` (60 s where it says nothing) with an error that names the session, and the server started for it goes; before, it waited for ever, after an account move also on the old account. · hh #47836 · upstream ask not written: the first belongs to our own row above, the second gap is in upstream's 0.18.0 too
 
 ### ACP: managed seats adopt the current Codex adapter at spawn
 
@@ -288,6 +288,7 @@ is outside the fork commit count.
 
 ### agent-pi: Streamable HTTP MCP and per-turn auth
 - `073976a5a`, `a37e97a74`, `383873685`, `ba60537b5` · agent-pi gets a Streamable HTTP MCP client with per-turn auth; a malformed MCP reply throws; vault header secrets are redacted through one credential-header predicate in `access/vault.ts`; its test fixtures clear through the shared helper · no issue named in the first three commits (`ba60537b5`: #39788) · [upstream PR #643](https://github.com/ahpio/ahpd/pull/643) adds standard I/O, start/stop and log customizations. Both transports share the upstream lifecycle. The fork uses its existing HTTP client for secret redaction, typed content and stable HTTP tool names.
+  On v0.18.0 the commit's fresh-record read of a new session is upstream's `currentOptions()`, so that piece is no longer ours; the HTTP client, the per-turn bearers and the tool naming stay (`mcp__<server>__<tool>` on both transports).
 
 ### Plugins: channel operations
 - `682418ef5` · `invokeOperation` tells a channel's `run` who sent the command (`caller: { client, owner }`) · #38277 · upstream ask not written (`OperationCaller` absent upstream)
@@ -509,6 +510,10 @@ Merge, not replay, of upstream `8f79f6f9..ebcee539` into fork `e372484b`. 17 fil
 - `adcbeece7` · upstream [#511](https://github.com/ahpio/ahpd/pull/511) filters the host listing for the record's absolute folder and searches a known session at its recorded folder when needed. The candidate passed both catalogue suites. Cache expiry and unavailable-result handling stay on the separate carry row above.
 - `5325323da` · upstream [#515](https://github.com/ahpio/ahpd/pull/515) and [#521](https://github.com/ahpio/ahpd/pull/521) replace the Inhab launcher. The launcher, reaper and tests match upstream main byte for byte. All 14 launcher and reaper tests passed, including detached grandchildren and signal exits. Docker cleanup remains unverified on this host because the daemon socket denied access.
 - Dropped 2026-12-01: `8d1835282` (a refused turn start ended the turn it named). Upstream settled on #558 that a refused start echo is terminal and the client rolls its own start back; the host-side end let a reader without `chat:send` end another person's running turn by naming its id. Hightea's gateway and plugin roll back on `rejectionReason` (#39961). Test: `users-gate-commands.test.ts` "lets no refused start end a running turn by naming it" (#40066).
+
+## Dropped in the v0.18.0 sync (2026-12-24, #45703)
+
+- `steer`/`steers` on the ACP engine (#37367) · upstream 0.18.0 replaces the call path with `sendSteeringMessage` inside its loop over logins, and the fork's time limit now wraps that request (`src/connection.ts`, `src/session/turn.ts`). Before, a server that could not steer had the message logged and run as the next turn; now it is sent as a steering message and the chat's queue takes it. Not one of the 19 drop-after-retest rows: it went with upstream's structure in @dev/15's join, and the fork's cases for it give way to upstream's six in `agent-acp-turn.test.ts`.
 
 The counts describe candidate `00f7bb90` before this ledger update.
 

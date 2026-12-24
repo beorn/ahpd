@@ -31,7 +31,7 @@ import { pathToFileURL } from 'node:url';
 import { check, type JsonSchema } from '@cofold/commands';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
 import { alertList, childEnvironment, checkIcons, holds, loggerOf, foldHostOptions, frozenCopy, gapLine, grantProblem, grantsRequiredBy, isRecord, isRecordSlug, pluginHost, readSecret, reason, RECORD_SLUG, runtime, schemaGaps, sdkVersion, secretRef, viewDataAt, withViewData } from '@ahpd/sdk';
-import type { Agent, AgentOwner, Alert, AlertList, Catalogs, ComputerPort, InstallAnswer, Contribution, FoldedOptions, Grant, HostOptions, Icon, Loaded, LogLevel, NodeRegistry, Plugin, PluginContext, PluginContracts, PluginHost, PluginLink, PluginManifest, PluginSpec, PluginView, RecordStore, Route, SessionStore, Usage, Vault, ViewSurface } from '@ahpd/sdk';
+import type { Agent, AgentOwner, Alert, AlertList, Catalogs, ComputerPort, InstallAnswer, Contribution, FoldedOptions, Grant, Host, HostOptions, Icon, Loaded, LogLevel, NodeRegistry, Plugin, PluginContext, PluginContracts, PluginHost, PluginLink, PluginManifest, PluginSpec, PluginView, RecordStore, Route, SessionStore, Usage, Vault, ViewSurface } from '@ahpd/sdk';
 import { SET } from './commands/config.js';
 import { fetchIcons, ICON_LIMIT, resolveIcons } from './icons.js';
 import type { IconBounds } from './icons.js';
@@ -1052,6 +1052,13 @@ export interface LoadOneOptions {
    */
   agentOwners?: () => ReadonlyMap<string, AgentOwner | undefined>;
   /**
+   * Whom an owner acts for, the host's own `actingFor`, read when a plugin
+   * asks `ownerGrants`. Absent, every owner is answered nothing.
+   */
+  owners?: Host['actingFor'];
+  /** The host's `sessionlessTools`, read when a plugin asks `toolsFor`. Absent, no tools. */
+  tools?: Host['sessionlessTools'];
+  /**
    * What this host is called, for the work a plugin charges to `root:<host>`.
    *
    * Optional here and defaulted on `PluginContext`, because only the daemon
@@ -1770,11 +1777,12 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
   /*
    * What the manifest asks for that the entry does not grant, said once per
    * load. A manifest never grants itself, on any host: only a person writes a
-   * grant into the entry, so the line names the command that does.
+   * grant into the entry, so the line names each way a person does: Allow on
+   * the plugin's page in a client, the command, and the file.
    */
   const unheld = ungrantedOf(manifest?.grants, grants);
   if (unheld.length > 0) {
-    problems.push(`plugin ${name}: its manifest asks for ${unheld.join(', ')}, which its entry does not grant; run ahpd plugin install --grant ${said}, or add them to its entry's grants`);
+    problems.push(`plugin ${name}: its manifest asks for ${unheld.join(', ')}, which its entry does not grant; allow them on the plugin's page in a client, run ahpd plugin install --grant ${said}, or add them to its entry's grants`);
   }
   const plugin: Plugin = {
     name,
@@ -1816,6 +1824,8 @@ export async function loadOne(resolved: Resolved, options: LoadOneOptions, impor
     ...(options.agentOwners === undefined ? {} : { agentOwners: options.agentOwners }),
     ...(options.usage === undefined ? {} : { usage: options.usage }),
     ...(options.computers === undefined ? {} : { computers: options.computers }),
+    ...(options.owners === undefined ? {} : { owners: options.owners }),
+    ...(options.tools === undefined ? {} : { tools: options.tools }),
     ...(options.vault === undefined ? {} : { vault: options.vault }),
     ...(options.personKey === undefined ? {} : { personKey: options.personKey }),
     ...(options.acceptsToken === undefined ? {} : { acceptsToken: options.acceptsToken }),
@@ -2027,6 +2037,14 @@ export interface LoadOptions {
   base: HostOptions;
   /** Whether the daemon accepts a token, which a plugin asks through `acceptsToken`. */
   acceptsToken?: (token: string) => Promise<boolean>;
+  /**
+   * Whom an owner acts for, which a plugin asks through `ownerGrants`: the
+   * host's `actingFor`, once the daemon built its host. Absent, every owner is
+   * answered nothing.
+   */
+  owners?: Host['actingFor'];
+  /** The tools a caller with no session may run, which a plugin asks through `toolsFor`: the host's `sessionlessTools`. */
+  tools?: Host['sessionlessTools'];
   /** The directory a bare spec resolves from, and where `npm i` is the install. */
   configDir: string;
   /** The directory a relative path is tried against first. */
@@ -2571,6 +2589,8 @@ export const pluginSet = (options: LoadOptions): PluginSet => {
       personKey: (person) => mintPersonKey(id, person),
       ...(options.acceptsToken === undefined ? {} : { acceptsToken: options.acceptsToken }),
       ...(options.serviceIdentityEnvironment === undefined ? {} : { serviceIdentityEnvironment: options.serviceIdentityEnvironment }),
+      ...(options.owners === undefined ? {} : { owners: options.owners }),
+      ...(options.tools === undefined ? {} : { tools: options.tools }),
       ...(options.base.nodes === undefined ? {} : { nodes: options.base.nodes }),
       sessions: () => hosted.then((host) => host.sessions),
       records: () => hosted.then((host) => host.records),

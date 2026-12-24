@@ -35,24 +35,38 @@ const settle = async (times = 20): Promise<void> => {
   for (let i = 0; i < times; i++) await new Promise((r) => { setTimeout(r, 0); });
 };
 
-/** The example, with its emitter handed to the case. */
-function forgetful(drafts: boolean): { agent: Agent; held: () => Start } {
+/** The example, with its emitter and answered calls handed to the case. */
+function forgetful(drafts: boolean): {
+  agent: Agent;
+  held: () => Start;
+  answered: { requestId: string; accepted: boolean; answers: Bag; response?: string }[];
+} {
   const base = echo({ path: DIR, pace: 0 });
   let start: Start | undefined;
+  const answered: { requestId: string; accepted: boolean; answers: Bag; response?: string }[] = [];
   return {
     agent: {
       ...base,
       provider: 'forgetful',
       displayName: 'Forgetful',
       // A backend that keeps a draft answer or none, as the case asks.
-      create: (given) => { start = given; return drafts ? { ...base.create(given), setAnswer: () => true } : base.create(given); },
+      create: (given) => {
+        start = given;
+        const created = base.create(given);
+        const answer = (requestId: string, accepted: boolean, answers: Bag, response?: 'accept' | 'decline' | 'cancel'): boolean => {
+          answered.push({ requestId, accepted, answers, ...(response === undefined ? {} : { response }) });
+          return true;
+        };
+        return drafts ? { ...created, answer, setAnswer: () => true } : { ...created, answer };
+      },
     },
     held: () => start as Start,
+    answered,
   };
 }
 
 async function opened(drafts = true) {
-  const { agent, held } = forgetful(drafts);
+  const { agent, held, answered } = forgetful(drafts);
   const host = createHost({ path: DIR, agents: [agent] });
   const p = peer();
   const client = host.accept(p);
@@ -84,7 +98,7 @@ async function opened(drafts = true) {
     .map((one) => one.params as { channel: string; action: Bag })
     .filter((one) => one.channel === chat)
     .map((one) => one.action);
-  return { start, entries, sent, said };
+  return { start, entries, sent, said, answered };
 }
 
 /*
@@ -104,6 +118,29 @@ it('takes a draft answer for a backend that keeps no drafts, and says it to the 
   expect(await sent(1, { type: 'chat/inputAnswerChanged', requestId: 'q1', questionId: 'name', answer })).toBeUndefined();
   expect(said().filter((one) => one.type === 'chat/inputAnswerChanged')).toEqual([
     { type: 'chat/inputAnswerChanged', requestId: 'q1', questionId: 'name', answer },
+  ]);
+});
+
+it('hands synced answers to a backend that has no setAnswer when the question completes', async () => {
+  const { start, sent, answered } = await opened(false);
+  start.emit('chat', {
+    type: 'chat/inputRequested',
+    request: {
+      id: 'q1',
+      message: 'Details?',
+      questions: [
+        { id: 'first', kind: 'text', message: 'First', required: true },
+        { id: 'second', kind: 'text', message: 'Second', required: true },
+      ],
+    },
+  });
+  await settle();
+  const first = { state: 'submitted', value: { kind: 'text', value: 'one' } };
+  const second = { state: 'submitted', value: { kind: 'text', value: 'two' } };
+  expect(await sent(1, { type: 'chat/inputAnswerChanged', requestId: 'q1', questionId: 'first', answer: first })).toBeUndefined();
+  expect(await sent(2, { type: 'chat/inputCompleted', requestId: 'q1', response: 'accept', answers: { second } })).toBeUndefined();
+  expect(answered).toEqual([
+    { requestId: 'q1', accepted: true, answers: { first, second }, response: 'accept' },
   ]);
 });
 

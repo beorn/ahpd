@@ -55,12 +55,12 @@ Every option below is a key under `options` in the plugin's entry, and the daemo
 
 ### A record of the engine
 
-An agent is a record on `x-ahpd-agents`: `{ id, engine, owner, name, description?, icon?, model?, config }`. The channel owns `name`, `description`, `icon` and `model` on every engine, so this plugin declares only the fields below, and a new record starts from the engine's one template - Claude Code with nothing set - so an empty `config` is the ordinary agent.
+An agent is a record on `x-ahpd-agents`: `{ id, engine, owner, name, description?, icon?, model?, config }`. The channel owns `name`, `description`, `icon` and `model` on every engine, so this plugin declares only the fields below. A new record starts from one of the engine's templates: **Claude**, which is Claude Code with nothing set, so an empty `config` is the ordinary agent; or **DeepSeek** or **OpenRouter**, which are Claude Code on that provider's endpoint, as [Claude on another provider](#claude-on-another-provider) shows. The two provider templates set `ANTHROPIC_BASE_URL` and the model slots, which only a host record may set.
 
 | Field | Default | What it does |
 | --- | --- | --- |
 | `models` | the CLI's own list | The models that agent offers in the picker, each an `{ "id", "name" }` |
-| `modelSources` | none | Endpoints whose model lists that agent also offers, each `{ "fetch", "match", "key" }` |
+| `modelSources` | none | Endpoints to read more models from, each `{ "fetch", "match", "key" }`, offered after `models` |
 | `keepCliModels` | `false` | With either list, add them to the CLI's list rather than replace it |
 | `outputStyle` | none | The name of a style from the CLI's own settings |
 | `thinking` | `adaptive` | Extended thinking: `adaptive` lets the agent decide when to think, `disabled` is none |
@@ -74,6 +74,7 @@ An agent is a record on `x-ahpd-agents`: `{ id, engine, owner, name, description
 | `autoAllowBashIfSandboxed` | none | Whether a sandboxed Bash command runs without a question. With none set the settings files decide, and it asks where they are silent. When it asks, the `dontAsk` mode denies it. Deny and ask rules stop a command either way |
 | `computerConfigDir` | the plugin's | The configuration directory the CLI reads *inside a machine*, over the plugin's; `false` leaves the image's own. **Host records only** |
 | `cliStart` | `open` | When a session starts its CLI: `open` as the session is made, so its account, context and plan limits show before any turn; `send` at its first message, as VS Code's Claude agent makes a session provisional until then |
+| `usageReadMinutes` | `0` | How often, in minutes, to read account plan usage while a session of the account is watched; `0` turns the timer off |
 | `stopEnds` | `turn` | What a stop ends: `turn` interrupts the turn through the SDK and keeps the CLI, ending only the workers the stopped turn spawned, and a steering message the CLI holds is answered after the stop in a turn of its own; `query` aborts the query as VS Code's agent does, its workers, its tasks and the steering it holds with it |
 | `dontAsk` | `true` | Whether the Approvals control offers the SDK's `dontAsk` beside VS Code's five modes; off offers VS Code's five alone |
 | `portFailures` | `spawn` | How a machine's port that could not start the CLI is said: `spawn` files it as a failure to start, so the turn fails in the SDK's one sentence for that, with no host path; `message` passes on the failure's own message, as VS Code's host shows a failed send's |
@@ -93,7 +94,7 @@ An agent is a record on `x-ahpd-agents`: `{ id, engine, owner, name, description
 
 `extraArgs` is host-only: a team's or a person's record that sets one is refused, because an argument is where a command would come from. `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` in `env` are the engine's key variables, so any owner may set them; every other `env` variable is the host's alone, because a free environment can run a program.
 
-A `models` entry is `{ "id": "<model>", "name": "<label>" }`, and `name` may be left out, in which case the picker shows the id. A `modelSources` entry is `{ "fetch": "<url>", "match": "<pattern>", "key": "..." }`, which reads an OpenAI-shaped model list and keeps the ids the pattern covers, where `*` is any run of characters. The written models come first and each source's after them, each id once. `key` is the bearer token sent with the fetch. A key written as text moves to the vault when the record is saved, and a client sees `<set>` in its place. Send it empty to keep it; an entry that changed needs its key again. A host record or a preset may set `key` to `{ "fromEnv": "NAME" }` instead. A fetch that fails is logged, with no key in the line, and offers nothing. A record written before the two lists held one shape is split into them at the next start.
+A `models` entry is `{ "id": "<model>", "name": "<label>" }`, and `name` may be left out, in which case the picker shows the id. A `modelSources` entry is `{ "fetch": "<url>", "match": "<pattern>", "key": "..." }`, which reads an OpenAI-shaped model list and keeps the ids the pattern covers, where `*` is any run of characters. The written models come first and each source's after them, each id once. `key` is the bearer token sent with the fetch. A key written as text moves to the vault when the record is saved, and a client sees `<set>` in its place. Send it empty to keep it; an entry that changed needs its key again. A host record or a preset may instead set `key` to `{ "$secret": "host:NAME" }`, a host secret already in the vault, or to `{ "fromEnv": "NAME" }`. A source with no `key` whose `fetch` is on the same origin as the record's own `env.ANTHROPIC_BASE_URL` (the same scheme, host and port) is sent the record's `ANTHROPIC_AUTH_TOKEN`, or its `ANTHROPIC_API_KEY` where it has no token, so the key is written once; a source on any other origin is sent no key. A fetch that fails is logged, with no key in the line, and offers nothing. A record written before the two lists held one shape is split into them at the next start.
 
 A record's `env` value is a string, `null` to unset the variable, `{ "fromEnv": "NAME" }` for the daemon's own `NAME`, or `{ "$secret": "host:<name>" }` for a credential kept in the vault. A `fromEnv` variable that is not there when the record opens is left unset.
 
@@ -134,55 +135,78 @@ One agent is one record. A client makes or edits one with `x-ahpd/agents/put`, a
 { "id": "claude", "engine": "claude", "owner": "host", "name": "Claude Code", "config": {} }
 ```
 
-A record that names its own options and its own endpoint is a second agent on the picker, from the one plugin. The key is a `$secret`, so the record holds a reference and the vault holds the value:
-
-```json
-{
-  "id": "claude-deepseek-build",
-  "engine": "claude",
-  "owner": "host",
-  "name": "DeepSeek build",
-  "config": {
-    "thinking": "adaptive",
-    "models": [{ "id": "deepseek-chat", "name": "DeepSeek Chat" }],
-    "env": {
-      "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
-      "ANTHROPIC_AUTH_TOKEN": { "$secret": "host:deepseek" }
-    }
-  }
-}
-```
-
-A client puts the key's value, and the channel moves it to the vault under `host:agent/<id>/env.ANTHROPIC_AUTH_TOKEN` and keeps a `{ "$secret": "<name>" }` in its place, so no client is shown the value again. The record below names `host:deepseek`, the form a record written by hand on disk uses, which may name any entry of the vault; `ahpd vault set host:deepseek` keeps that entry from standard input. The endpoint a record names is the one it is probed at, and an edit of the record reaches a running session at its next turn.
+A record that names its own options and its own endpoint is a second agent on the picker, from the one plugin. [Claude on another provider](#claude-on-another-provider) has two.
 
 ### Project files, and trust
 
 A session in a folder the host was not told to trust loads none of that folder's own files. Nothing of the project is loaded: no settings, so no hooks, no project `CLAUDE.md`, and no `.mcp.json` beside the project. The person's own files are not a project's and are read either way. Trust is the window's answer, pushed in the root config - see [Trusted folders](https://github.com/ahpio/ahpd/blob/main/docs/sdk/AUTHENTICATION.md#trusted-folders). A session nobody vouched for is untrusted, which is the same answer a host with no window to ask gives.
 
-### A second Claude on another endpoint
+### Claude on another provider
 
-A record with its own name, its own models and an `env` that points the CLI elsewhere is a second agent on the picker, from the one plugin. A host record may name a daemon variable instead of a vault entry, which keeps the key where it already is, and fetch the endpoint's model list rather than writing it out:
+A record with its own name, its own models and an `env` that points the CLI elsewhere is a second agent on the picker, from the one plugin. The **DeepSeek** and **OpenRouter** templates start a host record like the ones below, with the key left empty for you to fill in. Each record's key is written once, in `env`: its `modelSources` entry names no `key`, and is on the same origin as `ANTHROPIC_BASE_URL`, so it is sent the same key.
+
+DeepSeek, on its `deepseek-flash`, with every model slot of Claude Code on it, since DeepSeek serves no Claude. The key is `host:deepseek` in the vault, which `ahpd vault set host:deepseek` keeps from standard input:
+
+```json
+{
+  "id": "claude-deepseek",
+  "engine": "claude",
+  "owner": "host",
+  "name": "DeepSeek",
+  "config": {
+    "models": [{ "id": "deepseek-flash" }],
+    "env": {
+      "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+      "ANTHROPIC_API_KEY": { "$secret": "host:deepseek" },
+      "ANTHROPIC_MODEL": "deepseek-flash",
+      "ANTHROPIC_SMALL_FAST_MODEL": "deepseek-flash",
+      "ANTHROPIC_DEFAULT_FABLE_MODEL": "deepseek-flash",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",
+      "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash"
+    },
+    "modelSources": [
+      { "fetch": "https://api.deepseek.com/models", "match": "deepseek-*" }
+    ]
+  }
+}
+```
+
+DeepSeek documents the Claude Code setup in [Integrate with Claude Code](https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/), and what its Anthropic endpoint ignores, such as `cache_control` and `mcp_servers`, in [Anthropic API](https://api-docs.deepseek.com/guides/anthropic_api). Its guide names the model `deepseek-flash[1m]` on the main, Opus and Sonnet slots, which tells Claude Code the window is a million tokens rather than 200,000, so it compacts later.
+
+OpenRouter, on Anthropic's own models. The base URL is `https://openrouter.ai/api` without `/v1`, since Claude Code adds `/v1/messages` itself. The key is the bearer `ANTHROPIC_AUTH_TOKEN`, here read from the daemon's `OPENROUTER_API_KEY`, and `ANTHROPIC_API_KEY` is `null`, which unsets it, so Claude Code never calls Anthropic with a key the host has. The `~anthropic/...-latest` ids follow each new release:
 
 ```json
 {
   "id": "claude-openrouter",
   "engine": "claude",
   "owner": "host",
-  "name": "Claude OpenRouter",
+  "name": "OpenRouter",
   "config": {
-    "modelSources": [
-      { "fetch": "https://openrouter.ai/api/v1/models", "match": "anthropic/*" }
+    "models": [
+      { "id": "~anthropic/claude-fable-latest[1m]", "name": "Claude Fable (latest)" },
+      { "id": "~anthropic/claude-opus-latest[1m]", "name": "Claude Opus (latest)" },
+      { "id": "~anthropic/claude-sonnet-latest[1m]", "name": "Claude Sonnet (latest)" },
+      { "id": "~anthropic/claude-haiku-latest", "name": "Claude Haiku (latest)" }
     ],
     "env": {
       "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
       "ANTHROPIC_AUTH_TOKEN": { "fromEnv": "OPENROUTER_API_KEY" },
-      "ANTHROPIC_API_KEY": ""
+      "ANTHROPIC_API_KEY": null,
+      "ANTHROPIC_DEFAULT_FABLE_MODEL": "~anthropic/claude-fable-latest[1m]",
+      "ANTHROPIC_DEFAULT_OPUS_MODEL": "~anthropic/claude-opus-latest[1m]",
+      "ANTHROPIC_DEFAULT_SONNET_MODEL": "~anthropic/claude-sonnet-latest[1m]",
+      "ANTHROPIC_DEFAULT_HAIKU_MODEL": "~anthropic/claude-haiku-latest",
+      "CLAUDE_CODE_SUBAGENT_MODEL": "~anthropic/claude-opus-latest[1m]"
     }
   }
 }
 ```
 
-Both agents carry their key in the daemon's environment or in the vault, and the endpoint a record names is the one it is probed at.
+OpenRouter's [Claude Code guide](https://openrouter.ai/docs/guides/guides/claude-code-integration) says Claude Code is only guaranteed on Anthropic's own models there. To offer its full Anthropic list instead, add `"modelSources": [{ "fetch": "https://openrouter.ai/api/v1/models", "match": "anthropic/*" }]`; the list also holds each model's `:batch` variant.
+
+The endpoint a record names is the one it is probed at, and an edit of the record reaches a running session at its next turn.
 
 ## What it does
 
@@ -286,9 +310,10 @@ A turn uses the logins as the [model gateway](https://github.com/ahpio/ahpd/blob
 - A failure after the turn showed something ends the turn with it, and nothing runs again. So does a failure after a turn read back from a transcript, which has no end to cut back to.
 - A refused credential, a 401 or a 403, ends the turn with `Claude refused login <id> (<kind>)`, and no other login is tried. The CLI says it as `authentication_failed`, `oauth_org_not_allowed` or `verification_required`. A person signs the login in again.
 - A failure that names a retry time keeps that login out of every session until then, as a client backs off by a `retry-after`. A `rejected` `rate_limit_event` names it, and the CLI's own words end with `resets <time>`. A put of the login brings it back at once.
-- Nothing else is kept between turns: a login that failed with no retry time is tried again at the next turn.
+- A `billing_error`, a 402, says the login has spent its credit. The turn goes to the next login as it does for a 429, and the spent login rests for 15 minutes when the failure names no retry time, since its credit does not come back within a turn.
+- Nothing else is kept between turns: any other login that failed with no retry time is tried again at the next turn.
 - When no login is left to try, the turn ends with the last failure and the first login back, with when. A turn that starts with every open login resting ends at once the same way.
-- Any other error ends the turn as it always did, with the CLI's words. So do `billing_error`, a 402, and `account_on_hold`, which is no single status. The [API's errors](https://docs.claude.com/en/api/errors) give each status.
+- Any other error ends the turn as it always did, with the CLI's words. So does `account_on_hold`, which is no single status. The [API's errors](https://docs.claude.com/en/api/errors) give each status.
 
 Each failure of a login goes to the daemon's log with the CLI's words, and each call of a login, failed or not, is noted on its connector, as the model gateway notes an attempt: a failure raises the row's `call` alert, and a call that works clears it. The plugin notes as a client of its own host. On a host with a users directory, its configuration entry needs the grants `connector:put` and `connector:host` to note the host's logins. A person's login is never the plugin's to note. A login's check, which counts one prompt's tokens with its token and costs nothing, runs where the host runs a connector's check: at a put, at start and at a client's command.
 

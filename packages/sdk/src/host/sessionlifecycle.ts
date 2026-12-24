@@ -125,7 +125,7 @@ export function createSessionLifecycle(ctx: HostContext): SessionLifecycle {
     const facts = githubFacts.get(dir);
     const owner = git?.githubOwner ?? facts?.owner;
     const repo = git?.githubRepo ?? facts?.repo;
-    const branch = tree?.branch ?? git?.branchName ?? facts?.pullRequestBranchName;
+    const branch = tree?.branch ?? git?.branchName ?? ctx.sessionPullRequestBranch(row.resource, dir);
     if (typeof owner !== 'string' || typeof repo !== 'string' || typeof branch !== 'string') return undefined;
     const resource = String(github.resource.resource ?? '');
     return github.forBranch({ owner, repo }, branch, getAuthToken(resource, normalizeScopes(github.resource.scopes_supported)), tree?.repository ?? dir);
@@ -143,11 +143,11 @@ export function createSessionLifecycle(ctx: HostContext): SessionLifecycle {
     const github = options.github;
     const ask = github?.byUrl;
     if (github === undefined || ask === undefined) return undefined;
-    const recorded = githubFacts.get(dir)?.pullRequestUrls;
+    const recorded = ctx.sessionPullRequestUrls(row.resource, dir);
     const own = kept.pullRequests(idOf(row.resource))?.associatedPullRequestUrls ?? [];
     const seen = new Set<string>();
     const urls: string[] = [];
-    for (const url of [...own, ...(Array.isArray(recorded) ? recorded : [])]) {
+    for (const url of [...own, ...recorded]) {
       if (typeof url !== 'string' || seen.has(urlKey(url))) continue;
       seen.add(urlKey(url));
       urls.push(url);

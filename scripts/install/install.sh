@@ -50,6 +50,10 @@ YES=0
 
 NODE=''
 NPM=''
+# The PATH of the shell that ran this script, before nvm changes it. `curl |
+# bash` runs the script in a child, so the PATH line it writes reaches only a
+# shell started after it, and the person's own terminal keeps this PATH.
+CALLER_PATH="$PATH"
 BUN=''
 BIN=''
 PREFIX=''
@@ -689,6 +693,43 @@ EOF
   fi
 }
 
+# The folders the terminal that ran this script needs and does not have: the
+# bin folder ahpd went into, and the folder of the node it runs on, which nvm
+# may have installed just now. Each once, in that order.
+missing_from_caller() {
+  local dir seen=':'
+  for dir in "$BIN" "${NODE:+$(dirname "$NODE")}"; do
+    if [ -z "$dir" ]; then
+      continue
+    fi
+    case ":$CALLER_PATH:" in
+      *":$dir:"*) continue ;;
+    esac
+    case "$seen" in
+      *":$dir:"*) continue ;;
+    esac
+    seen="$seen$dir:"
+    printf '%s\n' "$dir"
+  done
+}
+
+# Says how the terminal that ran this script finds ahpd now: the line that puts
+# what it lacks on its PATH, since no script can change its parent's PATH.
+say_this_terminal() {
+  local missing joined=''
+  missing="$(missing_from_caller)"
+  if [ -z "$missing" ]; then
+    return 0
+  fi
+  say 'This terminal does not find ahpd yet. Run this line here, or open a new terminal:'
+  if [ "$(shell_name)" = fish ]; then
+    printf '  fish_add_path %s\n' "$(printf '%s' "$missing" | tr '\n' ' ')"
+  else
+    joined="$(printf '%s' "$missing" | tr '\n' ':')"
+    printf '  export PATH="%s:$PATH"\n' "$joined"
+  fi
+}
+
 remove_path() {
   local file temp
   while IFS= read -r file; do
@@ -857,6 +898,7 @@ do_install() {
     fi
   fi
 
+  say_this_terminal
   say 'Next: ahpd service install'
 }
 

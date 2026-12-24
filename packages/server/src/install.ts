@@ -26,7 +26,7 @@ import { holds, launch, readJsonObject, writeJsonAtomic } from '@ahpd/sdk';
 import type { Grant, PluginSpec } from '@ahpd/sdk';
 import { asSpec } from './config.js';
 import { hasScheme, isNamed, manifestGrants, sourceOf, pluginIdOf } from './plugins.js';
-import { isOffered, newestFitting, type Offered } from './compat.js';
+import { fitsSdk, isOffered, newestFitting, type Offered } from './compat.js';
 import { fittingListed, forgetInstalled, installedListing, listedVersions, recordInstalled } from './pluginlist.js';
 import type { Listing, ListedVersion } from './pluginlist.js';
 import { askRegistry, newer, parse, registryPath } from './update.js';
@@ -473,7 +473,7 @@ const fromRegistry = (spec: string): boolean =>
   !/^(?:\.|\/|~|file:|link:|git\+|git:|github:|https?:)/.test(spec);
 
 /** The version of a package installed in the plugin root, or `undefined` when it has none. */
-const installedVersion = (root: string, name: string): string | undefined => {
+export const installedVersion = (root: string, name: string): string | undefined => {
   const path = join(root, 'node_modules', name, 'package.json');
   try {
     const version = readEntry(path).version;
@@ -637,14 +637,33 @@ const refuseNonPlugins = async (names: readonly string[], options: InstallOption
     const target = chosen === undefined ? name : `${bare}@${chosen}`;
     const tag = target === bare ? 'latest' : target.slice(bare.length + 1);
     const version = listing?.plugin.versions.find((one) => one.version === tag);
-    if (listing !== undefined && version !== undefined) return { target, listed: { listing, version } };
+    if (listing !== undefined && version !== undefined) {
+      if (name !== bare) refuseUnfitting(name, version.sdk, options.sdk);
+      return { target, listed: { listing, version } };
+    }
     const manifest = await askRegistry(`${registryPath(bare)}/${encodeURIComponent(tag)}`, { fetch: options.fetch });
     if (manifest === undefined) return { target };
     if (typeof manifest !== 'object' || manifest === null || !('ahpd' in manifest)) {
       throw new Error(`${bare} is not an ahpd plugin: its package.json has no "ahpd" field.`);
     }
+    if (name !== bare) refuseUnfitting(name, sdkRangeOf(manifest), options.sdk);
     return { target };
   }));
+};
+
+/**
+ * Refuse a version a person named that this daemon would not load.
+ *
+ * A bare name is installed at the newest version that fits, so only a named
+ * version or tag reaches this. npm installs it either way, since the sdk is
+ * installed with `--legacy-peer-deps`, and the loader would refuse it at the
+ * next load: so it is refused before npm runs, in words, and the plugin
+ * installed before stays as it was. An sdk whose version cannot be read
+ * refuses nothing, as `fittingVersion` chooses nothing then.
+ */
+const refuseUnfitting = (name: string, range: string | undefined, sdk: string): void => {
+  if (fitsSdk(range, sdk) !== false) return;
+  throw new Error(`${name} needs ${SDK} ${range ?? ''}, and this daemon ships ${sdk}, so it would not load. Install a version whose range admits ${sdk}, or update ahpd.`);
 };
 
 /**
@@ -965,6 +984,58 @@ const asksOf = (requests: ReadonlyMap<string, string[]>): string =>
  * writes the configuration once rather than once per package.
  */
 export const addPluginGrants = (path: string, requests: ReadonlyMap<string, string[]>): void => {
+  editPluginGrants(path, requests, (held, grants) => [...new Set([...held, ...grants])]);
+};
+
+/**
+ * Remove grants from the entries named, word for word, keeping the rest, in
+ * one write.
+ *
+ * Every copy of a grant goes, since a list written by hand may hold one twice
+ * and the person asked that it stops. An entry left with no grants loses the
+ * key, which reads as the empty list does; every other key stays as the entry
+ * holds it, and an object entry stays an object. Whether the entry holds what
+ * is asked is the caller's to check first, with `revocationRefusal`.
+ */
+export const removePluginGrants = (path: string, requests: ReadonlyMap<string, string[]>): void => {
+  editPluginGrants(path, requests, (held, grants) => {
+    const left = held.filter((one) => !grants.includes(one));
+    return left.length === 0 ? undefined : left;
+  });
+};
+
+/**
+ * Why an entry's grants cannot lose these, or `undefined` when it holds each
+ * one as written.
+ *
+ * A revoke removes a grant as the entry writes it. One the entry gives only
+ * through a wildcard or a group is refused naming the grant that gives it:
+ * removing that one removes more than was asked, and splitting it would
+ * rewrite grants nobody named.
+ */
+export const revocationRefusal = (id: string, held: readonly unknown[], asked: readonly string[]): string | undefined => {
+  const written = held.filter((one): one is string => typeof one === 'string');
+  const missing = asked.filter((one) => !written.includes(one));
+  if (missing.length === 0) return undefined;
+  const said = missing.map((one) => {
+    const covers = written.filter((grant) => holds(new Set([grant as Grant]), one as Grant));
+    return covers.length === 0 ? one : `${one} (${covers.join(', ')} gives it; revoke that grant instead)`;
+  });
+  return `Nothing was revoked: the entry of ${id} does not grant ${said.join(', ')}.`;
+};
+
+/**
+ * Rewrite the grants of the entries named, keeping everything else, in one
+ * write: the one place an entry's grants are written, for adding and removing.
+ *
+ * A string entry becomes the object form that carries the list. `change`
+ * answers the new list, or `undefined` to drop the key.
+ */
+const editPluginGrants = (
+  path: string,
+  requests: ReadonlyMap<string, string[]>,
+  change: (held: string[], grants: string[]) => string[] | undefined,
+): void => {
   const held = readEntry(path);
   const list = Array.isArray(held.plugins) ? [...held.plugins] : [];
   for (const [name, grants] of requests) {
@@ -975,7 +1046,9 @@ export const addPluginGrants = (path: string, requests: ReadonlyMap<string, stri
     if (at === -1) throw new Error(`${name} is not in plugins in ${path}.`);
     const spec = asSpec(list[at]) as PluginSpec;
     const entry = editableEntry(spec, list[at]);
-    entry.grants = [...new Set([...(entry.grants ?? []), ...grants])];
+    const next = change(entry.grants ?? [], grants);
+    if (next === undefined) delete entry.grants;
+    else entry.grants = next;
     list[at] = entry;
   }
   held.plugins = list;

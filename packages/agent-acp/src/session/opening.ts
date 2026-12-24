@@ -1,13 +1,14 @@
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { AgentCapabilities, McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
 import { childEnvironment, highteaTools, idOf, machineAsked, machineBase, machinePathOf, mcpServerCustomization, offeredServers, protectedResource, secretRef, withMcpServerLogs } from '@ahpd/sdk';
-import type { ProxyEndpoint, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
+import type { ProxyEndpoint, QuotaSnapshots, Spawn, Start, ToolsEndpoint, UpstreamRefusal } from '@ahpd/sdk';
+import { antigravityAccountOf, antigravityCapabilitiesOf, antigravityOpeningMeta, antigravityToolsOf } from '../antigravity.js';
 import { heardCapabilities, invalidateListing, isNoRollout, watchSession } from '../catalog.js';
 import { childProcessOf, connectAcp, KILL_GRACE_MS } from '../connection.js';
 import { canGuardEmbeddedClaude, connectEmbeddedClaude, embeddedClaudeEntry } from '../embedded-claude.js';
 import { callPartOf, HOST_TOOLS, ready } from '../mapping.js';
 import type { AcpConnection, AcpConnectionOptions, AcpOptions } from '../types.js';
-import { bag, messageOf } from './common.js';
+import { bag, messageOf, SignInRefused } from './common.js';
 import { admitCustody } from './custody.js';
 import type { Custody, CustodyIdentity } from './custody.js';
 import type { HostToolsAnswer, SessionContext } from './context.js';
@@ -69,6 +70,7 @@ const LIVE_KEYS = [
   'cutTurns', 'stderrTail', 'portFailures', 'modesFrom', 'unreportedClientCalls', 'findFreshMs',
   'listingIdleMs', 'sessionListMaxPages', 'exitGraceMs', 'stderrBytes', 'startAnswerMs', 'toolCallSilenceMs',
   'lastResortMs', 'toolRequestBoundMs', 'toolRequestBounds', 'killGraceMs', 'closeGraceMs', 'turnLimitMs', 'sessionConfig',
+  'logins', 'presetAuthenticate', 'classifyLoginFailure', 'installHint', 'installLine',
 ] as const;
 
 /** What a spawned server is built from, as one string to compare an edit by. */
@@ -652,6 +654,9 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         // client subscribes to when it opens that server's output channel.
         name: HOST_TOOLS,
       });
+      if (endpoint !== undefined && ctx.antigravity.advertised && ctx.offering.some((one) => one.definition.name === 'ask_user')) {
+        endpoint.setTools(antigravityToolsOf(ctx.antigravity, ctx.offering));
+      }
       asked = true;
     }
     return endpoint;
@@ -691,10 +696,13 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
      * paths that mean anything inside the machine are its own. The port uses
      * the machine's working directory when the caller names none.
      */
+    const machineEnv = ctx.login === undefined
+      ? options.env
+      : { ...(options.env ?? {}), ...ctx.login.env };
     const spawn = await askMachine(options, id, 'agent', () => computers.how(id, {
       command: options.command,
       ...(options.args === undefined ? {} : { args: options.args }),
-      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(machineEnv === undefined ? {} : { env: machineEnv }),
     }));
     if (spawn === undefined) throw new Error(`There is no computer called ${id}`);
     return spawn;
@@ -716,7 +724,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
    * variables are set too and `authenticateInMachine` is the one sent.
    */
   const authenticate = async (connection: AcpConnection, placed: boolean): Promise<void> => {
-    const asked = placed ? options.authenticateInMachine ?? options.authenticate : options.authenticate;
+    const asked = ctx.authenticateForLogin(ctx.login, placed);
     if (asked === undefined) return;
     if (!authMethods.includes(asked.methodId)) {
       const offered = authMethods.join(', ');
@@ -729,7 +737,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       // A server that answers the sign-in and refuses it has said why, and that
       // is the turn's failure. The protocol's `auth_required` would send the
       // person back to the option they have already set.
-      throw new Error(`${provider}: sign-in with ${asked.methodId} failed: ${messageOf(why)}`);
+      throw new SignInRefused(`${provider}: sign-in with ${asked.methodId} failed: ${messageOf(why)}`);
     });
   };
 
@@ -852,6 +860,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         }
         custody = held;
       }
+      const hostEnv = moved === undefined ? ctx.envForLogin(ctx.login) : undefined;
       let connection: AcpConnection;
       let escaped: import('node:child_process').ChildProcess | undefined;
       let setupFailed = false;
@@ -873,7 +882,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         // A machine's PATH is the machine's, which this host does not know.
         ran = {
           command: launch.command,
-          path: moved === undefined ? start.env?.PATH ?? options.env?.PATH ?? process.env.PATH : undefined,
+          path: moved === undefined ? hostEnv?.PATH ?? process.env.PATH : undefined,
         };
         const connectionOptions: AcpConnectionOptions = {
         spawned: (child) => {
@@ -889,25 +898,27 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         command: launch.command,
         ...(launch.args === undefined ? {} : { args: [...launch.args] }),
         /*
-         * On this host the agent's own variables go over the preset's, so the
-         * commands it runs reach the shell authentication helper. In a machine
-         * only the machine's are used: the helper's socket is this host's.
-         * The spawn guard the host projects goes last, so nothing a record or
-         * the helper names can stand in for it (#34599).
+         * On this host the agent's own variables go over the preset's (and any
+         * active login's), so the commands it runs reach the shell
+         * authentication helper. In a machine only the machine's are used: the
+         * helper's socket is this host's.
+         * The spawn guard the host projects goes last, so nothing a record, a
+         * login or the helper names can stand in for it (#34599).
          */
         ...(moved !== undefined
           ? (moved.env === undefined ? {} : { env: moved.env })
-          : (options.env === undefined && start.env === undefined && custody?.spawnGuard === undefined
+          : (hostEnv === undefined && custody?.spawnGuard === undefined
             ? {}
             : { env: {
-              ...(options.env ?? {}),
-              ...(start.env ?? {}),
+              ...(hostEnv ?? {}),
               ...(embedded !== undefined || custody?.spawnGuard === undefined ? {} : { HAB_ACP_SPAWN_GUARD: JSON.stringify({
                 ...custody.spawnGuard, fd: 3, opening: custody.opening,
               }) }),
             } })),
         base: moved === undefined ? (start.childEnv ?? options.childEnv?.() ?? childEnvironment(process.env).env) : machineBase(start.childEnv ?? options.childEnv?.()),
         ...(moved?.cwd !== undefined ? { cwd: moved.cwd } : moved === undefined ? { cwd } : {}),
+        // What installs the command, said only of a spawn on this host.
+        ...(moved === undefined && options.installHint !== undefined ? { installHint: options.installHint } : {}),
         handlers: {
           update: (sessionId, update) => {
             if (made !== undefined && ctx.live !== made) {
@@ -927,8 +938,21 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           // have sent.
           elicitation: ctx.askElicitation,
           elicitationComplete: ctx.heardElicitationComplete,
-          // Where a server's account goes, for a host that keeps one per agent.
-          ...(start.onAccount === undefined ? {} : { account: start.onAccount }),
+          // Where a server's account goes, for a host that keeps one per agent
+          // and for any open `acp-login` connector's plan view.
+          ...(start.onAccount === undefined && ctx.login === undefined
+            ? {}
+            : {
+                account: (account) => {
+                  start.onAccount?.(account);
+                  ctx.noteLoginAccount(account);
+                },
+              }),
+          // Where a server's quota windows go: the open login's plan, or the
+          // program's on the daemon user's own sign-in of its row.
+          ...(ctx.login === undefined && options.rowArgs === undefined && options.usage === undefined
+            ? {}
+            : { quota: (snapshots: QuotaSnapshots) => { ctx.noteLoginSnapshots(snapshots); } }),
           // Each half only where the session has what it needs: an
           // unadvertised capability is a request a conformant server never
           // makes, and one with nothing behind it would throw.
@@ -1037,11 +1061,14 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       ctx.loads = agentCapabilities?.loadSession === true;
       ctx.resumes = advertised(agentCapabilities?.sessionCapabilities?.resume);
       ctx.forks = advertised(agentCapabilities?.sessionCapabilities?.fork);
+      ctx.steers = bag(bag(initializeResponse._meta).steering).supported === true
+        || bag(bag(agentCapabilities?._meta).steering).supported === true;
       // And for the agent, which offers a fork only where its server can make one.
       // Launch options belong to this Start; advertised agent capabilities
       // remain in the catalog's one existing owner shared by its sessions.
       heardCapabilities(capabilityOwner, agentCapabilities);
       ctx.promptCapabilities = agentCapabilities?.promptCapabilities ?? undefined;
+      ctx.antigravity = antigravityCapabilitiesOf(agentCapabilities);
       extras = advertised(agentCapabilities?.sessionCapabilities?.additionalDirectories);
       authMethods = (initializeResponse.authMethods ?? []).map((one) => one.id);
       await authenticate(connection, moved !== undefined);
@@ -1057,6 +1084,8 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
       const extra = extras && start.additional !== undefined && start.additional.length > 0
         ? { additionalDirectories: start.additional }
         : {};
+      const instructionsMeta = antigravityOpeningMeta(ctx.antigravity, start.instructions);
+      const sentMeta = instructionsMeta === undefined ? {} : { _meta: instructionsMeta };
       /*
        * The servers this session is opened with: the host's own, less what the
        * handshake says this server cannot take, plus the host's tools as one
@@ -1142,6 +1171,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           cwd: told,
           mcpServers: servers,
           ...extra,
+          ...sentMeta,
         });
         assertCurrent();
         ctx.acpSessionId = created.sessionId;
@@ -1182,6 +1212,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           cwd: told,
           mcpServers: servers,
           ...extra,
+          ...sentMeta,
         });
         assertCurrent();
         ctx.acpSessionId = copied.sessionId;
@@ -1191,7 +1222,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         ctx.learnModels(copied);
         await ctx.sendAsked({ connection, sessionId: copied.sessionId }, values);
       }
-      else if (reopen !== undefined) {
+      else if (reopen !== undefined && (!ctx.switchingLogin || ctx.loads || (ctx.resumes && (died || (start.seed?.length ?? 0) > 0)))) {
         /*
          * A resume is taken back rather than replayed only where the host holds
          * the conversation already.
@@ -1217,6 +1248,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
           cwd: told,
           mcpServers: servers,
           ...extra,
+          ...sentMeta,
         };
         /*
          * A record written before this backend named its own conversation holds
@@ -1224,9 +1256,10 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
          * "no such session" for that id is answering for a name this bridge
          * derived rather than one a person chose. Opening a new conversation
          * keeps the host's turns on screen, and the new id goes into the record
-         * at the handshake. Every other missing id stays the failure it was:
-         * a native id that names nothing is a conversation lost, and a new one
-         * would hide it.
+         * at the handshake. The same fallback applies when switching between
+         * logins whose profile stores are isolated. Every other missing id
+         * stays the failure it was: a native id that names nothing is a
+         * conversation lost, and a new one would hide it.
          */
         const taken = await (taking ? connection.resumeSession(request) : connection.loadSession(request)).catch((why: unknown) => {
           /*
@@ -1240,6 +1273,10 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
             && (isNoRollout(why, reopen) || bag(why).code === NOT_FOUND);
           if (neverUsed) {
             options.log?.(`${provider}: this server holds no conversation named "${reopen}" and the session was never spoken in, so a new conversation is opened and the host's turns stay on screen`, 'warn');
+            return undefined;
+          }
+          if (bag(why).code === NOT_FOUND && ctx.switchingLogin) {
+            options.log?.(`${provider}: login ${ctx.login?.id ?? '(unknown)'} holds no conversation named "${reopen}", so a new conversation is opened and the host's turns stay on screen`, 'warn');
             return undefined;
           }
           const legacy = start.sessionConversation === undefined && !died && reopen === idOf(start.uri);
@@ -1292,6 +1329,11 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       await ctx.keeping;
       assertCurrent();
+      const account = antigravityAccountOf(ctx.antigravity, openingMeta);
+      if (account !== undefined) {
+        start.onAccount?.(account);
+        ctx.noteLoginAccount(account);
+      }
       if (JSON.stringify(ctx.openedMeta) !== JSON.stringify(openingMeta)) {
         ctx.openedMeta = openingMeta;
         saidMeta();
@@ -1326,6 +1368,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
     const opened = (succeeded: boolean): void => {
       if (ctx.opening !== pending) return;
       ctx.loading = false;
+      ctx.switchingLogin = false;
       ctx.syncConfig(values);
       if (succeeded && made !== undefined && ctx.live === made && ctx.opening === pending && !ctx.disposed) {
         ctx.successfulOpening = { connection: made, opening: pending };

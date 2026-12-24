@@ -222,7 +222,6 @@ export function botAsk(seams: AskSeams, askIn: AskIn = 'main'): Ask {
       if (toolCallId !== undefined) names.push(toolCallId);
       for (const name of names) copies.set(key(held.session, name), copy);
       held.questions = (held.questions ?? 0) + 1;
-      held.handle.asking?.(entry);
       held.handle.onConfirm = (id_, approved, optionId) => {
         const found = copyOf(held.session, id_);
         if (found === undefined || found.kind !== 'toolConfirmation') return;
@@ -251,6 +250,7 @@ export function botAsk(seams: AskSeams, askIn: AskIn = 'main'): Ask {
         }, 'answer');
         return true;
       };
+      held.handle.asking?.(entry);
     },
 
     withdrawn: (back, id) => {

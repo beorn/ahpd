@@ -2,6 +2,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { computerId, computerSource, machineRefusal, openComputer } from '../machines/computers.js';
+import { CONVERSATION_PROVIDER } from '../conversations/agent.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { rootSandboxConfig, sessionSandboxConfig } from '../sandbox.js';
 import { SANDBOX_ENABLED_KEY } from '../types/sandbox.js';
@@ -475,6 +476,9 @@ export function createMachines(ctx: HostContext): Machines {
     session: string,
     owner?: Owner,
   ): Promise<string | undefined> => {
+    // Host conversation rooms spend no model or computer budget; any bot/agent
+    // answering inside a conversation is checked on its own session and turns.
+    if (provider === CONVERSATION_PROVIDER) return undefined;
     const machine = machineFor(config);
     // A session is checked but not charged: nothing is spent until its first
     // turn, so the limits are read there rather than here.

@@ -92,7 +92,7 @@ const opened = async (dir: string) => {
   const discard = (name: string, nonce?: string) => client.handle({
     method: 'invokeChangesetOperation',
     params: {
-      channel: CHANGESET, operationId: 'discard',
+      channel: CHANGESET, operationId: 'discard-changes',
       target: { kind: 'resource', resource: uriOf(join(dir, name)), ...(nonce === undefined ? {} : { nonce }) },
     },
   });

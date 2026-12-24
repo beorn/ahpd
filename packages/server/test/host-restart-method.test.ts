@@ -182,11 +182,11 @@ describe('x-ahpd/restart', () => {
     await host.close();
   });
 
-  it('refuses a daemon in the foreground, and says where to restart it', async () => {
+  it('refuses a daemon in the foreground with the refused code, not an internal error, and says where to restart it', async () => {
     const { host, restarted } = served();
     const client = await root(host);
     const refused = await answered(client.handle({ method: 'x-ahpd/restart', params: {} }));
-    expect(refused).toMatchObject({ code: -32603, message: FOREGROUND });
+    expect(refused).toMatchObject({ code: -32009, message: FOREGROUND });
     expect(restarted).toEqual([]);
     await host.close();
   });

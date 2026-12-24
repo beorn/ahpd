@@ -19,12 +19,14 @@ import {
   configCheck,
   daemonCheck,
   pluginCheck,
+  ripgrepCheck,
   runtimeCheck,
   serviceCheck,
   undeclaredOptions,
   updateCheck,
   type Check,
   type DoctorFacts,
+  terminalCheck,
 } from '../src/doctor.js';
 import type { Ran, Runner } from '../src/install.js';
 import { clearFolder } from '../../../tools/holders.ts';
@@ -90,6 +92,7 @@ const facts = (over: Partial<DoctorFacts> = {}): DoctorFacts => ({
   record: () => undefined,
   open: async () => {},
   exists: () => false,
+  pty: async () => 'node-pty' as const,
   ...over,
 });
 
@@ -373,6 +376,42 @@ describe('the Agents check', () => {
   });
 });
 
+describe('the Ripgrep check', () => {
+  // The cases name `rg` through ripgrepPath, so none depends on one being installed here.
+  it('says ok when the program ripgrepPath names is there', () => {
+    put({ ripgrepPath: process.execPath });
+    const one = ripgrepCheck(facts({ platform: process.platform }));
+    expect(one.result).toBe('ok');
+    expect(one.line).toContain(process.execPath);
+  });
+
+  it('says ok when rg is on PATH', () => {
+    const name = process.platform === 'win32' ? 'rg.cmd' : 'rg';
+    writeFileSync(join(bin, name), '#!/bin/sh\n');
+    chmodSync(join(bin, name), 0o755);
+    const one = ripgrepCheck(facts({ platform: process.platform }));
+    expect(one.result).toBe('ok');
+    expect(one.line).toContain(join(bin, name));
+  });
+
+  it('warns, not fails, when rg is missing, and says what it means and the fix', () => {
+    const one = ripgrepCheck(facts({ platform: process.platform }));
+    expect(one.result).toBe('warn');
+    expect(one.line).toContain('@ lists files only in git folders');
+    expect(one.fix).toContain('sudo apt install ripgrep');
+    expect(one.fix).toContain('brew install ripgrep');
+    expect(one.fix).toContain('winget install BurntSushi.ripgrep.MSVC');
+    expect(one.fix).toContain('ripgrepPath');
+  });
+
+  it('warns when ripgrepPath names a program that is not there', () => {
+    put({ ripgrepPath: join(bin, 'gone') });
+    const one = ripgrepCheck(facts({ platform: process.platform }));
+    expect(one.result).toBe('warn');
+    expect(one.line).toContain('ripgrepPath names');
+  });
+});
+
 describe('the Update check', () => {
   it('says ok when no newer release is on record', () => {
     const one = updateCheck(facts());
@@ -392,10 +431,34 @@ describe('the Update check', () => {
   });
 });
 
+describe('the terminals', () => {
+  const self = () => ({ name: '@ahpd/server', version: '0.17.0-rc.2' });
+
+  it('says a shell runs under a pseudoterminal when one loads', async () => {
+    expect(await terminalCheck(facts({ pty: async () => 'node-pty' as const }))).toEqual({ name: 'Terminals', result: 'ok', line: 'a shell runs under a pseudoterminal' });
+  });
+
+  it('says a shell runs under script, without a warning', async () => {
+    expect(await terminalCheck(facts({ pty: async () => 'script' as const }))).toEqual({ name: 'Terminals', result: 'ok', line: 'a shell runs under a pseudoterminal from script, because node-pty does not load' });
+  });
+
+  it('warns that terminals run on pipes, and names the compiler and the reinstall on Linux', async () => {
+    const one = await terminalCheck(facts({ platform: 'linux', pty: async () => undefined, self }));
+    expect(one.result).toBe('warn');
+    expect(one.line).toContain('no prompt and no line editing');
+    expect(one.fix).toBe('install make and g++ (on Debian or Ubuntu: sudo apt install build-essential), then npm i -g @ahpd/server@0.17.0-rc.2, then ahpd restart');
+  });
+
+  it('names the command line tools on macOS, and only the reinstall elsewhere', async () => {
+    expect((await terminalCheck(facts({ platform: 'darwin', pty: async () => undefined, self }))).fix).toContain('xcode-select --install');
+    expect((await terminalCheck(facts({ platform: 'win32', pty: async () => undefined, self }))).fix).toBe('npm i -g @ahpd/server@0.17.0-rc.2, then ahpd restart');
+  });
+});
+
 describe('the report', () => {
   it('runs the checks in the plan order', async () => {
     const said = await checks(facts({ platform: 'linux' }));
-    expect(said.map((check) => check.name)).toEqual(['Runtime', 'Config', 'Daemon', 'Service', 'Plugins', 'Agents', 'Update']);
+    expect(said.map((check) => check.name)).toEqual(['Runtime', 'Terminals', 'Config', 'Daemon', 'Service', 'Plugins', 'Agents', 'Ripgrep', 'Update']);
   });
 
   it('holds no token in any field of any check', async () => {

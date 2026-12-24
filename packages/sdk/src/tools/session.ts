@@ -479,13 +479,16 @@ const reachable = async (at: AnyToolCall): Promise<Summary[]> =>
  * for every action sent into it, and a tool is held to the same rule in the
  * same words `allowed` uses: the host's own refusal for the grant.
  */
-const opened = <T extends { session: Summary }>(at: AnyToolCall, found: T | undefined): T | undefined => {
-  if (found !== undefined && !reaches(at, found.session)) throw new Error(at.refusal('session:others'));
+const opened = <T extends { session: Summary }>(at: AnyToolCall, found: T | undefined, tool: string): T | undefined => {
+  if (found !== undefined && !reaches(at, found.session)) {
+    at.refused?.(found.session.resource, tool);
+    throw new Error(at.refusal('session:others'));
+  }
   return found;
 };
 
 const known = async (at: AnyToolCall, asked: string, tool: string): Promise<{ session: Summary; chatId?: string }> => {
-  const found = opened(at, sessionMeant(asked, await at.sessions()));
+  const found = opened(at, sessionMeant(asked, await at.sessions()), tool);
   if (found === undefined)
     throw new Error(`Invalid ${tool} input: session must match the URI of a known session (see list_sessions).`);
   return found;
@@ -1351,7 +1354,7 @@ export const sessionTools = (): HostTool[] => [
         if (read === undefined)
           throw new Error(`Invalid ${tool} input: chat must name a valid chat id; omit the chat id to archive the whole session.`);
       }
-      const found = opened(at, sessionMeant(asked, await at.sessions()));
+      const found = opened(at, sessionMeant(asked, await at.sessions()), tool);
       if (found === undefined)
         throw new Error(`Invalid ${tool} input: chat must be an agent-host-session:// link targeting a known chat (see list_sessions).`);
       /*
@@ -1598,7 +1601,7 @@ export const sessionTools = (): HostTool[] => [
       let wholeSession: boolean;
       let provider: string;
       if (sessionInput !== undefined) {
-        const found = opened(at, sessionMeant(sessionInput, rows));
+        const found = opened(at, sessionMeant(sessionInput, rows), tool);
         if (found === undefined)
           throw new Error(`Invalid ${tool} input: session must be an \`agent-host-session://\` link or the URI of a known session (see list_sessions).`);
         const moving = chatOf(found.session.resource, found.chatId);
@@ -1630,7 +1633,7 @@ export const sessionTools = (): HostTool[] => [
         }
         return `Nested session moved to its own session (${openLink(moved.session, provider)}).`;
       }
-      const into = opened(at, sessionMeant(intoInput as string, rows));
+      const into = opened(at, sessionMeant(intoInput as string, rows), tool);
       if (into === undefined)
         throw new Error(`Invalid ${tool} input: into must be an \`agent-host-session://\` link or the URI of a known session (see list_sessions).`);
       /*
@@ -1640,7 +1643,7 @@ export const sessionTools = (): HostTool[] => [
        */
       let after = 'end';
       if (afterInput !== undefined) {
-        const anchor = opened(at, sessionMeant(afterInput, rows));
+        const anchor = opened(at, sessionMeant(afterInput, rows), tool);
         const target = anchor === undefined || anchor.session.resource !== into.session.resource
           ? undefined
           : chatOf(into.session.resource, anchor.chatId);

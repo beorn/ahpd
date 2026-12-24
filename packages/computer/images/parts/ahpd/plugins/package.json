@@ -2,8 +2,8 @@
   "name": "ahpd-part-ahpd-plugins",
   "private": true,
   "dependencies": {
-    "@ahpd/sdk": "0.16.0-rc.4",
-    "@ahpd/agent-cofold": "0.16.0-rc.4",
-    "@ahpd/agent-pi": "0.16.0-rc.4"
+    "@ahpd/sdk": "0.16.0",
+    "@ahpd/agent-cofold": "0.16.0",
+    "@ahpd/agent-pi": "0.16.0"
   }
 }

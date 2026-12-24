@@ -15,7 +15,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { WebSocketServer } from 'ws';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { realFacts, terminalCheck, type Check } from '../src/doctor.js';
 import { cli, freePort, home, type Said } from './cli.js';
 
 /** The token the record carries to the daemon it names, and which no line may hold. */
@@ -84,13 +85,32 @@ const configure = (value: unknown): void => {
 const ran = (args: readonly string[] = []): Promise<Said> =>
   cli(['doctor', ...args], { env: { PATH: bin() }, unset: ['AHPD_CONFIG'] });
 
+/**
+ * The Terminals check as this machine answers it: whether a shell gets a
+ * pseudoterminal depends on whether `node-pty` built here, so the cases take
+ * the answer from the same probe the command runs rather than assume one.
+ */
+let terminals: Check;
+beforeAll(async () => { terminals = await terminalCheck(realFacts()); });
+/** The Terminals check as the report prints it: its line, and its fix when it has one. */
+const terminalLines = (): string[] => [`${terminals.result} Terminals: ${terminals.line}`, ...(terminals.fix === undefined ? [] : [`  fix: ${terminals.fix}`])];
+/** The count line, with the Terminals check counted in. */
+const counted = (ok: number, warn: number, fail: number): string =>
+  `${String(ok + (terminals.result === 'ok' ? 1 : 0))} ok, ${String(warn + (terminals.result === 'warn' ? 1 : 0))} warn, ${String(fail)} fail`;
+
+/** The Ripgrep check as every case here prints it: the `PATH` is an empty folder, so `rg` is never found, and a warn leaves the exit code 0. */
+const RIPGREP_WARN = { name: 'Ripgrep', result: 'warn', line: 'rg is not on PATH, so @ lists files only in git folders', fix: 'sudo apt install ripgrep, brew install ripgrep, or winget install BurntSushi.ripgrep.MSVC; or set ripgrepPath to the rg program' };
+const ripgrepLines = [`warn Ripgrep: ${RIPGREP_WARN.line}`, `  fix: ${RIPGREP_WARN.fix}`];
+
 /** Every check but the daemon's, which a case states for itself. */
 const OTHERS = (): unknown[] => [
   { name: 'Runtime', result: 'ok', line: `Node ${process.version} runs ahpd` },
+  terminals,
   { name: 'Config', result: 'ok', line: 'no file is there, so the defaults are used' },
   { name: 'Service', result: 'ok', line: `the systemd file is at ${unitFile()}` },
   { name: 'Plugins', result: 'ok', line: 'no plugin is configured' },
   { name: 'Agents', result: 'ok', line: 'no agent command was found on PATH' },
+  RIPGREP_WARN,
   { name: 'Update', result: 'ok', line: 'no newer @ahpd/server is on record' },
 ];
 
@@ -102,13 +122,15 @@ describe.skipIf(process.platform !== 'linux')('ahpd doctor', () => {
       code: 0,
       stdout: [
         `ok Runtime: Node ${process.version} runs ahpd`,
+        ...terminalLines(),
         'ok Config: no file is there, so the defaults are used',
         `ok Daemon: a daemon answers at http://${at}`,
         `ok Service: the systemd file is at ${unitFile()}`,
         'ok Plugins: no plugin is configured',
         'ok Agents: no agent command was found on PATH',
+        ...ripgrepLines,
         'ok Update: no newer @ahpd/server is on record',
-        '7 ok, 0 warn, 0 fail',
+        counted(7, 1, 0),
         '',
       ].join('\n'),
       stderr: '',
@@ -121,14 +143,16 @@ describe.skipIf(process.platform !== 'linux')('ahpd doctor', () => {
       code: 0,
       stdout: [
         `ok Runtime: Node ${process.version} runs ahpd`,
+        ...terminalLines(),
         'ok Config: no file is there, so the defaults are used',
         'warn Daemon: no daemon is running',
         '  fix: ahpd start',
         `ok Service: the systemd file is at ${unitFile()}`,
         'ok Plugins: no plugin is configured',
         'ok Agents: no agent command was found on PATH',
+        ...ripgrepLines,
         'ok Update: no newer @ahpd/server is on record',
-        '6 ok, 1 warn, 0 fail',
+        counted(6, 2, 0),
         '',
       ].join('\n'),
       stderr: '',
@@ -138,9 +162,10 @@ describe.skipIf(process.platform !== 'linux')('ahpd doctor', () => {
   it('gives the warn to --json as the same array', async () => {
     const did = await ran(['--json']);
     expect({ code: did.code, stderr: did.stderr }).toEqual({ code: 0, stderr: '' });
-    const [runtime, config, ...rest] = OTHERS();
+    const [runtime, terminal, config, ...rest] = OTHERS();
     expect(JSON.parse(did.stdout)).toEqual([
       runtime,
+      terminal,
       config,
       { name: 'Daemon', result: 'warn', line: 'no daemon is running', fix: 'ahpd start' },
       ...rest,
@@ -153,18 +178,21 @@ describe.skipIf(process.platform !== 'linux')('ahpd doctor', () => {
     const did = await ran();
     expect({ code: did.code, stderr: did.stderr }).toEqual({ code: 1, stderr: 'ahpd: 1 check failed.\n' });
     const lines = did.stdout.split('\n');
-    expect(lines.slice(0, 4)).toEqual([
+    const shift = terminalLines().length;
+    expect(lines.slice(0, 4 + shift)).toEqual([
       `ok Runtime: Node ${process.version} runs ahpd`,
+      ...terminalLines(),
       `ok Config: read ${configFile()}`,
       `ok Daemon: a daemon answers at http://${at}`,
       `ok Service: the systemd file is at ${unitFile()}`,
     ]);
-    expect(lines[4]).toMatch(/^fail Plugins: @ahpd\/not-here: .+$/u);
-    expect(lines[5]).toBe('  fix: install the plugin the line names, or remove it from the configuration');
-    expect(lines.slice(6)).toEqual([
+    expect(lines[4 + shift]).toMatch(/^fail Plugins: @ahpd\/not-here: .+$/u);
+    expect(lines[5 + shift]).toBe('  fix: install the plugin the line names, or remove it from the configuration');
+    expect(lines.slice(6 + shift)).toEqual([
       'ok Agents: no agent command was found on PATH',
+      ...ripgrepLines,
       'ok Update: no newer @ahpd/server is on record',
-      '6 ok, 0 warn, 1 fail',
+      counted(6, 1, 1),
       '',
     ]);
   });
@@ -177,19 +205,20 @@ describe.skipIf(process.platform !== 'linux')('ahpd doctor', () => {
     expect(JSON.parse(did.stderr)).toEqual({ message: '1 check failed.', kind: 'conflict', exitCode: 1 });
     const checks = JSON.parse(did.stdout) as { name: string; result: string; line: string; fix?: string }[];
     expect(checks.map((check) => `${check.name} ${check.result}`)).toEqual([
-      'Runtime ok', 'Config ok', 'Daemon ok', 'Service ok', 'Plugins fail', 'Agents ok', 'Update ok',
+      'Runtime ok', `Terminals ${terminals.result}`, 'Config ok', 'Daemon ok', 'Service ok', 'Plugins fail', 'Agents ok', 'Ripgrep warn', 'Update ok',
     ]);
-    expect(checks[4]?.line).toMatch(/^@ahpd\/not-here: .+$/u);
-    expect(checks[4]?.fix).toBe('install the plugin the line names, or remove it from the configuration');
+    expect(checks[5]?.line).toMatch(/^@ahpd\/not-here: .+$/u);
+    expect(checks[5]?.fix).toBe('install the plugin the line names, or remove it from the configuration');
   });
 
   it('holds no token in what --json prints, with a daemon running', async () => {
     const at = await up();
     const did = await ran(['--json']);
     expect(did.code).toBe(0);
-    const [runtime, config, ...rest] = OTHERS();
+    const [runtime, terminal, config, ...rest] = OTHERS();
     expect(JSON.parse(did.stdout)).toEqual([
       runtime,
+      terminal,
       config,
       { name: 'Daemon', result: 'ok', line: `a daemon answers at http://${at}` },
       ...rest,

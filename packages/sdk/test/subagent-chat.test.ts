@@ -348,6 +348,25 @@ it('answers a subscribe to the worker with its own state, and ends a turn on it 
  * the protocol says a chat has nothing queued by the field's absence.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/state/sessionState.ts#L660-L676
  */
+/*
+ * A worker runs on the config of the chat that spawned it, so a change sent
+ * to its chat is refused in VS Code's words. A chat a plugin started is the
+ * one `tool`-origin chat that takes one (plugin-chat-config.test.ts).
+ * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentService.ts#L13337-L13339
+ */
+it('refuses a config change on a worker chat, as VS Code\'s host refuses one on a subagent', async () => {
+  const { client, worker } = await running();
+  void client.handle({
+    method: 'dispatchAction',
+    params: { channel: worker, clientSeq: 7, action: { type: 'chat/configChanged', config: { voice: 'shouty' } } },
+  });
+  const refused = (): unknown[] => wire
+    .filter((one) => one.method === 'action' && one.params.channel === worker && (one.params.action as Bag).type === 'chat/configChanged')
+    .map((one) => one.params.rejectionReason);
+  for (const end = Date.now() + WAIT_MS; Date.now() < end && refused().length === 0;) await new Promise((r) => { setTimeout(r, 5); });
+  expect(refused()).toEqual(['A subagent chat inherits its config from the chat that spawned it.']);
+});
+
 it('opens a worker chat with no queue, as VS Code\'s host opens a chat', async () => {
   const { ask, worker } = await running();
   const answer = await ask('subscribe', { channel: worker }) as { snapshot: { state: Bag } };

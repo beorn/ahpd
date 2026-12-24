@@ -1,0 +1,71 @@
+{
+  "name": "@ahpd/whatsapp",
+  "version": "0.18.0",
+  "type": "module",
+  "description": "WhatsApp Business Cloud API plugin for ahpd: webhook ingestion, Graph API client, MCP connector actions (messages, files, templates, profile, groups), and messaging platform driver.",
+  "keywords": [
+    "ahp",
+    "ahpd",
+    "agent-host-protocol",
+    "ahpio",
+    "plugin",
+    "whatsapp",
+    "whatsapp-business",
+    "messaging",
+    "mcp"
+  ],
+  "author": "Luiz Fernando Softov <lfs@softov.dev>",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://github.com/ahpio/ahpd/tree/main/packages/whatsapp#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ahpio/ahpd.git",
+    "directory": "packages/whatsapp"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "typings": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "prepack": "tsc -p .",
+    "test": "cd ../.. && node tools/test-run.mjs packages/whatsapp/test"
+  },
+  "peerDependencies": {
+    "@ahpd/sdk": ">=0.18.0 <0.19.0-0",
+    "@microsoft/agent-host-protocol": "^1.1.0"
+  },
+  "devDependencies": {
+    "@ahpd/sdk": "workspace:*",
+    "@microsoft/agent-host-protocol": "^1.1.0"
+  },
+  "ahpd": {
+    "entry": "./dist/index.js",
+    "title": "WhatsApp Business",
+    "description": "WhatsApp Business Cloud API connector, webhooks, MCP actions, and messaging platform driver.",
+    "categories": ["connector"],
+    "links": [{ "title": "Repository", "url": "https://github.com/ahpio/ahpd" }],
+    "icons": [{ "src": "mark:whatsapp" }],
+    "contracts": {
+      "adapters": ["whatsapp"],
+      "routes": ["get /plugins/whatsapp", "post /plugins/whatsapp"]
+    }
+  }
+}

@@ -73,6 +73,29 @@
         "label": "Comprobar",
         "description": "Comprueba si el agente puede ejecutarse en este host."
       },
+      "install": {
+        "label": "Instalar",
+        "description": "Ejecuta en este host la línea de instalación del proveedor para el programa que le falta al agente, y luego comprueba el agente de nuevo.",
+        "confirmation": "¿Instalar el programa de este agente en este host? Esto descarga de internet el script de instalación del proveedor y lo ejecuta como el usuario del daemon."
+      },
+      "login": {
+        "label": "Iniciar sesión",
+        "description": "Ejecuta en este host el inicio de sesión del propio agente, en un terminal que solo tú puedes abrir, y responde la página donde iniciarla.",
+        "confirmation": "¿Iniciar sesión en el programa de este agente en este host? La sesión es del usuario del daemon, así que toda sesión de este agente que no corre en un conector de inicio de sesión la usa."
+      },
+      "loginCode": {
+        "label": "Enviar código",
+        "description": "Escribe en el inicio de sesión que iniciaste el código que muestra la página."
+      },
+      "verify": {
+        "label": "Abrir página de verificación",
+        "description": "Responde la página donde se verifica la cuenta con la que inicia sesión el programa de este agente, mientras espera una verificación."
+      },
+      "logout": {
+        "label": "Salir",
+        "description": "Pide al programa del agente que desconecte al usuario del daemon, y después verifica el agente de nuevo.",
+        "confirmation": "¿Desconectar el programa de este agente en este host? Esto desconecta el inicio de sesión del usuario del daemon, así que toda sesión de este agente que no corre en un conector de inicio de sesión deja de estar conectada."
+      },
       "remove": {
         "label": "Eliminar",
         "description": "Cierra las sesiones del agente y lo elimina.",

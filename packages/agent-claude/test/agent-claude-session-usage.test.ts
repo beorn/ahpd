@@ -27,6 +27,7 @@ const sdk = vi.hoisted(() => {
       state.account = async () => undefined;
       state.context = async () => undefined;
       state.usage = async () => undefined;
+      forgetPlans();
     },
     push(...frames: Record<string, unknown>[]) {
       const feed = state.feed;
@@ -84,6 +85,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
 
 const { createSession } = await import('../src/session.js');
 const { OpenLogins } = await import('../src/logins.js');
+const { forgetPlans } = await import('../src/session/limits.js');
 
 const settle = async (times = 40): Promise<void> => {
   for (let i = 0; i < times; i++) await new Promise((r) => { setImmediate(r); });

@@ -2,7 +2,9 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, expect, it } from 'vitest';
 import { WAIT_MS } from '../../../tools/wait.ts';
-import type { AgentView, Bag, Engine, PluginHost } from '../../sdk/src/types/index.js';
+import type { AgentView, Bag, Engine, PluginHost, Session, Start } from '../../sdk/src/types/index.js';
+import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from '../../sdk/src/tools/clientcalls.js';
+import { startedNow } from '../../sdk/test/support/started.js';
 import { openPi } from '../src/backend.js';
 import { apply } from '../src/plugin.js';
 import { opened, root } from './fake-pi.js';
@@ -247,4 +249,163 @@ it('answers no endpoint models and no error when the listing fails', async () =>
 
   const offered = await agent.probe!();
   expect(offered.models.map((model) => model.id)).not.toContain('endpoint/unreachable-model');
+});
+
+/** Start one session against a record's agent, recording emitted actions and handshakes. */
+const startAgentSession = (
+  agent: ReturnType<Engine['open']>,
+  onHandshake?: () => void,
+): { session: Session; sent: Bag[]; types: () => string[] } => {
+  const sent: Bag[] = [];
+  const start = {
+    uri: 'ahp-session:/pi-endpoint',
+    chatUri: 'ahp-chat:/pi-endpoint',
+    settings: {},
+    clientToolTimeoutMs: DEFAULT_CLIENT_TOOL_TIMEOUT_MS,
+    workingDirectory: root,
+    schema: () => ({ type: 'object', properties: {} }),
+    emit: (_channel: string, action: Bag) => { sent.push(action); },
+    trusted: () => true,
+    ...(onHandshake === undefined ? {} : { onHandshake }),
+  } as Start;
+  const session = startedNow(agent.create(start));
+  return { session, sent, types: () => sent.map((action) => String(action.type)) };
+};
+
+it('runs a turn and keeps endpoint models after baseUrl and apiKey are added by edit', async () => {
+  const endpoint = await serveEndpoint(['added-model']);
+  let held: Bag = {};
+  const record: AgentView = {
+    id: 'endpoint',
+    engine: 'pi',
+    owner: 'host',
+    name: 'endpoint',
+    description: undefined,
+    icon: undefined,
+    model: undefined,
+    get config() { return held; },
+  };
+  // Opened first with no endpoint, as a newly created record from the template.
+  const agent = engineWith().open(record);
+
+  // User adds baseUrl and apiKey and saves; probe loads the endpoint's models.
+  held = { baseUrl: endpoint.baseUrl, apiKey: 'added-key' };
+  const probed = await agent.probe!();
+  expect(probed.models.map((model) => model.id)).toContain('endpoint/added-model');
+
+  // Running a session with the chosen model uses the edited endpoint and key,
+  // and its handshake still lists the endpoint's models rather than dropping them.
+  let handshakeModels: string[] = [];
+  const { session, types } = startAgentSession(agent, () => {
+    handshakeModels = session.models().map((model) => model.id);
+  });
+  try {
+    session.changeModel({ id: 'endpoint/added-model' });
+    session.sendMessage('t1', 'hello');
+    await until(() => types().includes('chat/turnComplete') || types().includes('chat/error'), 20_000);
+    expect(types()).toContain('chat/turnComplete');
+    expect(types()).not.toContain('chat/error');
+
+    const call = endpoint.requests.find((one) => one.path === '/v1/chat/completions');
+    expect(call?.headers.authorization).toBe('Bearer added-key');
+    expect(JSON.parse(call?.body ?? '{}')).toMatchObject({ model: 'added-model' });
+    expect(handshakeModels).toContain('endpoint/added-model');
+    expect(session.models().map((model) => model.id)).toContain('endpoint/added-model');
+  }
+  finally {
+    await session.close();
+  }
+});
+
+it('rebuilds a live session when baseUrl or apiKey changes between turns', async () => {
+  const first = await serveEndpoint(['first-model']);
+  const second = await serveEndpoint(['second-model']);
+  let held: Bag = { baseUrl: first.baseUrl, apiKey: 'first-key' };
+  const record: AgentView = {
+    id: 'endpoint',
+    engine: 'pi',
+    owner: 'host',
+    name: 'endpoint',
+    description: undefined,
+    icon: undefined,
+    model: undefined,
+    get config() { return held; },
+  };
+  const agent = engineWith().open(record);
+  const handshakes: string[][] = [];
+  const { session, types } = startAgentSession(agent, () => {
+    handshakes.push(session.models().map((model) => model.id));
+  });
+  try {
+    session.changeModel({ id: 'endpoint/first-model' });
+    session.sendMessage('t1', 'first');
+    await until(() => types().filter((t) => t === 'chat/turnComplete').length === 1, 20_000);
+
+    // Edit baseUrl and apiKey while the session is already open.
+    held = { baseUrl: second.baseUrl, apiKey: 'second-key' };
+    session.changeModel({ id: 'endpoint/second-model' });
+    session.sendMessage('t2', 'second');
+    await until(() => types().filter((t) => t === 'chat/turnComplete').length === 2, 20_000);
+
+    const call = second.requests.find((one) => one.path === '/v1/chat/completions');
+    expect(call?.headers.authorization).toBe('Bearer second-key');
+    expect(JSON.parse(call?.body ?? '{}')).toMatchObject({ model: 'second-model' });
+    expect(session.models().map((model) => model.id)).toContain('endpoint/second-model');
+    expect(session.models().map((model) => model.id)).not.toContain('endpoint/first-model');
+    expect(handshakes.at(-1)).toContain('endpoint/second-model');
+  }
+  finally {
+    await session.close();
+  }
+});
+
+it('sends an apiKey containing $ or leading ! literally without command or env expansion', async () => {
+  const endpoint = await serveEndpoint(['literal-model']);
+  const literalKey = '!sk-$UNSET_ENV_VAR';
+  const { session, types } = opened({}, {
+    provider: 'endpoint',
+    baseUrl: endpoint.baseUrl,
+    apiKey: literalKey,
+    model: 'endpoint/literal-model',
+  }, openPi);
+  try {
+    session.sendMessage('t1', 'hello');
+    await until(() => types().includes('chat/turnComplete') || types().includes('chat/error'), 20_000);
+    expect(types()).toContain('chat/turnComplete');
+
+    const call = endpoint.requests.find((one) => one.path === '/v1/chat/completions');
+    expect(call?.headers.authorization).toBe(`Bearer ${literalKey}`);
+  }
+  finally {
+    await session.close();
+  }
+});
+
+it('treats an empty apiKey as keyless and an empty baseUrl as unset', async () => {
+  const endpoint = await serveEndpoint(['empty-key-model']);
+  const agent = engineWith().open(recordOf(() => ({ baseUrl: endpoint.baseUrl, apiKey: '' })));
+  const offered = await agent.probe!();
+  expect(offered.models.map((model) => model.id)).toContain('endpoint/empty-key-model');
+  expect(endpoint.requests.find((one) => one.path === '/v1/models')?.headers.authorization).toBeUndefined();
+
+  const { session, types } = opened({}, {
+    provider: 'endpoint',
+    baseUrl: endpoint.baseUrl,
+    apiKey: '',
+    model: 'endpoint/empty-key-model',
+  }, openPi);
+  try {
+    session.sendMessage('t1', 'hello');
+    await until(() => types().includes('chat/turnComplete') || types().includes('chat/error'), 20_000);
+    expect(types()).toContain('chat/turnComplete');
+    const call = endpoint.requests.find((one) => one.path === '/v1/chat/completions');
+    expect(call?.headers.authorization).toBeUndefined();
+  }
+  finally {
+    await session.close();
+  }
+
+  const blank = engineWith().open(recordOf(() => ({ baseUrl: '   ', apiKey: 'ignored' })));
+  const blankOffered = await blank.probe!();
+  expect(blankOffered.models.map((model) => model.id)).not.toContain('endpoint/empty-key-model');
 });

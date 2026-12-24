@@ -61,8 +61,12 @@ export type AgentLoginData = PlanData & {
   name: string;
 };
 
-/** What a Claude agent draws: one entry for each login its record names. */
+/** What a Claude agent draws: one entry for each login its record names, or the CLI's own sign-in plan when it names none. */
 export type AgentData = {
+  /** The plan type of the CLI's own sign-in, when the agent names no logins. */
+  plan?: string;
+  /** One row for each window of the CLI's own sign-in, when the agent names no logins. */
+  windows?: WindowData[];
   /** The logins the agent may run on now, in the order its record names them. */
   logins: AgentLoginData[];
 };
@@ -122,10 +126,19 @@ export const loginDataOf = (said: PlanNote | undefined, now: number = Date.now()
   ...planDataOf(said, now),
 });
 
-/** The data an agent sends, from the logins its record names and their last answers. */
-export const agentDataOf = (logins: readonly { id: string; said?: PlanNote }[], now: number = Date.now()): AgentData => ({
-  logins: logins.map((login) => ({ name: login.id, ...planDataOf(login.said, now) })),
-});
+/** The data an agent sends, from the logins its record names, or from the CLI's own sign-in when it names none. */
+export const agentDataOf = (
+  logins: readonly { id: string; said?: PlanNote }[],
+  now: number = Date.now(),
+  own?: PlanNote,
+): AgentData => {
+  const ownData = logins.length === 0 && own !== undefined ? planDataOf(own, now) : undefined;
+  return {
+    ...(ownData?.plan === undefined ? {} : { plan: ownData.plan }),
+    ...(ownData === undefined ? {} : { windows: ownData.windows }),
+    logins: logins.map((login) => ({ name: login.id, ...planDataOf(login.said, now) })),
+  };
+};
 
 /**
  * The components one window draws, under the ids `prefix` names them.
@@ -159,10 +172,14 @@ export const LOGIN_VIEW: PluginView = {
   },
 };
 
-/** A Claude agent's view, with no data: a list over the agent's logins, each with its plan and its gauges. */
+/** A Claude agent's view, with no data: the CLI's own sign-in plan when it names no logins, and a list over its logins. */
 export const AGENT_VIEW: PluginView = {
-  root: 'logins',
+  root: 'agent',
   components: {
+    agent: { id: 'agent', component: 'Column', children: ['ownPlan', 'ownWindows', 'logins'] },
+    ...lineOf('ownPlan', 'Plan', '/plan'),
+    ownWindows: { id: 'ownWindows', component: 'List', children: { path: '/windows', componentId: 'ownWindow' } },
+    ...windowOf('ownWindow'),
     logins: { id: 'logins', component: 'List', children: { path: '/logins', componentId: 'login' } },
     login: { id: 'login', component: 'Column', children: ['loginName', 'loginPlan', 'loginWindows'] },
     loginName: { id: 'loginName', component: 'Text', text: { path: 'name' } },

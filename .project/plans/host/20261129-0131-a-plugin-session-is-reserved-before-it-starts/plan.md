@@ -1,7 +1,7 @@
 ---
 title: A plugin session is reserved before it starts
 domain: host
-status: active
+status: built
 priority: low
 created: 2026-11-29
 revalidated: 2026-11-29
@@ -61,8 +61,8 @@ The facts were checked at ahpd `bae7f6087` and beorn's branch at `674a2e99a`.
 
 ## Resume state
 
-- **Done so far:** tasks 01, 02 and 03 are built and tested. The plan stays `active` until it is reviewed and merged.
-- **Next action:** review, then merge. Nothing is left to build.
+- **Done so far:** tasks 01, 02 and 03, merged as #671. `implemented.md` was written when Softov accepted the plan as built on 2026-12-11.
+- **Next action:** none; the plan is `built`.
 - **Open questions:** none.
 - **What moved since 2026-11-29:** beorn's patches no longer applied to main, so the reservations were ported by hand onto #473's damaged-row design in `fileSessions` (`load` marks an unreadable `creation` as damaged, `commit` writes one row and rejects on a damaged id). The start code in `automations.ts` moved from the lines the refs name: `beginSession` takes `named`, `reserve` and a fixed URI, and `beginPluginSession` and `resumeReserved` sit near the end of the file. `lifecycle.ts` keeps a reserved row when the backend fails and reuses its default chat on a resume.
 - **Watch out for:** the branch's own unreadable-row commits are #473's work already. Only the reservations were taken from it. A naming callback must not await a resume of its own session: the resume waits for the start that is inside that callback.

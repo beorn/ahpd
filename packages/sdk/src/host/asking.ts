@@ -32,6 +32,8 @@ interface Held {
   questions: AskedQuestion[];
   /** End the wait with the person's answer. */
   settle(answer: AskedAnswers): void;
+  /** Detach the caller's abort listener once settled. */
+  cleanup?: () => void;
 }
 
 /**
@@ -50,6 +52,8 @@ export interface AskOptions {
   purpose?: string;
   /** The request's `_meta`, by key. */
   meta?: Record<string, unknown>;
+  /** Cancels the request and takes it off the chat if the caller stops waiting. */
+  signal?: AbortSignal;
 }
 
 /** What a host's held questions are, and what ends them. */
@@ -168,10 +172,23 @@ export function createAsking(options: AskingOptions): Asking {
     questions: AskedQuestion[],
     given?: AskOptions,
   ): Promise<AskedAnswers> => {
-    if (turn === undefined) return Promise.resolve({ response: 'cancel', answers: {} });
+    if (turn === undefined || given?.signal?.aborted === true) return Promise.resolve({ response: 'cancel', answers: {} });
     return new Promise<AskedAnswers>((resolve, reject) => {
       const id = given?.id ?? `${HOST_ASK}${crypto.randomUUID()}`;
-      held.set(id, { chat, turn, questions, settle: resolve });
+      const signal = given?.signal;
+      const onAbort = (): void => {
+        const one = held.get(id);
+        if (one === undefined) return;
+        held.delete(id);
+        try {
+          options.dispatch(chat, { type: 'chat/inputCompleted', requestId: id, response: 'cancel' });
+        }
+        finally {
+          one.settle({ response: 'cancel', answers: {} });
+        }
+      };
+      const cleanup = signal === undefined ? undefined : (): void => { signal.removeEventListener('abort', onAbort); };
+      held.set(id, { chat, turn, questions, settle: resolve, ...(cleanup === undefined ? {} : { cleanup }) });
       try {
         options.dispatch(chat, {
           type: 'chat/inputRequested',
@@ -186,6 +203,11 @@ export function createAsking(options: AskingOptions): Asking {
       catch (error) {
         held.delete(id);
         reject(error);
+        return;
+      }
+      if (signal !== undefined) {
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
       }
     });
   };
@@ -198,6 +220,7 @@ export function createAsking(options: AskingOptions): Asking {
     const one = held.get(id);
     if (one === undefined) return false;
     held.delete(id);
+    one.cleanup?.();
     one.settle({ response, answers: response === 'accept' ? answersOf(one.questions, answers) : {} });
     return true;
   };
@@ -206,6 +229,7 @@ export function createAsking(options: AskingOptions): Asking {
     for (const [id, one] of held) {
       if (one.chat !== chat || one.turn !== turn) continue;
       held.delete(id);
+      one.cleanup?.();
       one.settle({ response: 'cancel', answers: {} });
     }
   };

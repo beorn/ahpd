@@ -437,3 +437,39 @@ describe('a session in a machine', () => {
     expect(held.shell.terminalUri).toBeTruthy();
   });
 });
+
+describe('a chat whose sandbox is on', () => {
+  /*
+   * The shell this tool runs a chat's commands in starts inside the chat's
+   * sandbox while it is on, as a backend starts its own commands: a manager's
+   * commands reach no folder but its own through it. A chat whose sandbox is
+   * off takes no shell started inside one, nor the other way round.
+   */
+  it('starts its shell through computers.sandboxed, and takes no shell started outside', async () => {
+    const asked: { command: string; chat?: string; enabled?: string }[] = [];
+    let enabled: 'on' | 'off' = 'off';
+    const computers: ComputerPort = {
+      how: async () => undefined,
+      sandboxed: async (_id, options) => {
+        asked.push({ command: options.command, ...(options.chat === undefined ? {} : { chat: options.chat }), ...(options.sandbox?.enabled === undefined ? {} : { enabled: options.sandbox.enabled }) });
+        return { command: 'srt', args: ['--settings', 'held.json', '-c', options.command], env: { TMPDIR: '/tmp/box' } };
+      },
+    };
+    const made = host({ computers });
+    Object.assign(made.ctx, { sandbox: { config: () => ({ enabled }) } });
+
+    const outside = await made.shells.acquire({ chat: CHAT, toolCallId: 'call-1' });
+    outside.release();
+    expect(asked).toEqual([]);
+
+    enabled = 'on';
+    const inside = await made.shells.acquire({ chat: CHAT, toolCallId: 'call-2' });
+    expect(inside.shell.id).not.toBe(outside.shell.id);
+    expect(asked).toEqual([{ command: made.shells.executable(), chat: CHAT, enabled: 'on' }]);
+    const started = made.pty.started.at(-1);
+    const line = [started?.shell, ...(started?.args as string[])].join(' ');
+    expect(line).toContain('srt');
+    expect(line).toContain('held.json');
+    expect(started?.env.TMPDIR).toBe('/tmp/box');
+  });
+});

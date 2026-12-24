@@ -24,7 +24,7 @@
  */
 
 export { createHost, HOST_CLOSE_WAIT_MS, ROOT, refusalReason } from './host.js';
-export { ownsSession } from './host/gate.js';
+export { memberOf, ownsSession } from './host/gate.js';
 export { subagentChatUri } from './host/channels.js';
 export { eachPreset, foldHostOptions, grantsRequiredBy, pluginHost, raise, routeOf, routePrefix, AGENT_CLASH, ROUTE_ROOT } from './plugins/plugins.js';
 export { frozenCopy, deepFreeze } from './utils/frozen.js';
@@ -36,7 +36,7 @@ export { sdkVersion } from './version.js';
 export { HOST_CATALOGS, localesOf, translated } from './i18n.js';
 export type { Catalog, Catalogs } from './i18n.js';
 export { formIn } from './host/formlocale.js';
-export { installLine, knownAgents } from './machines/agents.js';
+export { installLine, knownAgents, notInstalled } from './machines/agents.js';
 export type { AgentVariable, KnownAgent } from './machines/agents.js';
 export { bearerChallenge, doorOf, listen, overStdio, plainAnswer, runtime, serveRequests, tokenAcceptedBy } from './listen.js';
 export {
@@ -52,6 +52,8 @@ export { fileResources } from './resources/resources.js';
 export { ripgrepFiles } from './resources/workspacefiles.js';
 export { localPath, uriOf } from './resources/fileuri.js';
 export { clientPluginsIn } from './plugins/clientplugins.js';
+export { ACTS_FOR_META } from './sessions/actsfor.js';
+export { MEMBERS_KEY, membersIn } from './sessions/members.js';
 export { partsOf as pluginPartsOf } from './plugins/pluginparts.js';
 export { highteaTools, managedTurnOf, mcpServerCustomization, mcpServerIdOf, offeredServers, protectedResource } from './tools/mcpserver.js';
 export type { ManagedTurn } from './tools/mcpserver.js';
@@ -84,6 +86,8 @@ export type { McpCallResult, McpContentBlock, McpHttpClient, McpHttpClientOption
 export { createClientCalls, DEFAULT_CLIENT_TOOL_TIMEOUT_MS } from './tools/clientcalls.js';
 export type { ClientCall, ClientCallAnswer, ClientCalls, ClientCallsOptions } from './tools/clientcalls.js';
 export { toMcpContent } from './tools/mcpcontent.js';
+export { prepareSandboxShell, sandboxedCommandEnv, SANDBOX_COMMAND_ENV, SANDBOX_CWD_ENV, SANDBOX_NOT_READY } from './machines/sandboxshell.js';
+export type { SandboxShell } from './machines/sandboxshell.js';
 export { machineAsked, refuseComputer, computersFor, computerId, computerSource, machineRefusal, openComputer, ownMachine, placeOf, readOwnFile, writeOwnFile } from './machines/computers.js';
 export { isUUID } from './vscode/chatid.js';
 export {
@@ -128,8 +132,16 @@ export type { EnablementStore, HeldDecisions, HeldEnablementStore } from './plug
 export { nextOccurrence, parseCron } from './automations/cron.js';
 export type { Cron } from './automations/cron.js';
 export { fileSessions, memorySessions, migrateSessions } from './sessions/sessions.js';
+export { memoryConversations } from './conversations/memory.js';
+export { conversationAgent, CONVERSATION_PROVIDER } from './conversations/agent.js';
+export { accessMembersOf, checkParticipants, peopleOf, PARTICIPANT_META, PARTICIPANTS_KEY, REPLY_TO_META } from './conversations/participants.js';
+export { SPEAKING } from './types/conversations.js';
+export type {
+  Conversation, ConversationBridge, ConversationBridgeMessage, ConversationBridgeResult,
+  ConversationHead, ConversationPostOptions, ConversationStore, Participant, Speaks,
+} from './types/conversations.js';
 export type { FileSessionOptions } from './sessions/sessions.js';
-export { fileUsage, usageMethods, usageProvider } from './usage/usage.js';
+export { fileUsage, meteredUsage, usageMethods, usageProvider } from './usage/usage.js';
 export type { FileUsageOptions, UsageAnswers, UsageNamedGroup, UsagePeriods, UsagePool, UsageProvider, UsageProviderOptions } from './usage/usage.js';
 export { accessLine, actorOfConnection } from './host/accesslines.js';
 export { createMinuteMeter } from './usage/minute.js';
@@ -165,8 +177,10 @@ export { recordsChannel, recordsDomain, recordsMethods, servedRecords } from './
 export { summaryChannel, SUMMARY_DELAY_MS } from './summary/channel.js';
 export type { AlertGroup, AlertRow, AreaSummary, Summary, SummaryArea, SummaryChannel, SummaryOptions } from './summary/channel.js';
 export type { RecordEntry, RecordsChannel, RecordsChannelOptions, RecordsDomain, RecordsListing, RecordsSource, ServedRecords } from './resources/recordschannel.js';
-export { agentsChannel } from './agents/channel.js';
+export { agentsChannel, INSTALL_LIMIT_MS, INSTALL_OUTPUT_CHARS, LOGIN_LIMIT_MS } from './agents/channel.js';
 export type { AgentsChannel, AgentsChannelOptions } from './agents/channel.js';
+export { linkAt } from './agents/links.js';
+export { removeAnsiEscapeCodes } from './host/shellcommand.js';
 export { hostAgent, mayUseAgent, mayUseAgentFor, ownershipOf } from './agents/usable.js';
 export type { Acting, Ownership } from './agents/usable.js';
 export { connectorsChannel } from './connectors/channel.js';

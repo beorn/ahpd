@@ -11,6 +11,7 @@
 
 import type { Bag } from '../types/common.js';
 import type { Emit } from '../types/session.js';
+import type { SessionStore } from '../types/sessions.js';
 import { joinTags, tagsOf } from '../utils/tags.js';
 
 /**
@@ -159,6 +160,20 @@ export const MAX_TITLE_LENGTH = 200;
  */
 export const normalizeTitle = (text: string, maxLength = MAX_TITLE_LENGTH): string =>
   Array.from(text.trim().replace(/\s+/g, ' ')).slice(0, maxLength).join('').trim();
+
+/**
+ * The title a session was given, where the store was given one.
+ *
+ * A record holds two answers in its `customTitle` slot: a name, and the empty
+ * string a session keeps once its default chat's own title stands for it, as
+ * `snapshotDefaultChatTitle` writes it. Only the first is a title the session
+ * answers to, so the empty one reads as none here, which is the same reading
+ * `spawn` takes as it hands a backend the name it starts under.
+ */
+export const givenTitle = (kept: SessionStore, id: string): string | undefined => {
+  const given = kept.customTitle?.(id);
+  return given === undefined || given === '' ? undefined : given;
+};
 
 /**
  * Whether a chat's latest turn holds its queue: a turn that ended in an error

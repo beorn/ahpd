@@ -1,7 +1,7 @@
 ---
 title: An agent manages computers through host tools
 domain: plugin
-status: active
+status: built
 priority: medium
 created: 2026-12-03
 revalidated: 2026-12-03
@@ -94,8 +94,8 @@ a caller with no session -> /mcp -> sessionlessTools -> a computer tool -> Compu
 
 ## Resume state
 
-- **Done so far:** tasks 01, 02 and 03, 2026-12-03.
-- **Next action:** none; the plan stays active for review.
+- **Done so far:** tasks 01, 02 and 03, 2026-12-03. `implemented.md` was written when Softov accepted the plan as built on 2026-12-11.
+- **Next action:** none; the plan is `built`.
 - **Open questions:** none.
 - **Watch out for:** `docs/plugins/COMPUTERS.md` describes a `tools: false` option that no code reads, so the docs are ahead of the plugin. The census at `packages/sdk/test/users-read-census.test.ts` must hold a row for any new read of `options.users`.
 

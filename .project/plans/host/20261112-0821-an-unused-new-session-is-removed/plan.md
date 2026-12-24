@@ -1,7 +1,7 @@
 ---
 title: An unused new session is removed
 domain: host
-status: active
+status: built
 priority: medium
 created: 2026-11-12
 revalidated: 2026-12-04
@@ -109,7 +109,8 @@ owner's last unsubscribe or close -> timer 30 s -> (no watch, no message) -> rem
 
 - **Done so far:** VS Code read at `9f04a0193e28` on 2026-12-04, and every ref checked at `3f9ccd2d2`.
   - Task 01 done on 2026-12-04: `code://packages/sdk/src/host/sessiongc.ts` holds the two timers, and `session-gc.test.ts` proves each rule.
-- **Next action:** review the branch, then write `implemented.md` and close the plan.
+  - Merged as #680. `implemented.md` was written when Softov accepted the plan as built on 2026-12-11.
+- **Next action:** none; the plan is `built`.
 - **Open questions:** none.
 - **Watch out for:** a test clock that fires every armed timer at once removes a draft that nobody watches; watch its annotations to keep it.
 

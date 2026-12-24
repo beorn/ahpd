@@ -10,6 +10,7 @@ import { clearFolder } from '../../../tools/holders.ts';
 import { acpAgent, connectAcp, watchSession } from '../src/index.js';
 import * as connectionPort from '../src/connection.js';
 import { createOpening } from '../src/session/opening.js';
+import { NO_ANTIGRAVITY } from '../src/antigravity.js';
 import type { SessionContext } from '../src/session/context.js';
 import type { AcpConnection, AcpOptions } from '../src/types.js';
 import type { Spawn } from '@ahpd/sdk';
@@ -160,6 +161,7 @@ it.each(['new', 'load', 'resume', 'fork'].flatMap((method) => ['refresh', 'dispo
     sendAsked: async () => {},
     // What an open publishes its configured MCP servers through (#38500 fix 4).
     servers: [], published: () => [], emit: () => {},
+    antigravity: { ...NO_ANTIGRAVITY }, envForLogin: () => undefined, authenticateForLogin: () => undefined,
     start: { uri: 'ahp-session:/late-native', chatUri: 'ahp-chat:/selected', settings: {}, onHandshake: handshake,
       ...(method === 'new' ? {} : { resume: 'kept-native' }), ...(method === 'fork' ? { forkAt: 'cut' } : {}),
     },
@@ -455,10 +457,41 @@ const failure = (actions: Bag[]): string | undefined => {
   return error?.part?.error?.message;
 };
 
-it('rejects opening when the command is missing, and nothing escapes', async () => {
-  await expect(start(MISSING)).rejects.toThrow(`${MISSING} was not found`);
-  // An explicit later open fails independently; no fabricated session accepts a turn.
-  await expect(start(MISSING)).rejects.toThrow(`${MISSING} was not found`);
+/** A start on this host that is trusted and says nothing, with what one case adds. */
+const openingOf = (label: string, settings: Record<string, unknown> = {}): Start => ({
+  uri: `ahp-session:/${label}`,
+  chatUri: `ahp-chat:/${label}`,
+  settings,
+  schema: () => ({ type: 'object', properties: {} }),
+  emit: () => {},
+  clientToolTimeoutMs: DEFAULT_CLIENT_TOOL_TIMEOUT_MS,
+  trusted: () => true,
+});
+
+/*
+ * A session on a command this host cannot find fails at its start, with the
+ * sentence the agent record's row says, and spawns nothing: the check is the
+ * agent's own, so a second start fails the same way and at once.
+ */
+it('fails the start of a session whose command is missing, with the sentence and its install line', async () => {
+  const agent = acpAgent({ command: MISSING, provider: 'acp-missing', installHint: 'npm i -g some-acp' });
+  await expect(agent.create(openingOf('missing-1'))).rejects.toThrow(`${MISSING} is not installed: npm i -g some-acp`);
+  await expect(agent.create(openingOf('missing-2'))).rejects.toThrow(`${MISSING} is not installed: npm i -g some-acp`);
+
+  const bare = acpAgent({ command: MISSING, provider: 'acp-missing-bare' });
+  await expect(bare.create(openingOf('missing-3')))
+    .rejects.toThrow(`${MISSING} is not installed; install it, or put its directory on the PATH the daemon runs with`);
+  expect(escaped).toEqual([]);
+});
+
+/*
+ * A session whose own `computer` setting places it in a machine runs the
+ * command there, so this host's PATH is not asked. With no computer plugin the
+ * opening fails in its own words, and this fork opens before it answers.
+ */
+it('refuses a session placed in a machine for the missing computer plugin, not for a command this host lacks', async () => {
+  const agent = acpAgent({ command: MISSING, provider: 'acp-missing-placed' });
+  await expect(agent.create(openingOf('placed', { computer: 'computer://box' }))).rejects.toThrow('this host has no computer plugin to run it in');
   expect(escaped).toEqual([]);
 });
 
@@ -476,13 +509,6 @@ const refusedWith = async (opening: Promise<unknown>): Promise<string> => {
   expect(error).toBeInstanceOf(Error);
   return (error as Error).message;
 };
-
-it('refuses the creation of a session whose command is missing, naming the command and its PATH', async () => {
-  const said = await refusedWith(start(MISSING));
-  expect(said).toContain(MISSING);
-  expect(said).toContain(`${MISSING} was started with PATH ${process.env.PATH}`);
-  expect(escaped).toEqual([]);
-});
 
 it('refuses the creation of a session whose adapter cannot start its own backend, with what it wrote on stderr', async () => {
   const said = await refusedWith(start(process.execPath, [FIXTURE, '--startup-fails']));
@@ -508,6 +534,37 @@ it('keeps the PATH and the trace out of the error, where the record leaves the t
   expect(escaped).toEqual([]);
 });
 
+/*
+ * A program this host lacks, through the host: the host's own create asks the
+ * backend for the session, so the create itself is refused with the sentence,
+ * and no session is left to read as ready.
+ */
+it('refuses the create of a session on a missing program, through the host, with the sentence', async () => {
+  const told: string[] = [];
+  const agent = acpAgent({ command: MISSING, provider: 'acp-not-installed', installHint: 'npm i -g some-acp', honoursTrust: true });
+  const host = createHost({ path: process.cwd(), agents: [agent] });
+  const client = host.accept({
+    send: () => {},
+    notify: (method, params) => {
+      if (method === 'action') told.push(String((params as { action: Bag }).action.type));
+    },
+    request: async () => ({}),
+    answered: () => {},
+    close: () => {},
+  });
+  try {
+    await client.handle({ method: 'initialize', params: { clientId: 'probe', protocolVersions: ['0.9.0'], initialSubscriptions: ['ahp-root://'] } });
+    await expect(client.handle({ method: 'createSession', params: { channel: 'ahp-session:/not-installed', provider: 'acp-not-installed' } }))
+      .rejects.toThrow(`${MISSING} is not installed: npm i -g some-acp`);
+    expect(told).not.toContain('session/ready');
+    expect(escaped).toEqual([]);
+  }
+  finally {
+    await host.close();
+  }
+});
+
+/** A server that cannot start, through the host: the session is failed, not ready. */
 /**
  * A server that cannot start, through the host: the session is never ready.
  * This fork opens the server inside `createSession`, so the request itself is
@@ -552,7 +609,7 @@ it('resolves the send once the server holds the session', async () => {
 
 it('rejects the handshake with a sentence naming a missing command', async () => {
   const connection = connectAcp({ command: MISSING, handlers: { update: () => {} } });
-  await expect(connection.initialize()).rejects.toThrow(`${MISSING} was not found`);
+  await expect(connection.initialize()).rejects.toThrow(`${MISSING} is not installed`);
   connection.close();
   await pause(20);
   expect(escaped).toEqual([]);
@@ -572,7 +629,7 @@ it('answers the watched rows after a listing whose command is missing, with one 
 
   await expect(agent.list?.()).resolves.toMatchObject([{ id: 'kept' }]);
   const failed = (): string[] => lines.filter((line) => line.startsWith('acp-missing-list:'));
-  expect(failed()).toEqual([expect.stringMatching(/^acp-missing-list: server ended before initialize \(.* was not found.*\); next spawn attempt in 1 min$/u)]);
+  expect(failed()).toEqual([expect.stringMatching(/^acp-missing-list: server ended before initialize \(.* is not installed.*\); next spawn attempt in 1 min$/u)]);
 
   // Inside the wait the same record answers from the same rows, and tries no second time.
   await expect(agent.list?.()).resolves.toMatchObject([{ id: 'kept' }]);

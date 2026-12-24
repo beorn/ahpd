@@ -438,7 +438,7 @@ it('tells whoever answers the chat the words and the chat they were said in, and
       },
     },
   });
-  expect(heard).toEqual([{ session: HELD, chat: CHAT, bot: 'backer', turnId:'t1', text: 'read this' }]);
+  expect(heard).toEqual([{ session: HELD, chat: CHAT, bot: 'backer', turnId: 't1', text: 'read this', attachments }]);
   expect((await stateOf(client))['activeTurn']).toMatchObject({ message: { text: 'read this', model: { id: 'opus' }, attachments } });
 });
 
@@ -464,6 +464,21 @@ it('makes a talk in the bot\'s folder, trusted, with no grant on the plugin\'s e
   // The bot's folder is under the root the plugin registered, so the trust
   // needs no `session:trust`.
   expect(answered).toBeNull();
+});
+
+it('holds a folderOnly bot\'s talk to its folder, and leaves another bot\'s talk alone', async () => {
+  const { host, sessions } = made({}, [], null);
+  const client = await anyone(host);
+  await client.handle({ method: 'x-ahpd/bots/put', params: { id: 'boss', record: { name: 'Boss', folderOnly: true }, createOnly: true } });
+  await client.handle({ method: 'x-ahpd/bots/put', params: { id: 'helper', record: { name: 'Helper' }, createOnly: true } });
+
+  await client.handle({ method: 'createSession', params: { channel: SESSION, provider: CHAT_PROVIDER, config: { bot: 'boss' } } });
+  await client.handle({ method: 'createSession', params: { channel: 'ahp-session:/two', provider: CHAT_PROVIDER, config: { bot: 'helper' } } });
+
+  // The limit is the bot's folder, the place the talk runs in.
+  const boss = JSON.parse(String((await client.handle({ method: 'resourceRead', params: { uri: 'bot://boss' } }) as Bag)['data'])) as Bag;
+  expect(sessions.writesOnlyIn?.(idOf(SESSION))).toBe(boss['workspace']);
+  expect(sessions.writesOnlyIn?.(idOf('ahp-session:/two'))).toBeUndefined();
 });
 
 it('ends a turn nothing answers in chat/error, as VS Code ends a turn it has no agent for', async () => {

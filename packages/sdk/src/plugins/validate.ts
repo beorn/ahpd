@@ -254,6 +254,7 @@ const PORT_MEMBERS: Record<PortKey, Record<string, Kind>> = {
   policies: { list: 'function', get: 'function', put: 'function', remove: 'function' },
   vault: { get: 'function', set: 'function', delete: 'function', list: 'function' },
   records: { collection: 'function' },
+  conversations: { list: 'function', read: 'function', create: 'function', setParticipants: 'function', append: 'function', turns: 'function' },
   // The value is the parser itself rather than an object with members, so the
   // kind is said in `PORT_ITSELF` below and there is nothing to list here.
   commandParser: {},
@@ -288,6 +289,7 @@ export const PORT_METHOD: Record<PortKey, string> = {
   policies: 'registerPolicies',
   vault: 'registerVault',
   records: 'registerRecords',
+  conversations: 'registerConversations',
   commandParser: 'registerCommandParser',
   queuedMessageWithdrawal: 'registerQueuedMessageWithdrawal',
 };
@@ -1257,6 +1259,29 @@ export const checkList = (value: unknown, by: string): string => {
     const sorts = (object.sorts ?? []) as string[];
     if (typeof sort !== 'string' || !sorts.includes(sort.startsWith('-') ? sort.slice(1) : sort)) {
       throw new Error(miss(by, method, 'defaultSort', 'a field of sorts, with - for descending'));
+    }
+  }
+  if (object.display !== undefined) {
+    const display = asObject(object.display, by, method, 'display');
+    for (const member of ['layout', 'title', 'subtitle', 'timestamp', 'badge', 'counter', 'icon']) {
+      if (display[member] !== undefined && typeof display[member] !== 'string') {
+        throw new Error(miss(by, method, `display.${member}`, 'a string, or nothing'));
+      }
+    }
+    if (display.placement !== undefined && display.placement !== 'primary' && display.placement !== 'secondary' && display.placement !== 'manage') {
+      throw new Error(miss(by, method, 'display.placement', 'primary, secondary or manage'));
+    }
+    if (display.meta !== undefined && (!Array.isArray(display.meta) || display.meta.some((one) => typeof one !== 'string'))) {
+      throw new Error(miss(by, method, 'display.meta', 'a list of field names, or nothing'));
+    }
+  }
+  if (object.open !== undefined) {
+    const open = asObject(object.open, by, method, 'open');
+    if (open.kind !== 'detail' && open.kind !== 'session') {
+      throw new Error(miss(by, method, 'open.kind', 'detail or session'));
+    }
+    if (open.field !== undefined && typeof open.field !== 'string') {
+      throw new Error(miss(by, method, 'open.field', 'a string, or nothing'));
     }
   }
   return name;

@@ -19,7 +19,7 @@ import { JOINED_SESSION_ENV, joinedSession, joinedSessions } from '../joined-ses
 import { canonicalFromCli, check, createRegistry, optionTable, optionsOf, tokenize } from '@cofold/commands';
 import type { Command, JsonSchema, Registry } from '@cofold/commands';
 import { childEnvironment, childEnvPassProblems } from '@ahpd/sdk';
-import type { Agent, Alert, LogLevel, AutomationStore, AutomationsOptions, ClientCounts, ClientRegistry, CommandSplitter, Connected, Contribution, DoorOptions, HostEventOf, HostHandlers, HostOptions, Loaded, Opened, Peer, PluginContext, Principal, Raw, RequestHandler, Route, ServedAdapter, ServedEngine, ServedTunnelKind, OperationChannel, SessionStore, Tap, TunnelsChannel, Usage, Users, Vault } from '@ahpd/sdk';
+import type { Agent, Alert, LogLevel, AutomationStore, AutomationsOptions, ClientCounts, ClientRegistry, CommandSplitter, Connected, Contribution, DoorOptions, Host, HostEventOf, HostHandlers, HostOptions, Loaded, Opened, Peer, PluginContext, Principal, Raw, RequestHandler, Route, ServedAdapter, ServedEngine, ServedTunnelKind, OperationChannel, SessionStore, Tap, TunnelsChannel, Usage, Users, Vault } from '@ahpd/sdk';
 import { sweep } from '@ahpd/deploy';
 import { parseYaml, stringifyYaml } from '@cofold/yaml';
 import {
@@ -44,6 +44,7 @@ import {
   ripgrepFiles,
   fileSessions,
   fileUsage,
+  meteredUsage,
   filePolicies,
   policyChannels,
   fileUsers,
@@ -91,7 +92,7 @@ import { API_PREFIX, PROXY_PREFIX, apiHandler, isUnder, json, listenApi, plainRe
 import { isRootPath } from '../proxy/dialects.js';
 import { mcpHandler } from '../mcp.js';
 import { servedRegistry, type ServedFacts } from './served.js';
-import { updateMethod } from './update.js';
+import { updateMethod, versionMethod } from './update.js';
 import { writeRefusalsTo } from './scopes.js';
 import { connectorModels, proxyHandler, type ProxyOptions } from '../proxy/listener.js';
 import { modelCatalog } from '../proxy/catalog.js';
@@ -109,7 +110,8 @@ import { daemonRootConfig } from '../rootconfig.js';
 import { fileRootConfigStore } from '../rootconfigstore.js';
 import { fileArtifactLedgerStorage } from '../artifactledgerstore.js';
 import { fileResourceAnnotations } from '../resourceannotationstore.js';
-import { pty } from '../pty.js';
+import { fileConversations } from '../conversationstore.js';
+import { pipesFix, pty } from '../pty.js';
 import { shellIntegrationOf } from '../shellintegration.js';
 import { screen } from '../screen.js';
 import { realManager } from '../service.js';
@@ -140,12 +142,21 @@ const notFound = async (): Promise<Response> => new Response(null, { status: 404
  * The origins of the windows this host's own desktop clients run under, on
  * every deployment.
  *
- * VS Code's desktop window, and ahp-desk on each scheme it uses. These are not
- * names this daemon answers to - two of their schemes are not `http` - so they
+ * VS Code's desktop window, and ahp-desk on each scheme it uses: `ahpw` for
+ * its ahpw windows, and `ahpio` for its own pages, the host list among them,
+ * which opens a socket to each host for its status. Each scheme also comes as
+ * `http://<scheme>.localhost`, as WebView2 serves it on Windows. These are not
+ * names this daemon answers to - most of their schemes are not `http` - so they
  * are origins alone, never authorities. They are admitted so a client pointed
  * at whatever host it was can reach its socket.
  */
-const clientOrigins = ['vscode-file://vscode-app', 'ahpw://localhost', 'http://ahpw.localhost'] as const;
+const clientOrigins = [
+  'vscode-file://vscode-app',
+  'ahpw://localhost',
+  'http://ahpw.localhost',
+  'ahpio://localhost',
+  'http://ahpio.localhost',
+] as const;
 
 /**
  * The names the API answers to.
@@ -1081,6 +1092,14 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   let valuesMoved: () => Promise<void> = async () => {};
   /*
+   * Whom an owner acts for, once there is a host: a plugin asks it through
+   * `ownerGrants` long after it applied, and every `apply` runs before
+   * `createHost` does. Nothing until then, which a plugin refuses on.
+   */
+  let actingFor: Host['actingFor'] = async () => undefined;
+  /** The tools a plugin's sessionless work may run, once there is a host, as `actingFor`. None until then. */
+  let sessionlessOf: Host['sessionlessTools'] = () => [];
+  /*
    * The file a plugin is configured in, which the channel edits and the live
    * apply reads back: one path for both, so a change and the load that answers
    * it are about the same list.
@@ -1338,9 +1357,14 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     turnedOff: (id) => host.agentTurnedOff(id),
     // And an agent on again keeps awake the sessions a disable left to sleep.
     turnedOn: (id) => host.agentTurnedOn(id),
+    // A sign-in or an install that ended well has the served agent asked again, so its models and account show at once.
+    probeAgain: (id) => { host.probeAgain(id); },
     holderOf: agentHolder,
     // What a field marked `x-ahpd-connector` is checked against at a put.
     connectors: () => connectorLists.refs(),
+    // An install runs in a terminal the caller owns, and its progress goes to who may see it.
+    terminal: (asked) => host.ownedTerminal(asked),
+    progress: (owner, frame) => { host.progress(owner, frame); },
     onProblem: listProblem,
   });
   /*
@@ -1416,6 +1440,12 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    */
   stamp('start: terminals');
   const terminalBinding = await pty();
+  // Said once, because pipes look like a broken terminal: no prompt, and a
+  // backspace that reaches the command as a byte.
+  if (terminalBinding.via === 'script') stamp('terminals run under script, because node-pty does not load');
+  if (terminalBinding.pty === undefined) {
+    stamp(`terminals run on pipes, with no prompt and no line editing, because node-pty does not load. Fix: ${pipesFix(process.platform, manifest())}`, 'warn');
+  }
 
   /*
    * The reader `commandParser` names, if the deployment named one.
@@ -1540,7 +1570,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      * `shellEnv` is how the operator says which of it an agent's shells get.
      */
     terminals: shellTerminals({
-      ...terminalBinding,
+      ...(terminalBinding.pty === undefined ? {} : { pty: terminalBinding.pty }),
       ...(options.shellEnv === undefined ? {} : { shellEnv: options.shellEnv }),
       // The base a shell starts from: the allowlist and the operator's pass entries.
       childEnv: childEnvironment(process.env, childEnvPass).env,
@@ -1558,8 +1588,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
       screen,
     }),
     directories: gitBranches(),
-    // The files `@` completes, listed by `rg` on the path as `git` is run.
-    workspaceFiles: ripgrepFiles(),
+    // The files `@` completes, listed by `rg` as `git` is run: the one `ripgrepPath` names, else on the path.
+    workspaceFiles: ripgrepFiles(options.ripgrepPath),
     changes: gitChanges(),
     worktrees: gitWorktrees({ log: stamp }),
     /*
@@ -1813,6 +1843,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
       folder: join(configDir(), 'annotations'),
       onProblem: (message) => { stamp(message, 'warn'); },
     }),
+    // The host's conversations, their participants and their messages, kept between restarts; a plugin's `registerConversations` takes them over.
+    conversations: fileConversations({
+      folder: join(configDir(), 'conversations'),
+      onProblem: (message) => { stamp(message, 'warn'); },
+    }),
     /*
      * What this host adds on top of a backend, kept between restarts.
      *
@@ -1983,6 +2018,11 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
      */
     'x-ahpd/update': { by: 'ahpd', name: 'x-ahpd/update', method: updateMethod(facts) },
     /*
+     * Whether npm has a newer ahpd, for every connection: read from the file
+     * the background check keeps, so a client shows it without a network call.
+     */
+    'x-ahpd/version': { by: 'ahpd', name: 'x-ahpd/version', method: versionMethod({ checking: checkingUpdates(options.updateCheck) }) },
+    /*
      * The restart a client asks for over AHP: the command's own checks, served
      * by this daemon so the restart is its own and waits for the answer to go.
      */
@@ -2043,6 +2083,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     base,
     serviceIdentityEnvironment,
     acceptsToken: tokenAcceptedBy(door),
+    owners: (owner) => actingFor(owner),
+    tools: (caller) => sessionlessOf(caller),
     paths: options.paths,
     configDir: configDir(),
     hostId: hostId(),
@@ -2173,8 +2215,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   const aliased = advancedToolsAlias(planned.plugins, options.advancedTools);
   if (options.advancedTools) {
     stamp(aliased.moved
-      ? 'advancedTools is renamed: the computer tools are on through it for this release. Move to "plugins": [{ "name": "@ahpd/computer", "options": { "tools": true } }]; 0.18 drops advancedTools.'
-      : 'advancedTools is dropped in 0.18 and has no plugin to turn on here. The computer tools are the plugin option "tools" of @ahpd/computer.');
+      ? 'advancedTools is renamed: the computer tools are on through it for this release. Move to "plugins": [{ "name": "@ahpd/computer", "options": { "tools": true } }]; 0.19 drops advancedTools.'
+      : 'advancedTools is dropped in 0.19 and has no plugin to turn on here. The computer tools are the plugin option "tools" of @ahpd/computer.');
   }
   const { options: folded, contributions, problems, loaded: didLoad, routes: registered, alerts: didAlert } = await loadPlugins(aliased.specs, { ...holding, set: pluginHoldings });
   // The channel built above starts answering manifests from here.
@@ -2206,7 +2248,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * records open: a record's key is read from the vault the fold holds, and a
    * record's agent is folded in before the host is built.
    */
-  if (folded.usage !== undefined) metered = folded.usage;
+  if (folded.usage !== undefined) metered = meteredUsage(folded.usage, meter);
   if (folded.vault !== undefined) held = folded.vault;
   // The daemon's own store that could not read its state file, when no plugin
   // brought one: the host has none, and `ahpd automation` says why.
@@ -2320,11 +2362,25 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
    * own port. A name a plugin announced is left out, because what a tunnel
    * forwards to is the daemon's port.
    */
+  const routesAllow = options.routes?.allow;
+  const allowedRoutes = (): Record<string, Route> => {
+    if (routesAllow === undefined || routesAllow.length === 0) return liveRoutes;
+    const filtered: Record<string, Route> = {};
+    for (const [pluginName, handler] of Object.entries(liveRoutes)) {
+      const prefix = `/plugins/${pluginName}`;
+      const matched = routesAllow.some((entry) => {
+        const clean = entry.trim().replace(/\/+$/, '');
+        return clean === pluginName || clean === prefix || prefix.startsWith(`${clean}/`);
+      });
+      if (matched) filtered[pluginName] = handler;
+    }
+    return filtered;
+  };
   let routesBoundPort = 0;
   const routesListener: ApiListener | undefined = routesPort === undefined
     ? undefined
     : await listenApi(pluginRoutes({
-      routes: () => liveRoutes,
+      routes: allowedRoutes,
       authorities: () => apiOrigins(routesHost, options.resource, routesBoundPort, options.origins).authorities,
       onProblem: stamp,
       otherwise: (request) => Promise.resolve(json(404, { message: `No plugin route at ${new URL(request.url).pathname}` })),
@@ -2393,6 +2449,8 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
   // The plugin channel's marks reach the host that now serves it.
   markRestart = () => { host.markRestartNeeded(); };
   valuesMoved = () => host.daemonValuesChanged();
+  actingFor = (owner) => host.actingFor(owner);
+  sessionlessOf = (caller) => host.sessionlessTools(caller);
   /*
    * The host the plugins were loaded for, handed over now that it exists.
    *

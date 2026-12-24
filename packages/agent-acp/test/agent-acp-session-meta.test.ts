@@ -136,7 +136,7 @@ it('keeps the _meta of the answer that opened the session, unchanged', async () 
   const { agent } = backend(['--opening-meta={"example/resumed":true}'], 'acp-meta-kept');
   const { session } = await start(agent, 'kept');
 
-  expect(metaOf(session)).toEqual({ 'example/resumed': true, 'ahpd/unshownUpdateCount': 0 });
+  expect(metaOf(session)).toEqual({ 'example/resumed': true, 'ahpd.model': 'fast', 'ahpd/unshownUpdateCount': 0 });
 });
 
 it('replaces the map whole when the conversation is opened again, and says so', async () => {
@@ -150,7 +150,7 @@ it('replaces the map whole when the conversation is opened again, and says so', 
   });
   const agent = acpAgent({ ...spawn(), presetOf: spawn });
   const { session, watch } = await start(agent, 'replaced');
-  expect(metaOf(session)).toEqual({ 'example/first': true, 'ahpd/unshownUpdateCount': 0 });
+  expect(metaOf(session)).toEqual({ 'example/first': true, 'ahpd.model': 'fast', 'ahpd/unshownUpdateCount': 0 });
 
   // The record names another map, and the next turn spawns a server built from
   // it. The conversation is handed back to that server, so the map it answers
@@ -159,7 +159,7 @@ it('replaces the map whole when the conversation is opened again, and says so', 
   await runTurn(session, watch, 't1', 'hi');
 
   expect(requests(log).some((one) => one.method === 'session/resume')).toBe(true);
-  expect(metaOf(session)).toEqual({ 'example/second': true, 'ahpd/unshownUpdateCount': 0 });
+  expect(metaOf(session)).toEqual({ 'example/second': true, 'ahpd.model': 'fast', 'ahpd/unshownUpdateCount': 0 });
   expect(watch.actions.filter((one) => one.channel === 'session' && one.action.type === 'session/metaChanged')).toHaveLength(1);
 });
 

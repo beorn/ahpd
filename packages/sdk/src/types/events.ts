@@ -13,11 +13,12 @@
  * of a turn is a client.
  */
 
+import type { Participant } from './conversations.js';
 import type { ErrorInfo, SessionInputRequestKind } from '@microsoft/agent-host-protocol';
 import type { LogLevel } from '../log.js';
 
 import type { PluginContext } from './plugin.js';
-import type { PlanUpdate } from './session.js';
+import type { MessageAttachment, PlanUpdate } from './session.js';
 import type { Owner } from './usage.js';
 
 /**
@@ -46,6 +47,9 @@ export type EventName =
   | 'resource_write'
   | 'users_changed'
   | 'terminal_open'
+  | 'child_finished'
+  | 'conversation_message'
+  | 'participants_changed'
   | 'listening'
   | 'stopping'
   | 'log';
@@ -214,6 +218,39 @@ export interface InputNeededRemovedEvent {
   id: string;
 }
 
+/**
+ * A message kept in one of the host's conversations: a person's, or a post a
+ * plugin made for a participant. Said once the conversation has kept it.
+ */
+export interface ConversationMessageEvent {
+  type: 'conversation_message';
+  /** The conversation's session channel URI. */
+  session: string;
+  /** The conversation's chat. */
+  chat: string;
+  /** The turn the message is. */
+  turn: string;
+  /** What was said. */
+  text: string;
+  /** Who said it: `user:<id>`, `bot:<slug>`, `flow:<id>`, `contact:<id>`, or nothing on a host with no users. */
+  participant?: string;
+  /** The turn it replies to, where its message named one. */
+  replyTo?: string;
+  /** Attachments carried by the message, when present. */
+  attachments?: MessageAttachment[];
+  /** Turn `_meta`, when present. */
+  meta?: Record<string, unknown>;
+}
+
+/** A conversation whose participants changed, or that was made with its first ones. */
+export interface ParticipantsChangedEvent {
+  type: 'participants_changed';
+  /** The conversation's session channel URI. */
+  session: string;
+  /** Its participants now. */
+  participants: Participant[];
+}
+
 /** A message a client sent as a turn. */
 export interface MessageEvent {
   type: 'message';
@@ -377,6 +414,28 @@ export interface StoppingEvent {
   type: 'stopping';
 }
 
+/**
+ * A session that the `create_session` tool started from another one has gone
+ * quiet or ended, said on the session that started it.
+ *
+ * Raised each time the host says `childFinished` on the parent, which is each
+ * time the child's last turn ends with nothing queued behind it, and once more
+ * when the child ends. A parent asleep in the catalogue is woken first.
+ */
+export interface ChildFinishedEvent {
+  type: 'child_finished';
+  /** The parent session: the one whose turn started the child. */
+  session: string;
+  /** The child session that went quiet or ended. */
+  child: string;
+  /** The chat of the parent whose turn started the child, where the host recorded it. */
+  chat?: string;
+  /** The child's title, where it has one. */
+  title?: string;
+  /** True once the child has ended; false while it is only quiet. */
+  ended: boolean;
+}
+
 /** One line the host already writes to its own log. */
 export interface LogEvent {
   type: 'log';
@@ -405,6 +464,9 @@ export type HostEvent =
   | ResourceWriteEvent
   | UsersChangedEvent
   | TerminalOpenEvent
+  | ChildFinishedEvent
+  | ConversationMessageEvent
+  | ParticipantsChangedEvent
   | ListeningEvent
   | StoppingEvent
   | LogEvent;

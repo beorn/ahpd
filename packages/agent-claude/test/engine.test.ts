@@ -179,13 +179,47 @@ it('registers the claude engine, its template and host-only field', async () => 
     'autoAllowBashIfSandboxed', 'cliStart', 'computerConfigDir', 'dontAsk', 'enableTasks', 'env', 'extraArgs', 'fileMostBytes', 'hostTasks', 'hostTools', 'keepCliModels', 'keepFramed', 'logins', 'maxShellInitScript',
     'maxTerminalOutputBytes', 'modelSources', 'models', 'outputStyle', 'portFailures', 'ruleDepth', 'ruleMost', 'sandbox', 'stopEnds',
     'subagentStartTimeoutMs', 'subagentTitleMax', 'subagentsFrom', 'taskOutputFirstWaitMs', 'taskOutputLongestWaitMs', 'taskOutputQuietReads',
-    'thinking', 'watchWaitMs',
+    'thinking', 'usageReadMinutes', 'watchWaitMs',
   ]);
   for (const owned of ['name', 'description', 'icon', 'model']) expect(fields).not.toContain(owned);
 
   // The agents are records of the engine, so the load registers none of its own
   // beside the echo the base always carries.
   expect(served.agents ?? []).toHaveLength(1);
+});
+
+it('offers DeepSeek and OpenRouter templates, each with its mark and its key left empty', async () => {
+  const { problems, served } = await load();
+  // A mark the host does not ship would be a problem line of the load.
+  expect(problems).toEqual([]);
+  const engine = served.engines?.['claude'];
+  const byName = new Map((engine?.templates ?? []).map((one) => [one.name, one]));
+  expect([...byName.keys()]).toEqual(['Claude', 'DeepSeek', 'OpenRouter']);
+
+  const deepseek = byName.get('DeepSeek');
+  expect(deepseek?.icon).toEqual({ src: 'mark:deepseek' });
+  expect(deepseek?.icons?.[0]?.src).toMatch(/^data:image\/svg\+xml/u);
+  const deepseekEnv = deepseek?.config?.['env'] as Bag;
+  expect(deepseekEnv['ANTHROPIC_BASE_URL']).toBe('https://api.deepseek.com/anthropic');
+  expect(deepseekEnv['ANTHROPIC_API_KEY']).toBe('');
+  expect(deepseekEnv['ANTHROPIC_MODEL']).toBe('deepseek-flash');
+  // The source names no key: it is on the record's origin, so it is sent the record's.
+  expect(deepseek?.config?.['modelSources']).toEqual([{ fetch: 'https://api.deepseek.com/models', match: 'deepseek-*' }]);
+
+  const openrouter = byName.get('OpenRouter');
+  expect(openrouter?.icons?.length).toBeGreaterThan(0);
+  const openrouterEnv = openrouter?.config?.['env'] as Bag;
+  // `/api` and not `/api/v1`, which Claude Code would call as `/api/v1/v1/messages`.
+  expect(openrouterEnv['ANTHROPIC_BASE_URL']).toBe('https://openrouter.ai/api');
+  expect(openrouterEnv['ANTHROPIC_AUTH_TOKEN']).toBe('');
+  // Unset, so Claude Code does not call Anthropic with a key the host has.
+  expect(openrouterEnv['ANTHROPIC_API_KEY']).toBeNull();
+
+  // Each opens as a record of its own.
+  for (const template of [deepseek, openrouter]) {
+    const agent = engine?.open(viewOf(`claude-${String(template?.name).toLowerCase()}`, () => ({ ...template?.config }), String(template?.name)));
+    expect(agent?.displayName).toBe(template?.name);
+  }
 });
 
 it('opens one backend per record, with the record\'s own id, name and values', async () => {

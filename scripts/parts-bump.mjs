@@ -17,6 +17,11 @@
  *   node scripts/parts-bump.mjs --registry <file>
  *   node scripts/parts-bump.mjs --locks          # write every part's lock again, bump nothing
  *   node scripts/parts-bump.mjs --release <folder>
+ *   node scripts/parts-bump.mjs --only ahpd      # bump only these parts, by id, comma-separated
+ *   node scripts/parts-bump.mjs --except ahpd    # bump every part but these
+ *
+ * `--only` and `--except` let the workflow propose the ahpd part in a pull
+ * request of its own, so holding back the agent parts does not hold it back.
  *
  * `--release` is the release run's: the folder holds the packed packages of the
  * ahpd part, which npm does not serve yet, and the part's version and locks are
@@ -58,6 +63,20 @@ const locksOnly = argv.includes('--locks');
 const registryAt = argv.indexOf('--registry');
 const releaseAt = argv.indexOf('--release');
 const source = registryAt === -1 ? undefined : argv[registryAt + 1];
+
+/** The part ids a flag names, comma-separated, or nothing where it is not given. */
+const idsOf = (flag) => {
+  const at = argv.indexOf(flag);
+  if (at === -1) return undefined;
+  const named = argv[at + 1];
+  if (named === undefined || named.startsWith('--')) throw new Error(`${flag} takes the part ids, comma-separated`);
+  return new Set(named.split(',').map((one) => one.trim()).filter((one) => one !== ''));
+};
+const only = idsOf('--only');
+const except = idsOf('--except');
+if (only !== undefined && except !== undefined) throw new Error('--only and --except do not go together');
+/** Whether this run bumps a part: the one `--only` names, or any `--except` does not. */
+const wanted = (part) => (only === undefined || only.has(part.id)) && (except === undefined || !except.has(part.id));
 
 /** The flags npm writes a lock with, resolving and running nothing. */
 const LOCK_FLAGS = ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'];
@@ -444,7 +463,7 @@ const moved = [];
 const movedParts = [];
 const skipped = [];
 
-for (const part of parts) {
+for (const part of parts.filter(wanted)) {
   let what;
   try {
     what = await bumpOf(part, entries);

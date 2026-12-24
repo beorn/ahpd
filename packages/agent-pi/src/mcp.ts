@@ -34,9 +34,13 @@ interface Held {
   id: string;
   config: McpServer;
   state: Row;
+  /** Whether this server has already been connected or explicitly stopped. */
+  tried: boolean;
   connection?: ServerConnection | undefined;
   /** The connection being made, which a stop or a close abandons. */
   connecting?: symbol | undefined;
+  /** The active connect attempt, awaited when a start arrives mid-connect. */
+  inFlight?: Promise<void> | undefined;
   /** The targeted token a client lent, for an `http` server. */
   token?: string | undefined;
   bearers: Map<string, { token: string; deliveryId: string; expiresAt: number }>;
@@ -51,8 +55,10 @@ export interface PiMcpOptions {
   baseEnv: Readonly<Record<string, string>>;
   /** Where a `stdio` server starts when it names no folder. */
   cwd: string;
-  /** Called when a row or a tool list changed. */
-  changed(): void;
+  /** Called when a row or a tool list changed; `force` re-emits even if unchanged. */
+  changed(force?: boolean): void;
+  /** Called when an alias id (such as a client plugin's child row) moves state. */
+  stateChanged?(id: string, state: Row): void;
   log?(line: string, level?: LogLevel): void;
   secret?(name: string): string | undefined | Promise<string | undefined>;
   runningTurn?(): string | undefined;
@@ -68,14 +74,18 @@ export interface PiMcpOptions {
 }
 
 export interface PiMcp {
+  /** Whether this session holds any server. */
+  readonly any: boolean;
   /** Connect each server not yet tried, and wait for them. */
   open(): Promise<void>;
   /** The rows, one customization per server. */
   rows(): Bag[];
   /** The tools of the servers that are connected. */
   tools(): ServerTool[];
-  start(name: string): Promise<boolean>;
-  stop(name: string): Promise<boolean>;
+  /** Monotonic version incremented whenever a server connects or disconnects. */
+  version(): number;
+  start(id: string): Promise<boolean>;
+  stop(id: string): Promise<boolean>;
   /** A client's token for the server whose row has this id. */
   authenticated(id: string, token: string, resource?: string): Promise<boolean>;
   /** The token of the server whose row has this id ran out. */
@@ -97,6 +107,18 @@ const STARTUP_MS = 10_000;
 /** How long one tool call may wait when the server's entry sets no bound, cofold's own default. */
 const CALL_MS = 60_000;
 
+/**
+ * The server name in a customization id's `#mcp=<name>` fragment, matching
+ * both this backend's own rows (`pi-internal:/mcp/<name>#mcp=<name>`) and a
+ * client plugin's child rows (`<plugin-uri>/.mcp.json#mcp=<name>`).
+ */
+const serverNamed = (id: string): string | undefined => {
+  const at = id.indexOf('#mcp=');
+  if (at === -1) return undefined;
+  try { return decodeURIComponent(id.slice(at + '#mcp='.length)); }
+  catch { return undefined; }
+};
+
 export function createPiMcp(options: PiMcpOptions): PiMcp {
   const connect = options.connect ?? connectMcp;
   const held = new Map<string, Held>();
@@ -105,10 +127,10 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
     const state = config.type === 'http' && config.requiresClientToken === true
       ? { kind: 'authRequired', reason: 'required', resource: { resource: config.url, resource_name: name } }
       : { kind: 'starting' };
-    held.set(name, { name, id, config, state, bearers: new Map() });
+    held.set(name, { name, id, config, state, tried: false, bearers: new Map() });
   }
-  let opened = false;
   let closed = false;
+  let generation = 0;
   /** The protected resource each `http` server named, found once. */
   const resources = new Map<string, Bag>();
 
@@ -189,7 +211,9 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
     });
     try {
       const tools = (await client.listTools(AbortSignal.timeout(STARTUP_MS))).map((tool): ServerTool => ({
-        tool,
+        // Named for the server that serves it, as stdio's tools are: two servers
+        // may both offer `echo`, and pi is handed one flat list of names.
+        tool: { ...tool, name: toolNameOf(one.name, tool.name) },
         call: async (input, signal) => {
           try {
             const answer = await client.callTool(tool.name, input, signal);
@@ -267,6 +291,7 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
       }
       one.connection = connection;
       one.connecting = undefined;
+      generation += 1;
       const waiting = one.config.type === 'http' && one.config.requiresClientToken === true && one.token === undefined;
       if (!waiting) set(one, { kind: 'ready' });
       else options.changed();
@@ -285,7 +310,9 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
 
   const disconnect = async (one: Held): Promise<void> => {
     one.connecting = undefined;
+    one.inFlight = undefined;
     const connection = one.connection;
+    if (connection !== undefined) generation += 1;
     one.connection = undefined;
     try { await connection?.close(); }
     catch (error) { options.log?.(`@ahpd/agent-pi: closing "${one.name}" MCP server failed: ${reason(error)}`, 'warn'); }
@@ -293,13 +320,29 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
 
   const byId = (id: string): Held | undefined => [...held.values()].find((one) => one.id === id);
 
+  /** Resolve a server by its customization id, `#mcp=<name>` fragment, or bare name. */
+  const resolve = (idOrName: string): Held | undefined => {
+    const exact = byId(idOrName);
+    if (exact !== undefined) return exact;
+    const direct = held.get(idOrName);
+    if (direct !== undefined) return direct;
+    const named = serverNamed(idOrName);
+    return named === undefined ? undefined : held.get(named);
+  };
+
+  /** Emit the server's state again, and mirror it to a plugin child id when targeted by one. */
+  const report = (id: string, one: Held, force: boolean): void => {
+    options.changed(force);
+    if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
+  };
+
   return {
+    any: held.size > 0,
+
     open: async () => {
-      if (opened) return;
-      opened = true;
-      await Promise.all([...held.values()]
-        .filter((one) => one.connection === undefined && one.connecting === undefined && one.state.kind !== 'stopped')
-        .map(connectOne));
+      const pending = [...held.values()].filter((one) => !one.tried);
+      for (const one of pending) one.tried = true;
+      await Promise.all(pending.map((one) => connectOne(one)));
     },
 
     rows: () => [...held.values()].map((one) => {
@@ -315,25 +358,38 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
 
     tools: () => [...held.values()].flatMap((one) => one.connection?.tools ?? []),
 
-    start: async (name) => {
-      const one = held.get(name);
+    version: () => generation,
+
+    start: async (id) => {
+      const one = resolve(id);
       if (one === undefined) return false;
-      if (one.connection !== undefined || one.connecting !== undefined) return true;
+      one.tried = true;
+      if (one.inFlight !== undefined) {
+        await one.inFlight;
+        report(id, one, true);
+        return true;
+      }
+      if (one.connection !== undefined || one.connecting !== undefined) {
+        report(id, one, true);
+        return true;
+      }
       await connectOne(one);
-      options.changed();
+      report(id, one, true);
       return true;
     },
 
-    stop: async (name) => {
-      const one = held.get(name);
+    stop: async (id) => {
+      const one = resolve(id);
       if (one === undefined) return false;
+      one.tried = true;
       await disconnect(one);
       set(one, { kind: 'stopped' });
+      if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
       return true;
     },
 
     authenticated: async (id, token, resource) => {
-      const one = byId(id);
+      const one = resolve(id);
       if (one === undefined || one.config.type !== 'http') {
         options.log?.(`authenticate for MCP server ${id}: this session holds no HTTP MCP server of that id`, 'warn');
         return false;
@@ -351,17 +407,19 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
         }
         for (const [id, prior] of one.bearers) if (prior.expiresAt <= Date.now()) one.bearers.delete(id);
         one.bearers.set(scoped.turnId, { token, deliveryId: scoped.deliveryId, expiresAt: scoped.expiresAt });
+        if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
         return true;
       }
       one.token = token;
       if (one.state.kind === 'stopped') return true;
       if (one.connection === undefined && one.connecting === undefined) await connectOne(one);
       else if (one.state.kind === 'authRequired') set(one, { kind: 'ready' });
+      if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
       return true;
     },
 
     expired: async (id) => {
-      const one = byId(id);
+      const one = resolve(id);
       if (one === undefined || one.config.type !== 'http') return false;
       if (highteaTools(one.config)) {
         const turn = options.runningTurn?.();
@@ -378,6 +436,7 @@ export function createPiMcp(options: PiMcpOptions): PiMcp {
         one.token = undefined;
       }
       await signIn(one, 'expired');
+      if (id !== one.id && id.includes('#mcp=')) options.stateChanged?.(id, one.state);
       return true;
     },
 

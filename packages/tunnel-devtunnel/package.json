@@ -1,6 +1,6 @@
 {
   "name": "@ahpd/tunnel-devtunnel",
-  "version": "0.16.0",
+  "version": "0.18.0",
   "type": "module",
   "os": ["linux", "darwin"],
   "description": "Microsoft Dev Tunnels integration. Connect to your ahpd daemon from anywhere, including VS Code, without opening ports on your network.",
@@ -58,14 +58,14 @@
     "test": "cd ../.. && node tools/test-run.mjs packages/tunnel-devtunnel/test"
   },
   "dependencies": {
-    "@microsoft/dev-tunnels-connections": "^1.3.61",
-    "@microsoft/dev-tunnels-contracts": "^1.3.61",
-    "@microsoft/dev-tunnels-management": "^1.3.61",
+    "@microsoft/dev-tunnels-connections": "^1.3.82",
+    "@microsoft/dev-tunnels-contracts": "^1.3.82",
+    "@microsoft/dev-tunnels-management": "^1.3.82",
     "@microsoft/dev-tunnels-ssh": "^3.12.42",
     "@microsoft/dev-tunnels-ssh-tcp": "^3.12.42"
   },
   "peerDependencies": {
-    "@ahpd/sdk": ">=0.16.0 <0.17.0-0",
+    "@ahpd/sdk": ">=0.18.0 <0.19.0-0",
     "@microsoft/agent-host-protocol": "^1.1.0"
   },
   "devDependencies": {

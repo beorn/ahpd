@@ -42,7 +42,7 @@ Start every file from its template in `assets/`; the template says what goes in 
 - Only `code://` is linked; `npm://`, `git://`, `tasker://`, `https://` and `file://` stay bare, because they are not files in this repository. Never link a path the repository does not have yet, such as a `CREATE:` entry or a spec named in `creates`.
 - Globs (`applies`, `covers`) are relative to the repository root.
 - A fact is written in one file. Another file links to it, or a script prints it; nobody copies it by hand. The one copy left is a task's status in the plan's *Tasks* table.
-- One full sentence per line in prose. Never an em dash.
+- In prose paragraphs, write one full sentence per line and never use an em dash (code blocks, tables, and frontmatter follow their own syntax).
 
 ## Writing
 
@@ -72,7 +72,8 @@ It prints `file:line: rule` and exits 1 when it finds anything.
 - task: `todo` `doing` `done` `blocked` `dropped`
 - decision: `proposed` `accepted` `deprecated`
 - problem: `open` `mitigated`
-- rule: `active` `retired` · spec: `current` `retired`
+- rule: `active` `retired`
+- spec: `current` `retired`
 
 ## Ideas and briefs
 
@@ -111,7 +112,7 @@ Then set `status: built`, and correct the specs in `changes` and `creates`.
 - Before a plan changes a structure, read the spec, the vendor documents and the sibling code. A second instance of a thing copies the shape of the first one.
 - Look for a function or a component that already does the work, and reuse it. Code that two places need is written once and shared, and the plan names it in its `refs`.
 - Review each design to make it simpler before you offer it or plan it.
-- Two valid behaviours become a setting with a default, not a question with one winner.
+- When two valid behaviours can coexist cleanly as a runtime configuration, prefer proposing a setting with a default rather than forcing one winner; ask the user only when choosing the default itself or when a single structural behaviour must be picked.
 
 ### Asking the user
 
@@ -145,8 +146,8 @@ Before a plan is written, each choice that the brief, the code and the reference
 - Propose a decision file to the user, and write it only when they agree. The *Answers* row then links it.
 - A decision that replaces another is a new file. Its `supersedes` names the old one, and a `git://<sha>` ref names the last commit that holds it. The old file is deleted. Rules and specs that pointed at the old one move to the new one.
 - A problem is something wrong that nobody has decided what to do about: a defect, a limitation, an obstacle met while working. It is a file in `.project/problems/` while it is undecided, and it binds nothing. Once the fix is decided, it is plan work. The task carries the fix, the answer that chose it is a row in the plan's *Answers* table, and the problem file is deleted. A problem accepted as it is becomes a decision if the choice is strange, and is deleted either way. The aim is no problem files.
-- Only the user writes rules. An agent never creates, edits or retires a rule; it tells the user when something looks like one.
-- A rule restating another is removed, not added. To retire one: `status: retired` and one line at the top saying why.
+- Only the user owns rules in `.project/rules/`. Never create, edit, or retire a rule on your own; instead, suggest the change to the user and apply it only when the user explicitly asks.
+- When the user approves changing or retiring a rule, remove a duplicate rather than keeping two copies, or retire a rule by setting `status: retired` and adding one line at the top saying why.
 - A spec is corrected in place when behaviour changes; if the change contradicts a listed decision, a new decision comes first.
 
 ## Before writing

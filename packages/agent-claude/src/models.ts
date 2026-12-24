@@ -36,7 +36,8 @@ export interface ModelEntry {
  *
  * `fetch` is a URL answering an OpenAI-shaped `{ data: [{ id, name? }] }`,
  * `match` keeps the ids it covers (`*` is any run of characters), and `key` is
- * the bearer token sent with the request.
+ * the bearer token sent with the request. An entry with no `key` is sent the
+ * record's own Claude key when it is on the record's endpoint, as `OwnKey` says.
  */
 export interface ModelSource {
   fetch: string;
@@ -82,6 +83,39 @@ export const modelsProblem = (value: unknown, by = 'options.models'): string | u
   return undefined;
 };
 
+/**
+ * The key a record's Claude Code calls its models with, and where it calls them.
+ *
+ * A source with no `key` of its own on the same origin as `baseUrl` is sent
+ * `token`, so a record on another endpoint names its key once, in its `env`,
+ * rather than again under each source. A source anywhere else is sent nothing:
+ * the record's key is for its own endpoint, and a `fetch` someone wrote is not
+ * where it should travel.
+ */
+export interface OwnKey {
+  /** The record's `ANTHROPIC_BASE_URL`. */
+  baseUrl?: string | undefined;
+  /** The record's `ANTHROPIC_AUTH_TOKEN`, else its `ANTHROPIC_API_KEY`. */
+  token?: string | undefined;
+}
+
+/** Whether two URLs share a scheme, a host and a port; false for one that does not parse. */
+const sameOrigin = (one: string, other: string): boolean => {
+  try {
+    return new URL(one).origin === new URL(other).origin;
+  }
+  catch {
+    return false;
+  }
+};
+
+/** The token one source is sent: its own key, else the record's on the record's endpoint. */
+const sourceToken = (entry: ModelSource, own: OwnKey): string | undefined => {
+  if (entry.key !== undefined) return tokenOf(entry.key);
+  if (own.token === undefined || own.token === '' || own.baseUrl === undefined) return undefined;
+  return sameOrigin(entry.fetch, own.baseUrl) ? own.token : undefined;
+};
+
 /** What is wrong with a `modelSources` list, named; nothing when it holds. */
 export const sourcesProblem = (value: unknown, by = 'options.modelSources'): string | undefined => {
   if (value === undefined) return undefined;
@@ -121,8 +155,9 @@ const fetched = async (
   entry: ModelSource,
   log: (line: string, level?: LogLevel) => void,
   get: typeof fetch,
+  own: OwnKey,
 ): Promise<OfferedModel[]> => {
-  const token = tokenOf(entry.key);
+  const token = sourceToken(entry, own);
   try {
     const answer = await get(entry.fetch, token === undefined ? {} : { headers: { authorization: `Bearer ${token}` } });
     if (!answer.ok) throw new Error(`HTTP ${String(answer.status)}`);
@@ -145,16 +180,19 @@ const fetched = async (
 /**
  * Every model the two lists name, each id once: the written models first, in
  * their order, then each source's list, in the order the sources are written.
+ * `own` is the record's key and endpoint, which a source with no key is sent
+ * on that endpoint.
  */
 export const ownModels = async (
   models: readonly ModelEntry[] = [],
   sources: readonly ModelSource[] = [],
   log: (line: string, level?: LogLevel) => void = () => {},
   get: typeof fetch = fetch,
+  own: OwnKey = {},
 ): Promise<OfferedModel[]> => {
   const lists = await Promise.all([
     ...models.map(async (entry): Promise<OfferedModel[]> => [{ id: entry.id, name: entry.name ?? entry.id }]),
-    ...sources.map(async (entry): Promise<OfferedModel[]> => fetched(entry, log, get)),
+    ...sources.map(async (entry): Promise<OfferedModel[]> => fetched(entry, log, get, own)),
   ]);
   return unique(lists.flat());
 };

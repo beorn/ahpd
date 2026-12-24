@@ -16,6 +16,8 @@ import type { Bag } from '../types/common.js';
 import type { Session } from '../types/session.js';
 import type { Claim, CommandTerminal, OutputTerminal, OutputTerminals, ShellCommandResult, StartTerminals, Terminal, TerminalStore } from '../types/terminals.js';
 import type { OnWire } from '../types/wire.js';
+import type { Connection, OwnedTerminal, OwnedTerminalOptions, ProgressFrame } from '../types/host.js';
+import type { Grant, Principal } from '../types/users.js';
 import type { TerminalInfo } from '@microsoft/agent-host-protocol';
 import type { ConnectionContext, HostContext } from './context.js';
 
@@ -63,7 +65,48 @@ export interface Terminals {
   setTerminalClaim(uri: string, claim: Claim): void;
   /** An output terminal let go of with nothing said, answering whether the name was one. */
   dropOutputTerminal(uri: string): boolean;
+  /** A terminal of the host's own for one person: see `Host.ownedTerminal`. */
+  ownedTerminal(asked: OwnedTerminalOptions): OwnedTerminal | undefined;
+  /**
+   * Whether one caller may list, subscribe to, read, type into or dispose a
+   * terminal: always for a terminal nobody owns, and for an owned one only its
+   * owner, the root connection and a holder of `*:*`. A host with no users
+   * directory has no owner rule.
+   */
+  mayTerminal(who: TerminalViewer, uri: string): boolean;
+  /** The root's list of terminals as one connection may read it. */
+  terminalsFor(connection: Connection, list: unknown): unknown;
+  /** Forget the owner of a terminal that has left the host. */
+  forgetTerminalOwner(uri: string): void;
+  /** One `root/progress` frame to the connections that may see `owner`'s terminals: see `Host.progress`. */
+  progressTo(owner: Principal | undefined, frame: ProgressFrame): void;
 }
+
+/**
+ * Who asks to see a terminal: a connection's principal, or the root
+ * connection, or a session's agent by the owner the session acts for.
+ */
+export interface TerminalViewer {
+  principal?: Principal | undefined;
+  root?: boolean | undefined;
+  /**
+   * The owner a session acts for, `user:<id>`, `plugin:<name>` or `root:<host>`,
+   * for an agent's tool: it sees a terminal its owner owns, and a `root:`
+   * owner sees the root connection's.
+   */
+  acting?: string | undefined;
+}
+
+/**
+ * The key an owned terminal records its owner under: a person's id, or a
+ * plugin's name, so a plugin and a person of the same name are two owners.
+ * Nobody, the root connection's, has none.
+ */
+export const ownerKey = (principal: Principal | undefined): string | undefined => {
+  if (principal === undefined) return undefined;
+  const plugin = (principal as { plugin?: string }).plugin;
+  return plugin === undefined ? `user:${principal.id}` : `plugin:${plugin}`;
+};
 
 /**
  * What the host opens a terminal of its own with.
@@ -85,6 +128,8 @@ export interface HeldShellOptions {
   command?: string;
   /** The command's arguments, when `command` names a program rather than a line. */
   args?: string[];
+  /** The shell to run, absolute. The store's own choice when absent. */
+  shell?: string;
   /** Environment variables for the process, over the host's own. */
   env?: Record<string, string | undefined>;
   /** Say the shell is one a person is not watching. */
@@ -200,6 +245,7 @@ export function createTerminals(ctx: HostContext): Terminals {
       claim: asked.claim,
       ...(asked.command !== undefined ? { command: asked.command } : {}),
       ...(asked.args !== undefined ? { args: asked.args } : {}),
+      ...(asked.shell !== undefined ? { shell: asked.shell } : {}),
       ...(asked.env !== undefined ? { env: asked.env } : {}),
       ...(asked.name !== undefined ? { name: asked.name } : {}),
       ...(asked.nonInteractive === true ? { nonInteractive: true } : {}),
@@ -727,7 +773,131 @@ export function createTerminals(ctx: HostContext): Terminals {
     return true;
   };
 
-  return { bang, terminalInfo, heldTerminals, heldShell, terminalSaid, heldOutputs, setTerminalClaim, dropOutputTerminal };
+  /**
+   * The owner of each terminal the host opened for one person, by its URI:
+   * `ownerKey` of who asked, or `undefined` for the root connection. A
+   * terminal not in the map is nobody's, as every other terminal is, and has
+   * no owner rule.
+   */
+  const owned = new Map<string, string | undefined>();
+
+  const mayTerminal = (who: TerminalViewer, uri: string): boolean => {
+    if (!owned.has(uri)) return true;
+    // A host with no users directory has nobody to name, as for a session.
+    if (options.users === undefined || who.root === true) return true;
+    const owner = owned.get(uri);
+    if (who.acting !== undefined) return who.acting.startsWith('root:') ? owner === undefined : owner === who.acting;
+    const principal = who.principal;
+    if (principal === undefined) return false;
+    if (principal.can('*:*' as Grant)) return true;
+    return owner !== undefined && owner === ownerKey(principal);
+  };
+
+  /** Whether one connection may see what an owner's terminals hold. */
+  const seesOwner = (connection: Connection, owner: string | undefined): boolean => {
+    if (options.users === undefined || connection.root === true) return true;
+    const principal = connection.principal;
+    if (principal === undefined) return false;
+    if (principal.can('*:*' as Grant)) return true;
+    return owner !== undefined && owner === ownerKey(principal);
+  };
+
+  const terminalsFor = (connection: Connection, list: unknown): unknown => {
+    if (!Array.isArray(list) || owned.size === 0) return list;
+    return list.filter((one) => {
+      const uri = typeof one === 'object' && one !== null ? (one as Bag).resource : undefined;
+      return typeof uri !== 'string' || mayTerminal(connection, uri);
+    });
+  };
+
+  const forgetTerminalOwner = (uri: string): void => { owned.delete(uri); };
+
+  /*
+   * Under the root channel, as `createSession` sends its frames, and only to
+   * a connection that may see the owner's terminals: a frame carries what the
+   * terminal wrote, which the owner rule keeps from everybody else.
+   */
+  const progressTo = (owner: Principal | undefined, frame: ProgressFrame): void => {
+    const key = ownerKey(owner);
+    const params = { channel: ROOT, ...frame };
+    ctx.broadcast(ROOT, 'root/progress', params, (connection) => (seesOwner(connection, key) ? params : undefined));
+  };
+
+  /**
+   * One shell line in a terminal of the host's own, owned by who asked.
+   *
+   * Opened through `heldShell`, as every terminal of the host's own is, in the
+   * daemon's folder, claimed by the client that asked. The root's list says
+   * it at once and again when it exits; it stays until `dispose`, so what it
+   * wrote can still be read.
+   */
+  const ownedTerminal = (asked: OwnedTerminalOptions): OwnedTerminal | undefined => {
+    const shells = options.terminals;
+    if (shells === undefined || ctx.closed) return undefined;
+    const uri = `ahp-terminal:/${crypto.randomUUID()}`;
+    owned.set(uri, ownerKey(asked.owner));
+    const listeners = new Set<(data: string) => void>();
+    let settle: (code: number | undefined) => void = () => {};
+    const exited = new Promise<number | undefined>((done) => { settle = done; });
+    let terminal: Terminal;
+    try {
+      terminal = heldShell(shells, {
+        uri,
+        cwd: process.cwd(),
+        claim: { kind: 'client', clientId: asked.client },
+        name: asked.name,
+        command: asked.command,
+        ...(asked.shell === undefined ? {} : { shell: asked.shell }),
+        ...(asked.env === undefined ? {} : { env: { ...asked.env } }),
+        onAction: (action) => {
+          if (action.type === 'terminal/data') {
+            const data = String(action.data ?? '');
+            for (const listen of [...listeners]) listen(data);
+            return;
+          }
+          if (action.type !== 'terminal/exited') return;
+          settle(typeof action.exitCode === 'number' ? action.exitCode : undefined);
+          if (terminals.get(uri) === terminal) dispatch(ROOT, { type: 'root/terminalsChanged', terminals: terminalInfo() });
+        },
+      });
+    } catch (error) {
+      owned.delete(uri);
+      throw error;
+    }
+    log(`opened ${uri} for ${asked.name}`);
+    dispatch(ROOT, { type: 'root/terminalsChanged', terminals: terminalInfo() });
+    return {
+      uri,
+      onData: (listen) => { listeners.add(listen); },
+      exited,
+      end: () => {
+        if (terminal.end !== undefined) terminal.end();
+        else terminal.close();
+      },
+      typeHidden: (text) => {
+        if (terminal.hide === undefined) throw new Error('this terminal cannot keep a typed value out of its output');
+        if (terminal.exitCode() !== undefined) throw new Error('the terminal has exited');
+        // Hidden first, so an echo of it is replaced from its first character.
+        terminal.hide(text);
+        terminal.write(`${text}${terminal.state().isPty === true ? '\r' : '\n'}`);
+      },
+      dispose: () => {
+        listeners.clear();
+        openers.delete(uri);
+        if (terminals.get(uri) === terminal) {
+          terminals.delete(uri);
+          terminal.close();
+          dispatch(ROOT, { type: 'root/terminalsChanged', terminals: terminalInfo() });
+        }
+        owned.delete(uri);
+      },
+    };
+  };
+
+  return {
+    bang, terminalInfo, heldTerminals, heldShell, terminalSaid, heldOutputs, setTerminalClaim, dropOutputTerminal,
+    ownedTerminal, mayTerminal, terminalsFor, forgetTerminalOwner, progressTo,
+  };
 }
 
 /**
@@ -899,6 +1069,7 @@ export function createTerminalMethods(ctx: HostContext, conn: ConnectionContext)
       }
       terminals.delete(uri);
       terminal.close();
+      ctx.forgetTerminalOwner(uri);
       log(`closed ${uri}`);
       dispatch(ROOT, { type: 'root/terminalsChanged', terminals: terminalInfo() });
       return null;

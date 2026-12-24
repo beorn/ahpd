@@ -111,7 +111,7 @@ describe('a piece becomes an adapter', () => {
     const schema = mapped.adapter?.schema as Record<string, unknown>;
 
     expect(schema['properties']).toEqual({
-      type: { type: 'string', title: 'Connection', enum: ['CUSTOM_AUTH', 'SECRET_TEXT'], enumLabels: ['GitHub App', 'Personal access token'] },
+      type: { type: 'string', title: 'Connection', enum: ['CUSTOM_AUTH', 'SECRET_TEXT'], enumLabels: ['GitHub App', 'Personal access token'], default: 'CUSTOM_AUTH' },
       appId: { type: 'string', title: 'App ID' },
       privateKey: { type: 'string', secret: true, title: 'Private key' },
       secret_text: { type: 'string', secret: true, title: 'Personal access token' },
@@ -123,6 +123,9 @@ describe('a piece becomes an adapter', () => {
     ]);
     expect(await mapped.adapter?.run?.({ id: 'work', adapter: 'ap-github', owner: 'host', config: { type: 'SECRET_TEXT', secret_text: 'ghp_x' } }, 'say', {}))
       .toEqual({ type: 'SECRET_TEXT', secret_text: 'ghp_x' });
+    // A connector saved with the first option as the form showed it, and no kind written, runs as that kind.
+    expect(await mapped.adapter?.run?.({ id: 'work', adapter: 'ap-github', owner: 'host', config: { appId: '1', privateKey: 'key' } }, 'say', {}))
+      .toEqual({ type: 'CUSTOM_AUTH', props: { appId: '1', privateKey: 'key' } });
     expect(() => checkAdapter(mapped.adapter, 'activepieces')).not.toThrow();
   });
 

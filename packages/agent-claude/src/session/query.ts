@@ -15,13 +15,14 @@ import { ownSpawn, withStderr } from './ownspawn.js';
 import type { SpawnedProcess } from '../spawn.js';
 import type { OwnCli, SpawnAsked } from './ownspawn.js';
 import type { ContextFigure } from './contextusage.js';
-import { accountOf, limitsOf, noteAccount, noteLimit, refreshLimits } from './limits.js';
+import { accountOf, limitsOf, noteAccount, noteLimit, refreshLimits, syncSessionKey } from './limits.js';
 import { learnLimits, limitOf } from './parts.js';
 import { BEFORE_TOKEN } from '../logins.js';
 import { claudeManagedSettingsOf } from '../managed.js';
-import { HOST_SHELL_TOOL, hostHoldsTasks, hostRunsShell, ownEnvOf, OWN_TASK_TOOLS, queryOptionsOf } from '../options.js';
+import { heldSandbox, HOST_SHELL_TOOL, hostHoldsTasks, hostRunsShell, ownEnvOf, OWN_TASK_TOOLS, queryOptionsOf } from '../options.js';
 import { resolveClaudeAgentName } from './customizations.js';
 import { configDirOf } from './disk.js';
+import { folderFirst } from './asking.js';
 
 /**
  * Whether the conversation `id` is written in `store`, the login a record names.
@@ -169,7 +170,8 @@ export function createQuery(ctx: SessionContext): Query {
    * Asked rather than held, because a record's values are read again at each
    * turn and the CLI is restarted onto whatever they say now.
    */
-  const fromPreset = (): Bag => queryOptionsOf(ctx.values);
+  // The record's values, with the CLI's own sandbox held to the session's folder where it has one.
+  const fromPreset = (): Bag => heldSandbox(queryOptionsOf(ctx.values), ctx.options.writesOnlyIn);
   /**
    * The environment the CLI starts from: the host's base with the record's own
    * `env` over it, `null` removing a name. Never `process.env`, which the SDK
@@ -643,9 +645,11 @@ export function createQuery(ctx: SessionContext): Query {
        * exactly as `take` leaves it off.
        */
       ...(ctx.chosen && ctx.chosen !== 'default' ? { model: ctx.chosen } : {}),
-      // On every prompt, what the host asked said on that turn; and at the end
+      // Before every call, the session's folder limit, where it has one; on
+      // every prompt, what the host asked said on that turn; and at the end
       // of each turn, what the CLI still has in hand.
       hooks: {
+        ...(ctx.options.refusesWrite === undefined ? {} : { PreToolUse: [{ hooks: [folderFirst(ctx.options.refusesWrite)] }] }),
         UserPromptSubmit: [{ hooks: [giveHostInstructions] }],
         Stop: [{ hooks: [keepStopped] }],
       },
@@ -1777,7 +1781,8 @@ export function createQuery(ctx: SessionContext): Query {
    */
   const rebindForSyncedState = async (): Promise<string | undefined> => {
     const live = ctx.options.presetOf;
-    const now = live === undefined ? ctx.values : ctx.valuesOf(live());
+    // Read again for a preset too: the session's own sandbox picker moves its values.
+    const now = ctx.valuesOf(live === undefined ? ctx.options.preset ?? {} : live());
     const unready = ctx.unready(now);
     if (unready !== undefined) return unready;
     const login = ctx.loginFor(now);
@@ -1791,6 +1796,7 @@ export function createQuery(ctx: SessionContext): Query {
     }
     ctx.values = now;
     ctx.login = login;
+    syncSessionKey(ctx);
     if (was === undefined) return undefined;
     // A CLI that does not start is the turn's refusal, in the SDK's words; the
     // CLI it replaced is held for the next send to start again.

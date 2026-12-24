@@ -9,6 +9,10 @@ import { namesOf } from '../usage/scopes.js';
 import { localPath } from '../resources/fileuri.js';
 import { bag, ownerFilter } from '../utils/values.js';
 import { configOf } from '../sessions/remotesession.js';
+import { ACTS_FOR_META } from '../sessions/actsfor.js';
+import { checkMembers, MEMBERS_KEY } from '../sessions/members.js';
+import { CONVERSATION_PROVIDER } from '../conversations/agent.js';
+import { accessMembersOf, checkParticipants, PARTICIPANT_META, PARTICIPANTS_KEY } from '../conversations/participants.js';
 import { agentRefusal, CLOSING, noProvider } from './common.js';
 import { defaultAgentFor } from './defaultagent.js';
 import { heldToGrants, refusalReason } from './gate.js';
@@ -18,7 +22,7 @@ import {
   newChatScratchFolder, readCreateChatWorkspaceMeta, removeScratchFolder, requireNonScratchChatFolder,
   requireWorkspaceAuthority,
 } from './chatworkspace.js';
-import { mayUseAgent, ownershipOf } from '../agents/usable.js';
+import { mayUseAgent, mayUseAgentFor, ownershipOf } from '../agents/usable.js';
 import { multipleChatProvidersOn } from '../vscoderootconfig.js';
 import { freshTurnIds, readCreateSessionImportMeta, takeImport } from './sessionimport.js';
 import { chatIdFor, named, ROOT, schemeOf, spaceOf } from './channels.js';
@@ -41,6 +45,8 @@ import type { Session } from '../types/session.js';
 import type { Claimed, Held, LiveSubagent } from './state.js';
 import type { ConnectionContext, HostContext } from './context.js';
 import type { Connection } from '../types/host.js';
+import type { Owner } from '../types/usage.js';
+import type { Principal } from '../types/users.js';
 import { formIn, hostCatalogs } from './formlocale.js';
 import { mayTrust } from './trust.js';
 
@@ -173,6 +179,11 @@ export function createChatMover(ctx: HostContext): (
        * one of its chats is the same person's work under the same settings.
        */
       kept.setOwner(idOf(into), kept.owner(idOf(found.uri)));
+      // And whom it acts for, so a chat moved out of a plugin's session that
+      // acts for a person does not come to act as the host.
+      kept.setActsFor?.(idOf(into), kept.actsFor?.(idOf(found.uri)));
+      // And the participant it speaks for, so a group it may not read stays shut.
+      kept.setParticipant?.(idOf(into), kept.participant?.(idOf(found.uri)));
       kept.setConfig(idOf(into), { ...(held.backends.get(chatUri)?.config ?? held.config) });
     }
     /*
@@ -874,6 +885,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
         holdWindow(window);
         conn.windows.set(meant, window);
         connection.activeSubscriptions.add(meant);
+        ctx.sessionWatched(meant);
         ctx.clearBaselineDebt(connection.clientId, meant);
         openedBy(meant, connection.clientId, ownerFor(connection));
         ctx.touch(meant);
@@ -906,12 +918,14 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       // snapshot, and nothing of it is held to replay.
       if (snapshot === undefined) {
         connection.activeSubscriptions.add(meant);
+        ctx.sessionWatched(meant);
         return {};
       }
       // Answered to this connection after the snapshot is taken: a session's
       // chats the ones it may see.
       projectSnapshot(connection, channel, snapshot);
       connection.activeSubscriptions.add(meant);
+      ctx.sessionWatched(meant);
       // Given a baseline, so it owes this client none.
       ctx.clearBaselineDebt(connection.clientId, meant);
       // A client is now in this session, which is the moment a plugin that
@@ -1495,14 +1509,68 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
         const unavailable = agentRefusal(options.disabledAgents?.(), options.pausedAgents?.(), provider);
         if (unavailable !== undefined) throw new RpcError(-32002, unavailable);
         /*
+         * The owner a plugin's session acts for, named in `_meta` by the plugin
+         * that makes it on its own connection: its turns are then checked as
+         * that owner, and never as the host. Only a plugin names one, and only
+         * an owner this host can answer for, so nothing else can reach a
+         * person's grants this way and nothing reaches the host's.
+         */
+        const namedActing = bag(params._meta)[ACTS_FOR_META];
+        /*
+         * The group participant the session speaks for, named by the plugin
+         * that makes it on its own connection, and only one of that plugin's
+         * own kind: a client names none, as it names no owner to act for.
+         */
+        const namedParticipant = bag(params._meta)[PARTICIPANT_META];
+        let participant: string | undefined;
+        if (namedParticipant !== undefined) {
+          const plugin = connection.principal?.plugin;
+          if (plugin === undefined) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', method: 'createSession', provider, rule: 'participant', reason: 'not-a-plugin' });
+            throw new RpcError(INVALID_PARAMS, `Only a plugin's own connection names the participant a session speaks for (${PARTICIPANT_META}).`);
+          }
+          if (typeof namedParticipant !== 'string' || !namedParticipant.startsWith(`${plugin}:`) || namedParticipant.length <= plugin.length + 1) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', method: 'createSession', provider, rule: 'participant', reason: 'not-its-kind' });
+            throw new RpcError(-32009, `This session cannot be made: ${plugin} speaks only for its own participants, ${plugin}:<id>.`);
+          }
+          participant = namedParticipant;
+        }
+        let actsFor: { owner: Owner; principal?: Principal } | undefined;
+        if (namedActing !== undefined) {
+          if (connection.principal?.plugin === undefined) {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', method: 'createSession', provider, rule: 'actsFor', reason: 'not-a-plugin' });
+            throw new RpcError(INVALID_PARAMS, `Only a plugin's own connection names an owner a session acts for (${ACTS_FOR_META}).`);
+          }
+          const checked = await ctx.actsForChecked(namedActing);
+          if (typeof checked === 'string') {
+            accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', method: 'createSession', provider, rule: 'actsFor', reason: checked });
+            throw new RpcError(-32009, `This session cannot be made: ${checked}.`);
+          }
+          // A host with no users directory acts for nobody but itself.
+          if (options.users !== undefined) actsFor = checked;
+          /*
+           * The owner's own `session:create`, as a plugin's `startSession`
+           * asks it: a plugin makes no session for a person that the person
+           * could not have made. The agent is asked of the owner below.
+           */
+          const person = actsFor?.principal;
+          if (person !== undefined && !person.can('session:create')) {
+            accessLine(log, 'deny', actorOf(person.id, { principal: person }), { action: 'session:create', method: 'createSession', provider, rule: 'grant', grant: 'session:create', reason: refusalReason(person.id, 'session:create') });
+            throw new RpcError(-32009, refusalReason(person.id, 'session:create'), {});
+          }
+        }
+        /*
          * An agent this caller may not use answers as one this host does not
          * serve, before anything is claimed or made: an id it is refused is an
-         * id it is not told exists.
+         * id it is not told exists. A session that acts for an owner asks that
+         * owner, as a plugin's `startSession` does.
          */
-        if (!mayUseAgent(connection.principal, ownershipOf(options.agentOwners?.(), provider), {
-          root: connection.root === true,
-          hasDirectory: options.users !== undefined,
-        }))
+        if (actsFor !== undefined
+          ? !mayUseAgentFor({ owner: actsFor.owner, ...(actsFor.principal === undefined ? {} : { principal: actsFor.principal }) }, ownershipOf(options.agentOwners?.(), provider), { hasDirectory: true })
+          : !mayUseAgent(connection.principal, ownershipOf(options.agentOwners?.(), provider), {
+            root: connection.root === true,
+            hasDirectory: options.users !== undefined,
+          }))
           throw new RpcError(-32002, noProvider(provider));
         /*
          * The conversation the client staged, or sent inline, for the session
@@ -1518,6 +1586,32 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
         const agent = agents.get(provider);
         if (imported !== undefined && agent?.importConversation === undefined)
           throw new RpcError(INVALID_PARAMS, `The agent ${provider} cannot import a conversation.`);
+        /*
+         * A member list only on a session of an agent that declares members,
+         * and in its own shape. Whoever makes the session owns it, so the
+         * first list is theirs to give.
+         */
+        const asked = bag(params.config);
+        /*
+         * A group's participants, with the person who makes it first among
+         * them, and its `members` written from the people: the host is the one
+         * writer of both, so a client names the participants and never the
+         * members.
+         */
+        if (provider === CONVERSATION_PROVIDER && ctx.conversations !== undefined) {
+          if (Object.hasOwn(asked, MEMBERS_KEY)) throw new RpcError(INVALID_PARAMS, `A conversation's ${MEMBERS_KEY} follow its ${PARTICIPANTS_KEY}; name those`);
+          const named = checkParticipants(asked[PARTICIPANTS_KEY] ?? []);
+          if (typeof named === 'string') throw new RpcError(INVALID_PARAMS, named);
+          const maker = actsFor?.owner ?? ctx.ownerFor(connection);
+          const participants = maker === undefined || !maker.startsWith('user:') || named.some((one) => one.id === maker) ? named : [{ id: maker }, ...named];
+          params.config = { ...asked, [PARTICIPANTS_KEY]: participants, [MEMBERS_KEY]: accessMembersOf(participants) };
+        }
+        else if (Object.hasOwn(asked, PARTICIPANTS_KEY)) throw new RpcError(INVALID_PARAMS, `${PARTICIPANTS_KEY} is a setting only of a conversation`);
+        else if (Object.hasOwn(asked, MEMBERS_KEY)) {
+          if (agent?.members !== true) throw new RpcError(INVALID_PARAMS, `${MEMBERS_KEY} is a setting only of a session whose agent takes members`);
+          const checked = checkMembers(asked[MEMBERS_KEY]);
+          if (typeof checked === 'string') throw new RpcError(INVALID_PARAMS, checked);
+        }
         /*
          * The creator's entry names the creator. The protocol says its
          * `clientId` MUST match the one this connection gave at `initialize`,
@@ -1627,13 +1721,18 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
           // The folder an agent trusted, kept before the backend starts, as a
           // plugin's trusted start keeps it, so a restart trusts it again.
           if (placed?.trusted === true) kept.setTrustedFolder?.(idOf(uri), where);
+          // The folder every chat's writes are held to, kept for the same reason.
+          // A limit only takes away, so it asks no grant of the plugin.
+          if (placed?.writesOnlyIn !== undefined) kept.setWritesOnlyIn?.(idOf(uri), localPath(placed.writesOnlyIn));
           await resolveCreatedSessionConfig(uri, where, config, connection.principal, false, peers.length + 1);
           /*
            * Checked before the machine is made, so a refused session makes
            * none, against the computer the client asked for and the scope the
            * session is charged to.
            */
-          const refused = await admitted(connection.principal, charged.get(uri)?.scope, config, provider, uri, ownerFor(connection));
+          const refused = actsFor === undefined
+            ? await admitted(connection.principal, charged.get(uri)?.scope, config, provider, uri, ownerFor(connection))
+            : await admitted(actsFor.principal, charged.get(uri)?.scope, config, provider, uri, actsFor.owner);
           if (refused !== undefined) {
             accessLine(log, 'deny', actorOfConnection(connection), { action: 'session:create', resource: uri, rule: 'admission', reason: refused });
             throw new RpcError(-32009, refused);
@@ -1712,9 +1811,15 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
               });
             }
             await createProviderSession(uri, provider, config, running, undefined, conn.tokensFor(provider), peers, retainedTitle,
-              { ...forWhom(ownerFor(connection), connection.principal), sender: connection },
+              { ...forWhom(ownerFor(connection), connection.principal), sender: connection, ...(actsFor === undefined ? {} : { actsFor }), ...(participant === undefined ? {} : { participant }) },
               // Whether it loads the person's settings, where its agent said.
               placed?.userSettings === undefined ? undefined : { userSettings: placed.userSettings }, progress);
+            /*
+             * A group is made with its participants, and is no draft waiting
+             * for a first message: it is brought up now, so its people list it
+             * and it outlives the grace an unused session gets.
+             */
+            if (provider === CONVERSATION_PROVIDER && ctx.conversations !== undefined) ctx.materialized(uri);
           }
           catch (error) {
             // Nothing came of it, so nothing is in it: the presence written
@@ -2225,6 +2330,7 @@ export function createSessionMethods(ctx: HostContext, conn: ConnectionContext):
       ctx.withoutSourceContext.delete(chatUri);
       ctx.chatInteractivity.delete(chatUri);
       ctx.chatTools.delete(chatUri);
+      ctx.pluginChats.delete(chatUri);
       ctx.links.forgetChat(chatUri);
       // After `byChat` has let the chat go, so the store says nothing on a
       // channel nobody can reach any more.

@@ -257,7 +257,8 @@ export const apply: Plugin['apply'] = (host, options) => {
    * registered, and on a host with none every session, its one person's.
    */
   const audience = async (session: string): Promise<{ id: string; device: Device }[]> => {
-    const owner = host.hasUsers === true ? await host.sessionOwner(session) : undefined;
+    // A plugin's session that acts for a person is that person's to hear about.
+    const owner = host.hasUsers === true ? await host.sessionActsFor?.(session) ?? await host.sessionOwner(session) : undefined;
     const clients = opened.get(session);
     return store.ids().flatMap((id) => {
       const device = store.get(id);

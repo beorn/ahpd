@@ -1,28 +1,40 @@
+import { resolve } from 'node:path';
 import type { ConnectorAccount, QuotaSnapshot, QuotaSnapshots } from '@ahpd/sdk';
-import type { Login, PlanNote } from '../logins.js';
+import type { Login, OpenLogins, PlanNote } from '../logins.js';
+import { ownEnvOf } from '../options.js';
+import { snapshotsOf, usageOf } from '../usage.js';
 import { bag, list, str } from './common.js';
 import type { SessionContext } from './context.js';
+import { configDirOf } from './disk.js';
 
 /**
- * The plan limits of each login, as its account reports them.
+ * The plan limits of each account, as its CLI or one-shot usage read reports them.
  *
- * The CLI names one window in each `rate_limit_event` as it changes, and its
- * usage request answers every window of the account at once. Both are kept
- * here, in memory, by the token the login held: a put that gives a connector
- * another account's token leaves the old account's limits behind rather than
- * drawing them for the new one. A session on the CLI's own sign-in has no
- * login to share them by, so it keeps its own, and only a login's limits reach
- * the views that show them. A restart forgets them, as it forgets a login's
- * rest, and the next handshake fills them again.
+ * One copy of the plan is kept per account key: a `claude-login` connector is
+ * keyed by connector id and token, and the CLI's own sign-in is keyed by its
+ * resolved config folder (`CLAUDE_CONFIG_DIR` or `~/.claude`). Every session
+ * of an account, its login view, and the agent views read this one copy.
  *
- * The account's plan type and provider are kept beside them, because they say
- * whether an account with no windows has no plan or has not been heard from.
+ * When a plan changes, every currently watched session of that account sends
+ * `session/metaChanged`, and the login and agent views redraw. Opening a
+ * watched session reads once (at most once a minute per account), and a
+ * record's `usageReadMinutes` runs one timer per account while any session of
+ * it is watched.
  */
 
-/** How long between two usage requests for one login, in milliseconds. */
+/** How long between two usage requests for one account, in milliseconds. */
 const USAGE_MS = 60_000;
 
-/** What one login's account has said of its plan. */
+/** Environment variables that mean the CLI's own sign-in is not a Claude subscription plan. */
+const PLANLESS_ENV = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+] as const;
+
+/** What one account has said of its plan. */
 interface Plan {
   /** The windows the account reported. Absent until an answer or an event. */
   snapshots?: QuotaSnapshots | undefined;
@@ -38,24 +50,218 @@ interface Plan {
   sent?: string;
 }
 
-/** The plans of the logins, by connector id and the token each held. */
+/** One copy of the plan per account key. */
 const plans = new Map<string, Plan>();
 
-/** The plans of the sessions on the CLI's own sign-in, each its own. */
-const own = new WeakMap<SessionContext, Plan>();
+/** The last account key each tracked session belonged to, so failovers move its sets. */
+const sessionKeys = new Map<SessionContext, string>();
 
-/** One login's own key: its connector id and the token it held when read. */
-const keyOf = (login: Login): string => `${login.id}\u0000${login.token}`;
+/** Every live session currently associated with an account key. */
+const liveByKey = new Map<string, Set<SessionContext>>();
 
-/** The plan a session reads and writes: its login's, or its own. */
-const planOf = (ctx: SessionContext): Plan | undefined =>
-  ctx.login === undefined ? own.get(ctx) : plans.get(keyOf(ctx.login));
+/** Every currently watched session associated with an account key. */
+const watchedByKey = new Map<string, Set<SessionContext>>();
 
-/** Keep the plan a session reads, where `planOf` finds it. */
-const keep = (ctx: SessionContext, plan: Plan): void => {
-  if (ctx.login === undefined) own.set(ctx, plan);
-  else plans.set(keyOf(ctx.login), plan);
+/** Active periodic read timers, at most one per account key. */
+const timers = new Map<string, { minutes: number; handle: ReturnType<typeof setInterval> }>();
+
+/** One login's account key: its connector id and the token it held when read. */
+const loginKeyOf = (id: string, token: string): string => `login\u0000${id}\u0000${token}`;
+
+/** The CLI's own sign-in account key, by its resolved config folder. */
+const ownKeyOf = (configDir: string): string => `own\u0000${resolve(configDir)}`;
+
+/** The effective environment for resolving a session's own-sign-in config folder. */
+const ownEnvFor = (ctx: SessionContext): Record<string, unknown> => {
+  const base: Record<string, unknown> = { ...(ctx.options?.childEnv ?? {}) };
+  if (ctx.values !== undefined) {
+    for (const [name, value] of Object.entries(ownEnvOf(ctx.values))) {
+      if (value === null) delete base[name];
+      else base[name] = value;
+    }
+  }
+  return base;
 };
+
+/** The resolved config folder for a session on the CLI's own sign-in. */
+const configDirFor = (ctx: SessionContext): string => resolve(configDirOf(ownEnvFor(ctx)));
+
+/** The account key a session reads and writes: its login, or its resolved CLI config folder. */
+export const accountKeyOf = (ctx: SessionContext): string =>
+  ctx.login === undefined ? ownKeyOf(configDirFor(ctx)) : loginKeyOf(ctx.login.id, ctx.login.token);
+
+/** Whether a session on the CLI's own sign-in is configured for an API key or cloud provider. */
+const hasPlanlessEnv = (ctx: SessionContext): boolean => {
+  const env = ownEnvFor(ctx);
+  return PLANLESS_ENV.some((name) => {
+    const value = env[name];
+    return typeof value === 'string' && value !== '' && value !== '0' && value !== 'false';
+  });
+};
+
+/** Read `usageReadMinutes` from a session's live record or preset; 0 means off. */
+const readMinutesOf = (ctx: SessionContext): number => {
+  let raw: unknown;
+  try {
+    raw = ctx.options?.presetOf?.()['usageReadMinutes'];
+  } catch {
+    raw = undefined;
+  }
+  if (raw === undefined) raw = ctx.values?.['usageReadMinutes'] ?? ctx.options?.preset?.['usageReadMinutes'];
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : 0;
+};
+
+/** The smallest positive `usageReadMinutes` across all currently watched sessions of `key`, or 0. */
+const desiredMinutes = (key: string): number => {
+  const watched = watchedByKey.get(key);
+  if (watched === undefined || watched.size === 0) return 0;
+  let best = 0;
+  for (const ctx of watched) {
+    const mins = readMinutesOf(ctx);
+    if (mins > 0 && (best === 0 || mins < best)) best = mins;
+  }
+  return best;
+};
+
+/** Stop and clear any timer for `key`. */
+const stopTimer = (key: string): void => {
+  const held = timers.get(key);
+  if (held === undefined) return;
+  clearInterval(held.handle);
+  timers.delete(key);
+};
+
+/** Ensure the periodic read timer for `key` matches its watched sessions' `usageReadMinutes`. */
+const reconcileTimer = (key: string): void => {
+  const minutes = desiredMinutes(key);
+  if (minutes === 0) {
+    stopTimer(key);
+    return;
+  }
+  const existing = timers.get(key);
+  if (existing !== undefined && existing.minutes === minutes) return;
+  stopTimer(key);
+  const handle = setInterval(() => {
+    if (desiredMinutes(key) !== minutes) {
+      reconcileTimer(key);
+      if (desiredMinutes(key) === 0) return;
+    }
+    const watched = watchedByKey.get(key);
+    if (watched === undefined || watched.size === 0) {
+      stopTimer(key);
+      return;
+    }
+    // Prefer a watched session whose CLI is already up so no extra process is spawned.
+    let target: SessionContext | undefined;
+    for (const one of watched) {
+      if (one.disposed) continue;
+      target = one;
+      if (one.query !== undefined) break;
+    }
+    if (target !== undefined) void readPlan(target);
+  }, minutes * 60_000);
+  handle.unref?.();
+  timers.set(key, { minutes, handle });
+};
+
+/** Reconcile every active key's timer after a live record edit. */
+export const reconcileTimers = (): void => {
+  const keys = new Set<string>([...watchedByKey.keys(), ...timers.keys()]);
+  for (const key of keys) reconcileTimer(key);
+};
+
+/** Move `ctx` in a key->set map when its account key changes. */
+const moveIn = (map: Map<string, Set<SessionContext>>, from: string | undefined, to: string, ctx: SessionContext): void => {
+  if (from !== undefined && from !== to) {
+    const oldSet = map.get(from);
+    oldSet?.delete(ctx);
+    if (oldSet !== undefined && oldSet.size === 0) map.delete(from);
+  }
+  let nextSet = map.get(to);
+  if (nextSet === undefined) {
+    nextSet = new Set();
+    map.set(to, nextSet);
+  }
+  nextSet.add(ctx);
+};
+
+/**
+ * Keep a session's membership aligned with its current `accountKeyOf(ctx)`.
+ * Called on creation, reads, and whenever `ctx.login` changes on a failover.
+ */
+export const syncSessionKey = (ctx: SessionContext): string => {
+  const next = accountKeyOf(ctx);
+  const prev = sessionKeys.get(ctx);
+  if (prev === next) return next;
+  sessionKeys.set(ctx, next);
+  if (prev !== undefined) {
+    if (liveByKey.get(prev)?.has(ctx)) moveIn(liveByKey, prev, next, ctx);
+    if (watchedByKey.get(prev)?.has(ctx)) {
+      moveIn(watchedByKey, prev, next, ctx);
+      reconcileTimer(prev);
+      reconcileTimer(next);
+      if (!ctx.disposed) ctx.sayMeta?.();
+    }
+  }
+  return next;
+};
+
+/** Register a live session on its account key. */
+export const registerSession = (ctx: SessionContext): void => {
+  const key = syncSessionKey(ctx);
+  moveIn(liveByKey, undefined, key, ctx);
+};
+
+/** Remove a disposed session from its live and watched sets and stop its timer if empty. */
+export const unregisterSession = (ctx: SessionContext): void => {
+  const key = sessionKeys.get(ctx);
+  sessionKeys.delete(ctx);
+  if (key === undefined) return;
+  const live = liveByKey.get(key);
+  live?.delete(ctx);
+  if (live !== undefined && live.size === 0) liveByKey.delete(key);
+  const watched = watchedByKey.get(key);
+  watched?.delete(ctx);
+  if (watched !== undefined && watched.size === 0) watchedByKey.delete(key);
+  reconcileTimer(key);
+};
+
+/**
+ * Track whether clients are watching `ctx`.
+ *
+ * When a session becomes watched, it reads the account plan once (skipped if
+ * read within the last minute) and starts the account's periodic timer if
+ * `usageReadMinutes` is above 0. When it is no longer watched, its timer stops
+ * once no watched session of that account remains.
+ */
+export const setSessionWatched = (ctx: SessionContext, on: boolean, now?: number): void => {
+  if (ctx.disposed) return;
+  const key = syncSessionKey(ctx);
+  moveIn(liveByKey, undefined, key, ctx);
+  if (on) {
+    moveIn(watchedByKey, undefined, key, ctx);
+    reconcileTimer(key);
+    void readPlan(ctx, now);
+  }
+  else {
+    const watched = watchedByKey.get(key);
+    watched?.delete(ctx);
+    if (watched !== undefined && watched.size === 0) watchedByKey.delete(key);
+    reconcileTimer(key);
+  }
+};
+
+/** Forget all cached plans, tracked sessions and timers, for tests. */
+export const forgetPlans = (): void => {
+  for (const key of [...timers.keys()]) stopTimer(key);
+  plans.clear();
+  sessionKeys.clear();
+  liveByKey.clear();
+  watchedByKey.clear();
+};
+
+/** The plan a session reads and writes. */
+const planOf = (ctx: SessionContext): Plan | undefined => plans.get(accountKeyOf(ctx));
 
 /** The plan limits a session's turn carries, or nothing when nobody has answered. */
 export const limitsOf = (ctx: SessionContext): QuotaSnapshots | undefined => planOf(ctx)?.snapshots;
@@ -232,12 +438,12 @@ export const quotaSnapshotsOf = (rateLimits: unknown): QuotaSnapshots => {
 };
 
 /**
- * Keep one `rate_limit_event`'s window for the turn's login.
+ * Keep one `rate_limit_event`'s window for the turn's account.
  *
  * The event names the one window whose state changed, so the others keep what
  * they had. A window with neither a utilization nor a reset time says nothing
- * that can be drawn and is left out. The host hears about a change as soon as
- * the map differs from what it was told.
+ * that can be drawn and is left out. Watched sessions of the account and the
+ * views hear about a change as soon as the plan differs from what they were told.
  */
 export const noteLimit = (ctx: SessionContext, info: unknown): void => {
   const found = bag(info);
@@ -261,7 +467,8 @@ export const noteLimit = (ctx: SessionContext, info: unknown): void => {
 };
 
 /**
- * Ask what each window of the login's plan is now, at most once a minute.
+ * Ask what each window of the account's plan is now through the session's CLI,
+ * at most once a minute per account.
  *
  * The answer is the account's own, which no event carries in full. The request
  * is experimental and may be gone in a later SDK, so a missing method is no
@@ -269,14 +476,15 @@ export const noteLimit = (ctx: SessionContext, info: unknown): void => {
  * before it is awaited, so two results that end together ask once.
  */
 export const refreshLimits = async (ctx: SessionContext, now: number = Date.now()): Promise<void> => {
-  const held = planOf(ctx);
+  const key = syncSessionKey(ctx);
+  const held = plans.get(key);
   if (held !== undefined && now - held.askedAt < USAGE_MS) return;
   const handle = ctx.query as unknown as {
     usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?: (opts: { skipBehaviors?: boolean }) => Promise<unknown>;
-  };
-  const ask = handle.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+  } | undefined;
+  const ask = handle?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
   if (typeof ask !== 'function') return;
-  keep(ctx, { ...held, askedAt: now });
+  plans.set(key, { ...held, askedAt: now });
   let answer: unknown;
   try {
     answer = await ask.call(handle, { skipBehaviors: true });
@@ -290,32 +498,112 @@ export const refreshLimits = async (ctx: SessionContext, now: number = Date.now(
    * and only the account's own plan says whether it has none.
    */
   if (found.rate_limits_available === false) {
-    const after = planOf(ctx);
+    const after = plans.get(key);
     publish(ctx, { ...after, askedAt: now, snapshots: windowsOf(after, after?.planless) });
     return;
   }
   const rateLimits = bag(found.rate_limits);
   if (Object.keys(rateLimits).length === 0) return;
-  publish(ctx, { ...planOf(ctx), askedAt: now, snapshots: quotaSnapshotsOf(rateLimits) });
+  publish(ctx, { ...plans.get(key), askedAt: now, snapshots: quotaSnapshotsOf(rateLimits) });
 };
 
 /**
- * Keep the plan, and send it to the views that show it when it is not what they were told.
+ * Read the account plan of `ctx`, at most once a minute per account.
  *
- * The login's connector draws it, and so does each open agent that names the
- * login. A session on the CLI's own sign-in has no connector to tell, and a
- * plan with neither a window nor an account says nothing.
+ * Uses the session's live CLI when it is up and supports the usage request,
+ * and falls back to the one-shot `/usage` read when the CLI is down. Skips the
+ * one-shot read for known planless accounts, API-key/cloud environments,
+ * remote/container sessions, and logins without profile scopes.
+ */
+export const readPlan = async (ctx: SessionContext, now: number = Date.now()): Promise<void> => {
+  const key = syncSessionKey(ctx);
+  const held = plans.get(key);
+  if (held !== undefined && now - held.askedAt < USAGE_MS) return;
+  if (ctx.query !== undefined) {
+    await refreshLimits(ctx, now);
+    return;
+  }
+  // A session whose CLI is already starting (`cliStart: 'open'`) reads its
+  // plan in `introduce()` once the CLI answers, so no one-shot CLI is spawned.
+  if (ctx.opening !== undefined) return;
+  if (held?.planless === true || ctx.options?.spawn !== undefined) return;
+  const login = ctx.login;
+  let report;
+  if (login !== undefined) {
+    const scopes = ctx.options?.logins?.open.scopesOf?.(login.id);
+    if (scopes === undefined) return;
+    plans.set(key, { ...held, askedAt: now });
+    report = await usageOf(login.token, scopes, ctx.options?.usageQuery, ctx.options?.childEnv);
+  }
+  else {
+    if (hasPlanlessEnv(ctx)) return;
+    const configDir = configDirFor(ctx);
+    plans.set(key, { ...held, askedAt: now });
+    report = await usageOf(undefined, undefined, ctx.options?.usageQuery, ctx.options?.childEnv, configDir);
+  }
+  const snapshots = report === undefined ? undefined : snapshotsOf(report);
+  if (snapshots === undefined) return;
+  publish(ctx, { ...plans.get(key), askedAt: now, snapshots });
+};
+
+/**
+ * Record windows measured out-of-band by the login adapter (`measure`),
+ * into the shared account plan so watched sessions and views see the same copy.
+ */
+export const noteMeasured = (
+  logins: OpenLogins,
+  id: string,
+  token: string,
+  snapshots: QuotaSnapshots,
+  now: number = Date.now(),
+): void => {
+  const key = loginKeyOf(id, token);
+  const before = plans.get(key);
+  const next: Plan = { ...before, askedAt: now, snapshots };
+  const said: PlanNote = {
+    quotaSnapshots: snapshots,
+    ...(next.account === undefined ? {} : { account: next.account }),
+    ...(next.email === undefined ? {} : { email: next.email }),
+  };
+  const text = JSON.stringify(said);
+  const changed = text !== before?.sent;
+  plans.set(key, { ...next, sent: text });
+  if (!changed) return;
+  logins.measured(id, token, snapshots);
+  notifyWatched(key);
+};
+
+/** Tell every currently watched, live session on `key` that its `_meta` may have moved. */
+const notifyWatched = (key: string): void => {
+  const watched = watchedByKey.get(key);
+  if (watched === undefined) return;
+  for (const session of [...watched]) {
+    if (!session.disposed) session.sayMeta?.();
+  }
+};
+
+/**
+ * Keep the plan, tell every watched session of the account when it changed,
+ * and send it to the views that show it.
  */
 const publish = (ctx: SessionContext, plan: Plan): void => {
-  const before = planOf(ctx);
+  const key = syncSessionKey(ctx);
+  const before = plans.get(key);
   const said: PlanNote = {
     ...(plan.snapshots === undefined ? {} : { quotaSnapshots: plan.snapshots }),
     ...(plan.account === undefined ? {} : { account: plan.account }),
     ...(plan.email === undefined ? {} : { email: plan.email }),
   };
   const text = JSON.stringify(said);
-  keep(ctx, { ...plan, sent: text });
+  const changed = text !== before?.sent;
+  plans.set(key, { ...plan, sent: text });
+  if (!changed || Object.keys(said).length === 0) return;
   const login = ctx.login;
-  if (login === undefined || text === before?.sent || Object.keys(said).length === 0) return;
-  ctx.options.logins?.open.noted(login.id, login.token, said);
+  if (login !== undefined) {
+    ctx.options?.logins?.open.noted(login.id, login.token, said);
+  }
+  else {
+    ctx.options?.logins?.open.notedOwn?.(configDirFor(ctx), said);
+  }
+  notifyWatched(key);
 };

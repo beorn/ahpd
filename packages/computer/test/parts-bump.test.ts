@@ -61,7 +61,7 @@ const entryOf = (
 });
 
 /** One run of the script over a parts file of `parts` and a registry of `agents`. */
-const bump = (parts: unknown[], agents: unknown[], dry = false) => {
+const bump = (parts: unknown[], agents: unknown[], dry = false, flags: string[] = []) => {
   const at = mkdtempSync(join(tmpdir(), 'ahpd-bump-'));
   loose.push(at);
   mkdirSync(join(at, 'scripts'), { recursive: true });
@@ -72,7 +72,7 @@ const bump = (parts: unknown[], agents: unknown[], dry = false) => {
   const registry = join(at, 'registry.json');
   writeFileSync(registry, JSON.stringify({ agents }));
   const run = spawnSync(process.execPath, [
-    join(at, 'scripts/parts-bump.mjs'), '--registry', registry, ...(dry ? ['--dry-run'] : []),
+    join(at, 'scripts/parts-bump.mjs'), '--registry', registry, ...(dry ? ['--dry-run'] : []), ...flags,
   ], { encoding: 'utf8' });
   return {
     said: `${run.stdout ?? ''}${run.stderr ?? ''}`,
@@ -93,6 +93,24 @@ it('never proposes a prerelease, and proposes the release that follows it', () =
   // And the release it is a candidate for is the one that moves it.
   const released = bump([GOOSE], [entryOf('goose', '1.54.0')], true);
   expect(released.said).toContain('bumped goose 1.53.0 -> 1.54.0, 2 archives');
+});
+
+it('bumps only the parts --only names, and every part but those --except names', () => {
+  const parts = [GOOSE, partOf('cursor', '2.0.0')];
+  const agents = [entryOf('goose', '1.54.0'), entryOf('cursor', '2.1.0')];
+
+  // The workflow's two pull requests: one part in the first, the rest in the second.
+  const one = bump(parts, agents, true, ['--only', 'goose']);
+  expect(one.said).toContain('bumped goose 1.53.0 -> 1.54.0');
+  expect(one.said).not.toContain('cursor');
+
+  const rest = bump(parts, agents, true, ['--except', 'goose']);
+  expect(rest.said).toContain('bumped cursor 2.0.0 -> 2.1.0');
+  expect(rest.said).not.toContain('goose');
+
+  const both = bump(parts, agents, true, ['--only', 'goose', '--except', 'cursor']);
+  expect(both.said).toContain('--only and --except do not go together');
+  expect(both.said).not.toContain('bumped');
 });
 
 it('moves a part already on a prerelease to a newer prerelease, of the same core or a later one', () => {

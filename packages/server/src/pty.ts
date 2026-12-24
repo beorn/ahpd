@@ -1,6 +1,8 @@
 /** The optional pseudoterminal binding, and how to find out whether it works. */
 
-import { spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
+import { accessSync, constants, readFileSync, readlinkSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { SpawnPty } from '@ahpd/sdk';
 
@@ -120,6 +122,8 @@ const bunTerminal = (Bun: BunRuntime, platform: string): SpawnPty => (file, args
     });
   }
   return {
+    // The subprocess's own, as `node-pty` says its pid: what a caller ends the group by.
+    ...(proc === undefined ? {} : { pid: proc.pid }),
     onData: (listen) => { heard.push(listen); },
     onExit: (listen) => { ended.push(listen); },
     // Nothing once the terminal has closed, where Bun's `write` throws:
@@ -172,6 +176,178 @@ const makesTerminal = (Bun: BunRuntime): boolean => {
 };
 
 /**
+ * A program by name, from `PATH` and then from `/usr/bin` and `/bin`.
+ *
+ * A daemon run as a service can have a `PATH` that holds neither, and
+ * util-linux puts both programs this needs there.
+ */
+const program = (name: string): string | undefined => {
+  const folders = [...(process.env.PATH ?? '').split(delimiter).filter((folder) => folder !== ''), '/usr/bin', '/bin'];
+  for (const folder of folders) {
+    const file = join(folder, name);
+    try {
+      accessSync(file, constants.X_OK);
+      return file;
+    }
+    catch { /* not here */ }
+  }
+  return undefined;
+};
+
+/** A word as `sh` reads it back, whatever it holds. */
+const quoted = (word: string): string => `'${word.replaceAll("'", `'\\''`)}'`;
+
+/** The first child of a process, from `/proc`, or nothing while it has none. */
+const childOf = (pid: number): number | undefined => {
+  try {
+    const first = Number(readFileSync(`/proc/${pid}/task/${pid}/children`, 'utf8').trim().split(' ')[0]);
+    return Number.isInteger(first) && first > 0 ? first : undefined;
+  }
+  catch {
+    return undefined;
+  }
+};
+
+/** The pseudoterminal a process reads, from its first standard stream that is one. */
+const ttyOf = (pid: number): string | undefined => {
+  for (const fd of [0, 1, 2]) {
+    try {
+      const device = readlinkSync(`/proc/${pid}/fd/${fd}`);
+      if (device.startsWith('/dev/pts/')) return device;
+    }
+    catch { /* gone, or not ours to read */ }
+  }
+  return undefined;
+};
+
+/**
+ * A pseudoterminal from util-linux `script`, for Linux where `node-pty` does
+ * not load.
+ *
+ * `script` opens the pseudoterminal and runs a command under it, while its own
+ * input and output stay pipes. So it needs no native code, and the shell
+ * still gets a prompt and line editing. `-q` drops its banner, `-f` flushes
+ * each write, `-e` exits with the shell's code, and `-E always` keeps the
+ * terminal's echo on, which is off by default when the input is a pipe.
+ * https://man7.org/linux/man-pages/man1/script.1.html
+ *
+ * `script` runs its command with `$SHELL -c`, so it is handed `/bin/sh`, and
+ * the command gives the shell its own `SHELL` back before the `exec`. The
+ * first size is set with `stty` in the same command. A later size goes through
+ * `stty -F` on the shell's pseudoterminal, found in `/proc`, which sends the
+ * shell `SIGWINCH` as `node-pty`'s resize does.
+ *
+ * `pid` is the shell's, not `script`'s, because the shell leads the session
+ * `script` made, and the store ends that group by it. It is read once the
+ * shell has started, and is missing before.
+ */
+const scriptTerminal = (script: string, stty: string): SpawnPty => (file, args, { cwd, cols, rows, env }) => {
+  // `node-pty`'s own refusal on Unix, as `bunTerminal` makes it.
+  if (typeof args === 'string') throw new Error('args as a string is not supported on unix.');
+  const shell = env.SHELL;
+  const command = [
+    `${quoted(stty)} cols ${cols} rows ${rows} 2>/dev/null;`,
+    shell === undefined ? 'unset SHELL;' : `SHELL=${quoted(shell)}; export SHELL;`,
+    `exec ${[file, ...args].map(quoted).join(' ')}`,
+  ].join(' ');
+  const heard: ((data: string) => void)[] = [];
+  const ended: ((exit: { exitCode: number }) => void)[] = [];
+  const said = (data: string): void => { for (const listen of heard) listen(data); };
+  let done = false;
+  const gone = (exitCode: number): void => {
+    if (done) return;
+    done = true;
+    for (const listen of ended) listen({ exitCode });
+  };
+  const child = spawn(script, ['-qfe', '-E', 'always', '-c', command, '/dev/null'], {
+    ...(cwd !== undefined ? { cwd } : {}),
+    env: { ...env, SHELL: '/bin/sh' },
+    // Its own group, so a signal to the daemon's group does not reach it.
+    detached: true,
+    stdio: 'pipe',
+  });
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', said);
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', said);
+  // A shell that fails to start, said in its output with `127`, as on pipes.
+  child.on('error', (error) => {
+    said(`${error.message}\r\n`);
+    gone(127);
+  });
+  // `close` rather than `exit`, so the whole output has arrived first.
+  child.on('close', (code) => { gone(code ?? 0); });
+  // A write after the end would throw `EPIPE` on the next tick.
+  child.stdin.on('error', () => { /* the shell is gone */ });
+  let found: number | undefined;
+  const inner = (): number | undefined => {
+    if (found === undefined && child.pid !== undefined) found = childOf(child.pid);
+    return found;
+  };
+  const terminal: ReturnType<SpawnPty> = {
+    onData: (listen) => { heard.push(listen); },
+    onExit: (listen) => { ended.push(listen); },
+    write: (data) => { if (!done && child.stdin.writable) child.stdin.write(data); },
+    resize: (nextCols, nextRows) => {
+      const pid = inner();
+      const device = pid === undefined ? undefined : ttyOf(pid);
+      if (device === undefined) return;
+      execFile(stty, ['-F', device, 'cols', String(nextCols), 'rows', String(nextRows)], () => { /* a shell gone meanwhile */ });
+    },
+    /*
+     * The shell gets the signal, `SIGHUP` when none is named, as under
+     * `node-pty`. Before the shell is known, `script` is killed, and its
+     * pseudoterminal hangs up on the shell.
+     */
+    kill: (signal) => {
+      const pid = inner();
+      try {
+        if (pid !== undefined) process.kill(pid, signal ?? 'SIGHUP');
+        else child.kill('SIGKILL');
+      }
+      catch { /* gone, or a signal Node does not know */ }
+    },
+  };
+  // Read when asked, and missing until the shell has started.
+  Object.defineProperty(terminal, 'pid', { get: inner, enumerable: true });
+  return terminal;
+};
+
+/**
+ * The `script` binding, where util-linux `script` runs a command here.
+ *
+ * Linux only: the `script` on macOS and BSD takes other options, and both have
+ * a prebuilt `node-pty` that rarely fails to load.
+ */
+const scriptRuns = (platform: string): SpawnPty | undefined => {
+  if (platform !== 'linux') return undefined;
+  const script = program('script');
+  const stty = program('stty');
+  if (script === undefined || stty === undefined) return undefined;
+  const tried = spawnSync(script, ['-qec', 'true', '/dev/null'], {
+    stdio: 'ignore',
+    env: { ...process.env, SHELL: '/bin/sh' },
+    timeout: 5000,
+  });
+  return tried.status === 0 ? scriptTerminal(script, stty) : undefined;
+};
+
+/**
+ * What brings `node-pty` back where it did not load, in one line.
+ *
+ * It is an optional dependency that builds from source on Linux, so npm leaves
+ * it out when the machine has no compiler; installing the package again after
+ * the compiler builds it. Bun brings its own terminal from 1.3.5, so a Bun
+ * without one is upgraded rather than given `node-pty`.
+ */
+export const pipesFix = (platform: string, self: { name: string; version: string }): string => {
+  const again = `npm i -g ${self.name}@${self.version}`;
+  if (platform === 'linux') return `install make and g++ (on Debian or Ubuntu: sudo apt install build-essential), then ${again}, then ahpd restart`;
+  if (platform === 'darwin') return `install the command line tools (xcode-select --install), then ${again}, then ahpd restart`;
+  return `${again}, then ahpd restart`;
+};
+
+/**
  * The binding, if this machine has one that runs.
  *
  * With it, shells run under a real terminal and the shell's own OSC 133 marks
@@ -180,35 +356,41 @@ const makesTerminal = (Bun: BunRuntime): boolean => {
  *
  * On Bun it is Bun's own, wherever Bun makes a terminal: on Linux and macOS
  * from 1.3.5, which brought `Bun.Terminal`, and on Windows, through ConPTY,
- * from 1.3.14. Any other Bun gets pipes. `node-pty` is never loaded on Bun,
+ * from 1.3.14. Any other Bun gets the fallback. `node-pty` is never loaded on Bun,
  * whatever a probe says: on Bun 1.3.13 and 1.4.4 it loads, so the child below
  * survives it, and every shell it starts dies of `SIGHUP` before printing
  * anything. Everywhere else it is `node-pty`, where a child of the same
- * runtime survives loading it.
+ * runtime survives loading it. On Linux, where neither gives a terminal, it is
+ * `script`, as `scriptTerminal` says.
  *
  * `platform` is handed in, as the terminal store's is, so a case on Linux can
  * ask what a Windows machine would answer.
  */
-export const pty = async (platform: string = process.platform): Promise<{ pty?: SpawnPty }> => {
+export const pty = async (platform: string = process.platform): Promise<{ pty?: SpawnPty; via?: 'node-pty' | 'bun' | 'script' }> => {
+  /** `script`, where `node-pty` and Bun give no terminal. */
+  const fallback = (): { pty?: SpawnPty; via?: 'script' } => {
+    const found = scriptRuns(platform);
+    return found === undefined ? {} : { pty: found, via: 'script' };
+  };
   // Imported here rather than at the top, so the child below still loads
   // nothing but `node-pty`.
   const { runtime } = await import('@ahpd/sdk');
   if (runtime() === 'bun') {
     const Bun = (globalThis as unknown as { Bun: BunRuntime }).Bun;
-    return makesTerminal(Bun) ? { pty: bunTerminal(Bun, platform) } : {};
+    return makesTerminal(Bun) ? { pty: bunTerminal(Bun, platform), via: 'bun' } : fallback();
   }
-  if (!loadable()) return {};
+  if (!loadable()) return fallback();
   try {
     const found = await import(/* @vite-ignore */ MODULE) as { spawn?: unknown; native?: { supportsInheritedFd?: boolean } };
-    if (typeof found.spawn !== 'function') return {};
+    if (typeof found.spawn !== 'function') return fallback();
     const spawn = found.spawn as SpawnPty;
-    if (platform !== 'linux' || found.native?.supportsInheritedFd !== true) return { pty: spawn };
+    if (platform !== 'linux' || found.native?.supportsInheritedFd !== true) return { pty: spawn, via: 'node-pty' };
     const guarded: SpawnPty = (file, args, options) => spawn(file, args, options);
     Object.defineProperty(guarded, Symbol.for('@ahpd/pty-custody'), { value: true });
-    return { pty: guarded };
+    return { pty: guarded, via: 'node-pty' };
   }
   catch {
-    return {};
+    return fallback();
   }
 };
 
@@ -241,6 +423,6 @@ interface BunRuntime {
 }
 
 /** A subprocess `Bun.spawn` answered: `exited` resolves to its exit code. */
-interface BunSubprocess { terminal: BunTerminal; exited: Promise<number>; kill(signal?: number | string): void }
+interface BunSubprocess { terminal: BunTerminal; exited: Promise<number>; pid: number; kill(signal?: number | string): void }
 
 interface BunTerminal { readonly closed: boolean; write(data: string): number; resize(cols: number, rows: number): void; close(): void }

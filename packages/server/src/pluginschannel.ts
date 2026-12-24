@@ -23,8 +23,8 @@ import type { Alert, Bag, Catalogs, Grant, Loaded, PluginMethod, PluginSpec, Plu
 import type { Applied } from './applyplugins.js';
 import { maskOption, withoutSpecSecrets, withoutUserinfoIn } from './commands/config.js';
 import {
-  addPluginGrants, enableNames, installPlugins, isPackageName, NpmFailure, oneAtATime, packageOf, pluginRoot, removePlugins, run as runProgram, setPluginEnabled, setPluginOption,
-  specsIn, unheldRefusal, updatePlugins,
+  addPluginGrants, enableNames, installedVersion, installPlugins, isPackageName, NpmFailure, oneAtATime, packageOf, pluginRoot, removePlugins, run as runProgram, setPluginEnabled, setPluginOption,
+  removePluginGrants, revocationRefusal, specsIn, unheldRefusal, updatePlugins,
 } from './install.js';
 import type { Moved, Runner } from './install.js';
 import { describePlugin, grantsOfSpec, sourceOf, loadProblemOf, optionsSchemaLoaded, optionsSchemaOf, packageDirOf, pluginIdOf, runPlugins, ungrantedOf } from './plugins.js';
@@ -504,7 +504,7 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
     grant: 'plugin:install' as Grant,
     describe: () => ({
       title: 'Install a plugin',
-      description: 'Takes `source`, a package name, a path, a tarball URL, `github:<owner>/<repo>` or a `git+ssh:` spec, installs it with npm in the plugin root, names it in `plugins` and loads it. Answers `{ id }`, the id of the row it added, and `restart: true` when a plugin with a port or a URI scheme is in the way.',
+      description: 'Takes `source`, a package name, a path, a tarball URL, `github:<owner>/<repo>` or a `git+ssh:` spec, installs it with npm in the plugin root, names it in `plugins` and loads it. A registry name may carry `@<version>`; one whose `@ahpd/sdk` range does not admit this daemon is refused before npm runs. Over a plugin already configured, its entry is kept and a version npm moved is loaded again. Answers `{ id }`, the id of the row, and `restart: true` when a plugin with a port or a URI scheme is in the way.',
     }),
     handle: (params) => {
       const name = `${DOMAIN}/install`;
@@ -519,7 +519,16 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
       // What npm installed, which is the name written into `plugins`; the
       // source may be a URL or a git spec that no row carries.
       let packages: string[] = [];
+      /*
+       * A plugin the file already names, whose version npm moved, is imported
+       * again, as `update` does: its entry does not change, so nothing else
+       * would tell the apply that the code under it did. Its entry is kept as
+       * it was, since the package is already named in `plugins`.
+       */
+      let again: string[] | undefined;
       return changed(async () => {
+        const root = pluginRoot(where.configDir);
+        const before = new Map(specsIn(configFile).map((spec) => [packageOf(sourceOf(spec)), { id: idOf(spec), version: installedVersion(root, packageOf(sourceOf(spec))) }]));
         try {
           packages = await installPlugins([source], {
             configDir: where.configDir,
@@ -536,8 +545,10 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
         catch (error) {
           throw failedWith(error);
         }
+        const had = packages[0] === undefined ? undefined : before.get(packages[0]);
+        if (had !== undefined && installedVersion(root, packages[0] as string) !== had.version) again = [had.id];
         return {};
-      }).then(async (answer) => {
+      }, () => again).then(async (answer) => {
         /*
          * The id is read once the apply has run: a module names itself, so the
          * id the new row is listed under is known only after the daemon has
@@ -896,6 +907,59 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
   };
 
   /**
+   * Take grants back from a plugin's entry, and apply it, so the grants stop
+   * at once.
+   *
+   * The sibling of `x-ahpd/plugins/grant`, named `revoke` because that is the
+   * usual word for taking a grant back, and because `ungrant` would read as the
+   * row's `ungranted`, which means asked for and not held. A client reads the
+   * entry's grants from the row's `spec.grants`, and what the plugin asks for
+   * from `manifest.grants`, asks the person, and sends this on their yes.
+   *
+   * The grant is `plugin:install`, as `grant`'s is. The caller need not hold
+   * what it removes: a removal only narrows what the plugin's code may do, and
+   * `plugin:install` already removes a plugin whole. A grant the entry does not
+   * write as asked is refused in words, and one refused removes none.
+   *
+   * The apply reloads the plugin with the grants left, which closes every
+   * connection it opened with the old ones. A plugin that holds a port cannot
+   * be reloaded, so it keeps the old grants until the daemon restarts, and the
+   * answer says `restart: true`. The answer carries `ungranted` once more when
+   * the manifest asks for a grant the entry no longer gives.
+   */
+  const revokeMethod: PluginMethod = {
+    grant: 'plugin:install' as Grant,
+    describe: () => ({
+      title: 'Take grants back from a plugin',
+      description: 'Takes `id` and `grants`, a list of grants its entry holds as written. Removes them from the entry, keeping everything else, then applies the plugin, which closes the connections it opened with them. A grant the entry does not hold is refused, and nothing is removed. Answers `{ id, revoked, restart }`, and `ungranted` when the manifest asks for one the entry no longer gives. A plugin with a port keeps them until a restart, and answers `restart: true`.',
+    }),
+    handle: async (params) => {
+      const name = `${DOMAIN}/revoke`;
+      const id = idParam(name, params);
+      const asked = params.grants;
+      if (!Array.isArray(asked) || asked.length === 0 || !asked.every((one) => typeof one === 'string' && one !== '')) {
+        throw new RpcError(INVALID_PARAMS, `${name} needs grants, a list of the grants to take back as the plugin's entry writes them`);
+      }
+      const revoked = [...new Set(asked as string[])];
+      const answer = await changed(async () => {
+        const spec = filedSpecOf(id);
+        if (spec === undefined) throw new RpcError(INVALID_PARAMS, `${id} is not in plugins in ${configFile}.`);
+        const refused = revocationRefusal(id, grantsOfSpec(spec), revoked);
+        if (refused !== undefined) throw new RpcError(INVALID_PARAMS, refused);
+        try {
+          removePluginGrants(configFile, new Map([[sourceOf(spec), revoked]]));
+        }
+        catch (error) {
+          throw new RpcError(INVALID_PARAMS, reason(error));
+        }
+        return { id, revoked };
+      });
+      // Read after the apply, so a grant the manifest still asks for is said again.
+      return { ...answer, ...await ungrantedNow(id) };
+    },
+  };
+
+  /**
    * Move one installed plugin to the version that fits this daemon, as
    * `ahpd plugin update <name>` does, and load it again.
    *
@@ -1019,6 +1083,7 @@ export const pluginsChannel = (options: PluginsChannelOptions): PluginsChannel =
       [`${DOMAIN}/apply`]: applyMethod,
       [`${DOMAIN}/reload`]: reloadMethod,
       [`${DOMAIN}/grant`]: grantMethod,
+      [`${DOMAIN}/revoke`]: revokeMethod,
       [`${DOMAIN}/update`]: updateMethod,
     },
     refresh: channel.refresh,

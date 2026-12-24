@@ -24,7 +24,9 @@ import { movedBefore, oneAtATime, run as npm } from '../install.js';
 import type { Runner } from '../install.js';
 import { checkPlugins, handOffToHelper, installServer, movePlugins, planUpdate, targetSdk } from '../selfupdate.js';
 import type { HelperOptions, PlaceFacts } from '../selfupdate.js';
-import type { Fetch } from '../update.js';
+import { newer, readUpdate } from '../update.js';
+import type { Fetch, Update } from '../update.js';
+import { manifest } from '../version.js';
 import { conflict } from './options.js';
 import { RESTART_DELAY_MS, parkedWords, restartFromTerminal, successorTakes } from './restart.js';
 import { deploymentOnly } from './scopes.js';
@@ -338,5 +340,57 @@ export const updateMethod = (served?: ServedFacts, facts: UpdateFacts = {}): Plu
       if (error instanceof RpcError) throw error;
       throw new RpcError(INTERNAL_ERROR, words(error));
     }
+  },
+});
+
+/** What `x-ahpd/version` answers: the running version, and the newer one npm named, if any. */
+export interface VersionAnswer {
+  /** The version this daemon runs. */
+  current: string;
+  /** npm's latest, as the background check last wrote it; absent when the check is off or has not answered. */
+  latest?: string;
+  /** When npm was last asked, as an ISO time. */
+  checkedAt?: string;
+  /** Whether `latest` is ahead of `current`. */
+  newer: boolean;
+  /** Whether this caller may send `x-ahpd/update`: only the host's own connection may. */
+  mayUpdate: boolean;
+}
+
+/** What `x-ahpd/version` reads; each is the daemon's own when absent. */
+export interface VersionFacts {
+  /** This package's name and version. */
+  self?(): { name: string; version: string };
+  /** What the background check last wrote. */
+  update?(): Update | undefined;
+  /** Whether the background check runs; off means no `latest` is said. */
+  checking?: boolean;
+}
+
+/**
+ * `x-ahpd/version`, the version this daemon runs and whether npm has a newer
+ * one, for any connection.
+ *
+ * It reads the file the background check writes every six hours, and never
+ * the network, so a client may ask it each time it shows a host. It says
+ * nothing a caller could not learn from `initialize` and npm, so every caller
+ * is let in. Only the host's own connection may then send `x-ahpd/update`, and
+ * `mayUpdate` says which one this is, so a client offers the update or names
+ * the command to run on the host.
+ */
+export const versionMethod = (facts: VersionFacts = {}): PluginMethod => ({
+  grant: 'config:read',
+  describe: () => ({ title: 'The daemon\'s version', description: 'The version this daemon runs, and whether npm has a newer one.' }),
+  authorize: async () => true,
+  handle: async (_params, reader, _client, owner): Promise<VersionAnswer> => {
+    const self = (facts.self ?? manifest)();
+    const found = facts.checking === false ? undefined : (facts.update ?? readUpdate)();
+    const known = found !== undefined && found.name === self.name ? found : undefined;
+    return {
+      current: self.version,
+      ...(known === undefined ? {} : { latest: known.latest, checkedAt: known.checkedAt }),
+      newer: known !== undefined && newer(known.latest, self.version),
+      mayUpdate: reader === undefined && (owner === undefined || owner.startsWith('root:')),
+    };
   },
 });

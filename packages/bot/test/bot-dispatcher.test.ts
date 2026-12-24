@@ -114,3 +114,29 @@ it('lets go of a channel whose read failed', async () => {
   await expect(channels.hold('ahp-session:/1', () => { throw new Error('names no chat'); })).rejects.toThrow('names no chat');
   expect(said).toEqual(['subscribe ahp-session:/1', 'unsubscribe ahp-session:/1']);
 });
+
+it('serializes concurrent subscribes on the same channel so the host never cancels the first', async () => {
+  const active = new Set<string>();
+  const said: string[] = [];
+  const conn = {
+    notify: (method: string, params: { channel: string }) => { said.push(`${method} ${params.channel}`); },
+    request: async (method: string, params: { channel: string }) => {
+      if (active.has(params.channel)) throw new Error(`Subscription cancelled: ${params.channel}`);
+      active.add(params.channel);
+      said.push(`${method} ${params.channel}`);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      active.delete(params.channel);
+      return { snapshot: { state: { resource: params.channel } } };
+    },
+    onMessage: () => {},
+  } as unknown as PluginPeer;
+  const channels = holders(conn);
+
+  const [first, second] = await Promise.all([
+    channels.hold('ahp-session:/1', (state) => `first:${String(state?.['resource'])}`),
+    channels.hold('ahp-session:/1', (state) => `second:${String(state?.['resource'])}`),
+  ]);
+  expect(first).toBe('first:ahp-session:/1');
+  expect(second).toBe('second:ahp-session:/1');
+  expect(said).toEqual(['subscribe ahp-session:/1', 'subscribe ahp-session:/1', 'unsubscribe ahp-session:/1']);
+});

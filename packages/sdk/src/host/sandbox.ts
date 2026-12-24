@@ -68,6 +68,21 @@ export interface Sandbox {
   forget(session: string): void;
 }
 
+/**
+ * A chat's sandbox held to one folder: that folder its one writable path on
+ * every platform, the command's own folder not added, and every read and deny
+ * list as the root's settings said.
+ */
+export const heldToFolder = (sandbox: SandboxConfigValue, folder: string): SandboxConfigValue => {
+  const held: SandboxConfigValue = { ...sandbox, addCurrentWorkingDirectory: false };
+  for (const key of ['fileSystem.linux', 'fileSystem.mac', 'fileSystem.windows'] as const) {
+    held[key] = { ...sandbox[key], allowWrite: [folder] };
+  }
+  const paths = sandbox['fileSystem.userConfiguredPaths'];
+  if (paths !== undefined) held['fileSystem.userConfiguredPaths'] = { ...paths, readwritePaths: [folder] };
+  return held;
+};
+
 export function createSandbox(ctx: HostContext): Sandbox {
   const { sessions, kept, dispatch, log } = ctx;
   /** Each session's sandbox `_meta`: the floor slot and the state slot, as VS Code's writers leave them. */
@@ -81,6 +96,19 @@ export function createSandbox(ctx: HostContext): Sandbox {
   /** The chats whose own selection a client made, VS Code's `_chatSandboxUserSelections`. */
   const chosenFor = new Set<string>();
   const policy = () => ctx.options.managedSettingsSandbox;
+  /*
+   * The chats of a limited session whose commands no sandbox holds here: the
+   * runtime could not run on the session's computer when the chat was checked.
+   * Their sandbox is answered off, so no part of the host acts as if it held.
+   */
+  const unheld = new Set<string>();
+  /** The folder a session's writes are held to, where its agent placed it in one. */
+  const limitOf = (session: string): string | undefined => kept.writesOnlyIn?.(idOf(session));
+  /** The agent that runs one chat: its own backend's, else its session's. */
+  const agentOf = (session: string, chat: string) => {
+    const held = sessions.get(session);
+    return held?.backends.get(chat)?.agent ?? held?.agent;
+  };
 
   /** The values a chat runs on: its own laid over its session's, the host's `chatConfig`. */
   const valuesOf = (session: string, chat: string): Record<string, unknown> | undefined => {
@@ -255,12 +283,26 @@ export function createSandbox(ctx: HostContext): Sandbox {
     chatChanged(session, chat, { [SANDBOX_ENABLED_KEY]: value }, undefined, rollback);
   };
 
-  const config = (session: string, chat: string): SandboxConfigValue => sessionSandboxConfig(
-    rootSandboxConfig(ctx.rootConfig),
-    selection(session, chat),
-    policy(),
-    appliedState(session, chat)?.enabled,
-  );
+  /*
+   * A chat's sandbox. A chat of a session held to a folder starts on, unless
+   * its selection says `off`, which the talk's owner may set as any other
+   * setting. The folder is its one writable path, the command's own folder
+   * left out, and the root's read and deny lists stay. Where no runtime holds
+   * its commands here it is answered off, since nothing holds them.
+   */
+  const config = (session: string, chat: string): SandboxConfigValue => {
+    const limit = limitOf(session);
+    const chosen = selection(session, chat);
+    const resolved = sessionSandboxConfig(
+      rootSandboxConfig(ctx.rootConfig),
+      limit !== undefined && chosen !== 'off' ? 'on' : chosen,
+      policy(),
+      appliedState(session, chat)?.enabled,
+    );
+    if (limit === undefined) return resolved;
+    if (ctx.options.computers?.sandboxed === undefined || unheld.has(chat)) return { ...resolved, enabled: 'off' };
+    return heldToFolder(resolved, limit);
+  };
 
   /*
    * Published where the session's schema has the switch or a floor is set.
@@ -269,7 +311,8 @@ export function createSandbox(ctx: HostContext): Sandbox {
    * allow becomes `on`, a chat's own and the session's, unless a client made
    * it and the floor allows bypass and has not moved since, or the floor fails
    * closed, which keeps the selection and leaves the sandbox on. A tool's chat
-   * takes its spawning chat's selection and moves none of its own.
+   * takes its spawning chat's selection and moves none of its own, unless a
+   * plugin started it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentConfigurationService.ts#L1088-L1127
    */
   const publish = (session: string, chosen = false): void => {
@@ -291,7 +334,9 @@ export function createSandbox(ctx: HostContext): Sandbox {
     if (floor?.failClosed === true) return;
     for (const chat of held.chats.keys()) {
       const chatPreserved = !moved && chosenFor.has(chat) && floor?.allowBypass === true;
-      if (chatPreserved || held.backends.has(chat) || ctx.getChatOrigin(chat).kind === 'tool') continue;
+      // A chat a plugin started holds a config of its own, so the floor reaches it as any chat.
+      const spawned = ctx.getChatOrigin(chat).kind === 'tool' && !ctx.pluginChats.has(chat);
+      if (chatPreserved || held.backends.has(chat) || spawned) continue;
       if (ctx.getChatOwnConfigValues(session, chat)[SANDBOX_ENABLED_KEY] !== 'off') continue;
       if (resolveSandboxEnabled('off', floor, appliedState(session, chat)?.enabled) === 'on') writeChat(session, chat, 'on', false);
     }
@@ -353,6 +398,8 @@ export function createSandbox(ctx: HostContext): Sandbox {
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/copilot/copilotSessionSandbox.ts#L376-L461
    */
   const check = async (session: string, chat: string, origin?: Origin, requested?: unknown): Promise<void> => {
+    const limit = limitOf(session);
+    if (limit !== undefined && await checkLimited(session, chat, limit)) return;
     const port = ctx.options.computers;
     if (port === undefined) return;
     const floor = policy();
@@ -368,6 +415,40 @@ export function createSandbox(ctx: HostContext): Sandbox {
     if (refused === undefined) applied(session, chat, enabled);
     else if (origin !== undefined) reject(session, chat, requested, origin, refused);
     else conflict(session, chat, refused);
+  };
+
+  /*
+   * A chat of a session held to a folder, checked at each start and each
+   * change: its sandbox applied where the runtime can run it, and the warning
+   * published in its state where something leaves its commands unsandboxed.
+   * A chat its owner turned off is applied off with no warning. `true` when
+   * the chat is settled here.
+   */
+  const checkLimited = async (session: string, chat: string, limit: string): Promise<boolean> => {
+    const port = ctx.options.computers;
+    const how = agentOf(session, chat)?.commandSandbox;
+    // An agent that runs no commands, and one whose runtime holds its own, has nothing here to warn of.
+    if (how === undefined || how === 'own') return false;
+    unheld.delete(chat);
+    if (config(session, chat).enabled !== 'on' && port?.sandboxed !== undefined) {
+      applied(session, chat, false);
+      return true;
+    }
+    const refused = port?.sandboxed === undefined
+      ? 'This host has no sandbox runtime'
+      : await port.sandboxSupport?.(computerId(sessions.get(session)?.config['computer']));
+    if (refused !== undefined) {
+      unheld.add(chat);
+      // Applied off, which is what its commands are, and a state with no enablement is none a client reads.
+      applied(session, chat, false);
+      conflict(session, chat, `${refused}, so this chat's commands run unsandboxed. Its file edits stay in ${limit}.`);
+      return true;
+    }
+    applied(session, chat, true);
+    if (how === 'hostTerminals') {
+      conflict(session, chat, `This agent runs commands of its own, which the sandbox does not reach: only the terminals it asks this host for run in it. Its file edits stay in ${limit}.`);
+    }
+    return true;
   };
 
   return {
@@ -396,7 +477,10 @@ export function createSandbox(ctx: HostContext): Sandbox {
     },
 
     forget: (session) => {
-      for (const chat of sessions.get(session)?.chats.keys() ?? []) chosenFor.delete(chat);
+      for (const chat of sessions.get(session)?.chats.keys() ?? []) {
+        chosenFor.delete(chat);
+        unheld.delete(chat);
+      }
       metas.delete(session);
       chosenBy.delete(session);
     },

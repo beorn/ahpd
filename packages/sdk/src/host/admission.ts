@@ -5,7 +5,9 @@ import { actorFields, actorOf } from '../access/actor.js';
 import { formatAccessLine } from '../access/auditline.js';
 import { allowed } from '../resources/resources.js';
 import { isRootChannel, methodIn, ownerUriOf, parseResourceWatchChannelUri, schemeOf, servedIn } from './channels.js';
-import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, ownsSession, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
+import { bag } from '../utils/values.js';
+import { ACTS_FOR_META } from '../sessions/actsfor.js';
+import { NEEDS, TARGETS, UNGATED, channelRead, heldToGrants, ownAgentExcused, ownIn, refusalReason, sessionOthersRefusal, sessionOwnerKind } from './gate.js';
 import { CHAT_WORKSPACE_META } from './chatworkspace.js';
 import { idOf } from '../sessions/catalog.js';
 import { parseMcpServerLogsChannel } from './mcplogs.js';
@@ -522,7 +524,7 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     // its own.
     const session = ownerUriOf(ctx.sessionFor(sessionChannel));
     const owner = ctx.kept.owner(idOf(session));
-    if (ownsSession(owner, who)) return;
+    if (ctx.ownsOrActsFor(session, who)) return;
     const kind = sessionOwnerKind(owner);
     if (who.can('session:others')) {
       ctx.log(accessLine('allow', who, { action: 'session:others', method, session, 'owner-kind': kind }), 'info');
@@ -532,6 +534,18 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
     throw new RpcError(-32009, sessionOthersRefusal(owner));
   };
 
+  /**
+   * Whether this command names a terminal the host opened for somebody else.
+   *
+   * A terminal `ownedTerminal` opened is its owner's: any command whose
+   * `channel` names it is refused to anybody else but a holder of `*:*`,
+   * whatever their terminal grants say. The refusal never says whose it is.
+   */
+  const ownerOfTerminal = (method: string, channel: string, who: Principal): void => {
+    if (channel === '' || ctx.mayTerminal({ principal: who, root: connection.root }, channel)) return;
+    ctx.log(accessLine('deny', who, { action: 'terminal:others', method, resource: channel, reason: 'not-owner' }), 'warn');
+    throw new RpcError(-32009, `@gate/terminal-others ${channel} is another person's terminal`);
+  };
   // ORDER DEPENDENCY (hh #42481, @cto 78be9026): a subscribe is admitted here, by its channel's grant, BEFORE the
   // list channel parses the query (lists/channel.ts queryOf, in snapshot). Hightea's host plugin
   // (ahpd-plugin-hightea host-lists.ts) proves its shared lists' grants at start by subscribing `<list>://?sort=`:
@@ -563,8 +577,15 @@ export function createAdmission(ctx: HostContext, conn: ConnectionContext): Admi
      * session of an agent it registered, as a bot's plugin reads its talks.
      */
     const channel = typeof params.channel === 'string' ? params.channel : '';
+    ownerOfTerminal(method, channel, who);
     const grantChannel = method === 'subscribe' ? parseMcpServerLogsChannel(channel)?.session ?? channel : channel;
     const own = needed.filter((one) => ownAgentExcused(ctx, who, grantChannel, one));
+    /*
+     * A plugin's session that acts for an owner it names is asked of that
+     * owner, as a plugin's `startSession` is: `createSession` asks the owner's
+     * `session:create` itself, so the plugin's own is not asked here.
+     */
+    if (method === 'createSession' && who.plugin !== undefined && bag(params._meta)[ACTS_FOR_META] !== undefined) own.push('session:create');
     const excused = ownRecord(method, params, who)
       ? new Set<Grant>(['user:get'])
       : excusedBy(method, params, who);

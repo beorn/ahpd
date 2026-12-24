@@ -52,7 +52,11 @@ const advertised = async (): Promise<{ channels: string[]; methods: string[] }> 
     const give = setTimeout(() => { child.kill(); fail(new Error('no answer to initialize')); }, 30_000);
     child.stdout.on('data', (chunk: Buffer) => {
       held += String(chunk);
-      for (const line of held.split('\n')) {
+      // One frame is one line, and a frame that straddles two reads is one
+      // frame: the last piece waits in `held` until the rest of its line comes.
+      const lines = held.split('\n');
+      held = lines.pop() ?? '';
+      for (const line of lines) {
         if (!line.startsWith('{')) continue;
         const frame = JSON.parse(line) as { id?: number; result?: Record<string, any> };
         if (frame.id === 1 && frame.result !== undefined) {

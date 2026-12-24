@@ -72,11 +72,13 @@ The checks, in this order:
 | Check | Says |
 | --- | --- |
 | Runtime | The Node version that runs ahpd, and the other runtimes on `PATH` |
+| Terminals | Whether a shell gets a pseudoterminal. Without `node-pty`, terminals run on pipes: no prompt, and a backspace reaches the command as a byte. On Linux, `node-pty` builds from source, so npm leaves it out on a machine with no `make` and `g++`. There, util-linux `script` gives the shell its pseudoterminal, and the check says so without a warning |
 | Config | Each configuration file that is read, and whether it parses |
 | Daemon | The record, then whether the daemon answers on its address within 5 s |
 | Service | The service file, on a system with a service manager |
 | Plugins | Whether each plugin in the configuration resolves, and has a whole manifest |
 | Agents | The agent commands in the configuration, against the ones on `PATH` |
+| Ripgrep | The `rg` that `@` lists files with, on `PATH` or named by `ripgrepPath`. Missing is a warning: `@` then lists files only in git folders |
 | Update | Whether a newer ahpd is on record |
 
 `ok` is a state that needs nothing, `warn` is a state a person may want to change, and `fail` is a fault. Every `warn` and `fail` names its fix on the next line.
@@ -94,8 +96,9 @@ warn Service: no systemd file is at /home/you/.config/systemd/user/ahpd.service
   fix: ahpd service install
 ok Plugins: 2 plugins load
 ok Agents: every agent command on PATH is configured
+ok Ripgrep: @ lists files with /usr/bin/rg
 ok Update: no newer @ahpd/server is on record
-5 ok, 2 warn, 0 fail
+6 ok, 2 warn, 0 fail
 ```
 
 `ahpd doctor --json` gives the same checks as an array, and is the output for a support ticket. It holds no token.
@@ -115,7 +118,7 @@ ahpd status
 ahpd on ws://127.0.0.1:8787 (pid 48213), started 2026-10-16T09:12:04.881Z, under systemd
 ```
 
-What it writes is one file that runs the same daemon as `ahpd` with no command, for the configuration file of this install. A service starts in your home folder, so a run with no `paths` serves the home folder, the way a terminal opened there would.
+What it writes is one file that runs the same daemon as `ahpd` with no command, for the configuration file of this install. A service starts in your home folder, so a run with no `paths` serves the home folder, the way a terminal opened there would. Name the folders in `paths` to serve others instead.
 
 | Platform | File |
 | --- | --- |
@@ -160,7 +163,7 @@ Run every command for that daemon with its `XDG_CONFIG_HOME`. Its record names i
 
 ## Served folders
 
-The daemon serves the folders in `paths`. With none, it serves the folder it started in.
+The daemon serves the folders in `paths`. A file with no `paths` serves the folder it started in. An empty list, `"paths": []`, serves none: the daemon refuses to start until a folder is named with `--path` or `ahpd paths add`. `ahpd configure` writes the empty list when every folder is answered No.
 
 ```bash
 ahpd paths list

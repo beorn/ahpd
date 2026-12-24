@@ -25,6 +25,7 @@ Then it asks for the host, port, token and folders. Each question shows the curr
 | An agent that is not on PATH | Its install line or page in the output; no question |
 | Enter at the token | A new token in `connection-token`, mode 0600 |
 | No to a folder | Leaves it out of `paths` |
+| No to every folder | `"paths": []`, which serves no folder: `ahpd start` refuses until one is named |
 | Yes to "Add a person now?" | The person in the users file, with the roles typed, `member` on Enter; `users` set to `users.json` beside `config.json` when it names no file |
 | Yes to "Turn the policy checks on?" | `policies.check: true`, the other `policies` keys kept |
 | Yes to "Allow every person every ...?" | One row per kind in `policies.json`: `everyone-agent`, `everyone-computer` and `everyone-model`, scope `all`, `*` for the kind |
@@ -108,7 +109,7 @@ An unknown key is logged and ignored:
 | --- | --- | --- | --- |
 | `port` | `--port` | `9187` | `0` picks a free port |
 | `host` | `--host` | `127.0.0.1` | `0.0.0.0` needs a token. See [Remote access](REMOTE.md) |
-| `paths` | `--path` | the start folder | Folders to serve. See [Run](RUN.md#served-folders) |
+| `paths` | `--path` | the start folder | Folders to serve. An empty list serves none, and the daemon refuses to start. See [Run](RUN.md#served-folders) |
 | `worktreesRoot` | `--worktrees-root` | `<repo>.worktrees` beside each repo | Where session worktrees go |
 | `connectionTokenFile` | `--connection-token-file` | | See [Remote access](REMOTE.md#the-connection-token) |
 | `sleepAfterMinutes` | `--sleep-after-minutes` | `30` | Unload a quiet session after this |
@@ -139,11 +140,13 @@ An unknown key is logged and ignored:
 | `managedRules` | (file only) | `checked` | Who checks `managedSettingsPermissions` and `eligibleForAutoApproval` on a tool question. `checked` is this host's own check: each managed family on every question of its kind from every backend, a `deny` refusing the call and an `ask`, or a tool set `false`, putting the question with Allow Once and Skip alone, and `/mcp` refusing a host tool set `false`. `handed` is VS Code's: the host checks no managed rule and marks nothing, hands the rules to the backends for the runtimes that take them, and puts a question a backend marked managed with Allow Once and Skip, never a grant or Allow All; `/mcp`, which has no runtime to hand a rule to, runs a host tool set `false`. The start's check of the managed document and the Allow All lock hold under both |
 | `wire` | `--wire` | | Log every frame to this file, for debugging |
 
-Keys with no flag: `httpApi`, `modelApi`, `mcpTools`, `modelGateway`, `usage`, `policies`, `service`, `mcpServers`, `commandParser`, `tunnelHosts`, `onPath`, `daemonRecord`. Flags with no key: `--no-plugins`, `--no-cwd`, `--plugin-option`, `--stdio`, `--config-file`. A daemon on `--stdio` has no port, so it leaves `httpApi`, `modelApi` and `routes` of its file out, with one log line each.
+Keys with no flag: `httpApi`, `modelApi`, `mcpTools`, `modelGateway`, `usage`, `policies`, `service`, `mcpServers`, `commandParser`, `tunnelHosts`, `onPath`, `ripgrepPath`, `daemonRecord`. Flags with no key: `--no-plugins`, `--no-cwd`, `--plugin-option`, `--stdio`, `--config-file`. A daemon on `--stdio` has no port, so it leaves `httpApi`, `modelApi` and `routes` of its file out, with one log line each.
 
 `daemonRecord` is how `ahpd stop`, `ahpd status` and the other verbs read `daemon.json`, the record of the running daemon. `fields`, the default, reads each field as it is there, so a record an older daemon wrote still names its daemon in the middle of an upgrade. `schemaVersion` ignores a record of another `schemaVersion` and leaves it where it is, as VS Code's CLI ignores a registry entry of another version.
 
 `rootConfigWrite` is how an object a client writes to root config is written. `merged`, the default, writes it over what the key holds: `null` takes a key back, and `<set>`, which is what a client is shown for a credential, leaves that credential as it is. `replaced` writes each top-level key's value whole, as the protocol's reducer applies a root config change; a `<set>` sent back is then taken out with the credential it stood for.
+
+`ripgrepPath` names the ripgrep program that `@` lists files with, a path or a name looked up on PATH. Unset, it is `rg`. Where `rg` is not found, `@` lists the files of a git folder with `git ls-files`, which skips what `.gitignore` names, and fails in any other folder with a line in the log that names the fix. `ahpd doctor` warns when `rg` is missing.
 
 `onPath` is how `ahpd configure` and `ahpd doctor` find a command on PATH. `runnable`, the default, takes a regular file with an execute bit, tries each `PATHEXT` extension and then the name as written on Windows, and skips an empty entry, so a setup reports what the machine installs and not what the folder it ran in holds. `findExecutable` is VS Code's lookup: any file that is not a folder, with every entry that is not absolute, the empty one among them, read against the working directory.
 

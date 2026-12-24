@@ -100,6 +100,9 @@ const baseNamesOf = (ref: string): { baseBranchRef: string; baseBranchFullName: 
   return { baseBranchRef: ref, baseBranchFullName: fullName, baseBranchName: name };
 };
 
+/** Why a directory's facts and pull requests are being read. */
+export type FactsRefreshReason = 'turn' | 'view' | 'operation' | 'start' | 'agentmerge';
+
 /** What a session's directory says about it, and what the host asks to move it. */
 export interface Facts {
   describes(uri: string): Bag;
@@ -107,15 +110,21 @@ export interface Facts {
   /** Add to a session's pull request baseline what VS Code's host adds, from what its directory's branch lists. */
   captureBaseline(uri: string): void;
   recordPullRequest(uri: string, dir: string, pullRequest: { url: string; title: string; branch: string }, chat?: string): void;
+  /** Whether the session or the directory's current branch already has a pull request on `branch`. */
+  hasPullRequestOnBranch(uri: string, dir: string, branch: string | undefined): boolean;
+  /** The pull request URLs attached to `uri` in `dir`. */
+  sessionPullRequestUrls(uri: string, dir: string): string[];
+  /** The branch name of the pull request attached to `uri` in `dir`, when any. */
+  sessionPullRequestBranch(uri: string, dir: string): string | undefined;
   metaChanged(dir: string): void;
   dirOfFile(uri: string): string | undefined;
   wroteThrough(uri: string): void;
   refreshWatched(dir: string): Promise<void>;
   startWatchingDir(dir: string): void;
   stopUnwatched(dir: string): void;
-  refreshPullRequests(dir: string): Promise<boolean>;
-  readFacts(dir: string): Promise<boolean>;
-  refreshFacts(dir: string): void;
+  refreshPullRequests(dir: string, forSession?: string, reason?: FactsRefreshReason): Promise<boolean>;
+  readFacts(dir: string, forSession?: string, reason?: FactsRefreshReason): Promise<boolean>;
+  refreshFacts(dir: string, forSession?: string, reason?: FactsRefreshReason): void;
   sessionMetaChanged(uri: string): void;
   /**
    * The directories a session's changesets read, at most 16: each folder that
@@ -299,7 +308,7 @@ export function createFacts(ctx: HostContext): Facts {
           // Each nested repository is read under its own root, as VS Code's
           // host reads one it discovered.
           if (await directories.refresh?.(at) === true) changed = true;
-          if (await refreshPullRequests(at)) changed = true;
+          if (await refreshPullRequests(at, uri, 'start')) changed = true;
         }
       }
       repositories[folderKeyOf(one.uri)] = entries;
@@ -428,13 +437,15 @@ export function createFacts(ctx: HostContext): Facts {
     const githubOf = (at: string): Bag | undefined => {
       if (githubByFolder.has(at)) return githubByFolder.get(at);
       const github = githubFacts.get(at);
+      const sessionPr = sessionPrOf(uri, at);
       // The baseline is the branch the session began on, which is its first
       // folder's.
       const atBaseline = at === dir ? baseline : undefined;
-      const facts = github === undefined && atBaseline === undefined
+      const facts = github === undefined && sessionPr === undefined && atBaseline === undefined
         ? undefined
         : {
           ...github,
+          ...sessionPr,
           ...(atBaseline === undefined ? {} : {
             initialPullRequestUrls: atBaseline.initialPullRequestUrls,
             associatedPullRequestUrls: atBaseline.associatedPullRequestUrls,
@@ -537,12 +548,120 @@ export function createFacts(ctx: HostContext): Facts {
     };
   };
 
+  /** One session's attached pull requests in one folder, as `_meta.github` reports them. */
+  interface SessionPullRequests {
+    pullRequestUrls: string[];
+    pullRequestBranchName?: string;
+    pullRequestState?: PullRequest['state'];
+    pullRequestStateUrl?: string;
+  }
+  /** Each session's attached pull requests per folder, keyed by session id and then folder path. */
+  const sessionGithub = new Map<string, Map<string, SessionPullRequests>>();
   /** The pull requests GitHub last listed for each directory's branch, with when each was opened. */
   const listed = new Map<string, PullRequest[]>();
+  /** The branch name `listed.get(dir)` was read for. */
+  const listedBranch = new Map<string, string>();
+  /** The branch known to already have a pull request in each directory, for `create-pr` gating. */
+  const branchPullRequests = new Map<string, { branch: string; urls: string[] }>();
   /** The comparison the reference makes, so a URL with a trailing slash is the same one. */
   const urlKey = (url: string): string => url.trim().replace(/\/+$/, '').toLowerCase();
   /** What GitHub last said of each pull request a directory's sessions show, by directory and then by `urlKey`. */
   const details = new Map<string, Map<string, PullRequest>>();
+  const sessionPrOf = (uri: string, dir: string): SessionPullRequests | undefined => sessionGithub.get(idOf(uri))?.get(dir);
+  const setSessionPr = (uri: string, dir: string, next: SessionPullRequests | undefined): boolean => {
+    const id = idOf(uri);
+    let byDir = sessionGithub.get(id);
+    const before = byDir?.get(dir);
+    if (next === undefined) {
+      if (before === undefined) return false;
+      byDir?.delete(dir);
+      if (byDir !== undefined && byDir.size === 0) sessionGithub.delete(id);
+      return true;
+    }
+    if (isDeepStrictEqual(before, next)) return false;
+    if (byDir === undefined) {
+      byDir = new Map();
+      sessionGithub.set(id, byDir);
+    }
+    byDir.set(dir, next);
+    return true;
+  };
+  const clearDirSessionPrs = (dir: string): boolean => {
+    let changed = false;
+    for (const [id, byDir] of [...sessionGithub]) {
+      if (!byDir.delete(dir)) continue;
+      changed = true;
+      if (byDir.size === 0) sessionGithub.delete(id);
+    }
+    return changed;
+  };
+  /** Whether a pull request was opened before `uri` began (less clock skew), or has no timestamp before a baseline exists. */
+  const isBaselinePullRequest = (
+    uri: string,
+    pr: PullRequest,
+    held: ReturnType<typeof kept.pullRequests>,
+  ): boolean => {
+    const began = Date.parse(sessions.get(uri)?.createdAt ?? '');
+    const opened = Date.parse(pr.createdAt ?? '');
+    return Number.isFinite(opened)
+      ? Number.isNaN(began) || opened < began - PULL_REQUEST_CLOCK_SKEW_MS
+      : held?.initialPullRequestUrls === undefined;
+  };
+  /**
+   * Whether another session already claims `url` in `dir`.
+   *
+   * A session claims a pull request when it recorded it as an artifact, took it
+   * over via `create-pr`, or holds it in its attached list without having
+   * inherited it in its baseline. A second session sharing the same folder will
+   * not auto-attach a pull request another session already owns.
+   */
+  const claimedByOther = (uri: string, dir: string, url: string): boolean => {
+    const self = idOf(uri);
+    const key = urlKey(url);
+    for (const [otherId, byDir] of sessionGithub) {
+      if (otherId === self) continue;
+      const held = byDir.get(dir);
+      if (held === undefined || !held.pullRequestUrls.some((one) => urlKey(one) === key)) continue;
+      const initial = kept.pullRequests(otherId)?.initialPullRequestUrls ?? [];
+      if (!initial.some((one) => urlKey(one) === key)) return true;
+    }
+    for (const otherId of kept.sessions()) {
+      if (otherId === self) continue;
+      const associated = kept.pullRequests(otherId)?.associatedPullRequestUrls ?? [];
+      if (associated.some((one) => urlKey(one) === key)) return true;
+      if (artifactsIn(kept.artifacts(otherId)).some((one) => one.type === 'pullRequest' && one.link !== undefined && urlKey(one.link) === key)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  /** Update the held pull request state on any session in `dir` whose selected pull request matches `answered`. */
+  const syncKnownStates = (dir: string, answered: readonly PullRequest[]): boolean => {
+    if (answered.length === 0) return false;
+    const byKey = new Map(answered.map((one) => [urlKey(one.url), one]));
+    let changed = false;
+    for (const uri of havingFolder(dir)) {
+      const held = sessionPrOf(uri, dir);
+      const first = held?.pullRequestUrls[0];
+      if (held === undefined || first === undefined) continue;
+      const matched = byKey.get(urlKey(first));
+      if (matched === undefined) continue;
+      const next: SessionPullRequests = { ...held, pullRequestState: matched.state, pullRequestStateUrl: first };
+      if (setSessionPr(uri, dir, next)) changed = true;
+    }
+    return changed;
+  };
+  /** Whether the session or the directory's current branch already has a pull request on `branch`. */
+  const hasPullRequestOnBranch = (uri: string, dir: string, branch: string | undefined): boolean => {
+    if (typeof branch !== 'string') return false;
+    const own = sessionPrOf(uri, dir);
+    if (own !== undefined && own.pullRequestUrls.length > 0 && own.pullRequestBranchName === branch) return true;
+    if (ctx.rootConfig.autoAttachPullRequests === false) return false;
+    const known = branchPullRequests.get(dir);
+    return known !== undefined && known.branch === branch && known.urls.length > 0;
+  };
+  const sessionPullRequestUrls = (uri: string, dir: string): string[] => sessionPrOf(uri, dir)?.pullRequestUrls ?? [];
+  const sessionPullRequestBranch = (uri: string, dir: string): string | undefined => sessionPrOf(uri, dir)?.pullRequestBranchName;
   /**
    * A session's own pull requests: its pull request artifacts and the ones
    * associated with it, as VS Code's restricted reconciliation names its
@@ -555,12 +674,13 @@ export function createFacts(ctx: HostContext): Facts {
   ];
   /**
    * Every pull request a session shows, as VS Code's window lists them: its
-   * directory's, then its own, each once, as many as the GitHub state holds.
+   * attached branch pull requests, then its own, each once, as many as the
+   * GitHub state holds.
    * https://github.com/microsoft/vscode/blob/6e68549edb69380c9316e49df5d3795d5064a2b0/src/vs/workbench/contrib/sessions/common/github/sessionGitHubReferences.ts#L62-L121
    */
   const sessionUrls = (uri: string): string[] => {
     const dir = dirOf(uri);
-    const held = dir === undefined ? undefined : githubFacts.get(dir)?.pullRequestUrls;
+    const held = dir === undefined ? undefined : sessionPrOf(uri, dir)?.pullRequestUrls;
     const dirs = Array.isArray(held) ? held.filter((one): one is string => typeof one === 'string') : [];
     return pullRequestUrlsOf([...dirs, ...candidatesOf(uri)]);
   };
@@ -619,7 +739,10 @@ export function createFacts(ctx: HostContext): Facts {
         log.error(`${dir}: GitHub did not answer for ${url}: ${error instanceof Error ? error.message : String(error)}`);
         continue;
       }
-      if (one !== undefined && holdDetails(dir, [one])) changed = true;
+      if (one !== undefined) {
+        if (holdDetails(dir, [one])) changed = true;
+        if (syncKnownStates(dir, [one])) changed = true;
+      }
     }
     return changed;
   };
@@ -661,17 +784,28 @@ export function createFacts(ctx: HostContext): Facts {
    * where it names that pull request, in any case, as VS Code's host writes it.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/common/state/sessionState.ts#L1448-L1465
    */
-  const withMostRecentSessionPullRequest = (held: Bag, url: string, branch: string): Bag => {
-    const urls = Array.isArray(held.pullRequestUrls) ? held.pullRequestUrls.filter((one): one is string => typeof one === 'string') : [];
+  const withMostRecentSessionPullRequest = (held: Partial<SessionPullRequests> | undefined, url: string, branch: string): SessionPullRequests => {
+    const urls = Array.isArray(held?.pullRequestUrls) ? held.pullRequestUrls.filter((one): one is string => typeof one === 'string') : [];
     const pullRequestUrls = pullRequestUrlsOf([url, ...urls]);
-    const { pullRequestState, pullRequestStateUrl, ...rest } = held;
+    const pullRequestState = held?.pullRequestState;
+    const pullRequestStateUrl = held?.pullRequestStateUrl;
     const stateApplies = typeof pullRequestStateUrl === 'string' && pullRequestStateUrl.toLowerCase() === pullRequestUrls[0]?.toLowerCase();
     return {
-      ...rest,
       pullRequestUrls,
       pullRequestBranchName: branch,
       ...(stateApplies && pullRequestState !== undefined ? { pullRequestState, pullRequestStateUrl } : {}),
     };
+  };
+  const attachedPullRequest = (
+    held: Partial<SessionPullRequests> | undefined,
+    pr: PullRequest,
+    branch: string,
+  ): SessionPullRequests => {
+    const base = withMostRecentSessionPullRequest(held, pr.url, branch);
+    const stateUrl = base.pullRequestUrls[0];
+    return stateUrl === undefined
+      ? base
+      : { ...base, pullRequestState: pr.state, pullRequestStateUrl: stateUrl };
   };
   /**
    * Add to a session's pull request baseline what VS Code's host adds to one.
@@ -682,26 +816,33 @@ export function createFacts(ctx: HostContext): Facts {
    * pull request its directory's
    * branch lists goes in when GitHub says it was opened before the session
    * began, less five minutes of clock skew, or, with no time given, while the
-   * session holds no baseline yet; one the session already relates is left as
-   * it is. A folder session whose branch lists none holds an empty one.
+   * session holds no baseline yet; one the session already relates or another
+   * session claims is left out. A folder session whose branch lists none holds
+   * an empty one.
    * Called when GitHub answers for the directory and when a session opens
    * onto an answer already held.
    * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostGitStateService.ts#L396-L411
    */
   const captureBaseline = (uri: string): void => {
     const id = idOf(uri);
-    const held = kept.pullRequests(id);
-    if (ctx.decided.get(uri)?.isolation === 'worktree' && held?.initialPullRequestUrls === undefined) return;
     const dir = dirOf(uri);
     const found = dir === undefined ? [] : listed.get(dir) ?? [];
+    if (dir !== undefined && ctx.rootConfig.autoAttachPullRequests !== false && sessionPrOf(uri, dir) === undefined) {
+      const branch = listedBranch.get(dir);
+      const git = (options.directories?.meta(dir) as { git?: Record<string, unknown> } | undefined)?.git;
+      const newest = found[0];
+      if (newest !== undefined && branch !== undefined && branch === git?.branchName && branch !== git?.baseBranchName
+        && !claimedByOther(uri, dir, newest.url)) {
+        setSessionPr(uri, dir, attachedPullRequest(undefined, newest, branch));
+      }
+    }
+    const held = kept.pullRequests(id);
+    if (ctx.decided.get(uri)?.isolation === 'worktree' && held?.initialPullRequestUrls === undefined) return;
     const related = new Set([...(held?.initialPullRequestUrls ?? []), ...(held?.associatedPullRequestUrls ?? [])].map(urlKey));
-    const began = Date.parse(sessions.get(uri)?.createdAt ?? '');
     const added = found.filter((one) => {
       if (related.has(urlKey(one.url))) return false;
-      const opened = Date.parse(one.createdAt ?? '');
-      return Number.isFinite(opened)
-        ? Number.isNaN(began) || opened < began - PULL_REQUEST_CLOCK_SKEW_MS
-        : held?.initialPullRequestUrls === undefined;
+      if (dir !== undefined && claimedByOther(uri, dir, one.url)) return false;
+      return isBaselinePullRequest(uri, one, held);
     }).map((one) => one.url);
     if (held?.initialPullRequestUrls !== undefined && added.length === 0) return;
     kept.setPullRequests(id, {
@@ -1267,7 +1408,7 @@ export function createFacts(ctx: HostContext): Facts {
    * port can; an answer that fails keeps what was held, since the network
    * being down is not the pull request being gone.
    */
-  const refreshPullRequests = async (dir: string): Promise<boolean> => {
+  const refreshPullRequests = async (dir: string, forSession?: string, reason?: FactsRefreshReason): Promise<boolean> => {
     if (options.github === undefined) return false;
     const git = (options.directories?.meta(dir) as { git?: Record<string, unknown> } | undefined)?.git;
     const owner = git?.githubOwner;
@@ -1275,7 +1416,11 @@ export function createFacts(ctx: HostContext): Facts {
     const branch = git?.branchName;
     if (typeof owner !== 'string' || typeof repo !== 'string') {
       details.delete(dir);
-      return githubFacts.delete(dir);
+      listed.delete(dir);
+      listedBranch.delete(dir);
+      branchPullRequests.delete(dir);
+      const clearedSessions = clearDirSessionPrs(dir);
+      return githubFacts.delete(dir) || clearedSessions;
     }
     const token = githubToken();
     /** The URLs the branch read of this pass answered, which the session reads skip. */
@@ -1286,50 +1431,66 @@ export function createFacts(ctx: HostContext): Facts {
      * whether the branch's state or anything held moved.
      */
     const withSessions = async (moved: boolean): Promise<boolean> => {
-      const urls = [...new Set(inThere(dir).flatMap(sessionUrls))].filter((url) => !answeredNow.has(urlKey(url)));
+      const scope = forSession !== undefined ? [forSession] : inThere(dir);
+      const urls = [...new Set(scope.flatMap(sessionUrls))].filter((url) => !answeredNow.has(urlKey(url)));
       const read = await readDetails(dir, urls, token);
       return moved || read;
     };
-    const before = githubFacts.get(dir);
-    const held: Bag = { ...(before?.owner === owner && before.repo === repo ? before : {}), owner, repo };
-    /** Hold `now` for the directory, answering whether it differs from what was held. */
-    const put = (now: Bag): boolean => {
-      if (before !== undefined && JSON.stringify(before) === JSON.stringify(now)) return false;
-      githubFacts.set(dir, now);
-      return true;
-    };
-    const urls = Array.isArray(held.pullRequestUrls) ? held.pullRequestUrls.filter((one): one is string => typeof one === 'string') : [];
+    const beforeRepo = githubFacts.get(dir);
+    let repoMoved = beforeRepo === undefined || beforeRepo.owner !== owner || beforeRepo.repo !== repo;
+    if (repoMoved) {
+      if (beforeRepo !== undefined) {
+        clearDirSessionPrs(dir);
+        listed.delete(dir);
+        listedBranch.delete(dir);
+        branchPullRequests.delete(dir);
+      }
+      githubFacts.set(dir, { owner, repo });
+    }
     if (ctx.rootConfig.autoAttachPullRequests === false) {
       /*
-       * Each list kept to the candidates, a session's pull request artifacts
-       * and the ones associated with it, as VS Code's restricted mode keeps a
-       * session's state: its baseline as well, and the selected pull request
-       * with its status gone where the list's first is no candidate.
+       * Each session's lists kept to its own candidates, its pull request
+       * artifacts and the ones associated with it, as VS Code's restricted mode
+       * keeps a session's state: its baseline as well, and the selected pull
+       * request with its status gone where the list's first is no candidate.
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentHostPullRequestAssociationResolver.ts#L392-L418
        */
-      let baselineMoved = false;
-      for (const uri of inThere(dir)) {
-        const baseline = kept.pullRequests(idOf(uri));
-        if (baseline?.initialPullRequestUrls === undefined) continue;
+      let moved = repoMoved;
+      const scope = forSession !== undefined ? [forSession] : havingFolder(dir);
+      for (const uri of scope) {
         const own = new Set(candidatesOf(uri).map(urlKey));
-        const initial = baseline.initialPullRequestUrls.filter((url) => own.has(urlKey(url)));
-        if (initial.length === baseline.initialPullRequestUrls.length) continue;
-        kept.setPullRequests(idOf(uri), { ...baseline, initialPullRequestUrls: initial });
-        baselineMoved = true;
+        const baseline = kept.pullRequests(idOf(uri));
+        if (baseline?.initialPullRequestUrls !== undefined) {
+          const initial = baseline.initialPullRequestUrls.filter((url) => own.has(urlKey(url)));
+          if (initial.length !== baseline.initialPullRequestUrls.length) {
+            kept.setPullRequests(idOf(uri), { ...baseline, initialPullRequestUrls: initial });
+            moved = true;
+          }
+        }
+        const heldPr = sessionPrOf(uri, dir);
+        if (heldPr !== undefined) {
+          const restricted = heldPr.pullRequestUrls.filter((url) => own.has(urlKey(url)));
+          const keepsSelected = heldPr.pullRequestUrls[0] !== undefined
+            && restricted[0] !== undefined
+            && urlKey(heldPr.pullRequestUrls[0]) === urlKey(restricted[0]);
+          const next = keepsSelected
+            ? { ...heldPr, pullRequestUrls: restricted }
+            : restricted.length > 0 ? { pullRequestUrls: restricted } : undefined;
+          if (setSessionPr(uri, dir, next)) moved = true;
+        }
       }
-      const candidates = new Set(inThere(dir).flatMap(candidatesOf).map(urlKey));
-      const restricted = urls.filter((url) => candidates.has(urlKey(url)));
-      const { pullRequestUrls: _urls, pullRequestBranchName: _branch, pullRequestState: _state, pullRequestStateUrl: _stateUrl, ...rest } = held;
-      const keepsSelected = urls[0] !== undefined && restricted[0] !== undefined && urlKey(urls[0]) === urlKey(restricted[0]);
-      const moved = put(keepsSelected ? { ...held, pullRequestUrls: restricted } : rest);
-      return withSessions(moved || baselineMoved);
+      return withSessions(moved);
     }
-    const answered = typeof branch === 'string' && held.pullRequestBranchName === branch;
-    if (typeof branch !== 'string' || branch === git?.baseBranchName || (answered && urls[0] === undefined)) return withSessions(put(held));
+    if (typeof branch !== 'string' || branch === git?.baseBranchName) return withSessions(repoMoved);
+    const there = havingFolder(dir);
+    const target = forSession ?? (there.length === 1 ? there[0] : undefined);
+    const heldPr = target === undefined ? undefined : sessionPrOf(target, dir);
+    const answered = heldPr !== undefined && heldPr.pullRequestBranchName === branch;
+    if (answered && heldPr.pullRequestUrls[0] === undefined) return withSessions(repoMoved);
     let found;
     try {
       found = answered && options.github.byUrl !== undefined
-        ? await options.github.byUrl(urls[0] as string, token, dir).then((one) => (one === undefined ? [] : [one]))
+        ? await options.github.byUrl(heldPr.pullRequestUrls[0] as string, token, dir).then((one) => (one === undefined ? [] : [one]))
         : await options.github.forBranch({ owner, repo }, branch, token, dir);
     }
     catch (error) {
@@ -1339,17 +1500,42 @@ export function createFacts(ctx: HostContext): Facts {
     for (const one of found) answeredNow.add(urlKey(one.url));
     const heldFound = holdDetails(dir, found);
     if (answered) {
-      const known = found.find((one) => urlKey(one.url) === urlKey(urls[0] as string));
-      return withSessions(put(known === undefined ? held : { ...held, pullRequestState: known.state, pullRequestStateUrl: urls[0] }) || heldFound);
+      const stateMoved = syncKnownStates(dir, found);
+      return withSessions(repoMoved || stateMoved || heldFound);
     }
     listed.set(dir, found);
+    listedBranch.set(dir, branch);
+    if (found.length > 0) branchPullRequests.set(dir, { branch, urls: pullRequestUrlsOf(found.map((one) => one.url)) });
+    else if (branchPullRequests.get(dir)?.branch === branch) branchPullRequests.delete(dir);
+    let moved = repoMoved || syncKnownStates(dir, found);
     const newest = found[0];
-    const moved = put(newest === undefined ? held : {
-      ...withMostRecentSessionPullRequest(held, newest.url, branch),
-      pullRequestState: newest.state,
-      pullRequestStateUrl: pullRequestUrlsOf([newest.url])[0],
-    });
-    for (const uri of inThere(dir)) captureBaseline(uri);
+    if (target !== undefined) {
+      // A changeset view in one session must not claim a brand-new PR while
+      // another session in the same folder is actively running a turn.
+      const deferToActiveTurn = reason === 'view'
+        && newest !== undefined
+        && there.some((other) => other !== target && turnRuns(other))
+        && !isBaselinePullRequest(target, newest, kept.pullRequests(idOf(target)));
+      if (newest !== undefined && !deferToActiveTurn && !claimedByOther(target, dir, newest.url)) {
+        if (setSessionPr(target, dir, attachedPullRequest(heldPr, newest, branch))) moved = true;
+      }
+      if (!deferToActiveTurn) captureBaseline(target);
+    }
+    else if (there.length > 1) {
+      // Directory-level refresh with multiple sessions sharing `dir`: only
+      // attach a PR that predates a session (baseline) and is unclaimed; a
+      // newly created PR waits for the session whose turn or operation owns it.
+      for (const uri of there) {
+        const baseline = kept.pullRequests(idOf(uri));
+        if (newest !== undefined
+          && sessionPrOf(uri, dir) === undefined
+          && isBaselinePullRequest(uri, newest, baseline)
+          && !claimedByOther(uri, dir, newest.url)) {
+          if (setSessionPr(uri, dir, attachedPullRequest(undefined, newest, branch))) moved = true;
+        }
+        if (baseline?.initialPullRequestUrls === undefined) captureBaseline(uri);
+      }
+    }
     return withSessions(moved || heldFound);
   };
 
@@ -1380,13 +1566,17 @@ export function createFacts(ctx: HostContext): Facts {
     const withOrigin = recorded.artifact.origin !== undefined || chat === ''
       ? recorded.held
       : recorded.held.map((one) => (one.id === recorded.artifact.id ? { ...one, origin: { chat } } : one));
-    setArtifacts(uri, withOrigin as unknown as Bag[]);
-    // In the same write as the artifact, so one `_meta` move says both and a
-    // client never sees the artifact without the promotion that came with it.
+    // Promote and attach to this session before `setArtifacts` dispatches, so
+    // one `_meta` move says all three and no other session in `dir` inherits it.
     promotePullRequest(uri, pullRequest.url);
-
-    githubFacts.set(dir, withMostRecentSessionPullRequest(githubFacts.get(dir) ?? {}, pullRequest.url, pullRequest.branch));
-    metaChanged(dir);
+    setSessionPr(uri, dir, withMostRecentSessionPullRequest(sessionPrOf(uri, dir), pullRequest.url, pullRequest.branch));
+    const prior = branchPullRequests.get(dir);
+    branchPullRequests.set(dir, {
+      branch: pullRequest.branch,
+      urls: pullRequestUrlsOf([pullRequest.url, ...(prior?.branch === pullRequest.branch ? prior.urls : [])]),
+    });
+    setArtifacts(uri, withOrigin as unknown as Bag[]);
+    for (const other of inThere(dir)) operationsMoved(other);
   };
 
   /**
@@ -1402,25 +1592,32 @@ export function createFacts(ctx: HostContext): Facts {
    * moved. A read that fails is a read that moved nothing, so this never
    * rejects.
    */
-  const readFacts = async (dir: string): Promise<boolean> => {
+  const readFacts = async (dir: string, forSession?: string, reason?: FactsRefreshReason): Promise<boolean> => {
     const facts = (async () => {
       /*
        * Every folder each session here works in, not only the one its
        * changesets are read in: each has its own git state and its own pull
        * requests, and the map carries all of them.
        */
-      const dirs = [...new Set([dir, ...inThere(dir).flatMap((uri) => foldersOf(uri).map((one) => one.path))])];
-      let moved = false;
+      const dirs = [...new Set([dir, ...(forSession !== undefined ? foldersOf(forSession) : inThere(dir).flatMap(foldersOf)).map((one) => one.path)])];
+      const notify = new Set<string>();
       for (const at of dirs) {
-        if (await options.directories?.refresh?.(at, baseRefFor(at)) === true) moved = true;
-        if (await refreshPullRequests(at)) moved = true;
+        const dirMoved = await options.directories?.refresh?.(at, baseRefFor(at)) === true;
+        const prMoved = await refreshPullRequests(at, forSession, reason);
+        if (dirMoved) {
+          for (const uri of havingFolder(at)) notify.add(uri);
+        }
+        else if (prMoved) {
+          if (forSession !== undefined) notify.add(forSession);
+          else for (const uri of havingFolder(at)) notify.add(uri);
+        }
       }
       // Then the repositories one level inside the folders that are not in
       // one, whose own facts are read as each is found.
-      for (const uri of inThere(dir)) {
-        if (await discoverRepositories(uri)) moved = true;
+      for (const uri of forSession !== undefined ? [forSession] : inThere(dir)) {
+        if (await discoverRepositories(uri)) notify.add(uri);
       }
-      if (moved) sayMeta([...new Set(dirs.flatMap((at) => havingFolder(at)))]);
+      if (notify.size > 0) sayMeta(notify);
     })().catch(() => {});
 
     /*
@@ -1466,8 +1663,8 @@ export function createFacts(ctx: HostContext): Facts {
     return moved;
   };
   /** `readFacts`, for a caller with nothing to wait for. */
-  const refreshFacts = (dir: string): void => {
-    void readFacts(dir);
+  const refreshFacts = (dir: string, forSession?: string, reason?: FactsRefreshReason): void => {
+    void readFacts(dir, forSession, reason);
   };
   /**
    * A plugin's key moved for one session.
@@ -1515,7 +1712,8 @@ export function createFacts(ctx: HostContext): Facts {
   wireCanvases();
 
   return {
-    describes, setArtifacts, captureBaseline, recordPullRequest, metaChanged, dirOfFile, wroteThrough,
+    describes, setArtifacts, captureBaseline, recordPullRequest, hasPullRequestOnBranch, sessionPullRequestUrls, sessionPullRequestBranch,
+    metaChanged, dirOfFile, wroteThrough,
     changesDirectoriesOf,
     refreshWatched, startWatchingDir, stopUnwatched, refreshPullRequests, readFacts, refreshFacts,
     sessionMetaChanged, wireSessionMeta, wireCanvases,

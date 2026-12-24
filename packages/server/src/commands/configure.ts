@@ -532,19 +532,16 @@ export async function configure(options: ConfigureOptions): Promise<Configured> 
    * The folders, each one asked about on its own.
    *
    * With none configured the folder the daemon was started in is the one it
-   * serves, so that is the one asked about. Refusing every folder is not
-   * written: an empty `paths` serves the current folder anyway, so the
-   * questions are asked again with the reason, until one folder is kept.
+   * serves, so that is the one asked about. Refusing every folder writes an
+   * empty `paths`, which serves no folder: a start refuses until one is named,
+   * rather than serving whatever folder it starts in, often the home folder.
    */
-  let paths: string[] = [];
-  while (paths.length === 0) {
-    for (const folder of foldersIn(held)) {
-      if (await confirm(`Serve ${folder}?`, true, options.term)) paths.push(folder);
-    }
-    if (paths.length === 0) {
-      options.say(`Every folder was refused, and a daemon serves ${process.cwd()} unless "paths" names others. `
-        + 'Answer Yes to one of them, or unset paths and start it where you want it served.');
-    }
+  const paths: string[] = [];
+  for (const folder of foldersIn(held)) {
+    if (await confirm(`Serve ${folder}?`, true, options.term)) paths.push(folder);
+  }
+  if (paths.length === 0) {
+    options.say('No folder is served. ahpd start refuses until one is named: run ahpd paths add <folder>, or ahpd configure again.');
   }
 
   /*

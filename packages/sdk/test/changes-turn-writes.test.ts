@@ -235,10 +235,14 @@ it('shows a file a command writes mid-turn after two seconds, before the turn en
   await quiet(calls);
   const before = calls.refresh;
 
+  // The timer is what is counted, as in the case below: a read the turn's
+  // start left late can land after `quiet` on a slow Windows runner, so the
+  // reads are not.
+  expect(vi.getTimerCount()).toBe(1);
   writeFileSync(join(dir, 'from-command.txt'), 'made\n');
   await vi.advanceTimersByTimeAsync(2000);
   await waitFor(() => carriedFiles(p, CHANGESET, 'from-command.txt'));
-  expect(calls.refresh).toBe(before + 1);
+  await waitFor(() => calls.finished === calls.refresh && calls.refresh > before);
   // The turn is still running, which is what used to hide this file.
   expect(channelActions(p, chat).some((one) => one.type === 'chat/turnComplete')).toBe(false);
 

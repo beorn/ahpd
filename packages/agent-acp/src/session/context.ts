@@ -1,10 +1,12 @@
 import type { CreateElicitationResponse, PromptCapabilities, SessionModeState, SessionUpdate } from '@agentclientprotocol/sdk';
-import type { Bag, BoundTool, Chosen, Emit, MessageAttachment, MessageFrom, OpenedTerminal, ProxyEndpoint, Start, TurnOptions } from '@ahpd/sdk';
+import type { Bag, BoundTool, Chosen, ConnectorAccount, Emit, MessageAttachment, MessageFrom, OpenedTerminal, ProxyEndpoint, QuotaSnapshots, Start, TurnOptions } from '@ahpd/sdk';
+import type { AntigravityCapabilities } from '../antigravity.js';
 import type { TypedAnswer } from '../mapping.js';
 import type { AcpConnection, AcpOptions, AcpTurn, ConfirmationOption, PermissionAnswer, WatchedSession, WatchedTurn } from '../types.js';
 import type { ClientCalls } from './clientcalls.js';
 import type { Choice, Config } from './config.js';
 import type { Handlers } from './handlers.js';
+import type { SessionLogins } from './logins.js';
 import type { Opening } from './opening.js';
 import type { Turn } from './turn.js';
 
@@ -65,7 +67,7 @@ export interface HeldTerminal {
  * than copied onto a factory's own scope at construction - so the order the
  * areas are built in never matters and nothing is frozen.
  */
-export interface SessionContext extends Config, Handlers, Opening, Turn, ClientCalls {
+export interface SessionContext extends Config, Handlers, Opening, Turn, ClientCalls, SessionLogins {
   /** The backend's identity and wiring. */
   options: AcpOptions;
   /** What this particular session was told. */
@@ -89,6 +91,8 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
    * and every session lists them on that model from then on.
    */
   levels: Map<string, Choice[]>;
+  /** Models whose levels have already been heard from a live server, so a later probe does not overwrite them. */
+  liveLevels: Set<string>;
   /** The provider id this session reports, the backend's own or `acp`. */
   provider: string;
   /**
@@ -285,8 +289,22 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
    * answer, and what decides whether a turn has a fork point at all.
    */
   forks: boolean;
+  /**
+   * Whether the server's `initialize` response advertised the ACP v1
+   * pre-standard `_session/steering` extension (`_meta.steering.supported`).
+   * `undefined` until the first `initialize` answers.
+   */
+  steers: boolean | undefined;
   /** What the server said it can take in a prompt, once its `initialize` answer has said it. */
   promptCapabilities: PromptCapabilities | undefined;
+  /** Vendor-specific `_meta.antigravity` capabilities learned on `initialize`. */
+  antigravity: AntigravityCapabilities;
+  /**
+   * Leading Antigravity `⚠ agent executor error:` text chunks held until
+   * `end_turn` (or flushed immediately if normal output/tool calls follow), so
+   * live clients and snapshots never disagree on synthetic error prose.
+   */
+  heldExecutorChunks: { update: SessionUpdate; at: number; text: string }[];
   /**
    * The updates a server replayed while this session was opening.
    *
@@ -297,6 +315,15 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
   replay: SessionUpdate[];
   /** Whether the session is opening, so an update it sends is replay. */
   loading: boolean;
+  /**
+   * Whether the current open is reopening after failing over to another login.
+   *
+   * Two logins may hold isolated profile stores (e.g. separate `HOME` folders),
+   * so a `NOT_FOUND` on `session/resume` or `session/load` — or a server that
+   * cannot resume — falls back cleanly to `session/new` while preserving prior
+   * host turns on screen.
+   */
+  switchingLogin: boolean;
   /** The one opening, shared by every caller, so one server is spawned. */
   opening: Promise<{ connection: AcpConnection; sessionId: string }> | undefined;
   /**
@@ -375,6 +402,7 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
    * answered from here. What is a person's here is the form's own fields, so
    * only the answers they name are handed back as content.
    */
+  /** The questions the server is waiting on a person for, by the request id. */
   elicitations: Map<string, {
     /** The fields the server asked for, so an answer carries nothing else. */
     fields: Set<string>;
@@ -384,4 +412,22 @@ export interface SessionContext extends Config, Handlers, Opening, Turn, ClientC
     entry?: Bag;
     settle(answer: CreateElicitationResponse): void;
   }>;
+  /** The last context-window report heard from `usage_update`, mirrored into `sessionState._meta['ahpd.context']`. */
+  context: Bag | undefined;
+  /** The last model reported via `PromptResponse._meta.quota.model_usage`, used when the server exposes no model config. */
+  reportedModel: string | undefined;
+  /** Record a new `ahpd.context` figure on the session and emit `session/metaChanged` if it moved. */
+  noteContext: (context: Bag) => void;
+  /** The active model id of this session (configured model, or last model reported by `_meta.quota`). */
+  activeModel: () => string | undefined;
+  /** The quota snapshots currently known for this session's account, or nothing. */
+  planSnapshots: () => QuotaSnapshots | undefined;
+  /** The account metadata currently known for this session's account, or nothing. */
+  planAccount: () => ConnectorAccount | undefined;
+  /** Emit `session/metaChanged` if this session's plan/account metadata moved. */
+  sayMeta: () => void;
+  /** Keep this session's watched registration aligned when `ctx.login` changes. */
+  syncPlanKey: () => void;
+  /** Read this session's account plan through the row's usage command, at most once a minute per account. */
+  readAccountPlan: () => Promise<void>;
 }

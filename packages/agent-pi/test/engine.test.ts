@@ -123,11 +123,12 @@ it('registers the pi engine, its form, its template, its host-only field and its
   const env = (engine.schema.properties as Bag)['env'] as Bag;
   expect(env.properties).toBeUndefined();
   // Each value is text, { fromEnv } or { "$secret" }, the shapes a Claude
-  // record's env takes, which the channel reads back before pi sees them.
-  expect((env.additionalProperties as Bag).oneOf).toEqual([
+  // record's env takes, which the channel reads back before pi sees them. Each
+  // reference's one field says what it names, so the form can say it too.
+  expect((env.additionalProperties as Bag).oneOf).toMatchObject([
     { type: 'string' },
-    { type: 'object', properties: { fromEnv: { type: 'string' } }, required: ['fromEnv'], additionalProperties: false },
-    { type: 'object', properties: { $secret: { type: 'string' } }, required: ['$secret'], additionalProperties: false },
+    { type: 'object', properties: { fromEnv: { type: 'string', description: expect.any(String) } }, required: ['fromEnv'], additionalProperties: false },
+    { type: 'object', properties: { $secret: { type: 'string', description: expect.any(String) } }, required: ['$secret'], additionalProperties: false },
   ]);
   expect(engine.keyVariables).toEqual([...PI_KEY_VARIABLES]);
 
