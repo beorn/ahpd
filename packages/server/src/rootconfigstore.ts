@@ -10,11 +10,10 @@
  * config's schema; the file holds what the host gave it.
  */
 
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { bag, readJson, reason, writeJsonAtomic } from '@ahpd/sdk';
+import { bag, readJson, reason, settled, writeJsonAtomic } from '@ahpd/sdk';
 import type { RootConfigStore } from '@ahpd/sdk';
 
 /** What this store is built over. */
@@ -123,18 +122,8 @@ export interface RefusedPlace {
   what: string;
 }
 
-/** A path as the host compares it: links settled, and no trailing slash but the root's. */
-const realPath = (path: string): string => {
-  const real = realpathSync(path);
-  return real.length > 1 ? real.replace(/\/+$/u, '') : real;
-};
-
-/** A place's path settled, or as written when it is not there - a place need not exist to be kept out of. */
-const settledPath = (path: string): string => {
-  const clean = path.length > 1 ? path.replace(/\/+$/u, '') : path;
-  try { return realPath(clean); }
-  catch { return clean; }
-};
+/** A place's path as the host compares it; as written when it names no folder here. */
+const settledPlace = (path: string): string => settled(path) ?? path;
 
 /**
  * The sentence saying why this folder may not be trusted, or `undefined` when it may.
@@ -146,16 +135,16 @@ const settledPath = (path: string): string => {
  * a trusted name at another folder.
  */
 export const folderRefusal = (folder: string, places: readonly RefusedPlace[]): string | undefined => {
-  if (!isAbsolute(folder)) return `${folder} is not a full path: give the folder from /, as /srv/work.`;
+  const real = settled(folder);
+  if (real === undefined) return `${folder} is not a full path: give the folder from /, as /srv/work.`;
   if (!existsSync(folder)) return `There is no ${folder} to allow: make the folder first, then allow it here.`;
   if (!statSync(folder).isDirectory()) return `${folder} is a file, not a folder an agent could work in.`;
-  const real = realPath(folder);
   if (real === '/') return 'Refusing /: that is every folder on this computer, and an agent is allowed one.';
-  if (real === settledPath(homedir())) {
+  if (real === settled(homedir())) {
     return `Refusing ${folder}: it is this person's home folder, which holds far more than the one folder an agent works in.`;
   }
   for (const place of places) {
-    const at = settledPath(place.path);
+    const at = settledPlace(place.path);
     if (real === at) return `Refusing ${folder}: it is ${place.what}, which no agent may work in.`;
     if (real.startsWith(`${at}/`)) return `Refusing ${folder}: it lies inside ${place.what}, which no agent may work in.`;
     if (at.startsWith(`${real}/`)) return `Refusing ${folder}: it holds ${place.what}, which an agent allowed this folder could reach.`;
@@ -218,7 +207,8 @@ export const writeTrustedFolders = (options: {
     if (typeof one !== 'string' || one.length === 0) throw new Error(`${JSON.stringify(one) ?? 'nothing'} is not a folder: give a full path, as /srv/work.`);
     const refusal = folderRefusal(one, options.places);
     if (refusal !== undefined) throw new Error(refusal);
-    const real = realPath(one);
+    const real = settled(one);
+    if (real === undefined) throw new Error(`${one} is not a full path: give the folder from /, as /srv/work.`);
     if (!list.includes(real)) list.push(real);
   }
   held['trustedFolders'] = list;
