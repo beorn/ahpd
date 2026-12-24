@@ -891,7 +891,10 @@ export function listChannel(initial: ServedList, onProblem: (message: string) =>
         };
         if (size === undefined) pageWindow.delete(uri);
         else pageWindow.set(uri, window);
-        const ids = new Set(page.map((one) => keyOf(one.row)));
+        // The rows are added to what was sent there rather than replacing it: a
+        // read that answers late must not take away a row a quicker read put in.
+        const ids = shown.get(uri) ?? new Set<string>();
+        for (const one of page) ids.add(keyOf(one.row));
         shown.set(uri, ids);
         // Replay to this reader after the snapshot's mark, including reads of a changed row still in flight.
         read.deliver = (change) => change(uri, asked.query, ids, window, client);
