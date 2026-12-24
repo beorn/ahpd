@@ -6,6 +6,7 @@ import { createHost, ROOT } from '../src/host.js';
 import { uriOf } from '../src/resources/fileuri.js';
 import { trusted } from '../src/host/trust.js';
 import { memorySessions } from '../src/sessions/sessions.js';
+import { idOf } from '../src/sessions/catalog.js';
 import { memoryAutomations } from '../src/automations/automations.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Agent, Start } from '../src/types/agent.js';
@@ -795,6 +796,65 @@ it('does not take the refused places from a client push', async () => {
   expect(about(host.told(), A)).toBe(true);
   const root = (await bo.handle({ method: 'subscribe', params: { channel: ROOT } })) as { snapshot: { state: { config: { values: Record<string, unknown> } } } };
   expect(root.snapshot.state.config.values.refusedPlaces).toEqual([]);
+});
+
+/*
+ * The refusal is the launcher's answer for every start, so it is asked before
+ * any way a folder can be trusted is: a folder a window pushed is not trusted
+ * when it is a refused place, though the same push still trusts what it says.
+ */
+it('refuses a folder a window pushed when it is a place the launcher refused', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({ refusedPlaces: [A] }), write: () => {} } });
+  const ana = await host.signedIn('ana');
+  await trusting(ana, [A, B]);
+  await opening(ana, 'ana-pushed', A);
+  await saying(ana, 'ana-pushed', 't1');
+  expect(about(host.told(), A)).toBe(false);
+  await opening(ana, 'ana-kept', B);
+  await saying(ana, 'ana-kept', 't2');
+  // The same push, read for a folder touching no place, is still the answer.
+  expect(about(host.told(), A)).toBe(false);
+  expect(about(host.told(), B)).toBe(true);
+});
+
+/*
+ * A grant kept with a session is the plugin's, and the launcher's refusal is
+ * still ahead of it: a session a plugin asked to have trusted in a folder that
+ * is a refused place starts untrusted, so the grant cannot reach the place.
+ */
+it('refuses a folder a session\'s kept trust names when it is a place the launcher refused', async () => {
+  const store = memorySessions();
+  const first = serving({ store });
+  const bo = await first.signedIn('bo');
+  await opening(bo, 'bo-one', A);
+  const chat = ((await bo.handle({ method: 'subscribe', params: { channel: 'ahp-session:/bo-one' } })) as { snapshot: { state: { defaultChat: string } } }).snapshot.state.defaultChat;
+  await bo.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't0', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hello' } } },
+  });
+  await settle(60);
+  // The grant a plugin's `session:trust` request keeps with the session.
+  store.setTrustedFolder?.(idOf('ahp-session:/bo-one'), A);
+
+  // The red control: with nothing refused, the kept grant is the folder's answer.
+  const plain = serving({ store, listed: true });
+  const plainBo = await plain.signedIn('bo');
+  await plainBo.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't1', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'go' } } },
+  });
+  await settle(60);
+  expect(about(plain.told(), A)).toBe(true);
+
+  // The same kept grant, on a host started with A refused: nobody's to trust.
+  const refused = serving({ store, listed: true, rootConfigStore: { read: () => ({ refusedPlaces: [A] }), write: () => {} } });
+  const refusedBo = await refused.signedIn('bo');
+  await refusedBo.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, action: { type: 'chat/turnStarted', turnId: 't2', startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'go' } } },
+  });
+  await settle(60);
+  expect(about(refused.told(), A)).toBe(false);
 });
 
 /*

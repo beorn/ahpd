@@ -143,4 +143,40 @@ describe("ahpd config set writes the owner's folders into the root config", () =
     expect((await typed(['config', 'unset', 'trustedFolders'])).code).toBe(0);
     expect(root()).toEqual({});
   });
+
+  /*
+   * `refusedPlaces` is the launcher's key, and the owner branch used to take it
+   * for another name of `trustedFolders`: `set` wrote a trusted folder under it
+   * and said it had set the key, and `unset` dropped every folder the person had
+   * allowed. The terminal now refuses the key by name and writes nothing.
+   */
+  it('refuses refusedPlaces, which is the launcher\'s, and keeps the folders as they were', async () => {
+    put({ port: 9187 });
+    const work = folder('work');
+    const other = folder('other');
+    await typed(['config', 'set', 'trustedFolders', work]);
+    await expect(typed(['config', 'set', 'refusedPlaces', other])).rejects.toThrow('refusedPlaces is whatever starts this host');
+    expect(root()).toEqual({ trustedFolders: [work] });
+    await expect(typed(['config', 'unset', 'refusedPlaces'])).rejects.toThrow('refusedPlaces is whatever starts this host');
+    expect(root()).toEqual({ trustedFolders: [work] });
+    expect(read()).toEqual({ port: 9187 });
+  });
+
+  /*
+   * The places a launcher names are refused at the terminal as they are at the
+   * start: a folder written into the secret places would be a setting the daemon
+   * never honoured, so the write says why rather than reporting a success.
+   */
+  it('refuses a folder the launcher named as a place this machine keeps its secrets', async () => {
+    const secrets = folder('secrets');
+    const had = process.env.AHPD_REFUSED_PLACES;
+    process.env.AHPD_REFUSED_PLACES = secrets;
+    try {
+      await expect(typed(['config', 'set', 'trustedFolders', secrets])).rejects.toThrow('keeps');
+      expect(() => root()).toThrow();
+    }
+    finally {
+      if (had === undefined) delete process.env.AHPD_REFUSED_PLACES; else process.env.AHPD_REFUSED_PLACES = had;
+    }
+  });
 });

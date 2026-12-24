@@ -1697,11 +1697,17 @@ export function createSpawn(ctx: HostContext): Spawn {
       return Array.isArray(places) && places.some((one) => typeof one === 'string' && overlaps(one, folder));
     };
     const ownerTrusts = (folder: string): boolean => {
-      if (refusedHere(folder)) return false;
       const folders = ctx.rootConfig.trustedFolders;
       return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && sameFolder(one, folder));
     };
     const trustedBy = (folder: string): boolean => {
+      /*
+       * A place whatever started this host refuses is nobody's to trust: not the
+       * owner's setting, not a plugin's `session:trust` grant, and not a
+       * window's push. The refusal is the launcher's answer for every start, so
+       * it is asked once here rather than by each way a folder can be trusted.
+       */
+      if (refusedHere(folder)) return false;
       const asked = kept.trustedFolder?.(idOf(uri));
       if (asked !== undefined && sameFolder(asked, folder)) return true;
       if (ownerTrusts(folder)) return true;

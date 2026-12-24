@@ -11,7 +11,7 @@ import { output } from '@cofold/commands';
 import type { Command, CommandContext, Output, Registry } from '@cofold/commands';
 import type { PluginSpec } from '@ahpd/sdk';
 import { reason, secretRef } from '@ahpd/sdk';
-import { configDir, configPath, loadConfig, oldNameOf, rootConfigPath, type Config } from '../config.js';
+import { configDir, configPath, loadConfig, oldNameOf, REFUSED_PLACES_VARIABLE, refusedPlacesOf, rootConfigPath, type Config } from '../config.js';
 import { running } from '../daemon.js';
 import { oneAtATime, readEntry, writeEntry } from '../install.js';
 import { optionsSchemaOf, pluginIdOf, schemaOf } from '../plugins.js';
@@ -212,13 +212,19 @@ const RESTART = 'Restart the daemon to load the change: ahpd restart';
  * The places a folder may not be, lie inside, or hold, to be trusted here.
  *
  * This computer's own settings folder keeps the connection token, so an agent
- * allowed to work in it would hold the host's root credential. @dev/31's
- * #29808 list of the machine's secrets places joins these when @cto rules how
- * ahpd is given it - the list is code in ag's hab-sandbox, which this
- * repository does not import, and a second copy of it is what he refused.
+ * allowed to work in it would hold the host's root credential. The machine's
+ * secrets places are the ones whatever started this host names in
+ * `AHPD_REFUSED_PLACES` - the list is code in ag's hab-sandbox, which this
+ * repository does not import, and a second copy of it is what @cto refused.
+ * The terminal reads the variable too, so a folder written here that the
+ * daemon would refuse is said at the write rather than left inert.
  */
 const refusedPlaces = (): RefusedPlace[] => [
   { path: configDir(), what: "this computer's ahpd settings, where its connection token is" },
+  ...refusedPlacesOf(process.env[REFUSED_PLACES_VARIABLE]).map((path): RefusedPlace => ({
+    path,
+    what: 'a place this machine keeps its secrets, named by what starts the host',
+  })),
 ];
 
 /**
@@ -243,6 +249,9 @@ export const declareConfigWrite = (registry: Registry<object>, served?: ServedFa
    * folder and stores its real path.
    */
   const ownerWrite = (key: string, doing: 'set' | 'unset', context: CommandContext, served: ServedFacts | undefined): Output => {
+    // `refusedPlaces` is the launcher's, so the terminal writes `trustedFolders` alone: without this the owner
+    // branch would take it for another name of that key, write trusted folders under it and report a success.
+    if (key === 'refusedPlaces') stop('refusedPlaces is whatever starts this host: ahpd does not write it. `ahpd status` shows the places this host was started with.');
     if (served !== undefined) stop(`${key} is kept in the root config of the computer it runs on: run ahpd config ${doing} ${key} at that computer's terminal.`);
     const named = context.optional<string>('configFile');
     if (named !== undefined) stop(`${key} is kept in the root config at ${rootConfigPath()}, not in ${named}: write it without --config-file.`);
