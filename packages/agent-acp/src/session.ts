@@ -493,7 +493,7 @@ export function acpSession(
        * what the host offered or which updates the bridge dropped.
        */
       const meta: Record<string, unknown> = {
-        ...(ctx.openedMeta === undefined ? {} : structuredClone(ctx.openedMeta)),
+        ...ctx.openedMeta,
         ...(ctx.hostTools === undefined ? {} : { 'ahpd.hostTools': { ...ctx.hostTools }, 'ahpd/hostTools': { ...ctx.hostTools } }),
         ...(ctx.droppedUpdates > 0 ? { 'ahpd.droppedUpdates': ctx.droppedUpdates } : {}),
         'ahpd/unshownUpdateCount': ctx.outsideTurn,

@@ -77,12 +77,6 @@ const LIVE_KEYS = [
 const spawnOf = (one: AcpOptions): string =>
   JSON.stringify(SPAWN_KEYS.map((key) => [key, (one as unknown as Record<string, unknown>)[key]]));
 
-/** The `_meta` a server answered opening a conversation with, when it gave one as an object (#37272). */
-const openedMetaOf = (answer: { _meta?: unknown } | null | undefined): Record<string, unknown> | undefined => {
-  const meta = answer?._meta;
-  return typeof meta === 'object' && meta !== null && !Array.isArray(meta) ? (meta as Record<string, unknown>) : undefined;
-};
-
 /**
  * Whether the handshake advertised something ACP writes as an empty object.
  *
@@ -623,6 +617,18 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
     if (ctx.record !== undefined) ctx.emit('session', { type: 'session/metaChanged' });
   };
 
+  /** Keep an opening answer's `_meta`, report any advertised tier, and say so when `_meta` moved. */
+  const keptMeta = (meta: Record<string, unknown> | null | undefined): void => {
+    const account = antigravityAccountOf(ctx.antigravity, meta);
+    if (account !== undefined) {
+      start.onAccount?.(account);
+      ctx.noteLoginAccount(account);
+    }
+    const next = meta ?? undefined;
+    if (JSON.stringify(ctx.openedMeta) === JSON.stringify(next)) return;
+    ctx.openedMeta = next;
+    saidMeta();
+  };
 
   /**
    * The host's own tools, as the one HTTP server this session hands its agent.
@@ -1165,7 +1171,6 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        * turns on screen, because they are this bridge's record and the new
        * conversation is what the turns from here on are said into.
        */
-      let openingMeta: Record<string, unknown> | undefined;
       const startConversation = async (): Promise<void> => {
         const created = await connection.newSession({
           cwd: told,
@@ -1175,7 +1180,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = created.sessionId;
-        openingMeta = openedMetaOf(created);
+        keptMeta(created._meta);
         ctx.learnModes(created.modes);
         ctx.learnConfigOptions(created.configOptions);
         ctx.learnModels(created);
@@ -1216,7 +1221,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         });
         assertCurrent();
         ctx.acpSessionId = copied.sessionId;
-        openingMeta = openedMetaOf(copied);
+        keptMeta(copied._meta);
         ctx.learnModes(copied.modes);
         ctx.learnConfigOptions(copied.configOptions);
         ctx.learnModels(copied);
@@ -1290,7 +1295,7 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
         }
         else {
           ctx.acpSessionId = reopen;
-          openingMeta = openedMetaOf(taken);
+          keptMeta(taken._meta);
           ctx.learnModes(taken.modes);
           ctx.learnConfigOptions(taken.configOptions);
           ctx.learnModels(taken);
@@ -1329,15 +1334,6 @@ export function createOpening(ctx: SessionContext, capabilityOwner: AcpOptions):
        */
       await ctx.keeping;
       assertCurrent();
-      const account = antigravityAccountOf(ctx.antigravity, openingMeta);
-      if (account !== undefined) {
-        start.onAccount?.(account);
-        ctx.noteLoginAccount(account);
-      }
-      if (JSON.stringify(ctx.openedMeta) !== JSON.stringify(openingMeta)) {
-        ctx.openedMeta = openingMeta;
-        saidMeta();
-      }
       ctx.record = watchSession({
         provider,
         id: nativeId,
