@@ -850,3 +850,116 @@ it('opens on the newest dated issues with 29,482 made-up issues', async () => {
   expect(records[0]!.id).toBe('i-29481');
   expect(records.every((one) => typeof one.record['updatedAt'] === 'string')).toBe(true);
 });
+
+/*
+ * hh #42497 step 4: a range filter, asked as `from..to`, keeps the rows whose value falls inside it, inclusive at
+ * both ends, one end left open. Numbers compare by size when the value and both bounds are numbers and anything else
+ * compares as text by code unit, so a date is an ISO string with both bounds written the same way. The same rule keeps
+ * a change out of a subscription, and a cursor is bound to the range it was minted for.
+ */
+function ranged(options: { page?: number } = {}) {
+  const { host: plugin, contribution } = pluginHost('bookings', context());
+  plugin.registerList({
+    name: 'booking',
+    channel: 'x-ahpd-bookings',
+    title: 'Bookings',
+    filters: [{ field: 'start', type: 'range' }, { field: 'seats', type: 'range' }],
+    sorts: ['start'],
+    defaultSort: 'start',
+    ...(options.page === undefined ? {} : { page: { size: options.page } }),
+  });
+  const rows = new Map<string, ListRow>([
+    ['b-1', { id: 'b-1', record: { start: '2026-12-01', seats: 2 } }],
+    ['b-2', { id: 'b-2', record: { start: '2026-12-31', seats: 8 } }],
+    ['b-3', { id: 'b-3', record: { start: '2027-01-05', seats: 4 } }],
+    ['b-4', { id: 'b-4', record: { start: '2026-11-30', seats: 12 } }],
+  ]);
+  let handle: ListKindHandle | undefined;
+  handle = plugin.registerKind({
+    channel: 'x-ahpd-bookings',
+    name: 'booking',
+    title: 'Booking',
+    schema: { type: 'object', properties: { start: { type: 'string' }, seats: { type: 'number' } } },
+    rows: { list: () => [...rows.values()], read: (id) => rows.get(id) },
+    invoke: () => undefined,
+  });
+  // A kind with neither field takes no part in a query that asks a range, as it takes no part in any filter.
+  const { host: notePlugin, contribution: noteContribution } = pluginHost('notes', context());
+  notePlugin.registerKind({
+    channel: 'x-ahpd-bookings',
+    name: 'note',
+    title: 'Note',
+    schema: { type: 'object', properties: { title: { type: 'string' } } },
+    rows: { list: () => [{ id: 'n-1', record: { title: 'No date here' } }], read: () => undefined },
+    invoke: () => undefined,
+  });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution, noteContribution]);
+  expect(folded.problems).toEqual([]);
+  const channel = folded.options.channels!['x-ahpd-bookings'] as ServedChannel;
+  const sent: { uri: string; action: Record<string, unknown> }[] = [];
+  const watching = new Set<string>();
+  channel.publish = (uri, action) => { sent.push({ uri, action }); };
+  channel.subscribers = (uri) => (watching.has(uri) ? [{ client: 'c1', reader: undefined }] : []);
+  const subscribe = async (uri: string): Promise<Record<string, unknown>> => {
+    const state = await channel.channel.snapshot(uri, undefined, 'c1') as Record<string, unknown>;
+    watching.add(uri);
+    return state;
+  };
+  const ids = async (uri: string): Promise<string[]> =>
+    ((await subscribe(uri))['records'] as { id: string }[]).map((one) => one.id);
+  const settle = async (): Promise<void> => { for (let n = 0; n < 5; n += 1) await Promise.resolve(); };
+  return {
+    ids,
+    subscribe,
+    sent,
+    settle,
+    add: (row: ListRow) => { rows.set(row.id, row); handle!.changed(undefined, row.id); },
+  };
+}
+
+it('falls in a date range inclusive at both ends, and leaves out a kind with no such field', async () => {
+  const { ids } = ranged();
+  // The first row starts exactly at the lower bound and the second exactly at the upper one; both are in.
+  expect(await ids('x-ahpd-bookings://?start=2026-12-01..2026-12-31')).toEqual(['b-1', 'b-2']);
+  expect(await ids('x-ahpd-bookings://?start=..2026-12-01')).toEqual(['b-4', 'b-1']);
+  expect(await ids('x-ahpd-bookings://?start=2027-01-01..')).toEqual(['b-3']);
+  expect(await ids('x-ahpd-bookings://')).toContain('n-1');
+  expect(await ids('x-ahpd-bookings://?seats=0..')).not.toContain('n-1');
+});
+
+it('falls in a number range by size rather than as text, with an open end', async () => {
+  const { ids } = ranged();
+  // As text every seat count would sit between "10" and "20"; by size only the 12 does.
+  expect(await ids('x-ahpd-bookings://?seats=10..20')).toEqual(['b-4']);
+  // "12" reads below "5" as text, so only a numeric rule keeps both of these.
+  expect(await ids('x-ahpd-bookings://?seats=5..')).toEqual(['b-4', 'b-2']);
+});
+
+it('refuses a range whose bounds cannot be compared, and one written without both ends', async () => {
+  const { ids } = ranged();
+  await expect(ids('x-ahpd-bookings://?seats=5..abc')).rejects.toThrow(/both bounds as numbers or both as text, not 5\.\.abc/);
+  await expect(ids('x-ahpd-bookings://?start=..')).rejects.toThrow(/at least one end/);
+  await expect(ids('x-ahpd-bookings://?start=2026-12-01')).rejects.toThrow(/takes a range as from\.\.to/);
+});
+
+it('sends no change for a row that lands outside the range, and one inside it, from the same comparison', async () => {
+  const { subscribe, sent, settle, add } = ranged();
+  const uri = 'x-ahpd-bookings://?seats=10..20';
+  await subscribe(uri);
+  add({ id: 'b-5', record: { start: '2026-12-20', seats: 9 } });
+  await settle();
+  expect(sent.filter((one) => one.uri === uri)).toEqual([]);
+  add({ id: 'b-6', record: { start: '2026-12-21', seats: 11 } });
+  await settle();
+  expect(sent.filter((one) => one.uri === uri).map((one) => one.action['id'])).toEqual(['b-6']);
+});
+
+it('binds a cursor to the range it was minted for', async () => {
+  const { subscribe } = ranged({ page: 2 });
+  const first = await subscribe('x-ahpd-bookings://?seats=2..12');
+  expect((first['records'] as { id: string }[]).map((one) => one.id)).toEqual(['b-4', 'b-1']);
+  const cursor = encodeURIComponent(String(first['nextCursor']));
+  await expect(subscribe(`x-ahpd-bookings://?seats=4..12&cursor=${cursor}`)).rejects.toThrow(/not one a page/);
+  const same = await subscribe(`x-ahpd-bookings://?seats=2..12&cursor=${cursor}`);
+  expect((same['records'] as { id: string }[]).map((one) => one.id)).toEqual(['b-2', 'b-3']);
+});

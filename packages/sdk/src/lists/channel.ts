@@ -25,9 +25,10 @@ import type { ProcessesServing } from './processes.js';
 import { absentResource, asFile } from '../resources/records.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { refusalOf } from './refusal.js';
+import { withinListRange } from './range.js';
 import { reason } from '../utils/values.js';
 import type { ChannelOperation, Operation, OperationStatus } from '../types/kinds.js';
-import type { ListInstance, ListQuery, ListRow, ProcessLifecycle, ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
+import type { ListInstance, ListQuery, ListRange, ListRow, ProcessLifecycle, ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
 import { onTeam } from '../channels/owners.js';
 import type { PluginChannel, ServedChannel } from '../types/plugin.js';
 import type { Read, ResourceProvider } from '../types/resources.js';
@@ -157,6 +158,8 @@ const queryKey = (list: ServedList, query: ListQuery): string => JSON.stringify(
   sort: query.sort ?? list.defaultSort ?? null,
   search: query.search === undefined || query.search === '' ? null : query.search,
   instances: [...(query.instances ?? [])].sort(),
+  ranges: Object.entries(query.ranges ?? {}).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([field, range]) => [field, range.from ?? null, range.to ?? null]),
 });
 
 /** The refusal a cursor gets when it is not one this list minted for this query: read again from the start. */
@@ -204,6 +207,25 @@ const readCursor = (key: Buffer, list: ServedList, query: ListQuery, size: numbe
   return { after, positions: (positions ?? []) as AskedPosition[] };
 };
 
+/**
+ * The bounds a `range` filter asks, as `from..to`, inclusive at both ends. A bound left out is open on that side. Two
+ * bounds that cannot be compared with each other — one a number, one not — are refused by name rather than guessed at
+ * (hh #42497 step 4).
+ */
+const boundsOf = (list: ServedList, field: string, value: string): ListRange => {
+  const at = value.indexOf('..');
+  if (at < 0) throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${field} takes a range as from..to, not ${value}`);
+  const from = value.slice(0, at);
+  const to = value.slice(at + 2);
+  if (from === '' && to === '') throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${field} takes a range with at least one end`);
+  const fromNumber = from !== '' && Number.isFinite(Number(from));
+  const toNumber = to !== '' && Number.isFinite(Number(to));
+  if (from !== '' && to !== '' && fromNumber !== toNumber) {
+    throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${field} takes both bounds as numbers or both as text, not ${from}..${to}`);
+  }
+  return { ...(from === '' ? {} : { from }), ...(to === '' ? {} : { to }) };
+};
+
 /** The query a list URI asks, checked against what the list declares, and the page its cursor names. */
 const queryOf = (key: Buffer, list: ServedList, uri: string): Asked => {
   const at = uri.indexOf('?');
@@ -248,8 +270,13 @@ const queryOf = (key: Buffer, list: ServedList, uri: string): Asked => {
       query.search = value;
       continue;
     }
-    if (!(list.filters ?? []).some((one) => one.field === key)) {
+    const declared = (list.filters ?? []).find((one) => one.field === key);
+    if (declared === undefined) {
       throw new RpcError(INVALID_PARAMS, `${list.channel}:// has no filter ${key}; it filters by ${(list.filters ?? []).map((one) => one.field).join(', ') || 'nothing'}`);
+    }
+    if (declared.type === 'range') {
+      query.ranges = { ...(query.ranges ?? {}), [key]: boundsOf(list, key, value) };
+      continue;
     }
     const values = value.split(',').filter((one) => one !== '');
     if (values.length > MAX_FILTER_VALUES) {
@@ -297,6 +324,12 @@ const takesPart = (list: ServedList, kind: ServedListKind, query: ListQuery): bo
     if (type === 'boolean' && schema['type'] !== 'boolean') return false;
     if (type === 'any' && schema['type'] !== 'array') return false;
   }
+  for (const field of Object.keys(query.ranges ?? {})) {
+    const schema = fieldOf(kind, field);
+    const type = list.filters?.find((one) => one.field === field)?.type;
+    if (schema === undefined) return false;
+    if (type === 'range' && schema['type'] !== 'string' && schema['type'] !== 'number' && schema['type'] !== 'integer') return false;
+  }
   if (query.search !== undefined && !(list.search ?? []).some((field) => fieldOf(kind, field) !== undefined)) return false;
   if (query.sort !== undefined && fieldOf(kind, query.sort.replace(/^-/, '')) === undefined) return false;
   return true;
@@ -318,6 +351,9 @@ const matches = (list: ServedList, row: ListRow, query: ListQuery): boolean => {
       continue;
     }
     if (!values.includes(String(held))) return false;
+  }
+  for (const [field, range] of Object.entries(query.ranges ?? {})) {
+    if (!withinListRange(row.record[field], range)) return false;
   }
   if (query.search !== undefined && query.search !== '') {
     const text = query.search.toLowerCase();

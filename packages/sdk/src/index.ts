@@ -179,6 +179,7 @@ export { invokeOperation, kindOffers, kindOperations, OPERATION_COMMAND, OPERATI
 export type { InvokeOperationOptions, KindOperationsOptions, KindShape, OperationCaller, OperationChannel } from './kinds/operations.js';
 export { listChannel, servedList } from './lists/channel.js';
 export { LIST_REFUSAL, listRefusal, refusalOf } from './lists/refusal.js';
+export { withinListRange } from './lists/range.js';
 export type { ListRefusalDetail } from './lists/refusal.js';
 export { PROCESS_STOP, PROCESSES, PROCESSES_SCHEME, processesChannel, processUri, servedProcesses } from './lists/processes.js';
 export type { ProcessesServing, ServedProcess } from './lists/processes.js';

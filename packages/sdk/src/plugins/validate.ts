@@ -1192,7 +1192,7 @@ const LIST_FILTER_STEPS: Readonly<Record<string, string | undefined>> = {
   value: undefined,
   any: undefined,
   boolean: undefined,
-  range: 'a later step of lists, which builds range filters',
+  range: undefined,
   uri: 'a later step of lists, which builds uri filters and relations',
 };
 
@@ -1201,9 +1201,10 @@ const LIST_FILTER_STEPS: Readonly<Record<string, string | undefined>> = {
  *
  * The name is a slug a plugin may name a scheme with, because it is the
  * scheme of one row and the subject of the list's grants. The channel is an
- * extension scheme, `x-` and more. A `range` or `uri` filter is refused with
- * the step that builds it, so a declaration written for later says so at load
- * rather than being served half.
+ * extension scheme, `x-` and more. A `uri` filter is refused with the step that
+ * builds it, so a declaration written for later says so at load rather than
+ * being served half; `range` is built, and a query asks it as `from..to`
+ * (hh #42497 step 4).
  */
 export const checkList = (value: unknown, by: string): string => {
   const method = 'registerList';

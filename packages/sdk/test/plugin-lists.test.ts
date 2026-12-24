@@ -64,9 +64,10 @@ describe('registerList', () => {
     expect(() => host.registerList(todoList({ name: 'todo-m', page: { size: 1001 } }))).toThrow(/registerList.*page.*size/);
   });
 
-  it('refuses a range or uri filter, naming the step that builds it, and accepts a scalar value filter', () => {
+  it('refuses a uri filter, naming the step that builds it, and accepts a range or scalar value filter', () => {
     const { host } = pluginHost('alpha', context());
-    expect(() => host.registerList(todoList({ filters: [{ field: 'createdAt', type: 'range' }] }))).toThrow(/filter createdAt.*range waits/);
+    // hh #42497 step 4: a range filter is built, so a declaration of one loads; uri still names the step that builds it.
+    expect(() => host.registerList(todoList({ filters: [{ field: 'createdAt', type: 'range' }] }))).not.toThrow();
     expect(() => host.registerList(todoList({ filters: [{ field: 'client', type: 'uri', channel: 'x-ahpd-clients' }] }))).toThrow(/filter client.*uri waits/);
     expect(() => host.registerList(todoList({ filters: [{ field: 'done', type: 'colour' as never }] }))).toThrow(/filter done type/);
     expect(() => host.registerList(todoList({ name: 'todo-v', filters: [{ field: 'address', type: 'value' }] }))).not.toThrow();

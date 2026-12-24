@@ -25,8 +25,14 @@ import type { Principal } from './users.js';
  * (an `array`): a row matches when any one of its values is among those asked,
  * so a row listed in two places answers a query for either (hh #42498). Each
  * values filter (`enum`, `value`, `any`) accepts at most 100 values per query.
- * `range` and `uri` are named so a declaration reads as the brief writes it;
- * they are refused until the step that builds them.
+ * `range` matches a field whose value falls inside bounds a query asks as
+ * `from..to`, inclusive at both ends, either end left open (`..to`, `from..`).
+ * One comparison rule serves the host's own matcher and a kind that pages at
+ * its source: numbers compare by size when the value and both bounds are
+ * numbers, anything else compares as text by code unit, so a date is written
+ * as an ISO string with both bounds reading the same way (hh #42497 step 4).
+ * `uri` is named so a declaration reads as the brief writes it; it is refused
+ * until the step that builds it.
  */
 export type ListFilterType = 'enum' | 'value' | 'any' | 'range' | 'uri' | 'boolean';
 
@@ -40,6 +46,18 @@ export interface ListFilter {
   type: ListFilterType;
   /** For a `uri` filter, the channel its picker lists. */
   channel?: string;
+}
+
+/**
+ * The bounds a `range` filter asks for, inclusive at both ends. A bound left
+ * out is open on that side. A row whose value is missing never falls in a
+ * range. Numbers compare by size when the value and both bounds are numbers,
+ * and everything else compares as text by code unit — so a date is an ISO
+ * string and both of its bounds are written the same way.
+ */
+export interface ListRange {
+  from?: string;
+  to?: string;
 }
 
 /** What `registerList` is given. */
@@ -80,11 +98,13 @@ export interface ListDeclaration {
 
 /**
  * What a query of a list asks of each kind: the filters set, by field, each
- * with the values any of which a row may have; the free text; and the sort,
- * with `-` for descending.
+ * with the values any of which a row may have; the ranges set, by field; the
+ * free text; and the sort, with `-` for descending.
  */
 export interface ListQuery {
   filters: Record<string, string[]>;
+  /** The ranges asked for, by field, beside the values: a row matches when its value falls inside every one. */
+  ranges?: Record<string, ListRange>;
   /** In an instance list, the instances asked for; the host asks each kind once per instance, so a kind may leave this unread. */
   instances?: string[];
   search?: string;
@@ -102,7 +122,7 @@ export interface ListQuery {
   /**
    * The page asked for when the list declares one: at most `size` rows after
    * `after` in the query's order. A kind that keeps its rows elsewhere pages
-   * at its source with it. Apply the query's filters before limiting rows.
+   * at its source with it. Apply the query's filters and ranges before limiting rows.
    * Order numbers numerically and text by code unit, with missing values
    * last in ascending order. Break ties by id in code-unit order regardless
    * of sort direction, and return rows strictly after `after`. An in-memory
