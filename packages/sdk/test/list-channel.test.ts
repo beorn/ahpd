@@ -963,3 +963,67 @@ it('binds a cursor to the range it was minted for', async () => {
   const same = await subscribe(`x-ahpd-bookings://?seats=2..12&cursor=${cursor}`);
   expect((same['records'] as { id: string }[]).map((one) => one.id)).toEqual(['b-2', 'b-3']);
 });
+
+/*
+ * Two shapes the review of step 4 named, which answered wrongly without a word: a field that may be empty, declared
+ * with `null` among its types, and a bound written as text against a field that only holds numbers.
+ */
+/** One kind over one field, so a range can be asked of a schema only that case has. */
+function edged(schema: Record<string, unknown>, rows: ListRow[], type: 'range' | 'value' = 'range') {
+  const { host: plugin, contribution } = pluginHost('edge', context());
+  plugin.registerList({ name: 'thing', channel: 'x-ahpd-things', title: 'Things', filters: [{ field: 'v', type }], sorts: ['v'], defaultSort: 'v' });
+  plugin.registerKind({
+    channel: 'x-ahpd-things',
+    name: 'thing',
+    title: 'Thing',
+    schema: { type: 'object', properties: { v: schema } },
+    rows: { list: () => rows, read: (id) => rows.find((one) => one.id === id) },
+    invoke: () => undefined,
+  });
+  const folded = foldHostOptions({ path: root, agents: [] }, [contribution]);
+  const channel = folded.options.channels!['x-ahpd-things'] as ServedChannel;
+  channel.publish = () => {};
+  channel.subscribers = () => [];
+  const ids = async (query: string): Promise<string[]> =>
+    ((await channel.channel.snapshot(`x-ahpd-things://?${query}`, undefined, 'c1') as { records: { id: string }[] }).records).map((one) => one.id);
+  return { problems: folded.problems, ids };
+}
+
+it('takes part for a field that may be empty, and leaves its missing values out of the range', async () => {
+  // `['string', 'null']` is how a date that may be empty is declared, so the type is read without the `null`.
+  const { ids, problems } = edged({ type: ['string', 'null'] }, [
+    { id: 'dated', record: { v: '2026-12-05' } },
+    { id: 'null', record: { v: null } },
+    { id: 'absent', record: {} },
+  ]);
+  expect(problems).toEqual([]);
+  expect(await ids('v=2026-12-01..2026-12-31')).toEqual(['dated']);
+});
+
+it('takes part under a value filter for the same field that may be empty, which had the gap from before step 4', async () => {
+  const { ids } = edged({ type: ['string', 'null'] }, [
+    { id: 'dated', record: { v: '2026-12-05' } },
+    { id: 'none', record: { v: null } },
+  ], 'value');
+  expect(await ids('v=2026-12-05')).toEqual(['dated']);
+});
+
+it('leaves out a kind whose field holds only numbers when a bound is text, rather than answering every row', async () => {
+  const { ids } = edged({ type: 'number' }, [{ id: 'two', record: { v: 2 } }, { id: 'twelve', record: { v: 12 } }]);
+  // "2" and "12" both read below "2026" as text, so comparing the bounds as text would answer both rows.
+  expect(await ids('v=..2026-12-31')).toEqual([]);
+  // A number bound takes part as before: by size both rows are at or above 1.
+  expect([...(await ids('v=1..'))].sort()).toEqual(['twelve', 'two']);
+});
+
+it('reads an empty or blank text as no number, so it neither falls in a number range nor is the bound 0', async () => {
+  const { ids } = edged({ type: 'string' }, [
+    { id: 'empty', record: { v: '' } },
+    { id: 'blank', record: { v: ' ' } },
+    { id: 'three', record: { v: '3' } },
+  ]);
+  expect(await ids('v=0..5')).toEqual(['three']);
+  // A bound of an encoded space is not the number 0 either, so the two bounds no longer compare and it is refused.
+  const numbers = edged({ type: 'number' }, [{ id: 'two', record: { v: 2 } }]);
+  await expect(numbers.ids('v=%20..5')).rejects.toThrow(/both bounds as numbers or both as text/);
+});

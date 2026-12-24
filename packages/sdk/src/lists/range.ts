@@ -9,6 +9,13 @@ import type { ListRange } from '../types/lists.js';
 /** Whether a value is absent: a missing value never falls in a range. */
 const missing = (value: unknown): boolean => value === undefined || value === null;
 
+/** The number a value or bound is, or nothing: an empty or blank text is not the number 0. */
+export const numberOf = (value: unknown): number | undefined => {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return undefined;
+  const held = Number(value);
+  return Number.isFinite(held) ? held : undefined;
+};
+
 /** Text compares by code unit, so a date written as an ISO string reads in time order. */
 const byCodeUnit = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 
@@ -19,11 +26,11 @@ const byCodeUnit = (left: string, right: string): number => (left < right ? -1 :
  */
 export const withinListRange = (value: unknown, range: ListRange): boolean => {
   if (missing(value)) return false;
-  const held = typeof value === 'boolean' ? undefined : Number(value);
-  if (held !== undefined && Number.isFinite(held)) {
-    const from = range.from === undefined ? undefined : Number(range.from);
-    const to = range.to === undefined ? undefined : Number(range.to);
-    if ((from === undefined || Number.isFinite(from)) && (to === undefined || Number.isFinite(to))) {
+  const held = numberOf(value);
+  if (held !== undefined) {
+    const from = numberOf(range.from);
+    const to = numberOf(range.to);
+    if ((range.from === undefined || from !== undefined) && (range.to === undefined || to !== undefined)) {
       if (from !== undefined && held < from) return false;
       if (to !== undefined && held > to) return false;
       return true;

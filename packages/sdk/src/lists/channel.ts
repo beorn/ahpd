@@ -25,7 +25,7 @@ import type { ProcessesServing } from './processes.js';
 import { absentResource, asFile } from '../resources/records.js';
 import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { refusalOf } from './refusal.js';
-import { withinListRange } from './range.js';
+import { numberOf, withinListRange } from './range.js';
 import { reason } from '../utils/values.js';
 import type { ChannelOperation, Operation, OperationStatus } from '../types/kinds.js';
 import type { ListInstance, ListQuery, ListRange, ListRow, ProcessLifecycle, ServedList, ServedListKind, ServedListOperation } from '../types/lists.js';
@@ -218,8 +218,8 @@ const boundsOf = (list: ServedList, field: string, value: string): ListRange => 
   const from = value.slice(0, at);
   const to = value.slice(at + 2);
   if (from === '' && to === '') throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${field} takes a range with at least one end`);
-  const fromNumber = from !== '' && Number.isFinite(Number(from));
-  const toNumber = to !== '' && Number.isFinite(Number(to));
+  const fromNumber = numberOf(from) !== undefined;
+  const toNumber = numberOf(to) !== undefined;
   if (from !== '' && to !== '' && fromNumber !== toNumber) {
     throw new RpcError(INVALID_PARAMS, `${list.channel}:// filter ${field} takes both bounds as numbers or both as text, not ${from}..${to}`);
   }
@@ -313,6 +313,11 @@ const fieldOf = (kind: ServedListKind, field: string): Record<string, unknown> |
   return typeof held === 'object' && held !== null ? held as Record<string, unknown> : undefined;
 };
 
+/** The types a field's schema names, one or a list of them, without `null`: a nullable field still has its type. */
+const typesOf = (schema: Record<string, unknown>): unknown[] => [schema['type']].flat().filter((one) => one !== 'null');
+const SCALARS: readonly unknown[] = ['string', 'number', 'integer'];
+const scalar = (schema: Record<string, unknown>): boolean => typesOf(schema).length > 0 && typesOf(schema).every((one) => SCALARS.includes(one));
+
 /** Whether a kind takes part in a query: it has each filter's field with the filter's type, a search field, and the field asked to sort by. */
 const takesPart = (list: ServedList, kind: ServedListKind, query: ListQuery): boolean => {
   for (const field of Object.keys(query.filters)) {
@@ -320,15 +325,17 @@ const takesPart = (list: ServedList, kind: ServedListKind, query: ListQuery): bo
     const type = list.filters?.find((one) => one.field === field)?.type;
     if (schema === undefined) return false;
     if (type === 'enum' && !Array.isArray(schema['enum'])) return false;
-    if (type === 'value' && schema['type'] !== 'string' && schema['type'] !== 'number' && schema['type'] !== 'integer') return false;
+    if (type === 'value' && !scalar(schema)) return false;
     if (type === 'boolean' && schema['type'] !== 'boolean') return false;
     if (type === 'any' && schema['type'] !== 'array') return false;
   }
-  for (const field of Object.keys(query.ranges ?? {})) {
+  for (const [field, range] of Object.entries(query.ranges ?? {})) {
     const schema = fieldOf(kind, field);
     const type = list.filters?.find((one) => one.field === field)?.type;
     if (schema === undefined) return false;
-    if (type === 'range' && schema['type'] !== 'string' && schema['type'] !== 'number' && schema['type'] !== 'integer') return false;
+    if (type === 'range' && !scalar(schema)) return false;
+    // A bound that is text cannot be compared with a field that only holds numbers.
+    if (!typesOf(schema).includes('string') && [range.from, range.to].some((one) => one !== undefined && numberOf(one) === undefined)) return false;
   }
   if (query.search !== undefined && !(list.search ?? []).some((field) => fieldOf(kind, field) !== undefined)) return false;
   if (query.sort !== undefined && fieldOf(kind, query.sort.replace(/^-/, '')) === undefined) return false;
