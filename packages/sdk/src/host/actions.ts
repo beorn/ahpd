@@ -443,6 +443,19 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
        * the daemon holds.
        */
       const said: Record<string, unknown> = {};
+      /*
+       * `trustedFolders` is the host owner's own setting and never a client's:
+       * a push that names it is not applied, and the echo carries what the host
+       * holds, as a daemon key's echo carries the port's answer. Said back
+       * rather than refused, because the settings editor re-pushes every
+       * property it draws on a save, and a refusal would fail a save that
+       * changed something else.
+       */
+      if (Object.hasOwn(config, 'trustedFolders') || action.replace === true) {
+        const held = rootConfig.trustedFolders;
+        if (held === undefined) delete said.trustedFolders;
+        else said.trustedFolders = held;
+      }
       /**
        * The host's own half, applied and echoed.
        *
@@ -490,7 +503,7 @@ export function createActions(ctx: HostContext, conn: ConnectionContext): Action
          * https://github.com/microsoft/vscode/blob/a4e689ae13ef7a1fe9b515656b51c9be7c274294/src/vs/platform/agentHost/node/agentHostStateManager.ts#L2881-L2899
          * https://github.com/microsoft/vscode/blob/8fb60541db0e1a371ea40157e0f58951ae4a485d/src/vs/sessions/contrib/providers/agentHost/browser/agentHostSettingsFileSystemProvider.ts#L52-L67
          */
-        const ours = Object.fromEntries(Object.entries(config).filter(([key]) => !daemonKey(key) && key !== RESTART_KEY));
+        const ours = Object.fromEntries(Object.entries(config).filter(([key]) => !daemonKey(key) && key !== RESTART_KEY && key !== 'trustedFolders'));
         const into = (target: Record<string, unknown>, from: Record<string, unknown>): void => {
           for (const [key, value] of Object.entries(from)) {
             // `undefined` is how a key is taken back, and JSON has no such

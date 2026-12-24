@@ -139,9 +139,10 @@ const about = (told: Told, folder: string): boolean | undefined =>
  * when the host asks it a question, which is where a trust question lands.
  */
 function serving({
-  store, automations = false, listed = false, people = true, worktrees, worktreesRoot, folders = [...FOLDERS], answer = () => ({}), unattended,
+  store, automations = false, listed = false, people = true, worktrees, worktreesRoot, folders = [...FOLDERS], answer = () => ({}), unattended, rootConfigStore,
 }: {
   store?: SessionStore;
+  rootConfigStore?: { read(): Record<string, unknown>; write(values: Record<string, unknown>): void };
   unattended?: boolean;
   automations?: boolean;
   listed?: boolean;
@@ -161,6 +162,7 @@ function serving({
     ...(worktrees === undefined ? {} : { worktrees }),
     ...(worktreesRoot === undefined ? {} : { worktreesRoot }),
     ...(unattended === undefined ? {} : { unattendedAutoApprove: unattended }),
+    ...(rootConfigStore === undefined ? {} : { rootConfigStore }),
   });
   /** Everything the host put to a client, which is where a trust question lands. */
   const asked: { method: string; params: unknown }[] = [];
@@ -686,4 +688,77 @@ describe('the folders a window vouched for, read as the folders they name', () =
     // And one bad entry beside a good one does not take the good one with it.
     expect(trusted(inside, { enabled: true, trustedUris: ['file://elsewhere/a', uriOf(inside)] })).toBe(true);
   });
+});
+
+/*
+ * The person who runs this computer allows one folder in the host's own
+ * config, and that folder is trusted with no window connected at all - which
+ * is the Hightea case, where no client of ours can push `workspaceTrust`.
+ * Exact folder only: what @cpo's words ask for is "only that folder, never the
+ * whole computer", so a folder under it and one beside it are not it.
+ */
+it('trusts the folder the host owner allowed, as itself and no folder under it', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A] }), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await opening(bo, 'owner-one', A);
+  await settle();
+  expect(about(host.told(), A)).toBe(true);
+  await opening(bo, 'owner-under', AB);
+  await settle();
+  expect(about(host.told(), AB)).toBe(false);
+  await opening(bo, 'owner-beside', B);
+  await settle();
+  expect(about(host.told(), B)).toBe(false);
+});
+
+/** The red control for the case above: the same tree, the key taken out. */
+it('is untrusted with the key taken out of the store', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({}), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await opening(bo, 'owner-one', A);
+  await settle();
+  expect(about(host.told(), A)).toBe(false);
+});
+
+/*
+ * A folder inside the trusted one that is a link out of it is the folder
+ * outside, because both sides are read as what they name, links followed.
+ */
+it('refuses a folder whose link leads out of the trusted one', async () => {
+  const out = join(A, 'out');
+  symlinkSync(B, out);
+  const host = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A] }), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await opening(bo, 'owner-link', out);
+  await settle();
+  // Read as the folder it names, the link is B, and B is not the folder the
+  // owner allowed.
+  expect(about(host.told(), B)).toBe(false);
+});
+
+/*
+ * Only the owner's terminal writes the key. A client's push naming it is not
+ * applied, and the echo carries what the host holds, as a daemon key's echo
+ * carries the port's answer - a settings editor re-pushes every property it
+ * draws on a save, so this is said back rather than refused.
+ */
+it('does not take the owner\'s folders from a client push, and says back what the host holds', async () => {
+  const host = serving({ rootConfigStore: { read: () => ({ trustedFolders: [A] }), write: () => {} } });
+  const bo = await host.signedIn('bo');
+  await settle();
+  await bo.handle({
+    method: 'dispatchAction',
+    params: { channel: ROOT, action: { type: 'root/configChanged', config: { trustedFolders: [B] } } },
+  });
+  await settle();
+  // The pushed folder is not trusted, and the owner's still is.
+  await opening(bo, 'owner-pushed', B);
+  await settle();
+  expect(about(host.told(), B)).toBe(false);
+  await opening(bo, 'owner-held', A);
+  await settle();
+  expect(about(host.told(), A)).toBe(true);
+  // What the root says is what the host holds, not what the client sent.
+  const root = (await bo.handle({ method: 'subscribe', params: { channel: ROOT } })) as { snapshot: { state: { config: { values: Record<string, unknown> } } } };
+  expect(root.snapshot.state.config.values.trustedFolders).toEqual([A]);
 });

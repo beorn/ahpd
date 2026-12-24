@@ -843,7 +843,7 @@ export function createRoot(ctx: HostContext): Root {
   const keptOnReplace = (pushed: Record<string, unknown>): Record<string, unknown> => {
     const held = (ctx.stateOf(ROOT)?.config as { values?: Bag } | undefined)?.values ?? {};
     return Object.fromEntries(Object.entries(held)
-      .filter(([key]) => !Object.hasOwn(pushed, key) && (daemonKey(key) || isAccountKey(key) || key === RESTART_KEY)));
+      .filter(([key]) => !Object.hasOwn(pushed, key) && (daemonKey(key) || isAccountKey(key) || key === RESTART_KEY || key === 'trustedFolders')));
   };
 
   const changesNothing = (config: Record<string, unknown>, replace: boolean): boolean => {
