@@ -114,26 +114,28 @@ const operation = (id: string, label: string, description: string, scopes: strin
   id, kind: SUBJECT, label, description, scopes, grant: `${SUBJECT}:${id}`, status: 'idle', ...(input === undefined ? {} : { input }),
 });
 
+const legacySeen = { type: 'string', description: 'Accepted for compatibility and ignored.' };
+
 /** The operations, each under the grant named for it (@cto 4b13c0d6). */
 export const OPERATIONS: readonly ServiceOperation[] = [
   operation('put', 'Put a service', 'Creates or changes one service in this machine\'s own file, against the version read.', ['list'],
-    schema({ service: { type: 'object' }, ifVersion: { type: 'string' }, seen: { type: 'string' },
+    schema({ service: { type: 'object' }, ifVersion: { type: 'string' }, seen: legacySeen,
       wrapper: { ...schema({ installed: { type: 'string' } }, ['installed']), additionalProperties: false },
     }, ['service', 'ifVersion'])),
   operation('remove', 'Remove a service', 'Takes one service out of this machine\'s own file, against the version read.', [SUBJECT],
-    schema({ ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['ifVersion'])),
+    schema({ ifVersion: { type: 'string' }, seen: legacySeen }, ['ifVersion'])),
   // #38276 Arc B (@cto 82511412): a deploy-only row is its own pair of operations, because put's input and checks are a
   // process's (command, wrapper, landing). A new or changed declaration asks the same switch as put (hh #48748). They are gated by put's and remove's own grants, so whoever may
   // put or remove a service may put or remove a row, and nobody else. A row is no snapshot row, so its name is input.
   { ...operation('put-deploy', 'Put a deploy-only row', 'Creates or replaces one deploy-only row under x-hh-deploys: in this machine\'s own file, against the version read.', ['list'],
-    schema({ name: { type: 'string' }, row: { type: 'object' }, ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['name', 'row', 'ifVersion'])), grant: `${SUBJECT}:put` },
+    schema({ name: { type: 'string' }, row: { type: 'object' }, ifVersion: { type: 'string' }, seen: legacySeen }, ['name', 'row', 'ifVersion'])), grant: `${SUBJECT}:put` },
   { ...operation('remove-deploy', 'Remove a deploy-only row', 'Takes one deploy-only row out of x-hh-deploys: in this machine\'s own file, against the version read.', ['list'],
-    schema({ name: { type: 'string' }, ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['name', 'ifVersion'])), grant: `${SUBJECT}:remove` },
+    schema({ name: { type: 'string' }, ifVersion: { type: 'string' }, seen: legacySeen }, ['name', 'ifVersion'])), grant: `${SUBJECT}:remove` },
   operation('start', 'Start', 'Starts one process under this machine\'s process-compose.', [SUBJECT]),
   operation('stop', 'Stop', 'Stops one process under this machine\'s process-compose.', [SUBJECT]),
   operation('restart', 'Restart', 'Restarts one process under this machine\'s process-compose.', [SUBJECT]),
   operation('accept', 'Accept the files', 'Accepts the -f files as they are now, pinned to the hashes the listing gave, so drift stops alerting on an edit made outside the driver. Writes no file and changes nothing running.', ['list'],
-    schema({ hashes: { type: 'object' }, seen: { type: 'object' } }, ['hashes'])),
+    schema({ hashes: { type: 'object' }, seen: { ...legacySeen, type: 'object' } }, ['hashes'])),
 ];
 
 /** One service as the channel shows it. */

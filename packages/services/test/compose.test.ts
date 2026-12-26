@@ -256,7 +256,7 @@ it('a store path missing at start is reported, and a later path the file names i
   finally { process.env.PATH = path; }
 });
 
-describe('ifVersion (rule: a stale write is refused with the difference, never merged)', () => {
+describe('ifVersion (a stale write is refused, never merged)', () => {
   it('keeps another writer out until the first writer finishes its reload', async () => {
     writeFileSync(local, 'processes:\n  web:\n    command: one\n  worker:\n    command: two\n');
     const baseVersion = version();
@@ -333,24 +333,44 @@ describe('ifVersion (rule: a stale write is refused with the difference, never m
     expect(read()).toBe('processes:\n  web:\n    command: one\n');
   });
 
-  // @cto 7af7ed84: hand-written plain environment values may be secrets, and the diff goes off the machine.
-  it('answers a remote caller a diff with every plain environment value blanked, and logs only the blanked diff', async () => {
+  it('shows a remembered change only in the local diff and keeps it out of the entire stale log entry', async () => {
     const before = 'processes:\n  web:\n    command: one\n    environment:\n      - DB_PASSWORD=hunter2\n    env_cmds:\n      TOKEN: "cat /secret"\n';
     writeFileSync(local, before);
     const read1 = version();
-    const after = before.replace('command: one', 'command: two').replace('hunter2', 'hunter3');
+    const after = '# private-comment\nlabels: [private-label]\n' + before.replace('hunter2', 'hunter3');
     writeFileSync(local, after);
     const remote = await putService(machine, REMOTE, { service: { name: 'web', cwd: '/srv' }, ifVersion: read1, seen: before });
     expect(remote).toMatchObject({ ok: false, code: 'STALE_VERSION' });
     if (remote.ok) return;
-    expect(remote.diff).toContain('+    command: two');
-    expect(remote.diff).toContain('DB_PASSWORD=<plain value>');
+    expect(JSON.stringify([remote, logLines()])).not.toMatch(/private-comment|private-label/);
+    expect(remote.diff).toBeUndefined();
+    expect(remote.message).toContain('read it again');
     expect(remote.message).not.toMatch(/hunter|cat \/secret/);
     const local1 = await putService(machine, LOCAL_ONLY, { service: { name: 'web', cwd: '/srv' }, ifVersion: read1, seen: before });
     if (local1.ok) throw new Error('expected a refusal');
     expect(local1.diff).toContain('DB_PASSWORD=hunter3');
-    expect(readFileSync(machine.changeLog, 'utf8')).not.toMatch(/hunter|cat \/secret/);
+    expect(local1.diff).toContain('private-comment');
+    expect(local1.diff).toContain('private-label');
+    expect(local1.message).toBe(remote.message);
+    expect(readFileSync(machine.changeLog, 'utf8')).not.toMatch(/hunter|cat \/secret|private-comment|private-label/);
     expect(read()).toBe(after);
+  });
+
+  it.each([REMOTE, LOCAL_ONLY])('ignores a supplied empty version from $principal', async (caller) => {
+    writeFileSync(local, '# private-comment\nprocesses:\n  web:\n    command: one\n');
+    const answer = await removeService(machine, caller, { name: 'web', ifVersion: sha(''), seen: '' });
+    expect(answer).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+    expect(answer).not.toHaveProperty('diff');
+    expect(JSON.stringify([answer, logLines()])).not.toContain('private-comment');
+  });
+
+  it('cannot use a remembered version of the base file for the local file', async () => {
+    writeFileSync(local, 'processes:\n  web:\n    command: one\n');
+    const shown = listServices(machine);
+    if (!shown.ok) throw new Error(shown.message);
+    const answer = await removeService(machine, LOCAL_ONLY, { name: 'web', ifVersion: shown.hashes[base]! });
+    expect(answer).toMatchObject({ ok: false, code: 'STALE_VERSION' });
+    expect(answer).not.toHaveProperty('diff');
   });
 });
 
@@ -632,7 +652,7 @@ describe('acknowledge (@cto 876bcedd: pinned to the hashes shown, logged, change
     expect(line['refused']).toBeUndefined();
   });
 
-  it('refuses a file changed since it was shown, with the difference blanked for a remote caller, and records nothing', () => {
+  it('refuses a changed file, shows only a local caller the difference, and records nothing', () => {
     writeFileSync(local, 'processes:\n  web:\n    command: one\n    environment:\n      - DB_PASSWORD=hunter2\n');
     const shown = listServices(machine);
     if (!shown.ok) throw new Error(shown.message);
@@ -641,7 +661,7 @@ describe('acknowledge (@cto 876bcedd: pinned to the hashes shown, logged, change
     const remote = acknowledgeFiles(machine, REMOTE, { hashes: shown.hashes }, (file) => recorded.push(file));
     expect(remote).toMatchObject({ ok: false, code: 'STALE_VERSION' });
     if (remote.ok) return;
-    expect(remote.diff).toContain('+    command: two');
+    expect(remote.diff).toBeUndefined();
     expect(remote.message).not.toMatch(/hunter/);
     const person = acknowledgeFiles(machine, LOCAL_ONLY, { hashes: shown.hashes }, (file) => recorded.push(file));
     if (person.ok) throw new Error('expected a refusal');
@@ -712,7 +732,7 @@ describe('the change log by byte position (#38277, @cto 720ff22b: whole lines, t
     return answer;
   };
 
-  it('carries the lines a stale put logged with its diff blanked at the source, never a plain env value (@cto c89ade9c)', async () => {
+  it('backs up a stale refusal without file text', async () => {
     const withValue = 'processes:\n  web:\n    command: one\n    environment:\n      - DB_PASSWORD=hunter2\n';
     writeFileSync(local, withValue);
     const read1 = version();

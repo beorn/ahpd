@@ -363,7 +363,7 @@ describe('the operations, through invokeOperation', () => {
     }
   });
 
-  it('answers a driver refusal as an RpcError carrying its code and difference, and records no write', async () => {
+  it('answers a driver refusal as an RpcError carrying its code, and records no write', async () => {
     const made = host();
     apply(made.served, options());
     const stale = { channel: CHANNEL, operationId: 'put', input: { service: { name: 'web', cwd: '/srv' }, ifVersion: 'f'.repeat(64) } };
