@@ -299,35 +299,41 @@ describe.skipIf(!posix)('a program the folder names', () => {
     expect(await ran(['status', '--porcelain'])).toMatchObject({ bare: true, host: false });
   });
 
-  /** A submodule, or one inside a submodule, that names the program as its own filter, with a file git has to read again. */
-  const nest = (where: string, levels: number): void => {
+  /** A submodule, or one inside a submodule, that names the program as its own filter. Answers its file. */
+  const nest = (where: string, levels: number): string => {
     const inner = join(where, 'in');
     const far = `${dir}.far`;
     if (!existsSync(far)) gitSync(['clone', '-q', '--bare', dir, far]);
     gitSync(['-c', 'protocol.file.allow=always', '-C', where, 'submodule', 'add', '-q', far, 'in']);
-    if (levels > 1) nest(inner, levels - 1);
+    let file = join(inner, 'f.txt');
+    if (levels > 1) file = nest(inner, levels - 1);
     else {
       gitSync(['-C', inner, 'config', 'filter.x.clean', program]);
       writeFileSync(join(inner, '.gitattributes'), '* filter=x\n');
-      utimesSync(join(inner, 'f.txt'), 1, 1);
     }
     // The commit it has now, or git sees a change without a look inside.
     gitSync(['-C', where, 'add', 'in']);
     gitSync(['-C', where, 'commit', '-qm', 'in']);
+    return file;
+  };
+
+  /** `ran`, with a file that git has to read again: the preparation's own git has noted how it was. */
+  const ranOver = (file: string, args: string[]): ReturnType<typeof ran> => {
+    utimesSync(file, 1, 1);
+    return ran(args);
   };
 
   it.each([1, 2].flatMap((levels) => [
     ['add', '-A'], ['status', '--porcelain', '--ignore-submodules=none'], ['diff', 'HEAD', '--ignore-submodules=none'], ['rm', '-q', '--cached', 'in'], ['stash', 'push', '-q'],
   ].map((args) => ({ levels, args, called: args.join(' ') }))))('does not run for $called where a repository $levels down names it', async ({ levels, args }) => {
-    nest(dir, levels);
-    expect(await ran(args)).toMatchObject({ bare: true, host: false });
+    expect(await ranOver(nest(dir, levels), args)).toMatchObject({ bare: true, host: false });
   });
 
   it('does not run for a checkout of the branch that holds the nested repository', async () => {
-    nest(dir, 1);
+    const file = nest(dir, 1);
     gitSync(['-C', dir, 'commit', '-qam', 'two']);
     gitSync(['-C', dir, 'switch', '-qc', 'without', 'HEAD~2']);
-    expect(await ran(['checkout', 'main'])).toMatchObject({ bare: true, host: false });
+    expect(await ranOver(file, ['checkout', 'main'])).toMatchObject({ bare: true, host: false });
   });
 
   it('ends a look at a nested repository that leads back to the folder', async () => {
