@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -258,9 +258,14 @@ describe.skipIf(!posix)('a program the folder names', () => {
     }
   });
 
-  /** Whether the program ran under a bare git, and whether it ran under the host's. */
+  /**
+   * Whether the program ran under a bare git, and whether it ran under the host's.
+   * The bare one has a copy: a merge it has done leaves the host's nothing to do.
+   */
   const ran = async (args: string[], input?: string): Promise<{ bare: boolean; host: boolean; error: unknown }> => {
-    try { gitSync(['-C', dir, ...args], { stdio: 'pipe', ...(input === undefined ? {} : { input }) }); } catch { /* A program that is no real filter may fail the bare git. */ }
+    const copy = mkdtempSync(`${dir}.bare-`);
+    cpSync(dir, copy, { recursive: true });
+    try { gitSync(['-C', copy, ...args], { stdio: 'pipe', ...(input === undefined ? {} : { input }) }); } catch { /* A program that is no real filter may fail the bare git. */ }
     const bare = existsSync(marker);
     if (bare) unlinkSync(marker);
     const error = await new Promise<unknown>((done) => { runGit(dir, args, { windowsHide: true, ...(input === undefined ? {} : { input }) }, (failed) => { done(failed); }); });
