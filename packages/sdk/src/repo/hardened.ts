@@ -8,13 +8,16 @@
  * submodules is told `--ignore-submodules`.
  *
  * Hooks, an external diff, a text conversion and a signature check are off the
- * same way. A filter has a name the folder chooses, so no fixed switch reaches
- * it: the folder's filters are read first and replaced by what the person's
- * own settings say of that name, or by nothing. An agent that writes a filter
- * between that read and the run is not stopped; only running no git at all in
- * its folder is.
+ * same way, and so is the housekeeping a fetch or a merge ends with, which runs
+ * a hook the config names.
  *
- * `fetch` still takes the folder's `core.sshCommand` and remotes.
+ * A filter has a name the folder chooses, and a connection's programs may be
+ * the person's own, so no fixed switch reaches those: the folder's settings are
+ * read first and replaced by the person's own, or by git's ordinary program. A
+ * read connects too, for an object a partial clone lacks, so a subcommand that
+ * is run without that look has no network. An agent that writes a setting
+ * between the look and the run is not stopped; only running no git at all in
+ * its folder is.
  */
 
 import { execFile, spawnSync } from 'node:child_process';
@@ -24,13 +27,17 @@ import type { ExecFileException, ExecFileOptions } from 'node:child_process';
 export const GIT_HARDENED = [
   '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false',
   '-c', 'core.hooksPath=/dev/null', '-c', 'log.showSignature=false',
+  '-c', 'protocol.ext.allow=never', '-c', 'maintenance.auto=false',
 ] as const;
 
 /** The subcommands that would run a diff program or a text conversion the folder names. */
-const SHOWS_CONTENT = new Set(['diff', 'show']);
+const SHOWS_CONTENT = new Set(['diff', 'log', 'show']);
+
+/** The far end's program, which git takes from the first setting it reads, so that no later one replaces the folder's. */
+const FAR_PROGRAM: Record<string, string> = { fetch: '--upload-pack=git-upload-pack', push: '--receive-pack=git-receive-pack' };
 
 /** Git's own options, before the subcommand, whose value is the next argument. */
-const TAKES_VALUE = new Set(['-c', '--git-dir', '--work-tree']);
+const TAKES_VALUE = new Set(['-c', '-C', '--config-env', '--git-dir', '--work-tree']);
 
 /** Where the subcommand stands, which is past the end when there is none. */
 const subcommandAt = (args: readonly string[]): number => {
@@ -39,11 +46,14 @@ const subcommandAt = (args: readonly string[]): number => {
   return at;
 };
 
-/** The subcommands that never put a file's content through a filter; any other one is taken to. */
-const NEVER_FILTERS = new Set([
-  'branch', 'bundle', 'cat-file', 'check-ignore', 'commit-tree', 'config', 'fetch', 'for-each-ref', 'init', 'log',
-  'ls-tree', 'merge-base', 'remote', 'rev-list', 'rev-parse', 'show', 'show-ref', 'symbolic-ref', 'update-ref', 'write-tree',
+/** The subcommands that need no filter and no network. They run without the network; any other one after a look at the settings. */
+const OFFLINE = new Set([
+  'branch', 'cat-file', 'check-ignore', 'commit-tree', 'config', 'for-each-ref', 'init', 'log',
+  'ls-tree', 'merge-base', 'remote', 'rev-list', 'rev-parse', 'show-ref', 'symbolic-ref', 'update-ref', 'write-tree',
 ]);
+
+/** No fetch of a missing object. A git older than the first variable reads the second, which allows no protocol there is. */
+const NO_NETWORK = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: 'none' } as const;
 
 /** The subcommands that take `--ignore-submodules`. */
 const IGNORES_SUBMODULES = new Set(['status', 'diff', 'diff-index', 'diff-files']);
@@ -60,6 +70,7 @@ export const gitArgv = (dir: string, args: readonly string[]): string[] => {
   const added = [
     ...(subcommand !== undefined && IGNORES_SUBMODULES.has(subcommand) ? ['--ignore-submodules'] : []),
     ...(subcommand !== undefined && SHOWS_CONTENT.has(subcommand) ? ['--no-ext-diff', '--no-textconv'] : []),
+    ...(subcommand === 'fetch' || subcommand === 'push' ? [FAR_PROGRAM[subcommand] ?? ''] : []),
   ];
   const own = [...args.slice(0, at + 1), ...added, ...args.slice(at + 1)];
   // `git -C ''` runs in the current folder: a folder lost on the way here would
@@ -71,58 +82,83 @@ export const gitArgv = (dir: string, args: readonly string[]): string[] => {
   return [...GIT_HARDENED, ...noRefresh, '-C', dir, ...own];
 };
 
-/** Whose settings a filter may come from. Any other scope is the folder's. */
+/** Whose settings may name a program. Any other scope is the folder's. */
 const PERSONS_SCOPES = new Set(['system', 'global', 'command']);
 
-/** The argv that lists every filter setting in force, or nothing for a subcommand that filters nothing. */
-const filtersArgv = (dir: string, args: readonly string[]): string[] | undefined => {
+/** Every setting that names a program, as git spells the key. */
+const PROGRAMS = `^(${[
+  'filter\\..*\\.(clean|smudge|process|required)', 'merge\\..*\\.driver', 'gpg\\.(.*\\.)?(program|defaultkeycommand)',
+  'core\\.(sshcommand|gitproxy|askpass|alternaterefscommand)', 'credential\\.(.*\\.)?helper', 'remote\\..*\\.(uploadpack|vcs)',
+].join('|')})$`;
+
+/** What stands in for a folder's setting where git would try to run an empty one. */
+const ORDINARY: Record<string, string> = {
+  'core.sshcommand': 'ssh', 'gpg.program': 'gpg', 'gpg.openpgp.program': 'gpg', 'gpg.ssh.program': 'ssh-keygen', 'gpg.x509.program': 'gpgsm',
+};
+
+/** The argv that lists every program setting in force, or nothing for a subcommand that is run offline. */
+const programsArgv = (dir: string, args: readonly string[]): string[] | undefined => {
   const at = subcommandAt(args);
   const subcommand = args[at];
-  if (subcommand === undefined || NEVER_FILTERS.has(subcommand)) return undefined;
+  if (subcommand === undefined || OFFLINE.has(subcommand)) return undefined;
   if (subcommand === 'worktree' && args[at + 1] === 'list') return undefined;
-  return gitArgv(dir, [...args.slice(0, at), 'config', '--null', '--show-scope', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$']);
+  return gitArgv(dir, [...args.slice(0, at), 'config', '--null', '--show-scope', '--get-regexp', PROGRAMS]);
 };
 
 /**
- * `env` with every filter setting of the folder replaced by the person's own
- * of that name, or by nothing. In the environment rather than as `-c` pairs,
- * because a filter's name may hold the `=` a pair is split at.
+ * `env` with every program setting of the folder replaced: by git's ordinary
+ * program or none, and after that by all of the person's own in their order,
+ * since a credential helper has several values. In the environment rather than
+ * as `-c` pairs, because a name may hold the `=` a pair is split at.
+ * `leftOut` hears the name of each filter that only the folder sets.
  */
-const withoutFolderFilters = (env: NodeJS.ProcessEnv, listed: string): NodeJS.ProcessEnv => {
-  const persons = new Map<string, string>();
+const withoutFolderPrograms = (
+  env: NodeJS.ProcessEnv, args: readonly string[], listed: string, leftOut?: (filter: string) => void,
+): NodeJS.ProcessEnv => {
+  const persons: [string, string][] = [];
   const folders = new Set<string>();
   const fields = listed.split('\0');
   for (let at = 0; at + 1 < fields.length; at += 2) {
     const [key = '', ...value] = (fields[at + 1] ?? '').split('\n');
-    if (PERSONS_SCOPES.has(fields[at] ?? '')) persons.set(key, value.length === 0 ? 'true' : value.join('\n'));
+    if (PERSONS_SCOPES.has(fields[at] ?? '')) persons.push([key, value.length === 0 ? 'true' : value.join('\n')]);
     else folders.add(key);
   }
   if (folders.size === 0) return env;
+  const own: NodeJS.ProcessEnv = { ...env };
+  // Git takes the first of these it reads, so a later setting replaces neither.
+  if (folders.has('core.gitproxy')) own['GIT_PROXY_COMMAND'] ??= '';
+  if ([...folders].some((key) => key.endsWith('.uploadpack'))) {
+    const connects = ['fetch', 'push'].includes(args[subcommandAt(args)] ?? '');
+    Object.assign(own, connects ? { GIT_NO_LAZY_FETCH: '1' } : NO_NETWORK);
+  }
+  const instead = [...folders].map((key): [string, string] => [key, ORDINARY[key] ?? (key.endsWith('.required') ? 'false' : '')]);
   const before = Number(env['GIT_CONFIG_COUNT']);
   let count = Number.isSafeInteger(before) && before > 0 ? before : 0;
-  const own: NodeJS.ProcessEnv = { ...env };
-  for (const key of folders) {
+  for (const [key, value] of [...instead, ['credential.helper', ''], ...persons] as [string, string][]) {
     own[`GIT_CONFIG_KEY_${String(count)}`] = key;
-    own[`GIT_CONFIG_VALUE_${String(count)}`] = persons.get(key) ?? (key.endsWith('.required') ? 'false' : '');
+    own[`GIT_CONFIG_VALUE_${String(count)}`] = value;
     count++;
   }
   own['GIT_CONFIG_COUNT'] = String(count);
+  const filterOf = (key: string): string | undefined => /^filter\.(.*)\.(?:clean|smudge|process)$/su.exec(key)?.[1];
+  const kept = new Set(persons.map(([key]) => filterOf(key)));
+  for (const name of new Set([...folders].map(filterOf))) if (name !== undefined && !kept.has(name)) leftOut?.(name);
   return own;
 };
 
 /**
  * The environment `gitArgv(dir, args)` has to run with, for a caller that
- * starts its own `git` and waits for it. Throws when the folder's filters
- * cannot be read, since git would then run them.
+ * starts its own `git` and waits for it. Throws when the folder's settings
+ * cannot be read, since git would then run what they name.
  */
 export const gitEnvironment = (dir: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => {
-  const argv = filtersArgv(dir, args);
-  if (argv === undefined) return env;
+  const argv = programsArgv(dir, args);
+  if (argv === undefined) return { ...env, ...NO_NETWORK };
   const listed = spawnSync('git', argv, { encoding: 'utf8', env, windowsHide: true });
   if (listed.error) throw listed.error;
   // Exit 1 is git's answer for no such setting.
-  if (listed.status !== 0 && listed.status !== 1) throw new Error(`git could not list the filters of ${dir}: ${listed.stderr.trim()}`);
-  return withoutFolderFilters(env, listed.stdout);
+  if (listed.status !== 0 && listed.status !== 1) throw new Error(`git could not list the programs the settings of ${dir} name: ${listed.stderr.trim()}`);
+  return withoutFolderPrograms(env, args, listed.stdout);
 };
 
 /** Every `git` this process started through `runGit` that has not closed yet. */
@@ -161,9 +197,9 @@ export const timed = (dir: string, args: readonly string[], ms: number): void =>
 };
 
 /**
- * `git` with `gitArgv`'s argv and the person's own filters, run in `dir` and
+ * `git` with `gitArgv`'s argv and the person's own programs, run in `dir` and
  * kept among the ones running until it closes. `input` is written to it and
- * its stdin closed.
+ * its stdin closed. `leftOut` hears each filter that only the folder sets.
  *
  * Windows will not remove a folder that a process is working in, and each of
  * these runs in a session's folder: a host that closed while one ran left that
@@ -172,25 +208,26 @@ export const timed = (dir: string, args: readonly string[], ms: number): void =>
 export const runGit = (
   dir: string,
   args: readonly string[],
-  options: ExecFileOptions & { input?: string },
+  options: ExecFileOptions & { input?: string; leftOut?: (filter: string) => void },
   done: (error: ExecFileException | null, out: string, err: string) => void,
 ): void => {
   const started = Date.now();
   const argv = gitArgv(dir, args);
-  const listing = filtersArgv(dir, args);
-  const { input, ...own } = options;
+  const listing = programsArgv(dir, args);
+  const { input, leftOut, ...own } = options;
+  const given = options.env ?? process.env;
   const closed = new Promise<void>((resolve) => {
-    const start = (env: NodeJS.ProcessEnv | undefined): void => {
-      const child = execFile('git', argv, { ...own, ...(env === undefined ? {} : { env }), encoding: 'utf8' }, (error, out, err) => done(error, out, err));
+    const start = (env: NodeJS.ProcessEnv): void => {
+      const child = execFile('git', argv, { ...own, env, encoding: 'utf8' }, (error, out, err) => done(error, out, err));
       child.once('close', () => resolve());
       child.once('error', () => resolve());
       if (input !== undefined) child.stdin?.end(input);
     };
-    if (listing === undefined) return start(options.env);
+    if (listing === undefined) return start({ ...given, ...NO_NETWORK });
     execFile('git', listing, { ...own, encoding: 'utf8' }, (error, out, err) => {
       // Exit 1 is git's answer for no such setting. Any other failure leaves
-      // the filters unknown, and git is not run over them.
-      if (error === null || error.code === 1) return start(withoutFolderFilters(options.env ?? process.env, out));
+      // the programs unknown, and git is not run over them.
+      if (error === null || error.code === 1) return start(withoutFolderPrograms(given, args, out, leftOut));
       done(error, '', err);
       resolve();
     });

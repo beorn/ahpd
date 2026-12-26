@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -65,9 +66,9 @@ it('refuses no folder, which git would read as the folder this process runs in',
 // POSIX shell outside a terminal, which Windows has not.
 it.skipIf(!posix)('runs the worktree port\'s git hardened', async () => {
   await gitWorktrees().dirty(root);
-  // The folder's filters are read before a git that would run them.
+  // The folder's settings are read before a git that would run what they name.
   expect(calls()).toEqual([
-    `${HARDENED} -C ${root} config --null --show-scope --get-regexp ^filter\\..*\\.(clean|smudge|process|required)$`,
+    expect.stringContaining(`${HARDENED} -C ${root} config --null --show-scope --get-regexp ^(filter`),
     `${HARDENED} -C ${root} status --ignore-submodules --porcelain`,
   ]);
 });
@@ -112,12 +113,27 @@ it.skipIf(!posix)('leaves the index alone when a diff runs with the auto-refresh
   }
 });
 
+const FETCH = ['fetch', '-q', 'origin', 'main'];
+const SSH = { 'remote.origin.url': 'ssh://x.invalid/y' };
+const ASKED = 'protocol=https\nhost=h.invalid\n\n';
+const set = (dir: string, settings: Record<string, string>): void => {
+  for (const [key, value] of Object.entries(settings)) gitSync(['-C', dir, 'config', key, value]);
+};
+const blobsIn17 = (): string[] => {
+  const found: string[] = [];
+  for (let one = 0; found.length < 6; one++) {
+    const text = `x${String(one)}`;
+    if (createHash('sha1').update(`blob ${String(text.length)}\0${text}`).digest('hex').startsWith('17')) found.push(text);
+  }
+  return found;
+};
+
 /*
  * What a repository's own files could make git run, each with a program that
  * leaves a marker. The bare git in every case is the control: the marker is
  * there without `runGit`, so its absence with it is `runGit`'s doing.
  */
-const PROGRAMS: { name: string; set: (dir: string, program: string) => void; args: string[] }[] = [
+const PROGRAMS: { name: string; set: (dir: string, program: string) => void; args: string[]; input?: string }[] = [
   ...(['clean', 'process'] as const).map((key) => ({
     name: `a filter's ${key}`,
     set: (dir: string, program: string) => {
@@ -148,18 +164,81 @@ const PROGRAMS: { name: string; set: (dir: string, program: string) => void; arg
     },
     args: ['log', '--format=%s'],
   },
+  { name: 'an external diff in a log', set: (dir, program) => { writeFileSync(join(dir, '.gitattributes'), '* diff=x\n'); set(dir, { 'diff.x.textconv': program }); }, args: ['log', '-p'] },
+  { name: 'an ssh command', set: (dir, program) => { set(dir, { ...SSH, 'core.sshCommand': program }); }, args: FETCH },
+  { name: 'an upload-pack', set: (dir, program) => { set(dir, { 'remote.origin.url': dir, 'remote.origin.uploadpack': program }); }, args: FETCH },
+  { name: 'a receive-pack', set: (dir, program) => { set(dir, { 'remote.origin.url': dir, 'remote.origin.receivepack': program }); }, args: ['push', '-q', 'origin', 'HEAD:refs/heads/other'] },
+  { name: 'an ext:: remote', set: (dir, program) => { set(dir, { 'remote.origin.url': `ext::${program}`, 'protocol.ext.allow': 'always' }); }, args: FETCH },
+  {
+    name: 'a remote helper by its path',
+    set: (dir, program) => {
+      mkdirSync(join(dir, 'git-remote-x'));
+      writeFileSync(join(dir, 'git-remote-x', 'own'), readFileSync(program, 'utf8'), { mode: 0o755 });
+      set(dir, { 'remote.origin.url': dir, 'remote.origin.vcs': 'x/own' });
+    },
+    args: FETCH,
+  },
+  { name: 'a git:// proxy', set: (dir, program) => { set(dir, { 'remote.origin.url': 'git://127.0.0.1:1/x', 'core.gitProxy': program }); }, args: FETCH },
+  {
+    name: 'an alternate\'s refs',
+    set: (dir, program) => {
+      gitSync(['clone', '-q', '--bare', dir, `${dir}.git`]);
+      gitSync(['-C', `${dir}.git`, 'commit-tree', '-m', 'far', 'HEAD^{tree}']);
+      writeFileSync(join(dir, '.git', 'objects', 'info', 'alternates'), `${dir}.git/objects\n`);
+      set(dir, { 'remote.origin.url': `${dir}.git`, 'core.alternateRefsCommand': program });
+    },
+    args: FETCH,
+  },
+  { name: 'a password prompt', set: (dir, program) => { set(dir, { 'core.askPass': program }); }, args: ['credential', 'fill'], input: ASKED },
+  { name: 'a credential helper', set: (dir, program) => { set(dir, { 'credential.helper': `!${program}` }); }, args: ['credential', 'fill'], input: ASKED },
+  { name: 'a credential helper for one address', set: (dir, program) => { set(dir, { 'credential.https://h.invalid.helper': `!${program}` }); }, args: ['credential', 'fill'], input: ASKED },
+  ...([['gpg.program', 'openpgp'], ['gpg.openpgp.program', 'openpgp'], ['gpg.ssh.program', 'ssh'], ['gpg.ssh.defaultKeyCommand', 'ssh'], ['gpg.x509.program', 'x509']] as const).map(([key, format]) => ({
+    name: `a signature's ${key}`,
+    set: (dir: string, program: string) => {
+      set(dir, { 'commit.gpgSign': 'true', 'gpg.format': format, ...(key === 'gpg.ssh.program' ? { 'user.signingKey': 'key::ssh-ed25519 AAAA' } : {}), [key]: program });
+    },
+    args: ['commit', '--allow-empty', '-qm', 'two'],
+  })),
+  {
+    name: 'a merge driver',
+    set: (dir, program) => {
+      gitSync(['-C', dir, 'commit', '-qam', 'two']);
+      gitSync(['-C', dir, 'switch', '-qc', 'other', 'HEAD~1']);
+      writeFileSync(join(dir, 'f.txt'), 'three\n');
+      gitSync(['-C', dir, 'commit', '-qam', 'three']);
+      writeFileSync(join(dir, '.gitattributes'), '* merge=x\n');
+      set(dir, { 'merge.x.driver': program });
+    },
+    args: ['merge', '-q', 'main'],
+  },
+  {
+    name: 'the hook of the housekeeping after a fetch',
+    set: (dir, program) => {
+      // The test run turns housekeeping off for every git, which would hide what the bare one does.
+      process.env.GIT_CONFIG_COUNT = '0';
+      // Git counts the loose objects of one folder: these six blobs all go into objects/17.
+      for (const text of blobsIn17()) gitSync(['-C', dir, 'hash-object', '-w', '--stdin'], { input: text });
+      set(dir, { 'remote.origin.url': dir, 'gc.auto': '1', 'gc.autoDetach': 'false', 'maintenance.autoDetach': 'false', 'maintenance.strategy': 'gc', 'gc.pruneExpire': 'now', 'gc.recentObjectsHook': program });
+    },
+    args: ['fetch', '-q', 'origin', 'main'],
+  },
 ];
 
 describe.skipIf(!posix)('a program the folder names', () => {
   let dir: string;
   let marker: string;
   let program: string;
-  const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
+  // A shell that has the lazy fetch off already would make the partial clone's cases pass for nothing.
+  const OWN = { GIT_CONFIG_GLOBAL: 'person', GIT_CONFIG_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '0', GIT_TERMINAL_PROMPT: '0' };
+  const saved = [...Object.keys(OWN), 'GIT_CONFIG_COUNT'].map((name) => [name, process.env[name]] as const);
 
   beforeEach(() => {
-    process.env.PATH = before.path;
-    process.env.GIT_CONFIG_GLOBAL = join(root, 'person');
-    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    // The ordinary programs, as ones that say no: no case reaches a network or a key.
+    const ordinary = join(root, 'ordinary');
+    mkdirSync(ordinary);
+    for (const name of ['ssh', 'gpg', 'gpgsm', 'ssh-keygen']) writeFileSync(join(ordinary, name), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    process.env.PATH = `${ordinary}:${before.path ?? ''}`;
+    Object.assign(process.env, OWN, { GIT_CONFIG_GLOBAL: join(root, 'person') });
     writeFileSync(join(root, 'person'), '[user]\n\tname = Test\n\temail = test@example.com\n');
     dir = join(root, 'repo');
     marker = join(root, 'ran');
@@ -173,24 +252,80 @@ describe.skipIf(!posix)('a program the folder names', () => {
   });
 
   afterEach(() => {
-    if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-    else process.env.GIT_CONFIG_GLOBAL = saved.global;
-    if (saved.system === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
-    else process.env.GIT_CONFIG_NOSYSTEM = saved.system;
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   });
 
   /** Whether the program ran under a bare git, and whether it ran under the host's. */
-  const ran = async (args: string[]): Promise<{ bare: boolean; host: boolean; error: unknown }> => {
-    try { gitSync(['-C', dir, ...args]); } catch { /* A program that is no real filter may fail the bare git. */ }
+  const ran = async (args: string[], input?: string): Promise<{ bare: boolean; host: boolean; error: unknown }> => {
+    try { gitSync(['-C', dir, ...args], { stdio: 'pipe', ...(input === undefined ? {} : { input }) }); } catch { /* A program that is no real filter may fail the bare git. */ }
     const bare = existsSync(marker);
     if (bare) unlinkSync(marker);
-    const error = await new Promise<unknown>((done) => { runGit(dir, args, { windowsHide: true }, (failed) => { done(failed); }); });
+    const error = await new Promise<unknown>((done) => { runGit(dir, args, { windowsHide: true, ...(input === undefined ? {} : { input }) }, (failed) => { done(failed); }); });
     return { bare, host: existsSync(marker), error };
   };
 
-  it.each(PROGRAMS)('does not run for $name', async ({ set, args }) => {
-    set(dir, program);
-    expect(await ran(args)).toEqual({ bare: true, host: false, error: null });
+  it.each(PROGRAMS)('does not run for $name', async ({ set: prepare, args, input }) => {
+    prepare(dir, program);
+    expect(await ran(args, input)).toMatchObject({ bare: true, host: false });
+  });
+
+  /** A clone that lacks the content of its files and says so, whose remote is then the one the case names. */
+  const partial = (settings: Record<string, string> = {}): void => {
+    const far = `${dir}.far`;
+    gitSync(['-C', dir, 'commit', '-qam', 'two']);
+    set(dir, { 'uploadpack.allowFilter': 'true', 'uploadpack.allowAnySHA1InWant': 'true' });
+    gitSync(['clone', '-q', '--no-checkout', '--filter=tree:0', `file://${dir}`, far]);
+    dir = far;
+    set(dir, settings);
+  };
+
+  it.each([['show', 'HEAD:f.txt'], ['diff', 'HEAD~1', 'HEAD'], ['status', '--porcelain'], ['cat-file', '-e', 'HEAD:f.txt'], ['log', '-p']])('does not run for an object a %s misses', async (...args) => {
+    partial({ ...SSH, 'core.sshCommand': program });
+    expect(await ran(args)).toMatchObject({ bare: true, host: false });
+  });
+
+  it('does not run for an object a status misses where it is the far end\'s program', async () => {
+    partial({ 'remote.origin.uploadpack': program });
+    expect(await ran(['status', '--porcelain'])).toMatchObject({ bare: true, host: false });
+  });
+
+  it('leaves a partial clone its new worktree, whose files are fetched then', async () => {
+    partial({ 'core.sshCommand': program });
+    const path = `${dir}-tree`;
+    await gitWorktrees().create({ repository: dir, path, base: 'HEAD', branch: 'agents/x' });
+    expect(readFileSync(join(path, 'f.txt'), 'utf8')).toBe('two\n');
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('leaves the person\'s own ssh command and all their credential helpers, in their order', async () => {
+    gitSync(['config', '--global', 'core.sshCommand', program]);
+    set(dir, { ...SSH, 'core.sshCommand': 'false' });
+    expect(await ran(FETCH)).toMatchObject({ bare: false, host: true });
+    const order = join(root, 'order');
+    const says = (word: string): string => `!f() { echo ${word} >> ${order}; }; f`;
+    gitSync(['config', '--global', '--add', 'credential.helper', says('one')]);
+    gitSync(['config', '--global', '--add', 'credential.https://h.invalid.helper', says('two')]);
+    gitSync(['config', '--global', '--add', 'credential.helper', says('three')]);
+    set(dir, { 'credential.helper': says('folder') });
+    await new Promise<void>((done) => { runGit(dir, ['credential', 'fill'], { input: ASKED }, () => { done(); }); });
+    const asked = readFileSync(order, 'utf8').trim().split('\n');
+    expect(asked).toEqual(gitSync(['config', '--global', '--get-regexp', '^credential']).trim().split('\n').map((line) => /echo (\w+)/u.exec(line)?.[1]));
+    expect([...asked].sort()).toEqual(['one', 'three', 'two']);
+  });
+
+  it('says which filter a new worktree was made without', async () => {
+    writeFileSync(join(dir, '.gitattributes'), '* filter=own\n');
+    set(dir, { 'filter.own.smudge': program });
+    const said: string[] = [];
+    const port = gitWorktrees({ log: (line) => { said.push(line); } });
+    await port.create({ repository: dir, path: `${dir}-one`, base: 'HEAD', branch: 'agents/one' });
+    expect(said).toEqual([expect.stringContaining('sets up the filter own, so')]);
+    gitSync(['config', '--global', 'filter.own.smudge', 'cat']);
+    await port.create({ repository: dir, path: `${dir}-two`, base: 'HEAD', branch: 'agents/two' });
+    expect(said).toHaveLength(1);
   });
 
   it('leaves the person\'s own filter on, also where the folder names another in its place', async () => {
@@ -202,10 +337,10 @@ describe.skipIf(!posix)('a program the folder names', () => {
     expect(await ran(['status', '--porcelain'])).toEqual({ bare: false, host: true, error: null });
   });
 
-  it('does not run git where the folder\'s filters cannot be read', async () => {
+  it('does not run git where the folder\'s settings cannot be read', async () => {
     writeFileSync(join(dir, '.git', 'config'), '[broken\n');
     expect((await ran(['status'])).error).toMatchObject({ code: 128 });
-    expect(() => gitEnvironment(dir, ['merge', '--ff-only', 'x'])).toThrow('could not list the filters');
+    expect(() => gitEnvironment(dir, ['merge', '--ff-only', 'x'])).toThrow('could not list the programs');
   });
 });
 

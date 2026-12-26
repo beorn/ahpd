@@ -75,13 +75,14 @@ type GitFailure = Error & { code?: number };
  * an `input` option, which the asynchronous form of `execFile` does not honour
  * - git would sit on an open pipe and never answer.
  */
-const git = (dir: string, args: string[], ms = 60_000, stdin?: string, env?: NodeJS.ProcessEnv): Promise<string> =>
+const git = (dir: string, args: string[], ms = 60_000, stdin?: string, env?: NodeJS.ProcessEnv, leftOut?: (filter: string) => void): Promise<string> =>
   new Promise((resolve, reject) => {
     runGit(dir, args, {
       timeout: ms,
       maxBuffer: 8 << 20,
       windowsHide: true,
       ...(stdin === undefined ? {} : { input: stdin }),
+      ...(leftOut === undefined ? {} : { leftOut }),
       ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
     }, (error, out, bad) => {
       if (!error) return resolve(out);
@@ -475,8 +476,11 @@ export function gitWorktrees(options: { log?: (line: string, level?: LogLevel) =
           force ? '-B' : '-b', worktree.branch, worktree.path, worktree.base,
         ];
       let gitLfsPointerFiles = false;
+      const leftOut = (filter: string): void => {
+        options.log?.(`@ahpd/sdk: only ${worktree.repository} itself sets up the filter ${filter}, so ${worktree.path} was made without it and its files are as git stores them`, 'warn');
+      };
       try {
-        await git(worktree.repository, add(false), 60_000, undefined, C_LOCALE);
+        await git(worktree.repository, add(false), 60_000, undefined, C_LOCALE, leftOut);
       }
       catch (error) {
         const said = (error as Error).message;
