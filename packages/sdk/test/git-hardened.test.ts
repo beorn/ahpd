@@ -1,4 +1,4 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -263,6 +263,8 @@ describe.skipIf(!posix)('a program the folder names', () => {
    * The bare one has a copy: a merge it has done leaves the host's nothing to do.
    */
   const ran = async (args: string[], input?: string): Promise<{ bare: boolean; host: boolean; error: unknown }> => {
+    // What a case's own preparation ran counts for neither.
+    rmSync(marker, { force: true });
     const copy = mkdtempSync(`${dir}.bare-`);
     cpSync(dir, copy, { recursive: true });
     try { gitSync(['-C', copy, ...args], { stdio: 'pipe', ...(input === undefined ? {} : { input }) }); } catch { /* A program that is no real filter may fail the bare git. */ }
@@ -295,6 +297,43 @@ describe.skipIf(!posix)('a program the folder names', () => {
   it('does not run for an object a status misses where it is the far end\'s program', async () => {
     partial({ 'remote.origin.uploadpack': program });
     expect(await ran(['status', '--porcelain'])).toMatchObject({ bare: true, host: false });
+  });
+
+  /** A submodule, or one inside a submodule, that names the program as its own filter, with a file git has to read again. */
+  const nest = (where: string, levels: number): void => {
+    const inner = join(where, 'in');
+    const far = `${dir}.far`;
+    if (!existsSync(far)) gitSync(['clone', '-q', '--bare', dir, far]);
+    gitSync(['-c', 'protocol.file.allow=always', '-C', where, 'submodule', 'add', '-q', far, 'in']);
+    if (levels > 1) nest(inner, levels - 1);
+    else {
+      gitSync(['-C', inner, 'config', 'filter.x.clean', program]);
+      writeFileSync(join(inner, '.gitattributes'), '* filter=x\n');
+      utimesSync(join(inner, 'f.txt'), 1, 1);
+    }
+    // The commit it has now, or git sees a change without a look inside.
+    gitSync(['-C', where, 'add', 'in']);
+    gitSync(['-C', where, 'commit', '-qm', 'in']);
+  };
+
+  it.each([1, 2].flatMap((levels) => [
+    ['add', '-A'], ['status', '--porcelain', '--ignore-submodules=none'], ['diff', 'HEAD', '--ignore-submodules=none'], ['rm', '-q', '--cached', 'in'], ['stash', 'push', '-q'],
+  ].map((args) => ({ levels, args, called: args.join(' ') }))))('does not run for $called where a repository $levels down names it', async ({ levels, args }) => {
+    nest(dir, levels);
+    expect(await ran(args)).toMatchObject({ bare: true, host: false });
+  });
+
+  it('does not run for a checkout of the branch that holds the nested repository', async () => {
+    nest(dir, 1);
+    gitSync(['-C', dir, 'commit', '-qam', 'two']);
+    gitSync(['-C', dir, 'switch', '-qc', 'without', 'HEAD~2']);
+    expect(await ran(['checkout', 'main'])).toMatchObject({ bare: true, host: false });
+  });
+
+  it('ends a look at a nested repository that leads back to the folder', async () => {
+    gitSync(['-C', dir, 'update-index', '--add', '--cacheinfo', `160000,${gitSync(['-C', dir, 'rev-parse', 'HEAD']).trim()},in`]);
+    symlinkSync('.', join(dir, 'in'));
+    expect(await ran(['add', '-A'])).toMatchObject({ host: false, error: null });
   });
 
   it('leaves a partial clone its new worktree, whose files are fetched then', async () => {

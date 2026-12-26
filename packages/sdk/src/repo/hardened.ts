@@ -15,13 +15,17 @@
  * the person's own, so no fixed switch reaches those: the folder's settings are
  * read first and replaced by the person's own, or by git's ordinary program. A
  * read connects too, for an object a partial clone lacks, so a subcommand that
- * is run without that look has no network. An agent that writes a setting
+ * is run without that look has no network. A repository nested in the folder has
+ * settings of its own, and a subcommand that looks inside one obeys them, so the
+ * look takes those in too. An agent that writes a setting
  * between the look and the run is not stopped; only running no git at all in
  * its folder is.
  */
 
 import { execFile, spawnSync } from 'node:child_process';
 import type { ExecFileException, ExecFileOptions } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 /** The `-c` pairs before every subcommand. */
 export const GIT_HARDENED = [
@@ -70,6 +74,8 @@ export const gitArgv = (dir: string, args: readonly string[]): string[] => {
   const added = [
     ...(subcommand !== undefined && IGNORES_SUBMODULES.has(subcommand) ? ['--ignore-submodules'] : []),
     ...(subcommand !== undefined && SHOWS_CONTENT.has(subcommand) ? ['--no-ext-diff', '--no-textconv'] : []),
+    // Its summary of local changes looks inside every nested repository of the branch it goes to.
+    ...(subcommand === 'checkout' ? ['--quiet'] : []),
     ...(subcommand === 'fetch' || subcommand === 'push' ? [FAR_PROGRAM[subcommand] ?? ''] : []),
   ];
   const own = [...args.slice(0, at + 1), ...added, ...args.slice(at + 1)];
@@ -96,14 +102,65 @@ const ORDINARY: Record<string, string> = {
   'core.sshcommand': 'ssh', 'gpg.program': 'gpg', 'gpg.openpgp.program': 'gpg', 'gpg.ssh.program': 'ssh-keygen', 'gpg.x509.program': 'gpgsm',
 };
 
-/** The argv that lists every program setting in force, or nothing for a subcommand that is run offline. */
-const programsArgv = (dir: string, args: readonly string[]): string[] | undefined => {
+/** One setting: its scope, its key and its value. */
+type Setting = [scope: string, key: string, value: string];
+
+const settingsIn = (listed: string): Setting[] => {
+  const found: Setting[] = [];
+  const fields = listed.split('\0');
+  for (let at = 0; at + 1 < fields.length; at += 2) {
+    const [key = '', ...value] = (fields[at + 1] ?? '').split('\n');
+    found.push([fields[at] ?? '', key, value.length === 0 ? 'true' : value.join('\n')]);
+  }
+  return found;
+};
+
+/** The subcommands that run a `status` inside each repository the index holds, whatever its settings say to ignore. */
+const LOOKS_INSIDE = new Set(['add', 'rm', 'stash']);
+
+/** Where the repositories are that an index listed by `ls-files --stage -z` holds and that are checked out. */
+const nestedIn = (dir: string, listed: string): string[] => listed.split('\0')
+  .filter((line) => line.startsWith('160000 '))
+  .map((line) => resolve(dir, line.slice(line.indexOf('\t') + 1)))
+  .filter((root) => existsSync(join(root, '.git')));
+
+/** One git a look at the settings runs, before the one asked for. */
+interface Look { argv: string[]; env: NodeJS.ProcessEnv }
+
+/** The most one look may print: an index of a million files. */
+const LOOK_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The environment `git <args>` in `dir` is run in. Each `yield` is a git whose
+ * output the caller hands back, so that a caller that waits and one that does
+ * not take the same steps.
+ */
+function* environmentFor(
+  dir: string, args: readonly string[], env: NodeJS.ProcessEnv, leftOut?: (filter: string) => void,
+): Generator<Look, NodeJS.ProcessEnv, string> {
   const at = subcommandAt(args);
   const subcommand = args[at];
-  if (subcommand === undefined || OFFLINE.has(subcommand)) return undefined;
-  if (subcommand === 'worktree' && args[at + 1] === 'list') return undefined;
-  return gitArgv(dir, [...args.slice(0, at), 'config', '--null', '--show-scope', '--get-regexp', PROGRAMS]);
-};
+  const offline: NodeJS.ProcessEnv = { ...env, ...NO_NETWORK };
+  if (subcommand === undefined || OFFLINE.has(subcommand) || (subcommand === 'worktree' && args[at + 1] === 'list')) return offline;
+  const programs = ['config', '--null', '--show-scope', '--get-regexp', PROGRAMS];
+  const index = ['ls-files', '--stage', '-z', ':/'];
+  const settings = settingsIn(yield { argv: gitArgv(dir, [...args.slice(0, at), ...programs]), env: offline });
+  if (LOOKS_INSIDE.has(subcommand) || args.includes('--ignore-submodules=none')) {
+    // Git gives a nested repository its own index, never the caller's.
+    const { GIT_INDEX_FILE: _callers, ...inside } = offline;
+    const seen = new Set<string>();
+    const roots = nestedIn(dir, yield { argv: gitArgv(dir, [...args.slice(0, at), ...index]), env: offline });
+    for (const root of roots) {
+      const real = realpathSync(root);
+      if (seen.has(real)) continue;
+      seen.add(real);
+      settings.push(...settingsIn(yield { argv: gitArgv(root, programs), env: inside }).filter(([scope]) => !PERSONS_SCOPES.has(scope)));
+      // Read by the same loop, which goes on to what is added here.
+      roots.push(...nestedIn(root, yield { argv: gitArgv(root, index), env: inside }));
+    }
+  }
+  return withoutFolderPrograms(env, args, settings, leftOut);
+}
 
 /**
  * `env` with every program setting of the folder replaced: by git's ordinary
@@ -113,14 +170,12 @@ const programsArgv = (dir: string, args: readonly string[]): string[] | undefine
  * `leftOut` hears the name of each filter that only the folder sets.
  */
 const withoutFolderPrograms = (
-  env: NodeJS.ProcessEnv, args: readonly string[], listed: string, leftOut?: (filter: string) => void,
+  env: NodeJS.ProcessEnv, args: readonly string[], settings: readonly Setting[], leftOut?: (filter: string) => void,
 ): NodeJS.ProcessEnv => {
   const persons: [string, string][] = [];
   const folders = new Set<string>();
-  const fields = listed.split('\0');
-  for (let at = 0; at + 1 < fields.length; at += 2) {
-    const [key = '', ...value] = (fields[at + 1] ?? '').split('\n');
-    if (PERSONS_SCOPES.has(fields[at] ?? '')) persons.push([key, value.length === 0 ? 'true' : value.join('\n')]);
+  for (const [scope, key, value] of settings) {
+    if (PERSONS_SCOPES.has(scope)) persons.push([key, value]);
     else folders.add(key);
   }
   if (folders.size === 0) return env;
@@ -152,13 +207,16 @@ const withoutFolderPrograms = (
  * cannot be read, since git would then run what they name.
  */
 export const gitEnvironment = (dir: string, args: readonly string[], env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv => {
-  const argv = programsArgv(dir, args);
-  if (argv === undefined) return { ...env, ...NO_NETWORK };
-  const listed = spawnSync('git', argv, { encoding: 'utf8', env, windowsHide: true });
-  if (listed.error) throw listed.error;
-  // Exit 1 is git's answer for no such setting.
-  if (listed.status !== 0 && listed.status !== 1) throw new Error(`git could not list the programs the settings of ${dir} name: ${listed.stderr.trim()}`);
-  return withoutFolderPrograms(env, args, listed.stdout);
+  const looks = environmentFor(dir, args, env);
+  let look = looks.next();
+  while (look.done !== true) {
+    const listed = spawnSync('git', look.value.argv, { encoding: 'utf8', env: look.value.env, maxBuffer: LOOK_BYTES, windowsHide: true });
+    if (listed.error) throw listed.error;
+    // Exit 1 is git's answer for no such setting.
+    if (listed.status !== 0 && listed.status !== 1) throw new Error(`git could not list the programs the settings of ${dir} name: ${listed.stderr.trim()}`);
+    look = looks.next(listed.stdout);
+  }
+  return look.value;
 };
 
 /** Every `git` this process started through `runGit` that has not closed yet. */
@@ -213,9 +271,8 @@ export const runGit = (
 ): void => {
   const started = Date.now();
   const argv = gitArgv(dir, args);
-  const listing = programsArgv(dir, args);
   const { input, leftOut, ...own } = options;
-  const given = options.env ?? process.env;
+  const looks = environmentFor(dir, args, options.env ?? process.env, leftOut);
   const closed = new Promise<void>((resolve) => {
     const start = (env: NodeJS.ProcessEnv): void => {
       const child = execFile('git', argv, { ...own, env, encoding: 'utf8' }, (error, out, err) => done(error, out, err));
@@ -223,14 +280,18 @@ export const runGit = (
       child.once('error', () => resolve());
       if (input !== undefined) child.stdin?.end(input);
     };
-    if (listing === undefined) return start({ ...given, ...NO_NETWORK });
-    execFile('git', listing, { ...own, encoding: 'utf8' }, (error, out, err) => {
-      // Exit 1 is git's answer for no such setting. Any other failure leaves
-      // the programs unknown, and git is not run over them.
-      if (error === null || error.code === 1) return start(withoutFolderPrograms(given, args, out, leftOut));
-      done(error, '', err);
-      resolve();
-    });
+    const next = (said: string): void => {
+      const look = looks.next(said);
+      if (look.done === true) return start(look.value);
+      execFile('git', look.value.argv, { ...own, env: look.value.env, maxBuffer: LOOK_BYTES, encoding: 'utf8' }, (error, out, err) => {
+        // Exit 1 is git's answer for no such setting. Any other failure leaves
+        // the programs unknown, and git is not run over them.
+        if (error === null || error.code === 1) return next(out);
+        done(error, '', err);
+        resolve();
+      });
+    };
+    next('');
   });
 
   void closed.then(() => { timed(dir, args, Date.now() - started); });
