@@ -534,6 +534,14 @@ describe('the managedSettingsSandbox key', () => {
  * Whether a turn nobody at a keyboard sent gets the session owner's approvals
  * is a daemon setting, on unless the file turns it off.
  */
+describe('the sessionChanges key', () => {
+  it('is off unless the file or the flag asks for git', () => {
+    expect(folded({}).sessionChanges).toBe('off');
+    expect(folded({ sessionChanges: 'git' }).sessionChanges).toBe('git');
+    expect(refusal({ sessionChanges: 'on' })).toBe(`${config}: sessionChanges must be one of off, git`);
+  });
+});
+
 describe('the unattendedAutoApprove key', () => {
   it('is on unless the file turns it off, and takes a boolean alone', () => {
     expect(folded({}).unattendedAutoApprove).toBe(true);

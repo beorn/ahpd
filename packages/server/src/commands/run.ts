@@ -1599,7 +1599,7 @@ export async function runForeground(options: Options, typed: Readonly<Record<str
     directories: gitBranches(),
     // The files `@` completes, listed by `rg` as `git` is run: the one `ripgrepPath` names, else on the path.
     workspaceFiles: ripgrepFiles(options.ripgrepPath),
-    changes: gitChanges(),
+    ...(options.sessionChanges === 'git' ? { changes: gitChanges() } : {}),
     worktrees: gitWorktrees({ log: stamp }),
     /*
      * Where those trees go, when the operator named a folder.
