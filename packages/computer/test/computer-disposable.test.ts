@@ -2242,7 +2242,7 @@ it('brings a machine\'s commit back through a bundle, and the host\'s git reads 
     const said = readFileSync(spied.log, 'utf8').split('\n').filter((one) => one !== '');
     const fetched = said.find((one) => one.includes(' fetch '));
     expect(fetched).toContain(`+refs/heads/work:refs/ahpd/machines/${box.name}/work`);
-    expect(fetched).toMatch(/fetch --no-tags --no-write-fetch-head \S+\.bundle /);
+    expect(fetched).toMatch(/fetch --upload-pack=git-upload-pack --no-tags --no-write-fetch-head \S+\.bundle /);
     expect(said.some((one) => one.includes('/opt/ahpd/git') || one.includes(gitDir))).toBe(false);
   }
   // Nothing is left behind: not the file, and not the ref that held work which
