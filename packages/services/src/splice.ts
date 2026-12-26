@@ -13,7 +13,7 @@
  * refused rather than reformatted.
  */
 import { isMap, isScalar, isSeq, parse, parseDocument, visit, type Document, type Pair, type Scalar, type YAMLMap } from 'yaml';
-import { REMOVE, type NativeChange, type NativeValue } from './record.js';
+import { REMOVE, UNWRITABLE, type NativeChange, type NativeValue } from './record.js';
 
 /** One splice: replace `[start, end)` of the original text with `text`. */
 export interface Edit {
@@ -58,6 +58,15 @@ const lineEndAfter = (text: string, at: number): number => {
 const column = (text: string, at: number): number => at - lineStart(text, at);
 const spaces = (count: number): string => ' '.repeat(count);
 
+/**
+ * Text no YAML reader may see raw or quoted here (hh #48748): U+0085, U+2028 and U+2029 end a line for process-compose
+ * and not for `yaml`, and JSON's string form leaves them as they are. Every key and value is written through this.
+ */
+const writable = (text: string): string => {
+  if (UNWRITABLE.test(text)) throw new LayoutError('a control character or a special line break in the text to write');
+  return text;
+};
+
 const parsesAs = (yaml: string, key: string, value: unknown): boolean => {
   try {
     const read = parse(yaml) as unknown;
@@ -76,6 +85,7 @@ const parsesAs = (yaml: string, key: string, value: unknown): boolean => {
  */
 export function renderValue(value: NativeValue, style: Scalar['type'] | undefined = 'PLAIN', flow = false): string {
   if (typeof value !== 'string') return String(value);
+  writable(value);
   if (!/[\n\r]/.test(value) && !flow) {
     if (style === 'PLAIN' && value === value.trim() && parsesAs(`k: ${value}`, 'k', value)) return value;
     if (style === 'QUOTE_SINGLE') return `'${value.replace(/'/g, `''`)}'`;
@@ -83,7 +93,7 @@ export function renderValue(value: NativeValue, style: Scalar['type'] | undefine
   return JSON.stringify(value);
 }
 
-const renderKey = (key: string): string => (parsesAs(`${key}: 1`, key, 1) ? key : JSON.stringify(key));
+const renderKey = (key: string): string => (parsesAs(`${writable(key)}: 1`, key, 1) ? key : JSON.stringify(key));
 
 /** New block text for a key that does not exist yet, at `col`, children at `col + step`. */
 const renderBlock = (key: string, node: Tree, col: number, step: number): string => {

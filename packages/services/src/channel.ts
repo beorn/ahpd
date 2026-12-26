@@ -123,7 +123,7 @@ export const OPERATIONS: readonly ServiceOperation[] = [
   operation('remove', 'Remove a service', 'Takes one service out of this machine\'s own file, against the version read.', [SUBJECT],
     schema({ ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['ifVersion'])),
   // #38276 Arc B (@cto 82511412): a deploy-only row is its own pair of operations, because put's input and checks are a
-  // process's (command, wrapper, switches, landing). They are gated by put's and remove's own grants, so whoever may
+  // process's (command, wrapper, landing). A new or changed declaration asks the same switch as put (hh #48748). They are gated by put's and remove's own grants, so whoever may
   // put or remove a service may put or remove a row, and nobody else. A row is no snapshot row, so its name is input.
   { ...operation('put-deploy', 'Put a deploy-only row', 'Creates or replaces one deploy-only row under x-hh-deploys: in this machine\'s own file, against the version read.', ['list'],
     schema({ name: { type: 'string' }, row: { type: 'object' }, ifVersion: { type: 'string' }, seen: { type: 'string' } }, ['name', 'row', 'ifVersion'])), grant: `${SUBJECT}:put` },

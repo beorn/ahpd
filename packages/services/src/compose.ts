@@ -37,7 +37,7 @@ import { tryAcquireFlock } from '@bearly/flock';
 import { isAlias, isMap, isPair, isScalar, parseDocument, visit, type Document, type Node } from 'yaml';
 import { REMOTE_COMMANDS_OFF, machineSwitches } from './switches.js';
 import {
-  CONDITIONS, DEPLOYS_KEY, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, fromNative, landingConflict, nativeChanges,
+  CONDITIONS, DEPLOYS_KEY, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, controlText, fromNative, landingConflict, nativeChanges,
   declarationChanges, readDeployOnly, same, type DeployOnlyRecord, type ServicePatch, type ServiceRecord,
 } from './record.js';
 import { LayoutError, addEntry, editEntry, entriesOf, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
@@ -608,19 +608,43 @@ export interface PutParams {
 /** The `ifVersion` that makes a put create-only. */
 export const ABSENT = 'absent';
 
-/** A command this put would have the machine run that it did not run before. */
-const newCommand = (before: ServiceRecord | undefined, after: ServiceRecord): boolean => {
-  if (before === undefined || before.command !== after.command) return true;
-  const exec = (record: ServiceRecord): string | undefined => (record.health && 'exec' in record.health ? record.health.exec : undefined);
-  return exec(after) !== undefined && exec(after) !== exec(before);
-};
+/**
+ * The fields a remote caller may change while `allowRemoteCommands` is off (hh #48748): none of them has the machine run
+ * another program, or the same one in another folder, with other variables or as somebody else. `health` is looked at
+ * apart. A deploy declaration is not one: its repo, ref and releases choose the code as much as its steps do.
+ */
+const RUNS_NOTHING_NEW: ReadonlySet<string> = new Set(['landing', 'schedule', 'restart', 'depends_on', 'health', 'source', 'memory', 'owner']);
+
+/** The fields of a put that change what the machine runs. Any field not named above is one, so a new field asks by itself. */
+export function commandFields(before: ServiceRecord | undefined, after: ServiceRecord): string[] {
+  const was: Record<string, unknown> = { ...before };
+  const now: Record<string, unknown> = { ...after };
+  const fields = [...new Set([...Object.keys(was), ...Object.keys(now)])].filter((field) => !RUNS_NOTHING_NEW.has(field) && !same(was[field], now[field]));
+  const exec = (record: ServiceRecord | undefined): string | undefined => (record?.health && 'exec' in record.health ? record.health.exec : undefined);
+  if (exec(after) !== undefined && exec(after) !== exec(before)) fields.push('health.exec');
+  return fields;
+}
+
+/** The switch's answer to a remote change of these fields, or nothing when it may go on. */
+function switchRefusal(machine: Machine, fields: readonly string[]): Refusal | undefined {
+  try {
+    if (machineSwitches(machine.configDir).allowRemoteCommands) return undefined;
+  }
+  catch (error) {
+    return refuse('SWITCHES_UNREADABLE', (error as Error).message);
+  }
+  if (fields.includes('command')) return refuse('REMOTE_COMMANDS_OFF', REMOTE_COMMANDS_OFF);
+  const why = fields.includes('deploy') ? 'a deploy declaration chooses what the machine runs, so writing one from Hightea counts as a command, in a restore too' : `${fields.join(' and ')} changes what the machine runs, so it counts as a command`;
+  return refuse('REMOTE_COMMANDS_OFF', `${REMOTE_COMMANDS_OFF} (${why})`);
+}
 
 /**
  * `put`: create or change one service in the machine's file, then reload.
  *
- * A remote caller that adds an entry, changes its command, or sets a new
- * readiness command is refused while `allowRemoteCommands` is off; a switch
- * file that cannot be read refuses the request with its own message.
+ * A remote caller that adds an entry or changes what one runs (its command,
+ * folder, variables, child or deploy declaration, or a new readiness command)
+ * is refused while `allowRemoteCommands` is off; a switch file that cannot be
+ * read refuses the request with its own message.
  *
  * `ifVersion: "absent"` (#38277 slice 3b, @cto c89ade9c) creates only. It is
  * checked against the file as it is now, so no stale check applies; the write
@@ -705,15 +729,10 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
           wrapper = { before: previous, after: installed };
         }
       }
-      if (caller.remote && (newCommand(before, after) || wrapperCommand !== undefined)) {
-        let allowed: boolean;
-        try {
-          allowed = machineSwitches(machine.configDir).allowRemoteCommands;
-        }
-        catch (error) {
-          return done(refuse('SWITCHES_UNREADABLE', (error as Error).message));
-        }
-        if (!allowed) return done(refuse('REMOTE_COMMANDS_OFF', REMOTE_COMMANDS_OFF));
+      const asks = [...commandFields(before, after), ...(wrapperCommand === undefined ? [] : ['command'])];
+      if (caller.remote && asks.length > 0) {
+        const refusal = switchRefusal(machine, asks);
+        if (refusal) return done(refusal);
       }
       let text: string;
       try {
@@ -875,6 +894,8 @@ export async function putDeploy(machine: Machine, caller: Caller, params: PutDep
       hashBefore = state.ifVersion;
       before = state.deploys.get(name);
       if (name === '') return done(refuse('INVALID', 'a deploy-only row needs a name'));
+      const unsafe = controlText({ name, row: params.row });
+      if (unsafe !== undefined) return done(refuse('INVALID', unsafe));
       const record = readDeployOnly(name, params.row);
       if (typeof record === 'string') return done(refuse('INVALID', `${DEPLOYS_KEY}.${name}: ${record}`));
       intended = record;
@@ -885,8 +906,11 @@ export async function putDeploy(machine: Machine, caller: Caller, params: PutDep
       if (createOnly && (before !== undefined || reason !== undefined)) return done(refuse('EXISTS', `${name} already exists in ${state.file}; a restore never overwrites`));
       if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
       if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
-      // allowRemoteCommands gates a new process command (put's newCommand). A deploy-only row has none, and put never
-      // counts a deploy declaration's steps as one either, so the switch does not apply here, for the same reason.
+      // A new or changed deploy declaration asks the switch, as put does; an owner or a source alone does not (hh #48748).
+      if (caller.remote && !same(before?.deploy, record.deploy)) {
+        const refusal = switchRefusal(machine, ['deploy']);
+        if (refusal) return done(refusal);
+      }
       let text: string;
       try {
         const changes = declarationChanges(before, record);

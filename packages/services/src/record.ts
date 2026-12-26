@@ -433,6 +433,35 @@ export function readSource(value: unknown): ServiceSource | string {
   return { kind: kind as SourceKind, id };
 }
 
+/** Fields whose text a shell or a program reads, so a line break or a tab in it means something; both are written escaped. */
+const COMMAND_TEXT: ReadonlySet<string> = new Set(['command', 'exec', 'args']);
+const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u;
+/** What no text in the file may hold: every control character but a tab and a line break, and the three line ends `yaml` does not know. */
+export const UNWRITABLE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u2028\u2029]/u;
+
+/**
+ * The first text in a put that holds a control character, as a sentence naming its field (hh #48748). U+0085, U+2028
+ * and U+2029 count: process-compose ends a line on them where the parser this driver checks its own edit with does
+ * not, so text after one could be read there as another service with a command of its own.
+ */
+export function controlText(value: unknown, where = '', inCommand = false): string | undefined {
+  if (typeof value === 'string') {
+    if (!(inCommand ? UNWRITABLE : CONTROL).test(value)) return undefined;
+    return `${where || 'the text'} holds a control character or a special line break, which could be read as another line of the services file`;
+  }
+  if (Array.isArray(value)) {
+    for (const one of value) { const wrong = controlText(one, where, inCommand); if (wrong) return wrong; }
+    return undefined;
+  }
+  if (!isObject(value)) return undefined;
+  for (const [key, held] of Object.entries(value)) {
+    if (CONTROL.test(key)) return `a field name${where === '' ? '' : ` in ${where}`} holds a control character or a special line break`;
+    const wrong = controlText(held, where === '' ? key : `${where}.${key}`, COMMAND_TEXT.has(key));
+    if (wrong) return wrong;
+  }
+  return undefined;
+}
+
 /**
  * Whether a patch is one the driver will write, or the first reason it is not.
  *
@@ -447,6 +476,8 @@ export function checkPatch(patch: unknown): Invalid | undefined {
   for (const key of Object.keys(patch)) {
     if (!(FIELDS as readonly string[]).includes(key)) return bad(`"${key}" is not a service field; the fields are ${FIELDS.join(', ')}`);
   }
+  const unsafe = controlText(patch);
+  if (unsafe !== undefined) return bad(unsafe);
   const { name, command, cwd, landing, env, schedule, restart, depends_on: depends, health, deploy, source, memory, owner, child } = patch;
   if (typeof name !== 'string' || !SAFE_NAME.test(name)) return bad('name must be letters, digits, "_", "." or "-", starting with a letter or digit');
   const text = (field: string, value: unknown): Invalid | undefined => {
