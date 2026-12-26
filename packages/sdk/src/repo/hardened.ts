@@ -124,8 +124,11 @@ const nestedIn = (dir: string, listed: string): string[] => listed.split('\0')
   .map((line) => resolve(dir, line.slice(line.indexOf('\t') + 1)))
   .filter((root) => existsSync(join(root, '.git')));
 
-/** One git a look at the settings runs, before the one asked for. */
-interface Look { argv: string[]; env: NodeJS.ProcessEnv }
+/** One git a look at the settings runs, before the one asked for, and the nested repository it reads. */
+interface Look { argv: string[]; env: NodeJS.ProcessEnv; nested?: string }
+
+/** Whether a look failed because its nested repository was removed meanwhile. Git will not look into it either. */
+const isGone = ({ nested }: Look): boolean => nested !== undefined && !existsSync(join(nested, '.git'));
 
 /** The most one look may print: an index of a million files. */
 const LOOK_BYTES = 256 * 1024 * 1024;
@@ -151,12 +154,14 @@ function* environmentFor(
     const seen = new Set<string>();
     const roots = nestedIn(dir, yield { argv: gitArgv(dir, [...args.slice(0, at), ...index]), env: offline });
     for (const root of roots) {
-      const real = realpathSync(root);
+      let real: string;
+      try { real = realpathSync(root); }
+      catch { continue; } // Removed since the index was read.
       if (seen.has(real)) continue;
       seen.add(real);
-      settings.push(...settingsIn(yield { argv: gitArgv(root, programs), env: inside }).filter(([scope]) => !PERSONS_SCOPES.has(scope)));
+      settings.push(...settingsIn(yield { argv: gitArgv(root, programs), env: inside, nested: root }).filter(([scope]) => !PERSONS_SCOPES.has(scope)));
       // Read by the same loop, which goes on to what is added here.
-      roots.push(...nestedIn(root, yield { argv: gitArgv(root, index), env: inside }));
+      roots.push(...nestedIn(root, yield { argv: gitArgv(root, index), env: inside, nested: root }));
     }
   }
   return withoutFolderPrograms(env, args, settings, leftOut);
@@ -213,7 +218,7 @@ export const gitEnvironment = (dir: string, args: readonly string[], env: NodeJS
     const listed = spawnSync('git', look.value.argv, { encoding: 'utf8', env: look.value.env, maxBuffer: LOOK_BYTES, windowsHide: true });
     if (listed.error) throw listed.error;
     // Exit 1 is git's answer for no such setting.
-    if (listed.status !== 0 && listed.status !== 1) throw new Error(`git could not list the programs the settings of ${dir} name: ${listed.stderr.trim()}`);
+    if (listed.status !== 0 && listed.status !== 1 && !isGone(look.value)) throw new Error(`git could not list the programs the settings of ${dir} name: ${listed.stderr.trim()}`);
     look = looks.next(listed.stdout);
   }
   return look.value;
@@ -278,18 +283,29 @@ export const runGit = (
       const child = execFile('git', argv, { ...own, env, encoding: 'utf8' }, (error, out, err) => done(error, out, err));
       child.once('close', () => resolve());
       child.once('error', () => resolve());
+      // A git that leaves before it has read its input says why by its exit.
+      child.stdin?.on('error', () => undefined);
       if (input !== undefined) child.stdin?.end(input);
     };
+    const failed = (error: ExecFileException, err: string): void => {
+      done(error, '', err);
+      resolve();
+    };
+    // Called from a callback, where a throw would end the host: a folder may
+    // name a setting that is longer than a process can be given.
     const next = (said: string): void => {
-      const look = looks.next(said);
-      if (look.done === true) return start(look.value);
-      execFile('git', look.value.argv, { ...own, env: look.value.env, maxBuffer: LOOK_BYTES, encoding: 'utf8' }, (error, out, err) => {
-        // Exit 1 is git's answer for no such setting. Any other failure leaves
-        // the programs unknown, and git is not run over them.
-        if (error === null || error.code === 1) return next(out);
-        done(error, '', err);
-        resolve();
-      });
+      try {
+        const look = looks.next(said);
+        if (look.done === true) return start(look.value);
+        execFile('git', look.value.argv, { ...own, env: look.value.env, maxBuffer: LOOK_BYTES, encoding: 'utf8' }, (error, out, err) => {
+          // Exit 1 is git's answer for no such setting. Any other failure leaves
+          // the programs unknown, and git is not run over them.
+          if (error === null || error.code === 1) return next(out);
+          if (isGone(look.value)) return next('');
+          failed(error, err);
+        });
+      }
+      catch (error) { failed(error as ExecFileException, (error as Error).message); }
     };
     next('');
   });

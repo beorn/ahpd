@@ -1,4 +1,4 @@
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -334,6 +334,31 @@ describe.skipIf(!posix)('a program the folder names', () => {
     gitSync(['-C', dir, 'commit', '-qam', 'two']);
     gitSync(['-C', dir, 'switch', '-qc', 'without', 'HEAD~2']);
     expect(await ranOver(file, ['checkout', 'main'])).toMatchObject({ bare: true, host: false });
+  });
+
+  it.each(['the first look at it', 'a look at another'])('goes on without a nested repository that is removed at %s', async (when) => {
+    for (const name of ['a', 'b']) {
+      gitSync(['clone', '-q', dir, join(dir, name)]);
+      gitSync(['-C', dir, '-c', 'advice.addEmbeddedRepo=false', 'add', name]);
+    }
+    // Between two looks: a git that removes it before it reads the settings of the first nested one.
+    const goes = join(dir, when === 'a look at another' ? 'b' : 'a');
+    const real = before.path ?? '';
+    writeFileSync(join(root, 'ordinary', 'git'), `#!/bin/sh\ncase "$*" in *"/a config "*) rm -rf "${goes}";; esac\nPATH="${real}" exec git "$@"\n`, { mode: 0o755 });
+    const error = await new Promise<unknown>((answer) => { runGit(dir, ['add', '-A'], {}, answer); });
+    expect({ error, there: existsSync(goes) }).toEqual({ error: null, there: false });
+    expect(gitSync(['-C', dir, 'ls-files']).split('\n')).not.toContain(goes.slice(-1));
+  });
+
+  it('answers with an error where the folder names a setting too long for a process', async () => {
+    appendFileSync(join(dir, '.git', 'config'), `[filter "${'a'.repeat(3_000_000)}"]\n\tclean = false\n`);
+    const error = await new Promise<unknown>((answer) => { runGit(dir, ['status'], {}, answer); });
+    expect(error).toMatchObject({ code: 'E2BIG' });
+  });
+
+  it('answers with an error where git leaves before it has read its input', async () => {
+    const error = await new Promise<unknown>((answer) => { runGit(dir, ['check-ignore', '--no-such-option'], { input: 'f\n'.repeat(5_000_000) }, answer); });
+    expect(error).toMatchObject({ code: 129 });
   });
 
   it('ends a look at a nested repository that leads back to the folder', async () => {
