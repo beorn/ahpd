@@ -226,12 +226,17 @@ it('roots a file a person wrote at start, and drops a root the file no longer na
   writeFileSync(local, `version: "0.5"\nprocesses:\n  web:\n    command: ${command('a')}\n  worker:\n    command: ${command('b')}\n`);
   mkdirSync(join(dir, 'roots'), { recursive: true });
   symlinkSync(`/nix/store/${name('z')}`, join(dir, 'roots', name('z')));
+  // hh #48749: a person's own things in a folder of that name stay.
+  mkdirSync(join(dir, 'roots', 'photos'));
+  writeFileSync(join(dir, 'roots', 'notes.txt'), 'mine');
+  writeFileSync(join(dir, 'roots', name('y')), 'mine');
+  symlinkSync('/srv/elsewhere', join(dir, 'roots', 'link'));
   writeFileSync(join(dir, 'nix-store'), '#!/bin/sh\nln -sfn "$2" "$4"\n', { mode: 0o755 });
   const path = process.env.PATH;
   process.env.PATH = `${dir}:${path}`;
   try {
     expect(keepStoreRoots(machine)).toBeUndefined();
-    expect(readdirSync(join(dir, 'roots')).sort()).toEqual([name('a'), name('b')].sort());
+    expect(readdirSync(join(dir, 'roots')).sort()).toEqual([name('a'), name('b'), name('y'), 'link', 'notes.txt', 'photos'].sort());
     expect(readlinkSync(join(dir, 'roots', name('a')))).toBe(`/nix/store/${name('a')}`);
   }
   finally { process.env.PATH = path; }

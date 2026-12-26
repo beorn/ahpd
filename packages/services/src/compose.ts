@@ -29,7 +29,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync,
+  accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync,
   writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -414,7 +414,13 @@ function rootStorePaths(file: string, before: ReadonlySet<string>, after: Readon
     failed.push(`${path} cannot be kept from Nix cleanup: ${answer.error?.message ?? (answer.stderr.trim() || `nix-store exited ${String(answer.status)}`)}`);
   }
   if (existsSync(roots)) {
-    for (const name of readdirSync(roots)) if (!before.has(name) && !after.has(name)) unlinkSync(join(roots, name));
+    // Only the links this driver makes, each to the store path of its own name: anything else there is a person's (hh #48749).
+    const folder = realpathSync(roots);
+    for (const name of readdirSync(folder)) {
+      const path = join(folder, name);
+      if (before.has(name) || after.has(name) || !lstatSync(path).isSymbolicLink()) continue;
+      if (readlinkSync(path) === `/nix/store/${name}`) unlinkSync(path);
+    }
   }
   return failed.length === 0 ? undefined : failed.join('; ');
 }
