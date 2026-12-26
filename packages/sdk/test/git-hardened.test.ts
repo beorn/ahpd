@@ -1,19 +1,20 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { posix } from '../../../tools/posix.ts';
 import { gitSync } from '../../../tools/git.ts';
 import { gitChanges } from '../src/sessions/changes.js';
 import { gitBranches } from '../src/repo/git.js';
-import { SLOW_GIT_MS, gitArgv, onSlowGit, runGit } from '../src/repo/hardened.js';
+import { GIT_HARDENED, SLOW_GIT_MS, gitArgv, gitEnvironment, onSlowGit, runGit } from '../src/repo/hardened.js';
 import { gitWorktrees } from '../src/repo/worktrees.js';
 import { clearFolder } from '../../../tools/holders.ts';
 
 /*
  * Every git this host runs turns off what a repository's own files could make
- * it run: the fsmonitor a config names, and a recursion into submodules whose
- * config an agent may have written inside a worktree.
+ * it run: the fsmonitor a config names, a recursion into submodules whose
+ * config an agent may have written inside a worktree, hooks, filters, diff
+ * programs and a signature check.
  */
 
 let root: string;
@@ -40,19 +41,19 @@ afterEach(() => {
 });
 
 const calls = (): string[] => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter((one) => one !== '') : []);
-const HARDENED = '-c core.fsmonitor= -c submodule.recurse=false';
+const HARDENED = GIT_HARDENED.join(' ');
 const HARDENED_DIFF = `${HARDENED} -c diff.autoRefreshIndex=false`;
 
 it('spells the flags before the folder, and --ignore-submodules after a subcommand that takes it', () => {
   expect(gitArgv('/r', ['status', '--porcelain'])).toEqual([
-    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', 'status', '--ignore-submodules', '--porcelain',
+    ...GIT_HARDENED, '-C', '/r', 'status', '--ignore-submodules', '--porcelain',
   ]);
   expect(gitArgv('/r', ['-c', 'core.excludesFile=/x', 'diff', '--cached'])).toEqual([
-    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-c', 'diff.autoRefreshIndex=false',
-    '-C', '/r', '-c', 'core.excludesFile=/x', 'diff', '--ignore-submodules', '--cached',
+    ...GIT_HARDENED, '-c', 'diff.autoRefreshIndex=false',
+    '-C', '/r', '-c', 'core.excludesFile=/x', 'diff', '--ignore-submodules', '--no-ext-diff', '--no-textconv', '--cached',
   ]);
   expect(gitArgv('/r', ['rev-parse', 'HEAD'])).toEqual([
-    '-c', 'core.fsmonitor=', '-c', 'submodule.recurse=false', '-C', '/r', 'rev-parse', 'HEAD',
+    ...GIT_HARDENED, '-C', '/r', 'rev-parse', 'HEAD',
   ]);
 });
 
@@ -64,7 +65,11 @@ it('refuses no folder, which git would read as the folder this process runs in',
 // POSIX shell outside a terminal, which Windows has not.
 it.skipIf(!posix)('runs the worktree port\'s git hardened', async () => {
   await gitWorktrees().dirty(root);
-  expect(calls()).toEqual([`${HARDENED} -C ${root} status --ignore-submodules --porcelain`]);
+  // The folder's filters are read before a git that would run them.
+  expect(calls()).toEqual([
+    `${HARDENED} -C ${root} config --null --show-scope --get-regexp ^filter\\..*\\.(clean|smudge|process|required)$`,
+    `${HARDENED} -C ${root} status --ignore-submodules --porcelain`,
+  ]);
 });
 
 it.skipIf(!posix)('runs the changes source\'s git hardened', async () => {
@@ -105,6 +110,103 @@ it.skipIf(!posix)('leaves the index alone when a diff runs with the auto-refresh
   } finally {
     clearFolder(dir);
   }
+});
+
+/*
+ * What a repository's own files could make git run, each with a program that
+ * leaves a marker. The bare git in every case is the control: the marker is
+ * there without `runGit`, so its absence with it is `runGit`'s doing.
+ */
+const PROGRAMS: { name: string; set: (dir: string, program: string) => void; args: string[] }[] = [
+  ...(['clean', 'process'] as const).map((key) => ({
+    name: `a filter's ${key}`,
+    set: (dir: string, program: string) => {
+      writeFileSync(join(dir, '.gitattributes'), '* filter=a=b\n');
+      gitSync(['-C', dir, 'config', `filter.a=b.${key}`, program]);
+      gitSync(['-C', dir, 'config', 'filter.a=b.required', String(key === 'clean')]);
+    },
+    args: ['status', '--porcelain'],
+  })),
+  { name: 'an external diff', set: (dir, program) => { writeFileSync(join(dir, '.gitattributes'), '* diff=x\n'); gitSync(['-C', dir, 'config', 'diff.x.command', program]); }, args: ['diff'] },
+  { name: 'a text conversion', set: (dir, program) => { writeFileSync(join(dir, '.gitattributes'), '* diff=x\n'); gitSync(['-C', dir, 'config', 'diff.x.textconv', program]); }, args: ['diff'] },
+  {
+    name: 'a hook',
+    set: (dir, program) => {
+      mkdirSync(join(dir, '.git', 'hooks'), { recursive: true });
+      writeFileSync(join(dir, '.git', 'hooks', 'reference-transaction'), readFileSync(program, 'utf8'), { mode: 0o755 });
+    },
+    args: ['update-ref', 'refs/agents/x', 'HEAD'],
+  },
+  {
+    name: 'a signature check',
+    set: (dir, program) => {
+      const [head = '', ...rest] = gitSync(['-C', dir, 'cat-file', 'commit', 'HEAD']).split('\n\n');
+      const signed = `${head}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n${rest.join('\n\n')}`;
+      gitSync(['-C', dir, 'update-ref', 'HEAD', gitSync(['-C', dir, 'hash-object', '-t', 'commit', '-w', '--stdin'], { input: signed }).trim()]);
+      gitSync(['-C', dir, 'config', 'gpg.program', program]);
+      gitSync(['-C', dir, 'config', 'log.showSignature', 'true']);
+    },
+    args: ['log', '--format=%s'],
+  },
+];
+
+describe.skipIf(!posix)('a program the folder names', () => {
+  let dir: string;
+  let marker: string;
+  let program: string;
+  const saved = { global: process.env.GIT_CONFIG_GLOBAL, system: process.env.GIT_CONFIG_NOSYSTEM };
+
+  beforeEach(() => {
+    process.env.PATH = before.path;
+    process.env.GIT_CONFIG_GLOBAL = join(root, 'person');
+    process.env.GIT_CONFIG_NOSYSTEM = '1';
+    writeFileSync(join(root, 'person'), '[user]\n\tname = Test\n\temail = test@example.com\n');
+    dir = join(root, 'repo');
+    marker = join(root, 'ran');
+    program = join(root, 'program');
+    writeFileSync(program, `#!/bin/sh\ntouch "${marker}"\ncat "$@"\n`, { mode: 0o755 });
+    gitSync(['init', '-q', '-b', 'main', dir]);
+    writeFileSync(join(dir, 'f.txt'), 'one\n');
+    gitSync(['-C', dir, 'add', '-A']);
+    gitSync(['-C', dir, 'commit', '-q', '-m', 'one']);
+    writeFileSync(join(dir, 'f.txt'), 'two\n');
+  });
+
+  afterEach(() => {
+    if (saved.global === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = saved.global;
+    if (saved.system === undefined) delete process.env.GIT_CONFIG_NOSYSTEM;
+    else process.env.GIT_CONFIG_NOSYSTEM = saved.system;
+  });
+
+  /** Whether the program ran under a bare git, and whether it ran under the host's. */
+  const ran = async (args: string[]): Promise<{ bare: boolean; host: boolean; error: unknown }> => {
+    try { gitSync(['-C', dir, ...args]); } catch { /* A program that is no real filter may fail the bare git. */ }
+    const bare = existsSync(marker);
+    if (bare) unlinkSync(marker);
+    const error = await new Promise<unknown>((done) => { runGit(dir, args, { windowsHide: true }, (failed) => { done(failed); }); });
+    return { bare, host: existsSync(marker), error };
+  };
+
+  it.each(PROGRAMS)('does not run for $name', async ({ set, args }) => {
+    set(dir, program);
+    expect(await ran(args)).toEqual({ bare: true, host: false, error: null });
+  });
+
+  it('leaves the person\'s own filter on, also where the folder names another in its place', async () => {
+    writeFileSync(join(dir, '.gitattributes'), '* filter=own\n');
+    gitSync(['config', '--global', 'filter.own.clean', program]);
+    expect(await ran(['status', '--porcelain'])).toEqual({ bare: true, host: true, error: null });
+    unlinkSync(marker);
+    gitSync(['-C', dir, 'config', 'filter.own.clean', 'cat']);
+    expect(await ran(['status', '--porcelain'])).toEqual({ bare: false, host: true, error: null });
+  });
+
+  it('does not run git where the folder\'s filters cannot be read', async () => {
+    writeFileSync(join(dir, '.git', 'config'), '[broken\n');
+    expect((await ran(['status'])).error).toMatchObject({ code: 128 });
+    expect(() => gitEnvironment(dir, ['merge', '--ff-only', 'x'])).toThrow('could not list the filters');
+  });
 });
 
 /*

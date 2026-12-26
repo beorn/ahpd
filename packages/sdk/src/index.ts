@@ -46,7 +46,7 @@ export {
   PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INTERNAL_ERROR,
 } from './rpc.js';
 export { gitBranches } from './repo/git.js';
-export { gitArgv } from './repo/hardened.js';
+export { gitArgv, gitEnvironment } from './repo/hardened.js';
 export { LOG_LEVELS, LOG_SEVERITY, levelIn, loggerOf } from './log.js';
 export type { LogLevel, Logger, LogWrite } from './log.js';
 export { gitChanges } from './sessions/changes.js';

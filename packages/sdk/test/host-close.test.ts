@@ -7,7 +7,7 @@
  * files.
  */
 
-import { chmodSync, mkdtempSync, readFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -261,14 +261,14 @@ describe('Host.close', () => {
   });
 
   it('waits for a git it started, which Windows keeps the folder busy for', async () => {
-    // A git that waits on its input, so it runs until the case lets it end.
-    const git = runGit(dir, ['hash-object', '--stdin'], {}, () => {});
+    // A git that waits for a file, so it runs until the case lets it end.
+    runGit(dir, ['-c', 'alias.hold=!until [ -e go ]; do sleep 0.05; done', 'hold'], {}, () => {});
     const host = createHost({ path: dir, agents: [echo({ path: dir, pace: 0 })] });
     let closed = false;
     const closing = host.close().then(() => { closed = true; });
     await new Promise((done) => { setTimeout(done, 200); });
     expect(closed).toBe(false);
-    git.stdin?.end('one');
+    writeFileSync(join(dir, 'go'), '');
     await closing;
     expect(closed).toBe(true);
     await gitSettled();

@@ -77,10 +77,11 @@ type GitFailure = Error & { code?: number };
  */
 const git = (dir: string, args: string[], ms = 60_000, stdin?: string, env?: NodeJS.ProcessEnv): Promise<string> =>
   new Promise((resolve, reject) => {
-    const child = runGit(dir, args, {
+    runGit(dir, args, {
       timeout: ms,
       maxBuffer: 8 << 20,
       windowsHide: true,
+      ...(stdin === undefined ? {} : { input: stdin }),
       ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
     }, (error, out, bad) => {
       if (!error) return resolve(out);
@@ -95,7 +96,6 @@ const git = (dir: string, args: string[], ms = 60_000, stdin?: string, env?: Nod
       if (typeof error.code === 'number') failure.code = error.code;
       reject(failure);
     });
-    if (stdin !== undefined) child.stdin?.end(stdin);
   });
 
 /**

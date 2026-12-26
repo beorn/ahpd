@@ -79,10 +79,12 @@ const lfsRepo = (): { root: string; repo: string } => {
   run('config', 'user.email', 'test@example.com');
   run('config', 'user.name', 'Test');
   // A fake LFS filter whose commands are missing, so checking its files out
-  // fails; the filter is required so the missing command fails the add.
-  run('config', 'filter.lfs.clean', 'git-lfs-ahpd-missing clean -- %f');
-  run('config', 'filter.lfs.smudge', 'git-lfs-ahpd-missing smudge -- %f');
-  run('config', 'filter.lfs.required', 'true');
+  // fails; the filter is required so the missing command fails the add. In
+  // the person's settings, as `git lfs install` writes it: the host runs no
+  // filter the folder's own settings name.
+  run('config', '--global', 'filter.lfs.clean', 'git-lfs-ahpd-missing clean -- %f');
+  run('config', '--global', 'filter.lfs.smudge', 'git-lfs-ahpd-missing smudge -- %f');
+  run('config', '--global', 'filter.lfs.required', 'true');
   writeFileSync(join(repo, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
   // The pointer file git-lfs stores, committed with the LFS filter off since
   // its command is missing.
@@ -106,11 +108,11 @@ const failingLfsRepo = (): { root: string; repo: string } => {
   run('init', '-q', '-b', 'main');
   run('config', 'user.email', 'test@example.com');
   run('config', 'user.name', 'Test');
-  run('config', 'filter.lfs.clean', 'cat');
+  run('config', '--global', 'filter.lfs.clean', 'cat');
   // A filter that is installed but fails on the download, so the stderr names
   // git-lfs without a "not found" phrase: not a missing git-lfs.
-  run('config', 'filter.lfs.smudge', 'echo git-lfs: download failed auth >&2; exit 1');
-  run('config', 'filter.lfs.required', 'true');
+  run('config', '--global', 'filter.lfs.smudge', 'echo git-lfs: download failed auth >&2; exit 1');
+  run('config', '--global', 'filter.lfs.required', 'true');
   writeFileSync(join(repo, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
   writeFileSync(join(repo, 'data.bin'), 'version https://git-lfs.github.com/spec/v1\noid sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nsize 3\n');
   run('add', '-A');

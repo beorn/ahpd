@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { gitArgv, hostPathOf } from '@ahpd/sdk';
+import { gitArgv, gitEnvironment, hostPathOf } from '@ahpd/sdk';
 import type { BroughtBack } from '@ahpd/sdk';
 import { bundleOfTree, cloneUrl, originOf, SEED_BUNDLE, SEED_REF } from './clone.js';
 import { seedOf } from './gitdir.js';
@@ -247,7 +247,8 @@ export const fetchedInto = async (far: FarSeed, root: string, at: string, branch
 // `tree` is the machine's name for it, read from its mounts; git runs on the
 // host, in the host path it names - the same text except on Windows.
 export const hostGit = (tree: string, args: string[]): { code: number; stdout: string; stderr: string } => {
-  const held = spawnSync('git', gitArgv(hostPathOf(tree), args), { encoding: 'utf8', windowsHide: true });
+  const root = hostPathOf(tree);
+  const held = spawnSync('git', gitArgv(root, args), { encoding: 'utf8', env: gitEnvironment(root, args), windowsHide: true });
   return { code: held.status ?? 1, stdout: held.stdout ?? '', stderr: held.stderr ?? '' };
 };
 
