@@ -11,7 +11,7 @@
  * bring-back.
  */
 
-import { gitArgv } from '@ahpd/sdk';
+import { gitArgv, gitEnvironment } from '@ahpd/sdk';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,9 +41,12 @@ export type CodeRoute = 'bundle' | 'clone';
 /** The route a profile names, which is `bundle` where it names none. */
 export const codeRouteOf = (profile: { code?: CodeRoute }): CodeRoute => profile.code ?? 'bundle';
 
-/** One git command in a tree on this host, with the argv every git here runs. */
+/** One git command in a tree on this host, with the argv every git here runs. Settings that cannot be read are its failure. */
 const hostGit = (root: string, args: string[]): { code: number; stdout: string; stderr: string } => {
-  const held = spawnSync('git', gitArgv(root, args), { encoding: 'utf8', windowsHide: true });
+  let env: NodeJS.ProcessEnv;
+  try { env = gitEnvironment(root, args); }
+  catch (error) { return { code: 1, stdout: '', stderr: (error as Error).message }; }
+  const held = spawnSync('git', gitArgv(root, args), { encoding: 'utf8', env, windowsHide: true });
   return { code: held.status ?? 1, stdout: held.stdout ?? '', stderr: held.stderr ?? '' };
 };
 

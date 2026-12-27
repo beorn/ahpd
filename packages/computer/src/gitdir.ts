@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { gitArgv, machinePathOf } from '@ahpd/sdk';
+import { gitArgv, gitEnvironment, machinePathOf } from '@ahpd/sdk';
 import { spelledOnHost } from './hostpath.js';
 
 /**
@@ -471,7 +471,7 @@ export interface GitSeed {
  */
 export const seedOf = (root: string): GitSeed => {
   const said = (args: string[]): string | undefined => {
-    const held = spawnSync('git', gitArgv(root, args), { encoding: 'utf8', windowsHide: true });
+    const held = spawnSync('git', gitArgv(root, args), { encoding: 'utf8', env: gitEnvironment(root, args), windowsHide: true });
     const text = held.status === 0 && typeof held.stdout === 'string' ? held.stdout.trim() : '';
     return text === '' ? undefined : text;
   };

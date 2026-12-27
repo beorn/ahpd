@@ -467,6 +467,16 @@ export interface Config {
    */
   zshFolder?: 'owned' | 'asFound';
   /**
+   * Where the changes a session made come from.
+   *
+   * `off`, the fork's default, gives the host no change source: no session
+   * offers its changes, and no `git add` or `git diff` runs in its folder.
+   * `git` is `gitChanges()`, which writes a snapshot of the folder at a
+   * session's start and at each turn's end. That `git` runs as this host,
+   * outside any sandbox the agent is in.
+   */
+  sessionChanges?: 'off' | 'git';
+  /**
    * How a plugin whose entry points outside its own package is taken.
    *
    * `refuse`, the default, refuses it, so a manifest cannot point its own

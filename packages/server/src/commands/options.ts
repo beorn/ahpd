@@ -148,6 +148,8 @@ export interface Options {
   queueAfterOwnCancel?: 'wait' | 'start';
   /** What disposing a session whose recorded agent this host is not serving does. */
   orphanSessions: 'refuse' | 'dispose';
+  /** Where the changes a session made come from: git, with a snapshot at each turn's end, or nowhere. */
+  sessionChanges: 'off' | 'git';
   /** How the zsh folder shell integration points zsh at is taken when it is there already. */
   zshFolder: 'owned' | 'asFound';
   /** How a plugin whose entry points outside its own package is taken. */
@@ -899,6 +901,11 @@ export const serverFields = {
     type: 'string',
     enum: ['refuse', 'dispose'],
     description: 'For a session whose recorded agent is unavailable, dispose removes its host row and resources while keeping the conversation. Refuse gives the VS Code refusal. The fork defaults to dispose.',
+  },
+  sessionChanges: {
+    type: 'string',
+    enum: ['off', 'git'],
+    description: 'Where the changes a session made come from. off, the fork\'s default, offers none and takes no snapshot. git reads them with git and writes a snapshot of the folder at a session\'s start and at each turn\'s end; that git runs in the session\'s folder as this host, outside an agent\'s sandbox.',
   },
   zshFolder: {
     type: 'string',
@@ -1766,6 +1773,7 @@ const noCwd = input['noCwd'] === true;
     sideChatSelection: given('sideChatSelection') ?? 'send',
     ...(queueAfterOwnCancel === undefined ? {} : { queueAfterOwnCancel }),
     orphanSessions: given('orphanSessions') ?? 'dispose',
+    sessionChanges: given('sessionChanges') ?? 'off',
     zshFolder: given('zshFolder') ?? 'owned',
     pluginEntryOutside: given('pluginEntryOutside') ?? 'refuse',
     rootConfigWrite: given('rootConfigWrite') ?? 'merged',
