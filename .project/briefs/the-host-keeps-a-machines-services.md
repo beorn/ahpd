@@ -72,7 +72,7 @@ Read on their fork at `c2f41f6`. Nothing of it is in `ahpio/ahpd`.
 | `ahpd-host-install`, in `packages/deploy` | A customer host's install with four pinned downloads and an exact uninstall. This is provisioning, not deployment. |
 
 - One neutral record, and each backend says which fields it carries.
-- A write carries `ifVersion`, the hash of the file read. A stale write is refused with a diff.
+- A write carries `ifVersion`, the hash of the file read. The driver refuses a stale write and asks the caller to read again. Only a local caller gets a diff, and only if the driver remembers that version of the same file.
 - An edit splices the entry's lines in the YAML, so comments, order and anchors stay.
 - A secret in a record is only a vault reference.
 - A deploy takes `{ service, version }`, and its commands come from the service's own record.

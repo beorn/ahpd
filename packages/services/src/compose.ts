@@ -11,7 +11,7 @@
  *   machine's own; earlier files are shared (base, package) and edited where
  *   they live.
  * - `ifVersion` is the sha256 of that file's bytes. A put or remove made
- *   against another version is refused with the difference, never merged.
+ *   against another version is refused. Only local callers can get a diff.
  * - An edit changes only the neutral fields it carries; every other byte of the
  *   file stays as it was (see splice.ts).
  * - An entry the driver cannot read back faithfully is listed read-only with
@@ -29,7 +29,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync,
+  accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync,
   writeFileSync, writeSync,
 } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -37,10 +37,10 @@ import { tryAcquireFlock } from '@bearly/flock';
 import { isAlias, isMap, isPair, isScalar, parseDocument, visit, type Document, type Node } from 'yaml';
 import { REMOTE_COMMANDS_OFF, machineSwitches } from './switches.js';
 import {
-  CONDITIONS, DEPLOYS_KEY, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, fromNative, landingConflict, nativeChanges,
+  CONDITIONS, DEPLOYS_KEY, FIELDS, LANDING_KEY, MEMORY_KEY, RESTART_POLICIES, applyPatch, bytesOfSize, checkPatch, controlText, fromNative, landingConflict, nativeChanges,
   declarationChanges, readDeployOnly, same, type DeployOnlyRecord, type ServicePatch, type ServiceRecord,
 } from './record.js';
-import { LayoutError, addEntry, editEntry, entriesOf, lineDiff, processesOf, redactEnv, removeEntry } from './splice.js';
+import { LayoutError, addEntry, editEntry, entriesOf, lineDiff, processesOf, removeEntry } from './splice.js';
 import { ROUTES, pcFailure, pcRequest, type PcSocket } from './pc.js';
 import { isWrapperCommand } from './self-command.js';
 import { checkCgroupCap } from './cgroup-cap.js';
@@ -98,7 +98,7 @@ export interface Refusal {
   readonly ok: false;
   readonly code: RefusalCode;
   readonly message: string;
-  /** On STALE_VERSION: what changed between the version the caller read and now, when the driver still holds it. */
+  /** For a local caller, the change from a remembered version of this file. */
   readonly diff?: string;
   /** On SYSTEMCTL_REFUSED: what systemctl printed, as it printed it. */
   readonly output?: string;
@@ -142,17 +142,13 @@ const failed = (error: unknown): Refusal =>
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex');
 
-/*
- * The text of each version this process has read or written, by hash, so a
- * stale put can be shown what changed since the version it read. Memory only
- * and bounded: after ahpd restarts, a caller that wants the difference sends
- * the text it read (`seen`), and otherwise is told to read again.
- */
 const VERSIONS_KEPT = 32;
 const versions = new Map<string, string>();
-const remember = (hash: string, text: string): void => {
-  versions.delete(hash);
-  versions.set(hash, text);
+const versionKey = (file: string, hash: string): string => `${file}\0${hash}`;
+const remember = (file: string, hash: string, text: string): void => {
+  const key = versionKey(file, hash);
+  versions.delete(key);
+  versions.set(key, text);
   while (versions.size > VERSIONS_KEPT) versions.delete(versions.keys().next().value!);
 };
 
@@ -252,7 +248,7 @@ function readState(machine: ComposeMachine): State {
   const file = resolve(last);
   const { text, hash } = readText(file);
   const doc = parseFile(file, text);
-  remember(hash, text);
+  remember(file, hash, text);
   const shared = sharedNames(machine, file, doc);
   const where = (other: string): string => `edit it in ${other} on ${machine.name}`;
   const services = new Map<string, ServiceRecord>();
@@ -414,7 +410,13 @@ function rootStorePaths(file: string, before: ReadonlySet<string>, after: Readon
     failed.push(`${path} cannot be kept from Nix cleanup: ${answer.error?.message ?? (answer.stderr.trim() || `nix-store exited ${String(answer.status)}`)}`);
   }
   if (existsSync(roots)) {
-    for (const name of readdirSync(roots)) if (!before.has(name) && !after.has(name)) unlinkSync(join(roots, name));
+    // Only the links this driver makes, each to the store path of its own name: anything else there is a person's (hh #48749).
+    const folder = realpathSync(roots);
+    for (const name of readdirSync(folder)) {
+      const path = join(folder, name);
+      if (before.has(name) || after.has(name) || !lstatSync(path).isSymbolicLink()) continue;
+      if (readlinkSync(path) === `/nix/store/${name}`) unlinkSync(path);
+    }
   }
   return failed.length === 0 ? undefined : failed.join('; ');
 }
@@ -453,22 +455,12 @@ function plainEnvKeys(entry: unknown): string[] {
   return [];
 }
 
-/**
- * The refusal for a version that is not the file's, with the difference when the driver holds the version read.
- *
- * `redact` blanks every `environment:` / `env_cmds:` value on both sides before diffing (@cto 7af7ed84): a remote
- * caller is answered with the redacted diff, and the change log, which is sent off the machine as a backup, always
- * keeps the redacted one. A side that cannot be redacted gives no diff at all.
- */
-function stale(state: Pick<State, 'file' | 'ifVersion' | 'text'>, ifVersion: unknown, seen: unknown, redact: boolean): Refusal {
-  const old = typeof seen === 'string' && sha256(seen) === ifVersion ? seen : versions.get(String(ifVersion));
-  const head = `${state.file} has changed since version ${String(ifVersion)}; it is now ${state.ifVersion}. Nothing was written; read it again`;
-  if (old === undefined) return refuse('STALE_VERSION', `${head} (this driver no longer holds the version you read, so it cannot show what changed)`);
-  const from = redact ? redactEnv(old) : old;
-  const to = redact ? redactEnv(state.text) : state.text;
-  if (from === undefined || to === undefined) return refuse('STALE_VERSION', `${head} (the difference cannot be shown without its environment values, so it is left out)`);
-  const diff = lineDiff(from, to, `${state.file} @ ${String(ifVersion).slice(0, 12)}`, `${state.file} @ ${state.ifVersion.slice(0, 12)}`);
-  return refuse('STALE_VERSION', `${head}. What changed:\n${diff}`, diff);
+function stale(state: Pick<State, 'file' | 'ifVersion' | 'text'>, ifVersion: unknown, caller: Caller): Refusal {
+  const hash = String(ifVersion);
+  const message = `${state.file} has changed since version ${hash}; it is now ${state.ifVersion}. Nothing was written; read it again`;
+  const old = caller.remote === false ? versions.get(versionKey(state.file, hash)) : undefined;
+  return refuse('STALE_VERSION', message, old === undefined ? undefined :
+    lineDiff(old, state.text, `${state.file} @ ${hash.slice(0, 12)}`, `${state.file} @ ${state.ifVersion.slice(0, 12)}`));
 }
 
 /** Reload process-compose from the files; a refusal naming what it said, or nothing when it reloaded. */
@@ -518,11 +510,11 @@ export function listServices(machine: Machine): Answer<Listing> {
 const fileHashes = (machine: ComposeMachine): Record<string, string> => Object.fromEntries(machine.backend.files.map((one) => {
   const file = resolve(one);
   const { text, hash } = readText(file);
-  remember(hash, text);
+  remember(file, hash, text);
   return [file, hash];
 }));
 
-/** An acknowledge's arguments: the hash of each file as the caller was shown it, and optionally the text it read. */
+/** An acknowledge's arguments: the hash of each file as the caller was shown it. Legacy seen is ignored. */
 export interface AcknowledgeParams {
   readonly hashes: Readonly<Record<string, string>>;
   readonly seen?: Readonly<Record<string, string>>;
@@ -531,9 +523,7 @@ export interface AcknowledgeParams {
 /**
  * `acknowledge` (@cto 876bcedd): accept the files as they are now, so drift stops
  * alerting on a change made outside the driver. It is pinned to the hashes the
- * caller was shown: a file that has changed since is refused with the difference
- * (blanked for a remote caller, and always blanked in the log, as a stale put is),
- * and then nothing is recorded. It writes no file and touches nothing running;
+ * caller was shown. A stale request records no acceptance. It writes no file and touches nothing running;
  * `record` keeps each accepted hash where drift reads it. A remote caller may
  * acknowledge: it records that someone saw the edit, it does not apply it.
  */
@@ -574,12 +564,12 @@ export function acknowledgeFiles(
         log(refusal);
         return refusal;
       }
-      remember(now.hash, now.text);
+      remember(file, now.hash, now.text);
       if (now.hash !== hash) {
         const current = { file, ifVersion: now.hash, text: now.text };
-        const seen = params.seen?.[file];
-        log(stale(current, hash, seen, true));
-        return stale(current, hash, seen, caller.remote);
+        const refusal = stale(current, hash, caller);
+        log(refusal);
+        return refusal;
       }
     }
     for (const [file, hash] of asked) record(file, hash as string);
@@ -601,26 +591,50 @@ export interface PutParams {
    * already has (editable or read-only) is refused EXISTS rather than overwritten, whatever version it is now.
    */
   readonly ifVersion: string;
-  /** The file text the caller read, so a stale put can be shown the difference even after a restart. */
+  /** Accepted for compatibility and ignored. */
   readonly seen?: string;
 }
 
 /** The `ifVersion` that makes a put create-only. */
 export const ABSENT = 'absent';
 
-/** A command this put would have the machine run that it did not run before. */
-const newCommand = (before: ServiceRecord | undefined, after: ServiceRecord): boolean => {
-  if (before === undefined || before.command !== after.command) return true;
-  const exec = (record: ServiceRecord): string | undefined => (record.health && 'exec' in record.health ? record.health.exec : undefined);
-  return exec(after) !== undefined && exec(after) !== exec(before);
-};
+/**
+ * The fields a remote caller may change while `allowRemoteCommands` is off (hh #48748): none of them has the machine run
+ * another program, or the same one in another folder, with other variables or as somebody else. `health` is looked at
+ * apart. A deploy declaration is not one: its repo, ref and releases choose the code as much as its steps do.
+ */
+const RUNS_NOTHING_NEW: ReadonlySet<string> = new Set(['landing', 'schedule', 'restart', 'depends_on', 'health', 'source', 'memory', 'owner']);
+
+/** The fields of a put that change what the machine runs. Any field not named above is one, so a new field asks by itself. */
+export function commandFields(before: ServiceRecord | undefined, after: ServiceRecord): string[] {
+  const was: Record<string, unknown> = { ...before };
+  const now: Record<string, unknown> = { ...after };
+  const fields = [...new Set([...Object.keys(was), ...Object.keys(now)])].filter((field) => !RUNS_NOTHING_NEW.has(field) && !same(was[field], now[field]));
+  const exec = (record: ServiceRecord | undefined): string | undefined => (record?.health && 'exec' in record.health ? record.health.exec : undefined);
+  if (exec(after) !== undefined && exec(after) !== exec(before)) fields.push('health.exec');
+  return fields;
+}
+
+/** The switch's answer to a remote change of these fields, or nothing when it may go on. */
+function switchRefusal(machine: Machine, fields: readonly string[]): Refusal | undefined {
+  try {
+    if (machineSwitches(machine.configDir).allowRemoteCommands) return undefined;
+  }
+  catch (error) {
+    return refuse('SWITCHES_UNREADABLE', (error as Error).message);
+  }
+  if (fields.includes('command')) return refuse('REMOTE_COMMANDS_OFF', REMOTE_COMMANDS_OFF);
+  const why = fields.includes('deploy') ? 'a deploy declaration chooses what the machine runs, so writing one from Hightea counts as a command, in a restore too' : `${fields.join(' and ')} changes what the machine runs, so it counts as a command`;
+  return refuse('REMOTE_COMMANDS_OFF', `${REMOTE_COMMANDS_OFF} (${why})`);
+}
 
 /**
  * `put`: create or change one service in the machine's file, then reload.
  *
- * A remote caller that adds an entry, changes its command, or sets a new
- * readiness command is refused while `allowRemoteCommands` is off; a switch
- * file that cannot be read refuses the request with its own message.
+ * A remote caller that adds an entry or changes what one runs (its command,
+ * folder, variables, child or deploy declaration, or a new readiness command)
+ * is refused while `allowRemoteCommands` is off; a switch file that cannot be
+ * read refuses the request with its own message.
  *
  * `ifVersion: "absent"` (#38277 slice 3b, @cto c89ade9c) creates only. It is
  * checked against the file as it is now, so no stale check applies; the write
@@ -636,11 +650,11 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
   let intended: ServiceRecord | null = null;
   let hashBefore: string | null = null;
   let writtenWrapper: LogLine['wrapper'];
-  const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
+  const done = (refusal: Refusal, hashAfter: string | null = hashBefore): Refusal => {
     writeLog(machine.changeLog, {
       principal: caller.principal, op: 'put', name, before: before ?? null, after: intended, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
       ...(writtenWrapper === undefined ? {} : { wrapper: writtenWrapper }),
-      refused: { code: logged.code, message: logged.message },
+      refused: { code: refusal.code, message: refusal.message },
     });
     return refusal;
   };
@@ -677,7 +691,7 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
         if ('refused' in cap) return done(refuse('NOT_SUPPORTED', `${name}: its kernel cap cannot be enforced on this host: ${cap.refused}`));
       }
       intended = after;
-      if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, caller));
       let wrapperCommand: string | undefined;
       let wrapper: LogLine['wrapper'];
       if (params.wrapper !== undefined) {
@@ -705,15 +719,10 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
           wrapper = { before: previous, after: installed };
         }
       }
-      if (caller.remote && (newCommand(before, after) || wrapperCommand !== undefined)) {
-        let allowed: boolean;
-        try {
-          allowed = machineSwitches(machine.configDir).allowRemoteCommands;
-        }
-        catch (error) {
-          return done(refuse('SWITCHES_UNREADABLE', (error as Error).message));
-        }
-        if (!allowed) return done(refuse('REMOTE_COMMANDS_OFF', REMOTE_COMMANDS_OFF));
+      const asks = [...commandFields(before, after), ...(wrapperCommand === undefined ? [] : ['command'])];
+      if (caller.remote && asks.length > 0) {
+        const refusal = switchRefusal(machine, asks);
+        if (refusal) return done(refusal);
       }
       let text: string;
       try {
@@ -745,7 +754,7 @@ export async function putService(machine: Machine, caller: Caller, params: PutPa
       }
       const hashAfter = sha256(text);
       writtenWrapper = wrapper;
-      remember(hashAfter, text);
+      remember(state.file, hashAfter, text);
       const reloadRefusal = await reload(machine, state.file, hashAfter);
       if (reloadRefusal) return done(reloadRefusal, hashAfter);
       writeLog(machine.changeLog, {
@@ -768,10 +777,10 @@ export async function removeService(machine: Machine, caller: Caller, params: { 
   const name = typeof params?.name === 'string' ? params.name : '';
   let before: ServiceRecord | undefined;
   let hashBefore: string | null = null;
-  const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
+  const done = (refusal: Refusal, hashAfter: string | null = hashBefore): Refusal => {
     writeLog(machine.changeLog, {
       principal: caller.principal, op: 'remove', name, before: before ?? null, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
-      refused: { code: logged.code, message: logged.message },
+      refused: { code: refusal.code, message: refusal.message },
     });
     return refusal;
   };
@@ -792,7 +801,7 @@ export async function removeService(machine: Machine, caller: Caller, params: { 
       const reason = state.readOnly.get(name);
       if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
       if (before === undefined) return done(refuse('NOT_FOUND', `${name} is not a service in ${state.file}`));
-      if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, caller));
       let text: string;
       try {
         text = removeEntry(state.text, state.doc, name);
@@ -805,7 +814,7 @@ export async function removeService(machine: Machine, caller: Caller, params: { 
         return done(refuse('STALE_VERSION', `${state.file} changed while this remove ran; nothing was written; read it again`));
       }
       const hashAfter = sha256(text);
-      remember(hashAfter, text);
+      remember(state.file, hashAfter, text);
       const reloadRefusal = await reload(machine, state.file, hashAfter);
       if (reloadRefusal) return done(reloadRefusal, hashAfter);
       writeLog(machine.changeLog, { principal: caller.principal, op: 'remove', name, before, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
@@ -853,10 +862,10 @@ export async function putDeploy(machine: Machine, caller: Caller, params: PutDep
   let before: DeployOnlyRecord | undefined;
   let intended: DeployOnlyRecord | null = null;
   let hashBefore: string | null = null;
-  const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
+  const done = (refusal: Refusal, hashAfter: string | null = hashBefore): Refusal => {
     writeLog(machine.changeLog, {
       principal: caller.principal, op: 'put-deploy', name, before: before ?? null, after: intended, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
-      refused: { code: logged.code, message: logged.message },
+      refused: { code: refusal.code, message: refusal.message },
     });
     return refusal;
   };
@@ -875,6 +884,8 @@ export async function putDeploy(machine: Machine, caller: Caller, params: PutDep
       hashBefore = state.ifVersion;
       before = state.deploys.get(name);
       if (name === '') return done(refuse('INVALID', 'a deploy-only row needs a name'));
+      const unsafe = controlText({ name, row: params.row });
+      if (unsafe !== undefined) return done(refuse('INVALID', unsafe));
       const record = readDeployOnly(name, params.row);
       if (typeof record === 'string') return done(refuse('INVALID', `${DEPLOYS_KEY}.${name}: ${record}`));
       intended = record;
@@ -884,9 +895,12 @@ export async function putDeploy(machine: Machine, caller: Caller, params: PutDep
       const createOnly = params.ifVersion === ABSENT;
       if (createOnly && (before !== undefined || reason !== undefined)) return done(refuse('EXISTS', `${name} already exists in ${state.file}; a restore never overwrites`));
       if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
-      if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
-      // allowRemoteCommands gates a new process command (put's newCommand). A deploy-only row has none, and put never
-      // counts a deploy declaration's steps as one either, so the switch does not apply here, for the same reason.
+      if (!createOnly && params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, caller));
+      // A new or changed deploy declaration asks the switch, as put does; an owner or a source alone does not (hh #48748).
+      if (caller.remote && !same(before?.deploy, record.deploy)) {
+        const refusal = switchRefusal(machine, ['deploy']);
+        if (refusal) return done(refusal);
+      }
       let text: string;
       try {
         const changes = declarationChanges(before, record);
@@ -912,7 +926,7 @@ export async function putDeploy(machine: Machine, caller: Caller, params: PutDep
         return done(refuse('STALE_VERSION', `${state.file} changed while this put-deploy ran; nothing was written; read it again`));
       }
       const hashAfter = sha256(text);
-      remember(hashAfter, text);
+      remember(state.file, hashAfter, text);
       writeLog(machine.changeLog, { principal: caller.principal, op: 'put-deploy', name, before: before ?? null, after: record, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
       return { ok: true, ifVersion: hashAfter, file: state.file, record, changed: true };
     });
@@ -929,10 +943,10 @@ export async function removeDeploy(machine: Machine, caller: Caller, params: Rem
   const name = typeof params?.name === 'string' ? params.name : '';
   let before: DeployOnlyRecord | undefined;
   let hashBefore: string | null = null;
-  const done = (refusal: Refusal, hashAfter: string | null = hashBefore, logged: Refusal = refusal): Refusal => {
+  const done = (refusal: Refusal, hashAfter: string | null = hashBefore): Refusal => {
     writeLog(machine.changeLog, {
       principal: caller.principal, op: 'remove-deploy', name, before: before ?? null, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter,
-      refused: { code: logged.code, message: logged.message },
+      refused: { code: refusal.code, message: refusal.message },
     });
     return refusal;
   };
@@ -955,7 +969,7 @@ export async function removeDeploy(machine: Machine, caller: Caller, params: Rem
       const reason = state.readOnly.get(name);
       if (reason !== undefined) return done(refuse('READ_ONLY', `${name} is read-only here: ${reason}`));
       if (before === undefined) return done(refuse('NOT_FOUND', `${name} is not a deploy-only row in ${state.file}`));
-      if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, params.seen, caller.remote), hashBefore, stale(state, params.ifVersion, params.seen, true));
+      if (params.ifVersion !== state.ifVersion) return done(stale(state, params.ifVersion, caller));
       let text: string;
       try {
         text = removeEntry(state.text, state.doc, name, DEPLOYS_KEY);
@@ -968,7 +982,7 @@ export async function removeDeploy(machine: Machine, caller: Caller, params: Rem
         return done(refuse('STALE_VERSION', `${state.file} changed while this remove-deploy ran; nothing was written; read it again`));
       }
       const hashAfter = sha256(text);
-      remember(hashAfter, text);
+      remember(state.file, hashAfter, text);
       writeLog(machine.changeLog, { principal: caller.principal, op: 'remove-deploy', name, before, after: null, fileHashBefore: hashBefore, fileHashAfter: hashAfter });
       return { ok: true, ifVersion: hashAfter, file: state.file };
     });
