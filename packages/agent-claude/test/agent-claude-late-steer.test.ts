@@ -517,6 +517,7 @@ async function offeredStop(answer: 'gives it back' | 'keeps it' | 'is silent' | 
   sdk.holds = answer === 'gives it back';
   sdk.silent = answer === 'is silent';
   const [first] = late();
+  const removed = () => live.chat.filter((one) => one.type === 'chat/pendingMessageRemoved').map((one) => one.id);
   live.session.sendMessage(FIRST, ALPHA_TEXT);
   await settle();
   sdk.push({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'build' }] }, ...first);
@@ -529,9 +530,29 @@ async function offeredStop(answer: 'gives it back' | 'keeps it' | 'is silent' | 
   await settle();
   expect(sdk.asked).toEqual(['cancel', 'interrupt']);
   expect(sdk.cancelled).toEqual([LATE]);
+  // Never said taken: the stop came first, whatever the CLI did with it after.
+  expect(removed()).toEqual([]);
   return { ...live, lines };
 }
 const stoppedResult = (...uuids: string[]) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [], user_message_uuids: uuids });
+
+it('says an offered message taken when the CLI starts it, not when it is handed over', async () => {
+  const live = await opened();
+  const [first] = late();
+  const removed = () => live.chat.filter((one) => one.type === 'chat/pendingMessageRemoved');
+  live.session.sendMessage(FIRST, ALPHA_TEXT);
+  await settle();
+  sdk.push(...first);
+  await settle();
+  live.session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT, from: { _meta: { 'ahpd.steerInto': FIRST } } });
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE]); }, { timeout: 10_000 });
+  sdk.push({ type: 'command_lifecycle', command_uuid: LATE, state: 'queued' });
+  await settle();
+  expect(removed()).toEqual([]);
+  for (let i = 0; i < 2; i++) sdk.push({ type: 'command_lifecycle', command_uuid: LATE, state: 'started' });
+  await settle();
+  expect(removed()).toEqual([{ type: 'chat/pendingMessageRemoved', kind: 'steering', id: LATE }]);
+});
 
 it('takes an offered message back from the CLI ahead of a stop, and keeps that CLI and its background task', async () => {
   const { chat, lines } = await offeredStop('gives it back');

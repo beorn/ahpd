@@ -396,6 +396,13 @@ export function createQuery(ctx: SessionContext): Query {
    */
   let bound = 0;
 
+  /** Say a steering message taken out, once, and never one a stop let go. */
+  const taken = (id: string | undefined): void => {
+    if (id === undefined || !ctx.steering.some((one) => str(one.id) === id)) return;
+    ctx.steering = ctx.steering.filter((one) => str(one.id) !== id);
+    ctx.emit('chat', { type: 'chat/pendingMessageRemoved', kind: 'steering', id });
+  };
+
   /**
    * The input stream one query reads: VS Code's prompt queue's `iterable`,
    * handed to the query as its prompt. Each prompt it hands the SDK moves
@@ -409,10 +416,8 @@ export function createQuery(ctx: SessionContext): Query {
       while (mine === bound && toYield[0]?.sdkMessage !== undefined) {
         const next = toYield.shift() as PendingSdkMessage;
         ctx.yielded.set(next.sdkUuid, next);
-        if (next.steeringPendingId !== undefined && ctx.steering.some((one) => str(one.id) === next.steeringPendingId)) {
-          ctx.steering = ctx.steering.filter((one) => str(one.id) !== next.steeringPendingId);
-          ctx.emit('chat', { type: 'chat/pendingMessageRemoved', kind: 'steering', id: next.steeringPendingId });
-        }
+        // An offered one is taken when the CLI starts it: until then a stop still ends it unread (hh #39624).
+        if (next.offered !== true) taken(next.steeringPendingId);
         yield next.sdkMessage as SDKUserMessage;
       }
       if (ctx.disposed || mine !== bound) return;
@@ -1270,6 +1275,7 @@ export function createQuery(ctx: SessionContext): Query {
            * back holds the part the live turn held.
            */
           if (pending?.steeringPendingId !== undefined && state === 'started' && pending.lifecycle !== 'started') {
+            taken(pending.steeringPendingId);
             ctx.addPart(ctx.mainScope, steerPart(uuid, str(pending.message.text) ?? ''));
           }
           if (pending !== undefined && (state === 'queued' || state === 'started')) pending.lifecycle = state;
