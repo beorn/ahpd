@@ -698,6 +698,8 @@ export function createTurns(ctx: SessionContext): Turns {
          */
         const offered = [...ctx.yielded.values()].filter((one) => one.offered === true && one.lifecycle !== 'started');
         if (offered.length > 0) void Promise.all(offered.map((one) => askedBack(running, one.sdkUuid))).then(() => {
+          // Taken in after the stop: in the stopped turn, or in one of the CLI's own, which nobody here would see.
+          if (offered.some((one) => one.lifecycle === 'started')) ctx.options.log?.('@ahpd/agent-claude: the CLI started a message offered to the stopped turn after the stop', 'warn');
           // Every other way a CLI goes clears its yielded entries, so one still here is this CLI's.
           if (offered.some((one) => ctx.yielded.has(one.sdkUuid) && one.lifecycle !== 'started')) {
             ctx.options.log?.(`@ahpd/agent-claude: the CLI kept a message offered to the stopped turn, so it is closed${ctx.hasActiveWork() ? ', and its background tasks end' : ''}`, 'warn');

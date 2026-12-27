@@ -551,8 +551,9 @@ it.each(['keeps it', 'is silent'] as const)('closes a CLI that %s when asked for
   expect(lines.filter((line) => line.includes('offered'))).toEqual([expect.stringContaining('its background tasks end')]);
 });
 
-it('keeps a CLI that had already taken the offered message into the stopped turn', async () => {
-  await offeredStop('took it in');
+it('keeps a CLI that took the offered message in as the stop reached it, and says so', async () => {
+  const { lines } = await offeredStop('took it in');
+  expect(lines.filter((line) => line.includes('offered'))).toEqual([expect.stringContaining('after the stop')]);
   sdk.push(stoppedResult(FIRST, LATE));
   await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
   expect([sdk.started.length, sdk.closed]).toEqual([1, 0]);
