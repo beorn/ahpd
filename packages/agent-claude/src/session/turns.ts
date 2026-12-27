@@ -440,6 +440,13 @@ export function createTurns(ctx: SessionContext): Turns {
   /** The agent a client picked for this chat's turns, or the CLI's own. */
   let picked: { uri: string } | undefined;
 
+  /** Ask the CLI for a message it holds back, for two seconds at most, and let go of it where it gave it. */
+  const askedBack = async (query: object, uuid: string): Promise<void> => {
+    const asked = (query as { cancelAsyncMessage(messageUuid: string): Promise<boolean> }).cancelAsyncMessage(uuid).catch(() => false);
+    const given = await Promise.race([asked, new Promise<boolean>((resolve) => { setTimeout(resolve, 2_000, false); })]);
+    if (given) ctx.yielded.delete(uuid);
+  };
+
   const methods: Turns['methods'] = {
     /**
      * A model picked takes effect and **stays** in effect.
@@ -668,11 +675,9 @@ export function createTurns(ctx: SessionContext): Turns {
        * is up.
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts#L487-L495
        */
-      // A CLI kept after the stop would run an offered message it holds in a turn of its own (hh #39624).
-      const aborts = ctx.values['stopEnds'] === 'query'
-        || [...ctx.yielded.values()].some((one) => one.offered === true && one.lifecycle !== 'started');
+      const aborts = ctx.values['stopEnds'] === 'query';
       const running = ctx.query;
-      if (aborts) {
+      const endQuery = (): void => {
         ctx.editsStopped();
         ctx.abandonStart();
         if (running !== undefined) {
@@ -683,8 +688,24 @@ export function createTurns(ctx: SessionContext): Turns {
         ctx.yielded.clear();
         ctx.parentSdkUuid = undefined;
         ctx.noteBackgroundTasks({ tasks: [] });
-      }
+      };
+      if (aborts) endQuery();
       else if (running !== undefined && ctx.active !== undefined) {
+        /*
+         * An offered message the CLI holds would run in a turn of its own after the interrupt, so it is asked back
+         * ahead of it (hh #39624). The next turn waits for the answer behind its yielded entry. Only a CLI that keeps
+         * the message is closed, with its background tasks.
+         */
+        const offered = [...ctx.yielded.values()].filter((one) => one.offered === true && one.lifecycle !== 'started');
+        if (offered.length > 0) void Promise.all(offered.map((one) => askedBack(running, one.sdkUuid))).then(() => {
+          // Every other way a CLI goes clears its yielded entries, so one still here is this CLI's.
+          if (offered.some((one) => ctx.yielded.has(one.sdkUuid) && one.lifecycle !== 'started')) {
+            ctx.options.log?.(`@ahpd/agent-claude: the CLI kept a message offered to the stopped turn, so it is closed${ctx.hasActiveWork() ? ', and its background tasks end' : ''}`, 'warn');
+            endQuery();
+            ctx.interrupted = false;
+          }
+          ctx.sendNext();
+        });
         if (answered.size === 0 || open.some((id) => !answered.has(id))) void running.interrupt().catch(() => {});
         else ctx.stopAnswers = answered;
         ctx.interrupted = true;
@@ -738,7 +759,7 @@ export function createTurns(ctx: SessionContext): Turns {
          * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/agentSideEffects.ts#L907-L916
          */
         const left = [...ctx.yielded.values()]
-          .filter((one) => one.steeringPendingId !== undefined && one.turnId === stopping && one.lifecycle !== 'started');
+          .filter((one) => one.steeringPendingId !== undefined && one.turnId === stopping && one.offered !== true && one.lifecycle !== 'started');
         const [held] = left;
         if (held !== undefined) {
           const queuedMessageId = held.steeringPendingId;

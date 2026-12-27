@@ -63,9 +63,14 @@ const sdk = vi.hoisted(() => {
     /** The uuids the session asked the CLI to cancel, and whether the CLI still held them. */
     cancelled: [] as string[],
     holds: true,
+    /** Whether the CLI leaves that request unanswered, what it was asked in order, and how often it was closed. */
+    silent: false,
+    asked: [] as string[],
+    closed: 0,
     reset() {
       state.held = []; state.wake = undefined; state.handed = []; state.started = []; state.messages = [];
       state.cancelled = []; state.holds = true; state.context = undefined;
+      state.silent = false; state.asked = []; state.closed = 0;
     },
     push(...frames: Record<string, unknown>[]) {
       state.held.push(...frames);
@@ -95,10 +100,14 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
           yield sdk.held.shift() as Record<string, unknown>;
         }
       },
-      interrupt: async () => {},
+      interrupt: async () => { sdk.asked.push('interrupt'); },
       get getContextUsage() { return sdk.context; },
       // The SDK's request for the CLI's `cancel_async_message`, answering whether it still held the message.
-      cancelAsyncMessage: async (uuid: string) => { sdk.cancelled.push(uuid); return sdk.holds; },
+      cancelAsyncMessage: async (uuid: string) => {
+        sdk.asked.push('cancel');
+        sdk.cancelled.push(uuid);
+        return sdk.silent ? new Promise<boolean>(() => {}) : sdk.holds;
+      },
       setPermissionMode: async () => {},
       setModel: async () => {},
       applyFlagSettings: async () => {},
@@ -113,6 +122,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
       streamInput: async () => {},
       close: () => {
         closed = true;
+        sdk.closed += 1;
         sdk.wake?.();
         sdk.wake = undefined;
       },
@@ -207,13 +217,14 @@ const replayed = (before: Bag, chat: Bag[]): Bag =>
  * them: the host says a client's start before it hands the session the turn,
  * and a client's stop of the chat's turn before it tells the session to stop.
  */
-async function opened() {
+async function opened(options: { log?: (line: string) => void } = {}) {
   sdk.reset();
   const chat: Bag[] = [];
   const backend = createSession({
     uri: 'ahp-session:/late',
     chatUri: 'ahp-chat:/late',
     cwd: mkdtempSync(join(tmpdir(), 'ahpd-late-steer-')),
+    ...options,
     // Copied as sent, as the wire would carry it: a part announced empty is filled in place afterwards.
     emit: (channel, action) => {
       if (channel === 'chat') chat.push(structuredClone(action) as Bag);
@@ -499,22 +510,52 @@ it('answers the steering message the CLI runs after a stop in a turn of its own 
   expect(history(read)).toEqual(history(state.turns as Bag[]));
 });
 
-/** hh #39624: the CLI a stop keeps would run it as a turn nobody admitted, so the stop closes that CLI. */
-it('ends an offered message the CLI holds with the stop, and sends the next turn to a CLI of its own', async () => {
-  const { session, chat } = await opened();
+/** hh #39624: a stop with a message offered to that turn still with the CLI, and a background task of an earlier turn. */
+async function offeredStop(answer: 'gives it back' | 'keeps it' | 'is silent' | 'took it in') {
+  const lines: string[] = [];
+  const live = await opened({ log: (line: string) => { lines.push(line); } });
+  sdk.holds = answer === 'gives it back';
+  sdk.silent = answer === 'is silent';
   const [first] = late();
-  session.sendMessage(FIRST, ALPHA_TEXT);
+  live.session.sendMessage(FIRST, ALPHA_TEXT);
   await settle();
-  sdk.push(...first);
+  sdk.push({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'build' }] }, ...first);
   await settle();
-  expect(session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT, from: { _meta: { 'ahpd.steerInto': FIRST } } })).toBe(true);
+  expect(live.session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT, from: { _meta: { 'ahpd.steerInto': FIRST } } })).toBe(true);
   await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE]); }, { timeout: 10_000 });
-  session.abort();
+  live.session.abort();
+  if (answer === 'took it in') sdk.push({ type: 'command_lifecycle', command_uuid: LATE, state: 'started' });
+  live.session.sendMessage(GAMMA, GAMMA_TEXT);
   await settle();
-  session.sendMessage(GAMMA, GAMMA_TEXT);
-  await vi.waitFor(() => { expect(sdk.started).toHaveLength(2); }, { timeout: 10_000 });
-  expect(chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST, GAMMA]);
+  expect(sdk.asked).toEqual(['cancel', 'interrupt']);
+  expect(sdk.cancelled).toEqual([LATE]);
+  return { ...live, lines };
+}
+const stoppedResult = (...uuids: string[]) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: [], user_message_uuids: uuids });
+
+it('takes an offered message back from the CLI ahead of a stop, and keeps that CLI and its background task', async () => {
+  const { chat, lines } = await offeredStop('gives it back');
+  sdk.push(stoppedResult(FIRST));
   await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
+  expect([sdk.started.length, sdk.closed]).toEqual([1, 0]);
+  expect(chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST, GAMMA]);
+  expect(lines.filter((line) => line.includes('offered'))).toEqual([]);
+});
+
+it.each(['keeps it', 'is silent'] as const)('closes a CLI that %s when asked for an offered message at a stop, and says what ends', async (answer) => {
+  const { chat, lines } = await offeredStop(answer);
+  await vi.waitFor(() => { expect(sdk.started).toHaveLength(2); }, { timeout: 10_000 });
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
+  expect(sdk.closed).toBe(1);
+  expect(chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST, GAMMA]);
+  expect(lines.filter((line) => line.includes('offered'))).toEqual([expect.stringContaining('its background tasks end')]);
+});
+
+it('keeps a CLI that had already taken the offered message into the stopped turn', async () => {
+  await offeredStop('took it in');
+  sdk.push(stoppedResult(FIRST, LATE));
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
+  expect([sdk.started.length, sdk.closed]).toEqual([1, 0]);
 });
 
 it('lets a steering message the CLI was not handed go with the stop, and sends the next turn', async () => {
