@@ -2118,15 +2118,12 @@ export function createSpawn(ctx: HostContext): Spawn {
         }
         // A turn the chat began, under its own id: the id a read after a
         // restart holds it by, unless the backend says it wrote it otherwise.
-        // The origin goes with it where the turn was not a person's, so a turn
-        // an automation began reads back as one, and the attachments as this
-        // host rewrote them, so its message reads back with its files.
+        // The record keeps the origin and attachments a transcript would lose.
         if (channel === 'chat' && action.type === 'chat/turnStarted') {
           const message = bag(action.message);
-          const startedFrom = bag(message.origin);
           const attachments = Array.isArray(message.attachments) ? (message.attachments as unknown[]).filter(isRecord) : [];
           ctx.turnRecordedAs(uri, chatUri, turn, turn, {
-            ...(typeof startedFrom.kind === 'string' && startedFrom.kind !== 'user' ? { origin: startedFrom } : {}),
+            origin: bag(message.origin),
             ...(attachments.length > 0 ? { attachments } : {}),
           });
         }

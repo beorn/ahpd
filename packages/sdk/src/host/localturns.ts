@@ -8,6 +8,7 @@ import { idOf } from '../sessions/catalog.js';
 import { steerOf, steerPart } from '../sessions/steer.js';
 import { readJsonObject, writeJsonAtomic } from '../utils/jsonfile.js';
 import { bag, isRecord, reason, str } from '../utils/values.js';
+import { isUUID } from '../vscode/chatid.js';
 import type { Agent, SessionAt } from '../types/agent.js';
 import type { Bag } from '../types/common.js';
 import type { WireTurn } from '../types/wire.js';
@@ -41,7 +42,7 @@ export interface LocalTurns {
    * its own id as it starts, and what `onTurnRecorded` says.
    *
    * `said` is what of the turn's message a transcript may not keep: its
-   * origin, where it is not a person's, so a turn an automation began reads
+   * origin, including who requested the turn, so a turn an automation began reads
    * back as one after a restart, as it ran; and its attachments, as this host
    * rewrote them, so a message reads back with the files it was sent with.
    *
@@ -178,7 +179,7 @@ const keptOf = (value: Bag): Kept | undefined => {
 
 /** What of a turn's message its record keeps, beside the ids. */
 export interface Said {
-  /** The message's origin, where it is not a person's. */
+  /** The message's origin when a transcript alone cannot reconstruct it. */
   origin?: Bag;
   /** The message's attachments, as this host rewrote them, where it had any. */
   attachments?: Bag[];
@@ -193,18 +194,27 @@ interface Recorded extends Said {
 /** The folder under a session's own where its chats record the transcript ids their turns began under. */
 const RECORDED = 'recorded';
 
+/** Keep the complete list for display or omit it. Only the sender determines ownership. */
+const recordedOrigin = (value: unknown): Said => {
+  const { givers, ...origin } = bag(value);
+  if (typeof origin.kind !== 'string') return {};
+  if (origin.kind !== 'user') return { origin };
+  const valid = Array.isArray(givers) && givers.length > 0 && givers.length <= 64 && givers.every((entry) =>
+    isRecord(entry) && (entry.kind === 'tribe'
+      ? Object.keys(entry).length === 2 && typeof entry.id === 'string' && isUUID(entry.id)
+      : Object.keys(entry).length === 1 && (entry.kind === 'terminal' || entry.kind === 'self')));
+  return { origin: valid ? { kind: 'user', givers } : { kind: 'user' } };
+};
+
 /** Whether a file holds a record this version wrote. */
 const recordedOf = (value: Bag): Recorded | undefined => {
   const { version, transcriptId, turnId, origin, attachments } = value;
   if (version !== 1 || typeof transcriptId !== 'string' || typeof turnId !== 'string') return undefined;
-  // A kind is the whole of an origin the protocol defines, and a value without
-  // one says nothing a client can draw from.
-  const held = bag(origin);
   const sent = Array.isArray(attachments) ? attachments.filter(isRecord) : [];
   return {
     transcriptId,
     turnId,
-    ...(typeof held.kind === 'string' ? { origin: held } : {}),
+    ...recordedOrigin(origin),
     ...(sent.length > 0 ? { attachments: sent } : {}),
   };
 };
@@ -399,8 +409,9 @@ export function createLocalTurns(ctx: HostContext): LocalTurns {
     // An attachment still embedded is one this host could not write to a
     // file, and its bytes stay out of the record.
     const attachments = (said?.attachments ?? []).filter((one) => one.type !== 'embeddedResource');
+    const { origin } = recordedOrigin(said?.origin);
     const kept: Said = {
-      ...(said?.origin === undefined ? {} : { origin: said.origin }),
+      ...(origin === undefined || (origin.kind === 'user' && !origin.givers) ? {} : { origin }),
       ...(attachments.length === 0 ? {} : { attachments }),
     };
     if (kept.origin !== undefined || kept.attachments !== undefined) {

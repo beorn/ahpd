@@ -145,6 +145,10 @@ The Claude backend calls it only for lead turns, and the pi backend calls it wit
 
 WHEN a turn starts
 THEN the host records its id as the transcript id it began under, in one file in the session's folder, under its chat.
+WHEN a user turn declares who started it in `origin.givers`
+THEN the record keeps up to 64 entries for display, each a Tribe message UUID, terminal input or a self-start.
+AND an invalid entry or an oversized list excludes the whole list.
+AND the sender and approval checks stay the same.
 WHEN the host reads a chat back from a transcript
 THEN each turn the transcript holds is a turn of its own
 AND a turn recorded as the same turn as the one before it joins that turn
