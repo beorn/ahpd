@@ -266,10 +266,8 @@ export const declareConfigWrite = (registry: Registry<object>, served?: ServedFa
     catch (error) {
       stop(reason(error));
     }
-    // A daemon reads the root config when it starts, so one that runs holds the old value.
-    const restart = running() !== undefined;
-    const said = `${doing === 'set' ? `Set ${key}: ${list.join(', ')}` : `Unset ${key}`}.\n${restart ? `${RESTART}\n` : ''}`;
-    return output({ key, trustedFolders: list, ...(restart ? { restart: true } : {}) }, said);
+    // A daemon that runs reads this list again at every start of a session, so there is nothing to restart.
+    return output({ key, trustedFolders: list }, `${doing === 'set' ? `Set ${key}: ${list.join(', ')}` : `Unset ${key}`}.\n`);
   };
 
   const write = (doing: 'set' | 'unset') => (context: CommandContext): Promise<Output> => oneAtATime(async () => {

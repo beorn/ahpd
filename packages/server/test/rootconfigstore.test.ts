@@ -50,6 +50,28 @@ it('starts empty and says so when the file is not readable as JSON', () => {
   expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { defaultShell: '/bin/zsh' } });
 });
 
+it('answers the owner\'s folders as the file holds them now, and none while it cannot be read (hh #48756)', () => {
+  const store = open();
+  expect(store.trustedFolders?.()).toBeUndefined();
+  expect(problems).toEqual([]);
+  const holds = (version: number, trustedFolders: unknown) => { writeFileSync(file, JSON.stringify({ version, values: { trustedFolders } })); };
+  holds(1, ['/srv/one', 7]);
+  expect(store.trustedFolders?.()).toEqual(['/srv/one']);
+  holds(1, []);
+  expect(store.trustedFolders?.()).toEqual([]);
+  expect(problems).toEqual([]);
+
+  // Half written, then of a version this ahpd does not know: nothing is allowed, and it is said once.
+  writeFileSync(file, '{"version":1,"values":{"trustedFolders":["/srv/one"');
+  expect(store.trustedFolders?.()).toEqual([]);
+  holds(7, ['/srv/one']);
+  expect(store.trustedFolders?.()).toEqual([]);
+  expect(problems).toEqual([expect.stringContaining(`No folder is allowed until ${file} can be read`)]);
+
+  holds(1, ['/srv/two']);
+  expect(store.trustedFolders?.()).toEqual(['/srv/two']);
+});
+
 it('leaves a file of a version it does not know until the next write, with a word about it', () => {
   writeFileSync(file, JSON.stringify({ version: 7, values: { defaultShell: '/bin/zsh' } }));
   expect(open().read()).toEqual({});

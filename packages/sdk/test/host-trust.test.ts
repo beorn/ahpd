@@ -10,6 +10,7 @@ import { idOf } from '../src/sessions/catalog.js';
 import { memoryAutomations } from '../src/automations/automations.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Agent, Start } from '../src/types/agent.js';
+import type { RootConfigStore } from '../src/types/host.js';
 import type { Peer } from '../src/types/rpc.js';
 import type { SessionStore } from '../src/types/sessions.js';
 import type { Users } from '../src/types/users.js';
@@ -143,7 +144,7 @@ function serving({
   store, automations = false, listed = false, people = true, worktrees, worktreesRoot, folders = [...FOLDERS], answer = () => ({}), unattended, rootConfigStore,
 }: {
   store?: SessionStore;
-  rootConfigStore?: { read(): Record<string, unknown>; write(values: Record<string, unknown>): void };
+  rootConfigStore?: RootConfigStore;
   unattended?: boolean;
   automations?: boolean;
   listed?: boolean;
@@ -720,6 +721,24 @@ it('trusts the folder the host owner allowed, as itself and no folder under it',
   await opening(bo, 'owner-beside', B);
   await settle();
   expect(about(host.told(), B)).toBe(false);
+});
+
+/*
+ * @cto 9b781ff3 (hh #48756): their yes and their No count at the next start,
+ * with no restart, and the list a client is shown says the same.
+ */
+it('reads the owner\'s folders again at every start, and shows the same list', async () => {
+  let allowed: string[] | undefined;
+  const host = serving({ rootConfigStore: { read: () => ({ refusedPlaces: [B] }), write: () => {}, trustedFolders: () => allowed } });
+  const bo = await host.signedIn('bo');
+  for (const [name, now, trusts] of [['none', undefined, false], ['yes', [A], true], ['no', [], false], ['place', [B], false]] as const) {
+    allowed = now === undefined ? undefined : [...now];
+    const folder = name === 'place' ? B : A;
+    await opening(bo, `again-${name}`, folder);
+    await settle();
+    expect(about(host.told(), folder), name).toBe(trusts);
+    expect((await rootOf(bo)).trustedFolders, name).toEqual(allowed);
+  }
 });
 
 /** The red control for the case above: the same tree, the key taken out. */
