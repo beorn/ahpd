@@ -80,8 +80,6 @@ Upstream status is one of:
 
 Small changes to verify on an upstream-only checkout before proposing:
 
-- Pass the startup `queueAfterOwnCancel` setting to the SDK host. Use the daemon startup and
-  cancellation-policy tests. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601)
 - Keep the review snapshot's temporary Git index beside its staging directory. Use the
   staged-subdirectory review acceptance test. [Upstream PR #604](https://github.com/ahpio/ahpd/pull/604)
 - Apply the credential-name filter to inherited names from both the direct SDK call and the
@@ -186,7 +184,7 @@ Small changes to verify on an upstream-only checkout before proposing:
 - `5be7e0294` · a linked file its client cannot read is asked for once, and the message goes on as it came; before, a turn that says its sender was settled again without end, and every later action of that client waited behind it. Shown by `host-attachments.test.ts` with senders said and kept. Upstream has the same lines (hh #48350).
 
 ### Host: a cancelled turn drains the chat's queue
-- `0b23f7638`, `51feab04a` · a backend cancel advances the queue when it carries `reason: 'cancelled'`. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601) adds `queueAfterOwnCancel` and tracks stops by the client or host. The fork preserves its stamped-cancel behavior when unset and forwards explicit startup settings to the host. · #39357
+- `0b23f7638`, `51feab04a` · a backend cancel advances the queue when it carries `reason: 'cancelled'`. [Upstream PR #601](https://github.com/ahpio/ahpd/pull/601) adds `queueAfterOwnCancel` and tracks stops by the client or host: the reference host drains on a backend's own cancel when the option is `'start'` (`sdk/src/host/queuedrain.ts:582`), a person's stop starts nothing (`:556-566`), and the option defaults to `'wait'` (`sdk/src/host.ts:1843`; `packages/server/src/commands/options.ts:147,1754`; `host/actions.ts:736-737`). The fork differs on one default only: a stamped cancel carrying `reason: 'cancelled'` advances the queue where upstream waits. The startup forwarding the fork used to do is upstream now. · #39357
 
 ### Host: a starting service raises nothing, a stuck one pages once
 - `4e92938` · a service that is still starting raises no alert, and one that stays not ready pages once, so a slow start is not an incident and a wedged one is not silence (`packages/services/src/watch.ts`, `plugin.ts`). · #45609 · upstream ask not written (not checked against upstream from this seat: this mirror carries no upstream ref)
@@ -222,7 +220,7 @@ is outside the fork commit count.
 - [Upstream PR #631](https://github.com/ahpio/ahpd/pull/631) adds per-server MCP logs. The fork keeps the existing caller rules on host endpoints and the named refusals for batched calls, and checks log subscriptions against the encoded session's grants and owner.
 
 ### Host: chat binding and conversation provenance
-- `84441da3c`, `2ab6dcb47`, `a8bc5f407`, `99935dd5b` · persist the backend chat binding before the first prompt, keep the eager backend identity, and keep a created session's harness and folder before its first binding is saved · #34945 · [upstream PR #635](https://github.com/ahpio/ahpd/pull/635) starts persisting native ids even on failed first turns and restores a missing legacy placeholder. The fork still commits the eager handshake and gates the first prompt on persistence. ACP only treats missing host ids as placeholders when the record lacks conversation provenance.
+- `a8bc5f407`, `99935dd5b` · two ordering patches of the first chat binding; the main patch is upstream now. Upstream 0.18.0 has `keepNamedId(sessionUri, chat)` at `sdk/src/host/spawn.ts:2452-2463`, called from `onHandshake` at `:2401`, with the unconditional row write at `:2550-2557` — so `84441da3c` and `2ab6dcb47` can be dropped after retest. What stays: `a8bc5f407` writes the backend's id when an eager backend finishes its handshake before `create` returns its Session (stable's own comment at `spawn.ts:2445-2448` accepts that such a handshake "writes nothing, and the turn's end writes the id"); `99935dd5b` writes the provider and folder before the fresh-conversation save so a host killed in that tick cannot leave a folderless row (stable still saves first at `:2550` and keeps the folder after at `:2557`). Offer both as small PRs; keep them until then. · #34945 · [upstream PR #635](https://github.com/ahpio/ahpd/pull/635) starts persisting native ids even on failed first turns and restores a missing legacy placeholder. ACP only treats missing host ids as placeholders when the record lacks conversation provenance.
 - `daa329f08`, `46db0cb63`, `5e9bb697c` · chat conversation provenance is persisted with the session, projected by the host at startup, and preserved across the chat lifecycle · #32996 (context; no issue names this patch) · upstream ask not written (the `sessionConversation` type is generic)
 
 ### Host: session store, owned creation and reservations
