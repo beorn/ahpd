@@ -137,6 +137,21 @@ it('starts the head when its withdrawal check fails or exceeds the deadline', as
   }
 });
 
+/** hh #39624: at the turn's own end, before anything else is said on the chat. */
+it.each(['chat/turnComplete', 'chat/error'])('gives a message offered to the turn back at its %s, and never starts it', async (type) => {
+  const { state, drain, dispatched, started } = fixture();
+  state.queuedMessages = [];
+  state.steeringMessage = { id: 's1', message: { text: 'offered', _meta: { 'ahpd.steerInto': 't1' } } };
+  drain.pendingSet('chat-1', 's1', rootSender);
+  expect(dispatched).toEqual([]);
+  delete state.activeTurn;
+  drain.turnEnded('chat-1', { type, turnId: 't1' });
+  expect(dispatched).toEqual([{ type: 'chat/pendingMessageRemoved', kind: 'steering', id: 's1', _meta: { 'ahpd.notTaken': 'returned' } }]);
+  delete state.steeringMessage;
+  await settle();
+  expect(started).toEqual([]);
+});
+
 it('a cancelled turn that was not a stop starts the queued head', async () => {
   const { state, drain, dispatched, started } = fixture();
   state.activeTurn = undefined;

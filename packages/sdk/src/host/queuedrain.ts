@@ -74,6 +74,12 @@ interface Kept {
   senders: Map<string, Sender>;
   /** The steering messages the chat's backend was handed and has not given back. */
   submitted: Set<string>;
+  /**
+   * The steering messages offered to one running turn only, by id (hh #39624): that turn, named in the message's
+   * `_meta['ahpd.steerInto']`, and whether its backend took it with nothing left to answer. Such a message joins that
+   * turn or is taken out with `_meta['ahpd.notTaken']` saying why; this host never starts it.
+   */
+  offered: Map<string, { turn: string; held?: boolean }>;
   /** The queued message each turn the drain admitted took up, by the turn's id, until it ends. */
   admitted: Map<string, string>;
   /** The turns whose stop this host asked for, by id, until each ends. */
@@ -139,7 +145,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   const refusesTurns = (): boolean => ctx.closed || ctx.refusing !== undefined;
   const chats = new Map<string, Kept>();
   const keptOf = (chat: string): Kept => {
-    const one: Kept = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), admitted: new Map<string, string>(), askedStops: new Set<string>(), hooks: new Map<string, QueuedHooks>() };
+    const one: Kept = chats.get(chat) ?? { senders: new Map<string, Sender>(), submitted: new Set<string>(), offered: new Map(), admitted: new Map<string, string>(), askedStops: new Set<string>(), hooks: new Map<string, QueuedHooks>() };
     chats.set(chat, one);
     return one;
   };
@@ -333,6 +339,25 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
 
   const drain = (chat: string): void => { handSteering(chat); tryConsume(chat); };
 
+  /** Take an offered message out as not taken. False where it was not offered, or has had its answer. */
+  const giveBack = (chat: string, id: string, why: 'returned' | 'stopped' | 'unclear'): boolean => {
+    const kept = chats.get(chat);
+    if (kept?.offered.delete(id) !== true) return false;
+    kept.submitted.delete(id);
+    kept.senders.delete(id);
+    dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'steering', id, _meta: { 'ahpd.notTaken': why } });
+    return true;
+  };
+  /** Give back each offered message whose turn is over or whose place another took, except one its backend has yet to answer. */
+  const returnOffered = (chat: string): void => {
+    for (const [id, { turn, held }] of chats.get(chat)?.offered ?? []) {
+      const state = ctx.stateOf(chat);
+      const over = (state?.activeTurn as Bag | undefined)?.id !== turn;
+      const back = chats.get(chat)?.submitted.has(id) === true ? over && held === true : over || (state?.steeringMessage as Bag | undefined)?.id !== id;
+      if (back) giveBack(chat, id, held === true ? 'unclear' : 'returned');
+    }
+  };
+
   const dequeue = (chat: string, id: string, withdrawn?: () => void): Promise<void> | undefined => {
     const action = { type: 'chat/pendingMessageRemoved', kind: 'queued', id };
     const apply = (): void => {
@@ -383,10 +408,11 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
    */
   const handSteering = (chat: string): void => {
     if (refusesTurns() || relayed(chat)) return;
+    returnOffered(chat);
     const state = ctx.stateOf(chat);
     const steering = state?.steeringMessage as Bag | undefined;
     const kept = chats.get(chat);
-    if (kept !== undefined) for (const id of [...kept.submitted]) if (steering?.id !== id) kept.submitted.delete(id);
+    if (kept !== undefined) for (const id of [...kept.submitted]) if (steering?.id !== id && !kept.offered.has(id)) kept.submitted.delete(id);
     const owner = byChat.get(chat);
     const session = owner?.chat;
     if (state?.activeTurn === undefined || steering === undefined || session?.sendSteeringMessage === undefined) return;
@@ -408,13 +434,16 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         ...(attachments === undefined ? {} : { attachments }),
         ...(from === undefined ? {} : { from }),
       });
+      const offer = held.offered.get(id);
       if (handoff === false) submitted.delete(id);
+      else if (handoff === true && offer !== undefined) offer.held = true;
       else if (handoff instanceof Promise) {
         handoff.then(
           (sent) => {
+            if (!sent && giveBack(chat, id, 'returned')) { drain(chat); return; }
             const now = ctx.stateOf(chat);
             if (sent) {
-              if (now !== undefined && now.activeTurn === undefined && now.steeringMessage !== undefined) tryConsume(chat);
+              if (now !== undefined && now.activeTurn === undefined && (offer !== undefined || now.steeringMessage !== undefined)) tryConsume(chat);
               return;
             }
             if ((now?.steeringMessage as Bag | undefined)?.id !== id) return;
@@ -422,7 +451,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
             if (now?.activeTurn !== undefined) handSteering(chat);
             else tryConsume(chat);
           },
-          (error: unknown) => { log.error(`${chat}: steering ${id} was not handed on: ${error instanceof Error ? error.message : String(error)}`); },
+          (error: unknown) => { log.error(`${chat}: steering ${id} was not handed on: ${error instanceof Error ? error.message : String(error)}`); if (giveBack(chat, id, 'unclear')) drain(chat); },
         );
       }
     };
@@ -809,6 +838,9 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       const owner = connection === undefined ? undefined : ctx.ownerFor(connection);
       const principal = connection?.root === true ? undefined : connection?.principal;
       keptOf(chat).senders.set(id, { connection, owner, principal });
+      const steering = ctx.stateOf(chat)?.steeringMessage as { id?: unknown; message?: { _meta?: Bag } } | undefined;
+      const into = steering?.id === id ? steering.message?._meta?.['ahpd.steerInto'] : undefined;
+      if (typeof into === 'string') keptOf(chat).offered.set(id, { turn: into });
       handSteering(chat);
       tryConsume(chat);
     },
@@ -899,7 +931,8 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       if (action.type === 'chat/turnCancelled') {
         kept?.submitted.clear();
         const steering = (ctx.stateOf(chat)?.steeringMessage as Bag | undefined)?.id;
-        if (typeof steering === 'string') {
+        for (const id of [...kept?.offered.keys() ?? []]) giveBack(chat, id, 'stopped');
+        if (typeof steering === 'string' && pending(chat, steering)) {
           kept?.senders.delete(steering);
           dispatch(chat, { type: 'chat/pendingMessageRemoved', kind: 'steering', id: steering });
         }
@@ -909,6 +942,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         settle(() => { if (consume) queueMicrotask(() => { tryConsume(chat); }); });
         return;
       }
+      returnOffered(chat);
       if (action.type !== 'chat/turnComplete') settle(() => {});
       if (action.type === 'chat/turnComplete') {
         const next = (): void => { queueMicrotask(() => { tryConsume(chat); }); };
@@ -940,6 +974,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
      */
     observed: (chat, action, origin) => {
       const type = String(action.type ?? '');
+      if (type === 'chat/pendingMessageRemoved' && action.kind === 'steering') chats.get(chat)?.offered.delete(String(action.id ?? ''));
       if (type === 'chat/turnStarted' && typeof action.queuedMessageId === 'string') {
         chats.get(chat)?.senders.delete(action.queuedMessageId);
         forgetKept(chat, action.queuedMessageId);

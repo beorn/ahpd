@@ -801,6 +801,8 @@ export function createHandshake(ctx: HostContext, conn: ConnectionContext): Hand
           // so a client offers tags only where the key is. An object, so it
           // can carry the tags channel's template later.
           'ahpd.tags': {},
+          // That a steering message may name the one turn it joins, and comes back where it did not (hh #39624).
+          'ahpd.steerInto': {},
           // The `x-` commands the daemon and plugins serve, so a client
           // can offer one before it sends it.
           ...(advertisedMethods() === undefined ? {} : { 'ahpd.methods': advertisedMethods() }),

@@ -146,6 +146,7 @@ export function createTurns(ctx: SessionContext): Turns {
         sdkUuid: crypto.randomUUID(),
         turnId: one.turnId,
         ...(one.steeringPendingId === undefined ? {} : { steeringPendingId: one.steeringPendingId }),
+        ...(one.offered === true ? { offered: true } : {}),
         message: one.message,
         lifecycle: 'sent',
       });
@@ -483,7 +484,7 @@ export function createTurns(ctx: SessionContext): Turns {
      * The uuid is the steering message's own id when that is a UUID, as a
      * turn's prompt goes under its turn's id, and a new one otherwise.
      */
-    sendSteeringMessage: ({ id, text, attachments }) => {
+    sendSteeringMessage: ({ id, text, attachments, from }) => {
       if (ctx.active === undefined || prompt?.turn !== String(ctx.active.id)) return false;
       const message = {
         text,
@@ -496,6 +497,7 @@ export function createTurns(ctx: SessionContext): Turns {
         sdkUuid: UUID.test(id) ? id : crypto.randomUUID(),
         turnId: String(ctx.active.id),
         steeringPendingId: id,
+        ...(from?._meta?.['ahpd.steerInto'] === undefined ? {} : { offered: true }),
         message,
         lifecycle: 'sent',
       });
@@ -666,7 +668,9 @@ export function createTurns(ctx: SessionContext): Turns {
        * is up.
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeSdkPipeline.ts#L487-L495
        */
-      const aborts = ctx.values['stopEnds'] === 'query';
+      // A CLI kept after the stop would run an offered message it holds in a turn of its own (hh #39624).
+      const aborts = ctx.values['stopEnds'] === 'query'
+        || [...ctx.yielded.values()].some((one) => one.offered === true && one.lifecycle !== 'started');
       const running = ctx.query;
       if (aborts) {
         ctx.editsStopped();

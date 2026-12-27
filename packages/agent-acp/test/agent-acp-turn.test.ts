@@ -971,6 +971,33 @@ it('falls back to the queue when _session/steering fails', async () => {
   expect((starts[1]?.action.message as { text?: string } | undefined)?.text).toBe('queued after error');
 });
 
+/** hh #39624: a message offered to one running turn is answered, never moved to the queue. */
+it.each([
+  { name: 'returned when the server takes no steering', args: [], answer: 'returned' },
+  { name: 'returned when the server wants a prompt', args: ['--steering', '--steering-outcome=promptRequired'], answer: 'returned' },
+  { name: 'returned when the server could not apply it', args: ['--steering', '--steering-outcome=failed'], answer: 'returned' },
+  { name: 'unclear when the server answers something else', args: ['--steering', '--steering-outcome=odd'], answer: 'unclear' },
+  { name: 'unclear when the request fails', args: ['--steering', '--steering-fails'], answer: 'unclear' },
+  { name: 'taken when the server put it in', args: ['--steering'], answer: 'taken' },
+])('an offered message is $name', async ({ args, answer }) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'ahpd-acp-steer-into-')), 'requests.jsonl');
+  const { client, peer: p, chatUri } = await talking({ args, logFile });
+  begin(client, chatUri, 't1', answer === 'taken' ? 'please wait' : 'pausego');
+  await until(() => types(p, chatUri).includes('chat/delta'));
+  await client.handle({
+    method: 'dispatchAction',
+    params: { channel: chatUri, clientSeq: 8, action: { type: 'chat/pendingMessageSet', kind: 'steering', id: 's1',
+      message: { text: 'offered, please finish', origin: { kind: 'user' }, _meta: { 'ahpd.steerInto': 't1' } } } },
+  });
+  if (answer !== 'taken') writeFileSync(`${logFile}.go`, '');
+  // The server's answer may come after the turn's end, and the message with it.
+  await until(() => finished(p, chatUri, 1) && types(p, chatUri).includes('chat/pendingMessageRemoved'));
+  const said = actions(p, chatUri).map((e) => e.action);
+  expect(said.filter((one) => one.type === 'chat/pendingMessageRemoved').map((one) => (one._meta as Record<string, unknown> | undefined)?.['ahpd.notTaken'] ?? 'taken')).toEqual([answer]);
+  expect(said.some((one) => one.type === 'chat/pendingMessageSet' && one.kind === 'queued')).toBe(false);
+  expect(said.filter((one) => one.type === 'chat/turnStarted')).toHaveLength(1);
+});
+
 it('queues steering messages in order when the server does not advertise steering support', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-steer-queue-'));
   const logFile = join(dir, 'requests.jsonl');

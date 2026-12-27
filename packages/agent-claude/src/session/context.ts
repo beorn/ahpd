@@ -35,6 +35,8 @@ export interface PendingSdkMessage {
   turnId: string;
   /** A steering message's own id, the one a client knows it by; a turn's prompt has none. */
   steeringPendingId?: string;
+  /** Offered to its turn only, by `_meta['ahpd.steerInto']`: a stop ends it with that turn (hh #39624). */
+  offered?: boolean;
   /** What it said, which a turn opened for its answer carries. */
   message: Bag;
   /**

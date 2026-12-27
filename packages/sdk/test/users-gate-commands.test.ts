@@ -668,7 +668,7 @@ it('ends the turn a refused start named, unless the chat already holds that turn
 const rootMeta = async (client: ReturnType<ReturnType<typeof createHost>['accept']>): Promise<Bag> => {
   const snap = await client.handle({ method: 'subscribe', params: { channel: ROOT } }) as Bag;
   const {
-    'ahpd.grants': _grants, 'ahpd.tags': _tags, 'vscode.agentHost.resources': _machine, 'vscode.remoteSessions': _remote,
+    'ahpd.grants': _grants, 'ahpd.tags': _tags, 'ahpd.steerInto': _steerInto, 'vscode.agentHost.resources': _machine, 'vscode.remoteSessions': _remote,
     hostBuild: _build, ...rest
   } = (snap.snapshot?.state?._meta ?? {}) as Bag;
   return rest;

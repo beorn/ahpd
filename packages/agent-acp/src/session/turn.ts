@@ -846,8 +846,10 @@ export function createTurn(ctx: SessionContext): Turn {
     if (ctx.disposed) return false;
     // Wait until `initialize` has reported whether this server supports `_session/steering`.
     if (ctx.steers === undefined) return false;
+    // Offered to one turn only: handed back where the server does not take it, never queued (hh #39624).
+    const offered = from?._meta?.['ahpd.steerInto'] !== undefined;
     if (!ctx.steers) {
-      if (ctx.active === undefined) return false;
+      if (ctx.active === undefined || offered) return false;
       queueSteer(id, text, from, attachments);
       return true;
     }
@@ -878,6 +880,8 @@ export function createTurn(ctx: SessionContext): Turn {
           unsteerableTurnId = turnId;
           return false;
         }
+        if (offered && outcome === 'failed') return false;
+        if (offered) throw new Error(`the server answered ${JSON.stringify(outcome ?? null)}`);
         ctx.options.log?.(`${ctx.provider}: _session/steering for ${id} returned ${JSON.stringify(outcome ?? null)}; queuing instead`, 'warn');
         if (!ctx.disposed && turn.state !== 'cancelled' && !ctx.cancelRequested) {
           queueSteer(id, text, from, attachments);
@@ -885,6 +889,8 @@ export function createTurn(ctx: SessionContext): Turn {
         return true;
       }
       catch (why: unknown) {
+        // The server may have read it, so the host says it is unclear.
+        if (offered) throw why;
         ctx.options.log?.(`${ctx.provider}: _session/steering failed for ${id}: ${messageOf(why)}; queuing instead`, 'warn');
         if (!ctx.disposed && turn.state !== 'cancelled' && !ctx.cancelRequested) {
           queueSteer(id, text, from, attachments);

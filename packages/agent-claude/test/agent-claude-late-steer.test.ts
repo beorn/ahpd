@@ -499,6 +499,24 @@ it('answers the steering message the CLI runs after a stop in a turn of its own 
   expect(history(read)).toEqual(history(state.turns as Bag[]));
 });
 
+/** hh #39624: the CLI a stop keeps would run it as a turn nobody admitted, so the stop closes that CLI. */
+it('ends an offered message the CLI holds with the stop, and sends the next turn to a CLI of its own', async () => {
+  const { session, chat } = await opened();
+  const [first] = late();
+  session.sendMessage(FIRST, ALPHA_TEXT);
+  await settle();
+  sdk.push(...first);
+  await settle();
+  expect(session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT, from: { _meta: { 'ahpd.steerInto': FIRST } } })).toBe(true);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE]); }, { timeout: 10_000 });
+  session.abort();
+  await settle();
+  session.sendMessage(GAMMA, GAMMA_TEXT);
+  await vi.waitFor(() => { expect(sdk.started).toHaveLength(2); }, { timeout: 10_000 });
+  expect(chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST, GAMMA]);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
+});
+
 it('lets a steering message the CLI was not handed go with the stop, and sends the next turn', async () => {
   const { session, chat } = await opened();
   const [first] = late();

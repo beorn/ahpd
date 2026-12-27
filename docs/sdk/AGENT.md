@@ -278,6 +278,18 @@ when the turn it was meant for ended first, handing it back, which has the host
 steer the turn that runs then with it or run it next. `withdrawSteeringMessage`
 takes back one you took that the model has not read, when a client removes it.
 
+A client that keeps the right to start a message for itself offers it to one
+running turn: a steering message whose `message._meta['ahpd.steerInto']` is that
+turn's id. It joins that turn, or the host takes it out with
+`_meta['ahpd.notTaken']` on `chat/pendingMessageRemoved`: `returned` when no
+agent has it, `stopped` when the turn was stopped first, and `unclear` when it
+was handed over and nobody can say whether it was read. The host never starts
+it. A removal without that key says it was taken. The mark reaches you in
+`from._meta`: answer `false`, or a promise of `false`, for one you did not take,
+reject when you cannot tell, and never queue it or run it as a turn of its own.
+A host that does this has `ahpd.steerInto` in the `_meta` of its `initialize`
+answer.
+
 A backend that is the proxy of a session another host runs answers `relay`,
 as the nested proxy of a session in a machine does: a client's action on the
 session's turns, its chat's draft, pending messages and bits, or its MCP
