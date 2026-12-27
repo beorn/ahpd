@@ -122,7 +122,8 @@ describe("ahpd config set writes the owner's folders into the root config", () =
     const work = folder('work');
     const got = await typed(['config', 'set', 'trustedFolders', work]);
     expect(got.code).toBe(0);
-    expect(got.said).toContain('Set trustedFolders:');
+    // hh #48756: a running daemon reads the list again at every start of a session, so nobody is told to restart.
+    expect(got.said).toBe(`Set trustedFolders: ${work}.\n`);
     expect(root()).toEqual({ trustedFolders: [work] });
     expect(read()).toEqual({ port: 9187 });
   });

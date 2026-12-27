@@ -262,6 +262,8 @@ export interface Root {
    * Nothing when the root is not held yet: its first snapshot reads the port.
    */
   daemonValuesChanged(): Promise<void>;
+  /** Say the owner's folders if their file holds others than the root's state last said, before that state is read. */
+  ownerFoldersChanged(): void;
   /**
    * Keep the root config this host holds for its clients in
    * `HostOptions.rootConfigStore`, whole, a backend's account aside: what
@@ -738,6 +740,11 @@ export function createRoot(ctx: HostContext): Root {
     if (Object.hasOwn(declared, key) && accepts(declared[key], value) && !clientOwnedApprovalRootConfigKeys.has(key)
       && key !== RESTART_KEY && !daemonKey(key)) rootConfig[key] = value;
   }
+  // One reader for the start of a session (`spawn.ts` `ownerTrusts`) and for the list a client is shown.
+  const store = options.rootConfigStore;
+  if (store?.trustedFolders !== undefined) {
+    Object.defineProperty(rootConfig, 'trustedFolders', { enumerable: true, get: () => store.trustedFolders?.() });
+  }
   /**
    * What this host serves beside `file:`, as one map a client reads.
    *
@@ -909,6 +916,12 @@ export function createRoot(ctx: HostContext): Root {
     if (Object.keys(moved).length > 0) ctx.dispatch(ROOT, { type: 'root/configChanged', config: moved });
   };
 
+  const ownerFoldersChanged = (): void => {
+    const held = ctx.stateOf(ROOT)?.config as { values?: Bag } | undefined;
+    const now = rootConfig.trustedFolders ?? [];
+    if (held !== undefined && !isDeepStrictEqual(held.values?.trustedFolders ?? [], now)) ctx.dispatch(ROOT, { type: 'root/configChanged', config: { trustedFolders: now } });
+  };
+
   /**
    * The person whose own approval settings a connection reads and writes: a
    * signed-in person on a host with users, and nobody for the host's own
@@ -1048,6 +1061,6 @@ export function createRoot(ctx: HostContext): Root {
   return {
     rootConfig, descriptors, daemonSchema, daemonProperties,
     daemonKey, daemonHeld, advertisedSchemes, advertisedChannels, advertisedMethods, advertisedGrants,
-    daemonValues, rootSeed, rootFor, keptOnReplace, changesNothing, daemonValuesChanged, persistRootConfig,
+    daemonValues, rootSeed, rootFor, keptOnReplace, changesNothing, daemonValuesChanged, ownerFoldersChanged, persistRootConfig,
   };
 }

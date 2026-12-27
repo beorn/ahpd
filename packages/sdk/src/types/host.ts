@@ -1552,6 +1552,12 @@ export interface RootConfigStore {
   read(): Record<string, unknown>;
   /** Keep these values in place of what was kept. */
   write(values: Record<string, unknown>): void;
+  /**
+   * The folders the host's owner allows now, read again at every call, so
+   * their yes and their No both count at the next start of a session. Empty
+   * when what is kept cannot be read. A store without it is read once.
+   */
+  trustedFolders?(): string[] | undefined;
 }
 
 /** What a host knows about itself, for the window's diagnostics. */

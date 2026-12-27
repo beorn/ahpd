@@ -334,6 +334,7 @@ export function createSnapshots(ctx: HostContext): Snapshots {
        * so no root action falls between what the seed read and the state.
        */
       const daemon = ctx.stateOf(ROOT) === undefined ? await ctx.daemonValues() : {};
+      ctx.ownerFoldersChanged();
       const root = heldOf(ROOT, 'root', () => ctx.rootSeed(daemon));
       return served(ROOT, ctx.rootFor(root, connection));
     }

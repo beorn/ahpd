@@ -47,9 +47,8 @@ interface StateFile {
  * here all the same, because a write of ours has no business deleting a line a
  * person put in their own file.
  *
- * The store keeps the file's copy of such a key at every write, because a
- * daemon holds what it read at its start and would otherwise write that back
- * over a change the CLI made since.
+ * The store keeps the file's copy of such a key at every write, because what
+ * this process holds may be older than a change the CLI made since.
  */
 export const OWNER_KEYS: readonly string[] = ['trustedFolders', 'refusedPlaces'];
 
@@ -60,7 +59,7 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
   const told = (message: string): void => { options.onProblem?.(message); };
 
   /*
-   * Read once, at the start.
+   * Read once, at the start; `trustedFolders` below is the one key read again.
    *
    * A file that is not there is a daemon's first start, and says nothing. One
    * that could not be read, or that this version does not understand, is said
@@ -97,17 +96,30 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
   // What is held is read over the file's, until a push changes it.
   const held: Record<string, unknown> = { ...options.held };
   let shown: Record<string, unknown> = { ...kept, ...held };
+  // Said once until the file can be read again, and not at every start.
+  let unreadable = false;
 
   return {
     read: () => shown,
+    trustedFolders: () => {
+      const disk = readJson(options.file);
+      if (!disk.ok && disk.kind === 'missing') return undefined;
+      const state = (disk.ok ? bag(disk.value) : {}) as Partial<StateFile>;
+      if (state.version === 1) {
+        unreadable = false;
+        const list = bag(state.values).trustedFolders;
+        return Array.isArray(list) ? list.filter((one): one is string => typeof one === 'string') : undefined;
+      }
+      if (!unreadable) told(`No folder is allowed until ${options.file} can be read: ${disk.ok ? 'its version is not one this ahpd knows' : reason(disk.error)}`);
+      unreadable = true;
+      return [];
+    },
     write: (values) => {
       shown = values;
       /*
        * The host owner's keys are the file's, not this process's: read again
        * here, so a change their terminal made while this daemon ran (the CLI
-       * writes the file) is not written back over at the next client push. The
-       * running host still holds what it read at its start, which is what the
-       * CLI's restart notice says.
+       * writes the file) is not written back over at the next client push.
        */
       const disk = readJson(options.file);
       const owners = disk.ok ? bag((bag(disk.value) as Partial<StateFile>).values) : {};
