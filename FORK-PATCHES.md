@@ -107,6 +107,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 - `c8ad2a21e` · `session/query.ts`: the turn's end is written only after the CLI's context figure is there and a second look at the chat. A steering message that came meanwhile keeps the turn open and is answered in it; before, it left the queue unanswered, with no sign. A stop that came meanwhile stands; before, the turn was in the history twice. The figure is still asked after the CLI's result. Test: `agent-claude-late-steer.test.ts`, the two cases "while the CLI is asked for its context". · hh #48421 · upstream v0.18.0 has the same code; upstream ask not written
 
+### agent-claude: the account's connectors stay out
+
+- `e9883d9dd` · `options.ts` `cliEnvOf`, read by `session/query.ts` (this host and a machine) and by the probe in `claude.ts`: every Claude the host starts gets `ENABLE_CLAUDEAI_MCP_SERVERS=false`, so the connectors of the claude.ai account it is signed in with (mail, calendar) do not come along with an agent other people can talk to. A record's own `env` value wins. Tests: `agent-claude-tasks.test.ts` "starts the CLI without the account's connectors", `agent-claude-offered-models.test.ts` for the probe. · hh #48756 · ours because our hosts serve one person's agent to a team; upstream loads them; upstream ask not written
+
 ### Git in a session's folder
 
 - `f09ada210` · `packages/server`: option `sessionChanges` (`off` by default; `git` is upstream's behaviour). Off gives the host no change source, so no `git add` or `git diff` runs in a session's folder at its start or a turn's end. Test: `session-changes.test.ts`, a real daemon with a logging git. · hh #48757 · upstream always takes the snapshots; upstream ask not written
