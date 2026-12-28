@@ -126,6 +126,10 @@ Small changes to verify on an upstream-only checkout before proposing:
 
 - `c2e01d98d` · The list declaration's `page` sets the maximum and default size. `limit` can request a smaller page. The host merges the existing kind reads, signs an opaque continuation for the same list, query and size, and rechecks source access on every page. Changes during the first read use the host's existing replay sequence. Exact string filters use the existing `value` type. · hh #42497 steps 2–3 and the in-read update witness · upstream ask not written.
 
+### Lists: a missing value stays last in a descending sort
+
+- `e090136fb`, `3390d91c8` · `packages/sdk/src/lists/channel.ts`: a missing value (`undefined` or `null`) sorts last in both directions — `compare`'s "missing goes last" answer is not multiplied by the sort direction in `positionCompare`, `afterSource` and `rowsOf`, so a list sorted `-updatedAt` keeps undated rows last and the pages and cursors agree with the unpaged order. Tests: `list-channel.test.ts` "sorts a missing Updated time last ascending and descending, unpaged", "reads every row exactly once through pages, across the step from dated to undated", "opens on the newest dated issues with 29,482 made-up issues". · hh #45584 · upstream ask not written (upstream v0.18.0 still puts a missing value first in a descending sort)
+
 ### Host: withdraw a spent inbox wake at queue admission
 
 - `a359df7f` · written on the #40560 branch. Add one optional embedder check for local queued messages from an authenticated root client. Commit a withdrawal only against the same reserved head, using `chat/pendingMessageRemoved`. Unknown, failed, or timed-out checks preserve delivery. The embedder owns settlement and membership. · #40560 · upstream ask not written.
