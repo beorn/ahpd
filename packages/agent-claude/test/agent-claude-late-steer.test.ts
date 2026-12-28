@@ -65,12 +65,14 @@ const sdk = vi.hoisted(() => {
     holds: true,
     /** Whether the CLI leaves that request unanswered, what it was asked in order, and how often it was closed. */
     silent: false,
+    /** A program without `cancel_async_message`, as an SDK older than the one this package expects. */
+    noCancel: false,
     asked: [] as string[],
     closed: 0,
     reset() {
       state.held = []; state.wake = undefined; state.handed = []; state.started = []; state.messages = [];
       state.cancelled = []; state.holds = true; state.context = undefined;
-      state.silent = false; state.asked = []; state.closed = 0;
+      state.silent = false; state.noCancel = false; state.asked = []; state.closed = 0;
     },
     push(...frames: Record<string, unknown>[]) {
       state.held.push(...frames);
@@ -92,7 +94,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
     void (async () => { for await (const one of given.prompt) handed.push(one); })();
     // A closed CLI's stream ends, and the frames that come after are the next CLI's.
     let closed = false;
-    return {
+    const handle = {
       async *[Symbol.asyncIterator]() {
         for (;;) {
           while (sdk.held.length === 0 && !closed) await new Promise<void>((resolve) => { sdk.wake = resolve; });
@@ -127,6 +129,8 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async () => (await import('../../sdk/t
         sdk.wake = undefined;
       },
     };
+    if (sdk.noCancel) delete (handle as { cancelAsyncMessage?: unknown }).cancelAsyncMessage;
+    return handle;
   },
 }));
 
@@ -217,8 +221,9 @@ const replayed = (before: Bag, chat: Bag[]): Bag =>
  * them: the host says a client's start before it hands the session the turn,
  * and a client's stop of the chat's turn before it tells the session to stop.
  */
-async function opened(options: { log?: (line: string) => void } = {}) {
+async function opened(options: { log?: (line: string) => void } = {}, noCancel = false) {
   sdk.reset();
+  sdk.noCancel = noCancel;
   const chat: Bag[] = [];
   const backend = createSession({
     uri: 'ahp-session:/late',
@@ -461,6 +466,28 @@ it('keeps a steering message the CLI no longer held, and ends the turn at its an
   expect(chat.filter((one) => one.type === 'chat/turnComplete').map((one) => one.turnId)).toEqual([FIRST]);
 });
 
+it('lets a withdrawal go quietly when its program has no cancel, and keeps the message in its place', async () => {
+  const live = await opened({}, true);
+  const [first, rest] = late();
+  const [answered, after] = splitAfter(rest, (frame) => frame.type === 'result');
+  live.session.sendMessage(FIRST, ALPHA_TEXT);
+  await settle();
+  sdk.push(...first);
+  await settle();
+  expect(live.session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT })).toBe(true);
+  await settle();
+  expect(() => { live.session.withdrawSteeringMessage?.(LATE); }).not.toThrow();
+  await settle();
+  sdk.push(...answered);
+  await settle();
+  // Nothing was asked of the CLI; the message stays yielded, so the turn waits for its answer.
+  expect(sdk.cancelled).toEqual([]);
+  expect(live.chat.filter((one) => one.type === 'chat/turnComplete')).toEqual([]);
+  sdk.push(...after);
+  await settle();
+  expect(live.chat.filter((one) => one.type === 'chat/turnComplete').map((one) => one.turnId)).toEqual([FIRST]);
+});
+
 it('gives a steering message whose id is not a UUID a uuid of its own, and answers it in the turn', async () => {
   const { chat, before, steered } = await liveLate('s1');
 
@@ -569,6 +596,27 @@ it.each(['keeps it', 'is silent'] as const)('closes a CLI that %s when asked for
   await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
   expect(sdk.closed).toBe(1);
   expect(chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST, GAMMA]);
+  expect(lines.filter((line) => line.includes('offered'))).toEqual([expect.stringContaining('its background tasks end')]);
+});
+
+it('closes the CLI and goes on when its program cannot be asked for an offered message back', async () => {
+  const lines: string[] = [];
+  const live = await opened({ log: (line: string) => { lines.push(line); } }, true);
+  const [first] = late();
+  live.session.sendMessage(FIRST, ALPHA_TEXT);
+  await settle();
+  sdk.push({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'build' }] }, ...first);
+  await settle();
+  expect(live.session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT, from: { _meta: { 'ahpd.steerInto': FIRST } } })).toBe(true);
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE]); }, { timeout: 10_000 });
+  live.session.abort();
+  live.session.sendMessage(GAMMA, GAMMA_TEXT);
+  await settle();
+  // No cancel was asked; the message stays yielded, so the CLI is closed and the next message goes.
+  await vi.waitFor(() => { expect(sdk.handed.map((one) => one.uuid)).toEqual([FIRST, LATE, GAMMA]); }, { timeout: 10_000 });
+  expect(sdk.closed).toBe(1);
+  expect(sdk.asked).toEqual(['interrupt']);
+  expect(live.chat.filter((one) => one.type === 'chat/turnStarted').map((one) => one.turnId)).toEqual([FIRST, GAMMA]);
   expect(lines.filter((line) => line.includes('offered'))).toEqual([expect.stringContaining('its background tasks end')]);
 });
 

@@ -442,7 +442,7 @@ export function createTurns(ctx: SessionContext): Turns {
 
   /** Ask the CLI for a message it holds back, for two seconds at most, and let go of it where it gave it. */
   const askedBack = async (query: object, uuid: string): Promise<void> => {
-    const asked = (query as { cancelAsyncMessage(messageUuid: string): Promise<boolean> }).cancelAsyncMessage(uuid).catch(() => false);
+    const asked = (query as { cancelAsyncMessage?(messageUuid: string): Promise<boolean> }).cancelAsyncMessage?.(uuid)?.catch(() => false) ?? Promise.resolve(false);
     const given = await Promise.race([asked, new Promise<boolean>((resolve) => { setTimeout(resolve, 2_000, false); })]);
     if (given) ctx.yielded.delete(uuid);
   };
@@ -530,8 +530,8 @@ export function createTurns(ctx: SessionContext): Turns {
         if (pending.steeringPendingId !== id || pending.lifecycle === 'started') continue;
         // The SDK's own request for the control the CLI names
         // `cancel_async_message`, which the SDK's types leave undeclared.
-        const handle = ctx.query as (typeof ctx.query & { cancelAsyncMessage(messageUuid: string): Promise<boolean> }) | undefined;
-        void handle?.cancelAsyncMessage(uuid).then((cancelled) => {
+        const handle = ctx.query as (typeof ctx.query & { cancelAsyncMessage?(messageUuid: string): Promise<boolean> }) | undefined;
+        void handle?.cancelAsyncMessage?.(uuid)?.then((cancelled) => {
           if (cancelled && ctx.query === handle) ctx.yielded.delete(uuid);
         }, () => {});
       }
