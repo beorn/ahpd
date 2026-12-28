@@ -531,7 +531,9 @@ const forward = async (request: Request, proxied: Proxied): Promise<Response> =>
     }
     if (answer.status !== 401 && answer.status !== 403) break;
     const challenge = challengeFrom(answer.status, answer.headers.get('www-authenticate'));
-    proxied.refused?.(challenge);
+    // A sign-in may have arrived while this request was out. On a proxy that holds calls,
+    // let the pending call take that sign-in below. The refusal belongs only to what we sent.
+    if (proxied.hold === undefined || proxied.tokenNow?.() === token) proxied.refused?.(challenge);
     const callId = !retried && answer.status === 401 && proxied.hold !== undefined ? callIdIn(sent) : undefined;
     if (callId !== undefined && proxied.hold !== undefined) {
       // The backend owns the sign-in wait. Restart the network budget when it ends.

@@ -252,12 +252,12 @@ const holdCall = async (
   try {
     const turn = ctx.mapping;
     const call = turn?.calls.get(callId);
-    if (turn === undefined || call === undefined) return undefined;
+    if (turn === undefined || call === undefined || ctx.cancelRequested || signal.aborted) return undefined;
     if (call.status === 'completed' || call.status === 'failed') return undefined;
     const now = ctx.serverTokens.get(name);
     if (now !== undefined) return now;
     await announce();
-    if (ctx.mapping !== turn || signal.aborted) return undefined;
+    if (ctx.mapping !== turn || ctx.cancelRequested || signal.aborted) return undefined;
     const server = ctx.servers.find((one) => String(one.name) === name);
     if (server === undefined) return undefined;
     const state = bag(server.state);
@@ -274,7 +274,7 @@ const holdCall = async (
     try {
       ctx.emit('chat', { type: 'chat/toolCallAuthRequired', turnId: turn.turnId, toolCallId: callId, auth });
       const token = await waitForToken(ctx, name, ctx.start.clientToolTimeoutMs, signal);
-      return ctx.mapping === turn && !signal.aborted ? token : undefined;
+      return ctx.mapping === turn && !ctx.cancelRequested && !signal.aborted ? token : undefined;
     }
     finally {
       if (ctx.mapping === turn) {

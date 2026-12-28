@@ -51,12 +51,14 @@ const json = (response: ServerResponse, status: number, body: unknown): void => 
   response.end(JSON.stringify(body));
 };
 
+const refuse = (response: ServerResponse, status = 401): void => {
+  response.writeHead(status, { 'www-authenticate': `Bearer resource_metadata="${new URL('/meta', at).href}"` });
+  response.end();
+};
+
 beforeEach(async () => {
   seen = [];
-  answer = (_request, response) => {
-    response.writeHead(401, { 'www-authenticate': `Bearer resource_metadata="${new URL('/meta', at).href}"` });
-    response.end();
-  };
+  answer = (_request, response) => refuse(response);
   upstream = createServer((request, response) => {
     if (request.url === '/meta') {
       json(response, 200, { resource: at, authorization_servers: ['https://login.example'], scopes_supported: ['desk:read'] });
@@ -212,6 +214,61 @@ it('holds a call a request names, and sends it again with the token that arrives
   expect(seen).toHaveLength(2);
   expect(seen.at(-1)).toEqual({ authorization: 'Bearer fresh', tenant: 'acme' });
   expect(said(actions, 'mcpcall=200')).toBe(true);
+  expect(held('chat/toolCallComplete')).toMatchObject({ result: { success: true } });
+});
+
+// #49006: the first request may still be out when its session signs in.
+for (const [outcome, expected] of [
+  ['accepted', [undefined, 'Bearer fresh']],
+  ['refused again', ['Bearer old', 'Bearer fresh']],
+  ['stopped', [undefined]],
+  ['forbidden', [undefined]],
+] as const) {
+  it(`sign-in during a pending read, then the call is ${outcome}`, async () => {
+    const { session, send, held } = await talking('overlap', 1000);
+    const first = Promise.withResolvers<ServerResponse>();
+    answer = (_request, response) => {
+      if (seen.length === 1) first.resolve(response);
+      else if (outcome === 'refused again') refuse(response);
+      else json(response, 200, { jsonrpc: '2.0', id: 1, result: { content: [] } });
+    };
+    if (outcome === 'refused again') expect(await session.authenticated?.(at, 'old', DESK)).toBe(true);
+    const done = send('t1', 'zzcall');
+    const pending = await first.promise;
+    expect(await session.authenticated?.(at, 'fresh', DESK)).toBe(true);
+    if (outcome === 'stopped') await session.abort();
+    refuse(pending, outcome === 'forbidden' ? 403 : 401);
+    await done;
+
+    expect(seen.map((one) => one.authorization)).toEqual(expected);
+    expect(held('chat/toolCallAuthRequired')).toBeUndefined();
+    if (outcome !== 'refused again') {
+      expect(session.customizations().find((one) => one.id === DESK)?.state).not.toMatchObject({ kind: 'authRequired' });
+    }
+    if (outcome !== 'stopped') {
+      expect(held('chat/toolCallComplete')).toMatchObject({ result: { success: outcome === 'accepted' } });
+    }
+    if (outcome === 'forbidden') {
+      await send('t2', 'zzcall');
+      expect(seen.map((one) => one.authorization)).toEqual([undefined, 'Bearer fresh']);
+    }
+  });
+}
+
+it('a refusal of the current token waits for this session to sign in again', async () => {
+  const { session, send, held } = await talking('current');
+  const other = await talking('other');
+  expect(await session.authenticated?.(at, 'old', DESK)).toBe(true);
+  answer = (_request, response) => {
+    if (seen.length === 1) refuse(response);
+    else json(response, 200, { jsonrpc: '2.0', id: 1, result: { content: [] } });
+  };
+  const done = send('t1', 'zzcall');
+  await until(() => held('chat/toolCallAuthRequired') !== undefined);
+  expect(await other.session.authenticated?.(at, 'other', DESK)).toBe(true);
+  expect(await session.authenticated?.(at, 'fresh', DESK)).toBe(true);
+  await done;
+  expect(seen.map((one) => one.authorization)).toEqual(['Bearer old', 'Bearer fresh']);
   expect(held('chat/toolCallComplete')).toMatchObject({ result: { success: true } });
 });
 
