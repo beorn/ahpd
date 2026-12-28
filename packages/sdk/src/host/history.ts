@@ -1,8 +1,9 @@
-import { JsonRpcErrorCodes } from '@microsoft/agent-host-protocol';
-import { RpcError } from '../rpc.js';
+import { AhpErrorCodes, JsonRpcErrorCodes } from '@microsoft/agent-host-protocol';
+import { INVALID_PARAMS, RpcError } from '../rpc.js';
 import { idFor } from '../sessions/catalog.js';
 import { localPath, uriOf } from '../resources/fileuri.js';
 import { scopeName } from '../usage/scopes.js';
+import { bag, str } from '../utils/values.js';
 import { chatUriFor } from './channels.js';
 import type { Agent, Listed, SessionAt } from '../types/agent.js';
 import type { Bag } from '../types/common.js';
@@ -13,6 +14,24 @@ import type { Turn } from '@microsoft/agent-host-protocol';
 
 /** How often a replacement asks whether the turn it waits on has ended. */
 const TURN_ENDED_POLL_MS = 25;
+
+/**
+ * Whether a backend's refused transcript read says the session is not there in
+ * OpenCode's words.
+ *
+ * OpenCode's ACP server answers a load of a session it no longer holds with
+ * JSON-RPC invalid params (-32602) and the sentence
+ * `Invalid params: session not found: <backend session id>`; every other
+ * invalid-param answer it gives (a directory mismatch among them) is a
+ * different refusal and stays one. ACP's own `resourceNotFound` is the
+ * bridge's answer for a conversation nobody has and comes back `undefined`
+ * instead; this is that same fact in the one dialect that reached the host as
+ * a thrown error (#49011).
+ */
+const saysSessionNotFound = (error: unknown): boolean => {
+  const value = bag(error);
+  return value.code === INVALID_PARAMS && str(value.message)?.includes('session not found:') === true;
+};
 
 /** What a session that already happened offers the rest of the host. */
 export interface History {
@@ -458,9 +477,25 @@ export function createHistory(ctx: HostContext): History {
       const agent = ctx.agents.get(provider);
       if (agent?.transcript === undefined) return undefined;
       // No such conversation and a failing backend are answers a client acts on differently.
-      const turns = await ctx.transcriptOf(agent, ctx.sessionBackendId(id), launchWorkingDirectory(id), nameOf(id), own).catch(
+      const backendId = ctx.sessionBackendId(id);
+      const turns = await ctx.transcriptOf(agent, backendId, launchWorkingDirectory(id), nameOf(id), own).catch(
         (error: unknown) => {
           const reason = error instanceof Error ? error.message : String(error);
+          /*
+           * A session the backend says it no longer holds is a session-not-found
+           * refusal that names it, not prose inside an internal error a caller
+           * cannot tell apart from a failed load (#49011). It stays a refusal,
+           * not the clean answer for a conversation nobody ever had: a
+           * conversation that was spoken in is one lost, not one to make again.
+           */
+          if (saysSessionNotFound(error)) {
+            const session = nameOf(id);
+            throw new RpcError(
+              AhpErrorCodes.SessionNotFound,
+              `Session not found: ${session} (${provider} backend session ${backendId})`,
+              { session, backendId },
+            );
+          }
           throw new RpcError(JsonRpcErrorCodes.InternalError, `The ${provider} backend could not load session ${id}: ${reason}`);
         },
       );

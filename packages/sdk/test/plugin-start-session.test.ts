@@ -1,4 +1,5 @@
 import { loggerOf } from '../src/log.js';
+import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, expect, it, vi } from 'vitest';
@@ -369,6 +370,39 @@ it('keeps the authoritative backend binding before a recovered provider opens', 
   store.setCreation(id, { ...store.creation(id)!, phase: 'admitted' });
   store.setChats(id, store.chats(id).map((chat) => ({ ...chat, backendId: 'authoritative-native' })));
   expect(await plugin.startSession({ owner: 'user:soft', resume: uri })).toBe(uri);
+});
+
+// #49011: OpenCode answers a load of a session it no longer holds with JSON-RPC invalid params
+// (-32602) and `Invalid params: session not found: <backend id>`. A resume that meets it is a
+// session-not-found refusal naming the session and its backend id, not an internal error whose
+// message is the only place the id appears.
+it('refuses a resume whose backend says the session is gone with its code and the session', async () => {
+  const dir = join(DIR, `opencode-gone-${crypto.randomUUID()}`);
+  const owner = 'user:soft';
+  const first = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [watched([])], sessions: fileSessions({ dir }) });
+  let uri = '';
+  try {
+    uri = await first.plugin.startSession({ owner, provider: 'watched' });
+  } finally { await first.host.close(); }
+
+  const store = fileSessions({ dir });
+  const id = idOf(uri);
+  store.setChats(id, store.chats(id).map((chat) => ({ ...chat, backendId: 'ses_testbackend12345' })));
+  const base = watched([]);
+  const gone: Agent = {
+    ...base,
+    transcript: async (asked) => {
+      throw Object.assign(new Error(`Invalid params: session not found: ${asked}`), { code: -32602 });
+    },
+  };
+  const next = await startingWith({ soft: ['session:create'] }, 'soft', { agents: [gone], sessions: store });
+  try {
+    expect(await refused(next.plugin.startSession({ owner, resume: uri }))).toEqual({
+      code: AhpErrorCodes.SessionNotFound,
+      message: `Session not found: ${uri} (watched backend session ses_testbackend12345)`,
+      data: { session: uri, backendId: 'ses_testbackend12345' },
+    });
+  } finally { await next.host.close(); }
 });
 
 it('rejects a naming callback awaiting its own reservation resume', async () => {

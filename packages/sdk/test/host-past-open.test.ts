@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileSessions, memorySessions } from '../src/sessions/sessions.js';
 import type { Agent, Listed, SessionAt } from '@ahpd/sdk';
+import { AhpErrorCodes } from '@microsoft/agent-host-protocol';
 import type { Turn } from '@microsoft/agent-host-protocol';
 import type { WireTurn } from '../src/types/wire.js';
 import type { SessionStore } from '../src/types/sessions.js';
@@ -379,6 +380,31 @@ describe('a stored session no listing names', () => {
       const { client } = await watching([unlisted(async () => { throw new Error('the ACP server exited'); })], stored(dir));
       await expect(client.handle({ method: 'subscribe', params: { channel: 'claude:/ember' } }))
         .rejects.toMatchObject({ code: -32603, message: expect.stringContaining('could not load session ember') });
+      expect((await list(client)).items.map((one) => one.resource)).not.toContain('claude:/ember');
+    }
+    finally { clearFolder(dir); }
+  });
+
+  // #49011: OpenCode answers a load of a session it no longer holds with JSON-RPC invalid params
+  // (-32602) and `Invalid params: session not found: <backend id>`; it is a session-not-found
+  // refusal that names the session and its backend id, told apart from a failing backend by its code
+  // alone.
+  it('answers OpenCode\'s session-not-found with the session-not-found code and the session named', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-unlisted-'));
+    try {
+      const store = stored(dir);
+      store.setChats('ember', [{ uri: 'ahp-chat:/default/ember', backendId: 'ses_testbackend12345', default: true }]);
+      const { client } = await watching(
+        [unlisted(async () => {
+          throw Object.assign(new Error('Invalid params: session not found: ses_testbackend12345'), { code: -32602 });
+        })],
+        store,
+      );
+      const refused = await client.handle({ method: 'subscribe', params: { channel: 'claude:/ember' } })
+        .then(() => undefined, (error: { code: number; message: string; data?: unknown }) => error);
+      expect(refused?.code).toBe(AhpErrorCodes.SessionNotFound);
+      expect(refused?.message).toBe('Session not found: ahp-session:/ember (claude backend session ses_testbackend12345)');
+      expect(refused?.data).toEqual({ session: 'ahp-session:/ember', backendId: 'ses_testbackend12345' });
       expect((await list(client)).items.map((one) => one.resource)).not.toContain('claude:/ember');
     }
     finally { clearFolder(dir); }
