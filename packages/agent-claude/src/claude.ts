@@ -10,7 +10,7 @@ import { UUID } from './session/common.js';
 import { catalogue, findSession, forgetSession, transcriptOf } from './catalog.js';
 import { BEFORE_TOKEN, loginEnvOf, loginsOf } from './logins.js';
 import type { AgentLogins } from './logins.js';
-import { ownEnvOf, ownSandboxOn } from './options.js';
+import { cliEnvOf, ownEnvOf, ownSandboxOn } from './options.js';
 import { offeredModels, ownModels, type ModelEntry, type ModelSource, type OfferedModel, type OwnKey } from './models.js';
 import { limitOf, onLimitLearned } from './session/parts.js';
 import { realpathSync } from 'node:fs';
@@ -663,7 +663,12 @@ export function claude(options: ClaudeOptions): Agent<Session> {
       probing += 1;
       const values = options.presetOf?.() ?? options.preset ?? {};
       const [login] = loginsOf(values, options.logins);
-      const env = login === undefined ? undefined : loginEnvOf(childEnvironment(process.env).env, login.token, login.scopes);
+      // The account's connectors stay out here too, or the agent would be shown with servers its sessions do not get.
+      const connectors = cliEnvOf(values)['ENABLE_CLAUDEAI_MCP_SERVERS'];
+      const env = {
+        ...(login === undefined ? process.env : loginEnvOf(childEnvironment(process.env).env, login.token, login.scopes)),
+        ...(typeof connectors === 'string' ? { ENABLE_CLAUDEAI_MCP_SERVERS: connectors } : {}),
+      };
       let probed: Awaited<ReturnType<typeof probe>>;
       try { probed = await probe(dir, options.parseYaml, diskBoundsOf(values), env); }
       finally { setImmediate(() => { probing -= 1; }); }

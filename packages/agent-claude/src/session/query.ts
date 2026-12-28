@@ -19,7 +19,7 @@ import { accountOf, limitsOf, noteAccount, noteLimit, refreshLimits, syncSession
 import { learnLimits, limitOf } from './parts.js';
 import { BEFORE_TOKEN } from '../logins.js';
 import { claudeManagedSettingsOf } from '../managed.js';
-import { heldSandbox, HOST_SHELL_TOOL, hostHoldsTasks, hostRunsShell, ownEnvOf, OWN_TASK_TOOLS, queryOptionsOf } from '../options.js';
+import { cliEnvOf, heldSandbox, HOST_SHELL_TOOL, hostHoldsTasks, hostRunsShell, ownEnvOf, OWN_TASK_TOOLS, queryOptionsOf } from '../options.js';
 import { resolveClaudeAgentName } from './customizations.js';
 import { configDirOf } from './disk.js';
 import { folderFirst } from './asking.js';
@@ -179,7 +179,7 @@ export function createQuery(ctx: SessionContext): Query {
    */
   const cliBase = (): Bag => {
     const out: Bag = { ...(ctx.options.childEnv ?? childEnvironment(process.env).env) };
-    for (const [name, one] of Object.entries(ownEnvOf(ctx.values))) {
+    for (const [name, one] of Object.entries(cliEnvOf(ctx.values))) {
       if (one === null) delete out[name];
       else out[name] = one;
     }
@@ -336,7 +336,7 @@ export function createQuery(ctx: SessionContext): Query {
    */
   const inMachine = (): Record<string, string> => {
     const out: Record<string, string> = {};
-    for (const [name, value] of Object.entries(signedIn(ownEnvOf(ctx.values)))) {
+    for (const [name, value] of Object.entries(signedIn(cliEnvOf(ctx.values)))) {
       if (typeof value === 'string') out[name] = value;
     }
     const dir = ctx.options.spawnConfigDir;

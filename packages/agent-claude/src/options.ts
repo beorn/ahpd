@@ -684,6 +684,17 @@ export const queryOptionsOf = (values: Bag): Bag =>
  */
 export const ownEnvOf = (values: Bag): Record<string, string | null> => variablesOf(values['env'], true);
 
+/**
+ * A variant's own `env` over the one variable every CLI of this host starts with.
+ *
+ * Claude Code loads the connectors of the claude.ai account it is signed in
+ * with, such as its mail or calendar, unless `ENABLE_CLAUDEAI_MCP_SERVERS` is
+ * `false`. An agent others can talk to does not get them unsaid: whoever wants
+ * them gives the variable in the record, whose value wins, `null` included.
+ * https://code.claude.com/docs/en/env-vars
+ */
+export const cliEnvOf = (values: Bag): Record<string, string | null> => ({ ENABLE_CLAUDEAI_MCP_SERVERS: 'false', ...ownEnvOf(values) });
+
 /** The flag settings a set of declared values produces. */
 export const flagSettingsOf = (values: Bag): Bag => through(values, 'toFlags');
 

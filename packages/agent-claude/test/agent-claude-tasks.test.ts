@@ -153,6 +153,15 @@ it('keeps a value a preset gives for the variable', async () => {
   expect(options.env).toMatchObject({ CLAUDE_CODE_ENABLE_TASKS: '0' });
 });
 
+it('starts the CLI without the account\'s connectors, on this host and in a machine, unless the record asks for them', async () => {
+  vi.stubEnv('ENABLE_CLAUDEAI_MCP_SERVERS', 'true');
+  expect((await queried()).env).toMatchObject({ ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+  expect((await queried({ machine: true })).env).toMatchObject({ ENABLE_CLAUDEAI_MCP_SERVERS: 'false' });
+  const preset = { env: { ENABLE_CLAUDEAI_MCP_SERVERS: 'true' } };
+  expect((await queried({ preset })).env).toMatchObject({ ENABLE_CLAUDEAI_MCP_SERVERS: 'true' });
+  expect((await queried({ preset, machine: true })).env).toMatchObject({ ENABLE_CLAUDEAI_MCP_SERVERS: 'true' });
+});
+
 /**
  * One assistant message carrying a call of Claude's own task tools.
  *

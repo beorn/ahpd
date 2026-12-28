@@ -66,7 +66,7 @@ export async function probe(
   cwd: string,
   parseYaml?: ParseYaml,
   bounds: Pick<DiskRoots, 'fileMostBytes' | 'ruleDepth' | 'ruleMost'> = {},
-  env?: Readonly<Record<string, string>>,
+  env?: Readonly<Record<string, string | undefined>>,
 ): Promise<Offered & { setUp: boolean }> {
   // A prompt that never yields. The query needs one to exist; it does not need
   // one to answer what it can do.

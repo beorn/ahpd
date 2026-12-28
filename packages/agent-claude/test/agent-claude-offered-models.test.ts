@@ -107,10 +107,12 @@ it('probes on the first open login the record names, so the models are the ones 
     expect(sdk.env[0]?.CLAUDE_CODE_OAUTH_TOKEN).toBe('token-work');
     // A key the CLI would sign in with before the token is not handed over.
     expect(sdk.env[0]?.ANTHROPIC_API_KEY).toBeUndefined();
-    // A record that names no login probes the CLI's own account, as before.
+    expect(sdk.env[0]?.ENABLE_CLAUDEAI_MCP_SERVERS).toBe('false');
+    // A record that names no login probes the CLI's own account in the daemon's environment, without the account's connectors.
     sdk.env = [];
     await offered(NOBODY);
-    expect(sdk.env[0]).toBeUndefined();
+    expect(sdk.env[0]?.ANTHROPIC_API_KEY).toBe('sk-daemon');
+    expect(sdk.env[0]?.ENABLE_CLAUDEAI_MCP_SERVERS).toBe('false');
   }
   finally {
     if (key === undefined) delete process.env.ANTHROPIC_API_KEY;
