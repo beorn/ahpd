@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { MAX_HAB_ACT_DEPTH, MEMBER_ASK_META_KEY, MEMBER_ASK_PLUGIN, actorFields, actorOf, askerOf, claimedBy, formatTurnLine, habFields, habInstanceOf, proofText, provenBy, absent, weakest } from '../src/access/actor.js';
 import type { Principal } from '../src/types/users.js';
 import { parseAccessLine } from '../src/access/auditline.js';
-import { resetSdk, running, settle } from './support/host.js';
+import { actions, echo, resetSdk, running, settle } from './support/host.js';
+import { WORK } from './support/work.js';
 
 /*
  * #39713, design item 6: one actor, three ids, and whether each was proven or
@@ -223,7 +224,10 @@ describe('a live turn', () => {
 
   it('a later turn that says nothing does not inherit the asker before it', async () => {
     const lines: { line: string }[] = [];
-    const { client, chatUri } = await running({ onEvent: (line) => { lines.push({ line }); } }, {}, hightea);
+    const { client, chatUri, peer } = await running({
+      agents: [{ ...echo({ path: WORK, pace: 0 }), provider: 'claude' }],
+      onEvent: (line) => { lines.push({ line }); },
+    }, {}, hightea);
     const start = (turnId: string, asker?: unknown) => client.handle({
       method: 'dispatchAction',
       params: {
@@ -234,10 +238,12 @@ describe('a live turn', () => {
         },
       },
     });
-    start('t10', { memberId: 'mem_ana', askKeyId: 'key-7' });
-    await settle();
-    start('t11');
-    await settle();
+    await start('t10', { memberId: 'mem_ana', askKeyId: 'key-7' });
+    // Finish the first turn before starting the next, even on a busy host.
+    await expect.poll(() => actions(peer, chatUri).some(({ action }) =>
+      action.type === 'chat/turnComplete' && action.turnId === 't10')).toBe(true);
+    await start('t11');
+    await expect.poll(() => lines.some(({ line }) => line.startsWith('turn ') && line.includes('turn=t11'))).toBe(true);
     const turnLines = lines.filter((one) => one.line.startsWith('turn '));
     expect(turnLines.find((one) => one.line.includes('turn=t10'))!.line).toContain('member-proof=proven:member-ask-key:key-7');
     const later = turnLines.find((one) => one.line.includes('turn=t11'))!.line;
