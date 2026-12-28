@@ -136,11 +136,19 @@ export const overlaps = (one: string, two: string): boolean => {
   return under(left, right) || under(right, left);
 };
 
+/**
+ * Whether two paths already settled by `settled` name the same folder.
+ *
+ * No settling happens here: a stored path is the answer the host wrote down,
+ * and settling it again would follow a link somebody put in its place.
+ */
+export const sameSettled = (one: string, two: string): boolean => compared(bare(one)) === compared(bare(two));
+
 /** Whether two paths name the same folder, once both are settled. */
 export const sameFolder = (one: string, two: string): boolean => {
   const left = settled(one);
   const right = settled(two);
-  return left !== undefined && right !== undefined && compared(left) === compared(right);
+  return left !== undefined && right !== undefined && sameSettled(left, right);
 };
 
 /**

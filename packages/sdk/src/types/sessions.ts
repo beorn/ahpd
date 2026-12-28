@@ -453,6 +453,25 @@ export interface SessionStore {
   /** Record it, or forget it with `undefined`. */
   setTrustedFolder?(id: string, value: string | undefined): void;
   /**
+   * The scratch folder this host made for the session, as the real path the
+   * folder had when the host made it, and nothing where the host made none.
+   *
+   * Kept beside the trusted folder for the same reason: a session started
+   * again - by a restart, by a resume - has no request to ask again, and the
+   * host must still be able to tell that the folder is the one it made for
+   * this session rather than a folder somebody else put at that path. It is
+   * the host's own word about a folder it made itself: written only when the
+   * host found the folder missing and made it, never from a client's request
+   * or a record, and compared at each start with the session's own scratch
+   * folder as the host names it now.
+   *
+   * Optional: a store that leaves it out trusts no scratch folder after a
+   * restart.
+   */
+  ownScratchFolder?(id: string): string | undefined;
+  /** Record it, or forget it with `undefined`. */
+  setOwnScratchFolder?(id: string, value: string | undefined): void;
+  /**
    * The one folder every chat of this session may write in, where the agent
    * that placed it said so, and nothing where it writes anywhere.
    *

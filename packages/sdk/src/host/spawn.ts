@@ -1,7 +1,7 @@
 import { actorOf } from '../access/actor.js';
 import { asksFor } from '../access/resourcerules.js';
 import { reachOfCaller } from '../access/users.js';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { chatReducer } from '@microsoft/agent-host-protocol';
 import type { ChatAction, ChatState } from '@microsoft/agent-host-protocol';
@@ -41,7 +41,7 @@ import type { PermissionRules, ToolApproval } from './permissions.js';
 import { vscodeRootProperties } from '../vscoderootconfig.js';
 import { PENDING_CONFIRMATION_FIELDS } from '../types/agent.js';
 import type { PendingConfirmation } from '../types/agent.js';
-import { overlaps, sameFolder, settled, trusted } from './trust.js';
+import { overlaps, sameFolder, sameSettled, settled, trusted } from './trust.js';
 import { isWorktreeUnderRepository } from '../repo/worktrees.js';
 import { approvalSetting, filePersonRules, personOf } from '../access/personrules.js';
 import { BASELINE_TURN } from '../types/changes.js';
@@ -55,7 +55,7 @@ import type { Session, SubagentChat, SubagentRequest } from '../types/session.js
 import type { MessageAttachment } from '@microsoft/agent-host-protocol';
 import type { ResourceStore } from '../types/resources.js';
 import type { MayRunTool, McpTrafficLine, ProxyEndpoint, ProxyUpstream, RunClientTool, ToolsChanged, ToolsEndpoint } from '../tools/server.js';
-import { isWorkspaceless } from './lifecycle.js';
+import { isWorkspaceless, workspacelessScratchDir } from './lifecycle.js';
 import { AGENT_HOST_WORKSPACELESS_INSTRUCTIONS } from '../vscode/workspacelessinstructions.js';
 import type { Move } from './lifecycle.js';
 import type { HostContext } from './context.js';
@@ -1545,7 +1545,22 @@ export function createSpawn(ctx: HostContext): Spawn {
      * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgent.ts#L1785-L1791
      */
     const workspaceless = isWorkspaceless(uri, workingDirectory);
-    if (workspaceless && workingDirectory !== undefined) mkdirSync(workingDirectory, { recursive: true });
+    /*
+     * The scratch folder this session names, and whether this start found it
+     * gone. A folder the host made where nothing was is the session's own and
+     * the host's to vouch for, as `trustedBy` answers below; one that was
+     * already there is not.
+     */
+    const scratch = workspacelessScratchDir(uri);
+    const scratchGone = scratch !== undefined && !existsSync(scratch);
+    if (workspaceless && workingDirectory !== undefined) {
+      mkdirSync(workingDirectory, { recursive: true });
+      /* Made again here, the folder is this start's to vouch for. */
+      if (scratchGone && scratch !== undefined) {
+        const real = settled(scratch);
+        if (real !== undefined) kept.setOwnScratchFolder?.(idOf(uri), real);
+      }
+    }
     // Kept before its tools are bound, which is what `set_workspace` is offered by.
     if (workspaceless) ctx.startedWorkspaceless.add(uri);
     /*
@@ -1752,10 +1767,40 @@ export function createSpawn(ctx: HostContext): Spawn {
       // person never allowed, and settling a hand-written line at each start would follow it.
       return Array.isArray(folders) && folders.some((one) => typeof one === 'string' && settled(one) === one && sameFolder(one, folder));
     };
+    /*
+     * The scratch folder the host made for this one session: the folder a
+     * chat with no project works in, which did not exist before the session
+     * did and so nobody could have allowed it. It counts as allowed only as
+     * exactly this session's own scratch path, after following links; only
+     * when the host knows it made the folder itself - recorded when it found
+     * the path gone and made it, here or in the backend it started, and
+     * compared with the real path the folder has now; and never where the
+     * owner refused this place or one above it. A folder already there when a
+     * new session starts, a store that kept no record, and a folder later
+     * swapped for a link all stay refused as before.
+     */
+    const scratchTrusts = (folder: string): boolean => {
+      const own = workspacelessScratchDir(uri);
+      if (own === undefined || !sameFolder(own, folder)) return false;
+      if (refusedHere(folder)) return false;
+      let real: string | undefined;
+      try {
+        if (!lstatSync(own).isDirectory()) return false;
+        real = settled(own);
+      }
+      catch { return false; }
+      if (real === undefined) return false;
+      const made = kept.ownScratchFolder?.(idOf(uri));
+      if (made !== undefined) return sameSettled(made, real);
+      if (!scratchGone) return false;
+      kept.setOwnScratchFolder?.(idOf(uri), real);
+      return true;
+    };
     const trustedBy = (folder: string): boolean => {
       const asked = kept.trustedFolder?.(idOf(uri));
       if (asked !== undefined && sameFolder(asked, folder)) return true;
       if (ownerTrusts(folder)) return true;
+      if (scratchTrusts(folder)) return true;
       if (!startTrusts()) return false;
       const trust = ctx.rootConfig.workspaceTrust;
       const made = ctx.worktreeOf(uri);

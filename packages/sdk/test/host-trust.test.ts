@@ -1,14 +1,16 @@
-import { mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createHost, ROOT } from '../src/host.js';
+import { ensureWorkspacelessScratchDir } from '../src/index.js';
 import { uriOf } from '../src/resources/fileuri.js';
 import { trusted } from '../src/host/trust.js';
-import { memorySessions } from '../src/sessions/sessions.js';
+import { fileSessions, memorySessions } from '../src/sessions/sessions.js';
 import { idOf } from '../src/sessions/catalog.js';
 import { memoryAutomations } from '../src/automations/automations.js';
 import { echo } from '../../../examples/echo/agent.js';
+import { clearFolderSoon } from '../../../tools/holders.ts';
 import type { Agent, Start } from '../src/types/agent.js';
 import type { RootConfigStore } from '../src/types/host.js';
 import type { Peer } from '../src/types/rpc.js';
@@ -133,6 +135,40 @@ const about = (told: Told, folder: string): boolean | undefined =>
   told.find((one) => one.folder === folder)?.trusted;
 
 /**
+ * An ACP-shaped backend: a session given no folder works in a scratch folder
+ * of its own under the home, made as agent-acp's session makes it, and is
+ * asked whether that folder is trusted. `also` are other folders the same
+ * start asks about, so a case can see that only the session's own is allowed.
+ */
+function scratchBackend({
+  listed = false, also = () => [] as string[],
+}: { listed?: boolean; also?: () => string[] } = {}) {
+  const base = echo({ path: DIR, pace: 0 });
+  let told: Told = [];
+  const agent: Agent = {
+    ...base,
+    provider: 'echo',
+    displayName: 'Echo backend',
+    ...(listed ? {
+      list: async () => [{
+        id: 'bo-one',
+        title: 'Bo one',
+        createdAt: '2026-10-06T00:00:00.000Z',
+        modifiedAt: '2026-10-06T09:00:00.000Z',
+        workingDirectories: [],
+      }],
+      transcript: async () => [],
+    } : {}),
+    create: (start: Start) => {
+      const cwd = start.workingDirectory ?? ensureWorkspacelessScratchDir(start.uri);
+      told = [cwd, ...also()].map((folder) => ({ folder, trusted: start.trusted?.(folder) }));
+      return base.create(start);
+    },
+  };
+  return { agent, told: (): Told => told };
+}
+
+/**
  * A host, and the backend behind it.
  *
  * `people` is whether the host was given a people directory at all, which is
@@ -141,7 +177,7 @@ const about = (told: Told, folder: string): boolean | undefined =>
  * when the host asks it a question, which is where a trust question lands.
  */
 function serving({
-  store, automations = false, listed = false, people = true, worktrees, worktreesRoot, folders = [...FOLDERS], answer = () => ({}), unattended, rootConfigStore,
+  store, automations = false, listed = false, people = true, worktrees, worktreesRoot, folders = [...FOLDERS], answer = () => ({}), unattended, rootConfigStore, workspacelessFolder, scratch,
 }: {
   store?: SessionStore;
   rootConfigStore?: RootConfigStore;
@@ -153,8 +189,10 @@ function serving({
   worktreesRoot?: string | undefined;
   folders?: string[];
   answer?: (method: string, params: unknown) => unknown;
+  workspacelessFolder?: 'first' | 'scratch';
+  scratch?: { agent: Agent; told: () => Told };
 } = {}) {
-  const { agent, told } = backend(folders, listed);
+  const { agent, told } = scratch ?? backend(folders, listed);
   const host = createHost({
     path: DIR,
     agents: [agent],
@@ -165,6 +203,7 @@ function serving({
     ...(worktreesRoot === undefined ? {} : { worktreesRoot }),
     ...(unattended === undefined ? {} : { unattendedAutoApprove: unattended }),
     ...(rootConfigStore === undefined ? {} : { rootConfigStore }),
+    ...(workspacelessFolder === undefined ? {} : { workspacelessFolder }),
   });
   /** Everything the host put to a client, which is where a trust question lands. */
   const asked: { method: string; params: unknown }[] = [];
@@ -969,4 +1008,242 @@ it('does not take the owner\'s folders from a client push, and says back what th
   // What the root says is what the host holds, not what the client sent.
   const root = (await bo.handle({ method: 'subscribe', params: { channel: ROOT } })) as { snapshot: { state: { config: { values: Record<string, unknown> } } } };
   expect(root.snapshot.state.config.values.trustedFolders).toEqual([A]);
+});
+
+/*
+ * #48963: a chat with no project works in a folder the host made for it, which
+ * did not exist before the session did, so nobody could have allowed it. The
+ * ruling (d7df91c3) says that folder counts as allowed, under five limits:
+ * exactly this session's path after following links; only a folder the host
+ * made new or has kept for this session since; only this check; the host
+ * knows it by itself, also after a restart; and an owner's no still wins.
+ */
+describe('a chat folder the host made itself (#48963)', () => {
+  /** A home of the case's own, so the session's scratch folder lives in none else. */
+  const homed = (): string => {
+    const home = mkdtempSync(join(tmpdir(), 'ahpd-trust-home-'));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await clearFolderSoon(home);
+    });
+    return home;
+  };
+  /** The scratch folder a session id names under a home. */
+  const scratchOf = (home: string, id: string): string => join(home, '.copilot', 'chats', id);
+  /** The chat channel of a session, as its state names it. */
+  const chatOf = async (client: Client, name: string): Promise<string> =>
+    ((await client.handle({ method: 'subscribe', params: { channel: `ahp-session:/${name}` } })) as { snapshot: { state: { defaultChat: string } } }).snapshot.state.defaultChat;
+  /** A turn in that chat, which the echo backend answers and ends. */
+  const turning = async (client: Client, chat: string, turnId: string): Promise<void> => {
+    await client.handle({
+      method: 'dispatchAction',
+      params: { channel: chat, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { origin: { kind: 'user' }, text: 'hi' } } },
+    });
+    await settle(60);
+  };
+
+  it('trusts the session\'s own scratch folder, and never its parent, a child, a sibling or a lookalike', async () => {
+    const home = homed();
+    const own = scratchOf(home, 'bo-one');
+    const parent = join(home, '.copilot', 'chats');
+    const child = join(own, 'inside');
+    const sibling = scratchOf(home, 'someone-else');
+    const lookalike = join(DIR, 'lookalike');
+    const { agent, told } = scratchBackend({ also: () => [parent, child, sibling, lookalike] });
+    const host = serving({ scratch: { agent, told } });
+    const bo = await host.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    await settle();
+    expect({
+      own: about(told(), own),
+      others: [parent, child, sibling, lookalike].map((one) => about(told(), one)),
+    }).toEqual({ own: true, others: [false, false, false, false] });
+  });
+
+  it('trusts the scratch folder through a link in its path, as the folder it names', async () => {
+    const real = mkdtempSync(join(tmpdir(), 'ahpd-trust-real-'));
+    const linked = `${real}-link`;
+    symlinkSync(real, linked);
+    vi.stubEnv('HOME', linked);
+    vi.stubEnv('USERPROFILE', linked);
+    onTestFinished(async () => {
+      vi.unstubAllEnvs();
+      await clearFolderSoon(real);
+      rmSync(linked, { force: true });
+    });
+    const spelled = scratchOf(real, 'bo-one');
+    const { agent, told } = scratchBackend({ also: () => [spelled] });
+    const host = serving({ scratch: { agent, told } });
+    const bo = await host.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    await settle();
+    expect({ asked: about(told(), scratchOf(linked, 'bo-one')), spelled: about(told(), spelled) })
+      .toEqual({ asked: true, spelled: true });
+  });
+
+  it('refuses a scratch folder that was already there when the session started', async () => {
+    const home = homed();
+    const own = scratchOf(home, 'bo-one');
+    mkdirSync(own, { recursive: true });
+    const { agent, told } = scratchBackend();
+    const host = serving({ scratch: { agent, told } });
+    const bo = await host.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    await settle();
+    expect(about(told(), own)).toBe(false);
+  });
+
+  it('trusts the host-made scratch folder under workspacelessFolder scratch, and refuses one already there', async () => {
+    const home = homed();
+    const fresh = scratchBackend();
+    const made = serving({ scratch: fresh, workspacelessFolder: 'scratch' });
+    const bo = await made.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    await settle();
+    expect(about(fresh.told(), scratchOf(home, 'bo-one'))).toBe(true);
+
+    mkdirSync(scratchOf(home, 'bo-two'), { recursive: true });
+    const kept = scratchBackend();
+    const host = serving({ scratch: kept, workspacelessFolder: 'scratch' });
+    const ana = await host.signedIn('ana');
+    await ana.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-two', provider: 'echo' } });
+    await settle();
+    expect(about(kept.told(), scratchOf(home, 'bo-two'))).toBe(false);
+  });
+
+  it('trusts the scratch folder after a restart only while the host\'s own record of making it is there', async () => {
+    const home = homed();
+    const own = scratchOf(home, 'bo-one');
+    const store = memorySessions();
+    const first = serving({ store, scratch: scratchBackend() });
+    const bo = await first.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    const chat = await chatOf(bo, 'bo-one');
+    await turning(bo, chat, 't0');
+    expect(about(first.told(), own)).toBe(true);
+    expect(store.ownScratchFolder?.('bo-one')).toBeDefined();
+
+    const again = serving({ store, scratch: scratchBackend({ listed: true }) });
+    const boAgain = await again.signedIn('bo');
+    await turning(boAgain, chat, 't1');
+    expect(about(again.told(), own)).toBe(true);
+
+    for (const record of [undefined, join(DIR, 'elsewhere')]) {
+      store.setOwnScratchFolder?.('bo-one', record);
+      const refused = serving({ store, scratch: scratchBackend({ listed: true }) });
+      const who = await refused.signedIn('bo');
+      await turning(who, chat, record === undefined ? 't-none' : 't-other');
+      expect({ record, trusted: about(refused.told(), own) }).toEqual({ record, trusted: false });
+    }
+  });
+
+  it('refuses the scratch folder once it is swapped for a link to another folder', async () => {
+    const home = homed();
+    const own = scratchOf(home, 'bo-one');
+    const store = memorySessions();
+    const first = serving({ store, scratch: scratchBackend() });
+    const bo = await first.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    const chat = await chatOf(bo, 'bo-one');
+    await turning(bo, chat, 't0');
+    expect(about(first.told(), own)).toBe(true);
+
+    const elsewhere = join(DIR, 'elsewhere-home');
+    mkdirSync(elsewhere, { recursive: true });
+    rmSync(own, { recursive: true, force: true });
+    symlinkSync(elsewhere, own);
+
+    const again = serving({ store, scratch: scratchBackend({ listed: true }) });
+    const who = await again.signedIn('bo');
+    await turning(who, chat, 't1');
+    expect(about(again.told(), own)).toBe(false);
+  });
+
+  it('leaves the host-made scratch folder refused when the owner refused it or a parent of it', async () => {
+    const home = homed();
+    const allowed = await (async () => {
+      const { agent, told } = scratchBackend();
+      const host = serving({ scratch: { agent, told }, rootConfigStore: { read: () => ({ refusedPlaces: [DIR] }), write: () => {} } });
+      const bo = await host.signedIn('bo');
+      await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+      await settle();
+      return about(told(), scratchOf(home, 'bo-one'));
+    })();
+    expect(allowed).toBe(true);
+
+    const cases: [string, string][] = [
+      ['bo-two', scratchOf(home, 'bo-two')],
+      ['bo-three', join(home, '.copilot', 'chats')],
+      ['bo-four', home],
+    ];
+    for (const [name, refused] of cases) {
+      const { agent, told } = scratchBackend();
+      const host = serving({ scratch: { agent, told }, rootConfigStore: { read: () => ({ refusedPlaces: [refused] }), write: () => {} } });
+      const bo = await host.signedIn('bo');
+      await bo.handle({ method: 'createSession', params: { channel: `ahp-session:/${name}`, provider: 'echo' } });
+      await settle();
+      expect({ name, trusted: about(told(), scratchOf(home, name)) }).toEqual({ name, trusted: false });
+    }
+  });
+
+  it('keeps the walls as they were: another person\'s turn gets the scratch folder trusted and nothing a window pushed', async () => {
+    const home = homed();
+    const own = scratchOf(home, 'bo-one');
+    const store = memorySessions();
+    const first = serving({ store, scratch: scratchBackend() });
+    const bo = await first.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    const chat = await chatOf(bo, 'bo-one');
+    await turning(bo, chat, 't0');
+    expect(about(first.told(), own)).toBe(true);
+
+    const second = serving({ store, scratch: scratchBackend({ listed: true, also: () => [A] }) });
+    const ana = await second.signedIn('ana');
+    await trusting(ana, [A]);
+    await settle();
+    await turning(ana, chat, 't1');
+    expect({ scratch: about(second.told(), own), pushed: about(second.told(), A) }).toEqual({ scratch: true, pushed: false });
+  });
+
+  it('does not trust a folder a client names instead of the session\'s own scratch path', async () => {
+    const home = homed();
+    const own = scratchOf(home, 'bo-one');
+    const { agent, told } = scratchBackend();
+    const host = serving({ scratch: { agent, told } });
+    const bo = await host.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    await settle();
+    expect(about(told(), own)).toBe(true);
+    // A second session whose client names the first session's scratch folder.
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-two', provider: 'echo', workingDirectories: [uriOf(own)] } });
+    await settle();
+    expect(about(told(), own)).toBe(false);
+  });
+
+  it('keeps the host\'s record of the scratch folder it made in a file store across a restart', async () => {
+    const home = homed();
+    const dir = mkdtempSync(join(tmpdir(), 'ahpd-trust-store-'));
+    onTestFinished(async () => { await clearFolderSoon(dir); });
+    const store = fileSessions({ dir });
+    onTestFinished(() => { store.close?.(); });
+    const first = serving({ store, scratch: scratchBackend() });
+    const bo = await first.signedIn('bo');
+    await bo.handle({ method: 'createSession', params: { channel: 'ahp-session:/bo-one', provider: 'echo' } });
+    const chat = await chatOf(bo, 'bo-one');
+    await turning(bo, chat, 't0');
+    expect(about(first.told(), scratchOf(home, 'bo-one'))).toBe(true);
+    // The store writes on the tick after the change.
+    await new Promise((tick) => { setTimeout(tick, 5); });
+    store.close?.();
+
+    const again = fileSessions({ dir });
+    onTestFinished(() => { again.close?.(); });
+    expect(again.ownScratchFolder?.('bo-one')).toBeDefined();
+    const second = serving({ store: again, scratch: scratchBackend({ listed: true }) });
+    const who = await second.signedIn('bo');
+    await turning(who, chat, 't1');
+    expect(about(second.told(), scratchOf(home, 'bo-one'))).toBe(true);
+  });
 });

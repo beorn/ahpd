@@ -145,6 +145,8 @@ export function memorySessions(): SessionStore & Held {
     setTools: (id, value) => { patch(id, { tools: value === undefined || value.length === 0 ? undefined : [...value] }); },
     trustedFolder: (id) => rows.get(id)?.trustedFolder,
     setTrustedFolder: (id, value) => { patch(id, { trustedFolder: value === '' ? undefined : value }); },
+    ownScratchFolder: (id) => rows.get(id)?.ownScratchFolder,
+    setOwnScratchFolder: (id, value) => { patch(id, { ownScratchFolder: value === '' ? undefined : value }); },
     writesOnlyIn: (id) => rows.get(id)?.writesOnlyIn,
     setWritesOnlyIn: (id, value) => { patch(id, { writesOnlyIn: value === '' ? undefined : value }); },
     actsFor: (id) => rows.get(id)?.actsFor,
@@ -353,6 +355,7 @@ export function memorySessions(): SessionStore & Held {
         ...(held.uri === undefined ? {} : { uri: held.uri }),
         ...(held.tools === undefined ? {} : { tools: held.tools }),
         ...(held.trustedFolder === undefined ? {} : { trustedFolder: held.trustedFolder }),
+        ...(held.ownScratchFolder === undefined ? {} : { ownScratchFolder: held.ownScratchFolder }),
         ...(held.writesOnlyIn === undefined ? {} : { writesOnlyIn: held.writesOnlyIn }),
         ...(held.actsFor === undefined ? {} : { actsFor: held.actsFor }),
         ...(held.participant === undefined ? {} : { participant: held.participant }),
@@ -698,6 +701,8 @@ interface Row {
   tools?: string[] | undefined;
   /** The one folder the session was started trusted in. */
   trustedFolder?: string | undefined;
+  /** The scratch folder the host made for the session, as the real path it had then. */
+  ownScratchFolder?: string | undefined;
   /** The one folder every chat of the session may write in. */
   writesOnlyIn?: string | undefined;
   /** The owner a plugin's session acts for, where its plugin named one. */
@@ -767,7 +772,7 @@ interface Unlisted {
 const empty = (row: Row): boolean =>
   row.creation === undefined && row.flags === undefined && row.config === undefined && row.scope === undefined
   && row.owner === undefined && row.senders === undefined && row.provider === undefined
-  && row.tools === undefined && row.trustedFolder === undefined && row.writesOnlyIn === undefined && row.actsFor === undefined && row.participant === undefined && row.userSettings === undefined && row.external === undefined
+  && row.tools === undefined && row.trustedFolder === undefined && row.ownScratchFolder === undefined && row.writesOnlyIn === undefined && row.actsFor === undefined && row.participant === undefined && row.userSettings === undefined && row.external === undefined
   && row.artifacts === undefined && row.pullRequests === undefined && row.customTitle === undefined && row.chatTitles === undefined
   && row.chatFlags === undefined && row.chatChanges === undefined && row.chatDrafts === undefined && row.annotations === undefined
   && row.parent === undefined && row.nested === undefined && row.chats === undefined && row.profileHandoff === undefined
@@ -801,6 +806,8 @@ interface Saved {
   tools?: string[];
   /** The one folder the session was started trusted in. */
   trustedFolder?: string;
+  /** The scratch folder the host made for the session, as the real path it had then. */
+  ownScratchFolder?: string;
   /** The one folder every chat of the session may write in. */
   writesOnlyIn?: string;
   /** The owner a plugin's session acts for, where its plugin named one. */
@@ -1053,6 +1060,7 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       ...(held.uri === undefined ? {} : { uri: held.uri }),
       ...(held.tools === undefined ? {} : { tools: held.tools }),
       ...(held.trustedFolder === undefined ? {} : { trustedFolder: held.trustedFolder }),
+      ...(held.ownScratchFolder === undefined ? {} : { ownScratchFolder: held.ownScratchFolder }),
       ...(held.writesOnlyIn === undefined ? {} : { writesOnlyIn: held.writesOnlyIn }),
       ...(held.actsFor === undefined ? {} : { actsFor: held.actsFor }),
       ...(held.participant === undefined ? {} : { participant: held.participant }),
@@ -1264,6 +1272,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
       // A folder, and anything that is not a non-empty string is ignored rather
       // than guessed at, as every other field here is.
       if (typeof row.trustedFolder === 'string' && row.trustedFolder !== '') inner.setTrustedFolder?.(row.id, row.trustedFolder);
+      // The scratch folder the host made, read back as the host wrote it.
+      if (typeof row.ownScratchFolder === 'string' && row.ownScratchFolder !== '') inner.setOwnScratchFolder?.(row.id, row.ownScratchFolder);
       // The same for the folder its writes are held to.
       if (typeof row.writesOnlyIn === 'string' && row.writesOnlyIn !== '') inner.setWritesOnlyIn?.(row.id, row.writesOnlyIn);
       // An owner a plugin's session acts for, read back as it was written.
@@ -1518,6 +1528,8 @@ export function fileSessions(options: FileSessionOptions): SessionStore {
     setTools: (id, value) => { touched(id, () => { inner.setTools?.(id, value); }); },
     trustedFolder: (id) => inner.trustedFolder?.(id),
     setTrustedFolder: (id, value) => { touched(id, () => { inner.setTrustedFolder?.(id, value); }); },
+    ownScratchFolder: (id) => inner.ownScratchFolder?.(id),
+    setOwnScratchFolder: (id, value) => { touched(id, () => { inner.setOwnScratchFolder?.(id, value); }); },
     writesOnlyIn: (id) => inner.writesOnlyIn?.(id),
     setWritesOnlyIn: (id, value) => { touched(id, () => { inner.setWritesOnlyIn?.(id, value); }); },
     actsFor: (id) => inner.actsFor?.(id),

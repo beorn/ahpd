@@ -25,7 +25,7 @@ import { openLink } from '../tools/session.js';
 import { readCreatedBy, readMultiRoot, readOrigin } from '../sessions/remotesession.js';
 import { agentRefusal, HOSTS_OWN, bangCommand, mapAtMost, noProvider, pathKey, REMOVED_TURN } from './common.js';
 import { BINDINGS_KEY, checkBindings } from '../connectors/bindings.js';
-import { autoApproved, requireTrust, requireWorktreeTrust } from './trust.js';
+import { autoApproved, requireTrust, requireWorktreeTrust, settled } from './trust.js';
 import type { Bag } from '../types/common.js';
 import type { Chosen, Session, MessageAttachment, MessageFrom, TurnOptions } from '../types/session.js';
 import type { MessageChatAttachment } from '@microsoft/agent-host-protocol';
@@ -461,7 +461,17 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
     if (ctx.workspacelessFolder !== 'scratch') return undefined;
     const folder = workspacelessScratchDir(uri);
     if (folder === undefined) throw new RpcError(INVALID_PARAMS, `${uri} names no folder of its own under ${join(homedir(), '.copilot', 'chats')}`);
+    /*
+     * Only a folder the host found gone and made itself is one the host can
+     * vouch for as this session's own: one that was already there belongs to
+     * whatever put it there, and stays refused as before.
+     */
+    const missing = await stat(folder).then(() => false, () => true);
     await mkdir(folder, { recursive: true });
+    if (missing) {
+      const real = settled(folder);
+      if (real !== undefined) kept.setOwnScratchFolder?.(idOf(uri), real);
+    }
     return folder;
   };
 
