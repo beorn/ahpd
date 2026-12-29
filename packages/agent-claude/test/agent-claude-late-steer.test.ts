@@ -415,14 +415,20 @@ it('leaves a turn stopped while the CLI is asked for its context as the stop end
 });
 
 /*
- * A steering message goes to the CLI at priority `now`, into the work it is
- * doing, as VS Code's Claude agent injects one; a turn's prompt goes at the
- * CLI's own default.
+ * Ordinary steering keeps VS Code's priority. A message offered to one running turn waits for the next input.
  * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts#L1271-L1282
  */
-it('hands the CLI a steering message at priority now, and a turn prompt at its default', async () => {
-  await liveLate(LATE);
-  await vi.waitFor(() => { expect(sdk.handed.map((one) => [one.uuid, one.priority])).toEqual([[FIRST, undefined], [LATE, 'now']]); }, { timeout: 10_000 });
+it('uses the default priority for a prompt, now for ordinary steering and next for an offer to this turn', async () => {
+  const { session } = await opened();
+  session.sendMessage(FIRST, ALPHA_TEXT);
+  await settle();
+  sdk.push(...late()[0]);
+  await settle();
+  session.sendSteeringMessage?.({ id: LATE, text: BETA_TEXT });
+  session.sendSteeringMessage?.({ id: GAMMA, text: GAMMA_TEXT, from: { _meta: { 'ahpd.steerInto': FIRST } } });
+  await vi.waitFor(() => {
+    expect(sdk.handed.map((one) => [one.uuid, one.priority])).toEqual([[FIRST, undefined], [LATE, 'now'], [GAMMA, 'next']]);
+  }, { timeout: 10_000 });
 });
 
 /*

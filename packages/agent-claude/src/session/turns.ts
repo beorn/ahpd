@@ -94,11 +94,10 @@ export function createTurns(ctx: SessionContext): Turns {
       message: { role: 'user', content },
       parent_tool_use_id: null,
       /*
-       * A steering message goes in now, into the work the CLI is doing, as
-       * VS Code's Claude agent injects one.
+       * Ordinary steering follows VS Code. For an offer to this turn, 'now' can abort a tool just starting.
        * https://github.com/microsoft/vscode/blob/6b68d3fe7dd7db9a3aaa052efc1f3a1fd4432eb2/src/vs/platform/agentHost/node/claude/claudeAgentSession.ts#L1271-L1282
        */
-      ...(pending.steeringPendingId === undefined ? {} : { priority: 'now' as const }),
+      ...(pending.steeringPendingId === undefined ? {} : { priority: pending.offered ? 'next' : 'now' } as const),
       uuid: pending.sdkUuid as `${string}-${string}-${string}-${string}-${string}`,
     };
     ctx.pendingPromptDeferred?.();
