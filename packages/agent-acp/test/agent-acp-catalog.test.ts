@@ -1857,6 +1857,22 @@ describe('an agent whose record was rewritten after it was opened', () => {
     expect(asked(before)).toEqual(heard);
   });
 
+  it('builds the child environment once for a run of finds and reads the rewritten record on the next turn', async () => {
+    const childEnv = vi.fn(() => ({}));
+    const { agent, after, rewrite } = opened('acp-list-inputs', { childEnv });
+    await agent.list?.();
+    childEnv.mockClear();
+    for (let i = 0; i < 800; i++) await agent.find?.(`absent-${i}`, { fromListing: true });
+    expect(childEnv).toHaveBeenCalledTimes(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect((await agent.find?.('listed-1'))?.id).toBe('listed-1');
+    expect(childEnv).toHaveBeenCalledTimes(2);
+    rewrite();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await agent.list?.();
+    expect(asked(after)).toContain('session/list');
+  });
+
   it('answers a listing that is out during the rewrite from the server it began on, and then ends that server', async () => {
     const { agent, before, after, rewrite } = opened('acp-moved-out');
     const out = agent.list?.();

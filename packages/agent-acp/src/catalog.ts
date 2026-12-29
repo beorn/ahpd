@@ -142,16 +142,26 @@ const recordNow = (options: AcpOptions): AcpOptions => {
   }
 };
 
-/** What a listing's server is spawned from, as one string to compare; never logged, since `env` may hold a secret. */
-const spawnInputsOf = (opened: AcpOptions): string => inputsOf(recordNow(opened));
+/**
+ * A run of finds can visit hundreds of sessions on one record before yielding (#48826).
+ * Read the record every time for account moves, but build and sort the host environment once.
+ * Neither string may be logged, since `env` may hold a secret.
+ */
+const listingInputs = new WeakMap<AcpOptions, { record: string; childEnv: AcpOptions['childEnv']; inputs: string }>();
 
-const inputsOf = (options: AcpOptions): string => JSON.stringify([
-  options.command, options.args ?? [], options.cwd ?? process.cwd(), process.env.AHPD_PLUGIN_ROOT,
-  Object.entries({
-    ...(options.childEnv?.() ?? childEnvironment(process.env).env),
-    ...catalogueEnvironment(options.env, options.sessionIdEnv).env,
-  }).sort(),
-]);
+const spawnInputsOf = (opened: AcpOptions): string => {
+  const options = recordNow(opened);
+  const command = [options.command, options.args ?? [], options.cwd ?? process.cwd(), process.env.AHPD_PLUGIN_ROOT];
+  const env = catalogueEnvironment(options.env, options.sessionIdEnv).env;
+  const record = JSON.stringify([...command, env]);
+  const known = listingInputs.get(opened);
+  if (known?.record === record && known.childEnv === options.childEnv) return known.inputs;
+  const base = options.childEnv?.() ?? childEnvironment(process.env).env;
+  const inputs = JSON.stringify([...command, Object.entries({ ...base, ...env }).sort()]);
+  listingInputs.set(opened, { record, childEnv: options.childEnv, inputs });
+  if (known === undefined) setImmediate(() => listingInputs.delete(opened));
+  return inputs;
+};
 
 /**
  * The machine lines one record has already said.
@@ -1139,7 +1149,7 @@ export async function findListed(options: AcpOptions, provider: string, id: stri
   if (recorded === undefined) return undefined;
   if (locations.get(options)?.host === false) return undefined;
   const due = hostRetry.get(options);
-  if (due?.inputs === spawnInputsOf(options) && Date.now() < due.retryAt) return undefined;
+  if (due !== undefined && Date.now() < due.retryAt && due.inputs === spawnInputsOf(options)) return undefined;
   return (await sharedListing(options, recorded, wanted, () => listedIn(options, provider, recorded)))?.find((one) => one.id === id);
 }
 
