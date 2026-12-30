@@ -1157,7 +1157,9 @@ export function createTurn(ctx: SessionContext): Turn {
           // A turn this client ended by one of its own bounds (`endedByBound`) is
           // typed `timedOut`, so a host starts the chat's queue behind it; a server
           // that failed the turn is `sendFailed`, and the queue holds (#41279).
-          const byBound = (why as { errorType?: unknown }).errorType === 'timedOut';
+          // Only a turn whose prompt went out is a bound: one that never opened is
+          // a backend that is down, and the queue must hold (#49338).
+          const byBound = (why as { errorType?: unknown }).errorType === 'timedOut' && ctx.mapping?.prompted === true;
           failed({
             errorType: byBound ? 'timedOut' : 'sendFailed',
             message: usageLimit === undefined ? `${said}${ran}${tail === '' ? '' : `\n${tail}`}` : 'The agent reached its usage limit.',
