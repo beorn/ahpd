@@ -451,3 +451,68 @@ it('answers a person\'s second start only once its save is through, and says the
   expect(queuedIds(await state())).not.toContain('t3');
   expect(onDisk(join(dir, 'sessions'))).toEqual([['t2', 'root:host', 'second words here']]);
 });
+
+/** A host whose backend's turns the case ends itself, as `chat/turnComplete` or `chat/error`. */
+async function ending(dir: string, store?: SessionStore) {
+  const accepted: { turnId: string; text: string }[] = [];
+  let emitAgent: ((action: Bag) => void) | undefined;
+  const base = steady(dir, 0);
+  const held: Agent = {
+    ...base,
+    create: async (started) => {
+      emitAgent = (action) => { started.emit('chat', action); };
+      const session = await base.create(started);
+      return { ...session, sendMessage: (turnId, text) => { accepted.push({ turnId, text }); } };
+    },
+  };
+  const run = await running(dir, store ?? fileSessions({ dir: join(dir, 'sessions') }), held);
+  const end = (action: Bag): void => {
+    if (emitAgent === undefined) throw new Error('the agent was not started');
+    emitAgent(action);
+  };
+  return { accepted, end, ...run };
+}
+
+/*
+ * #49373 2.3: a turn the host ended by its own time limit (`timedOut`) left the
+ * next queued message waiting: the drain looked before the settle had dropped
+ * the admitted entry. A backend's own failure still starts nothing.
+ */
+it('starts the next queued message after a turn the host ended by its own time limit (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-timedout-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const { p, chat, queue, accepted, end } = await ending(dir);
+  await queue(2, 'q1', 'first queued');
+  await queue(3, 'q2', 'second queued');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'both acknowledgements');
+  expect(answerTo(p, chat, 2)?.rejectionReason).toBeUndefined();
+
+  // t1 ends well: the queued head becomes the next turn.
+  end({ type: 'chat/turnComplete', turnId: 't1', duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'first queued'), 'the queued head to start');
+  const admitted = accepted.find((one) => one.text === 'first queued') as { turnId: string; text: string };
+
+  // That turn ends by the host's own time limit: the next queued message starts.
+  end({ type: 'chat/error', turnId: admitted.turnId, duration: 1, part: { kind: 'error', error: { errorType: 'timedOut', message: 'the turn ran past its bound' } } });
+  await until(() => accepted.some((one) => one.text === 'second queued'), 'the next queued message after a timed out turn');
+  await settle();
+  expect(accepted.filter((one) => one.text === 'first queued')).toHaveLength(1);
+  expect(accepted.filter((one) => one.text === 'second queued')).toHaveLength(1);
+});
+
+it('starts nothing after a backend\'s own failure (sendFailed), only after the host\'s time limit (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-sendfailed-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const { p, chat, queue, accepted, end } = await ending(dir);
+  await queue(2, 'q1', 'first queued');
+  await queue(3, 'q2', 'second queued');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'both acknowledgements');
+
+  end({ type: 'chat/turnComplete', turnId: 't1', duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'first queued'), 'the queued head to start');
+  const admitted = accepted.find((one) => one.text === 'first queued') as { turnId: string; text: string };
+
+  end({ type: 'chat/error', turnId: admitted.turnId, duration: 1, part: { kind: 'error', error: { errorType: 'sendFailed', message: 'the server went away' } } });
+  await settle(20);
+  expect(accepted.some((one) => one.text === 'second queued'), 'a backend failure starts nothing').toBe(false);
+});

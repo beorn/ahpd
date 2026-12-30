@@ -943,7 +943,26 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         return;
       }
       returnOffered(chat);
-      if (action.type !== 'chat/turnComplete') settle(() => {});
+      if (action.type !== 'chat/turnComplete') {
+        /*
+         * The follow-up runs once the settle has taken the admitted entry out
+         * of the kept queue: started on the next microtask it found the entry
+         * still admitted, and the next queued message never started (#49373).
+         * A turn this host ended by its own bound (`timedOut`) starts the next
+         * here. A backend's own failure (`sendFailed`) starts nothing: a
+         * backend that is down would only fail every queued message too, so
+         * the queue is held and its waiting count is said on the failure. A
+         * resumable error leaves the turn running, so nothing starts behind it
+         * either (#41279).
+         */
+        settle(() => {
+          const part = action.part as Bag | undefined;
+          if (action.type === 'chat/error' && part?.resumable !== true
+            && (part?.error as Bag | undefined)?.errorType === 'timedOut') {
+            queueMicrotask(() => { tryConsume(chat); });
+          }
+        });
+      }
       if (action.type === 'chat/turnComplete') {
         const next = (): void => { queueMicrotask(() => { tryConsume(chat); }); };
         const saved = changeProfileQueue(chat, (entries) => {
@@ -952,17 +971,6 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
         }, next);
         if (saved === undefined) next();
         else void saved.catch(() => { log(`${chat}: could not settle queued turn ${turnId} in its checkpoint`, 'error'); });
-      }
-      if (action.type === 'chat/error') {
-        const part = action.part as Bag | undefined;
-        // A turn this host ended by its own bound (`timedOut`) starts the next.
-        // A backend's own failure (`sendFailed`) starts nothing: a backend that
-        // is down would only fail every queued message too, so the queue is held
-        // and its waiting count is said on the failure. A resumable error leaves
-        // the turn running, so nothing starts behind it either (#41279).
-        if (part?.resumable !== true && (part?.error as Bag | undefined)?.errorType === 'timedOut') {
-          queueMicrotask(() => { tryConsume(chat); });
-        }
       }
     },
     /*
