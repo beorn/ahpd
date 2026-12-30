@@ -1,6 +1,6 @@
 import { expect, describe, it, vi } from 'vitest';
 import { createHost } from '../src/host.js';
-import { answerTools, toolServers } from '../src/tools/server.js';
+import { answerTools, HOST_TOOL_TIMEOUT_MS, toolServers } from '../src/tools/server.js';
 import { toMcpContent } from '../src/tools/mcpcontent.js';
 import { echo } from '../../../examples/echo/agent.js';
 import type { Agent, BoundTool, Start } from '../src/types/agent.js';
@@ -130,26 +130,59 @@ describe('a session\'s tools server', () => {
     });
   });
 
+  it('waits for a host tool with no timeout set, and takes its answer after 70 s (#49373)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { servers } = serving();
+      let answer: (text: string) => void = () => { throw new Error('the tool was not run'); };
+      const opened = servers.open([{
+        definition: { name: 'slow' },
+        run: () => new Promise<string>((resolve) => { answer = resolve; }),
+      }]) as ToolsEndpoint;
+      const pending = call(servers, opened, 'tools/call', { name: 'slow' });
+      let settled = false;
+      void pending.then(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(settled, 'no cut at a minute when no timeout was set').toBe(false);
+      answer('done at last');
+      const { said } = await pending;
+      expect(said.result).toEqual({ content: [{ type: 'text', text: 'done at last' }] });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   /*
    * A call that never settles is the failure that used to be silent: no answer,
    * no throw, nothing for the model to read, so its turn stood until the harness
-   * gave up on it (#39059).
+   * gave up on it (#39059). It ends at ten minutes, with its name in the text,
+   * and its signal aborted.
    */
-  it('tells the agent a tool that never answered, naming the tool and the budget', async () => {
+  it('fails a host tool that never answers after ten minutes, naming it, and aborts its signal (#49373)', async () => {
     vi.useFakeTimers();
     try {
-      const { servers, endpoint } = serving();
+      const said: string[] = [];
+      const servers = toolServers({ origin: () => ORIGIN, onProblem: (line) => { said.push(line); } });
+      let aborted = false;
       const opened = servers.open([{
-        definition: { name: 'silent' },
-        run: () => new Promise<string>(() => {}),
+        definition: { name: 'hang' },
+        run: (_input, callFacts) => new Promise<string>(() => {
+          callFacts?.signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
+        }),
       }]) as ToolsEndpoint;
-      const pending = call(servers, opened, 'tools/call', { name: 'silent' });
-      await vi.advanceTimersByTimeAsync(60_000);
-      const { said } = await pending;
-      expect(said.result).toEqual({
-        content: [{ type: 'text', text: 'silent did not answer within 60 s' }],
+      const pending = call(servers, opened, 'tools/call', { name: 'hang' });
+      let answer: Record<string, unknown> | undefined;
+      void pending.then(({ said: one }) => { answer = one; });
+      await vi.advanceTimersByTimeAsync(HOST_TOOL_TIMEOUT_MS - 1);
+      expect(answer, 'not yet at ten minutes').toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(answer?.result).toEqual({
+        content: [{ type: 'text', text: 'hang did not answer within 600 s' }],
         isError: true,
       });
+      expect(aborted, 'the timed-out call aborts the tool signal').toBe(true);
+      expect(said).toEqual(['hang did not answer within 600 s, so its call was failed']);
     } finally {
       vi.useRealTimers();
     }
@@ -194,7 +227,7 @@ describe('a session\'s tools server', () => {
   });
 
   it('forwards the HTTP request abort signal to a running host tool', async () => {
-    const servers = toolServers({ origin: () => ORIGIN, timeoutMs: 0 });
+    const servers = toolServers({ origin: () => ORIGIN });
     const seen = new Promise<boolean>((resolve) => {
       const opened = servers.open([{
         definition: { name: 'wait' },
@@ -487,17 +520,19 @@ describe('a client\'s tool, run through the server', () => {
     expect(said.result).toEqual({ content: [{ type: 'text', text: 'the client went away' }], isError: true });
   });
 
-  it('tells the agent a client\'s tool that never answered, the same way', async () => {
+  it('waits for a client\'s tool however long the client takes, with no 60 s cut (#49373)', async () => {
     vi.useFakeTimers();
     try {
-      const { servers, endpoint } = serving(() => new Promise<ClientCallAnswer>(() => {}));
+      let answer: (value: ClientCallAnswer) => void = () => { throw new Error('the runner was not asked'); };
+      const { servers, endpoint } = serving(() => new Promise<ClientCallAnswer>((resolve) => { answer = resolve; }));
       const pending = call(servers, endpoint, 'tools/call', { name: 'vscode__openFile', arguments: {} });
+      let settled = false;
+      void pending.then(() => { settled = true; });
       await vi.advanceTimersByTimeAsync(60_000);
+      expect(settled, 'no 60 s cut on a client\'s call').toBe(false);
+      answer({ ok: true, text: 'opened at last', content: [{ type: 'text', text: 'opened at last' }] });
       const { said } = await pending;
-      expect(said.result).toEqual({
-        content: [{ type: 'text', text: 'vscode__openFile did not answer within 60 s' }],
-        isError: true,
-      });
+      expect(said.result).toEqual({ content: [{ type: 'text', text: 'opened at last' }] });
     } finally {
       vi.useRealTimers();
     }

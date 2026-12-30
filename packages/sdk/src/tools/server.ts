@@ -35,7 +35,7 @@ import { toMcpContent } from './mcpcontent.js';
 import type { LogLevel } from '../log.js';
 import type { BoundTool } from '../types/agent.js';
 import type { ResourceRuleAnswer } from '../types/users.js';
-import { DEFAULT_CLIENT_TOOL_TIMEOUT_MS, type ClientCallAnswer } from './clientcalls.js';
+import type { ClientCallAnswer } from './clientcalls.js';
 
 /** Where these endpoints are served, on the host's own listener. */
 export const TOOLS_PREFIX = '/ahp-mcp';
@@ -725,7 +725,7 @@ export interface ToolsServing {
   streams?: Set<ReadableStreamDefaultController<Uint8Array>> | undefined;
   /** Who the caller is and what their file rules reach, asked at each call, where the caller is bounded. */
   caller?: (() => ServingCaller | Promise<ServingCaller>) | undefined;
-  /** How long a host tool may run, in milliseconds: unset is ten minutes, zero is no limit. */
+  /** How long a host tool may run, in milliseconds: unset is ten minutes (`HOST_TOOL_TIMEOUT_MS`), zero is no limit. */
   timeoutMs?: number | undefined;
   /** Where a call that ran out is said, once. */
   onProblem?: ((message: string) => void) | undefined;
@@ -777,49 +777,25 @@ const listChanged = (serving: Serving): void => {
 };
 
 /*
- * How long a call may stand unanswered before the agent is told that it did.
- *
- * Long enough for a slow round trip to an upstream, short enough that a turn is
- * not spent waiting out a call that has wedged. Silence is the one failure a
- * model cannot read: it sees neither an answer nor a reason, so it retries, and
- * a retry behind a call that never settles buys a second turn of the same. The
- * sentence goes in the content beside an `isError`, where a throw's does, since
- * the model made the call (#39059).
- */
-const ANSWER_BUDGET_MS = 60_000;
-
-/*
  * How long a pass-through may wait for its upstream's answer (#39585).
  *
- * Separate from ANSWER_BUDGET_MS because it bounds a network wait, not a
- * tool's own work: the child's MCP client gives up at 300 s, and until then a
- * stopped upstream is silence - neither an answer nor a reason to stop
- * retrying. A server whose answers are slow by design says so with its own
- * `answerBudgetMs`.
+ * It bounds a network wait, not a tool's own work: the child's MCP client
+ * gives up at 300 s, and until then a stopped upstream is silence - neither an
+ * answer nor a reason to stop retrying. A server whose answers are slow by
+ * design says so with its own `answerBudgetMs`.
  */
 export const UPSTREAM_ANSWER_BUDGET_MS = 30_000;
 
-/**
- * One tool's work, refused to this server's clock rather than to the work's own.
- *
- * A tool that never answers keeps whatever holds it wedged - that is the tool's
- * bug and not this server's to cure - but the caller is told, by name and to the
- * millisecond, which tool left it waiting.
+/*
+ * How long a host tool with no bound set may run before its call is failed:
+ * ten minutes (#39059, #39082). Long enough for a slow round trip, short
+ * enough that a turn is not spent waiting out a call that has wedged. Silence
+ * is the one failure a model cannot read: it sees neither an answer nor a
+ * reason, so it retries, and a retry behind a call that never settles buys a
+ * second turn of the same. The sentence goes in the content beside an
+ * `isError`, where a throw's does, since the model made the call.
  */
-const withinBudget = async <T>(name: string, work: T | Promise<T>): Promise<T> => {
-  let expiry: ReturnType<typeof setTimeout> | undefined;
-  const silent = new Promise<never>((_, refuse) => {
-    expiry = setTimeout(
-      () => refuse(new Error(`${name} did not answer within ${ANSWER_BUDGET_MS / 1000} s`)),
-      ANSWER_BUDGET_MS,
-    );
-  });
-  try {
-    return await Promise.race([Promise.resolve(work), silent]);
-  } finally {
-    if (expiry !== undefined) clearTimeout(expiry);
-  }
-};
+export const HOST_TOOL_TIMEOUT_MS = 10 * 60_000;
 
 /** What a host tool's run is when the bound came first. */
 const RAN_OUT = Symbol('ran out');
@@ -1031,21 +1007,20 @@ const answered = async (
       if (serving.runClient === undefined) {
         return failure(said.id, INVALID_PARAMS, `${String(params.name)} is a client's tool, which this server cannot run`);
       }
-      const answer = await withinBudget(
-        String(params.name),
-        serving.runClient(found, input, params._meta as Record<string, unknown> | undefined),
-      );
+      const answer = await serving.runClient(found, input, params._meta as Record<string, unknown> | undefined);
       const content = toMcpContent(answer, String(said.id ?? ''));
       return result(said.id, answer.ok ? { content } : { content, isError: true });
     }
     /*
-     * Raced against the bound a client's call has, so a host tool that never
-     * settles fails the call the same way one a client runs does, rather than
-     * holding the turn that made it. The caller's abort signal (an HTTP client
-     * that timed out or disconnected) and the timeout both abort the call's
-     * signal, so a waiting question is withdrawn at once.
+     * A host tool has the bound the deployment set for its calls, or ten
+     * minutes when it set none (#39059, #39082); zero is no bound. A tool that
+     * takes longer than a minute is waited for rather than cut off (#49373),
+     * and one that never answers still ends with its name in the text. The
+     * caller's abort signal (an HTTP client that timed out or disconnected)
+     * and the timeout both abort the call's signal, so a waiting question is
+     * withdrawn at once.
      */
-    const timeoutMs = serving.timeoutMs ?? ANSWER_BUDGET_MS;
+    const timeoutMs = serving.timeoutMs ?? HOST_TOOL_TIMEOUT_MS;
     const timedOut = timeoutMs > 0 ? new AbortController() : undefined;
     const callSignal = timedOut === undefined
       ? signal
