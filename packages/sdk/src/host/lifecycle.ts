@@ -871,8 +871,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    * Two callers are let through: the session's owner, and anybody holding
    * `session:others`, the grant for acting on a session that is not yours,
    * which `session:*` does not imply (#41798) and `*:*` does. The owner is `ownsSession`'s answer: a person's own
-   * `user:<id>`, a member of the session's `team:` or `project:`, and anybody
-   * for the host's own `root:` session. The owner's own reference is
+   * `user:<id>`, a member of the session's `team:` or `project:`, and a
+   * plugin's own `plugin:<name>`. A session the host itself owns (`root:`) is
+   * nobody's own, so ending it takes `session:others` too (#43381); the host's
+   * own connection (no principal, or the `root:` reference) still ends it as
+   * it always did. The owner's own reference is
    * `user:<id>`, the same spelling `ownerFor` writes, so a person signed in on
    * two connections is one owner and either connection may delete.
    *
@@ -883,8 +886,8 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
    *
    * An owner without a principal is a person this process has not met since it
    * started, so their roles are unknown: they may delete their own sessions and
-   * nobody else's. The host's own `root:` owner is not a person and is refused
-   * nothing.
+   * nobody else's. The host's own `root:` owner is not a person, and the host's
+   * own connection is refused nothing.
    */
   const mayDispose = (acting: Principal | Owner | undefined, uri: string): void => {
     if (acting === undefined) return;
@@ -895,7 +898,11 @@ export function createLifecycle(ctx: HostContext): Lifecycle {
       throw new RpcError(-32009, "Only the session's owner can delete it.");
     }
     const owner = kept.owner(idOf(uri));
-    if (ownsSession(owner, acting)) return;
+    // `ownsSession` says yes to every principal for the host's own `root:`
+    // session, which is what reading it needs; ending one is not a read
+    // (#43381), so only `session:others` takes it past this line.
+    const hostsOwn = owner !== undefined && owner.startsWith('root:');
+    if (!hostsOwn && ownsSession(owner, acting)) return;
     if (acting.can('session:others')) return;
     log.warn(`${acting.id} tried to delete ${uri}, which is not theirs`);
     accessLine(log, 'deny', actorOf(acting.id, { principal: acting }), { action: 'session:delete', resource: uri, rule: 'owner', reason: 'not-owner' });
