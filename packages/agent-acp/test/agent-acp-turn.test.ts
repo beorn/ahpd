@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1610,6 +1610,36 @@ it.concurrent('ends a turn whose re-opened server never answers, rather than sho
   expect((await chatNow(client, chatUri)).activeTurn).toBeUndefined();
   // Disarmed before the session is disposed, so the connections the teardown
   // opens are answered by the fixture rather than waiting out the silence.
+  unlinkSync(join(path, 'armed'));
+}, BOUND + 20_000);
+
+it.concurrent('a server that never opens burns one waiting message and leaves the rest queued (#49338)', async ({ expect, onTestFinished }) => {
+  const { client, peer: p, chatUri, path, starts } = await talking({ silentAfterStart: true, startAnswerMs: BOUND, finished: onTestFinished });
+  const startsCount = (): number => (existsSync(starts)
+    ? readFileSync(starts, 'utf8').trim().split('\n').filter((line) => line !== '').length
+    : 0);
+  begin(client, chatUri, 't-die', 'die');
+  await until(() => types(p, chatUri).some((type) => type === 'chat/error'));
+  await new Promise((r) => { setTimeout(r, 300); });
+  writeFileSync(join(path, 'armed'), '');
+  const before = startsCount();
+  begin(client, chatUri, 't-hang', 'hello');
+  // The turn has a server that will never answer, and two messages wait behind it.
+  await until(() => startsCount() > before);
+  begin(client, chatUri, 't-wait-one', 'first waiting');
+  begin(client, chatUri, 't-wait-two', 'second waiting');
+  const failed = (): Bag | undefined => actions(p, chatUri)
+    .map((one) => one.action)
+    .find((action) => action.type === 'chat/error' && action.turnId === 't-hang');
+  await until(() => failed() !== undefined, BOUND + WAIT_MS);
+  const error = (failed()?.part as Bag | undefined)?.error as Bag | undefined;
+  // No prompt went out, so this is a failed send and not a bound the host starts the queue behind.
+  expect(error?.errorType).toBe('sendFailed');
+  await new Promise((r) => { setTimeout(r, 500); });
+  const startedWaiting = actions(p, chatUri)
+    .filter((one) => one.action.type === 'chat/turnStarted' && typeof one.action.queuedMessageId === 'string')
+    .map((one) => one.action.queuedMessageId);
+  expect(startedWaiting).toEqual([]);
   unlinkSync(join(path, 'armed'));
 }, BOUND + 20_000);
 
