@@ -1096,7 +1096,9 @@ const sharedListing = (
     else drop();
   };
   const running = read().then((rows) => {
-    if (records.get(folder) !== held) return undefined;
+    // The record was cleared while this read ran - a session opened, closed or
+    // deleted - so answer the rows read and keep none of them (#49338).
+    if (records.get(folder) !== held) return rows;
     held.rows = rows;
     held.at = performance.now();
     held.running = undefined;
