@@ -45,9 +45,12 @@ it('starts empty and says so when the file is not readable as JSON', () => {
   expect(problems).toHaveLength(1);
   expect(problems[0]).toContain(file);
 
-  // And what it writes next is a whole file again.
+  // A push leaves that file alone and keeps what it pushed in memory (#49373).
   store.write({ defaultShell: '/bin/zsh' });
-  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ version: 1, values: { defaultShell: '/bin/zsh' } });
+  expect(readFileSync(file, 'utf8')).toBe('{ this is not json');
+  expect(store.read()).toEqual({ defaultShell: '/bin/zsh' });
+  expect(problems).toHaveLength(2);
+  expect(problems[1]).toContain('not saved until the file can be read again');
 });
 
 it('answers the owner\'s folders as the file holds them now, and none while it cannot be read (hh #48756)', () => {
@@ -160,6 +163,60 @@ it('drops the owner\'s folders when the file no longer holds the key', () => {
   writeFileSync(file, JSON.stringify({ version: 1, values: {} }));
   store.write({ trustedFolders: ['/srv/work'] });
   expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({});
+});
+
+/*
+ * #49373: one read of the root config file fails while a client pushes. The
+ * file is not written over - it may be the owner's own edit - the push is held
+ * in memory, and the log says once that it is not saved until the file reads
+ * again.
+ */
+it('writes nothing over a file one read of which fails, holds the push, and says so once (#49373)', () => {
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    values: { trustedFolders: ['/srv/work'], refusedPlaces: ['/etc'], defaultShell: '/bin/sh' },
+  }));
+  const store = open();
+  expect(problems).toEqual([]);
+  const editing = '{"version":1,"values":{"trustedFolders":["/srv/work"';
+  writeFileSync(file, editing);
+  store.write({ defaultShell: '/bin/zsh' });
+  expect(readFileSync(file, 'utf8'), 'the file is left byte for byte').toBe(editing);
+  expect(store.read(), 'the push is kept in memory').toEqual({ defaultShell: '/bin/zsh' });
+  expect(problems).toEqual([expect.stringContaining(`Could not read ${file}`)]);
+  store.write({ defaultShell: '/bin/bash' });
+  expect(readFileSync(file, 'utf8')).toBe(editing);
+  expect(store.read()).toEqual({ defaultShell: '/bin/bash' });
+  expect(problems, 'said once while the file stays unreadable').toHaveLength(1);
+});
+
+it('keeps a folder the owner took away while the file could not be read (#49373)', () => {
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: ['/srv/work'] } }));
+  const store = open();
+  // The owner takes the folder away at their terminal: the file says so, this program has not looked yet.
+  const away = JSON.stringify({ version: 1, values: { trustedFolders: [] } });
+  writeFileSync(file, away);
+  // One read fails before a client push can see that.
+  writeFileSync(file, '{"version":1,"values":{"trustedFolders":[]');
+  store.write({ defaultShell: '/bin/zsh' });
+  expect(readFileSync(file, 'utf8'), 'nothing was written over the owner\'s file').toBe('{"version":1,"values":{"trustedFolders":[]');
+  // The file reads again as the owner left it, and the next push saves without the folder.
+  writeFileSync(file, away);
+  store.write({ defaultShell: '/bin/zsh' });
+  expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({ trustedFolders: [], defaultShell: '/bin/zsh' });
+});
+
+it('saves what was pushed at the next push once the file reads again (#49373)', () => {
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: ['/srv/work'] } }));
+  const store = open();
+  writeFileSync(file, 'not json');
+  store.write({ defaultShell: '/bin/zsh' });
+  expect(store.read()).toEqual({ defaultShell: '/bin/zsh' });
+  expect(readFileSync(file, 'utf8')).toBe('not json');
+  // The file is readable again: the next push saves the owner's keys and the push.
+  writeFileSync(file, JSON.stringify({ version: 1, values: { trustedFolders: ['/srv/work'] } }));
+  store.write({ defaultShell: '/bin/zsh' });
+  expect(JSON.parse(readFileSync(file, 'utf8')).values).toEqual({ trustedFolders: ['/srv/work'], defaultShell: '/bin/zsh' });
 });
 
 describe('the folders a person allows, written at their terminal', () => {

@@ -98,6 +98,8 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
   let shown: Record<string, unknown> = { ...kept, ...held };
   // Said once until the file can be read again, and not at every start.
   let unreadable = false;
+  // Said once until a push has written the file, and not at every push (#49373).
+  let unsaved = false;
 
   return {
     read: () => shown,
@@ -120,8 +122,19 @@ export function fileRootConfigStore(options: FileRootConfigStoreOptions): RootCo
        * The host owner's keys are the file's, not this process's: read again
        * here, so a change their terminal made while this daemon ran (the CLI
        * writes the file) is not written back over at the next client push.
+       *
+       * A read that fails is not "the owner has no keys", and the file is not
+       * one to write over either: the pushed values are held in memory and the
+       * file is left as it is, until it can be read again (#49373). Said once,
+       * not at every push.
        */
       const disk = readJson(options.file);
+      if (!disk.ok && disk.kind !== 'missing') {
+        if (!unsaved) told(`Could not read ${options.file}: ${reason(disk.error)}; what a client pushes is not saved until the file can be read again`);
+        unsaved = true;
+        return;
+      }
+      unsaved = false;
       const owners = disk.ok ? bag((bag(disk.value) as Partial<StateFile>).values) : {};
       const written: Record<string, unknown> = { ...values };
       for (const key of OWNER_KEYS) {
