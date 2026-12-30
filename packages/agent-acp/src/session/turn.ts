@@ -308,10 +308,9 @@ export function createTurn(ctx: SessionContext): Turn {
           `(${String(ctx.outsideTurn)} so far outside every turn)`,
         'warn',
       );
-      // A server that is gone cannot take the prompts that wait on it: each is
-      // answered as a failed send, so no queued message is dropped without a
-      // word to the person who sent it (#41279).
-      if (ctx.live === undefined) unsentPending("Not sent: the agent's server went away before this message ran. Send it again.");
+      // A waiting message starts on its own open: with no server kept, the
+      // caller sends next, which opens one rather than handing the message to
+      // a server that is gone (#49338).
       return false;
     }
     const held = ctx.heldAgentTurns.shift() as { turnId: string; updates: (() => void)[]; ended: boolean };
@@ -919,6 +918,8 @@ export function createTurn(ctx: SessionContext): Turn {
   ): Promise<void> => {
     /** The connection this turn opened, which outlives `live` once it dies. */
     let connection: AcpConnection | undefined;
+    /** The opening this attempt awaited, kept so a stale failure clears only its own (#49338). */
+    let opening: Promise<{ connection: AcpConnection; sessionId: string }> | undefined;
     /*
      * The turn ended before its server had the session: said as the turn's
      * error first, which fails a session still being created, then as what
@@ -972,7 +973,8 @@ export function createTurn(ctx: SessionContext): Turn {
         connection = undefined;
         const previousSessionId = ctx.acpSessionId;
         try {
-          const held = await ctx.open();
+          opening = ctx.open();
+          const held = await opening;
           connection = held.connection;
           handed?.resolve();
           if (previousSessionId !== undefined && held.sessionId !== previousSessionId) {
@@ -1066,14 +1068,28 @@ export function createTurn(ctx: SessionContext): Turn {
         }
         catch (why: unknown) {
           const turn = ctx.active;
+          /*
+           * An attempt of a turn that has been replaced is nobody's: its server
+           * is let go, and nothing it failed with is said over the turn that
+           * took its place (#49338).
+           */
+          if (turn === undefined || String(turn.id) !== turnId) {
+            ctx.options.log?.(`${ctx.provider}: turn ${turnId} failed after it was replaced: ${messageOf(why)}`, 'warn');
+            void connection?.close();
+            return;
+          }
           // The notice of what no turn showed is this bridge's own, not the agent's output.
           const hasVisibleOutput = (Array.isArray(turn?.responseParts) && (turn.responseParts as Bag[]).some((part) => part.kind !== 'systemNotification'))
             || (ctx.mapping?.calls.size ?? 0) > 0;
           // The opening is cleared so the next turn spawns a server again rather
           // than awaiting a promise that will never resolve, and the connection is
-          // closed so the failed attempt does not leave a subprocess behind.
-          ctx.opening = undefined;
-          ctx.live = undefined;
+          // closed so the failed attempt does not leave a subprocess behind. Only
+          // this attempt's own opening is cleared: a newer turn may already have
+          // opened a server of its own (#49338).
+          if (opening !== undefined && ctx.opening === opening) {
+            ctx.opening = undefined;
+            ctx.live = undefined;
+          }
           void connection?.close();
           // If this turn ran on an `acp-login`, evaluate failover or refusal.
           const decision = ctx.handleLoginFailure(turnId, why, hasVisibleOutput);
