@@ -16,6 +16,7 @@ import { readFileSync } from 'node:fs';
 import {
   customerInstallManifest,
   describeRefusal,
+  isPinned,
   renderInstallPlan,
   type InstallPins,
   type InstallPlatform,
@@ -88,6 +89,7 @@ const pinShapeProblem = (file: string, pins: unknown): string | undefined => {
 const read = (file: string): PinsFile => {
   const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PinsFile>;
   if (typeof parsed.version !== 'string' || parsed.version === '') throw new Error(`${file} names no version`);
+  if (!isPinned(parsed.version)) throw new Error(`${file} version ${JSON.stringify(parsed.version)} is not an exact version`);
   if (parsed.platform !== 'darwin' && parsed.platform !== 'linux')
     throw new Error(`${file} platform must be darwin or linux`);
   const problem = pinShapeProblem(file, parsed.pins);

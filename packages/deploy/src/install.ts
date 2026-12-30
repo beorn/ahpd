@@ -115,7 +115,7 @@ export const UNIT_CHANGES = 'driver:changes';
 /** Where that change log sits: beside the boot item's record copy, inside the root. */
 export const unitChangeLog = (root: string): string => `${root}/boot/changes.jsonl`;
 
-const isPinned = (version: string): boolean => /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(version);
+export const isPinned = (version: string): boolean => /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/u.test(version);
 /** `sha256:<64 hex>` for an artifact we publish, or npm's own `sha512-<86 base64>==` integrity; each exact, never a
  * prefix or a truncation (@cto 2026-11-25: the sha256-only rule would force a second checksum for npm tarballs). */
 const isChecksum = (checksum: string): boolean =>

@@ -189,6 +189,14 @@ describe('ahpd-host-install, the command the bootstrap runs (#38280)', () => {
     expect(sink.lines.join('\n')).toContain(`${file}: ${file} has no supervisor pin`);
   });
 
+  // @level l3 @consumer the version in the pins file goes through the same exact-version check as each download's own
+  // version, so a tag or range is refused before any plan is printed.
+  it('refuses a top-level pins version that is not an exact version', async () => {
+    const sink = collect();
+    expect(await run(['--plan', '--pins', pinsFile({ version: 'latest' })], noopIo(), sink.out, sink.err)).toBe(2);
+    expect(sink.lines.join('\n')).toContain('is not an exact version');
+  });
+
   // @level l3 @consumer a prune that fails after a good install is a warning, and the command still exits 0.
   it('prints a prune failure as a warning on a successful install', async () => {
     const home = mkdtempSync(join(tmpdir(), 'ahpd-cli-home-'));
