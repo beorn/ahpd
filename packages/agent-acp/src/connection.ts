@@ -616,10 +616,16 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
         `${options.command}: the tool call ${held.name} has been open ${openMs} ms and silent for ${quietMs} ms, ` +
         `past its ${toolCallSilenceMs} ms bound, so the turn is ended`;
       // #49338: a turn the agent started itself owes no prompt an answer, so
-      // without this line nothing would say why the turn was ended.
-      options.log?.(why, 'warn');
+      // without this line nothing would say why the turn was ended. The call
+      // title stays out of the log: with Codex it is the command itself and can
+      // hold anything.
+      options.log?.(
+        `${options.command}: session ${held.sessionId}: a tool call has been open ${openMs} ms and silent for ${quietMs} ms, ` +
+          `past its ${toolCallSilenceMs} ms bound, so the turn is ended`,
+        'warn',
+      );
       connection.agent.notify(methods.agent.session.cancel, { sessionId: held.sessionId }).catch((error: unknown) => {
-        options.log?.(`${options.command}: could not cancel ${held.sessionId} after the ${held.name} bound: ${messageOf(error)}`, 'error');
+        options.log?.(`${options.command}: could not cancel ${held.sessionId} after the tool call bound: ${messageOf(error)}`, 'error');
       });
       // Every call still owed an answer ends with the turn: the server was working on this call, not on those.
       for (const owedCall of [...owed]) {
