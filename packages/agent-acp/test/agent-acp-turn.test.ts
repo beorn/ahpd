@@ -1774,35 +1774,58 @@ it.concurrent('ends a turn whose re-opened server never answers, rather than sho
   unlinkSync(join(path, 'armed'));
 }, BOUND + 20_000);
 
-it.concurrent('a server that never opens burns one waiting message and leaves the rest queued (#49338)', async ({ expect, onTestFinished }) => {
-  const { client, peer: p, chatUri, path, starts } = await talking({ silentAfterStart: true, startAnswerMs: BOUND, finished: onTestFinished });
-  const startsCount = (): number => (existsSync(starts)
-    ? readFileSync(starts, 'utf8').trim().split('\n').filter((line) => line !== '').length
-    : 0);
+it.concurrent('a server that never opens holds its queue, and the messages run in order once it opens again (#49338)', async ({ expect, onTestFinished }) => {
+  const { client, peer: p, chatUri, path } = await talking({ silentAfterStart: true, startAnswerMs: BOUND, finished: onTestFinished });
+  // The child dies mid-turn, so the next prompt re-opens the server.
   begin(client, chatUri, 't-die', 'die');
   await until(() => types(p, chatUri).some((type) => type === 'chat/error'));
   await new Promise((r) => { setTimeout(r, 300); });
+  // From here every start stays alive and says nothing, so the next prompt
+  // re-opens onto a server that never answers.
   writeFileSync(join(path, 'armed'), '');
-  const before = startsCount();
+  const queuedNow = async (): Promise<string[]> => {
+    const state = (await chatNow(client, chatUri)) as unknown as Bag;
+    return (Array.isArray(state.queuedMessages) ? state.queuedMessages as Bag[] : [])
+      .map((one) => String(one.id));
+  };
+  const startedQueued = (): string[] => startedFrom(p, chatUri)
+    .filter((id): id is string => typeof id === 'string');
   begin(client, chatUri, 't-hang', 'hello');
-  // The turn has a server that will never answer, and two messages wait behind it.
-  await until(() => startsCount() > before);
-  begin(client, chatUri, 't-wait-one', 'first waiting');
-  begin(client, chatUri, 't-wait-two', 'second waiting');
+  await until(async () => (await chatNow(client, chatUri)).activeTurn?.id === 't-hang');
+  // Two messages arrive while that turn runs, so they wait in the chat's queue.
+  await queue(client, chatUri, 'wait-one', 'first message');
+  await queue(client, chatUri, 'wait-two', 'second message');
+  await until(async () => (await queuedNow()).length === 2);
+  expect(await queuedNow()).toEqual(['wait-one', 'wait-two']);
   const failed = (): Bag | undefined => actions(p, chatUri)
     .map((one) => one.action)
     .find((action) => action.type === 'chat/error' && action.turnId === 't-hang');
   await until(() => failed() !== undefined, BOUND + WAIT_MS);
   const error = (failed()?.part as Bag | undefined)?.error as Bag | undefined;
-  // No prompt went out, so this is a failed send and not a bound the host starts the queue behind.
+  // 1) A failed backend holds the queue: both messages still stand, none was started.
+  await new Promise((r) => { setTimeout(r, 300); });
+  expect(await queuedNow()).toEqual(['wait-one', 'wait-two']);
+  expect(startedQueued()).toEqual([]);
+  // 2) The failure says how many messages wait behind it, and is typed a failed
+  // send, not a bound the host starts the queue behind.
   expect(error?.errorType).toBe('sendFailed');
-  await new Promise((r) => { setTimeout(r, 500); });
-  const startedWaiting = actions(p, chatUri)
-    .filter((one) => one.action.type === 'chat/turnStarted' && typeof one.action.queuedMessageId === 'string')
-    .map((one) => one.action.queuedMessageId);
-  expect(startedWaiting).toEqual([]);
+  expect(String(error?.message ?? '')).toContain('2 messages waiting');
+  // Once a server opens again, a third message starts the queue from the front:
+  // first, second, third, each once.
   unlinkSync(join(path, 'armed'));
-}, BOUND + 20_000);
+  await queue(client, chatUri, 'wait-three', 'third message');
+  await until(() => startedQueued().length >= 3, 3 * BOUND + WAIT_MS);
+  await until(async () => (await queuedNow()).length === 0
+    && (await chatNow(client, chatUri)).activeTurn === undefined, 3 * BOUND + WAIT_MS);
+  expect(startedQueued()).toEqual(['wait-one', 'wait-two', 'wait-three']);
+  expect(await queuedNow()).toEqual([]);
+  for (const id of ['wait-one', 'wait-two', 'wait-three']) {
+    const turnId = actions(p, chatUri)
+      .find((one) => one.action.type === 'chat/turnStarted' && one.action.queuedMessageId === id)?.action.turnId;
+    expect(turnId).toBeDefined();
+    expect(actions(p, chatUri).some((one) => one.action.type === 'chat/turnComplete' && one.action.turnId === turnId)).toBe(true);
+  }
+}, 3 * BOUND + 20_000);
 
 /*
  * #38786, the trial host's shape: a server that is alive, took the prompt and never says another word on it.
