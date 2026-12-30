@@ -62,7 +62,7 @@ afterEach(async () => {
 });
 
 /** A client with one ACP session whose first turn is `text`, and the lines the bridge logged. */
-async function afterTurn(text: string, then?: string) {
+async function afterTurn(text: string, then?: string, options: { toolCallSilenceMs?: number } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-own-'));
   const logged: { line: string; level: string | undefined }[] = [];
   const host = createHost({
@@ -72,6 +72,7 @@ async function afterTurn(text: string, then?: string) {
       args: [FIXTURE],
       provider: 'acp',
       log: (line: string, level?: string) => { logged.push({ line, level }); },
+      ...(options.toolCallSilenceMs === undefined ? {} : { toolCallSilenceMs: options.toolCallSilenceMs }),
     })],
     users: anyone(),
   });
@@ -295,4 +296,25 @@ it('opens every burst turn a queued second prompt no longer displaces, and drops
   expect(logged.filter((one) => one.line.includes('took the place of before they opened'))).toHaveLength(0);
   opened.splice(0);
   await client.handle({ method: 'disposeSession', params: { channel: uri } });
+});
+
+/*
+ * #49338 (review 3): a turn the server started itself owes no prompt an
+ * answer, so until now the call bound's cancel went out and nothing said why
+ * the turn ended. The bound's reason goes to the log, as it already went to
+ * every prompt that was waiting.
+ */
+const BOUND = 1_000;
+
+it('says in the log why a turn the server started itself ends when its open call is quiet past the call bound', async () => {
+  const { p, chatUri, logged } = await afterTurn('selfturn ownquiet', undefined, { toolCallSilenceMs: BOUND });
+  await until(() => of(actions(p, chatUri), 'own-1').some((e) => e.action.type === 'chat/turnCancelled'), BOUND + WAIT_MS);
+  const why = logged.find((one) => one.line.includes('past its'));
+  const said = why?.line ?? '';
+  expect(said).toContain('the tool call "Build the thing"');
+  expect(said).toContain('has been open');
+  expect(said).toContain('silent for');
+  expect(said).toContain(`past its ${BOUND} ms bound`);
+  expect(said).toContain('so the turn is ended');
+  expect(why?.level).toBe('warn');
 });

@@ -615,6 +615,9 @@ export function connectAcpTransport(options: AcpConnectionOptions, transport: Ac
       const why =
         `${options.command}: the tool call ${held.name} has been open ${openMs} ms and silent for ${quietMs} ms, ` +
         `past its ${toolCallSilenceMs} ms bound, so the turn is ended`;
+      // #49338: a turn the agent started itself owes no prompt an answer, so
+      // without this line nothing would say why the turn was ended.
+      options.log?.(why, 'warn');
       connection.agent.notify(methods.agent.session.cancel, { sessionId: held.sessionId }).catch((error: unknown) => {
         options.log?.(`${options.command}: could not cancel ${held.sessionId} after the ${held.name} bound: ${messageOf(error)}`, 'error');
       });
