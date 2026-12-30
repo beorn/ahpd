@@ -329,8 +329,11 @@ export function signalProgramMembers(pgid: number, signal: NodeJS.Signals, exclu
 
 /** {@link stopProgramGroup}'s seams, so its ladder is testable without waiting on a real grace. */
 export interface ProgramStopOptions {
-  /** The first signal, `SIGTERM` unless a caller relays one it received. */
-  readonly first?: NodeJS.Signals;
+  /**
+   * The first signal, `SIGTERM` unless a caller relays one it received; `null` when the whole group already has it —
+   * process-compose signals a row's process group, this wrapper included — so no second signal is sent (#49325).
+   */
+  readonly first?: NodeJS.Signals | null;
   /** A pid the stop never signals: the wrapper itself, whose own exit follows the stop. */
   readonly excludePid?: number;
   readonly graceMs?: number;
@@ -344,11 +347,13 @@ const sleepFor = (ms: number): Promise<void> => new Promise((done) => { setTimeo
 
 /**
  * Stop one program's process group: the first signal to the GROUP, then after the grace a SIGKILL to every member
- * still running, then one settle window. The group signal reaches a member that forked between passes; the final wave
- * is per pid so it never takes the wrapper with it while the wrapper still owes process-compose an answer.
+ * still running, then one settle window before who is left is read. The group signal reaches a member that forked
+ * between passes; the final wave is per pid so it never takes the wrapper with it while the wrapper still owes
+ * process-compose an answer. A stop whose group already received the signal passes `first: null`, so the program is
+ * not signalled twice (#49325).
  */
 export async function stopProgramGroup(pgid: number, options: ProgramStopOptions = {}): Promise<ProgramStopReceipt> {
-  const first = options.first ?? 'SIGTERM';
+  const first = options.first === undefined ? 'SIGTERM' : options.first;
   const graceMs = options.graceMs ?? PROGRAM_STOP_GRACE_MS;
   const settleMs = options.settleMs ?? PROGRAM_STOP_SETTLE_MS;
   const pollMs = options.pollMs ?? PROGRAM_STOP_POLL_MS;
@@ -364,11 +369,12 @@ export async function stopProgramGroup(pgid: number, options: ProgramStopOptions
     }
   };
   if (alive().length === 0) return { stopped: true, escalated: false, survivors: [] };
-  signalProgramGroup(pgid, first);
+  if (first !== null) signalProgramGroup(pgid, first);
   if (await waitGone(graceMs)) return { stopped: true, escalated: false, survivors: [] };
   for (const pid of alive()) {
     try { process.kill(pid, 'SIGKILL'); } catch { /* gone between the read and the signal */ }
   }
+  await waitGone(settleMs);
   const survivors = alive();
   return { stopped: survivors.length === 0, escalated: true, survivors };
 }
@@ -686,23 +692,26 @@ export async function secretsExec(words: readonly string[], options: ExecOptions
     // ONE stop per start, shared by a relayed signal and the child's own end. The wrapper is never signalled: it owes
     // process-compose this run's answer, and its own exit follows the stop.
     let stopping: Promise<ProgramStopReceipt> | undefined;
-    const stopGroup = (first?: NodeJS.Signals): Promise<ProgramStopReceipt> => {
+    const stopGroup = (first: NodeJS.Signals | null = 'SIGTERM'): Promise<ProgramStopReceipt> => {
       const target = readOwnGroup()?.pgid ?? own?.pgid;
       if (target === undefined) return Promise.resolve({ stopped: true, escalated: false, survivors: [] });
       const readMembers = options.readMembers;
       stopping ??= stopProgramGroup(target, {
         graceMs: stopGraceMs,
         excludePid: process.pid,
-        ...(first === undefined ? {} : { first }),
+        first,
         ...(readMembers === undefined ? {} : { readMembers }),
       });
       return stopping;
     };
     const pass = (signal: NodeJS.Signals): void => {
-      // The GROUP, never the shell alone: a stop that reaches only /bin/sh leaves the work it started running, and the
-      // group is where process-compose's own signal lands. Our copy of a forwarded signal meets our handler, not the
-      // default action.
-      if (STOP_SIGNALS.includes(signal)) { void stopGroup(signal); return; }
+      // A stop signal that reaches this wrapper came with the group: process-compose signals a row's whole process
+      // group, so the program already has it. Answering with a group signal again would be the second signal a runner
+      // that drops its handler after the first dies on, before it writes down that it stopped (#49325). The stop
+      // only waits its grace and escalates; a child exit or a lost supervisor, which arrive without that signal,
+      // still send SIGTERM once through `done`. Our copy of a forwarded signal meets our handler, not the default
+      // action.
+      if (STOP_SIGNALS.includes(signal)) { void stopGroup(null); return; }
       // Never `-pgid` for a relayed signal: that reaches this wrapper, whose handler is this relay.
       const target = readOwnGroup()?.pgid ?? group;
       if (target === undefined) child.kill(signal);

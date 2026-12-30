@@ -516,7 +516,7 @@ const treeStart = (extra: Record<string, unknown> = {}) => {
   };
 };
 
-it('stops the program\'s whole group when a restart signals the wrapper, not just the shell', async () => {
+it('lets a restart\'s group signal reach the program\'s whole group, and the wrapper answers it without another', async () => {
   writeFileSync(join(dir, 'tree.cjs'), TREE);
   const start = treeStart({ forward: ['SIGTERM'], stopGraceMs: 500 });
   const before = new Set(process.listeners('SIGTERM'));
@@ -525,7 +525,10 @@ it('stops the program\'s whole group when a restart signals the wrapper, not jus
   const tree = JSON.parse(readFileSync(join(dir, 'tree.json'), 'utf8')) as TreePids;
   expect(tree.pgrp).toBe(start.seen.group);
   expect(groupRunning(tree.pgrp)).toContain(tree.grand);
-  // The kernel is what delivers this in a restart; the handler invoked here is the one it would run.
+  // process-compose signals the whole group (the wrapper included); the program's share is delivered by hand here,
+  // since a real group signal would hit the test runner's own group. The handler invoked below is the one the
+  // wrapper would run for its own copy of that signal.
+  for (const pid of groupRunning(tree.pgrp)) process.kill(pid, 'SIGTERM');
   const added = process.listeners('SIGTERM').filter((one) => !before.has(one));
   expect(added).toHaveLength(1);
   (added[0] as (signal: NodeJS.Signals) => void)('SIGTERM');
@@ -740,6 +743,74 @@ it('stops a group that outlives the grace by SIGKILL, and a group process-compos
     expect(groupRunning(compose.pid!)).toEqual([]);
   } finally {
     try { process.kill(-compose.pid!, 'SIGKILL'); } catch { /* already gone */ }
+  }
+});
+
+it('sends the stop signal to the program once, not twice, when a restart signals the wrapper', async () => {
+  // process-compose signals a row's whole process group, the wrapper included, so the program already has the stop
+  // signal. A wrapper that answers with a group signal again delivers a second one, and a runner that drops its
+  // handler after the first dies on the second before it writes down that it stopped (#49325).
+  const counting = `
+const fs = require('node:fs');
+let seen = 0;
+process.on('SIGTERM', () => { seen += 1; fs.writeFileSync(process.argv[2], String(seen)); });
+fs.writeFileSync(process.argv[3], 'ready');
+setInterval(() => {}, 1000);
+`;
+  writeFileSync(join(dir, 'term.cjs'), counting);
+  const start = treeStart({ forward: ['SIGTERM'], stopGraceMs: 400 });
+  const before = new Set(process.listeners('SIGTERM'));
+  // `exec` makes the program the group leader itself: one member, so the census is the program's alone.
+  const running = secretsExec(['tree', '--', `exec node ${join(dir, 'term.cjs')} ${join(dir, 'count')} ${join(dir, 'ready')}`], start.options);
+  await waitFor(() => existsSync(join(dir, 'ready')));
+  const members = groupRunning(start.seen.group!);
+  expect(members).toHaveLength(1);
+  process.kill(members[0]!, 'SIGTERM');
+  await waitFor(() => existsSync(join(dir, 'count')));
+  const added = process.listeners('SIGTERM').filter((one) => !before.has(one));
+  expect(added).toHaveLength(1);
+  (added[0] as (signal: NodeJS.Signals) => void)('SIGTERM');
+  await new Promise((done) => { setTimeout(done, 150); });
+  expect(readFileSync(join(dir, 'count'), 'utf8')).toBe('1');
+  // The program ignores the stop signal, so the grace ends in the escalation, never in a second SIGTERM.
+  expect(await running).toEqual({ signal: 'SIGKILL' });
+});
+
+it('waits the settle time after a hard kill before reading who is left', async () => {
+  // A member killed by SIGKILL can take a moment to leave /proc. Reading survivors the instant the kill is sent
+  // called a dying tree a survivor: the token was kept and a survivor line printed for a stop that had worked (#49325).
+  const events: string[] = [];
+  let now = 0;
+  let killed = false;
+  let left = false;
+  const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const killSpy = vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: NodeJS.Signals | number) => {
+    events.push(`kill ${String(signal)} ${String(pid)}`);
+    if (signal === 'SIGKILL') killed = true;
+    return true;
+  }) as typeof process.kill);
+  try {
+    const receipt = await stopProgramGroup(4_242, {
+      graceMs: 100,
+      settleMs: 250,
+      pollMs: 50,
+      readMembers: () => {
+        events.push('read');
+        return killed && left ? [] : [4_242];
+      },
+      sleep: async (ms: number) => {
+        events.push(`sleep ${String(ms)}`);
+        if (killed) left = true;
+        now += ms;
+      },
+    });
+    expect(receipt).toEqual({ stopped: true, escalated: true, survivors: [] });
+    const at = events.indexOf('kill SIGKILL 4242');
+    expect(at).toBeGreaterThan(-1);
+    expect(events.slice(at + 1)).toContain('sleep 50');
+  } finally {
+    killSpy.mockRestore();
+    nowSpy.mockRestore();
   }
 });
 
