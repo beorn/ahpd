@@ -1638,6 +1638,45 @@ it('rereads a listing after a create, live close and restore', async () => {
   expect(seen()).toBe(4);
 });
 
+/*
+ * #49338, review 7: a list read that is in flight when a chat is opened must
+ * still answer the whole list. Opening a chat clears the record's listings
+ * (invalidateListing), and the in-flight read used to answer nothing, so the
+ * host replaced its rows with only the open chats.
+ */
+it('answers the whole list a read was making when a chat is opened while it is in flight (#49338)', async () => {
+  const log = join(scratch(), 'requests.jsonl');
+  const options: AcpOptions = { command: process.execPath, args: [FIXTURE], env: { ACP_LOG: log }, provider: 'acp-open-during-read' };
+  const agent = acpAgent(options);
+  const real = connectionPort.connectAcp;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let reading = false;
+  const spy = vi.spyOn(connectionPort, 'connectAcp').mockImplementation((...args) => {
+    const connection = real(...args);
+    const receive = connection.listSessions.bind(connection);
+    connection.listSessions = async (request) => {
+      reading = true;
+      await gate;
+      return receive(request);
+    };
+    return connection;
+  });
+  try {
+    const listReading = agent.list?.();
+    await until(() => reading);
+    // A chat is opened while the list is still being read: the open watches its
+    // session and clears the record's listings under the in-flight read.
+    await start(agent, 'during-read');
+    release();
+    expect((await listReading)?.map((one) => one.id)).toEqual(['listed-1', 'listed-2']);
+  }
+  finally {
+    release();
+    spy.mockRestore();
+  }
+});
+
 it('keeps settled rows and held connections within the current adapter build and account', async () => {
   const log = join(scratch(), 'requests.jsonl');
   const options: AcpOptions = {
