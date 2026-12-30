@@ -309,12 +309,13 @@ const BOUND = 1_000;
 it('says in the log why a turn the server started itself ends when its open call is quiet past the call bound', async () => {
   const { p, chatUri, logged } = await afterTurn('selfturn ownquiet', undefined, { toolCallSilenceMs: BOUND });
   await until(() => of(actions(p, chatUri), 'own-1').some((e) => e.action.type === 'chat/turnCancelled'), BOUND + WAIT_MS);
-  const why = logged.find((one) => one.line.includes('past its'));
-  const said = why?.line ?? '';
-  expect(said).toContain('the tool call "Build the thing"');
-  expect(said).toContain('has been open');
+  const loggedWhy = logged.find((one) => one.line.includes('past its'));
+  const said = loggedWhy?.line ?? '';
+  expect(said).toContain('session acp-session-');
+  expect(said).toContain('a tool call has been open');
   expect(said).toContain('silent for');
   expect(said).toContain(`past its ${BOUND} ms bound`);
   expect(said).toContain('so the turn is ended');
-  expect(why?.level).toBe('warn');
+  expect(said).not.toContain('Build the thing');
+  expect(loggedWhy?.level).toBe('warn');
 });
