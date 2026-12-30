@@ -1,5 +1,5 @@
 import { WAIT_MS } from '../../../tools/wait.ts';
-import { mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -96,7 +96,7 @@ const text = async (source: ChangesetSource, uri: string): Promise<string | unde
   (await source.read?.(uri))?.data;
 
 /** A connected client with one ACP session, watching both its channels. */
-async function talking(options: { args?: string[]; changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; logFile?: string; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
+async function talking(options: { args?: string[]; env?: Record<string, string>; killGraceMs?: number; changes?: ChangesetSource; tools?: HostTool[]; cutTurns?: 'error' | 'complete'; silentAfterStart?: boolean; startAnswerMs?: number; toolCallSilenceMs?: number; logFile?: string; log?: (line: string) => void; countStarts?: boolean; finished?: (cleanup: () => Promise<void>) => void } = {}) {
   const path = mkdtempSync(join(tmpdir(), 'ahpd-acp-'));
   /*
    * #38705: a server that answers the first handshake and never a second.
@@ -128,7 +128,13 @@ async function talking(options: { args?: string[]; changes?: ChangesetSource; to
         ? { command: '/bin/sh', args: [wrapper, ...fixtureArgs.slice(1)] }
         : { command: process.execPath, args: fixtureArgs }),
       provider: 'acp',
-      ...(options.logFile === undefined ? {} : { env: { ACP_LOG: options.logFile } }),
+      ...(options.logFile === undefined && options.env === undefined ? {} : {
+        env: {
+          ...(options.logFile === undefined ? {} : { ACP_LOG: options.logFile }),
+          ...(options.env ?? {}),
+        },
+      }),
+      ...(options.killGraceMs === undefined ? {} : { killGraceMs: options.killGraceMs }),
       ...(options.log === undefined ? {} : { log: options.log }),
       ...(options.cutTurns === undefined ? {} : { cutTurns: options.cutTurns }),
       ...(options.startAnswerMs === undefined ? {} : { startAnswerMs: options.startAnswerMs }),
@@ -873,6 +879,161 @@ it('ends a stopped turn here when the server never answers the prompt it stopped
     clock.mockRestore();
   }
 }, 15_000);
+
+/** Every line a fixture server wrote to its `ACP_LOG`, as the objects they are. */
+const requests = (logFile: string): Bag[] => (existsSync(logFile)
+  ? readFileSync(logFile, 'utf8').split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as Bag)
+  : []);
+
+/** The pids of the servers that were sent a prompt carrying this text. */
+const promptedOn = (logFile: string, text: string): number[] => requests(logFile)
+  .filter((line) => line.method === 'session/prompt' && JSON.stringify(line.params).includes(`"text":${JSON.stringify(text)}`))
+  .map((line) => Number(line.pid));
+
+/** Whether a process on this host is still alive; a zombie is not. */
+const alive = (pid: number): boolean => existsSync(`/proc/${pid}`)
+  && !/^\d+ \(.*\) Z /su.test(readFileSync(`/proc/${pid}/stat`, 'utf8'));
+
+/**
+ * #49338: a message typed after a Stop that the server ignored.
+ *
+ * The stop arms the code's own thirty-second bound, and the case does not wait
+ * it out: the one timer of exactly that length is held here and fired once the
+ * person has typed the next message behind the stopped turn.
+ */
+async function afterIgnoredStop(options: { args?: string[]; env?: Record<string, string>; killGraceMs?: number } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-49338-'));
+  const logFile = join(dir, 'requests.jsonl');
+  const { client, peer: p, chatUri, starts } = await talking({ countStarts: true, logFile, ...options });
+  begin(client, chatUri, 't1', 'deafen now');
+  // The fixture's one word proves the prompt reached the server before the stop did.
+  await until(() => types(p, chatUri).includes('chat/delta'));
+  /*
+   * The host's own first catalogue pass spawns servers too: a client's
+   * `listSessions` joins that pass while it is out, and the count is taken
+   * after it rather than after a guess.
+   */
+  await client.handle({ method: 'listSessions', params: { channel: 'ahp-root://' } });
+  const spawnsBefore = readFileSync(starts, 'utf8').trim().split('\n').length;
+  const oldPid = promptedOn(logFile, 'deafen now')[0];
+  if (oldPid === undefined) throw new Error('the fixture server never reported the first prompt');
+
+  const realSetTimeout = globalThis.setTimeout;
+  let bound: (() => void) | undefined;
+  const clock = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+    callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]
+  ) => {
+    if (ms === STOP_END_BOUND_MS && bound === undefined) {
+      bound = () => { callback(...args); };
+      return { unref: () => {} } as unknown as ReturnType<typeof setTimeout>;
+    }
+    return realSetTimeout(callback as never, ms as never, ...(args as never[]));
+  }) as typeof setTimeout);
+  return {
+    client,
+    peer: p,
+    chatUri,
+    logFile,
+    oldPid,
+    clock,
+    spawnsBefore,
+    spawns: (): number => readFileSync(starts, 'utf8').trim().split('\n').length,
+    stop: (): void => {
+      client.handle({
+        method: 'dispatchAction',
+        params: { channel: chatUri, action: { type: 'chat/turnCancelled', turnId: 't1', duration: 0 } },
+      });
+    },
+    armed: (): boolean => bound !== undefined,
+    fireBound: (): void => { bound?.(); },
+  };
+}
+
+it('runs a message typed after an ignored stop once, on a server opened for it (#49338)', async () => {
+  const run = await afterIgnoredStop();
+  try {
+    run.stop();
+    await until(() => run.armed());
+    // Typed after the Stop, while the stopped turn is still the one that stands.
+    begin(run.client, run.chatUri, 't2', 'hi');
+    expect(promptedOn(run.logFile, 'hi')).toEqual([]);
+    run.fireBound();
+    await until(() => actions(run.peer, run.chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't2'));
+    // Once, on a server of its own: never on the one that was let go.
+    expect(promptedOn(run.logFile, 'hi')).toHaveLength(1);
+    expect(promptedOn(run.logFile, 'hi')[0]).not.toBe(run.oldPid);
+    expect(run.spawns()).toBe(run.spawnsBefore + 1);
+    expect(actions(run.peer, run.chatUri).filter((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't2')).toHaveLength(1);
+  } finally {
+    run.clock.mockRestore();
+  }
+}, 15_000);
+
+it('never shows what the old server says while it is ended in the new turn (#49338)', async () => {
+  const run = await afterIgnoredStop({ args: ['--says-on-close'] });
+  try {
+    run.stop();
+    await until(() => run.armed());
+    begin(run.client, run.chatUri, 't2', 'hi');
+    run.fireBound();
+    await until(() => actions(run.peer, run.chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't2'));
+    // The old server said its last word as it was closed ...
+    await until(() => requests(run.logFile).some((line) => line.said === 'on close'));
+    // ... and it is in no turn: the new turn's prose does not carry it.
+    expect(prose(run.peer, run.chatUri)).not.toContain('one more thing');
+    expect(promptedOn(run.logFile, 'hi')[0]).not.toBe(run.oldPid);
+  } finally {
+    run.clock.mockRestore();
+  }
+}, 15_000);
+
+it.skipIf(process.platform === 'win32')('ends a server that ignores the polite ask by the hard kill, and the waiting message still runs once (#49338)', async () => {
+  const run = await afterIgnoredStop({ args: ['--ignore-term'], killGraceMs: 100 });
+  try {
+    run.stop();
+    await until(() => run.armed());
+    begin(run.client, run.chatUri, 't2', 'hi');
+    run.fireBound();
+    await until(() => promptedOn(run.logFile, 'hi').length === 1);
+    expect(promptedOn(run.logFile, 'hi')[0]).not.toBe(run.oldPid);
+    await until(() => actions(run.peer, run.chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't2'));
+    // The old server is gone. It was never given the message: the running one is a server of its own.
+    await until(() => !alive(run.oldPid));
+    expect(promptedOn(run.logFile, 'hi')).toHaveLength(1);
+    expect(run.spawns()).toBe(run.spawnsBefore + 1);
+  } finally {
+    run.clock.mockRestore();
+  }
+}, 15_000);
+
+it.skipIf(process.platform !== 'linux')('starts the message after a stopped turn only once the old server has ended, with custody (#49338)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-acp-49338-custody-'));
+  const prefix = join(dir, 'child');
+  const run = await afterIgnoredStop({
+    // It ignores the polite signal too: only the stop's own kill grace ends it.
+    args: ['--ignore-term'],
+    killGraceMs: 200,
+    env: { HAB_ACP_PID_PREFIX: prefix, HAB_ACP_SESSION_URI: 'ahp-session:/one' },
+  });
+  try {
+    run.stop();
+    await until(() => run.armed());
+    begin(run.client, run.chatUri, 't2', 'hi');
+    run.fireBound();
+    await until(() => promptedOn(run.logFile, 'hi').length === 1);
+    const next = promptedOn(run.logFile, 'hi')[0] as number;
+    // A server of its own has the message, and the old one was gone before it got there.
+    expect(next).not.toBe(run.oldPid);
+    expect(alive(run.oldPid)).toBe(false);
+    await until(() => actions(run.peer, run.chatUri).some((e) => e.action.type === 'chat/turnComplete' && e.action.turnId === 't2'));
+    const record = JSON.parse(readFileSync(`${prefix}.custody`, 'utf8')) as Bag;
+    expect(record.state).toBe('running');
+    expect((record.child as Bag).pid).toBe(next);
+    expect(run.spawns()).toBe(run.spawnsBefore + 1);
+  } finally {
+    run.clock.mockRestore();
+  }
+}, 20_000);
 
 /*
  * Steering through the ACP v1 pre-standard `_session/steering` extension:

@@ -612,15 +612,19 @@ export function acpSession(
             `stop - server pid ${String(pid)} never answered its prompt; the turn is ended here and that server is ended`,
           'warn',
         );
-        ctx.endTurn(turnId, 'cancelled');
         /*
          * A server that ignored the stop this long is not one the next turn
          * may share the session with: its prompt still runs, and everything it
          * says from here would be read as the next turn's. It is let go as a
          * send that failed lets it go, and the next turn opens its own.
+         *
+         * The bridge's record of that server goes before the turn ends: a
+         * message that waited behind the stop starts on the end, and it must
+         * open a server of its own rather than take the one being ended.
          */
         ctx.opening = undefined;
         ctx.live = undefined;
+        ctx.endTurn(turnId, 'cancelled');
         if (held !== undefined) void held.close();
       }, STOP_END_BOUND_MS);
       timer.unref();
