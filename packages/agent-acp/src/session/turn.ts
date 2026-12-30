@@ -1069,6 +1069,17 @@ export function createTurn(ctx: SessionContext): Turn {
         catch (why: unknown) {
           const turn = ctx.active;
           /*
+           * The opening is cleared so the next turn spawns a server again rather
+           * than awaiting a promise that will never resolve, and the connection is
+           * closed so the failed attempt does not leave a subprocess behind. Only
+           * this attempt's own opening is cleared: a newer turn may already have
+           * opened a server of its own (#49338).
+           */
+          if (opening !== undefined && ctx.opening === opening) {
+            ctx.opening = undefined;
+            ctx.live = undefined;
+          }
+          /*
            * An attempt of a turn that has been replaced is nobody's: its server
            * is let go, and nothing it failed with is said over the turn that
            * took its place (#49338).
@@ -1081,15 +1092,6 @@ export function createTurn(ctx: SessionContext): Turn {
           // The notice of what no turn showed is this bridge's own, not the agent's output.
           const hasVisibleOutput = (Array.isArray(turn?.responseParts) && (turn.responseParts as Bag[]).some((part) => part.kind !== 'systemNotification'))
             || (ctx.mapping?.calls.size ?? 0) > 0;
-          // The opening is cleared so the next turn spawns a server again rather
-          // than awaiting a promise that will never resolve, and the connection is
-          // closed so the failed attempt does not leave a subprocess behind. Only
-          // this attempt's own opening is cleared: a newer turn may already have
-          // opened a server of its own (#49338).
-          if (opening !== undefined && ctx.opening === opening) {
-            ctx.opening = undefined;
-            ctx.live = undefined;
-          }
           void connection?.close();
           // If this turn ran on an `acp-login`, evaluate failover or refusal.
           const decision = ctx.handleLoginFailure(turnId, why, hasVisibleOutput);
