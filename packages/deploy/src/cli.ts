@@ -175,8 +175,8 @@ export const run = async (
   }
   if (flags.has('--uninstall')) {
     // Uninstall removes exactly what an install recorded, so it needs that record: a root without install.json is not
-    // provably ours, and guessing paths from the pins could delete a stranger's folder (#38280, codimac). --purge is
-    // the person's own word for deleting the root whole, record or not.
+    // provably ours, and guessing paths from the pins could delete a stranger's folder (#38280, codimac). --purge may
+    // delete a root with no record only when the deploy layout we create is in it (#48537).
     const record = manifest.root + '/install.json';
     if (!io.exists(record)) {
       if (!flags.has('--purge')) {
@@ -187,6 +187,12 @@ export const run = async (
       if (!io.exists(manifest.root)) {
         out('nothing at ' + manifest.root + '; nothing to remove');
         return 0;
+      }
+      // --purge only removes a folder that is one of our installs: without the record, the deploy layout the install
+      // writes is the proof it was ours; a stranger's folder is refused by name and stays.
+      if (!io.exists(manifest.root + '/state/deploy')) {
+        err('refused: ' + record + ' is missing and ' + manifest.root + '/state/deploy is not there, so ' + manifest.root + ' is not one of our installs; nothing was removed.');
+        return 1;
       }
       try {
         io.removeTree(manifest.root);

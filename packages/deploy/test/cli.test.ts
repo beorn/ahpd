@@ -215,9 +215,9 @@ describe('ahpd-host-install, the command the bootstrap runs (#38280)', () => {
     expect(text).toMatch(/warning: could not prune releases at .*EACCES/);
   });
 
-  // @level l3 @consumer a root with no install.json is not provably ours: uninstall refuses by name, and only an
-  // explicit --purge deletes it whole.
-  it('refuses to uninstall a root without its record, and --purge deletes that root whole', async () => {
+  // @level l3 @consumer --uninstall --purge only removes a folder that is one of our installs: without install.json
+  // it refuses unless state/deploy is in it, and a partial install carrying state/deploy is deleted whole.
+  it('refuses to purge a root that is not ours, and purges a partial install that has state/deploy', async () => {
     const home = mkdtempSync(join(tmpdir(), 'ahpd-cli-norecord-'));
     mkdirSync(join(home, '.ahpd', 'state'), { recursive: true });
     writeFileSync(join(home, '.ahpd', 'state', 'ahpd.out.log'), 'left behind\n');
@@ -226,6 +226,12 @@ describe('ahpd-host-install, the command the bootstrap runs (#38280)', () => {
     expect(refused.lines.join('\n')).toContain('is missing, so this install did not write');
     expect(existsSync(join(home, '.ahpd', 'state', 'ahpd.out.log'))).toBe(true);
 
+    const stranger = collect();
+    expect(await run(['--uninstall', '--purge', '--pins', honestPinsFile(), '--home', home], nodeInstallIo(), stranger.out, stranger.err)).toBe(1);
+    expect(stranger.lines.join('\n')).toContain('is not one of our installs');
+    expect(existsSync(join(home, '.ahpd', 'state', 'ahpd.out.log'))).toBe(true);
+
+    mkdirSync(join(home, '.ahpd', 'state', 'deploy'), { recursive: true });
     const purged = collect();
     expect(await run(['--uninstall', '--purge', '--pins', honestPinsFile(), '--home', home], nodeInstallIo(), purged.out, purged.err)).toBe(0);
     expect(purged.lines.join('\n')).toContain('no install.json: --purge deleted the whole root');
