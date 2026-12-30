@@ -248,8 +248,8 @@ export const writeNotice = (
   content: string,
   kind: string,
   at: Date = new Date(),
-): void => {
-  const turnId = crypto.randomUUID();
+  turnId: string = crypto.randomUUID(),
+): string => {
   ctx.dispatch(chat, {
     type: 'chat/turnStarted',
     turnId,
@@ -264,4 +264,73 @@ export const writeNotice = (
   ctx.dispatch(chat, { type: 'chat/turnComplete', turnId, duration: 0 });
   const session = ctx.sessionOfChat(chat);
   if (session !== undefined) ctx.recordLocalTurn(session, chat, (ctx.stateOf(chat)?.turns ?? []) as Bag[], turnId);
+  return turnId;
+};
+
+/** Whether a turn is one of the host's own notices, as writeNotice writes it. */
+export const isNoticeTurn = (turn: Bag | undefined): boolean => {
+  const parts = Array.isArray(turn?.responseParts) ? turn.responseParts as Bag[] : [];
+  const message = (typeof turn?.message === 'object' && turn.message !== null ? turn.message : {}) as Bag;
+  const origin = (typeof message.origin === 'object' && message.origin !== null ? message.origin : {}) as Bag;
+  const meta = (typeof message._meta === 'object' && message._meta !== null ? message._meta : {}) as Bag;
+  return parts.length === 1 && parts[0]?.kind === 'systemNotification'
+    && origin.kind === 'systemNotification' && meta[REQUEST_HIDDEN_KEY] === true;
+};
+
+/**
+ * Where the notices one host posts into chats wait (#49373). A notice written
+ * while a turn runs would take that turn's place and lose its answer, so it is
+ * held until the turn ends and written before anything waiting starts.
+ */
+export interface NoticeHolder {
+  /** Write a notice now when the chat runs no turn, else hold it for the turn's end. */
+  post(chat: string, content: string, kind: string, at?: Date): void;
+  /** Write the notices held for a chat whose turn has ended, in the order they were raised. */
+  flush(chat: string): void;
+  /** Whether `turnId` is a notice turn being written now, whose completion starts nothing. */
+  isNotice(turnId: string): boolean;
+}
+
+const noticeHolders = new WeakMap<object, NoticeHolder>();
+
+/**
+ * The one notice holder of a host, shared by every area that posts notices, so
+ * the rule lives in one place: a notice raised while the chat runs a turn is
+ * held, and written when that turn ends, before the next waiting message starts.
+ */
+export const noticeHolder = (
+  ctx: Pick<HostContext, 'dispatch' | 'sessionOfChat' | 'recordLocalTurn' | 'stateOf'>,
+): NoticeHolder => {
+  const found = noticeHolders.get(ctx);
+  if (found !== undefined) return found;
+  const held = new Map<string, { content: string; kind: string; at: Date }[]>();
+  const writing = new Set<string>();
+  const write = (chat: string, content: string, kind: string, at: Date): void => {
+    const turnId = crypto.randomUUID();
+    writing.add(turnId);
+    try { writeNotice(ctx, chat, content, kind, at, turnId); }
+    finally { writing.delete(turnId); }
+  };
+  const flush = (chat: string): void => {
+    const pending = held.get(chat);
+    if (pending === undefined || pending.length === 0) return;
+    held.delete(chat);
+    for (const one of pending) write(chat, one.content, one.kind, one.at);
+  };
+  const holder: NoticeHolder = {
+    post: (chat, content, kind, at = new Date()) => {
+      if (ctx.stateOf(chat)?.activeTurn === undefined) {
+        flush(chat);
+        write(chat, content, kind, at);
+        return;
+      }
+      const pending = held.get(chat);
+      if (pending === undefined) held.set(chat, [{ content, kind, at }]);
+      else pending.push({ content, kind, at });
+    },
+    flush,
+    isNotice: (turnId) => writing.has(turnId),
+  };
+  noticeHolders.set(ctx, holder);
+  return holder;
 };

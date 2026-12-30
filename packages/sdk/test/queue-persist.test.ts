@@ -107,11 +107,14 @@ const steady = (dir: string, pace: number): Agent => {
 function gated(store: SessionStore) {
   const waiting: { resolve: () => void; reject: (error: Error) => void }[] = [];
   let refuse = false;
+  let refuseLeft = 0;
   let held = false;
+  let refused = 0;
   const wrapped: SessionStore = new Proxy(store, {
     get: (target, key, receiver) => key !== 'commit' ? Reflect.get(target, key, receiver) as unknown
       : async (id: string) => {
-        if (refuse) throw new Error('the disk is full');
+        if (refuse) { refused += 1; throw new Error('the disk is full'); }
+        if (refuseLeft > 0) { refuseLeft -= 1; refused += 1; throw new Error('the disk is full'); }
         if (held) await new Promise<void>((resolve, reject) => { waiting.push({ resolve, reject }); });
         await target.commit(id);
       },
@@ -120,7 +123,10 @@ function gated(store: SessionStore) {
     store: wrapped,
     hold: () => { held = true; },
     refuse: () => { refuse = true; },
+    refuseOnce: (times = 1) => { refuseLeft += times; },
+    refusals: () => refused,
     release: () => { held = false; for (const one of waiting.splice(0)) one.resolve(); },
+    fail: () => { held = false; for (const one of waiting.splice(0)) one.reject(new Error('the disk is full')); },
     waiting: () => waiting.length,
   };
 }
@@ -164,6 +170,15 @@ async function running(home: string, store: SessionStore, agent = steady(home, 1
 }
 
 const queuedIds = (state: Bag): unknown[] => ((state.queuedMessages as Bag[] | undefined) ?? []).filter((one) => one.kind !== 'steering').map((one) => one.id);
+
+/** The one sentence a chat is told when its waiting list could not be saved (#49373). */
+const NOT_SAVED = (why: string): string =>
+  `The list of waiting messages couldn't be saved (${why}). They still run, unless this host restarts before then.`;
+
+/** Every notice part the chat's turns hold, in order. */
+const noticeParts = (state: Bag): Bag[] => ((state.turns as Bag[] | undefined) ?? [])
+  .flatMap((turn) => (Array.isArray(turn.responseParts) ? turn.responseParts as Bag[] : []))
+  .filter((part) => part.kind === 'systemNotification');
 
 it.each([
   { boundary: 'while closing', when: 'close' },
@@ -515,4 +530,177 @@ it('starts nothing after a backend\'s own failure (sendFailed), only after the h
   end({ type: 'chat/error', turnId: admitted.turnId, duration: 1, part: { kind: 'error', error: { errorType: 'sendFailed', message: 'the server went away' } } });
   await settle(20);
   expect(accepted.some((one) => one.text === 'second queued'), 'a backend failure starts nothing').toBe(false);
+});
+
+/*
+ * #49373 2.4: the save that settles an admitted entry failing left the chat's
+ * queue stopped until the host restarted, with only a log line. The queue now
+ * moves on, the chat is told, and nothing is run twice.
+ */
+it('moves the queue on when the settle save is refused, and says so in the chat (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-settle-refused-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const gate = gated(fileSessions({ dir: join(dir, 'sessions') }));
+  onTestFinished(() => gate.release());
+  const { p, chat, queue, accepted, end, state } = await ending(dir, gate.store);
+  await queue(2, 'q1', 'first queued');
+  await queue(3, 'q2', 'second queued');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'both acknowledgements');
+
+  end({ type: 'chat/turnComplete', turnId: 't1', duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'first queued'), 'the queued head to start');
+  const admitted = accepted.find((one) => one.text === 'first queued') as { turnId: string; text: string };
+
+  // The admitted turn ends, and the store refuses the save that settles it.
+  gate.refuseOnce();
+  end({ type: 'chat/turnComplete', turnId: admitted.turnId, duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'second queued'), 'the queue to move on past the refused save');
+  await settle();
+  expect(accepted.filter((one) => one.text === 'first queued')).toHaveLength(1);
+  expect(accepted.filter((one) => one.text === 'second queued')).toHaveLength(1);
+  // The person is told in the chat, not only in the log.
+  const turns = ((await state()).turns as Bag[] | undefined) ?? [];
+  const notice = turns.flatMap((turn) => (Array.isArray(turn.responseParts) ? turn.responseParts as Bag[] : []))
+    .find((part) => part.kind === 'systemNotification');
+  expect(notice?.content, 'a notice in the chat says the waiting list could not be saved').toBe(NOT_SAVED('the disk is full'));
+});
+
+/*
+ * #49373 2.4, the save at a job's start: the write that admits a queued message
+ * was refused, and the queue was released with only a log line. The chat is
+ * told, the message stays waiting, and the next thing that moves the chat tries
+ * the queue again; nothing retries itself in a loop.
+ */
+it('says the waiting list could not be saved when the admit save is refused, and tries again when a new message comes (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-admit-refused-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const gate = gated(fileSessions({ dir: join(dir, 'sessions') }));
+  onTestFinished(() => gate.release());
+  const { p, chat, queue, accepted, end, state } = await ending(dir, gate.store);
+  await queue(2, 'q1', 'first queued');
+  await until(() => answerTo(p, chat, 2) !== undefined, 'the first acknowledgement');
+
+  // t1 ends; the drain tries to admit q1 and the store refuses that save once.
+  gate.refuseOnce();
+  end({ type: 'chat/turnComplete', turnId: 't1', duration: 1 });
+  await until(() => gate.refusals() === 1, 'the refused admit save');
+  await settle();
+  expect(accepted.filter((one) => one.text !== 'first words here'), 'nothing starts on a refused admit save').toEqual([]);
+
+  // The chat says the waiting list could not be saved.
+  const notices = async (): Promise<string[]> => {
+    const turns = ((await state()).turns as Bag[] | undefined) ?? [];
+    return turns.flatMap((turn) => (Array.isArray(turn.responseParts) ? turn.responseParts as Bag[] : []))
+      .filter((part) => part.kind === 'systemNotification')
+      .map((part) => String(part.content ?? ''));
+  };
+  expect(await notices()).toContain(NOT_SAVED('the disk is full'));
+  // It stays waiting, and does not try itself again in a loop.
+  expect(queuedIds(await state())).toEqual(['q1']);
+  await settle(20);
+  expect(gate.refusals(), 'no retry loop by itself').toBe(1);
+  expect(accepted.filter((one) => one.text !== 'first words here')).toEqual([]);
+
+  // A second message comes: the chat moves, the queue is tried again, both run in order, once.
+  await queue(3, 'q2', 'second queued');
+  await until(() => accepted.some((one) => one.text === 'first queued'), 'the first queued message to start');
+  const first = accepted.find((one) => one.text === 'first queued') as { turnId: string; text: string };
+  end({ type: 'chat/turnComplete', turnId: first.turnId, duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'second queued'), 'the second queued message to start');
+  await settle();
+  expect(accepted.filter((one) => one.text !== 'first words here').map((one) => one.text)).toEqual(['first queued', 'second queued']);
+});
+
+/*
+ * #49373 2.4, the notice and a running turn: the save that settles an admitted
+ * entry is slow, a person's new message starts its own job in that moment, and
+ * the save then fails. The notice must not take the running job's place; it
+ * waits for that job's end and stands after it, once.
+ */
+it('holds the settle notice while a new message runs its job, and writes it after that job (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-settle-held-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const gate = gated(fileSessions({ dir: join(dir, 'sessions') }));
+  onTestFinished(() => gate.release());
+  const { p, chat, queue, start, accepted, end, state } = await ending(dir, gate.store);
+  await queue(2, 'q1', 'first queued');
+  await until(() => answerTo(p, chat, 2) !== undefined, 'the acknowledgement');
+
+  // t1 ends well; q1 becomes the next turn.
+  end({ type: 'chat/turnComplete', turnId: 't1', duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'first queued'), 'the queued head to start');
+  const admitted = accepted.find((one) => one.text === 'first queued') as { turnId: string; text: string };
+
+  // q1 ends while the store holds the settle save.
+  gate.hold();
+  end({ type: 'chat/turnComplete', turnId: admitted.turnId, duration: 1 });
+  await until(() => gate.waiting() > 0, 'the held settle save');
+
+  // A person's new message starts a job while that save is still pending.
+  await start(4, 't2', 'second job');
+  await until(() => accepted.some((one) => one.turnId === 't2'), 'the new job to start');
+  expect((await state()).activeTurn, 'the new job runs').toMatchObject({ id: 't2' });
+
+  // The save fails: the notice is held, and the running job keeps its place.
+  gate.fail();
+  await settle(20);
+  expect((await state()).activeTurn, 'the running job keeps its place').toMatchObject({ id: 't2' });
+  expect(noticeParts(await state()), 'no notice while the new job runs').toEqual([]);
+  expect(accepted.filter((one) => one.turnId === 't2')).toHaveLength(1);
+
+  // The job answers and ends: its answer stays, and the notice stands after it, once.
+  end({ type: 'chat/responsePart', turnId: 't2', part: { kind: 'markdown', id: 'p1', content: 'the new answer' } });
+  end({ type: 'chat/turnComplete', turnId: 't2', duration: 1 });
+  await settle(20);
+  const turns = ((await state()).turns as Bag[] | undefined) ?? [];
+  const job = turns.find((turn) => turn.id === 't2') as Bag | undefined;
+  expect(job?.state, 'the new job ended normally').toBe('complete');
+  expect((job?.responseParts as Bag[] | undefined)?.some((part) => part.kind === 'markdown' && part.content === 'the new answer'), 'the answer is there').toBe(true);
+  expect(noticeParts(await state()).map((part) => part.content), 'the notice stands once').toEqual([NOT_SAVED('the disk is full')]);
+  const last = turns.at(-1) as Bag | undefined;
+  expect(last?.id, 'the notice is the last turn, after the job').not.toBe('t2');
+  expect(last?.state).toBe('complete');
+  expect((last?.responseParts as Bag[] | undefined)?.map((part) => part.kind)).toEqual(['systemNotification']);
+  expect(turns.indexOf(job as Bag), 'the job is in history before the notice').toBeLessThan(turns.indexOf(last as Bag));
+  expect(accepted.filter((one) => one.turnId === 't2')).toHaveLength(1);
+});
+
+/*
+ * #49373 2.4, a failed turn's notice and the queue: the admitted turn ends with
+ * a resumable `sendFailed` and the save that settles it fails too. The notice
+ * is written after the failed turn; holdsTheQueue must still read the failed
+ * turn, not the notice, and keep the waiting messages held.
+ */
+it('still holds the waiting messages when a resumable failure and a refused settle save write a notice (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-sendfailed-notice-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const gate = gated(fileSessions({ dir: join(dir, 'sessions') }));
+  onTestFinished(() => gate.release());
+  const { p, chat, queue, accepted, end, state } = await ending(dir, gate.store);
+  await queue(2, 'q1', 'first queued');
+  await queue(3, 'q2', 'second queued');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'both acknowledgements');
+
+  end({ type: 'chat/turnComplete', turnId: 't1', duration: 1 });
+  await until(() => accepted.some((one) => one.text === 'first queued'), 'the queued head to start');
+  const admitted = accepted.find((one) => one.text === 'first queued') as { turnId: string; text: string };
+
+  // That turn ends with a resumable sendFailed, and the settle save is refused.
+  gate.refuseOnce();
+  end({
+    type: 'chat/error', turnId: admitted.turnId, duration: 1,
+    part: { kind: 'error', error: { errorType: 'sendFailed', message: 'the server went away' }, resumable: true },
+  });
+  await until(() => gate.refusals() === 1, 'the refused settle save');
+  await settle();
+  expect(noticeParts(await state()).map((part) => part.content), 'the chat is told').toEqual([NOT_SAVED('the disk is full')]);
+  expect(accepted.filter((one) => one.text === 'second queued'), 'a resumable failure starts nothing').toEqual([]);
+
+  // A new message comes: the notice stands last in the chat, and the queue stays held.
+  await queue(4, 'q3', 'third queued');
+  await until(() => answerTo(p, chat, 4) !== undefined, 'the third acknowledgement');
+  await settle(20);
+  expect(accepted.filter((one) => one.text === 'second queued' || one.text === 'third queued'), 'the waiting messages stay held').toEqual([]);
+  expect(queuedIds(await state())).toEqual(['q2', 'q3']);
+  expect(noticeParts(await state()).map((part) => part.content), 'the notice stands once').toEqual([NOT_SAVED('the disk is full')]);
 });

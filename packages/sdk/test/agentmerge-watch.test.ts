@@ -194,7 +194,7 @@ const watch = (folder = FOLDER): WatchTest => {
     getAuthToken: () => 'gho_x',
     beginWakeTurn: wake,
     dispatch: (_channel: string, action: Record<string, unknown>) => { dispatched.push(action); },
-    stateOf: () => undefined,
+    stateOf: (chat: string) => (chat === CHAT ? { ...(activeTurn ? { activeTurn: { id: 'turning' } } : {}) } : undefined),
     recordLocalTurn,
     defaultChatFor: () => CHAT,
   } as unknown as HostContext;

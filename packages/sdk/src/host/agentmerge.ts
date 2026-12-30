@@ -41,7 +41,7 @@ import type { Bag } from '../types/common.js';
 import { appendEscapedMarkdownInlineCode, escapeMarkdownLinkLabel, escapeMarkdownSyntaxTokens } from '../utils/markdown.js';
 import type { HostContext } from './context.js';
 import { AGENT_MERGE_META_KEY } from './systemturnactivity.js';
-import { writeNotice as writeHostNotice } from './common.js';
+import { noticeHolder } from './common.js';
 
 export type AgentMergeRepairAction = 'addressReviews' | 'fixCI' | 'resolveConflicts';
 
@@ -554,8 +554,6 @@ interface Watch {
   missingPullRequestSince?: number;
   /** The missing-pull-request notice was already posted for this absence. */
   missingPullRequestNoticed: boolean;
-  /** The notices a running turn deferred, written once it ends. */
-  pendingNotices: string[];
 }
 
 /** A rerun asked for a workflow run whose attempt had not ended, kept to run when it does. */
@@ -567,6 +565,7 @@ interface DeferredRerun {
 
 export function createAgentMerge(ctx: HostContext): AgentMerge {
   const { options, rootConfig, log } = ctx;
+  const notices = noticeHolder(ctx);
   const now = (): Date => options.now?.() ?? new Date();
   const arm = options.timer ?? ((fire, ms): { cancel(): void } => {
     const handle = setTimeout(fire, ms);
@@ -823,18 +822,12 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
   const missingPullRequestNoticeText = (branchName: string): string =>
     `Agent Merge hasn't found a pull request for ${appendEscapedMarkdownInlineCode(branchName)}, so it isn't monitoring one yet. It starts as soon as GitHub reports a pull request for this branch. If this branch is a local copy of a pull request, make it track the pull request's branch.`;
 
-  /** Whether the chat runs a turn now, so a notice waits for its end. */
-  const turnRuns = (chat: string): boolean => (chatState(chat).activeTurn as unknown) !== undefined;
-
   /** The chat a notice goes to: the one the watch runs in, else the session's default chat. */
   const noticeChat = (watch: Watch): string | undefined => {
     if (ctx.byChat.get(watch.chat) !== undefined) return watch.chat;
     const fallback = ctx.defaultChatFor(watch.session);
     return ctx.byChat.get(fallback) !== undefined ? fallback : undefined;
   };
-
-  /** One notice turn in the chat, under Agent Merge's `_meta` kind. */
-  const writeNotice = (chat: string, content: string): void => { writeHostNotice(ctx, chat, content, AGENT_MERGE_BLOCKED, now()); };
 
   /**
    * Post one notice into the chat, as a turn of the host's own. A notice
@@ -847,21 +840,13 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
       log.warn(`Agent Merge of ${watch.folder} has no chat to post a notice to`);
       return;
     }
-    if (turnRuns(chat)) {
-      watch.pendingNotices.push(content);
-      return;
-    }
-    writeNotice(chat, content);
+    notices.post(chat, content, AGENT_MERGE_BLOCKED, now());
   };
 
   /** Write the notices a running turn deferred, once that turn has ended. */
   const flushNotices = (watch: Watch): void => {
-    if (watch.pendingNotices.length === 0) return;
     const chat = noticeChat(watch);
-    const pending = watch.pendingNotices;
-    watch.pendingNotices = [];
-    if (chat === undefined) return;
-    for (const content of pending) writeNotice(chat, content);
+    if (chat !== undefined) notices.flush(chat);
   };
 
   /**
@@ -1106,7 +1091,7 @@ export function createAgentMerge(ctx: HostContext): AgentMerge {
   const newWatch = (where: { session: string; folder: string; folderKey: string }, chat: string, sender: Owner | undefined, state: AgentMergeFolderState): Watch => ({
     key: watchKeyOf(where.session, where.folderKey), folderKey: where.folderKey,
     chat, session: where.session, folder: where.folder, sender, state, reading: false, timer: undefined,
-    deferredReruns: new Map(), ssoNoticedAt: new Map(), missingPullRequestNoticed: false, pendingNotices: [],
+    deferredReruns: new Map(), ssoNoticedAt: new Map(), missingPullRequestNoticed: false,
   });
 
   /**

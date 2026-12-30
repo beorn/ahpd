@@ -23,7 +23,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { holdsTheQueue, idOf, Status } from '../sessions/catalog.js';
 import { canCheckStanding, checkPendingStanding, isNestedHub, standingTimesOf } from '../queued-standing.js';
 import type { StandingFailure } from '../queued-standing.js';
-import { agentRefusal } from './common.js';
 import type { Bag } from '../types/common.js';
 import type { Connection } from '../types/host.js';
 import type { Chosen, MessageAttachment, MessageFrom } from '../types/session.js';
@@ -32,10 +31,14 @@ import type { Owner } from '../types/usage.js';
 import type { Principal } from '../types/users.js';
 import type { Origin } from './state.js';
 import type { HostContext } from './context.js';
-import { REMOVED_TURN, writeNotice } from './common.js';
+import { agentRefusal, isNoticeTurn, noticeHolder, REMOVED_TURN, writeNotice } from './common.js';
 
 /** Said in a chat whose queued input a turn had admitted when the host stopped (#40764). */
 const QUEUED_MAY_HAVE_RUN = 'A queued message may not have run before the host restarted. Resend it if it is still needed.';
+
+/** Said in a chat whose waiting list could not be saved (#49373): one sentence for both saves. */
+const notSavedText = (why: string): string =>
+  `The list of waiting messages couldn't be saved (${why}). They still run, unless this host restarts before then.`;
 
 /**
  * Who sent a pending message, kept by this host beside the chat's state and
@@ -142,6 +145,7 @@ export interface QueueDrain {
 export function createQueueDrain(ctx: HostContext): QueueDrain {
   const standingTimes = standingTimesOf(ctx.options.standingCheck);
   const { byChat, sessions, dispatch, log } = ctx;
+  const notices = noticeHolder(ctx);
   const refusesTurns = (): boolean => ctx.closed || ctx.refusing !== undefined;
   const chats = new Map<string, Kept>();
   const keptOf = (chat: string): Kept => {
@@ -281,6 +285,30 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const clear = (): void => { if (checkpointWrites.get(id) === result) { checkpointWrites.delete(id); writeKinds.delete(id); } };
     result.then(clear, clear);
     return result;
+  };
+
+  /*
+   * The settle that would have dropped `turnId`'s admitted entry from the kept
+   * queue had its save refused, so that entry would have held the chat's queue
+   * until the host restarted (#49373). The entry leaves this host's memory all
+   * the same, the chat is told the saved copy is behind, and the caller moves
+   * the queue on. Nothing is run twice: the next save writes the queue this
+   * host holds, and a restart's recovery never runs an admitted input again.
+   */
+  const settleWithoutSave = (chat: string, turnId: string, error: unknown): void => {
+    const id = profileSessionId(chat);
+    const current = ctx.kept.queuedInputs?.(id);
+    if (current !== undefined) {
+      const next = current
+        .map((entry) => (entry.uri === chat
+          ? { uri: entry.uri, pending: entry.pending.filter((item) => item.admittedTurnId !== turnId) }
+          : entry))
+        .filter((entry) => entry.pending.length > 0);
+      ctx.kept.setQueuedInputs?.(id, next.length === 0 ? undefined : next);
+    }
+    const why = error instanceof Error ? error.message : String(error);
+    log(`${chat}: could not settle queued turn ${turnId}: ${why}`, 'error');
+    notices.post(chat, notSavedText(why), 'queuedInputNotSaved');
   };
 
   const editProfileQueue = (chat: string, action: Bag, sender: Sender | undefined, apply: () => void, expected?: Bag): Promise<void> | undefined => {
@@ -488,6 +516,19 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
   };
 
   /**
+   * The chat's latest turn that is not a host notice (#49373): a notice stands
+   * in the chat after the turn it was raised on and says nothing of whether
+   * the queue is held.
+   */
+  const lastSaidTurn = (turns: Bag[]): Bag | undefined => {
+    for (let index = turns.length - 1; index >= 0; index -= 1) {
+      const turn = turns[index];
+      if (turn !== undefined && !isNoticeTurn(turn)) return turn;
+    }
+    return undefined;
+  };
+
+  /**
    * The head of the queue as a turn of this host's, once the chat runs
    * nothing: steering first, nothing while the backend holds steering it has
    * not started, nothing behind a failure a client can resume, and nothing
@@ -504,7 +545,7 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
     const kept = keptOf(chat);
     if (kept.checking !== undefined) return;
     if (steering !== undefined && kept.submitted.has(String(steering.id ?? ''))) return;
-    if (holdsTheQueue(Array.isArray(state.turns) ? (state.turns as Bag[]).at(-1) : undefined)) return;
+    if (holdsTheQueue(lastSaidTurn(Array.isArray(state.turns) ? state.turns as Bag[] : []))) return;
     const head = steering ?? (Array.isArray(state.queuedMessages) ? (state.queuedMessages as Bag[])[0] : undefined);
     if (head === undefined) return;
     const lead = sessions.get(owner.uri);
@@ -688,9 +729,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           await write;
           if (!admitted) drain(chat);
           return admitted;
-        } catch {
+        } catch (error: unknown) {
           release();
           log(`${chat}: could not durably admit queued input ${id}`, 'error');
+          notices.post(chat, notSavedText(error instanceof Error ? error.message : String(error)), 'queuedInputNotSaved');
           return false;
         }
       },
@@ -913,6 +955,13 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
       if (relayed(chat)) return;
       const kept = chats.get(chat);
       const turnId = String(action.turnId ?? '');
+      // A notice this host wrote starts nothing: a refused save must not try itself again (#49373).
+      if (action.type === 'chat/turnComplete' && notices.isNotice(turnId)) return;
+      /*
+       * The turn is over: a notice held while it ran is written now, after it
+       * and before the next waiting message starts (#49373).
+       */
+      notices.flush(chat);
       /*
        * Outside a handoff a turn that ends any way has run its input: the kept
        * entry it admitted goes, and `then` runs after (#40764). A handoff keeps
@@ -923,7 +972,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           : changeProfileQueue(chat, (entries) => (entries.some((entry) => entry.admittedTurnId === turnId)
             ? entries.filter((entry) => entry.admittedTurnId !== turnId) : entries), then);
         if (saved === undefined) then();
-        else void saved.catch(() => { log(`${chat}: could not settle queued turn ${turnId}`, 'error'); });
+        else void saved.catch((error: unknown) => {
+          settleWithoutSave(chat, turnId, error);
+          then();
+        });
       };
       kept?.admitted.delete(turnId);
       // A stop this host asked for ends its turn here, and starts nothing.
@@ -970,7 +1022,10 @@ export function createQueueDrain(ctx: HostContext): QueueDrain {
           return entries.filter((entry) => entry.admittedTurnId !== turnId);
         }, next);
         if (saved === undefined) next();
-        else void saved.catch(() => { log(`${chat}: could not settle queued turn ${turnId} in its checkpoint`, 'error'); });
+        else void saved.catch((error: unknown) => {
+          settleWithoutSave(chat, turnId, error);
+          next();
+        });
       }
     },
     /*
