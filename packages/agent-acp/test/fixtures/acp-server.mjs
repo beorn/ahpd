@@ -1009,6 +1009,9 @@ let pending = undefined;
 /** The timer a `chatty` prompt writes on, which a cancel ends. */
 let chatty = undefined;
 
+/** What ends an `ownquiet` turn when the client cancels it. */
+let ownQuietEnd = undefined;
+
 /** Whether a `--signin` server has been signed in, and so will open a session. */
 let signedIn = false;
 
@@ -2339,7 +2342,10 @@ const promptScript = async (id, params) => {
     }, 5);
     release.unref();
   } else if (text.includes('selfturn') && !together) {
-    setTimeout(() => { ownTurn(text); }, 5);
+    // `ownquiet` gives the prompt's answer time to be read and settled, as a wake-up's own turn
+    // comes long after the prompt that preceded it; otherwise both arrive in one read and the
+    // prompt's own clean-up clears the call this turn has just opened (#49338).
+    setTimeout(() => { ownTurn(text); }, text.includes('ownquiet') ? 150 : 5);
   }
   if (together) {
     const lines = burst;
@@ -2356,13 +2362,32 @@ const promptScript = async (id, params) => {
  * `ghost` ends a turn that never started; `unended` stops after the turn's
  * first words, and `quit` exits there, as a server killed mid-turn; `burst`
  * says it in the same write burst as the prompt's answer; `interrupt` ends
- * it as the person stopping it; `two` says two back to back.
+ * it as the person stopping it; `two` says two back to back; `ownquiet` opens
+ * a tool call and stays quiet, ended by the client's cancel (#49338).
  */
 const ownTurn = (text) => {
   const markOf = (turnId) => (phase, reason) => ({
     _meta: { 'ahpd/agentTurn': { turnId, phase, ...(reason === undefined ? {} : { reason }) } },
   });
   const mark = markOf('own-1');
+  // `ownquiet`: a turn the server started itself that opens a call and goes
+  // quiet, the shape a wake-up's long build takes. The client's call bound
+  // ends it, and its cancel is what this server answers.
+  if (text.includes('ownquiet')) {
+    notify({ sessionUpdate: 'session_info_update', ...mark('start') });
+    notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'call-quiet',
+      title: 'Build the thing',
+      name: 'shell',
+      kind: 'execute',
+      status: 'in_progress',
+      rawInput: { command: 'make test' },
+      ...mark('update'),
+    });
+    ownQuietEnd = () => { notify({ sessionUpdate: 'session_info_update', ...mark('end', 'interrupted') }); };
+    return;
+  }
   // `three`: three turns of its own back to back, each a start, its words and its end.
   if (text.includes('three turns')) {
     for (const turnId of ['own-1', 'own-2', 'own-3']) {
@@ -2866,6 +2891,11 @@ const onLine = (line) => {
       if (chatty !== undefined) {
         clearInterval(chatty);
         chatty = undefined;
+      }
+      if (ownQuietEnd !== undefined) {
+        const end = ownQuietEnd;
+        ownQuietEnd = undefined;
+        end();
       }
       if (pending !== undefined) {
         const id = pending;
