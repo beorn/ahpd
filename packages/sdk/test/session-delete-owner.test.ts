@@ -56,10 +56,12 @@ const ana = holding('ana', ['session:write', 'session:read', 'session:create', '
 const bob = holding('bob', ['session:write', 'session:read', 'session:create', 'session:list']);
 /** Whoever administers the host, whose role resolves to the wildcard. */
 const admin = holding('admin', ['session:*']);
+/** Somebody trusted with `session:others` alone: ending a session that is not theirs. */
+const olga = holding('olga', ['session:write', 'session:others']);
 
 const directory = (): Users => ({
   resource: RECORD,
-  verify: async (token) => (token === 'ana' ? ana : token === 'bob' ? bob : token === 'admin' ? admin : undefined),
+  verify: async (token) => (token === 'ana' ? ana : token === 'bob' ? bob : token === 'admin' ? admin : token === 'olga' ? olga : undefined),
   list: async () => [],
   grantsOfRoles: async () => [],
   grantsOfPerson: async () => undefined,
@@ -154,6 +156,16 @@ async function signedIn(host: ReturnType<typeof createHost>, token?: string): Pr
 const open = (client: Client, name: string): Promise<unknown> =>
   client.handle({ method: 'createSession', params: { channel: `ahp-session:/${name}`, provider: 'echo' } });
 
+/** The host's own connection: admitted on the deployment's token, with no principal at all. */
+async function asRoot(host: ReturnType<typeof createHost>): Promise<Client> {
+  const client = host.accept(peer(), undefined, true);
+  await client.handle({
+    method: 'initialize',
+    params: { clientId: 'root', protocolVersions: ['0.9.0'], initialSubscriptions: [ROOT] },
+  });
+  return client;
+}
+
 /**
  * A client says a turn has begun in one session, which is what a tool carries.
  *
@@ -189,6 +201,45 @@ it('lets the owner delete their own session', async () => {
 
   expect(back.deleted).toEqual([{ id: 'mine', directory: DIR }]);
   expect(await listed(clients.ana!)).not.toContain('ahp-session:/mine');
+});
+
+it("refuses a member ending the host's own session, and leaves it whole", async () => {
+  // A `root:` owner is the host's own session: `ownsSession` says yes to every
+  // principal for it, which reading needs and a delete cannot take (#43381).
+  const { back, host, clients } = await serving(['ana']);
+  const root = await asRoot(host);
+  await open(root, 'hosts');
+  await saying(root, 'hosts', 'hi');
+  await settle();
+
+  await expect(dispose(clients.ana!, 'hosts')).rejects.toMatchObject({
+    code: -32009,
+    message: "Only the session's owner can delete it.",
+  });
+
+  expect(back.deleted).toEqual([]);
+  expect(await listed(root)).toContain('ahp-session:/hosts');
+});
+
+it("lets the host's own connection end its session", async () => {
+  const { back, host } = await serving([]);
+  const root = await asRoot(host);
+  await open(root, 'hosts');
+
+  await dispose(root, 'hosts');
+
+  expect(back.deleted).toEqual([{ id: 'hosts', directory: DIR }]);
+  expect(await listed(root)).not.toContain('ahp-session:/hosts');
+});
+
+it("lets a caller holding session:others end the host's own session", async () => {
+  const { back, host, clients } = await serving(['olga']);
+  const root = await asRoot(host);
+  await open(root, 'hosts');
+
+  await dispose(clients.olga!, 'hosts');
+
+  expect(back.deleted).toEqual([{ id: 'hosts', directory: DIR }]);
 });
 
 it('lets a caller holding session:* delete a session that is not theirs', async () => {
