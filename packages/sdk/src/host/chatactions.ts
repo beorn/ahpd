@@ -1260,12 +1260,22 @@ export function chatAction(
           no(filedAway);
           break;
         }
-        ctx.enqueue(session.chatUri, turnId, text, messageFrom(message),
+        // The action is answered once, as every client action is, and only
+        // once the kept queue's save is through: the turn it names is not the
+        // one this host starts, and the client is told where its message went.
+        // The chat's own state shows the message waiting. A store that refuses
+        // the save is answered with its own reason, not told the message is
+        // queued when it was not (#49373).
+        const queued = 'A turn is still running in this chat, so your message is queued and starts when that turn ends. Stop the turn or discard the message to clear it.';
+        const saved = ctx.enqueue(session.chatUri, turnId, text, messageFrom(message),
           { connection, owner: ownerFor(connection) }, { model: modelIn(message.model) });
-        // The action is answered once, as every client action is: the turn it
-        // names is not the one this host starts, and the client is told where
-        // its message went. The chat's own state shows the message waiting.
-        no('A turn is still running in this chat, so your message is queued and starts when that turn ends. Stop the turn or discard the message to clear it.');
+        if (saved === undefined) {
+          no(queued);
+          break;
+        }
+        void saved.then(() => { no(queued); }, (error: unknown) => {
+          no(error instanceof Error ? error.message : String(error));
+        });
         break;
       }
       /*

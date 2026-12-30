@@ -150,12 +150,17 @@ async function running(home: string, store: SessionStore, agent = steady(home, 1
     method: 'dispatchAction',
     params: { channel: chat, clientSeq, action: { type: 'chat/pendingMessageSet', kind: 'steering', id, message: { text, origin: { kind: 'user' } } } },
   });
+  /** A person's second start while t1 runs: the host queues it rather than replacing the turn. */
+  const start = (clientSeq: number, turnId: string, text: string) => client.handle({
+    method: 'dispatchAction',
+    params: { channel: chat, clientSeq, action: { type: 'chat/turnStarted', turnId, startedAt: new Date().toISOString(), message: { text, origin: { kind: 'user' } } } },
+  });
   const state = async (): Promise<Bag> => ((await client.handle({ method: 'subscribe', params: { channel: chat } })) as { snapshot: { state: Bag } }).snapshot.state;
   const archive = () => client.handle({
     method: 'dispatchAction',
     params: { channel: SESSION, action: { type: 'session/isArchivedChanged', isArchived: true } },
   });
-  return { p, host, chat, queue, steer, state, archive };
+  return { p, host, chat, queue, steer, start, state, archive };
 }
 
 const queuedIds = (state: Bag): unknown[] => ((state.queuedMessages as Bag[] | undefined) ?? []).filter((one) => one.kind !== 'steering').map((one) => one.id);
@@ -413,4 +418,36 @@ it('keeps a queued input no more once it is sent again as steering', async () =>
   await until(() => answerTo(p, chat, 3) !== undefined, 'the steering answer');
   expect(answerTo(p, chat, 3)?.rejectionReason).toBeUndefined();
   await until(() => onDisk(join(dir, 'sessions')).length === 0, 'the kept entry to go', () => onDisk(join(dir, 'sessions')));
+});
+
+/*
+ * #49373 2.2: a person's second start, while a turn runs, was answered
+ * "queued" before its save was through. A save the store refuses then left an
+ * unhandled rejection and told the person a message was queued that never was.
+ */
+it('answers a person\'s second start only once its save is through, and says the reason when the save fails (#49373)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ahpd-queue-second-start-'));
+  onTestFinished(async () => { await clearFolderSoon(dir); });
+  const gate = gated(fileSessions({ dir: join(dir, 'sessions') }));
+  onTestFinished(() => gate.release());
+  const { p, chat, start, state } = await running(dir, gate.store);
+
+  // Held: no answer while the save is still being written.
+  gate.hold();
+  void start(2, 't2', 'second words here');
+  await until(() => gate.waiting() > 0, 'the second start to be saved');
+  expect(answerTo(p, chat, 2), 'no answer before the save is through').toBeUndefined();
+  gate.release();
+  await until(() => answerTo(p, chat, 2) !== undefined, 'the answer to the second start');
+  expect(answerTo(p, chat, 2)?.rejectionReason).toContain('your message is queued and starts when that turn ends');
+  expect(onDisk(join(dir, 'sessions'))).toEqual([['t2', 'root:host', 'second words here']]);
+  expect(queuedIds(await state())).toContain('t2');
+
+  // A store that refuses the save is told as a refusal, and nothing is queued.
+  gate.refuse();
+  await start(3, 't3', 'a third start');
+  await until(() => answerTo(p, chat, 3) !== undefined, 'the refusal of the third start');
+  expect(answerTo(p, chat, 3)?.rejectionReason).toContain('the disk is full');
+  expect(queuedIds(await state())).not.toContain('t3');
+  expect(onDisk(join(dir, 'sessions'))).toEqual([['t2', 'root:host', 'second words here']]);
 });
