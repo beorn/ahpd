@@ -293,6 +293,25 @@ describe('deploy driver (#38276)', () => {
     expect(result.steps.find((one) => one.step === 'build')).toMatchObject({ ok: false, timedOut: true });
   }, 20_000);
 
+  // @level l3 @consumer the output of a step never gets into the journal or the reason for failure: a timeout says
+  // only "timed out after N ms", so a build cannot leak a secret into the deploy journal.
+  it('leaves a timed-out step\'s output out of the failure reason and the journal', async () => {
+    const { repo, stateDir } = fixture();
+    const result = await deploy({
+      stateDir,
+      service: 'svc',
+      version: 'main',
+      declaration: {
+        repo,
+        ref: 'main',
+        build: { command: 'sh', args: ['-c', 'echo build-secret-marker; echo err-secret-marker >&2; sleep 30'], timeoutMs: 250 },
+      },
+    });
+    expect(result.outcome.state).toBe('failed, no release live');
+    expect((result.outcome as { reason?: string }).reason).toBe('build timed out after 250 ms');
+    expect(JSON.stringify(readJournal({ stateDir, service: 'svc' }))).not.toContain('secret-marker');
+  }, 20_000);
+
   it('treats a lock whose pid now belongs to another process as dead, and never resumes it', async () => {
     const { repo, main, stateDir } = fixture();
     const root = join(stateDir, 'deploy', 'svc');

@@ -434,7 +434,7 @@ const runCommand = async (
     child.on('close', (code, signal) => {
       if (timer !== undefined) clearTimeout(timer);
       const ms = Date.now() - started;
-      const text = timedOut ? `${output}timed out after ${String(timeout)} ms`.trim() : output.trim();
+      const text = timedOut ? `timed out after ${String(timeout)} ms` : output.trim();
       settle({ ok: code === 0 && signal === null && !timedOut, ms, code, output: text, ...(timedOut ? { timedOut: true } : {}), stdout });
     });
   });
