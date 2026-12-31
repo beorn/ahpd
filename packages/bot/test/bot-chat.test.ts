@@ -1321,11 +1321,18 @@ it('queues a second message while the answer is still coming, still answering bo
   // place. The echo of the start carries the reason and no client applies it;
   // the refusal's own end names a turn the chat does not hold, so it ends
   // nothing and takes no place in history. The chat holds t2's message.
-  const refused = notes
+  // The answer comes from the queue's save, a moment after the start's own
+  // reply: the echo is waited for rather than read at once.
+  const refusedOf = (): (string | undefined)[] => notes
     .filter((note) => note.method === 'action')
     .map((note) => note.params as { channel: string; action: Bag; rejectionReason?: string })
     .filter((one) => one.channel === CHAT && one.action['type'] === 'chat/turnStarted' && one.action['turnId'] === 't2')
     .map((one) => one.rejectionReason);
+  let refused = refusedOf();
+  for (let tries = 0; tries < 100 && refused.length === 0; tries++) {
+    await new Promise((rest) => { setTimeout(rest, 10); });
+    refused = refusedOf();
+  }
   expect(refused).toEqual([expect.stringContaining('queued')]);
   // #41279's contract is the queue, the reason on the refused echo (above), and
   // the later start (below). A refused start's `chat/error` end is @dev/11's
